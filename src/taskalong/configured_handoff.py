@@ -77,11 +77,10 @@ def _checkpoint(store, campaign, phase, reservation, config):
         return held
     name = _slot(campaign["campaign_id"], phase + "-receipt")
     previous = _get(store, name)
-    if previous:
-        store.get_blob(previous["native"]["native_event"]["sha256"])
-        if phase == "producer":
-            store.get_blob(previous["artifact"]["sha256"])
-    record, plan, response, summary = retained_proposal(store, run_id)
+    if previous and phase == "producer":
+        store.get_blob(previous["artifact"]["sha256"])
+    record, plan, response, summary = retained_proposal(store, run_id,
+        native_event=previous["native"]["native_event"] if previous else None)
     if (plan["digest"] != reservation["intent"]["plan_digest"] or config["digest"] != record["configuration_digest"]
             or record["provider"] != config["provider"]):
         refuse("campaign_native_binding_mismatch", uncertain=True)
@@ -213,13 +212,23 @@ def status(store, campaign_id):
     for phase in ("producer", "consumer"):
         intent = _get(store, _slot(campaign_id, phase))
         if intent:
-            from .local_provider_controls import inspect_run
-            native = inspect_run(store, intent["run_id"])
+            if intent["manifest"]["sha256"] != intent["intent"]["campaign_digest"]:
+                refuse("campaign_history_changed", uncertain=True)
+            store.get_blob(intent["manifest"]["sha256"])
             receipt = _get(store, _slot(campaign_id, phase + "-receipt"))
             if receipt:
                 store.get_blob(receipt["artifact"]["sha256"])
-                store.get_blob(receipt["native"]["native_event"]["sha256"])
+                record, plan, _, native = retained_proposal(store, intent["run_id"],
+                    native_event=receipt["native"]["native_event"])
+                if (receipt["reservation_digest"] != intent["digest"] or native != receipt["native"]
+                        or plan["digest"] != intent["intent"]["plan_digest"]):
+                    refuse("campaign_history_changed", uncertain=True)
+                native_state = record["state"]
+            else:
+                from .local_provider_controls import inspect_run
+                observed = inspect_run(store, intent["run_id"])
+                native_state = observed["stored_state"] if observed else "unknown"
             phases[phase] = {"run_id": intent["run_id"], "operation_key": intent["intent"]["operation_key"],
-                             "native_state": native["stored_state"] if native else "unknown",
+                             "native_state": native_state,
                              "manifest": intent["manifest"], "mode_evidence": intent["mode_evidence"], "receipt": receipt}
     return {"campaign_id": campaign_id, "phases": phases, "automatic_retry_allowed": False}

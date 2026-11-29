@@ -14,7 +14,7 @@ def refuse(code, *, uncertain=False):
                          effect_outcome="uncertain" if uncertain else "not_sent")
 
 
-def retained_proposal(store, run_id):
+def retained_proposal(store, run_id, *, native_event=None):
     """Return the native event, plan, response and a small disclosure-safe reference."""
     record = store.setting("provider-run:" + run_id)
     if not record or record.get("format") != "configured-provider-run/1":
@@ -52,21 +52,26 @@ def retained_proposal(store, run_id):
     # A root exit, a process group alone, or the Darwin foreground experiment
     # cannot supply this positive Linux kernel lifetime observation.
     proc = record["process"]
+    root_exit = proc.get("root_exit_observed") is True and type(proc.get("root_exit_code")) is int
     ceased = (proc.get("lifetime_backend") == "linux-child-subreaper"
               and proc.get("termination_confirmed") is True and proc.get("group_termination_confirmed") is True
               and proc.get("unaccounted_descendants") is False and proc.get("protocol_error") is None
-              and not proc.get("boundary_failures") and proc.get("root_exit_observed") is True
-              and type(proc.get("root_exit_code")) is int and proc["root_exit_code"] == 0)
+              and not proc.get("boundary_failures") and root_exit and proc["root_exit_code"] == 0)
+    original = canonical_bytes(record)
+    if native_event is None:
+        native_event = store.put_blob(original, redaction_version="private-v1")
+    elif native_event["bytes"] != len(original) or store.get_blob(native_event["sha256"]) != original:
+        refuse("provider_event_mismatch", uncertain=True)
     summary = {"run_id": run_id, "revision": record["revision"], "provider": record["provider"],
                "backend": record["backend"], "configuration_digest": record["configuration_digest"],
                "request_digest": plan["digest"],
-               "native_event": store.put_blob(canonical_bytes(record), redaction_version="private-v1"),
+               "native_event": native_event,
                "proposal_digest": patch["digest"], "patch_sha256": patch["patch_sha256"],
                "requested_model": observation["requested_model"], "reported_model": observation["reported_model"],
                "requested_effort": observation["requested_effort"], "effective_effort": observation["effective_effort"],
                "session_digest": digest({"session_id": observation["session_id"]}) if observation["session_id"] else None,
                "requested_route": record.get("requested_route"), "authenticated_account": "unknown",
-               "root_exit_observed": True, "lifetime_backend": proc.get("lifetime_backend"),
+               "root_exit_observed": root_exit, "lifetime_backend": proc.get("lifetime_backend"),
                "owned_descendant_cessation": "observed" if ceased else "unknown",
                "controller_submissions": record["controller_submissions"], "reported_usage": observation["reported_usage"],
                "remote_usage": record["remote_usage"], "native_internal_retries": record["native_internal_retries"]}

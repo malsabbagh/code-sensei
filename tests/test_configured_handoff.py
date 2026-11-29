@@ -116,6 +116,8 @@ class ConfiguredHandoffTests(unittest.TestCase):
             consumer = self.phase("consumer", "second", sha)
             self.assertEqual(self.phase("consumer", "second", sha), consumer)
             self.assertEqual(called.call_count, 1)
+        with patch.object(self.store, "put_blob", side_effect=AssertionError("status wrote a blob")):
+            self.assertEqual(self.service.configured_handoff_status("generated-campaign")["phases"]["consumer"]["receipt"], consumer)
         self.assertEqual(self.base.claims(), 2)
         self.assertEqual(consumer["producer_receipt_digest"], producer["digest"])
         self.assertNotEqual(consumer["native"]["session_digest"], producer["native"]["session_digest"])
@@ -146,6 +148,18 @@ class ConfiguredHandoffTests(unittest.TestCase):
             with self.assertRaises(TaskAlongError):
                 self.phase("consumer", "c", hashlib.sha256(NOTE.encode()).hexdigest())
             self.assertEqual(called.call_count, 1)
+
+    def test_status_reopens_native_proposal_without_replaying_after_interruption(self):
+        with patch.object(owner, "_process", side_effect=native):
+            producer = self.phase("producer", "p")
+        event = self.store.setting("provider-run:" + producer["run_id"])
+        staged = Path(event["proposal_path"])
+        staged.chmod(0o600)
+        staged.write_bytes(b"changed retained patch")
+        with patch.object(owner, "run") as called, self.assertRaises(TaskAlongError):
+            self.service.configured_handoff_status("generated-campaign")
+        called.assert_not_called()
+        self.assertEqual(self.base.claims(), 1)
 
     def test_revocation_at_dispatch_boundary_and_uncertain_reservation_do_not_restart(self):
         denied = TaskAlongError("m9_receipt_revoked", "Fixture proof was revoked.", exit_code=3)

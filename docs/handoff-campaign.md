@@ -218,7 +218,9 @@ controller submissions. The receipt records the native session digest, requested
 and reported routing/model information, Linux lifetime evidence and native
 usage separately. A mismatched pin or changed artifact refuses before the
 consumer is claimed. A held outcome with uncertain effects exits 5.
-`handoff-status` can read retained handles after trust expires.
+`handoff-status` can read retained handles after trust expires. For a checkpoint
+it also reopens the manifest, artifact, native event and staged proposal before
+reporting the recorded result.
 
 ## Bind an ordinary bug fix to a shared candidate
 
