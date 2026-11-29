@@ -226,8 +226,11 @@ reporting the recorded result.
 
 Use the existing `prepare-provider-task` and `provider-budget` commands for
 one authorized source-bound bug request. Preserve the failing protected regression
-before running the worker. With an already qualified configured route, supply a
-stable operation key to record its handle before dispatch.
+before running the worker. An E1 trial requires existing exact-route
+qualification for start, observe, local cancel and result, along with authority
+for the selected nonsecret source and budget. Keep that independent evidence
+with the trial. Supply a stable operation key to record the native handle before
+dispatch.
 
 ```sh
 taskalong --state-dir "$STATE" run --provider "$PROVIDER" --request "$REQUEST" --key implement-bug --json
@@ -263,8 +266,8 @@ approve the candidate. This command makes no publication or reviewer call.
 
 Omitting `--run-id` lets Manager record a locally authored reference candidate
 truthfully. TaskAlong verifies the frozen Git bytes, returns
-`implementation_run_not_observed` and exits 3. A run with an incompatible native
-format also refuses; Muse has a separate proposal history. The repo-owned
+`implementation_run_not_observed` and exits 3. An incompatible native format
+refuses. Muse retains its own proposal history. The repo-owned
 `tests/provider_inventory_probe.py` is the ordinary provider-listing regression.
 Running it with `--installed` checks the console script in the current Python
 environment. It emits the native QA observation protocol on both RED and GREEN.
