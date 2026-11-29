@@ -290,6 +290,7 @@ include tests/fixtures/ordered_binding.json
 include tests/fixtures/ordered_codex.py
 include tests/fixtures/pre-ordered-resources.json
 include tests/ordered_cli_probe.py
+include tests/provider_inventory_probe.py
 include tests/ordered_fault_barriers.py
 include tests/test_ordered_cli.py
 include tests/test_ordered_tasks.py

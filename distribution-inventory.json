@@ -531,6 +531,7 @@
     "tests/fixtures/v1-schema-hashes.json",
     "tests/helpers.py",
     "tests/ordered_cli_probe.py",
+    "tests/provider_inventory_probe.py",
     "tests/ordered_fault_barriers.py",
     "tests/test_acceptance.py",
     "tests/test_antigravity_driver.py",
