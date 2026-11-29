@@ -212,6 +212,11 @@ def main(argv=None):
         if cmd == "doctor":
             output["next_actions"] = result.get("next_actions", [])
         if json_output: print(canonical_bytes(output).decode())
+        elif cmd == "providers":
+            if not result["providers"]:
+                print("No configured providers.")
+            for provider in result["providers"]:
+                print(f"{provider['provider']}  {provider['model']}")
         elif cmd == "doctor":
             print("doctor: production dispatch blocked")
             for requirement in result.get("blocker_details", []):
