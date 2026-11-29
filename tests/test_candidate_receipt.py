@@ -27,10 +27,11 @@ class CandidateReceiptTests(unittest.TestCase):
         self.base.git("apply", "--index", self.native_run["proposal_path"])
         self.base.git("commit", "-m", "Apply fixture proposal after inspection")
 
-    def shared(self):
+    def shared(self, base_commit=None):
+        base_commit = base_commit or self.base.base
         head = self.base.git("rev-parse", "HEAD")
-        diff = git(self.repo, "diff", "--no-ext-diff", "--no-textconv", "--binary", self.base.base, head, "--", binary=True)
-        return {"schema": "sensei.candidate/1.0", "repository": str(self.repo), "base_commit": self.base.base,
+        diff = git(self.repo, "diff", "--no-ext-diff", "--no-textconv", "--binary", base_commit, head, "--", binary=True)
+        return {"schema": "sensei.candidate/1.0", "repository": str(self.repo), "base_commit": base_commit,
                 "commit": head, "tree": self.base.git("rev-parse", "HEAD^{tree}"),
                 "diff_sha256": hashlib.sha256(diff).hexdigest(), "dirty": False,
                 "untracked_sha256": hashlib.sha256(b"[]").hexdigest(),
@@ -85,6 +86,34 @@ class CandidateReceiptTests(unittest.TestCase):
         with patch.object(owner, "run") as called, self.assertRaises(TaskAlongError):
             self.service.run_provider("antigravity", request=self.base.request(), operation_key="inventory-fix")
         called.assert_not_called()
+
+    def test_non_utf8_tracked_and_deleted_names_refuse(self):
+        # An index-only fixture works on filesystems that require UTF-8 names.
+        name = b"label-\xff.txt"
+        blob = self.base.git("rev-parse", "HEAD:reference.txt")
+        self.base.git("update-index", "--add", "--cacheinfo", "100644", blob, name)
+        self.base.git("update-index", "--skip-worktree", "--", name)
+        (self.repo / "new.py").write_text("answer = 0\n")
+        self.base.git("add", "new.py")
+        self.base.git("commit", "-m", "Fixture with an index-only Git path")
+        base = self.base.git("rev-parse", "HEAD")
+        with self.assertRaises(TaskAlongError) as invalid:
+            self.receipt()
+        self.assertEqual((invalid.exception.code, invalid.exception.exit_code), ("unsupported_git_path", 3))
+
+        with patch.object(owner, "_process", side_effect=self.base.process):
+            run = self.service.run_provider("antigravity", request=self.base.request(base_commit=base))
+        self.base.git("apply", "--index", run["proposal_path"])
+        self.base.git("update-index", "--force-remove", "--", name)
+        self.base.git("commit", "-m", "Apply the fixture proposal and remove the extra path")
+        with self.assertRaises(TaskAlongError) as mismatch:
+            self.receipt(candidate=self.shared(base), run_id=run["run_id"])
+        self.assertEqual((mismatch.exception.code, mismatch.exception.exit_code), ("candidate_proposal_mismatch", 3))
+
+    def test_missing_pinned_base_is_a_candidate_mismatch(self):
+        with self.assertRaises(TaskAlongError) as mismatch:
+            self.receipt(candidate=self.shared() | {"base_commit": "0" * 40})
+        self.assertEqual((mismatch.exception.code, mismatch.exception.exit_code), ("candidate_source_mismatch", 3))
 
     def test_completed_key_survives_candidate_commit_and_rejects_changed_request(self):
         with patch.object(owner, "run") as called:

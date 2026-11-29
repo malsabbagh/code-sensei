@@ -16,7 +16,7 @@ from .handoff_preparation import CampaignError, prepare, read_inputs
 from .provider_evidence import refuse
 from .store import now
 from .validation import digest, loads
-from .workspace import git
+from .workspace import decode_git_path, git
 
 
 def _sha(raw):
@@ -27,10 +27,12 @@ def installed_build(source, dist, expected):
     """Bind the running installed package to the pinned distribution and Git blobs."""
     dist, source = Path(dist), Path(source)
     wheels, sdists = list(dist.glob("*.whl")), list(dist.glob("*.tar.gz"))
-    if len(wheels) != 1 or len(sdists) != 1 or git(source, "rev-parse", "HEAD") != expected["commit"]:
+    if (len(wheels) != 1 or len(sdists) != 1
+            or git(source, "rev-parse", "HEAD", failure_code="campaign_build_mismatch") != expected["commit"]):
         refuse("campaign_build_mismatch")
     wheel = read_regular(dist, wheels[0].name, max_bytes=32 * 1048576)
-    lock = git(source, "show", expected["commit"] + ":requirements-dev.lock", binary=True)
+    lock = git(source, "show", expected["commit"] + ":requirements-dev.lock", binary=True,
+               failure_code="campaign_build_mismatch")
     if (_sha(wheel) != expected["wheel_sha256"] or _sha(lock) != expected["dependency_lock_sha256"]
             or _sha(read_regular(dist, sdists[0].name, max_bytes=32 * 1048576)) != expected["sdist_sha256"]):
         refuse("campaign_build_mismatch")
@@ -45,14 +47,15 @@ def installed_build(source, dist, expected):
     root = Path(__file__).resolve().parent
     if root.parent.name != "site-packages":
         refuse("campaign_installed_wheel_required")
-    raw = git(source, "ls-tree", "-rz", expected["commit"], "--", "src/taskalong", binary=True)
+    raw = git(source, "ls-tree", "-rz", expected["commit"], "--", "src/taskalong", binary=True,
+              failure_code="campaign_build_mismatch")
     source_oids = {}
     for entry in raw.split(b"\0")[:-1]:
         meta, path = entry.split(b"\t", 1)
         mode, kind, oid = meta.split()
         if kind != b"blob" or mode not in {b"100644", b"100755"}:
             refuse("campaign_build_mismatch")
-        source_oids[path.decode().removeprefix("src/")] = oid.decode()
+        source_oids[decode_git_path(path).removeprefix("src/")] = oid.decode("ascii")
     installed_files = {"taskalong/" + p.relative_to(root).as_posix() for p in root.rglob("*")
                        if not p.is_dir() and "__pycache__" not in p.relative_to(root).parts}
     if installed_files != source_oids.keys():
@@ -179,9 +182,10 @@ def admit(store, options):
         refuse("campaign_budget_unsupported")
     fixture = loads(blobs[value["fixture"]["sha256"]])["files"]
     repository = store.repository(spec["repository"]["registration_id"])["path"]
-    head = git(repository, "rev-parse", "HEAD")
-    tracked = git(repository, "ls-tree", "-rz", "--name-only", head, binary=True).decode().split("\0")[:-1]
-    if (set(tracked) != fixture.keys() or head != spec["repository"]["base_commit"]
+    head = git(repository, "rev-parse", "HEAD", failure_code="campaign_fixture_repository_mismatch")
+    tracked = git(repository, "ls-tree", "-rz", "--name-only", head, binary=True,
+                  failure_code="campaign_fixture_repository_mismatch").split(b"\0")[:-1]
+    if (set(tracked) != {path.encode("utf-8") for path in fixture} or head != spec["repository"]["base_commit"]
             or git(repository, "ls-files", "--others", "--exclude-standard", "-z", binary=True)):
         refuse("campaign_fixture_repository_mismatch")
     for path, expected_text in fixture.items():

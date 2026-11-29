@@ -56,7 +56,7 @@ def interrupt_after_native(state, admitted, options):
         os._exit(73)  # terminal native event committed; no campaign receipt yet
 
     with RunService(state) as service, patch.object(handoff_admission, "admit", return_value=admitted), \
-            patch.object(handoff_admission, "mode_evidence"), \
+            patch.object(handoff_admission, "mode_evidence", return_value=(admitted[0], {}, admitted[3])), \
             patch.object(owner, "_process", side_effect=native), patch.object(owner, "run", side_effect=interrupt):
         service.configured_handoff(phase="producer", key="first", **options)
 
@@ -78,14 +78,24 @@ class ConfiguredHandoffTests(unittest.TestCase):
         spec["steps"][1]["scope"] = {"files": ["new.py"], "operations": ["add"]}
         campaign["handoff_artifact"] = None
         self.configs = [owner._configuration(self.store, p) for p in ("claude-code", "codex")]
-        self.admitted = campaign, self.configs, {"reference.txt": "Public reference.\n"}, {"fixture": True}
+        self.proof = {"as_of": "2026-10-24T12:00:00Z", "trust_policy_digest": "1" * 64,
+                      "operator_inputs_digest": "2" * 64}
+        self.admitted = campaign, self.configs, {"reference.txt": "Public reference.\n"}, self.proof
         self.options = {"producer": "claude-code", "consumer": "codex", "campaign_sha256": digest(campaign),
                         "destinations": ["fixture-a", "fixture-b"],
                         **{k: str(self.base.root / k) for k in
                            ("manifest", "source", "dist", "producer_context", "consumer_context", "trust_policy")}}
 
     def phase(self, phase, key, sha=None):
-        with patch.object(handoff_admission, "admit", return_value=self.admitted), patch.object(handoff_admission, "mode_evidence"):
+        checked_later = self.proof | {"as_of": "2026-10-24T12:00:01Z"}
+
+        def readmission(store, _options):
+            if store.setting("configured-handoff:generated-campaign:" + phase):
+                return (*self.admitted[:3], checked_later)
+            return self.admitted
+
+        with patch.object(handoff_admission, "admit", side_effect=readmission), \
+                patch.object(handoff_admission, "mode_evidence", return_value=(self.admitted[0], {}, checked_later)):
             return self.service.configured_handoff(phase=phase, key=key, artifact_sha256=sha, **self.options)
 
     def test_fresh_process_resumes_terminal_producer_once_and_consumer_uses_exact_bytes(self):
@@ -173,6 +183,65 @@ class ConfiguredHandoffTests(unittest.TestCase):
             self.assertEqual(held["blockers"][0]["code"], "campaign_native_result_unresolved")
             native_call.assert_not_called()
         self.assertEqual(self.base.claims(), 0)
+        self.assertIsNone(self.store.setting("provider-run:" + held["run_id"]))
+
+    def test_changed_trust_at_readmission_refuses_before_registration(self):
+        changed = self.proof | {"trust_policy_digest": "3" * 64, "operator_inputs_digest": "4" * 64}
+
+        def readmission(store, _options):
+            if store.setting("configured-handoff:generated-campaign:producer"):
+                return (*self.admitted[:3], changed)
+            return self.admitted
+
+        with patch.object(handoff_admission, "admit", side_effect=readmission), \
+                patch.object(handoff_admission, "mode_evidence", return_value=(self.admitted[0], {}, self.proof)), \
+                patch.object(owner, "_process", side_effect=native) as process, self.assertRaises(TaskAlongError) as rejected:
+            self.service.configured_handoff(phase="producer", key="changed-trust", **self.options)
+        self.assertEqual(rejected.exception.code, "campaign_dispatch_binding_changed")
+        process.assert_not_called()
+        status = self.service.configured_handoff_status("generated-campaign")["phases"]["producer"]
+        self.assertEqual(status["mode_evidence"], self.proof)
+        self.assertEqual(status["native_state"], "unknown")
+        self.assertEqual(self.base.claims(), 0)
+
+    def test_final_evidence_read_keeps_target_gate_closed_and_preserves_claim(self):
+        later = self.proof | {"as_of": "2026-10-24T12:00:02Z"}
+        current = later
+        released = []
+
+        def gated_fixture(*args, spawned, **kwargs):
+            nonlocal current
+            current = later | {"operator_inputs_digest": "5" * 64}
+
+            def release(receipt):
+                spawned(receipt)
+                released.append(receipt)
+            return native(*args, spawned=release, **kwargs)
+
+        with patch.object(handoff_admission, "admit", return_value=self.admitted), \
+                patch.object(handoff_admission, "mode_evidence", side_effect=lambda _: (self.admitted[0], {}, current)), \
+                patch.object(owner, "_process", side_effect=gated_fixture), self.assertRaises(TaskAlongError) as rejected:
+            self.service.configured_handoff(phase="producer", key="release", **self.options)
+        self.assertEqual(rejected.exception.code, "campaign_dispatch_binding_changed")
+        self.assertEqual(released, [])
+        self.assertEqual(self.base.claims(), 1)
+        status = self.service.configured_handoff_status("generated-campaign")["phases"]["producer"]
+        self.assertEqual(status["native_state"], "failed")
+
+    def test_pinned_build_unavailable_source_and_missing_lock_are_build_mismatches(self):
+        dist = self.base.root / "dist"
+        dist.mkdir()
+        (dist / "fixture.whl").write_bytes(b"wheel fixture")
+        (dist / "fixture.tar.gz").write_bytes(b"sdist fixture")
+        for source in (self.base.root, self.base.repo):
+            with self.subTest(source=source.name):
+                with self.assertRaises(TaskAlongError) as rejected:
+                    handoff_admission.installed_build(source, dist, {"commit": self.base.base})
+                self.assertEqual((rejected.exception.code, rejected.exception.exit_code), ("campaign_build_mismatch", 3))
+        with patch("taskalong.workspace.subprocess.run", side_effect=FileNotFoundError), \
+                self.assertRaises(TaskAlongError) as unavailable:
+            handoff_admission.installed_build(self.base.repo, dist, {"commit": self.base.base})
+        self.assertEqual(unavailable.exception.code, "git_unavailable")
 
     def test_actual_preparation_rejects_public_synthetic_inputs_before_any_claim(self):
         campaign, blobs = fixture()

@@ -8,7 +8,7 @@ from .artifact_io import _file_state, _parent, _regular, _unchanged_directories
 from .local_provider_tasks import _repository
 from .provider_evidence import refuse, retained_proposal
 from .validation import canonical_bytes
-from .workspace import git
+from .workspace import decode_git_path, git
 
 
 def _working_blob(root, name, budget):
@@ -46,13 +46,14 @@ def _source(repository, candidate):
     observed = _repository(root)
     base, head = candidate["base_commit"], candidate["commit"]
     if (candidate["repository"] != observed["path"] or head != observed["head"]
-            or candidate["tree"] != git(root, "rev-parse", "HEAD^{tree}")
-            or git(root, "merge-base", base, head) != base
+            or candidate["tree"] != git(root, "rev-parse", head + "^{tree}", failure_code="candidate_source_mismatch")
+            or git(root, "merge-base", base, head, failure_code="candidate_source_mismatch") != base
             or git(root, "ls-files", "--others", "--exclude-standard", "-z", binary=True)):
         refuse("candidate_source_mismatch")
     # Physical bytes also catch skip-worktree/assume-unchanged entries. Match
     # the shared clean regular-file contract, independently of Git's stat cache.
-    entries = git(root, "ls-tree", "-rz", "--full-tree", head, binary=True).split(b"\0")[:-1]
+    entries = git(root, "ls-tree", "-rz", "--full-tree", head, binary=True,
+                  failure_code="candidate_source_mismatch").split(b"\0")[:-1]
     index = git(root, "ls-files", "--stage", "-z", binary=True).split(b"\0")[:-1]
     if len(entries) != len(index) or len(entries) > 4096:
         refuse("candidate_inventory_unsupported")
@@ -62,11 +63,12 @@ def _source(repository, candidate):
         mode, kind, oid = header.split()
         if kind != b"blob" or mode not in (b"100644", b"100755") or staged != mode + b" " + oid + b" 0\t" + name:
             refuse("candidate_inventory_mismatch")
-        actual, executable, size = _working_blob(root, name.decode("utf-8"), remaining)
+        actual, executable, size = _working_blob(root, decode_git_path(name), remaining)
         remaining -= size
         if actual != oid or executable != (mode == b"100755"):
             refuse("candidate_inventory_mismatch")
-    diff = git(root, "diff", "--no-ext-diff", "--no-textconv", "--binary", base, head, "--", binary=True)
+    diff = git(root, "diff", "--no-ext-diff", "--no-textconv", "--binary", base, head, "--", binary=True,
+               failure_code="candidate_source_mismatch")
     if hashlib.sha256(diff).hexdigest() != candidate["diff_sha256"] or _repository(root) != observed:
         refuse("candidate_source_mismatch")
     return root
@@ -77,10 +79,11 @@ def _match_proposal(root, candidate, plan, proposal):
 
     base, head = candidate["base_commit"], candidate["commit"]
     if (_repository(root)["identity"] != plan["repository_identity"] or base != plan["base_commit"]
-            or git(root, "rev-parse", base + "^{tree}") != plan["base_tree"]):
+            or git(root, "rev-parse", base + "^{tree}", failure_code="candidate_base_mismatch") != plan["base_tree"]):
         refuse("candidate_base_mismatch")
-    changed = git(root, "diff", "--name-only", "--no-renames", "-z", base, head, "--", binary=True)
-    if set(changed.decode().split("\0")[:-1]) != {f["path"] for f in proposal["files"]}:
+    changed = git(root, "diff", "--name-only", "--no-renames", "-z", base, head, "--", binary=True,
+                  failure_code="candidate_proposal_mismatch")
+    if set(changed.split(b"\0")[:-1]) != {f["path"].encode("utf-8") for f in proposal["files"]}:
         refuse("candidate_proposal_mismatch")
     for file in proposal["files"]:
         snapshot = _snapshot(root, head, file["path"], writable=True)

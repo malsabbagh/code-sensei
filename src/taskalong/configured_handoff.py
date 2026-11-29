@@ -164,6 +164,13 @@ def _snapshot_matches(plan, fixture):
             refuse("campaign_source_mismatch")
 
 
+def _require_reserved_evidence(reserved, observed):
+    # Each read checks validity at its own as_of time. The independently
+    # supplied policy and authorized operator inputs must retain their identity.
+    if any(observed[field] != reserved[field] for field in ("trust_policy_digest", "operator_inputs_digest")):
+        refuse("campaign_dispatch_binding_changed")
+
+
 def execute(store, *, phase, key, artifact_sha256=None, **options):
     key_check(key)
     required = {"manifest", "trust_policy", "producer_context", "consumer_context", "source", "dist",
@@ -192,13 +199,15 @@ def execute(store, *, phase, key, artifact_sha256=None, **options):
     def admit_native(config, current_plan):
         if index and _producer_bytes(store, campaign, configs[0], artifact_sha256) != artifact:
             refuse("campaign_artifact_mismatch")
-        _, current, _, _ = handoff_admission.admit(store, options)
+        _, current, _, current_proof = handoff_admission.admit(store, options)
+        _require_reserved_evidence(reservation["mode_evidence"], current_proof)
         if (current[index]["digest"] != config["digest"] or config["digest"] != configs[index]["digest"]
                 or current_plan["digest"] != plan["digest"] or time.time() * 1000 >= reservation["deadline_ms"]):
             refuse("campaign_dispatch_binding_changed")
         # Re-read independent policy after the potentially slower installed
         # artifact, host and repository checks, immediately before release.
-        handoff_admission.mode_evidence(options)
+        _, _, release_proof = handoff_admission.mode_evidence(options)
+        _require_reserved_evidence(reservation["mode_evidence"], release_proof)
 
     if dispatch:
         owner.run(store, provider, request=request, _run_id=reservation["run_id"],

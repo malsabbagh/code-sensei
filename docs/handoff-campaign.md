@@ -188,7 +188,9 @@ root binding and SHA-256 of the separately selected private context observation.
 The observations must come from the existing qualified host/operator process.
 Hashing a file records its identity. The separate M9 receipts and approvals
 provide its trust and freshness. Keep those files and the policy outside worker
-write authority. Each dispatch reopens them at the native release gate.
+write authority. At the native release gate, TaskAlong checks validity at the
+current time and requires the policy and operator-input digests to match the
+phase reservation.
 
 With the reviewed inputs and existing authority in place, run each phase in a
 POSIX shell.
