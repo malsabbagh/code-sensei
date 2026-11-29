@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import sys
 import time
+import uuid
 
 from .artifact_io import read_regular, _parent, _unchanged_directories
 from .errors import TaskAlongError
@@ -20,7 +21,7 @@ from .local_provider_capture import PrivateCapture
 from .local_provider_contract import ProviderLimits
 from .local_provider_tasks import prepare_task, render_prompt, verify_task
 from .process import ProcessBoundaryError, fingerprint, minimal_environment, run_bounded
-from .store import identifier, now
+from .store import identifier, key_check, now
 from .supervised_pilot import _destination, _write
 from .validation import canonical_bytes, digest, loads, screen_sensitive
 
@@ -295,12 +296,22 @@ def _execute_codex(config, prepared, *, workspace, output_dir, owner, mode, thre
     return owner()
 
 
-def run(store, provider, *, request, output=None):
+def run(store, provider, *, request, output=None, _run_id=None, _admit=None, _deadline_ms=None):
+    if _run_id is not None:
+        try:
+            valid = str(uuid.UUID(_run_id, version=4)) == _run_id
+        except (ValueError, TypeError, AttributeError):
+            valid = False
+        if (not valid or not callable(_admit) or type(_deadline_ms) is not int
+                or store.setting("provider-run:" + _run_id) is not None):
+            _fail("campaign_run_binding_invalid", "A campaign requires its unused reserved native run identity.")
     if sys.platform not in {"darwin", "linux"}:
         _fail("provider_platform_unsupported", "The configured process owner currently supports macOS and Linux.")
     config = _configuration(store, provider)
     native_binding = _check_native_roots(store, config)
     plan = prepare(store, provider, request=request)
+    if _admit is not None:
+        _admit(config, plan)
     prompt = render_prompt(plan)
     if len(prompt) > 1048576:
         _fail("provider_prompt_too_large", "The explicit stdin packet exceeds one MiB; select less context.")
@@ -309,7 +320,7 @@ def run(store, provider, *, request, output=None):
     # Budget or artifact-format changes do not create fresh dispatch authority.
     if store.setting("configured-provider-claim:" + plan["intent_digest"]) is not None:
         _fail("provider_already_submitted", "This logical task already has a claim; inspect the prior run.")
-    run_id, attempt = identifier(), identifier()
+    run_id, attempt = _run_id or identifier(), identifier()
     if output is None:
         parent = store.root / "provider-output"
         parent.mkdir(mode=0o700, exist_ok=True)
@@ -325,6 +336,8 @@ def run(store, provider, *, request, output=None):
         "remaining_budget": limits.to_dict(), "context_policy": plan["context_policy"],
         "requested_model": plan["model"], "requested_effort": plan["reasoning_effort"],
         "artifact_format": plan["artifact_format"]}
+    if _deadline_ms is not None:
+        prepared["absolute_deadline"] = min(prepared["absolute_deadline"], _deadline_ms)
     if native_binding is not None:
         prepared["native_root_binding"] = native_binding
     if config["format"] == "configured-provider-profile/5":
@@ -350,6 +363,8 @@ def run(store, provider, *, request, output=None):
         record["native_root_binding"] = native_binding
     if config["format"] == "configured-provider-profile/5":
         record["requested_route"] = config["route"]
+    elif _run_id is not None and provider == "claude-code" and plan["backend"] == "anthropic":
+        record["requested_route"] = config["adapter_configuration"]["backend_config"]
     record = _event(store, record, root, "preflight")
     capture = PrivateCapture(control / "capture", max_output_bytes=limits.max_output_bytes,
                              max_records=min(8192, max(2, limits.max_protocol_records)),
@@ -381,6 +396,8 @@ def run(store, provider, *, request, output=None):
             verify_task(plan, repository=request["repository"])
         if time.time()*1000 >= prepared["absolute_deadline"]:
             _fail("provider_deadline_expired", "The local deadline expired during preparation; no provider submission was claimed.")
+        if _admit is not None:
+            _admit(config, plan)
         _claim(store, record, plan)
         claimed = True
         record = _event(store, record, root, "starting", controller_submissions=1, remote_usage="unknown", **workspace_observation)
@@ -402,6 +419,8 @@ def run(store, provider, *, request, output=None):
             record = _event(store, record, root, "running", process_receipt=receipt.to_dict())
             if _cancelled(store, record, control):
                 _fail("cancel_pending", "Cancellation was requested before target gate release.")
+            if _admit is not None:
+                _admit(config, plan)
             if time.time()*1000 >= prepared["absolute_deadline"]:
                 _fail("provider_deadline_expired", "The local deadline expired before target gate release.")
 
@@ -503,3 +522,55 @@ def inspect(store, run_id):
     from .local_provider_controls import inspect_run
     observation = inspect_run(store, run_id)
     return {**record, "runtime_observation": observation}
+
+
+def run_once(store, provider, *, request, output, key):
+    """Reserve an ordinary implementation handle before the first external effect."""
+    key_check(key)
+    name = "configured-provider-operation:" + key
+    payload = digest({"provider": provider, "request": request,
+                      "output": str(Path(output).absolute()) if output is not None else None})
+
+    def existing(reservation):
+        if not isinstance(reservation, dict) or reservation.get("digest") != digest(reservation):
+            _fail("provider_history_conflict", "The reserved operation record changed.", uncertain=True)
+        if reservation["payload_digest"] != payload:
+            _fail("operation_key_conflict", "This operation key already belongs to different inputs.")
+        result = inspect(store, reservation["run_id"])
+        if result is not None:
+            if (result["configuration_digest"] != reservation["configuration_digest"]
+                    or result["request_digest"] != reservation["plan_digest"]):
+                _fail("provider_history_conflict", "The reserved run and native event disagree.", uncertain=True)
+            if result["state"] in {"proposal_ready", "failed", "blocked"}:
+                if result["state"] == "proposal_ready":
+                    from .provider_evidence import retained_proposal
+                    retained_proposal(store, reservation["run_id"])
+                result.pop("runtime_observation")
+                return result
+        return {"state": "blocked", "run_id": reservation["run_id"], "automatic_retry_allowed": False,
+                "native_state": result["state"] if result else "unknown",
+                "blockers": [{"code": "provider_operation_unresolved", "effect_outcome": "uncertain"}]}
+
+    previous = store.setting(name)
+    if previous is not None:
+        return existing(previous)
+    config = _configuration(store, provider)
+    plan = prepare(store, provider, request=request)
+    with store.transaction() as db:
+        previous = store.setting(name)
+        if previous is None:
+            reservation = {"operation_key": key, "payload_digest": payload, "run_id": identifier(),
+                           "configuration_digest": config["digest"], "plan_digest": plan["digest"],
+                           "deadline_ms": int(time.time() * 1000) + 1000 * config["limits"]["attempt_seconds"]}
+            reservation["digest"] = digest(reservation)
+            db.execute("INSERT INTO settings VALUES (?,?)", (name, canonical_bytes(reservation).decode()))
+    if previous is not None:
+        return existing(previous)
+
+    def admit(current, current_plan):
+        if (current["digest"] != config["digest"] or _configuration(store, provider)["digest"] != config["digest"]
+                or current_plan["digest"] != plan["digest"]):
+            _fail("provider_operation_mismatch", "The configured route or frozen task changed before launch.")
+
+    return run(store, provider, request=request, output=output, _run_id=reservation["run_id"],
+               _deadline_ms=reservation["deadline_ms"], _admit=admit)

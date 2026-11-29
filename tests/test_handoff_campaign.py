@@ -401,6 +401,6 @@ class CampaignTests(unittest.TestCase):
                 self.assertIn({'code': 'artifact_unavailable', 'artifact_digest': ref['sha256']}, json.loads(output.getvalue())['issues'])
 
     def test_help_never_loads_contracts_or_dispatches(self):
-        with patch.object(campaign, '_models', side_effect=AssertionError('contracts')), redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as exit:
+        with patch('taskalong.handoff_preparation._models', side_effect=AssertionError('contracts')), redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as exit:
             campaign.main(['--help'])
         self.assertEqual(exit.exception.code, 0)

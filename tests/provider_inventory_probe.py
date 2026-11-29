@@ -55,5 +55,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--installed", action="store_true")
     result = observe(parser.parse_args().installed)
-    print(json.dumps(result, sort_keys=True))
+    print(json.dumps({"version": 1, "status": "passed" if all(result.values()) else "failed",
+                      "observed": result, "effects": []}, sort_keys=True))
     raise SystemExit(0 if all(result.values()) else 1)

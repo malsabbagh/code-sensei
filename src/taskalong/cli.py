@@ -35,6 +35,7 @@ def parser():
     p = command("provider-result-recovery-plan"); p.add_argument("provider", nargs="?", default="muse"); p.add_argument("--run-id", required=True)
     p = command("provider-result-recover"); p.add_argument("provider", nargs="?", default="muse"); p.add_argument("--run-id", required=True); p.add_argument("--key", required=True); p.add_argument("--plan-digest", required=True); p.add_argument("--output", required=True)
     p = command("run"); p.add_argument("--provider", default="muse"); p.add_argument("--output")
+    p.add_argument("--key", help="Reserve a stable handle for a configured Codex, Claude Code or Antigravity request")
     task = p.add_mutually_exclusive_group(required=True); task.add_argument("--bundle"); task.add_argument("--request")
     p = command("register-repository"); p.add_argument("path"); p.add_argument("--workspace-root")
     p = command("register-profile"); p.add_argument("--profile", required=True)
@@ -72,6 +73,27 @@ def parser():
     p = command("handoff-proof"); p.add_argument("run_id")
     p.add_argument("--spec-digest", required=True)
     p.add_argument("--artifact-sha256")
+    p = command("candidate-receipt")
+    p.add_argument("--repository", required=True)
+    p.add_argument("--candidate", required=True)
+    p.add_argument("--run-id")
+    p.add_argument("--local-review-digest")
+    p = command("handoff-run")
+    p.add_argument("--phase", choices=("producer", "consumer"), required=True)
+    p.add_argument("--key", required=True)
+    p.add_argument("--artifact-sha256")
+    p.add_argument("--manifest", required=True)
+    p.add_argument("--campaign-sha256", required=True)
+    p.add_argument("--trust-policy", required=True)
+    p.add_argument("--evidence-root")
+    p.add_argument("--allow-destination", dest="destinations", action="append", required=True)
+    for role in ("producer", "consumer"):
+        p.add_argument("--" + role, required=True)
+        p.add_argument("--" + role + "-context", required=True)
+    p.add_argument("--source", required=True, help="Reviewed TaskAlong build source checkout")
+    p.add_argument("--dist", required=True, help="Directory with the exact wheel and sdist")
+    p = command("handoff-status")
+    p.add_argument("--campaign-id", required=True)
     p = command("handoff-rehearse"); p.add_argument("run_id")
     p.add_argument("--phase", choices=("producer", "consumer"), required=True)
     p.add_argument("--spec-digest", required=True)
@@ -156,7 +178,8 @@ def main(argv=None):
             elif cmd == "provider-result-recover": result = service.recover_provider_result(args.provider, run_id=args.run_id, key=args.key, plan_digest=args.plan_digest, output=args.output)
             elif cmd in {"run", "supervised-pilot-run"}:
                 result = service.run_provider(getattr(args, "provider", "muse"), bundle=getattr(args, "bundle", None),
-                    request=load_json(args.request) if getattr(args, "request", None) else None, output=args.output)
+                    request=load_json(args.request) if getattr(args, "request", None) else None, output=args.output,
+                    operation_key=getattr(args, "key", None))
             elif cmd == "register-repository": result = service.register_repository(args.path, args.workspace_root)
             elif cmd == "register-profile": result = service.register_profile(load_json(args.profile))
             elif cmd == "configure-muse-driver": result = service.configure_muse_driver(load_json(args.config))
@@ -196,6 +219,14 @@ def main(argv=None):
                                                   authority_id=args.authority_id, artifact_sha256=args.artifact_sha256,
                                                   **mutation)
             elif cmd == "result": result = service.result(args.run_id)
+            elif cmd == "candidate-receipt":
+                result = service.candidate_receipt(repository=args.repository, candidate=load_json(args.candidate),
+                                                   run_id=args.run_id, local_review_digest=args.local_review_digest)
+            elif cmd == "handoff-run":
+                result = service.configured_handoff(**{k: v for k, v in vars(args).items()
+                                                       if k not in {"command", "json", "state_dir"}})
+            elif cmd == "handoff-status":
+                result = service.configured_handoff_status(args.campaign_id)
             elif cmd == "capabilities": result = service.capabilities(args.run_id, mode=args.mode)
             elif cmd == "publish-intent": result = service.publish_intent(args.run_id)
             elif cmd == "publish": result = service.publish(args.run_id, intent_digest=args.intent_digest, **mutation)
@@ -223,7 +254,7 @@ def main(argv=None):
                 print(requirement["code"] + ": " + requirement.get("requirement", requirement.get("limitation", "")))
         else: print(f"{cmd}: {result.get('state', 'completed')}" + (f" ({result['run_id']})" if "run_id" in result else ""))
         if cmd in {"run", "supervised-pilot-run", "start", "advance", "retry", "resume", "cancel", "reconcile",
-                   "verify", "publish", "handoff-rehearse"}:
+                   "verify", "publish", "handoff-rehearse", "candidate-receipt", "handoff-run"}:
             if result.get("state") == "cancel_pending": return 6
             if result.get("state") == "blocked":
                 return 5 if any(b.get("effect_outcome") == "uncertain" for b in result.get("blockers", [])) else 3
