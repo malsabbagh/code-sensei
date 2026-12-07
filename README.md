@@ -57,6 +57,9 @@ The assessment confers no dispatch authority. Fixture, installed, and
 actual-provider evidence are tracked in the [qualification guide](docs/qualification.md).
 Actual two-harness handoff and the bug-to-reviewed-PR trial remain in
 [issue #12](https://github.com/malsabbagh/taskalong/issues/12).
+The [handoff guide](docs/handoff-campaign.md) includes the opt-in configured
+phase commands, their host and route limits, and the installed candidate
+receipt that Manager can retain after a manually reviewed proposal.
 
 ## Run a configured Muse provider
 

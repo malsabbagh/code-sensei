@@ -70,12 +70,17 @@ class RunService:
         from .muse_experimental import budget
         return budget(self._store, request=request)
 
-    def run_provider(self, provider="muse", *, bundle=None, request=None, output=None):
+    def run_provider(self, provider="muse", *, bundle=None, request=None, output=None, operation_key=None):
         if provider != "muse":
             if bundle is not None or request is None:
                 raise TaskAlongError("provider_task_invalid", "Use a scoped repository request for this provider.", exit_code=3)
+            if operation_key is not None:
+                from .local_provider_runtime import run_once
+                return run_once(self._store, provider, request=request, output=output, key=operation_key)
             from .local_provider_runtime import run
             return run(self._store, provider, request=request, output=output)
+        if operation_key is not None:
+            raise TaskAlongError("provider_keyed_run_unsupported", "Muse retains its separate one-use run history.", exit_code=3)
         from .muse_experimental import run
         return run(self._store, bundle=bundle, request=request, output=output)
 
@@ -338,6 +343,19 @@ class RunService:
         return self.advance(run_id, expected_step_id=spec["steps"][1]["step_id"], predecessor_digest=predecessor,
                             operation_key=operation_key, expected_revision=expected_revision, authority_id=authority_id,
                             expected_artifact_sha256=artifact_sha256)
+
+    def configured_handoff(self, **selection):
+        from .configured_handoff import execute
+        return execute(self._store, **selection)
+
+    def configured_handoff_status(self, campaign_id):
+        from .configured_handoff import status
+        return status(self._store, campaign_id)
+
+    def candidate_receipt(self, *, repository, candidate, run_id=None, local_review_digest=None):
+        from .candidate_receipt import receipt
+        return receipt(self._store, repository=repository, candidate=candidate, run_id=run_id,
+                       local_review_digest=local_review_digest)
 
     def handoff_proof(self, run_id, *, spec_digest, artifact_sha256=None):
         """Read back a stopped handoff with the expected task and artifact identities."""

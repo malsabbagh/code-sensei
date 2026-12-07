@@ -7,14 +7,19 @@ import importlib.util
 from importlib import resources
 import io
 import json
+import os
 from pathlib import Path
 import socket
 import subprocess
+import sys
 import tempfile
 import unittest
+import zipfile
 from contextlib import redirect_stdout
 from unittest.mock import patch
 
+import taskalong
+from taskalong.errors import TaskAlongError
 from taskalong.qualification import TrustPolicy
 from taskalong.validation import canonical_bytes, seal_versioned
 from test_contracts import example_spec
@@ -176,6 +181,23 @@ class CampaignTests(unittest.TestCase):
                 del blobs[original['sha256']]
                 blobs[replacement['sha256']] = raw
                 self.assertIn('fixture_invalid', self.codes(self.report(document, blobs=blobs)))
+
+    def test_screened_fixture_reports_only_its_digest_not_its_content(self):
+        # "password" is a reserved document key; this value is only a synthetic fixture.
+        raw = canonical_bytes({'files': {'password': 'synthetic fixture text'}})
+        original = self.manifest['fixture']
+        replacement = reference(raw) | {'path': original['path']}
+        self.manifest['artifacts'][self.manifest['artifacts'].index(original)] = replacement
+        self.manifest['fixture'] = replacement
+        for route in self.manifest['routes']:
+            route['context']['test_inputs_digest'] = replacement['sha256']
+        del self.blobs[original['sha256']]
+        self.blobs[replacement['sha256']] = raw
+        report = self.report()
+        self.assertIn({'code': 'fixture_sensitive', 'artifact_digest': replacement['sha256']}, report['issues'])
+        self.assertNotIn('fixture_invalid', self.codes(report))
+        self.assertNotIn('synthetic fixture text', json.dumps(report))
+        self.assertFalse(report['execution_admitted'])
 
     def test_hash_matching_handoff_bytes_still_need_valid_text(self):
         for raw, valid in ((b'\xff', False), (b'note\x00', False), ('Public note — done.\n'.encode(), True)):
@@ -401,6 +423,90 @@ class CampaignTests(unittest.TestCase):
                 self.assertIn({'code': 'artifact_unavailable', 'artifact_digest': ref['sha256']}, json.loads(output.getvalue())['issues'])
 
     def test_help_never_loads_contracts_or_dispatches(self):
-        with patch.object(campaign, '_models', side_effect=AssertionError('contracts')), redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as exit:
-            campaign.main(['--help'])
-        self.assertEqual(exit.exception.code, 0)
+        # Exercise the public wrapper in a fresh interpreter: neither an alias
+        # nor an earlier import in this test process can disguise eager imports.
+        probe = """
+import runpy, sys
+def no_effects(event, args):
+    if event in {'subprocess.Popen', 'socket.connect', 'os.system'}:
+        raise AssertionError(event)
+sys.addaudithook(no_effects)
+sys.path.insert(0, sys.argv[1])
+sys.argv = sys.argv[2:]
+try:
+    runpy.run_path(sys.argv[0], run_name='__main__')
+except SystemExit as exc:
+    if exc.code != 0: raise
+else:
+    raise AssertionError('help did not exit')
+blocked = {'taskalong.artifact_handoff', 'taskalong.bindings', 'taskalong.qualification',
+           'taskalong.contracts', 'taskalong.validation', 'taskalong.local_provider_runtime'}
+assert not blocked.intersection(sys.modules), sorted(blocked.intersection(sys.modules))
+"""
+        result = subprocess.run([sys.executable, '-I', '-B', '-S', '-c', probe,
+                                 str(Path(taskalong.__file__).resolve().parents[1]), SPEC.origin, '--help'],
+                                capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('--dry-run', result.stdout)
+
+
+class AdmissionInputTests(unittest.TestCase):
+    def test_missing_manifest_has_a_campaign_input_refusal(self):
+        from taskalong.handoff_admission import mode_evidence
+        with tempfile.TemporaryDirectory() as directory, self.assertRaises(TaskAlongError) as caught:
+            root = Path(directory)
+            mode_evidence({'manifest': root / 'missing.json', 'trust_policy': root / 'policy.json',
+                           'destinations': [], 'campaign_sha256': 'a' * 64})
+        self.assertEqual((caught.exception.code, caught.exception.exit_code), ('campaign_input_unavailable', 3))
+        self.assertNotIn('missing.json', str(caught.exception))
+
+    @unittest.skipUnless(os.name == 'posix', 'descriptor-relative fixture reads require POSIX')
+    def test_working_fixture_missing_or_changed_is_a_repository_mismatch(self):
+        from taskalong import handoff_admission as admission
+        commit = 'a' * 40
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for content in (None, 'old\n', 'new\n'):
+                if content is not None:
+                    (root / 'note').write_text(content, encoding='utf-8')
+                with self.subTest(content=content), patch.object(admission, 'git', side_effect=[commit, b'note\0', b'']):
+                    if content == 'new\n':
+                        admission._check_fixture(root, commit, {'note': 'new\n'})
+                    else:
+                        with self.assertRaises(TaskAlongError) as caught:
+                            admission._check_fixture(root, commit, {'note': 'new\n'})
+                        self.assertEqual((caught.exception.code, caught.exception.exit_code),
+                                         ('campaign_fixture_repository_mismatch', 3))
+
+    @unittest.skipUnless(os.name == 'posix', 'descriptor-relative installed-wheel checks require POSIX')
+    def test_pinned_package_accepts_verbatim_bytes_and_classifies_unreadable_installed_files(self):
+        from taskalong import handoff_admission as admission
+        content, commit = b'# public fixture\n', 'b' * 40
+        lock = b''.join(name + b'==1.0\n' for name in
+                        (b'jsonschema', b'jsonschema-specifications', b'referencing', b'attrs', b'rpds-py', b'typing-extensions'))
+        oid = hashlib.sha1(b'blob ' + str(len(content)).encode() + b'\0' + content).hexdigest().encode()
+        tree = b'100644 blob ' + oid + b'\tsrc/taskalong/note.py\0'
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            package = root / 'site-packages' / 'taskalong'
+            package.mkdir(parents=True)
+            dist = root / 'dist'
+            dist.mkdir()
+            wheel = dist / 'fixture.whl'
+            with zipfile.ZipFile(wheel, 'w', compression=zipfile.ZIP_DEFLATED) as archive:
+                archive.writestr('taskalong/note.py', content)
+            (dist / 'fixture.tar.gz').write_bytes(b'fixture sdist')
+            expected = {'commit': commit, 'wheel_sha256': hashlib.sha256(wheel.read_bytes()).hexdigest(),
+                        'dependency_lock_sha256': hashlib.sha256(lock).hexdigest(),
+                        'sdist_sha256': hashlib.sha256(b'fixture sdist').hexdigest()}
+            for installed in (content, content + b'# local edit\n'):
+                (package / 'note.py').write_bytes(installed)
+                with self.subTest(matches=installed == content), patch.object(admission, '__file__', str(package / 'note.py')), \
+                        patch.object(admission.metadata, 'version', return_value='1.0'), \
+                        patch.object(admission, 'git', side_effect=[commit, lock, tree]):
+                    if installed == content:
+                        admission.installed_build(root, dist, expected)
+                    else:
+                        with self.assertRaises(TaskAlongError) as caught:
+                            admission.installed_build(root, dist, expected)
+                        self.assertEqual((caught.exception.code, caught.exception.exit_code), ('campaign_build_mismatch', 3))

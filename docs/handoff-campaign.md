@@ -3,7 +3,8 @@
 `tools/qualify_handoff.py` validates a bounded manifest and its local evidence
 snapshots. It is preparation only: it cannot start a campaign, reserve a provider
 submission, run task checks, open a Store, register trust or change durable state.
-The installed `taskalong` command supports the registered fixture rehearsal below.
+The installed `taskalong` command supports the registered fixture rehearsal below
+and a separate, opt-in configured-provider handoff.
 Issue #12 still requires a qualified actual campaign and separate E1 evidence.
 
 The [public example](examples/handoff-campaign/campaign.json) is generated from
@@ -143,3 +144,141 @@ Incomplete runs, unsettled effects and mismatched identities are rejected.
 The report verifies retained synthetic handoff evidence. A production campaign
 still requires actual two-harness execution, runtime/source authentication,
 containment and settlement evidence.
+
+## Hand off a generated fixture between configured coding harnesses
+
+`taskalong handoff-run` calls the existing configured provider owner once per
+explicit phase. It reads the same preparation manifest and M9 evidence as the
+dry-run. For generated output, set `handoff_artifact` to null. If the manifest
+pins expected bytes, the runtime also checks that pin against the native proposal.
+Each step selects one literal writable file. The producer returns the note through
+its file-replacement proposal. The consumer receives its exact UTF-8 content and
+SHA-256 in a fresh task packet. Both stages leave patches for manual inspection.
+
+The table records the implemented admission boundary. Actual-provider qualification
+has not been established for any cell. The first row describes what the
+controller permits, not a verified end-to-end handoff. A live attempt requires
+independently trusted observations on the selected host and an existing
+allowance for this exact campaign.
+
+| Host and selection | Configured handoff disposition |
+| --- | --- |
+| Linux, Claude Code with its configured Anthropic account producing, Codex profile /5 with its native ChatGPT route consuming | Conditional start with current M9 start, observe, cancel and result evidence for **both** subjects. A completed Codex turn may report a session and usage. Its current dialect omits the model, so its terminal receipt holds qualification at `campaign_observed_model_unverified`. |
+| Linux, Codex producing | Refused before submission because the producer dialect lacks an observed model. |
+| macOS, both directions | The configured foreground owner leaves full descendant cessation unknown. Campaign launch is unsupported. Existing experimental proposal commands keep their configured behavior. |
+| Linux, Claude/Ollama, Codex/proxy, Antigravity, Cursor or Muse | Unsupported by this handoff adapter. Two model profiles on one harness also refuse. |
+| Windows and other hosts | Unsupported configured handoff host. |
+| Native resume, cross-harness session transfer, hard token or cost caps | Unsupported. Native usage, internal retries and remote settlement retain their observed or unknown values. |
+
+An operator selects the two installed harnesses, their existing private trust
+policy and current context observations, and the exact previously reviewed
+canonical campaign SHA-256. Supply the registered generated repository in the
+manifest. Its tracked files and selected input bytes must match the fixture
+and it must contain no non-ignored untracked files. Use a clean, dedicated
+fixture checkout rather than deleting local development files. Use absolute canonical paths. `--source` identifies the TaskAlong build
+checkout at the declared commit. `--dist` contains its wheel and normalized
+sdist. Admission compares the pinned lock and artifacts, installed package bytes,
+Git source blobs and locked runtime dependency versions. Use the reviewed wheel in
+a user-owned virtual environment: its installed package in `site-packages` must
+contain exactly the tracked `src/taskalong` payload (no generated modules).
+Editable and system-package layouts are not qualified by this check.
+
+For this adapter the installation IDs for the drivers are `claude-local` and
+`codex-local` in `adapter_id`. The driver version is the TaskAlong package
+version. The backend ID is `linux-child-subreaper`. The runtime-closure digest
+covers the configured adapter's `runtime_closure` object. The host digest covers
+the OS, architecture, kernel release, host name, operator UID, Python version
+string and interpreter fingerprint as serialized by `handoff_admission.host_identity`.
+The effective-context digest binds the configuration digest, the existing native
+root binding and SHA-256 of the separately selected private context observation.
+The observations must come from the existing qualified host/operator process.
+Hashing a file records its identity. The separate M9 receipts and approvals
+provide its trust and freshness. Keep those files and the policy outside worker
+write authority. At the native release gate, TaskAlong checks validity at the
+current time and requires the policy and operator-input digests to match the
+phase reservation.
+
+With the reviewed inputs and existing authority in place, run each phase in a
+POSIX shell.
+
+```sh
+handoff_phase() {
+  taskalong --state-dir "$STATE" handoff-run \
+    --manifest "$MANIFEST" --campaign-sha256 "$CAMPAIGN_SHA256" \
+    --producer claude-code --consumer codex --source "$SOURCE" --dist "$DIST" \
+    --trust-policy "$POLICY" --producer-context "$PRODUCER_CONTEXT" \
+    --consumer-context "$CONSUMER_CONTEXT" --evidence-root "$EVIDENCE" \
+    --allow-destination "$CLAUDE_DESTINATION" --allow-destination "$CODEX_DESTINATION" \
+    --json "$@"
+}
+handoff_phase --phase producer --key plan
+taskalong --state-dir "$STATE" handoff-status --campaign-id "$CAMPAIGN_ID" --json
+handoff_phase --phase consumer --key edit --artifact-sha256 "$PRODUCER_ARTIFACT_SHA256"
+```
+
+Take the consumer pin from the producer's checkpoint. The controller reserves
+the operation key and native run ID together before launch. On interruption,
+repeat the same phase with the original key and inputs. It reads the reserved
+native run and can finish storing its terminal checkpoint. An outstanding
+intent with no provable outcome stays held. Another key cannot replay the
+phase. The campaign shares the original wall deadline and a maximum of two
+controller submissions. The receipt records the native session digest, requested
+and reported routing/model information, Linux lifetime evidence and native
+usage separately. A mismatched pin or changed artifact refuses before the
+consumer is claimed. A consumer with an unverified reported model retains its
+terminal evidence as a hold, not a successful checkpoint. Replaying the
+original key returns that hold without resubmission. Its status receipt has
+`state: blocked`; a hold with uncertain effects exits 5.
+`handoff-status` can read retained handles after trust expires. For a checkpoint
+it also reopens the manifest, artifact, native event and staged proposal before
+reporting the recorded result.
+
+## Bind an ordinary bug fix to a shared candidate
+
+Use the existing `prepare-provider-task` and `provider-budget` commands for
+one authorized source-bound bug request. Preserve the failing protected regression
+before running the worker. An E1 trial requires existing exact-route
+qualification for start, observe, local cancel and result, along with authority
+for the selected nonsecret source and budget. Keep that independent evidence
+with the trial. Supply a stable operation key to record the native handle before
+dispatch.
+
+```sh
+taskalong --state-dir "$STATE" run --provider "$PROVIDER" --request "$REQUEST" --key implement-bug --json
+```
+
+After an interruption, repeat the original request and key to read the retained
+handle. A completed proposal is revalidated against its original bytes even
+after the source checkout advances. A reservation with an unknown outcome stays
+held. A conflicting request refuses. Inspect the staged patch, apply
+it manually in a disposable worktree, run the same regression, and freeze the
+resulting clean commit. Have QASensei produce its shared `sensei.candidate/1.0`
+manifest. For the shared configured owner (Codex, Claude Code or Antigravity),
+TaskAlong can bind the candidate to its retained proposal.
+
+```sh
+taskalong --state-dir "$STATE" candidate-receipt --repository "$CANDIDATE_WORKTREE" \
+  --candidate "$SHARED_CANDIDATE" --run-id "$NATIVE_RUN_ID" --json
+```
+
+The command checks the native repository identity, Git base, HEAD, tree, binary diff and physical tracked
+bytes, then verifies the complete changed file set, modes and postimages against
+the revalidated native proposal. The fixture and environment hashes are carried
+from the shared manifest. The TaskAlong store retains the exact receipt and
+native event under their returned blob references. Manager can retain those
+originals and the shared candidate. Keep private receipt bytes local.
+
+For a separately retained 2.8 local ReviewSensei observation, supply
+`--local-review-digest SHA` together with its `--run-id`. TaskAlong checks the exact subject, opens the
+stored reviewer profile, schemas and original captures and reproduces the
+assessment. Local observations, installation qualification and later GitHub App
+approval have separate fields. A local receipt cannot issue a GitHub review or
+approve the candidate. This command makes no publication or reviewer call.
+
+Omitting `--run-id` lets Manager record a locally authored reference candidate
+truthfully. TaskAlong verifies the frozen Git bytes, returns
+`implementation_run_not_observed` and exits 3. An incompatible native format
+refuses. Muse retains its own proposal history. The repo-owned
+`tests/provider_inventory_probe.py` is the ordinary provider-listing regression.
+Running it with `--installed` checks the console script in the current Python
+environment. It emits the native QA observation protocol on both RED and GREEN.

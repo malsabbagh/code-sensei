@@ -81,11 +81,12 @@ def _present(root, name):
         with_directory.close()
 
 
-def _read_run(store, run_id):
+def _read_run(store, run_id, *, required_format=None):
     if not _text(run_id):
         _fail()
     record = store.setting("provider-run:" + run_id)
-    if record is None:
+    if record is None or required_format is not None and (
+            type(record) is not dict or record.get("format") != required_format):
         return None
     if (type(record) is not dict or record.get("run_id") != run_id
             or record.get("format") not in {"configured-provider-run/1", "local-provider-run/1", "local-provider-run/2"}
@@ -178,10 +179,18 @@ def _observe(record, root, control):
 
 
 @_safe
+def _observed_run(store, run_id, *, required_format=None):
+    """Keep the exact authenticated owner event and its observation together."""
+    selected = _read_run(store, run_id, required_format=required_format)
+    if selected is not None:
+        record, root, control = selected
+        return record, root, _observe(record, root, control)
+
+
 def inspect_run(store, run_id) -> dict | None:
     """Read authenticated owner evidence without exporting private source paths."""
-    selected = _read_run(store, run_id)
-    return None if selected is None else _observe(*selected)
+    observed = _observed_run(store, run_id)
+    return None if observed is None else observed[2]
 
 
 def _operation(store, run_id, operation_key, expected_revision, action):

@@ -57,7 +57,8 @@ def _env(overrides: dict[str, str] | None = None) -> dict[str, str]:
     return result
 
 
-def _git(path: str | Path, *args: str, data: bytes | None = None, env: dict[str, str] | None = None, check: bool = True) -> subprocess.CompletedProcess[bytes]:
+def _git(path: str | Path, *args: str, data: bytes | None = None, env: dict[str, str] | None = None,
+         check: bool = True, failure_code: str = "git_operation_failed") -> subprocess.CompletedProcess[bytes]:
     command = ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-C", str(path), *args]
     try:
         result = subprocess.run(command, input=data, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=_env(env), timeout=30, check=False)
@@ -66,13 +67,13 @@ def _git(path: str | Path, *args: str, data: bytes | None = None, env: dict[str,
     if len(result.stdout) > 32 * 1024 * 1024 or len(result.stderr) > 1024 * 1024:
         _fail("git_output_limit", "The repository exceeds the supported Git output bound.")
     if check and result.returncode:
-        _fail("git_operation_failed", "The bounded Git operation failed; preserve the workspace for inspection.")
+        _fail(failure_code, "The bounded Git operation failed; preserve the workspace for inspection.")
     return result
 
 
-def git(path: str | Path, *args: str, binary: bool = False) -> str | bytes:
-    """Core-only bounded Git observation with the same hook/argv discipline."""
-    result = _git(path, *args)
+def git(path: str | Path, *args: str, binary: bool = False, failure_code: str = "git_operation_failed") -> str | bytes:
+    """Use failure_code for a Git refusal. Process and output limits retain their own errors."""
+    result = _git(path, *args, failure_code=failure_code)
     return result.stdout if binary else _text(result)
 
 
@@ -81,6 +82,13 @@ def _text(result: subprocess.CompletedProcess[bytes]) -> str:
         return result.stdout.decode("utf-8", "strict").strip()
     except UnicodeError:
         _fail("unsupported_git_path", "Git output must contain bounded UTF-8 paths.")
+
+
+def decode_git_path(name: bytes) -> str:
+    try:
+        return name.decode("utf-8")
+    except UnicodeDecodeError:
+        _fail("unsupported_git_path", "Git paths must be UTF-8.")
 
 
 def _oid(value: str) -> str:
@@ -212,10 +220,7 @@ def _tree(path: Path, commit: str) -> dict[str, tuple[str, str]]:
         if not sep:
             _fail("unsupported_git_tree", "The Git tree entry cannot be interpreted safely.")
         mode, object_type, oid = metadata.decode("ascii").split(" ")
-        try:
-            relative = name.decode("utf-8", "strict")
-        except UnicodeError:
-            _fail("unsupported_git_path", "Git paths must be UTF-8.")
+        relative = decode_git_path(name)
         if any(ord(char) < 32 or ord(char) == 127 for char in relative):
             _fail("unsupported_git_path", "Control characters in Git paths are unsupported.")
         if object_type != "blob" or mode not in {"100644", "100755"}:

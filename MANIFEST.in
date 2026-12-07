@@ -16,6 +16,11 @@ include src/taskalong/__init__.py
 include src/taskalong/__main__.py
 include src/taskalong/_linux_lifetime.py
 include src/taskalong/_supervisor.py
+include src/taskalong/candidate_receipt.py
+include src/taskalong/configured_handoff.py
+include src/taskalong/handoff_admission.py
+include src/taskalong/handoff_preparation.py
+include src/taskalong/provider_evidence.py
 include src/taskalong/api.py
 include src/taskalong/cli.py
 include src/taskalong/contracts.py
@@ -222,6 +227,8 @@ include tests/test_runtime_qualification.py
 include tests/fixtures/runtime_canary.py
 include tools/qualify_runtime.py
 include tools/qualify_handoff.py
+include tests/test_candidate_receipt.py
+include tests/test_configured_handoff.py
 include tests/test_handoff_campaign.py
 include tests/fixtures/runtime-prior-contracts.json
 include docs/adr/0009-runtime-experiment-evidence.md
@@ -290,6 +297,7 @@ include tests/fixtures/ordered_binding.json
 include tests/fixtures/ordered_codex.py
 include tests/fixtures/pre-ordered-resources.json
 include tests/ordered_cli_probe.py
+include tests/provider_inventory_probe.py
 include tests/ordered_fault_barriers.py
 include tests/test_ordered_cli.py
 include tests/test_ordered_tasks.py

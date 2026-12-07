@@ -79,7 +79,10 @@ def _repository(repository):
         _fail("provider_task_repository_invalid", "This task-plan version supports SHA-1 repositories.")
     common = _no_symlinks(Path(git(root, "rev-parse", "--path-format=absolute", "--git-common-dir")))
     head = git(root, "rev-parse", "--verify", "HEAD^{commit}")
-    result = _git(root, "diff-index", "--quiet", "--no-ext-diff", "--no-textconv",
+    # Use `git diff --quiet` instead of plumbing `diff-index` so stat-dirty entries
+    # (for example permission chmods that only change ctime) are re-checked against
+    # tracked blob content/mode without mutating `.git/index`.
+    result = _git(root, "diff", "--quiet", "--no-ext-diff", "--no-textconv",
                   "--ignore-submodules=all", head, "--", check=False)
     if result.returncode != 0:
         _fail("provider_task_repository_dirty", "Tracked changes must be reconciled before planning; no reset is performed.")
