@@ -156,8 +156,10 @@ its file-replacement proposal. The consumer receives its exact UTF-8 content and
 SHA-256 in a fresh task packet. Both stages leave patches for manual inspection.
 
 The table records the implemented admission boundary. Actual-provider qualification
-for these cells still requires independently trusted observations on the selected
-host and an existing allowance for this exact campaign.
+has not been established for any cell. The first row describes what the
+controller permits, not a verified end-to-end handoff. A live attempt requires
+independently trusted observations on the selected host and an existing
+allowance for this exact campaign.
 
 | Host and selection | Configured handoff disposition |
 | --- | --- |
@@ -171,11 +173,15 @@ host and an existing allowance for this exact campaign.
 An operator selects the two installed harnesses, their existing private trust
 policy and current context observations, and the exact previously reviewed
 canonical campaign SHA-256. Supply the registered generated repository in the
-manifest. Its clean tracked file set and selected input bytes must match the
-fixture. Use absolute canonical paths. `--source` identifies the TaskAlong build
+manifest. Its tracked files and selected input bytes must match the fixture
+and it must contain no non-ignored untracked files. Use a clean, dedicated
+fixture checkout rather than deleting local development files. Use absolute canonical paths. `--source` identifies the TaskAlong build
 checkout at the declared commit. `--dist` contains its wheel and normalized
 sdist. Admission compares the pinned lock and artifacts, installed package bytes,
-Git source blobs and locked runtime dependency versions.
+Git source blobs and locked runtime dependency versions. Use the reviewed wheel in
+a user-owned virtual environment: its installed package in `site-packages` must
+contain exactly the tracked `src/taskalong` payload (no generated modules).
+Editable and system-package layouts are not qualified by this check.
 
 For this adapter the installation IDs for the drivers are `claude-local` and
 `codex-local` in `adapter_id`. The driver version is the TaskAlong package
@@ -219,7 +225,10 @@ phase. The campaign shares the original wall deadline and a maximum of two
 controller submissions. The receipt records the native session digest, requested
 and reported routing/model information, Linux lifetime evidence and native
 usage separately. A mismatched pin or changed artifact refuses before the
-consumer is claimed. A held outcome with uncertain effects exits 5.
+consumer is claimed. A consumer with an unverified reported model retains its
+terminal evidence as a hold, not a successful checkpoint. Replaying the
+original key returns that hold without resubmission. Its status receipt has
+`state: blocked`; a hold with uncertain effects exits 5.
 `handoff-status` can read retained handles after trust expires. For a checkpoint
 it also reopens the manifest, artifact, native event and staged proposal before
 reporting the recorded result.
@@ -260,7 +269,7 @@ native event under their returned blob references. Manager can retain those
 originals and the shared candidate. Keep private receipt bytes local.
 
 For a separately retained 2.8 local ReviewSensei observation, supply
-`--local-review-digest SHA`. TaskAlong checks the exact subject, opens the
+`--local-review-digest SHA` together with its `--run-id`. TaskAlong checks the exact subject, opens the
 stored reviewer profile, schemas and original captures and reproduces the
 assessment. Local observations, installation qualification and later GitHub App
 approval have separate fields. A local receipt cannot issue a GitHub review or

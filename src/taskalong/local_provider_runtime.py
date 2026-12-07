@@ -205,7 +205,7 @@ def _event(store, record, root, state, **values):
     # observable orphan, which controls refuse instead of replaying its effect.
     with store.transaction() as db:
         previous = store.setting("provider-run:" + value["run_id"])
-        if previous is not None and previous != record:
+        if previous != (None if record["revision"] == 0 else record):
             _fail("provider_history_conflict", "The owner revision changed; preserve retained evidence.", uncertain=True)
         db.execute("INSERT INTO settings VALUES (?,?) ON CONFLICT(name) DO UPDATE SET document=excluded.document",
                    ("provider-run:" + value["run_id"], canonical_bytes(value).decode()))
@@ -297,14 +297,17 @@ def _execute_codex(config, prepared, *, workspace, output_dir, owner, mode, thre
 
 
 def run(store, provider, *, request, output=None, _run_id=None, _admit=None, _deadline_ms=None):
-    if _run_id is not None:
+    """Internal reserved runs supply a UUID, an idempotent gate and a UTC epoch-ms deadline together."""
+    if any(value is not None for value in (_run_id, _admit, _deadline_ms)):
         try:
             valid = str(uuid.UUID(_run_id, version=4)) == _run_id
         except (ValueError, TypeError, AttributeError):
             valid = False
         if (not valid or not callable(_admit) or type(_deadline_ms) is not int
-                or store.setting("provider-run:" + _run_id) is not None):
+                or _deadline_ms <= 0 or store.setting("provider-run:" + _run_id) is not None):
             _fail("campaign_run_binding_invalid", "A campaign requires its unused reserved native run identity.")
+        if _deadline_ms <= time.time() * 1000:
+            _fail("provider_deadline_expired", "The reserved deadline expired; no provider submission was claimed.")
     if sys.platform not in {"darwin", "linux"}:
         _fail("provider_platform_unsupported", "The configured process owner currently supports macOS and Linux.")
     config = _configuration(store, provider)

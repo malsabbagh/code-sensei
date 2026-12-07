@@ -16,10 +16,17 @@ def observe(installed):
     if installed:
         command = [str(Path(sys.executable).with_name("taskalong"))]
     else:
-        env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1] / "src")
-        command = [sys.executable, "-m", "taskalong"]
+        src = Path(__file__).resolve().parents[1] / "src"
+        env["PYTHONPATH"] = str(src)
+        command = [sys.executable, "-P", "-m", "taskalong"]
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp).resolve()
+        if not installed:
+            location = subprocess.run(
+                [sys.executable, "-P", "-c", "from importlib.util import find_spec; print(find_spec('taskalong').origin)"],
+                cwd=root, env=env, text=True, capture_output=True, check=True, timeout=15)
+            if Path(location.stdout.strip()).resolve() != src / "taskalong" / "__init__.py":
+                raise RuntimeError("The source probe did not select this checkout.")
 
         def cli(*args):
             return subprocess.run([*command, "--state-dir", str(root / "state"), *args],

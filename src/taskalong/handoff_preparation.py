@@ -195,8 +195,13 @@ def prepare(document, *, blobs, now, approved_destinations=frozenset(), trust=No
                 _require(len(content) <= 65536, 'fixture.files')
                 fixture_digests[path] = hashlib.sha256(content).hexdigest()
             sensitive(f)
-        except (CampaignError, TaskAlongError, UnicodeError):
-            issue('fixture_invalid')
+        except TaskAlongError as exc:
+            # Parsing, paths and the screening pass all raise typed errors.
+            # Only a positive content-screen match is a sensitive rejection.
+            issue('fixture_sensitive' if exc.code == 'sensitive_input' else 'fixture_invalid',
+                  artifact=value['fixture']['sha256'])
+        except (CampaignError, UnicodeError):
+            issue('fixture_invalid', artifact=value['fixture']['sha256'])
         else:
             for step in task['steps']:
                 for entry in step['inputs']:
@@ -237,7 +242,14 @@ def prepare(document, *, blobs, now, approved_destinations=frozenset(), trust=No
         if route_refs[name]['disclosure_destination_id'] not in approved_destinations:
             issue('destination_not_authorized', route=name)
         expected = {k:b[k] for k in ('installation_digest','provider_profile_digest','instruction_bundle_digest','tool_policy_digest','worker_sandbox_digest','check_binding_digest')}
-        expected.update(binding_digest=binding.digest, runtime_closure_digest=i['runtime_closure_digest'], backend_id=i['platform']['backend_id'], provider=p['provider'], model_digest=p['model']['resolved_digest'], native_resume_compatibility_digest=b['native_resume']['compatibility_digest'] if b['native_resume'] else None, **route['context'])
+        context = route['context']
+        expected.update(
+            binding_digest=binding.digest, runtime_closure_digest=i['runtime_closure_digest'],
+            backend_id=i['platform']['backend_id'], provider=p['provider'], model_digest=p['model']['resolved_digest'],
+            native_resume_compatibility_digest=b['native_resume']['compatibility_digest'] if b['native_resume'] else None,
+            artifact_digest=context['artifact_digest'], host_digest=context['host_digest'],
+            effective_context_digest=context['effective_context_digest'], test_inputs_digest=context['test_inputs_digest'],
+            session_digest=context['session_digest'], prior_invocation_digest=context['prior_invocation_digest'])
         for mode in MODES:
             receipts = [r for r in route['receipts'] if r['mode'] == mode]
             if not receipts: issue('mode_receipt_missing', route=name, mode=mode)

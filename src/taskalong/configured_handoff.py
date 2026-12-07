@@ -65,6 +65,21 @@ def _held(run_id, phase, reason, state=None):
             "automatic_retry_allowed": False}
 
 
+def _terminal(store, campaign_id, phase):
+    receipt = _get(store, _slot(campaign_id, phase + "-receipt"))
+    hold = _get(store, _slot(campaign_id, phase + "-hold"))
+    # Older consumers stored a model hold in the receipt slot. Preserve those
+    # immutable originals for replay, but never treat a hold as a checkpoint.
+    if hold is not None:
+        if receipt is not None or phase != "consumer" or hold.get("phase") != phase or hold.get("state") != "blocked":
+            refuse("campaign_history_changed", uncertain=True)
+        return hold
+    receipt_states = ("checkpointed", "blocked") if phase == "consumer" else ("checkpointed",)
+    if receipt is not None and (receipt.get("phase") != phase or receipt.get("state") not in receipt_states):
+        refuse("campaign_history_changed", uncertain=True)
+    return receipt
+
+
 def _checkpoint(store, campaign, phase, reservation, config):
     run_id = reservation["run_id"]
     native = store.setting("provider-run:" + run_id)
@@ -75,8 +90,8 @@ def _checkpoint(store, campaign, phase, reservation, config):
             if native.get("state") == "blocked" and native["controller_submissions"] == 0:
                 held["blockers"][0] = {"code": native.get("error", "campaign_native_blocked"), "effect_outcome": "not_sent"}
         return held
-    name = _slot(campaign["campaign_id"], phase + "-receipt")
-    previous = _get(store, name)
+    campaign_id = campaign["campaign_id"]
+    previous = _terminal(store, campaign_id, phase)
     if previous and phase == "producer":
         store.get_blob(previous["artifact"]["sha256"])
     record, plan, response, summary = retained_proposal(store, run_id,
@@ -110,23 +125,28 @@ def _checkpoint(store, campaign, phase, reservation, config):
             refuse("campaign_artifact_missing", uncertain=True)
         raw = text.encode("utf-8")
         pin = campaign["handoff_artifact"]
-        selector = next(i for i in campaign["task_spec"]["steps"][1]["inputs"] if i.get("kind") == "step_output")
+        selectors = [i for i in campaign["task_spec"]["steps"][1]["inputs"] if i.get("kind") == "step_output"]
+        if len(selectors) != 1:
+            refuse("campaign_selection_invalid", uncertain=True)
+        selector = selectors[0]
         if (len(raw) > min(output["max_bytes"], selector["max_bytes"], campaign["limits"]["artifact_bytes"])
                 or pin and (pin["size_bytes"] != len(raw) or pin["sha256"] != hashlib.sha256(raw).hexdigest())):
             refuse("campaign_artifact_mismatch", uncertain=True)
         receipt["artifact"] = store.put_blob(raw, media_type="text/plain")
     else:
-        predecessor = _get(store, _slot(campaign["campaign_id"], "producer-receipt"))
+        predecessor = _terminal(store, campaign_id, "producer")
         if (not predecessor or predecessor["artifact"]["sha256"] != reservation["intent"]["artifact_sha256"]
+                or not predecessor["native"].get("session_digest")
                 or summary["session_digest"] == predecessor["native"]["session_digest"]):
             refuse("campaign_fresh_session_mismatch", uncertain=True)
         receipt.update(artifact=predecessor["artifact"], producer_receipt_digest=predecessor["digest"])
         if summary["reported_model"] != expected_model:
             receipt.update(_held(run_id, phase, "campaign_observed_model_unverified", record["state"]))
     with store.transaction() as db:
-        existing = _get(store, name)
+        existing = _terminal(store, campaign_id, phase)
         if existing is None:
-            return _insert(db, name, receipt)
+            suffix = "-receipt" if receipt["state"] == "checkpointed" else "-hold"
+            return _insert(db, _slot(campaign_id, phase + suffix), receipt)
         if existing != {**receipt, "digest": digest(receipt)}:
             refuse("campaign_history_changed", uncertain=True)
         return existing
@@ -224,8 +244,13 @@ def status(store, campaign_id):
             if intent["manifest"]["sha256"] != intent["intent"]["campaign_digest"]:
                 refuse("campaign_history_changed", uncertain=True)
             store.get_blob(intent["manifest"]["sha256"])
-            receipt = _get(store, _slot(campaign_id, phase + "-receipt"))
+            receipt = _terminal(store, campaign_id, phase)
             if receipt:
+                if phase == "consumer":
+                    producer = phases.get("producer", {}).get("receipt")
+                    if (not producer or receipt.get("producer_receipt_digest") != producer["digest"]
+                            or receipt.get("artifact") != producer.get("artifact")):
+                        refuse("campaign_history_changed", uncertain=True)
                 store.get_blob(receipt["artifact"]["sha256"])
                 record, plan, _, native = retained_proposal(store, intent["run_id"],
                     native_event=receipt["native"]["native_event"])

@@ -1,5 +1,7 @@
 """Harmless controller tests. Synthetic pipe records and clocks never qualify a provider."""
 import copy
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
 import hashlib
 import json
 import multiprocessing
@@ -136,6 +138,132 @@ class ConfiguredHandoffTests(unittest.TestCase):
         self.assertIsNone(consumer["native"]["reported_model"])
         self.assertEqual(consumer["state"], "blocked")
         self.assertFalse(consumer["independently_accepted"])
+        slot = "configured-handoff:generated-campaign:consumer"
+        self.assertIsNone(self.store.setting(slot + "-receipt"))
+        self.assertEqual(self.store.setting(slot + "-hold"), consumer)
+        # A pre-split hold stays readable without rewriting it or dispatching again.
+        with self.store.transaction() as db:
+            db.execute("UPDATE settings SET name=? WHERE name=?", (slot + "-receipt", slot + "-hold"))
+        with patch.object(owner, "run", side_effect=AssertionError("duplicate dispatch")):
+            self.assertEqual(self.phase("consumer", "second", sha), consumer)
+        self.assertIsNone(self.store.setting(slot + "-hold"))
+        self.assertEqual(self.store.setting(slot + "-receipt"), consumer)
+        # Contradictory terminal slots must not get selected by read order.
+        self.store.set_setting(slot + "-hold", consumer)
+        with self.assertRaises(TaskAlongError) as conflict:
+            self.service.configured_handoff_status("generated-campaign")
+        self.assertEqual(conflict.exception.code, "campaign_history_changed")
+
+    def test_held_producer_is_not_a_predecessor_even_with_intact_artifact(self):
+        with patch.object(owner, "_process", side_effect=native):
+            producer = self.phase("producer", "producer-key")
+        slot = "configured-handoff:generated-campaign:producer-receipt"
+        held = producer | {"state": "blocked"}
+        held["digest"] = digest(held)
+        self.store.set_setting(slot, held)
+        with patch.object(owner, "run") as called, self.assertRaises(TaskAlongError) as unusable:
+            self.phase("consumer", "consumer-key", producer["artifact"]["sha256"])
+        self.assertEqual(unusable.exception.code, "campaign_history_changed")
+        called.assert_not_called()
+        self.assertEqual(self.base.claims(), 1)
+
+    def test_expiry_and_conflicting_selection_cannot_start_second_phase(self):
+        with patch.object(owner, "_process", side_effect=native):
+            producer = self.phase("producer", "first")
+        self.options["destinations"] = ["fixture-a", "other"]
+        with patch.object(owner, "run") as called, self.assertRaises(TaskAlongError) as selection:
+            self.phase("consumer", "second", producer["artifact"]["sha256"])
+        self.assertEqual(selection.exception.code, "campaign_selection_conflict")
+        self.options["destinations"] = ["fixture-a", "fixture-b"]
+        deadline = self.store.setting("configured-handoff:generated-campaign:selection")["deadline_ms"]
+        with patch.object(handoff, "time") as clock, self.assertRaises(TaskAlongError) as expired:
+            clock.time.return_value = (deadline + 1000) / 1000
+            self.phase("consumer", "second", producer["artifact"]["sha256"])
+        self.assertEqual(expired.exception.code, "campaign_deadline_expired")
+        self.assertIsNone(self.store.setting("configured-handoff:generated-campaign:consumer"))
+        self.assertEqual(self.base.claims(), 1)
+        self.assertEqual(self.service.configured_handoff_status("generated-campaign")["phases"]["producer"]["receipt"], producer)
+        called.assert_not_called()
+
+    def test_private_runtime_options_are_bound_and_expired_deadline_refuses_before_work(self):
+        from taskalong.store import identifier
+        for options, reason in [
+                ({"_admit": lambda *_: None}, "campaign_run_binding_invalid"),
+                ({"_run_id": identifier(), "_admit": lambda *_: None, "_deadline_ms": 0}, "campaign_run_binding_invalid"),
+                ({"_run_id": identifier(), "_admit": lambda *_: None, "_deadline_ms": 1}, "provider_deadline_expired")]:
+            with self.subTest(reason=reason), patch.object(owner, "prepare") as prepare, self.assertRaises(TaskAlongError) as rejected:
+                owner.run(self.store, "codex", request=self.base.request(), **options)
+            self.assertEqual(rejected.exception.code, reason)
+            prepare.assert_not_called()
+        self.assertEqual(self.base.claims(), 0)
+
+    def test_keyed_ordinary_runs_refuse_unavailable_provider_and_conflicting_inflight_output(self):
+        request = self.base.request()
+        with patch.object(owner, "run") as process, self.assertRaises(TaskAlongError) as unknown:
+            self.service.run_provider("not-configured-here", request=request, operation_key="unknown")
+        self.assertEqual(unknown.exception.code, "provider_unavailable")
+        self.assertIsNone(self.store.setting("configured-provider-operation:unknown"))
+        process.assert_not_called()
+        root = self.base.root
+        with patch.object(owner, "run", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            self.service.run_provider("codex", request=request, operation_key="ordinary", output=root / "first")
+        reserved = self.store.setting("configured-provider-operation:ordinary")
+        with patch.object(owner, "run") as process, self.assertRaises(TaskAlongError) as conflict:
+            self.service.run_provider("codex", request=request, operation_key="ordinary", output=root / "second")
+        self.assertEqual(conflict.exception.code, "operation_key_conflict")
+        process.assert_not_called()
+        self.assertEqual(self.store.setting("configured-provider-operation:ordinary"), reserved)
+        self.assertEqual(self.base.claims(), 0)
+
+    def test_event_requires_exact_predecessor_including_initial_registration(self):
+        # No native process is involved; these are two competing local histories.
+        identity = "history-fixture"
+        initial = {"run_id": identity, "revision": 0}
+        first = self.base.root / "event-a"
+        second = self.base.root / "event-b"
+        first.mkdir(mode=0o700)
+        second.mkdir(mode=0o700)
+        before = owner._event(self.store, initial, first, "preflight")
+        with self.assertRaises(TaskAlongError) as duplicate:
+            owner._event(self.store, initial, second, "preflight")
+        self.assertEqual(duplicate.exception.code, "provider_history_conflict")
+        self.assertEqual(self.store.setting("provider-run:" + identity), before)
+        missing = before | {"run_id": "missing-history"}
+        with self.assertRaises(TaskAlongError) as gap:
+            owner._event(self.store, missing, second, "starting")
+        self.assertEqual(gap.exception.code, "provider_history_conflict")
+        self.assertIsNone(self.store.setting("provider-run:missing-history"))
+
+    def test_handoff_cli_routes_only_contract_fields_and_reports_refusals(self):
+        from taskalong.cli import main
+        def cli(*args):
+            stdout, stderr = StringIO(), StringIO()
+            with redirect_stdout(stdout), redirect_stderr(stderr):
+                code = main(["--state-dir", str(self.store.root), *args, "--json"])
+            return code, json.loads(stdout.getvalue())
+        path = self.base.root / "candidate.json"
+        path.write_text('{"fixture":"reference"}')
+        with patch("taskalong.api.RunService", autospec=True) as sessions:
+            service = sessions.return_value.__enter__.return_value
+            service.candidate_receipt.return_value = {"state": "blocked", "blockers": [{"effect_outcome": "not_sent"}]}
+            code, _ = cli("candidate-receipt", "--repository", str(self.base.repo), "--candidate", str(path))
+            self.assertEqual(code, 3)
+            service.candidate_receipt.assert_called_once_with(repository=str(self.base.repo), candidate={"fixture": "reference"},
+                                                             run_id=None, local_review_digest=None)
+            service.configured_handoff.return_value = {"state": "blocked", "blockers": [{"effect_outcome": "uncertain"}]}
+            flags = [arg for name, value in self.options.items() if name != "destinations"
+                     for arg in ("--" + name.replace("_", "-"), value)]
+            for dest in self.options["destinations"]:
+                flags += ["--allow-destination", dest]
+            code, _ = cli("handoff-run", "--phase", "consumer", "--key", "second", "--artifact-sha256", "1" * 64, *flags)
+            self.assertEqual(code, 5)
+            service.configured_handoff.assert_called_once_with(
+                **self.options, phase="consumer", key="second", artifact_sha256="1" * 64, evidence_root=None)
+            self.assertEqual(cli("handoff-run", "--phase", "producer")[0], 2)
+            self.assertEqual(service.configured_handoff.call_count, 1)
+            service.configured_handoff_status.return_value = {"campaign_id": "test", "phases": {}}
+            self.assertEqual(cli("handoff-status", "--campaign-id", "test")[0], 0)
+            service.configured_handoff_status.assert_called_once_with("test")
 
     def test_tampered_blob_refuses_before_consumer(self):
         with patch.object(owner, "_process", side_effect=native):

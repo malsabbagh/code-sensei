@@ -223,8 +223,12 @@ def main(argv=None):
                 result = service.candidate_receipt(repository=args.repository, candidate=load_json(args.candidate),
                                                    run_id=args.run_id, local_review_digest=args.local_review_digest)
             elif cmd == "handoff-run":
-                result = service.configured_handoff(**{k: v for k, v in vars(args).items()
-                                                       if k not in {"command", "json", "state_dir"}})
+                result = service.configured_handoff(
+                    phase=args.phase, key=args.key, artifact_sha256=args.artifact_sha256,
+                    manifest=args.manifest, campaign_sha256=args.campaign_sha256, trust_policy=args.trust_policy,
+                    evidence_root=args.evidence_root, destinations=args.destinations, producer=args.producer,
+                    consumer=args.consumer, producer_context=args.producer_context, consumer_context=args.consumer_context,
+                    source=args.source, dist=args.dist)
             elif cmd == "handoff-status":
                 result = service.configured_handoff_status(args.campaign_id)
             elif cmd == "capabilities": result = service.capabilities(args.run_id, mode=args.mode)

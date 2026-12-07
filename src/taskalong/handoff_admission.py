@@ -8,11 +8,12 @@ import platform
 import re
 import sys
 import zipfile
+import zlib
 
 from . import __version__, local_provider_runtime as owner
 from .artifact_io import read_regular
 from .errors import TaskAlongError
-from .handoff_preparation import CampaignError, prepare, read_inputs
+from .handoff_preparation import prepare, read_inputs
 from .provider_evidence import refuse
 from .store import now
 from .validation import digest, loads
@@ -23,18 +24,28 @@ def _sha(raw):
     return hashlib.sha256(raw).hexdigest()
 
 
+def _read_checked(root, relative, *, code, max_bytes, private=False):
+    """Keep the strict regular-file checks, but identify the failed prerequisite."""
+    try:
+        return read_regular(root, relative, max_bytes=max_bytes, private=private)
+    except TaskAlongError:
+        refuse(code)
+
+
 def installed_build(source, dist, expected):
-    """Bind the running installed package to the pinned distribution and Git blobs."""
+    """Bind this site's verbatim, tracked package files to the exact wheel and Git tree."""
     dist, source = Path(dist), Path(source)
     wheels, sdists = list(dist.glob("*.whl")), list(dist.glob("*.tar.gz"))
     if (len(wheels) != 1 or len(sdists) != 1
             or git(source, "rev-parse", "HEAD", failure_code="campaign_build_mismatch") != expected["commit"]):
         refuse("campaign_build_mismatch")
-    wheel = read_regular(dist, wheels[0].name, max_bytes=32 * 1048576)
+    file_limit = 32 * 1048576
+    wheel = _read_checked(dist, wheels[0].name, code="campaign_build_mismatch", max_bytes=file_limit)
     lock = git(source, "show", expected["commit"] + ":requirements-dev.lock", binary=True,
                failure_code="campaign_build_mismatch")
     if (_sha(wheel) != expected["wheel_sha256"] or _sha(lock) != expected["dependency_lock_sha256"]
-            or _sha(read_regular(dist, sdists[0].name, max_bytes=32 * 1048576)) != expected["sdist_sha256"]):
+            or _sha(_read_checked(dist, sdists[0].name, code="campaign_build_mismatch",
+                                 max_bytes=file_limit)) != expected["sdist_sha256"]):
         refuse("campaign_build_mismatch")
     # The build lock also pins the runtime dependencies of this wheel.
     for name in ("jsonschema", "jsonschema-specifications", "referencing", "attrs", "rpds-py", "typing-extensions"):
@@ -42,7 +53,7 @@ def installed_build(source, dist, expected):
         try:
             if not match or metadata.version(name) != match[1].decode("ascii"):
                 refuse("campaign_dependency_mismatch")
-        except metadata.PackageNotFoundError:
+        except (metadata.PackageNotFoundError, UnicodeDecodeError):
             refuse("campaign_dependency_mismatch")
     root = Path(__file__).resolve().parent
     if root.parent.name != "site-packages":
@@ -64,16 +75,21 @@ def installed_build(source, dist, expected):
         with zipfile.ZipFile(io.BytesIO(wheel)) as archive:
             payload = [f for f in archive.infolist() if f.filename.startswith("taskalong/")]
             if (len(payload) != len(source_oids) or {f.filename for f in payload} != source_oids.keys()
-                    or sum(f.file_size for f in payload) > 32 * 1048576):
+                    or sum(f.file_size for f in payload) > file_limit):
                 refuse("campaign_build_mismatch")
             for item in payload:
-                data = archive.read(item)
-                relative = item.filename.removeprefix("taskalong/")
-                installed = read_regular(root, relative, max_bytes=item.file_size)
-                oid = hashlib.sha1(b"blob " + str(len(data)).encode() + b"\0" + data).hexdigest()
-                if data != installed or oid != source_oids[item.filename]:
+                # Our wheel is stored or deflated. Request only the bounded
+                # declared length (+ one byte), never an unbounded decompression.
+                if item.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED) or item.flag_bits & 1:
                     refuse("campaign_build_mismatch")
-    except (zipfile.BadZipFile, OSError):
+                with archive.open(item) as stream:
+                    data = stream.read(item.file_size + 1)
+                relative = item.filename.removeprefix("taskalong/")
+                installed = _read_checked(root, relative, code="campaign_build_mismatch", max_bytes=item.file_size)
+                oid = hashlib.sha1(b"blob " + str(len(data)).encode() + b"\0" + data).hexdigest()
+                if len(data) != item.file_size or data != installed or oid != source_oids[item.filename]:
+                    refuse("campaign_build_mismatch")
+    except (zipfile.BadZipFile, OSError, EOFError, NotImplementedError, zlib.error):
         refuse("campaign_build_mismatch")
 
 
@@ -112,12 +128,13 @@ def check_route(store, route, selected, context_path, host, spec):
             or profile["service_tier"] is not None or profile["auxiliary_routes"]
             or profile["allowed_disclosure"] != "provider-only"):
         refuse("campaign_route_mismatch")
-    # Operator-selected current context evidence lives outside campaign inputs.
-    # The M9 subject binds these exact bytes, the active config and native root.
+    # Unlike distribution files, this private operator observation may describe
+    # local context. The M9 subject binds its exact bytes, config and native root.
     roots = owner._check_native_roots(store, config)
     file = Path(context_path)
     context = {"configuration_digest": config["digest"], "native_root_binding": roots,
-               "observation_sha256": _sha(read_regular(file.parent, file.name, private=True, max_bytes=1048576))}
+               "observation_sha256": _sha(_read_checked(file.parent, file.name, code="campaign_context_unavailable",
+                                                        max_bytes=1048576, private=True))}
     if route["context"]["effective_context_digest"] != digest(context):
         refuse("campaign_context_changed")
     limits = config["limits"]
@@ -133,13 +150,14 @@ def check_route(store, route, selected, context_path, host, spec):
 
 
 def mode_evidence(options):
+    """Read fresh local snapshots; no manifest or mutable evidence mapping is cached."""
     manifest = Path(options["manifest"])
     try:
         value, blobs, trust = read_inputs(manifest, evidence_root=options.get("evidence_root"),
                                           trust_policy=Path(options["trust_policy"]))
         check = prepare(value, blobs=blobs, trust=trust, now=now(),
                         approved_destinations=frozenset(options["destinations"]))
-    except (CampaignError, OSError, ValueError):
+    except (OSError, ValueError, TaskAlongError):
         refuse("campaign_input_unavailable")
     if check["campaign_digest"] != options["campaign_sha256"]:
         refuse("campaign_manifest_mismatch")
@@ -151,6 +169,20 @@ def mode_evidence(options):
                                  exit_code=3, recovery=[{"action": "inspect_campaign_preparation", **issue}])
     return value, blobs, {"as_of": check["as_of"], "trust_policy_digest": trust.digest,
                           "operator_inputs_digest": check["operator_inputs_digest"]}
+
+
+def _check_fixture(repository, commit, fixture):
+    code = "campaign_fixture_repository_mismatch"
+    if git(repository, "rev-parse", "HEAD", failure_code=code) != commit:
+        refuse(code)
+    tracked = git(repository, "ls-tree", "-rz", "--name-only", commit, binary=True,
+                  failure_code=code).split(b"\0")[:-1]
+    if (set(tracked) != {path.encode("utf-8") for path in fixture}
+            or git(repository, "ls-files", "--others", "--exclude-standard", "-z", binary=True, failure_code=code)):
+        refuse(code)
+    for path, text in fixture.items():
+        if _read_checked(repository, path, code=code, max_bytes=65536) != text.encode("utf-8"):
+            refuse(code)
 
 
 def admit(store, options):
@@ -182,15 +214,7 @@ def admit(store, options):
         refuse("campaign_budget_unsupported")
     fixture = loads(blobs[value["fixture"]["sha256"]])["files"]
     repository = store.repository(spec["repository"]["registration_id"])["path"]
-    head = git(repository, "rev-parse", "HEAD", failure_code="campaign_fixture_repository_mismatch")
-    tracked = git(repository, "ls-tree", "-rz", "--name-only", head, binary=True,
-                  failure_code="campaign_fixture_repository_mismatch").split(b"\0")[:-1]
-    if (set(tracked) != {path.encode("utf-8") for path in fixture} or head != spec["repository"]["base_commit"]
-            or git(repository, "ls-files", "--others", "--exclude-standard", "-z", binary=True)):
-        refuse("campaign_fixture_repository_mismatch")
-    for path, expected_text in fixture.items():
-        if read_regular(repository, path, max_bytes=65536) != expected_text.encode("utf-8"):
-            refuse("campaign_fixture_repository_mismatch")
+    _check_fixture(repository, spec["repository"]["base_commit"], fixture)
     for step in steps:
         path = step["scope"]["files"][0]
         if ("modify" if path in fixture else "add") not in step["scope"]["operations"]:

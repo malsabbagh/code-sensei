@@ -1,10 +1,11 @@
 """Reopen the configured owner's originals before attributing bytes to a run."""
-from pathlib import Path
+import hashlib
 
 from . import local_provider_controls
 from .artifact_io import read_regular
 from .errors import TaskAlongError
 from .local_provider_artifacts import validate_response
+from .local_provider_contract import ProviderLimits
 from .validation import canonical_bytes, digest, loads
 
 
@@ -16,37 +17,58 @@ def refuse(code, *, uncertain=False):
 
 def retained_proposal(store, run_id, *, native_event=None):
     """Return the native event, plan, response and a small disclosure-safe reference."""
-    record = store.setting("provider-run:" + run_id)
-    if not record or record.get("format") != "configured-provider-run/1":
+    selected = local_provider_controls._observed_run(store, run_id, required_format="configured-provider-run/1")
+    if selected is None:
         refuse("configured_run_unavailable")
-    native = local_provider_controls.inspect_run(store, run_id)
+    record, root, native = selected
     if (record["state"] != "proposal_ready" or record["controller_submissions"] != 1
-            or native["revision"] != record["revision"] or native["capture"]["status"] != "closed"
-            or native["local_termination"] != "observed"):
+            or native["capture"]["status"] != "closed" or native["local_termination"] != "observed"
+            or type(record.get("process")) is not dict or not local_provider_controls._sha(record.get("request_digest"))
+            or not {"backend", "native_internal_retries"} <= record.keys()):
         refuse("provider_result_incomplete", uncertain=True)
-    claim = store.setting("configured-provider-claim:" + record["intent_digest"])
-    if (not claim or claim["run_id"] != run_id or claim["plan_digest"] != record["request_digest"]
-            or claim["configuration_digest"] != record["configuration_digest"]):
+    if (record.get("control_root") != str(root / "control")
+            or record.get("proposal_path") != str(root / "proposed.patch")):
+        refuse("provider_event_mismatch", uncertain=True)
+    intent = record.get("intent_digest")
+    if not local_provider_controls._sha(intent):
         refuse("provider_claim_mismatch", uncertain=True)
-    root = Path(record["output"])
+    claim = store.setting("configured-provider-claim:" + intent)
+    if (type(claim) is not dict or claim.get("format") != "configured-provider-claim/1"
+            or claim.get("run_id") != run_id or claim.get("intent_digest") != intent
+            or claim.get("plan_digest") != record["request_digest"]
+            or claim.get("configuration_digest") != record["configuration_digest"]
+            or type(claim.get("reserved_controller_submissions")) is not int
+            or claim["reserved_controller_submissions"] != 1 or claim.get("automatic_retry_allowed") is not False):
+        refuse("provider_claim_mismatch", uncertain=True)
     plan = loads(read_regular(root / "control", "plan.json", max_bytes=1048576,
                               private=True, expected_mode=0o400))
-    observation = record["observation"]
-    reference = observation.get("structured_result_reference")
-    response = (loads(read_regular(root, "response.json", max_bytes=reference["bytes"],
-                                   expected_sha256=reference["sha256"], private=True, expected_mode=0o400))
-                if reference else observation["structured_result"])
-    if (plan["digest"] != record["request_digest"] or plan["intent_digest"] != record["intent_digest"]
-            or plan["provider"] != record["provider"] or observation["provider"] != record["provider"]
-            or observation["terminal_status"] != "completed" or observation["protocol_errors"]):
+    observation = record.get("observation")
+    if (type(observation) is not dict or not {"requested_model", "reported_model", "requested_effort",
+            "effective_effort", "session_id", "reported_usage", "tool_denials"} <= observation.keys()):
+        refuse("provider_result_incomplete", uncertain=True)
+    if (plan.get("digest") != record["request_digest"] or plan.get("intent_digest") != intent
+            or plan.get("provider") != record["provider"] or observation.get("provider") != record["provider"]
+            or plan.get("backend") != record["backend"] or observation["requested_model"] != plan.get("model")
+            or observation["requested_effort"] != plan.get("reasoning_effort")
+            or observation.get("terminal_status") != "completed" or observation.get("protocol_errors") != []):
         refuse("provider_result_mismatch", uncertain=True)
-    proposal = validate_response(plan, response, max_proposal_bytes=record["limits"]["max_proposal_bytes"],
+    reference = observation.get("structured_result_reference")
+    response = observation.get("structured_result")
+    if reference is not None:  # Already shape- and plan-checked by the owner observer.
+        response = loads(read_regular(root, "response.json", max_bytes=reference["bytes"],
+                                      expected_bytes=reference["bytes"], expected_sha256=reference["sha256"],
+                                      private=True, expected_mode=0o400))
+    if response is None:
+        refuse("provider_result_incomplete", uncertain=True)
+    # Both representations take the same canonical size, plan-digest and content checks.
+    limits = ProviderLimits.from_dict(record.get("limits"))
+    proposal = validate_response(plan, response, max_proposal_bytes=limits.max_proposal_bytes,
                                  max_patch_bytes=4 * 1048576)
-    if (record["proposal"] != proposal.to_dict()
+    patch = proposal.to_dict()
+    if (record.get("proposal") != patch
             or read_regular(root, "proposal.json", max_bytes=1048576, private=True, expected_mode=0o400)
             != proposal.manifest_json):
         refuse("provider_proposal_mismatch", uncertain=True)
-    patch = record["proposal"]
     read_regular(root, "proposed.patch", max_bytes=len(proposal.patch_bytes), expected_bytes=patch["patch_bytes"],
                  expected_sha256=patch["patch_sha256"], private=True, expected_mode=0o400)
     # A root exit, a process group alone, or the Darwin foreground experiment
@@ -60,8 +82,12 @@ def retained_proposal(store, run_id, *, native_event=None):
     original = canonical_bytes(record)
     if native_event is None:
         native_event = store.put_blob(original, redaction_version="private-v1")
-    elif native_event["bytes"] != len(original) or store.get_blob(native_event["sha256"]) != original:
-        refuse("provider_event_mismatch", uncertain=True)
+    else:
+        expected = {"sha256": hashlib.sha256(original).hexdigest(), "bytes": len(original),
+                    "media_type": "application/json", "redaction_version": "private-v1"}
+        if (type(native_event) is not dict or native_event != expected
+                or store.get_blob(expected["sha256"]) != original):
+            refuse("provider_event_mismatch", uncertain=True)
     summary = {"run_id": run_id, "revision": record["revision"], "provider": record["provider"],
                "backend": record["backend"], "configuration_digest": record["configuration_digest"],
                "request_digest": plan["digest"],

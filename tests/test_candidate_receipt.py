@@ -8,6 +8,7 @@ from unittest.mock import patch
 import test_local_provider_runtime as runtime_controls
 from taskalong import local_provider_runtime as owner
 from taskalong.errors import TaskAlongError
+from taskalong.provider_evidence import retained_proposal
 from taskalong.validation import canonical_bytes
 from taskalong.workspace import git
 
@@ -70,6 +71,96 @@ class CandidateReceiptTests(unittest.TestCase):
         with self.assertRaises(TaskAlongError) as caught:
             self.receipt(run_id=self.native_run["run_id"])
         self.assertEqual(caught.exception.code, "candidate_proposal_mismatch")
+
+    def test_local_review_requires_a_native_run_but_a_reference_candidate_does_not(self):
+        with self.assertRaises(TaskAlongError) as caught:
+            self.receipt(local_review_digest="c" * 64)
+        self.assertEqual((caught.exception.code, caught.exception.exit_code), ("candidate_review_mismatch", 3))
+        self.assertEqual(self.receipt()["reason_codes"], ["implementation_run_not_observed"])
+
+    def test_retained_claim_requires_the_exact_consumed_intent_and_plan(self):
+        store, record = self.service._store, self.native_run
+        key = "configured-provider-claim:" + record["intent_digest"]
+        claim = store.setting(key)
+        for changed in ({}, {"format": claim["format"]}, claim | {"plan_digest": "0" * 64},
+                        claim | {"intent_digest": "0" * 64}, claim | {"reserved_controller_submissions": True}):
+            with self.subTest(changed=changed):
+                store.set_setting(key, changed)
+                with self.assertRaises(TaskAlongError) as caught:
+                    retained_proposal(store, record["run_id"])
+                self.assertEqual((caught.exception.code, caught.exception.effect_outcome),
+                                 ("provider_claim_mismatch", "uncertain"))
+
+    def test_inline_response_must_exist_fit_its_budget_and_bind_to_the_plan(self):
+        store, record = self.service._store, self.native_run
+        observed = record["observation"]
+        inline = observed["structured_result"]
+        for change, code in (
+            ({k: v for k, v in observed.items() if k != "structured_result"}, "provider_result_incomplete"),
+            (observed | {"structured_result": inline | {"bundle_digest": "0" * 64}}, "provider_artifact_invalid"),
+            (observed | {"structured_result": inline | {"changes": {"new.py": "a" * 65536 + "\n"}}},
+             "provider_artifact_invalid"),
+            (observed | {"requested_model": "other-fixture-model"}, "provider_result_mismatch"),
+            (observed | {"protocol_errors": ["fixture_warning"]}, "provider_result_mismatch"),
+        ):
+            # Publish an ordinary-shaped synthetic owner event; no provider is invoked.
+            record = owner._event(store, record, Path(record["output"]), "proposal_ready", observation=change)
+            with self.subTest(code=code), self.assertRaises(TaskAlongError) as caught:
+                retained_proposal(store, record["run_id"])
+            self.assertEqual(caught.exception.code, code)
+
+    def test_native_event_handle_is_exact_and_missing_original_is_a_store_error(self):
+        store, record = self.service._store, self.native_run
+        with patch.object(store, "setting", wraps=store.setting) as reading:
+            _, _, _, original = retained_proposal(store, record["run_id"])
+        # Do not use one SQLite event's bytes with another read's observation.
+        self.assertEqual(sum(c.args == ("provider-run:" + record["run_id"],) for c in reading.call_args_list), 1)
+        handle = original["native_event"]
+        for incomplete in ({}, handle | {"bytes": handle["bytes"] + 1}, handle | {"sha256": "0" * 64},
+                           handle | {"redaction_version": "1"}):
+            with self.subTest(incomplete=incomplete), self.assertRaises(TaskAlongError) as caught:
+                retained_proposal(store, record["run_id"], native_event=incomplete)
+            self.assertEqual((caught.exception.code, caught.exception.effect_outcome),
+                             ("provider_event_mismatch", "uncertain"))
+        with patch.object(store, "get_blob", side_effect=TaskAlongError("blob_missing", "Fixture missing.", exit_code=70)):
+            with self.assertRaises(TaskAlongError) as caught:
+                retained_proposal(store, record["run_id"], native_event=handle)
+        self.assertEqual((caught.exception.code, caught.exception.exit_code), ("blob_missing", 70))
+
+    def test_referenced_postimage_above_input_limit_and_exact_deletion(self):
+        from taskalong.local_provider_contract import ProviderLimits
+        from taskalong.local_provider_tasks import MAX_FILE_BYTES
+
+        text = "x" * MAX_FILE_BYTES + "\n"
+        base = self.base.git("rev-parse", "HEAD")
+        self.base.configure("codex", format="configured-provider-profile/4", native_roots={},
+                            limits=ProviderLimits(max_proposal_bytes=524288).to_dict())
+        request = self.base.request(base_commit=base, writable_paths=["large.txt", "reference.txt"], read_paths=[])
+
+        def process(config, prepared, invocation, **kwargs):
+            result = self.base.process(config, prepared, invocation, **kwargs)
+            Path(prepared["result_file"]).write_bytes(canonical_bytes({
+                "bundle_digest": prepared["bundle_digest"], "changes": {"large.txt": text, "reference.txt": None}}))
+            return result
+
+        with patch.object(owner, "_process", side_effect=process):
+            run = self.service.run_provider("codex", request=request, output=str(self.base.root / "custom-output"))
+        self.assertIn("structured_result_reference", run["observation"])
+        self.base.git("apply", "--index", run["proposal_path"])
+        self.base.git("commit", "-m", "Apply a bounded large fixture and a deletion")
+        candidate = self.shared(base)
+        self.assertEqual(self.receipt(candidate=candidate, run_id=run["run_id"])["state"], "candidate_observed")
+        # Git does not track read/write permission bits or ignored leftovers.
+        (self.repo / "large.txt").chmod(0o600)
+        with self.assertRaises(TaskAlongError) as mode:
+            self.receipt(candidate=candidate, run_id=run["run_id"])
+        self.assertEqual(mode.exception.code, "candidate_proposal_mismatch")
+        (self.repo / "large.txt").chmod(0o644)
+        (self.repo / ".git" / "info" / "exclude").write_text("/reference.txt\n")
+        (self.repo / "reference.txt").write_text("Local leftover.\n")
+        with self.assertRaises(TaskAlongError) as absent:
+            self.receipt(candidate=candidate, run_id=run["run_id"])
+        self.assertEqual(absent.exception.code, "candidate_proposal_mismatch")
 
     def test_changed_patch_and_dirty_worktree_refuse(self):
         candidate = self.shared()
