@@ -488,7 +488,7 @@ class AdmissionInputTests(unittest.TestCase):
         tree = b'100644 blob ' + oid + b'\tsrc/code_sensei/note.py\0'
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            package = root / 'site-packages' / 'code-sensei'
+            package = root / 'site-packages' / 'code_sensei'
             package.mkdir(parents=True)
             dist = root / 'dist'
             dist.mkdir()

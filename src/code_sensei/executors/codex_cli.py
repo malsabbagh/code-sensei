@@ -185,7 +185,7 @@ class CodexCLI:
             filesystem[_absolute(root)] = "deny"
         encoded = ",".join(f"{json.dumps(key)}={json.dumps(value)}" for key, value in filesystem.items())
         values = [
-            'approval_policy="never"', 'default_permissions="code-sensei"',
+            'approval_policy="never"', 'default_permissions="code_sensei"',
             'permissions.code_sensei={filesystem={' + encoded + '},network={enabled=false}}',
             'web_search="disabled"', 'project_doc_max_bytes=0',
             'developer_instructions=""', 'shell_environment_policy.inherit="none"',
@@ -208,7 +208,7 @@ class CodexCLI:
         if isinstance(argv, (str, bytes)) or not argv:
             _reject("command_invalid", "A check requires an argv list", exit_code=2)
         # sandbox rejects --strict-config in 0.163.0; never silently add a bypass.
-        return [self.profile["executable_path"], "--no-daemon", "sandbox", "-P", "code-sensei",
+        return [self.profile["executable_path"], "--no-daemon", "sandbox", "-P", "code_sensei",
                 "-C", _absolute(workspace), *self._config_args(workspace=workspace,
                     git_common_dir=git_common_dir, control_dir=control_dir), "--", *argv]
 

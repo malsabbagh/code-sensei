@@ -47,8 +47,9 @@ class ExecutorRegistryTests(unittest.TestCase):
                 ["/usr/bin/true"], workspace="/synthetic/workspace",
                 git_common_dir="/synthetic/git", control_dir="/synthetic/control")
             launch.assert_not_called()
-        self.assertEqual(argv[:5], ["/usr/bin/true", "--no-daemon", "sandbox", "-P", "code-sensei"])
+        self.assertEqual(argv[:5], ["/usr/bin/true", "--no-daemon", "sandbox", "-P", "code_sensei"])
         self.assertEqual(argv[-2:], ["--", "/usr/bin/true"])
+        self.assertIn('default_permissions="code_sensei"', argv)
         policy = next(value for value in argv if value.startswith("permissions.code_sensei="))
         for required in ('"/synthetic/workspace"="write"', '"/synthetic/git"="read"',
                          '"/synthetic/control"="deny"', '"/synthetic/credentials"="deny"',

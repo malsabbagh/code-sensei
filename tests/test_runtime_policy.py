@@ -111,7 +111,18 @@ class RuntimePolicyTests(unittest.TestCase):
     def test_named_profile_uses_exact_roots_and_no_legacy_sandbox_flags(self):
         adapter = CodexCLI(self.profile)
         argv = adapter.sandbox_argv(["/usr/bin/true"], workspace="/tmp/workspace", git_common_dir="/tmp/common.git", control_dir="/tmp/control")
-        self.assertEqual(argv[1:7], ["--no-daemon", "sandbox", "-P", "code-sensei", "-C", str(Path("/tmp/workspace").resolve())])
+        self.assertEqual(argv[1:7], ["--no-daemon", "sandbox", "-P", "code_sensei", "-C", str(Path("/tmp/workspace").resolve())])
+        self.assertIn('default_permissions="code_sensei"', argv)
+        self.assertTrue(any(item.startswith("permissions.code_sensei=") for item in argv))
+        exec_argv = adapter.build_argv(
+            workspace="/tmp/workspace",
+            git_common_dir="/tmp/common.git",
+            control_dir="/tmp/control",
+            schema_path="/tmp/schema.json",
+            result_path="/tmp/result.json",
+        )
+        self.assertIn('default_permissions="code_sensei"', exec_argv)
+        self.assertTrue(any(item.startswith("permissions.code_sensei=") for item in exec_argv))
         self.assertNotIn("--strict-config", argv)
         combined = " ".join(argv)
         self.assertIn('":minimal"="read"', combined)
