@@ -590,7 +590,7 @@ class DistributionTests(unittest.TestCase):
             git('init', '-q')
             (root / 'LICENSE').write_bytes(notice)
             git('-c', 'core.autocrlf=false', 'add', 'LICENSE')
-            package = root / 'src' / 'code-sensei'
+            package = root / 'src' / 'code_sensei'
             package.mkdir(parents=True)
             (package / '__init__.py').write_bytes(b'')
             (root / 'pyproject.toml').write_text('''[build-system]
