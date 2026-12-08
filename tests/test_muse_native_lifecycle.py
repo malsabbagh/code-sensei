@@ -7,9 +7,9 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from taskalong import muse_native_lifecycle as lifecycle
-from taskalong.muse_native_lifecycle import NativeModelTaskGuard
-from taskalong.validation import canonical_bytes
+from code_sensei import muse_native_lifecycle as lifecycle
+from code_sensei.muse_native_lifecycle import NativeModelTaskGuard
+from code_sensei.validation import canonical_bytes
 
 SESSION = "11111111-1111-4111-8111-111111111111"
 RUN = "22222222-2222-4222-8222-222222222222"
@@ -226,8 +226,8 @@ class NativeModelTaskGuardTests(unittest.TestCase):
 
     @unittest.skipUnless(os.name == "posix", "Private descriptor capture requires POSIX")
     def test_complete_synthetic_grammar_passes_all_interrupted_capture_gates(self):
-        from taskalong.local_provider_capture import PrivateCapture
-        from taskalong.muse_interrupted_recovery import _capture
+        from code_sensei.local_provider_capture import PrivateCapture
+        from code_sensei.muse_interrupted_recovery import _capture
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary).resolve(); root.chmod(0o700)
             capture = PrivateCapture(root / "capture", schema_version="2.0", max_output_bytes=64 * 1048576, max_records=8192)

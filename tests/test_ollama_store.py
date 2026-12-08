@@ -5,16 +5,16 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from taskalong.errors import TaskAlongError
-from taskalong.store import Store
-from taskalong.validation import seal_versioned
+from code_sensei.errors import CodeSenseiError
+from code_sensei.store import Store
+from code_sensei.validation import seal_versioned
 from test_claude_driver import example_driver_config
 from test_contracts import example_spec
 from test_ollama_profiles import local_profile, route_observation
 
 
 def ollama_config():
-    from taskalong.executors.config import OllamaDriverConfig
+    from code_sensei.executors.config import OllamaDriverConfig
     profile = local_profile()
     return OllamaDriverConfig.from_dict(seal_versioned("driver-config", example_driver_config() | {
         "driver_version": "claude-print-ollama-fixture-1", "projection": "claude-ollama-fixture/1",
@@ -35,7 +35,7 @@ class OllamaStoreFenceTests(unittest.TestCase):
             with Store(root/"state"):
                 pass
             with Store.maintenance(root/"state") as store:
-                with self.assertRaises(TaskAlongError) as order:
+                with self.assertRaises(CodeSenseiError) as order:
                     store.upgrade(operation_key="skip", backup_dir=root/"backup5", restore_dir=root/"restore5", target_version=5)
                 self.assertEqual(order.exception.code, "store_migration_order")
                 self.assertEqual(store.format_version, 1)
@@ -48,7 +48,7 @@ class OllamaStoreFenceTests(unittest.TestCase):
                 sentinel = destination/"foreign.txt"
                 sentinel.write_bytes(b"existing destination belongs to another operation")
                 sentinel.chmod(0o600)
-                with self.assertRaises(TaskAlongError) as restore:
+                with self.assertRaises(CodeSenseiError) as restore:
                     store.upgrade(operation_key="foreign", backup_dir=root/"backup5", restore_dir=destination, target_version=5)
                 self.assertEqual(restore.exception.code, "restore_integrity")
                 self.assertEqual(store.format_version, 4)
@@ -71,7 +71,7 @@ class OllamaStoreFenceTests(unittest.TestCase):
                 with Store(root/"state") as store:
                     self.assertEqual(store.format_version, version)
                     operations = [tuple(row) for row in store.db.execute("SELECT * FROM operations")]
-                    with self.assertRaises(TaskAlongError) as early:
+                    with self.assertRaises(CodeSenseiError) as early:
                         store.create_run(task, "early")
                     self.assertEqual(early.exception.code, "store_upgrade_required")
                     self.assertEqual(store.db.execute("SELECT count(*) FROM runs").fetchone()[0], 0)
@@ -88,7 +88,7 @@ class OllamaStoreFenceTests(unittest.TestCase):
                 blob = store.put_blob(b"original private fixture data", media_type="text/plain")
             with Store.maintenance(state) as store:
                 upgrade_to(store, root, 4)
-                with self.assertRaises(TaskAlongError) as early:
+                with self.assertRaises(CodeSenseiError) as early:
                     store.record_document(config, operation_key="unfenced")
                 self.assertEqual(early.exception.code, "store_upgrade_required")
                 previous = [tuple(row) for row in store.db.execute("SELECT * FROM store_migrations ORDER BY number")]
@@ -99,7 +99,7 @@ class OllamaStoreFenceTests(unittest.TestCase):
                 self.assertEqual([tuple(row) for row in store.db.execute("SELECT * FROM store_migrations WHERE number<5 ORDER BY number")], previous)
                 self.assertTrue(store.record_document(config, operation_key="fenced")["historical_only"])
                 self.assertEqual(store.document_history("driver_config", config.digest), (config,))
-                from taskalong.executors.config import DriverConfig
+                from code_sensei.executors.config import DriverConfig
                 legacy = DriverConfig.from_dict(seal_versioned("driver-config", example_driver_config(), version="2.3"))
                 store.record_document(legacy, operation_key="legacy-on-new-format")
                 self.assertEqual(store.document_history("driver_config", legacy.digest), (legacy,))
@@ -107,13 +107,13 @@ class OllamaStoreFenceTests(unittest.TestCase):
                 self.assertEqual(store.get_blob(blob["sha256"]), b"original private fixture data")
             # Exact accepted M5 implementation, rather than a model of its fence.
             fixture = Path(__file__).parent/"fixtures/legacy_store_v4.py"
-            self.assertEqual(hashlib.sha256(fixture.read_bytes()).hexdigest(), "b620efd82da709431ed7fc09e7c9ab1396fbc09bf5ab1302666055d6c12a4c20")
-            spec = importlib.util.spec_from_file_location("taskalong._legacy_store_v4", fixture)
+            self.assertEqual(hashlib.sha256(fixture.read_bytes()).hexdigest(), "66faccc446eda5ceb249811d46055e16b56f622d3e4eedc498af7dcf83d29aa2")
+            spec = importlib.util.spec_from_file_location("code_sensei._legacy_store_v4", fixture)
             predecessor = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(predecessor)
             before = (state/"state.sqlite3").read_bytes()
             auxiliary = {item.name: item.read_bytes() for item in state.glob("state.sqlite3-*")}
-            with self.assertRaises(TaskAlongError) as old:
+            with self.assertRaises(CodeSenseiError) as old:
                 predecessor.Store(state)
             self.assertEqual(old.exception.code, "unsupported_store_version")
             self.assertEqual((state/"state.sqlite3").read_bytes(), before)

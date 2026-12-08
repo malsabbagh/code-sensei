@@ -11,9 +11,9 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from taskalong import supervised_pilot as pilot
-from taskalong.errors import TaskAlongError
-from taskalong.validation import canonical_bytes
+from code_sensei import supervised_pilot as pilot
+from code_sensei.errors import CodeSenseiError
+from code_sensei.validation import canonical_bytes
 
 
 def request():
@@ -86,7 +86,7 @@ class SupervisedPilotTests(unittest.TestCase):
         bad=[response|{'bundle_digest':'f'*64},response|{'authentic':True},response|{'changes':{'outside.txt':'x\n'}},
              response|{'changes':{'hello.txt':'hello\n'}},response|{'changes':{}}]
         for value in bad:
-            with self.subTest(value=value),self.assertRaises(TaskAlongError):
+            with self.subTest(value=value),self.assertRaises(CodeSenseiError):
                 pilot.stage(bundle=str(self.bundle),response=value,output=str(self.output))
         self.assertFalse((self.bundle/'response-claim.json').exists());self.assertFalse(self.output.exists())
 
@@ -94,14 +94,14 @@ class SupervisedPilotTests(unittest.TestCase):
         bad=[{'.git/config':'x\n'},{'AGENTS.md':'x\n'},{'../escape':'x\n'},{'a b':'x\n'},
              {'A':'x\n','a':'y\n'},{'A':'x\n','a/child':'y\n'}]
         for files in bad:
-            with self.subTest(files=files),self.assertRaises(TaskAlongError):self.prepare(request()|{'files':files})
+            with self.subTest(files=files),self.assertRaises(CodeSenseiError):self.prepare(request()|{'files':files})
         self.assertFalse(self.bundle.exists())
 
     def test_text_and_total_bounds_refuse(self):
         for content in ('missing newline','windows\r\n','nul\0\n','\x1b[31m\n','x'*65536+'\n'):
-            with self.subTest(content=content[:20]),self.assertRaises(TaskAlongError):
+            with self.subTest(content=content[:20]),self.assertRaises(CodeSenseiError):
                 self.prepare(request()|{'files':{'a':content}})
-        with self.assertRaises(TaskAlongError):self.prepare(request()|{'files':{f'f{i}':'x'*65535+'\n' for i in range(5)}})
+        with self.assertRaises(CodeSenseiError):self.prepare(request()|{'files':{f'f{i}':'x'*65535+'\n' for i in range(5)}})
         self.assertFalse(self.bundle.exists())
 
     def test_megabyte_replacement_profile_is_explicit_and_receipt_stays_small(self):
@@ -110,7 +110,7 @@ class SupervisedPilotTests(unittest.TestCase):
         extra = 1048576 - len(canonical_bytes(response))
         response['changes']['hello.txt'] = 'x' * extra + '\n'
         self.assertEqual(len(canonical_bytes(response)), 1048576)
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             pilot.stage(bundle=str(self.bundle), response=response, output=str(self.output))
         self.assertFalse((self.bundle/'response-claim.json').exists())
         report = pilot.stage(bundle=str(self.bundle), response=response, output=str(self.output), replacement_profile='megabyte-proposal/1')
@@ -118,18 +118,18 @@ class SupervisedPilotTests(unittest.TestCase):
         self.assertLess(len(canonical_bytes(report)), 4096)
         self.assertEqual((self.output/'response.json').stat().st_size, 1048576)
         self.assertNotIn('response', report)
-        with self.assertRaises(TaskAlongError) as caught:
+        with self.assertRaises(CodeSenseiError) as caught:
             pilot.stage(bundle=str(self.bundle), response=response, output=str(self.root/'retry'), replacement_profile='megabyte-proposal/1')
         self.assertEqual(caught.exception.code, 'pilot_response_already_claimed')
 
     def test_megabyte_replacement_profile_cannot_expand_authority_json_or_snapshot(self):
         binding = self.prepare()
         response = {'bundle_digest': binding['bundle_digest'], 'changes': {'hello.txt': 'x' * 1048576 + '\n'}}
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             pilot.stage(bundle=str(self.bundle), response=response, output=str(self.output), replacement_profile='megabyte-proposal/1')
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             pilot._proposal({'digest': binding['bundle_digest']}, {}, replacement_profile='unbounded')
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             pilot._request(request() | {'files': {'hello.txt': 'x' * 65536 + '\n'}})
         self.assertFalse((self.bundle/'response-claim.json').exists())
 
@@ -141,7 +141,7 @@ class SupervisedPilotTests(unittest.TestCase):
             if name == 'review.json':
                 raise OSError('Synthetic write failure')
             return original(root, name, data)
-        with patch.object(pilot, '_write', side_effect=failed), self.assertRaises(TaskAlongError) as caught:
+        with patch.object(pilot, '_write', side_effect=failed), self.assertRaises(CodeSenseiError) as caught:
             pilot.stage(bundle=str(self.bundle), response=response, output=str(self.output), replacement_profile='megabyte-proposal/1')
         self.assertEqual(caught.exception.effect_outcome, 'uncertain')
         self.assertTrue((self.bundle/'response-claim.json').exists())
@@ -150,22 +150,22 @@ class SupervisedPilotTests(unittest.TestCase):
 
     def test_existing_directory_and_symlink_refuse_without_overwrite(self):
         self.bundle.mkdir();(self.bundle/'keep').write_text('original')
-        with self.assertRaises(TaskAlongError):self.prepare()
+        with self.assertRaises(CodeSenseiError):self.prepare()
         self.assertEqual((self.bundle/'keep').read_text(),'original')
         alias=self.root/'alias';alias.symlink_to(self.bundle,target_is_directory=True)
-        with self.assertRaises(TaskAlongError):pilot.prepare(request(),output=str(alias/'new'))
+        with self.assertRaises(CodeSenseiError):pilot.prepare(request(),output=str(alias/'new'))
         self.assertFalse((self.bundle/'new').exists())
 
     def test_tampered_manifest_or_prompt_refuses(self):
         response=self.response()
         prompt=self.bundle/'prompt.txt';prompt.chmod(0o600);prompt.write_text('changed');prompt.chmod(0o400)
-        with self.assertRaises(TaskAlongError):pilot.stage(bundle=str(self.bundle),response=response,output=str(self.output))
+        with self.assertRaises(CodeSenseiError):pilot.stage(bundle=str(self.bundle),response=response,output=str(self.output))
         self.assertFalse(self.output.exists())
 
     def test_response_claim_prevents_second_staging_and_never_replays(self):
         response=self.response();pilot.stage(bundle=str(self.bundle),response=response,output=str(self.output))
         second=self.root/'second'
-        with self.assertRaises(TaskAlongError) as exc:pilot.stage(bundle=str(self.bundle),response=response,output=str(second))
+        with self.assertRaises(CodeSenseiError) as exc:pilot.stage(bundle=str(self.bundle),response=response,output=str(second))
         self.assertEqual(exc.exception.code,'pilot_response_already_claimed');self.assertFalse(second.exists())
 
     def test_interrupted_staging_retains_claim_and_partial_bytes_without_success(self):
@@ -173,24 +173,24 @@ class SupervisedPilotTests(unittest.TestCase):
         def fail_review(root,name,data):
             if name=='review.json':raise OSError('fixture disk failure')
             return original(root,name,data)
-        with patch.object(pilot,'_write',side_effect=fail_review),self.assertRaises(TaskAlongError) as exc:
+        with patch.object(pilot,'_write',side_effect=fail_review),self.assertRaises(CodeSenseiError) as exc:
             pilot.stage(bundle=str(self.bundle),response=response,output=str(self.output))
         self.assertEqual(exc.exception.effect_outcome,'uncertain')
         self.assertTrue((self.bundle/'response-claim.json').exists());self.assertTrue((self.output/'proposed.patch').exists())
         self.assertFalse((self.output/'review.json').exists())
-        with self.assertRaises(TaskAlongError):pilot.stage(bundle=str(self.bundle),response=response,output=str(self.root/'retry'))
+        with self.assertRaises(CodeSenseiError):pilot.stage(bundle=str(self.bundle),response=response,output=str(self.root/'retry'))
 
     def test_empty_file_creation_is_explicitly_unsupported(self):
         response=self.response();response['changes']={'note.txt':''}
-        with self.assertRaises(TaskAlongError) as exc:pilot.stage(bundle=str(self.bundle),response=response,output=str(self.output))
+        with self.assertRaises(CodeSenseiError) as exc:pilot.stage(bundle=str(self.bundle),response=response,output=str(self.output))
         self.assertEqual(exc.exception.code,'pilot_empty_file_change_unsupported')
 
     def test_offline_cli_roundtrip_and_run_requires_provider_configuration(self):
-        from taskalong.cli import main
+        from code_sensei.cli import main
         req=self.root/'request.json';req.write_bytes(canonical_bytes(request()))
         def call(argv):
             stream=io.StringIO()
-            with contextlib.redirect_stdout(stream),patch('taskalong.api.RunService',side_effect=AssertionError('Store opened')):
+            with contextlib.redirect_stdout(stream),patch('code_sensei.api.RunService',side_effect=AssertionError('Store opened')):
                 code=main(['--json',*argv])
             return code,json.loads(stream.getvalue())
         code,result=call(['supervised-pilot-prepare','--request',str(req),'--output',str(self.bundle)])
@@ -207,6 +207,6 @@ class SupervisedPilotTests(unittest.TestCase):
 
     def test_cli_document_reader_refuses_symlink_and_duplicate_keys(self):
         file=self.root/'request.json';file.write_text('{"x":1,"x":2}')
-        with self.assertRaises(TaskAlongError):pilot.read_document(str(file))
+        with self.assertRaises(CodeSenseiError):pilot.read_document(str(file))
         alias=self.root/'alias';alias.symlink_to(file)
-        with self.assertRaises(TaskAlongError):pilot.read_document(str(alias))
+        with self.assertRaises(CodeSenseiError):pilot.read_document(str(alias))

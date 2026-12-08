@@ -9,10 +9,10 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from taskalong.contracts import TaskSpec
-from taskalong.errors import TaskAlongError
-from taskalong.paths import contained_path, private_directory, safe_relative
-from taskalong.validation import canonical_bytes, digest, loads, seal, screen_sensitive, validate
+from code_sensei.contracts import TaskSpec
+from code_sensei.errors import CodeSenseiError
+from code_sensei.paths import contained_path, private_directory, safe_relative
+from code_sensei.validation import canonical_bytes, digest, loads, seal, screen_sensitive, validate
 
 
 def example_spec() -> dict:
@@ -54,31 +54,31 @@ class ContractTests(unittest.TestCase):
 
     def test_duplicate_keys_and_noncanonical_numbers_are_rejected(self):
         for raw in (b'{"x":1,"x":2}', b'{"x":1.0}', b'{"x":NaN}', b'{"x":Infinity}', b'[]', b'{"x":"\xff"}'):
-            with self.subTest(raw=raw), self.assertRaises(TaskAlongError):
+            with self.subTest(raw=raw), self.assertRaises(CodeSenseiError):
                 loads(raw)
         for value in ({"x": 0.0}, {"x": float("nan")}, {"x": 2**80}, {1: "x"}):
-            with self.subTest(value=type(value)), self.assertRaises(TaskAlongError):
+            with self.subTest(value=type(value)), self.assertRaises(CodeSenseiError):
                 canonical_bytes(value)
 
     def test_unknown_fields_versions_boolean_integer_and_ids_fail(self):
         for update in ({"unexpected": True}, {"schema_version": "1.1"}, {"revision": True}, {"task_id": "bad\nidentity"}):
             document = example_spec() | update
             document["digest"] = digest(document)
-            with self.subTest(update=update), self.assertRaises(TaskAlongError):
+            with self.subTest(update=update), self.assertRaises(CodeSenseiError):
                 validate("task-spec", document)
 
     def test_nested_unknown_fields_and_unbound_criteria_fail(self):
         document = example_spec()
         document["checks"][0]["shell"] = True
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             seal("task-spec", document)
         document = example_spec()
         document["checks"][0]["criterion_ids"] = ["missing"]
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             seal("task-spec", document)
         document = example_spec()
         document["checks"][0]["required"] = False
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             seal("task-spec", document)
 
     def test_set_normalization_and_unicode_preservation(self):
@@ -95,40 +95,40 @@ class ContractTests(unittest.TestCase):
     def test_digest_tampering_fails(self):
         document = example_spec()
         document["goal"] = "Modified without a new digest."
-        with self.assertRaises(TaskAlongError) as failure:
+        with self.assertRaises(CodeSenseiError) as failure:
             validate("task-spec", document)
         self.assertEqual(failure.exception.code, "digest_mismatch")
 
     def test_oversized_and_deep_documents_fail(self):
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             loads(b'{"x":"' + b'x' * 1048576 + b'"}')
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             loads('{"x":' + '[' * 66 + 'null' + ']' * 66 + '}')
         document = example_spec()
         document["non_goals"] = ["z" * 16384]
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             seal("task-spec", document)
 
     def test_path_validation_and_symlink_containment(self):
         for path in ("/tmp/x", "../x", "a/../b", "a//b", "a\\b", ".git/config", "docs/AGENTS.md", ".codex/config.toml", ".env", "a*.py", "a\nx", "a/./b"):
-            with self.subTest(path=path), self.assertRaises(TaskAlongError):
+            with self.subTest(path=path), self.assertRaises(CodeSenseiError):
                 safe_relative(path)
         self.assertEqual(safe_relative("src/", allow_directory=True), "src/")
         with tempfile.TemporaryDirectory() as raw:
             root = Path(raw).resolve()
             (root / "target").mkdir()
             (root / "link").symlink_to(root / "target", target_is_directory=True)
-            with self.assertRaises(TaskAlongError):
+            with self.assertRaises(CodeSenseiError):
                 contained_path(root, "link/file.py")
             state = private_directory(root / "state")
             self.assertEqual(state.stat().st_mode & 0o777, 0o700)
             state.chmod(0o755)
-            with self.assertRaises(TaskAlongError):
+            with self.assertRaises(CodeSenseiError):
                 private_directory(state)
 
     def test_credential_screen_has_safe_error_and_no_hash(self):
         for secret in ("ghp_" + "x" * 30, "-----BEGIN PRIVATE KEY-----", "https://user:password@example.invalid/path"):
-            with self.assertRaises(TaskAlongError) as failure:
+            with self.assertRaises(CodeSenseiError) as failure:
                 screen_sensitive({"goal": secret})
             self.assertNotIn(secret, str(failure.exception))
             self.assertNotIn(digest({"secret": secret}), json.dumps(failure.exception.to_dict()))
@@ -136,17 +136,17 @@ class ContractTests(unittest.TestCase):
     def test_malformed_nested_types_fail_with_stable_errors(self):
         for field, value in (("scope", []), ("checks", None), ("criteria", "invalid"), ("permissions", [])):
             document = example_spec() | {field: value}
-            with self.subTest(field=field), self.assertRaises(TaskAlongError):
+            with self.subTest(field=field), self.assertRaises(CodeSenseiError):
                 seal("task-spec", document)
         for value in ([], None, True):
-            with self.assertRaises(TaskAlongError):
+            with self.assertRaises(CodeSenseiError):
                 validate("task-spec", value)
 
     def test_identifier_unicode_controls_and_credentials_in_extension_maps_fail(self):
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             seal("task-spec", example_spec() | {"task_id": "control\u0085identity"})
         for key in ("password", "api_key", "authorization", "private_key"):
-            with self.subTest(key=key), self.assertRaises(TaskAlongError):
+            with self.subTest(key=key), self.assertRaises(CodeSenseiError):
                 screen_sensitive({"extensions": {"org:metadata": {key: "synthetic credential"}}})
 
     def test_timestamp_validation_is_offline_and_strict_utc(self):
@@ -158,13 +158,13 @@ class ContractTests(unittest.TestCase):
         }
         self.assertEqual(seal("authority", base)["issued_at"], base["issued_at"])
         for timestamp in ("Z", "2026-99-22T10:00:00Z", "2026-10-22T10:00:00+00:00", "2026-10-22 10:00:00Z"):
-            with self.subTest(timestamp=timestamp), self.assertRaises(TaskAlongError):
+            with self.subTest(timestamp=timestamp), self.assertRaises(CodeSenseiError):
                 seal("authority", base | {"issued_at": timestamp})
 
     def test_profile_policy_digest_is_required(self):
         profile = example_profile()
         profile["permission_policy"]["network"] = True
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             seal("runtime-profile", profile)
 
 

@@ -8,9 +8,9 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from taskalong.errors import TaskAlongError
-from taskalong.local_provider_tasks import prepare_task, render_prompt, validate_plan, verify_task
-from taskalong.validation import digest
+from code_sensei.errors import CodeSenseiError
+from code_sensei.local_provider_tasks import prepare_task, render_prompt, validate_plan, verify_task
+from code_sensei.validation import digest
 
 
 @unittest.skipUnless(os.name == "posix", "Current owned Git observation is POSIX-only")
@@ -62,19 +62,19 @@ class ProviderTaskTests(unittest.TestCase):
                    {"writable_paths": ["reference.txt"]}, {"writable_paths": ["a", "a/b.py"]},
                    {"writable_paths": ["../escape"]}, {"read_paths": [".env"]},
                    {"writable_paths": ["new.py", "new.py"]}):
-            with self.subTest(kw=kw), self.assertRaises(TaskAlongError):
+            with self.subTest(kw=kw), self.assertRaises(CodeSenseiError):
                 self.plan(**kw)
 
     def test_dirty_source_and_different_base_are_not_resigned(self):
         plan = self.plan()
         (self.root / "target.py").write_text("answer = 2\n")
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             verify_task(plan, repository=self.root)
         self.git("add", "target.py")
         self.git("commit", "-m", "Changed source")
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             verify_task(plan, repository=self.root)
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             self.plan(base_commit="0" * 40)
 
     def test_validly_resealed_fake_snapshot_still_fails_source_verification(self):
@@ -84,11 +84,11 @@ class ProviderTaskTests(unittest.TestCase):
         import hashlib
         snapshot["sha256"] = hashlib.sha256(snapshot["content"].encode()).hexdigest()
         snapshot["bytes"] = len(snapshot["content"].encode())
-        from taskalong.local_provider_tasks import _intent
+        from code_sensei.local_provider_tasks import _intent
         plan["intent_digest"] = _intent(plan)
         plan["digest"] = digest(plan)
         validate_plan(plan)  # Integrity alone intentionally does not establish truth.
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             verify_task(plan, repository=self.root)
 
     def test_artifact_format_does_not_allocate_a_new_intent(self):
@@ -100,16 +100,16 @@ class ProviderTaskTests(unittest.TestCase):
 
     def test_untracked_existing_output_and_symlink_targets_fail(self):
         (self.root / "new.py").write_text("Do not overwrite.\n")
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             self.plan()
         (self.root / "new.py").unlink()
         (self.root / "new.py").symlink_to(self.root / "target.py")
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             self.plan()
         self.assertEqual((self.root / "target.py").read_text(), "answer = 1\n")
 
     def test_new_output_with_regular_file_ancestor_is_not_absent(self):
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             self.plan(writable_paths=["target.py/new.py"])
         self.assertTrue((self.root / "target.py").is_file())
 
@@ -117,14 +117,14 @@ class ProviderTaskTests(unittest.TestCase):
         plan = self.plan()
         self.git("config", "core.filemode", "false")
         (self.root / "target.py").chmod(0o755)
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             self.plan()
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             verify_task(plan, repository=self.root)
 
     def test_invalid_unicode_paths_have_safe_typed_errors(self):
         for key in ("read_paths", "writable_paths"):
-            with self.subTest(key=key), self.assertRaises(TaskAlongError):
+            with self.subTest(key=key), self.assertRaises(CodeSenseiError):
                 self.plan(**{key: ["\ud800"]})
 
     def test_unselected_assets_symlinks_and_untracked_private_files_are_not_inputs(self):
@@ -136,22 +136,22 @@ class ProviderTaskTests(unittest.TestCase):
         (self.root / "untracked-note").write_text("Never sent.\n")
         plan = self.plan()
         self.assertNotIn(b"Never sent", render_prompt(plan))
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             self.plan(read_paths=["alias"])
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             self.plan(read_paths=["asset.bin"])
 
     def test_plan_shape_and_snapshot_tampering_are_closed(self):
         original = self.plan()
         for patch_value in ({"read_context": 1}, {"writable_outputs": []}, {"context_policy": []},
                             {"artifact_format": "guess"}, {"production_dispatch_allowed": True}):
-            with self.subTest(patch_value=patch_value), self.assertRaises(TaskAlongError):
+            with self.subTest(patch_value=patch_value), self.assertRaises(CodeSenseiError):
                 validate_plan(original | patch_value)
         bad = copy.deepcopy(original)
         bad["writable_outputs"]["target.py"]["git_mode"] = []
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             validate_plan(bad)
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             self.plan(task="\ud800")
         self.assertEqual(json.loads(json.dumps(original)), original)
 

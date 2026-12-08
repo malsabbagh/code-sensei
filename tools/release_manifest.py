@@ -32,7 +32,7 @@ class ManifestError(ValueError):
     pass
 
 
-_REPO = 'malsabbagh/taskalong'
+_REPO = 'malsabbagh/code-sensei'
 _VERSIONS = {'python': '0.1.0a1', 'npm': '0.1.0-alpha.1', 'tag': 'v0.1.0a1'}
 _MAX_INT = 2 ** 53 - 1
 _MAX_MANIFEST = 1024 * 1024
@@ -60,9 +60,9 @@ _DISTRIBUTION_JOBS = (
     'distribution / macos-15 / Python 3.14 / Node 24',
     'distribution / windows-2022 / Python 3.14 / Node 24',
 )
-_WHEEL = 'taskalong-0.1.0a1-py3-none-any.whl'
-_SDIST = 'taskalong-0.1.0a1.tar.gz'
-_NPM = 'taskalong-cli-0.1.0-alpha.1.tgz'
+_WHEEL = 'code_sensei-0.1.0a1-py3-none-any.whl'
+_SDIST = 'code_sensei-0.1.0a1.tar.gz'
+_NPM = 'code-sensei-cli-0.1.0-alpha.1.tgz'
 _ARTIFACT_LIMITS = {_WHEEL: 64 * 1024 * 1024, _SDIST: 64 * 1024 * 1024,
                     _NPM: 1024 * 1024}
 
@@ -244,7 +244,7 @@ def plan_candidate(*, version, source, core, distribution, artifacts):
     if core_job_ids & distribution_job_ids:
         raise ManifestError('job ids must be unique across both runs')
     result = {
-        'format': 'taskalong-release-manifest/1',
+        'format': 'code-sensei-release-manifest/1',
         'versions': dict(_VERSIONS),
         'source': source_out,
         'core': core_out,

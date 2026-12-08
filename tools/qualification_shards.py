@@ -17,8 +17,8 @@ from qualify_installed import (PHASE_SECONDS, QUALIFICATION_SECONDS, REVIEW_SHA2
 
 PROFILES = [(system, CI_PYTHON_PROFILE) for system in ('ubuntu-24.04', 'macos-15')]
 LANES = {'wheel-core': ('wheel', 'core-only'), 'sdist': ('sdist',)}
-ARTIFACTS = {'wheel': 'dist/taskalong-0.1.0a1-py3-none-any.whl',
-             'sdist': 'dist/taskalong-0.1.0a1.tar.gz'}
+ARTIFACTS = {'wheel': 'dist/code_sensei-0.1.0a1-py3-none-any.whl',
+             'sdist': 'dist/code_sensei-0.1.0a1.tar.gz'}
 JOURNEY_FIELDS = {'kind', 'format_version', 'ok', 'state', 'qualification', 'review',
     'publication', 'python', 'platform', 'machine', 'package_version', 'attempts', 'events',
     'source_import', 'real_sandbox_claim', 'installed_behavior_tests', 'skipped_platform_cases',

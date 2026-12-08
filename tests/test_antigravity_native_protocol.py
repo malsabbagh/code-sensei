@@ -5,8 +5,8 @@ import hashlib
 import json
 import unittest
 
-from taskalong.errors import TaskAlongError
-from taskalong.executors.antigravity_native_protocol import NativeAntigravityDecoder
+from code_sensei.errors import CodeSenseiError
+from code_sensei.executors.antigravity_native_protocol import NativeAntigravityDecoder
 
 
 class NativeAntigravityProtocolTests(unittest.TestCase):
@@ -58,10 +58,10 @@ class NativeAntigravityProtocolTests(unittest.TestCase):
                              ([active, done, self.result, done], "agy_native_event_after_terminal")):
             with self.subTest(code=code, events=events):
                 decoder = self.decoder()
-                with self.assertRaises(TaskAlongError) as first:
+                with self.assertRaises(CodeSenseiError) as first:
                     decoder.feed(self.wire(init, *events))
                 self.assertEqual(first.exception.code, code)
-                with self.assertRaises(TaskAlongError) as second:
+                with self.assertRaises(CodeSenseiError) as second:
                     decoder.finish(exit_code=0)
                 self.assertIs(first.exception, second.exception)
                 self.assertEqual(first.exception.effect_outcome, "uncertain")
@@ -79,7 +79,7 @@ class NativeAntigravityProtocolTests(unittest.TestCase):
         self.failure(init, active, done, invalid, code="agy_native_structured_output_invalid")
         decoder = self.decoder()
         decoder.feed(self.wire(init, active, done, self.result)[:-1])
-        with self.assertRaises(TaskAlongError) as caught:
+        with self.assertRaises(CodeSenseiError) as caught:
             decoder.finish(exit_code=0)
         self.assertEqual(caught.exception.code, "agy_native_truncated_frame")
 
@@ -107,7 +107,7 @@ class NativeAntigravityProtocolTests(unittest.TestCase):
             "p": "x" * (1048576 - len(json.dumps({"p": ""}, separators=(",", ":")).encode()))}
         decoder = self.decoder(extended_wire=True)
         decoder.feed(self.wire(init, active, done))
-        with self.assertRaises(TaskAlongError) as caught:
+        with self.assertRaises(CodeSenseiError) as caught:
             decoder.feed(self.wire(self.step(index=8, state="ACTIVE")))
         self.assertEqual(caught.exception.code, "agy_native_metadata_limit")
 
@@ -121,7 +121,7 @@ class NativeAntigravityProtocolTests(unittest.TestCase):
             event = copy.deepcopy(self.init)
             event["init"]["oversized_unknown"] = value
             raw = (json.dumps(event, ensure_ascii=True) + "\n").encode()
-            with self.subTest(value_type=type(value)), self.assertRaises(TaskAlongError) as caught:
+            with self.subTest(value_type=type(value)), self.assertRaises(CodeSenseiError) as caught:
                 d.feed(raw)
             self.assertEqual(caught.exception.code, "agy_native_frame_invalid")
 
@@ -134,7 +134,7 @@ class NativeAntigravityProtocolTests(unittest.TestCase):
         self.assertEqual((len(d._steps), d._parameter_bytes), (1, 0))
         for index in range(1, 256):
             d.feed(self.wire(self.step(index=index, kind="checkpoint")))
-        with self.assertRaises(TaskAlongError) as caught:
+        with self.assertRaises(CodeSenseiError) as caught:
             d.feed(self.wire(self.step(index=256, kind="checkpoint")))
         self.assertEqual(caught.exception.code, "agy_native_step_limit")
         legacy = self.decoder()
@@ -150,7 +150,7 @@ class NativeAntigravityProtocolTests(unittest.TestCase):
         for _ in range(2):
             d.feed(self.wire(event))
         self.assertEqual(d._parameter_bytes, 1048576)
-        with self.assertRaises(TaskAlongError) as caught:
+        with self.assertRaises(CodeSenseiError) as caught:
             d.feed(self.wire(self.step(index=1, state="ACTIVE", tool_info={"name": "write_to_file", "parameters": {}})))
         self.assertEqual(caught.exception.code, "agy_native_metadata_limit")
 
@@ -164,18 +164,18 @@ class NativeAntigravityProtocolTests(unittest.TestCase):
         new.feed(self.wire(self.init, self.result))
         self.assertEqual(new.finish(exit_code=0, stderr_metadata=metadata), expected)
         self.assertEqual(new.finish(exit_code=0, stderr=stderr), expected)
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             new.finish(exit_code=0, stderr_metadata=metadata | {"sha256": "0" * 64})
         raw = self.wire(self.init, self.result)
         bounded = self.decoder(extended_wire=True, max_output_bytes=len(raw))
         bounded.feed(raw)
-        with self.assertRaises(TaskAlongError) as caught:
+        with self.assertRaises(CodeSenseiError) as caught:
             bounded.finish(exit_code=0, stderr_metadata=metadata)
         self.assertEqual(caught.exception.code, "agy_native_output_limit")
         for bad in ({"bytes": True, "sha256": "a" * 64}, {"bytes": 0, "sha256": "a" * 64},
                     {"bytes": 1, "sha256": "bad"}, metadata | {"extra": 1}):
             d = self.decoder(extended_wire=True)
-            with self.assertRaises(TaskAlongError):
+            with self.assertRaises(CodeSenseiError):
                 d.finish(exit_code=0, stderr_metadata=bad)
 
     def test_result_limit_is_explicit_and_does_not_change_legacy_native_default(self):
@@ -187,11 +187,11 @@ class NativeAntigravityProtocolTests(unittest.TestCase):
         legacy.feed(self.wire(init, result))
         self.assertTrue(legacy.finish(exit_code=0).successful)
         extended = self.decoder(result_schema=schema, max_result_bytes=65536)
-        with self.assertRaises(TaskAlongError) as caught:
+        with self.assertRaises(CodeSenseiError) as caught:
             extended.feed(self.wire(init, result))
         self.assertEqual(caught.exception.code, "agy_native_result_limit")
         for bound in (True, 0, 1048577):
-            with self.assertRaises(TaskAlongError):
+            with self.assertRaises(CodeSenseiError):
                 self.decoder(max_result_bytes=bound)
 
     def setUp(self):
@@ -223,7 +223,7 @@ class NativeAntigravityProtocolTests(unittest.TestCase):
 
     def failure(self, *events, code=None):
         decoder = self.decoder()
-        with self.assertRaises(TaskAlongError) as failure:
+        with self.assertRaises(CodeSenseiError) as failure:
             decoder.feed(self.wire(*events))
             decoder.finish(exit_code=0)
         if code:
@@ -354,12 +354,12 @@ class NativeAntigravityProtocolTests(unittest.TestCase):
                     b'{"event":"unknown","secret":"private-canary"}\n', b'{}\n',
                     b'{"event":"init","conversation_id":"\\ud800","init":{}}\n'):
             decoder = self.decoder()
-            with self.assertRaises(TaskAlongError) as first:
+            with self.assertRaises(CodeSenseiError) as first:
                 decoder.feed(raw)
-            with self.assertRaises(TaskAlongError) as second:
+            with self.assertRaises(CodeSenseiError) as second:
                 decoder.feed(self.wire(self.init, self.result))
             self.assertIs(first.exception, second.exception)
-            with self.assertRaises(TaskAlongError) as third:
+            with self.assertRaises(CodeSenseiError) as third:
                 decoder.finish(exit_code=0)
             self.assertIs(first.exception, third.exception)
             self.assertNotIn("private-canary", str(first.exception))
@@ -369,17 +369,17 @@ class NativeAntigravityProtocolTests(unittest.TestCase):
         raw = self.wire(self.init, self.result)
         for options in ({"max_output_bytes": len(raw) - 1}, {"max_line_bytes": 20}, {"max_frames": 1}):
             decoder = self.decoder(**options)
-            with self.assertRaises(TaskAlongError):
+            with self.assertRaises(CodeSenseiError):
                 decoder.feed(raw)
                 decoder.finish(exit_code=0)
         decoder = self.decoder()
         decoder.feed(raw[:-1])
-        with self.assertRaises(TaskAlongError) as failure:
+        with self.assertRaises(CodeSenseiError) as failure:
             decoder.finish(exit_code=0)
         self.assertEqual(failure.exception.code, "agy_native_truncated_frame")
         decoder = self.decoder(max_output_bytes=len(raw))
         decoder.feed(raw)
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             decoder.finish(exit_code=0, stderr=b"x")
         deep = value = {}
         for _ in range(34):
@@ -395,27 +395,27 @@ class NativeAntigravityProtocolTests(unittest.TestCase):
         init["init"]["json_schema"] = schema
         result = copy.deepcopy(self.result)
         result["result"]["json_schema"] = schema
-        with self.assertRaises(TaskAlongError) as failure:
+        with self.assertRaises(CodeSenseiError) as failure:
             decoder.feed(self.wire(init, result))
         self.assertEqual(failure.exception.code, "agy_native_structured_output_invalid")
 
     def test_decoder_configuration_and_eof_state_are_explicit(self):
         for options in ({"max_output_bytes": True}, {"max_line_bytes": 0}, {"max_frames": 0},
                         {"expected_model": None}, {"expected_cwd": ""}):
-            with self.assertRaises(TaskAlongError) as failure:
+            with self.assertRaises(CodeSenseiError) as failure:
                 self.decoder(**options)
             self.assertEqual(failure.exception.effect_outcome, "not_sent")
         self.failure(self.init, code="agy_native_stream_incomplete")
         decoder = self.decoder()
         decoder.feed(self.wire(self.init, self.result))
         decoder.finish(exit_code=0)
-        with self.assertRaises(TaskAlongError) as failure:
+        with self.assertRaises(CodeSenseiError) as failure:
             decoder.finish(exit_code=1)
         self.assertEqual(failure.exception.code, "agy_native_finish_conflict")
         decoder = self.decoder()
         decoder.feed(self.wire(self.init, self.result))
         decoder.finish(exit_code=0)
-        with self.assertRaises(TaskAlongError) as failure:
+        with self.assertRaises(CodeSenseiError) as failure:
             decoder.feed(b"\n")
         self.assertEqual(failure.exception.code, "agy_native_decoder_closed")
 

@@ -1,6 +1,6 @@
 # ADR 0027: Execution backends and session sharing
 
-Status: proposed. Tracks [issue #30](https://github.com/malsabbagh/taskalong/issues/30).
+Status: proposed. Tracks [issue #30](https://github.com/malsabbagh/code-sensei/issues/30).
 
 ## Decision
 
@@ -19,7 +19,7 @@ selected backend, CLI, model, account and billing route intact.
 
 The adapter owns the exact native invocation, input/output protocol and
 continuation semantics. The backend owns workspace preparation, process identity,
-observation, cancellation and cleanup. TaskAlong's control plane retains the
+observation, cancellation and cleanup. Code Sensei's control plane retains the
 immutable task, checks, acceptance, operation keys, budgets, lease and effect
 journal. Qualify each adapter/backend pair against those existing boundaries.
 
@@ -82,16 +82,16 @@ execution-mode acceptance criteria open until those observed results exist.
 
 - Configured experimental Muse has a bounded real macOS proposal trial and
   manual review. It is separate from production and strict descendant
-  qualification. [Implementation and evidence](https://github.com/malsabbagh/taskalong/pull/38)
+  qualification. [Implementation and evidence](https://github.com/malsabbagh/code-sensei/pull/38)
 - The strict Darwin path quarantines an observed fork. Experimental foreground
   mode records the weaker process observations it can establish.
   [Darwin process design](0014-experimental-darwin-foreground.md)
 - The tracker records inert Docker checks. A qualified coding image/authentication
   pair, remote-job isolation evidence and session-sharing implementation are
-  outstanding. [Execution-mode tracker](https://github.com/malsabbagh/taskalong/issues/30)
+  outstanding. [Execution-mode tracker](https://github.com/malsabbagh/code-sensei/issues/30)
 - M11 proves synthetic immutable artifact transfer in both directions. M12
   tracks the actual two-harness proof and the separate E1 trial.
-  [Artifact handoff](../artifact-handoff.md) · [M12](https://github.com/malsabbagh/taskalong/issues/12)
+  [Artifact handoff](../artifact-handoff.md) · [M12](https://github.com/malsabbagh/code-sensei/issues/12)
 
 ## Proposed first slice: model-free admission preparation
 

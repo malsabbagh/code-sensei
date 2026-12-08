@@ -6,7 +6,7 @@ for p in (str(ROOT),str(TOOLS)):
     if p not in sys.path: sys.path.insert(0,p)
 import tools.release_remote as rr
 import release_remote as rr_top
-SHA='a'*40;TREE='b'*40;REPO='malsabbagh/taskalong';GH='https://api.github.com/repos/'+REPO
+SHA='a'*40;TREE='b'*40;REPO='malsabbagh/code-sensei';GH='https://api.github.com/repos/'+REPO
 CI='.github/workflows/ci.yml';DW='.github/workflows/npm-consumer.yml'
 CORE=rr._rm._CORE_JOBS;DIST=rr._rm._DISTRIBUTION_JOBS;VERS=dict(rr._rm._VERSIONS)
 GE=rr.ReleaseGateError;NF=rr.ReleaseNotFound
@@ -69,17 +69,17 @@ class T(unittest.TestCase):
         op=Op(lambda req: Resp(b'{}'));c=rr.HttpsClient(github_token='sekret',opener=op)
         c.get_json(GH+'/actions/runs/1');self.assertEqual(op.reqs[-1].get_header('Authorization'),'Bearer sekret')
         self.assertEqual(op.reqs[-1].get_header('X-github-api-version'),'2022-11-28');self.assertEqual(op.tos[-1],20)
-        for u in ['https://pypi.org/pypi/taskalong/0.1.0a1/json','https://registry.npmjs.org/@taskalong%2Fcli/0.1.0-alpha.1']:
+        for u in ['https://pypi.org/pypi/code-sensei/0.1.0a1/json','https://registry.npmjs.org/@code-sensei%2Fcli/0.1.0-alpha.1']:
             c.get_json(u);self.assertIsNone(op.reqs[-1].get_header('Authorization'))
         n=len(op.reqs)
-        for u in ['https://example.com/x','http://api.github.com/repos/'+REPO+'/x',GH+'/../x','https://pypi.org/pypi/taskalong/0.1.0a1/json?q=1','https://user@api.github.com/repos/'+REPO+'/x']:
+        for u in ['https://example.com/x','http://api.github.com/repos/'+REPO+'/x',GH+'/../x','https://pypi.org/pypi/code-sensei/0.1.0a1/json?q=1','https://user@api.github.com/repos/'+REPO+'/x']:
             with self.assertRaises(GE): c.get_json(u)
         self.assertEqual(len(op.reqs),n)
         with mock.patch.dict(os.environ,{'GH_TOKEN':'envtok','GITHUB_TOKEN':'other'}):
             op2=Op(lambda req: Resp(b'{}'));rr.HttpsClient(opener=op2).get_json(GH+'/actions/runs/1')
             self.assertEqual(op2.reqs[-1].get_header('Authorization'),'Bearer envtok')
         big=Resp(b'x'*20);c2=rr.HttpsClient(opener=Op(lambda req: big))
-        with self.assertRaises(GE): c2.get_bytes('https://registry.npmjs.org/@taskalong/cli/-/cli-0.1.0-alpha.1.tgz',max_bytes=4)
+        with self.assertRaises(GE): c2.get_bytes('https://registry.npmjs.org/@code-sensei/cli/-/cli-0.1.0-alpha.1.tgz',max_bytes=4)
         self.assertEqual(big.sizes,[5])
         for data in ['{"a":1,"a":2}'.encode(),'{"a":NaN}'.encode(),bytes([255])]:
             cc=rr.HttpsClient(github_token='sekret',opener=Op(lambda req,data=data: Resp(data)))
@@ -99,7 +99,7 @@ class T(unittest.TestCase):
         pos=['actions/runs/1','actions/runs/12/attempts/2','actions/runs/12/attempts/2/jobs?per_page=100&page=1','actions/runs/12/jobs?per_page=100&page=2','actions/runs/12/artifacts','actions/jobs/3','actions/artifacts/4','commits/'+S,'git/commits/'+S,'git/ref/tags/v0.1.0a1','git/tags/'+S,'environments/pypi','environments/npm','environments/pypi/deployment-branch-policies?per_page=100&page=1','environments/npm/deployment-branch-policies/9']
         for p in pos: c.get_json(GH+'/'+p)
         self.assertEqual(len(op.reqs),len(pos));self.assertTrue(all(r.get_header('Authorization')=='Bearer t' for r in op.reqs))
-        c.get_json('https://pypi.org/pypi/taskalong/0.1.0a1/json');self.assertIsNone(op.reqs[-1].get_header('Authorization'))
+        c.get_json('https://pypi.org/pypi/code-sensei/0.1.0a1/json');self.assertIsNone(op.reqs[-1].get_header('Authorization'))
         bad=['x','actions/runs/1/extra','actions/runs/1/','actions//runs/1','actions/runs/0','actions/runs/01','actions/runs/+1','actions/runs/'+'1'*17,'actions/runs/1a','commits/'+'A'*40,'commits/'+'a'*39,'git/tags/'+S+'/x','git/ref/tags/v0.1.0a2','environments/prod','environments/pypi/x','contents/x','actions/runs/%31','%2e%2e/actions/runs/1','actions/%2fruns/1','actions/runs/%252e%252e%252f1','actions/runs/%c0%ae%c0%af','actions/runs/%ff','actions/runs/%zz','actions/runs/1/../jobs/2','actions/runs/'+chr(0xff11),'x?next=/actions/runs/1','actions/runs/1?token=x']
         urls=[GH+'/'+p for p in bad]+['https://api.github.com/repos/other/repo/actions/runs/1'];n=len(op.reqs)
         for u in urls:
@@ -175,7 +175,7 @@ class T(unittest.TestCase):
                 return rr.qualify_source('.',10,20,client=client),st
         client=combined();r,st=runq(client)
         self.assertEqual(set(r),{'format','repository','source_sha','source_tree','versions','core','distribution','evidence_provenance','publication_allowed','tag_creation_allowed','digest'})
-        self.assertEqual((r['format'],r['repository'],r['publication_allowed'],r['tag_creation_allowed']),('taskalong-source-qualification/1',REPO,False,False))
+        self.assertEqual((r['format'],r['repository'],r['publication_allowed'],r['tag_creation_allowed']),('code-sensei-source-qualification/1',REPO,False,False))
         body=dict(r);d=body.pop('digest');self.assertEqual(d,hashlib.sha256(rr.canonical_bytes(body)).hexdigest())
         client.routes[rurl(10)][0].update(head_sha='c'*40);self.assertEqual(r['source_sha'],SHA)
         r['core']['jobs'].clear();r2,_st=runq(combined());self.assertEqual(len(r2['core']['jobs']),8)

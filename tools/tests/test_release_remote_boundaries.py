@@ -6,7 +6,7 @@ for p in (str(ROOT),str(TOOLS)):
     if p not in sys.path: sys.path.insert(0,p)
 import tools.release_remote as rr
 import release_remote as rr_top
-GE=rr.ReleaseGateError;REPO='malsabbagh/taskalong';GH='https://api.github.com/repos/'+REPO
+GE=rr.ReleaseGateError;REPO='malsabbagh/code-sensei';GH='https://api.github.com/repos/'+REPO
 BS=bytes([92]);SHA='a'*40
 class Resp:
     def __init__(s,data,status=200): s.data=data;s.pos=0;s.status=status
@@ -57,11 +57,11 @@ class T(unittest.TestCase):
                 with self.assertRaises(GE): c.get_json(GH+'/actions/runs/1')
     def test_encoded_url_traversal(self):
         op=Op();c=rr.HttpsClient(github_token='t',opener=op)
-        c.get_json('https://registry.npmjs.org/@taskalong%2Fcli/0.1.0-alpha.1')
-        c.get_json('https://registry.npmjs.org/@taskalong%2fcli/0.1.0-alpha.1')
-        c.get_json(GH+'/actions/runs/1');c.get_bytes('https://registry.npmjs.org/@taskalong/cli/-/cli-0.1.0-alpha.1.tgz',max_bytes=16)
+        c.get_json('https://registry.npmjs.org/@code-sensei%2Fcli/0.1.0-alpha.1')
+        c.get_json('https://registry.npmjs.org/@code-sensei%2fcli/0.1.0-alpha.1')
+        c.get_json(GH+'/actions/runs/1');c.get_bytes('https://registry.npmjs.org/@code-sensei/cli/-/cli-0.1.0-alpha.1.tgz',max_bytes=16)
         n=len(op.reqs);self.assertEqual(n,4)
-        bad=[GH+'/%2e%2e%2fother-repo/actions/runs/1',GH+'/%2f..%2f..%2fforeign/repo/actions/runs/1',GH+'/actions/%5cruns/1',GH+'/actions/%5Cruns/1',GH+'/%2e%2e/actions/runs/1',GH+'/actions/%2fruns/1',GH+'/actions/runs/1%2f..%2f2','https://registry.npmjs.org/@taskalong%2fcli%2f0.1.0-alpha.1','https://registry.npmjs.org/@taskalong%5ccli/0.1.0-alpha.1','https://registry.npmjs.org/@taskalong/cli/-/%2e%2e%2fcli-0.1.0-alpha.1.tgz','https://pypi.org/pypi/taskalong/%2e%2e%2f0.1.0a1/json']
+        bad=[GH+'/%2e%2e%2fother-repo/actions/runs/1',GH+'/%2f..%2f..%2fforeign/repo/actions/runs/1',GH+'/actions/%5cruns/1',GH+'/actions/%5Cruns/1',GH+'/%2e%2e/actions/runs/1',GH+'/actions/%2fruns/1',GH+'/actions/runs/1%2f..%2f2','https://registry.npmjs.org/@code-sensei%2fcli%2f0.1.0-alpha.1','https://registry.npmjs.org/@code-sensei%5ccli/0.1.0-alpha.1','https://registry.npmjs.org/@code-sensei/cli/-/%2e%2e%2fcli-0.1.0-alpha.1.tgz','https://pypi.org/pypi/code-sensei/%2e%2e%2f0.1.0a1/json']
         for u in bad:
             with self.subTest(u=u):
                 with self.assertRaises(GE): c.get_json(u)

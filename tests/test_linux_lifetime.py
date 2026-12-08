@@ -15,20 +15,20 @@ import time
 import unittest
 from typing import Callable
 from contextlib import contextmanager
-from taskalong.process import _LinuxTracker
-import taskalong
-import taskalong.process as boundary
+from code_sensei.process import _LinuxTracker
+import code_sensei
+import code_sensei.process as boundary
 from unittest.mock import patch
-from taskalong.errors import TaskAlongError
-from taskalong.process import ProcessBoundaryError, run_bounded
+from code_sensei.errors import CodeSenseiError
+from code_sensei.process import ProcessBoundaryError, run_bounded
 
 
-HELPER = Path(taskalong.__file__).resolve().parent / "_linux_lifetime.py"
+HELPER = Path(code_sensei.__file__).resolve().parent / "_linux_lifetime.py"
 
 
 class LifetimeArgumentValidationTests(unittest.TestCase):
     def test_empty_nonfirst_arguments_pass_validation_without_releasing_closed_gate(self):
-        from taskalong import _linux_lifetime as lifetime
+        from code_sensei import _linux_lifetime as lifetime
         with patch.object(lifetime, '_become_subreaper', return_value=True), \
                 patch.object(lifetime.signal, 'signal'), patch.object(lifetime.os, 'read', return_value=b'') as gate, \
                 patch.object(lifetime.os, 'close'), patch.object(lifetime, '_descendants_stopped', return_value=True), \
@@ -41,7 +41,7 @@ class LifetimeArgumentValidationTests(unittest.TestCase):
         self.assertEqual(status.call_args_list[-1].args[1]['dispatch_state'], 'not_released')
 
     def test_invalid_target_arguments_never_read_gate_or_initialize_subreaper(self):
-        from taskalong import _linux_lifetime as lifetime
+        from code_sensei import _linux_lifetime as lifetime
         for target in ([], [''], ['relative'], [None], [sys.executable, None], [sys.executable, b''],
                        [sys.executable, 'nul\0byte'], [sys.executable, '\ud800'], [sys.executable, '\udcff']):
             with self.subTest(target=repr(target)), patch.object(lifetime, '_become_subreaper') as initialize, \
@@ -367,7 +367,7 @@ class CallbackOutcomeTests(unittest.TestCase):
                 marker = Path(directory) / "must-not-run"
 
                 def fail(_receipt):
-                    raise TaskAlongError(code, "Synthetic callback failure")
+                    raise CodeSenseiError(code, "Synthetic callback failure")
 
                 with self.assertRaises(ProcessBoundaryError) as caught:
                     run_bounded([sys.executable, "-I", "-S", "-c",
@@ -405,7 +405,7 @@ class CallbackOutcomeTests(unittest.TestCase):
             )
 
             def fail(_line):
-                raise TaskAlongError("fixture_callback", "Synthetic callback failure")
+                raise CodeSenseiError("fixture_callback", "Synthetic callback failure")
 
             try:
                 with self.assertRaises(ProcessBoundaryError) as caught:
@@ -520,7 +520,7 @@ class ClosedGateShutdownTests(unittest.TestCase):
                 argv[3] = str(helper)
                 return real_popen(argv, **kwargs)
             def veto(_receipt):
-                raise TaskAlongError('cancel_pending','Synthetic closed-gate cancellation')
+                raise CodeSenseiError('cancel_pending','Synthetic closed-gate cancellation')
             started = time.monotonic()
             with patch.object(sys,'platform','linux'), patch.object(boundary.subprocess,'Popen',spawn):
                 with self.assertRaises(ProcessBoundaryError) as caught:
@@ -583,7 +583,7 @@ while not release.exists() and time.monotonic()<deadline:time.sleep(.005)
                 selected.select = observe
                 return selected
             def veto(_receipt):
-                raise TaskAlongError('cancel_pending','Synthetic closed-gate cancellation')
+                raise CodeSenseiError('cancel_pending','Synthetic closed-gate cancellation')
             try:
                 with patch.object(sys,'platform','linux'), patch.object(boundary.subprocess,'Popen',spawn), patch.object(boundary,'_signal_owned',send), patch.object(boundary.selectors,'DefaultSelector',selector):
                     with self.assertRaises(ProcessBoundaryError) as caught:

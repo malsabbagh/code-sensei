@@ -10,7 +10,7 @@ dist/
 .env
 .env.*
 !.env.example
-.taskalong/
+.code_sensei/
 
 # Operating system metadata
 .DS_Store

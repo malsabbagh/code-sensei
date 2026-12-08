@@ -7,8 +7,8 @@ import tomllib
 import unittest
 from unittest.mock import patch
 
-from taskalong.errors import TaskAlongError
-from taskalong.executors.codex_route import (SUPPORTED_CLIENT_VERSIONS,
+from code_sensei.errors import CodeSenseiError
+from code_sensei.executors.codex_route import (SUPPORTED_CLIENT_VERSIONS,
                                             normalize_route, route_overrides)
 
 
@@ -20,7 +20,7 @@ def route(backend="native-chatgpt", url="https://chatgpt.com/backend-api/codex")
 class CodexRouteTests(unittest.TestCase):
     def invalid(self, value):
         for function in (normalize_route, route_overrides):
-            with self.subTest(function=function.__name__, value=value), self.assertRaises(TaskAlongError) as error:
+            with self.subTest(function=function.__name__, value=value), self.assertRaises(CodeSenseiError) as error:
                 function(value)
             self.assertEqual(error.exception.code, "codex_route_invalid")
             self.assertEqual(error.exception.exit_code, 3)

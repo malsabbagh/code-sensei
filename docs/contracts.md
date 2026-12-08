@@ -160,7 +160,7 @@ execution is enabled. See the [driver ADR](adr/0005-claude-fixture-driver.md) an
 
 Explicit version `2.2` adds TaskSpecV2, WorkerPacketV2, ExecutionEvidence,
 InstructionBundle, ToolPolicy, SandboxPolicy and CheckBinding through
-`taskalong.execution`. It also adds closed packet-projection, result-view and
+`code_sensei.execution`. It also adds closed packet-projection, result-view and
 capabilities-view schemas. Use `schema(name, version="2.2")`,
 `seal_versioned(name, data, version="2.2")` and `read_task_spec(data)` explicitly.
 The v1 reader remains unchanged; reading a saved v1 task preserves its canonical
@@ -219,13 +219,13 @@ views do not authorize execution or publication.
 See the [admission ADR](adr/0004-single-step-execution-admission.md) and
 [maintenance operations](operations.md#v2-execution-store-boundary).
 
-Persistent stores belong to the `taskalong` application namespace. New stores
+Persistent stores belong to the `code-sensei` application namespace. New stores
 record that marker; existing untagged or foreign stores fail before journal-mode
 configuration. No automatic cross-application migration is provided.
 
-The importable facade is `taskalong.api.RunService`. Orchestrators call this facade
+The importable facade is `code_sensei.api.RunService`. Orchestrators call this facade
 rather than importing the runtime adapter or interpreting provider output. The
-CLI calls that same boundary. `python -m taskalong` and the console script have the
+CLI calls that same boundary. `python -m code_sensei` and the console script have the
 same semantics. Help and version require no state, repository or network access.
 Read-only status and events never launch or reconcile a run implicitly.
 Repository/profile registration, `configure_review`, `configure_command_sandbox`,
@@ -239,7 +239,7 @@ Version `1.0` contains exactly these twelve offline Draft 2020-12 schemas:
 `task-spec`, `task-run`, `run-event`, `worker-packet`, `worker-result`,
 `execution-observation`, `evidence`, `acceptance`, `authority`, `effect-intent`,
 `command-result`, and `runtime-profile`. Their IDs are
-`urn:taskalong:schema:v1:<name>`. Unknown root/nested contract fields and unsupported
+`urn:code-sensei:schema:v1:<name>`. Unknown root/nested contract fields and unsupported
 versions fail. Explicit metadata mappings (`extensions`, event payloads, private
 profile policy, summary records) are bounded and grant no authority. Extensions
 use namespaced keys. There is no remote schema resolution.
@@ -259,9 +259,9 @@ scope, effect, criterion and evidence lists are sorted/deduplicated at admission
 semantic arrays such as argv retain order. A changed semantic input changes the
 digest. IDs and human-readable names grant no authority.
 
-Frozen document types in `taskalong.contracts` store canonical bytes. `from_dict`
+Frozen document types in `code_sensei.contracts` store canonical bytes. `from_dict`
 validates; `to_dict` returns an independent copy. Runtime protocol records live
-in `taskalong.executors.base`; they carry no acceptance or publishing capability.
+in `code_sensei.executors.base`; they carry no acceptance or publishing capability.
 The protocol names provider-neutral start/status/cancel/resume operations, while
 this first adapter requires `RunService` to own their durable lifecycle.
 `CodexCLI.start` and `.resume` return the unsupported `supervisor_required`
@@ -352,21 +352,21 @@ from these contracts.
 
 ## Offline semantic documents v2
 
-`taskalong.bindings.HarnessInstallation`, `ProviderProfile` and `ExecutionBinding`
+`code_sensei.bindings.HarnessInstallation`, `ProviderProfile` and `ExecutionBinding`
 are frozen canonical documents using schema version `2.0`. Their three schemas
-have IDs `urn:taskalong:schema:v2:<name>`. They are descriptive data only: no
+have IDs `urn:code-sensei:schema:v2:<name>`. They are descriptive data only: no
 registration, trusted resolution, DB migration, task v2, driver selection or
 production admission is implemented here. Existing v1 APIs, canonical bytes,
 digests and schema resources keep their original behavior.
 
 ```python
 from importlib import resources
-from taskalong.bindings import HarnessInstallation
-from taskalong.validation import schema, schema_names, validate_versioned
+from code_sensei.bindings import HarnessInstallation
+from code_sensei.validation import schema, schema_names, validate_versioned
 
 assert len(schema_names()) == 12  # Existing default remains v1.
 assert len(schema_names(version="2.0")) == 3
-resource = resources.files("taskalong.resources").joinpath(
+resource = resources.files("code_sensei.resources").joinpath(
     "examples", "v2", "harness-installation.json")
 installation = HarnessInstallation(resource.read_bytes())
 document = validate_versioned("harness-installation", installation.to_dict(),
@@ -435,9 +435,9 @@ silently reinterpreted. Production refusal remains in force.
 
 ## Offline qualification v2.1
 
-`taskalong.qualification` adds frozen `QualificationReceipt`,
+`code_sensei.qualification` adds frozen `QualificationReceipt`,
 `QualificationDecision` and `CapabilityReport` records. Read them with explicit
-version `2.1`; its schema IDs use `urn:taskalong:schema:v2.1:<name>`. Existing
+version `2.1`; its schema IDs use `urn:code-sensei:schema:v2.1:<name>`. Existing
 v1 defaults and M1's exact v2.0 enumeration, schemas and canonical examples remain
 unchanged. Shared subject, observation, evidence-reference and trust-policy
 shapes are embedded in the receipt schema and resolve only in the offline 2.1
@@ -508,10 +508,10 @@ runtime evidence. This example trusts only those fixed generated inputs:
 ```python
 import hashlib
 from importlib import resources
-from taskalong.bindings import ExecutionBinding, HarnessInstallation, ProviderProfile
-from taskalong.qualification import EvidenceStore, QualificationReceipt, TrustPolicy, evaluate
+from code_sensei.bindings import ExecutionBinding, HarnessInstallation, ProviderProfile
+from code_sensei.qualification import EvidenceStore, QualificationReceipt, TrustPolicy, evaluate
 
-root = resources.files("taskalong.resources")
+root = resources.files("code_sensei.resources")
 example = root.joinpath("examples/v2.1")
 binding = ExecutionBinding(example.joinpath("binding-fixture.json").read_bytes())
 installation = HarnessInstallation(root.joinpath("examples/v2/harness-installation.json").read_bytes())
@@ -541,11 +541,11 @@ separate milestones.
 
 ## Runtime experiment documents
 
-`taskalong.runtime_qualification` provides immutable `ExperimentPlan`,
+`code_sensei.runtime_qualification` provides immutable `ExperimentPlan`,
 `RuntimeProofManifest`, `ProofEvidence` and `RuntimeReplayReport` readers plus
 pure `validate_proof`/`validate_replay`. The standalone resource is
 `qualification/v1/proof-manifest.schema.json`, URI
-`urn:taskalong:qualification:v1:proof-manifest`; its format is `1.0`. It adds no
+`urn:code-sensei:qualification:v1:proof-manifest`; its format is `1.0`. It adds no
 TaskSpec/DriverConfig version and changes no existing schema-name enumeration,
 SQL or M2 evidence-reference meaning.
 
@@ -579,7 +579,7 @@ child-identity proof, privilege grant or public report field.
 Family 2.8 has ten explicit resources: task-spec, driver-config, worker-packet,
 worker-result, packet-projection, reviewer-profile, trial-activation,
 publish-intent, review-receipt and local-review-assessment. The immutable readers
-live in `taskalong.trial`. All earlier resource bytes and version enumerations
+live in `code_sensei.trial`. All earlier resource bytes and version enumerations
 retain their meanings. The 2.8 production tag describes intended work, not
 qualified execution. There is no registered E1 runtime factory.
 
@@ -592,7 +592,7 @@ observation, never a runnable document with invented defaults:
 
 ```python
 from datetime import datetime, timezone
-from taskalong.trial_control import inspect_trial_route
+from code_sensei.trial_control import inspect_trial_route
 
 report = inspect_trial_route(at=datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"))
 assert report["missing"]
@@ -609,7 +609,7 @@ are private; the receipt contains hash/size references. Evidence allows at most
 128 unique entries, 1 MiB each and 16 MiB aggregate, including empty streams.
 These limits do not change M2 or M9 evidence semantics.
 
-The named `taskalong-process-redaction-v1` capture contract compares each
+The named `code-sensei-process-redaction-v1` capture contract compares each
 original stream separately with the existing standard redaction and UTF-8
 replacement ProcessResult representation, and checks their combined raw byte
 count. Swapped, unrelated or additionally transformed stream representations
@@ -641,7 +641,7 @@ cannot substitute. This helper creates no grant, and no new authorizer is expose
 
 Assessment status may be `consistent`, `awaiting_assessment` or `blocked`.
 Installation qualification remains `unknown` in this preparation. The aggregate
-`taskalong_local_review_gate` remains blocked for
+`code_sensei_local_review_gate` remains blocked for
 `reviewer_qualification_unverified`, or awaiting missing assessments. Consistency
 does not change a raw CLI exit 1/2 into exit 0 or satisfy the separate native
 App stage. See [the E1 ADR](adr/0010-e1-offline-trial-preparation.md).

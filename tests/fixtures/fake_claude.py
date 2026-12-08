@@ -43,7 +43,7 @@ if packet["schema_version"] == "2.4":
     assert args.effort is None and args.model == "fixture-claude-model"
     endpoint = os.environ.get("ANTHROPIC_BASE_URL")
     assert endpoint in ("http://127.0.0.1:11434", "https://ollama.com")
-    expected_token = "ollama" if endpoint.startswith("http:") else "taskalong-fixture-ollama-cloud-1"
+    expected_token = "ollama" if endpoint.startswith("http:") else "code-sensei-fixture-ollama-cloud-1"
     token = os.environ.get("ANTHROPIC_AUTH_TOKEN")
     allowed = {"ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY"}
     unexpected = any((key.startswith(("ANTHROPIC_", "OPENAI_", "OLLAMA_", "GH_", "GITHUB_", "AWS_"))

@@ -10,9 +10,9 @@ import unittest
 import uuid
 from unittest.mock import patch
 
-from taskalong.process import ProcessBoundaryError, receipt_is_alive, run_bounded
-from taskalong._supervisor import run_guard
-from taskalong.errors import TaskAlongError
+from code_sensei.process import ProcessBoundaryError, receipt_is_alive, run_bounded
+from code_sensei._supervisor import run_guard
+from code_sensei.errors import CodeSenseiError
 
 
 class ProcessTests(unittest.TestCase):
@@ -28,7 +28,7 @@ class ProcessTests(unittest.TestCase):
         self.assertTrue(result.termination_confirmed)
 
     def test_invalid_argument_vectors_refuse_before_process_or_gate_creation(self):
-        from taskalong import process as boundary
+        from code_sensei import process as boundary
         cases = [None, [], (), '', 'command', b'command', {}, {sys.executable}, iter([sys.executable]),
                  [''], ['', 'later'], [None], [sys.executable, None], [sys.executable, 1],
                  [sys.executable, b''], [sys.executable, 'nul\0byte'], ['nul\0executable'],
@@ -44,7 +44,7 @@ class ProcessTests(unittest.TestCase):
                     effect.assert_not_called()
 
     def test_empty_arguments_do_not_bypass_existing_resource_validation(self):
-        from taskalong import process as boundary
+        from code_sensei import process as boundary
         for options in ({'timeout_seconds': 0}, {'signal_grace_seconds': -1},
                         {'max_output_bytes': 0}, {'stdin': b'x' * (1048576 + 1)}):
             with self.subTest(options=list(options)), patch.object(boundary.subprocess, 'Popen') as spawn:
@@ -74,7 +74,7 @@ class ProcessTests(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform == "darwin", "Darwin owned signal denial")
     def test_denied_owned_signals_return_unknown_before_finite_child_exits(self):
-        from taskalong import process as boundary
+        from code_sensei import process as boundary
         with tempfile.TemporaryDirectory() as raw:
             root = Path(raw).resolve()
             release, finished = root/"release", root/"finished"
@@ -123,7 +123,7 @@ class ProcessTests(unittest.TestCase):
             self._signal_denial_after_real_exit(Path(raw).resolve()/"release")
 
     def _signal_denial_after_real_exit(self, release):
-        from taskalong import process as boundary
+        from code_sensei import process as boundary
         real_signal = os.killpg
         children, denied, ready = [], [], []
         real_spawn = boundary.subprocess.Popen
@@ -159,7 +159,7 @@ class ProcessTests(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform == "darwin", "Darwin owned signal fault campaign")
     def test_later_signal_denials_preserve_failure_and_real_lifetime_facts(self):
-        from taskalong import process as boundary
+        from code_sensei import process as boundary
         for selected in (signal.SIGTERM, signal.SIGKILL):
             with self.subTest(signal=selected), tempfile.TemporaryDirectory() as raw:
                 release = Path(raw).resolve()/"release"
@@ -196,7 +196,7 @@ class ProcessTests(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform == "darwin", "Darwin owned identity query denial")
     def test_ownership_query_denial_cannot_authorize_a_signal(self):
-        from taskalong import process as boundary
+        from code_sensei import process as boundary
         ready = []
         real_signal = os.killpg
         sent = []
@@ -216,7 +216,7 @@ class ProcessTests(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform == "darwin", "Darwin final cleanup fault campaign")
     def test_final_signal_denial_does_not_replace_primary_observation_failure(self):
-        from taskalong import process as boundary
+        from code_sensei import process as boundary
         with tempfile.TemporaryDirectory() as raw:
             release = Path(raw).resolve()/"release"
             code = ("import time,pathlib;release=pathlib.Path("+repr(str(release))+");"
@@ -257,7 +257,7 @@ class ProcessTests(unittest.TestCase):
                     child.wait(timeout=4)
 
     def test_cleanup_failures_preserve_gate_refusal_and_attempt_remaining_closes(self):
-        from taskalong import process as boundary
+        from code_sensei import process as boundary
         real_wait, real_selector = boundary.subprocess.Popen.wait, boundary.selectors.DefaultSelector
         real_close = boundary._LinuxTracker.close if sys.platform == "linux" else boundary._DescendantTracker.close
         tracker_type = boundary._LinuxTracker if sys.platform == "linux" else boundary._DescendantTracker
@@ -281,7 +281,7 @@ class ProcessTests(unittest.TestCase):
             children.append(child)
             return child
         def veto(_):
-            raise TaskAlongError("cancel_pending", "Synthetic gate refusal", effect_outcome="not_sent")
+            raise CodeSenseiError("cancel_pending", "Synthetic gate refusal", effect_outcome="not_sent")
         try:
             with patch.object(boundary.selectors, "DefaultSelector", selector), \
                     patch.object(tracker_type, "close", close_tracker), patch.object(boundary.subprocess, "Popen", spawn), \
@@ -303,7 +303,7 @@ class ProcessTests(unittest.TestCase):
                 real_wait(child, timeout=4)
 
     def test_failed_pipe_close_does_not_skip_other_owned_pipes(self):
-        from taskalong import process as boundary
+        from code_sensei import process as boundary
         real_spawn, children, closes = boundary.subprocess.Popen, [], []
         class FailingClose:
             def __init__(self, pipe, name):
@@ -418,7 +418,7 @@ class ProcessTests(unittest.TestCase):
             root = Path(raw).resolve()
             run_id = str(uuid.uuid4())
             with run_guard(root, run_id):
-                with self.assertRaises(TaskAlongError) as result:
+                with self.assertRaises(CodeSenseiError) as result:
                     with run_guard(root, run_id): pass
                 self.assertEqual(result.exception.code, "supervisor_owned")
             path = root / "guards" / (run_id + ".lock")
@@ -432,7 +432,7 @@ class ProcessTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as raw:
             target = Path(raw).resolve() / "must-not-dispatch"
             receipts = []
-            with patch("taskalong.process.select.kqueue", side_effect=OSError("unavailable")):
+            with patch("code_sensei.process.select.kqueue", side_effect=OSError("unavailable")):
                 with self.assertRaises(ProcessBoundaryError) as error:
                     self.run_python("from pathlib import Path;Path("+repr(str(target))+").write_text('bad')", on_spawn=receipts.append)
             self.assertEqual(error.exception.code, "runtime_lifecycle_unsupported")

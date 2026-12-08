@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Synthetic gh process boundary. Only a qualification wrapper selects its state.
 
-Wrapper sets TASKALONG_FAKE_GH_STATE before runpy.run_path. This program is test
+Wrapper sets CODE_SENSEI_FAKE_GH_STATE before runpy.run_path. This program is test
 material, never a distributed publisher or production executable.
 """
 import json
@@ -12,7 +12,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 
 def main():
-    path = Path(os.environ["TASKALONG_FAKE_GH_STATE"])
+    path = Path(os.environ["CODE_SENSEI_FAKE_GH_STATE"])
     state = json.loads(path.read_text())
     argv = sys.argv[1:]
     if argv[:3] != ["api", "--hostname", "github.com"]:

@@ -13,12 +13,12 @@ from unittest.mock import patch
 import test_local_provider_runtime as runtime_controls
 from test_handoff_campaign import fixture
 from test_local_provider_adapters import wire
-from taskalong import configured_handoff as handoff, handoff_admission
-from taskalong import local_provider_runtime as owner
-from taskalong.api import RunService
-from taskalong.errors import TaskAlongError
-from taskalong.process import ProcessReceipt
-from taskalong.validation import canonical_bytes, digest
+from code_sensei import configured_handoff as handoff, handoff_admission
+from code_sensei import local_provider_runtime as owner
+from code_sensei.api import RunService
+from code_sensei.errors import CodeSenseiError
+from code_sensei.process import ProcessReceipt
+from code_sensei.validation import canonical_bytes, digest
 
 NOTE = "Use the fixed input.\nPreserve café.\n"
 
@@ -116,10 +116,10 @@ class ConfiguredHandoffTests(unittest.TestCase):
             self.assertEqual(producer["native"]["authenticated_account"], "unknown")
             self.assertEqual(self.phase("producer", "first"), producer)
             called.assert_not_called()
-            with self.assertRaisesRegex(TaskAlongError, "evidence") as conflict:
+            with self.assertRaisesRegex(CodeSenseiError, "evidence") as conflict:
                 self.phase("producer", "other")
             self.assertEqual(conflict.exception.code, "operation_key_conflict")
-            with self.assertRaises(TaskAlongError) as mismatch:
+            with self.assertRaises(CodeSenseiError) as mismatch:
                 self.phase("consumer", "second", "0" * 64)
             self.assertEqual(mismatch.exception.code, "campaign_artifact_mismatch")
             self.assertEqual(self.base.claims(), 1)
@@ -150,7 +150,7 @@ class ConfiguredHandoffTests(unittest.TestCase):
         self.assertEqual(self.store.setting(slot + "-receipt"), consumer)
         # Contradictory terminal slots must not get selected by read order.
         self.store.set_setting(slot + "-hold", consumer)
-        with self.assertRaises(TaskAlongError) as conflict:
+        with self.assertRaises(CodeSenseiError) as conflict:
             self.service.configured_handoff_status("generated-campaign")
         self.assertEqual(conflict.exception.code, "campaign_history_changed")
 
@@ -161,7 +161,7 @@ class ConfiguredHandoffTests(unittest.TestCase):
         held = producer | {"state": "blocked"}
         held["digest"] = digest(held)
         self.store.set_setting(slot, held)
-        with patch.object(owner, "run") as called, self.assertRaises(TaskAlongError) as unusable:
+        with patch.object(owner, "run") as called, self.assertRaises(CodeSenseiError) as unusable:
             self.phase("consumer", "consumer-key", producer["artifact"]["sha256"])
         self.assertEqual(unusable.exception.code, "campaign_history_changed")
         called.assert_not_called()
@@ -171,12 +171,12 @@ class ConfiguredHandoffTests(unittest.TestCase):
         with patch.object(owner, "_process", side_effect=native):
             producer = self.phase("producer", "first")
         self.options["destinations"] = ["fixture-a", "other"]
-        with patch.object(owner, "run") as called, self.assertRaises(TaskAlongError) as selection:
+        with patch.object(owner, "run") as called, self.assertRaises(CodeSenseiError) as selection:
             self.phase("consumer", "second", producer["artifact"]["sha256"])
         self.assertEqual(selection.exception.code, "campaign_selection_conflict")
         self.options["destinations"] = ["fixture-a", "fixture-b"]
         deadline = self.store.setting("configured-handoff:generated-campaign:selection")["deadline_ms"]
-        with patch.object(handoff, "time") as clock, self.assertRaises(TaskAlongError) as expired:
+        with patch.object(handoff, "time") as clock, self.assertRaises(CodeSenseiError) as expired:
             clock.time.return_value = (deadline + 1000) / 1000
             self.phase("consumer", "second", producer["artifact"]["sha256"])
         self.assertEqual(expired.exception.code, "campaign_deadline_expired")
@@ -186,12 +186,12 @@ class ConfiguredHandoffTests(unittest.TestCase):
         called.assert_not_called()
 
     def test_private_runtime_options_are_bound_and_expired_deadline_refuses_before_work(self):
-        from taskalong.store import identifier
+        from code_sensei.store import identifier
         for options, reason in [
                 ({"_admit": lambda *_: None}, "campaign_run_binding_invalid"),
                 ({"_run_id": identifier(), "_admit": lambda *_: None, "_deadline_ms": 0}, "campaign_run_binding_invalid"),
                 ({"_run_id": identifier(), "_admit": lambda *_: None, "_deadline_ms": 1}, "provider_deadline_expired")]:
-            with self.subTest(reason=reason), patch.object(owner, "prepare") as prepare, self.assertRaises(TaskAlongError) as rejected:
+            with self.subTest(reason=reason), patch.object(owner, "prepare") as prepare, self.assertRaises(CodeSenseiError) as rejected:
                 owner.run(self.store, "codex", request=self.base.request(), **options)
             self.assertEqual(rejected.exception.code, reason)
             prepare.assert_not_called()
@@ -199,7 +199,7 @@ class ConfiguredHandoffTests(unittest.TestCase):
 
     def test_keyed_ordinary_runs_refuse_unavailable_provider_and_conflicting_inflight_output(self):
         request = self.base.request()
-        with patch.object(owner, "run") as process, self.assertRaises(TaskAlongError) as unknown:
+        with patch.object(owner, "run") as process, self.assertRaises(CodeSenseiError) as unknown:
             self.service.run_provider("not-configured-here", request=request, operation_key="unknown")
         self.assertEqual(unknown.exception.code, "provider_unavailable")
         self.assertIsNone(self.store.setting("configured-provider-operation:unknown"))
@@ -208,7 +208,7 @@ class ConfiguredHandoffTests(unittest.TestCase):
         with patch.object(owner, "run", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
             self.service.run_provider("codex", request=request, operation_key="ordinary", output=root / "first")
         reserved = self.store.setting("configured-provider-operation:ordinary")
-        with patch.object(owner, "run") as process, self.assertRaises(TaskAlongError) as conflict:
+        with patch.object(owner, "run") as process, self.assertRaises(CodeSenseiError) as conflict:
             self.service.run_provider("codex", request=request, operation_key="ordinary", output=root / "second")
         self.assertEqual(conflict.exception.code, "operation_key_conflict")
         process.assert_not_called()
@@ -224,18 +224,18 @@ class ConfiguredHandoffTests(unittest.TestCase):
         first.mkdir(mode=0o700)
         second.mkdir(mode=0o700)
         before = owner._event(self.store, initial, first, "preflight")
-        with self.assertRaises(TaskAlongError) as duplicate:
+        with self.assertRaises(CodeSenseiError) as duplicate:
             owner._event(self.store, initial, second, "preflight")
         self.assertEqual(duplicate.exception.code, "provider_history_conflict")
         self.assertEqual(self.store.setting("provider-run:" + identity), before)
         missing = before | {"run_id": "missing-history"}
-        with self.assertRaises(TaskAlongError) as gap:
+        with self.assertRaises(CodeSenseiError) as gap:
             owner._event(self.store, missing, second, "starting")
         self.assertEqual(gap.exception.code, "provider_history_conflict")
         self.assertIsNone(self.store.setting("provider-run:missing-history"))
 
     def test_handoff_cli_routes_only_contract_fields_and_reports_refusals(self):
-        from taskalong.cli import main
+        from code_sensei.cli import main
         def cli(*args):
             stdout, stderr = StringIO(), StringIO()
             with redirect_stdout(stdout), redirect_stderr(stderr):
@@ -243,7 +243,7 @@ class ConfiguredHandoffTests(unittest.TestCase):
             return code, json.loads(stdout.getvalue())
         path = self.base.root / "candidate.json"
         path.write_text('{"fixture":"reference"}')
-        with patch("taskalong.api.RunService", autospec=True) as sessions:
+        with patch("code_sensei.api.RunService", autospec=True) as sessions:
             service = sessions.return_value.__enter__.return_value
             service.candidate_receipt.return_value = {"state": "blocked", "blockers": [{"effect_outcome": "not_sent"}]}
             code, _ = cli("candidate-receipt", "--repository", str(self.base.repo), "--candidate", str(path))
@@ -272,7 +272,7 @@ class ConfiguredHandoffTests(unittest.TestCase):
         blob = self.store.blob_root / sha
         blob.chmod(0o600)
         blob.write_bytes(b"changed\n")
-        with patch.object(owner, "_process") as called, self.assertRaises(TaskAlongError):
+        with patch.object(owner, "_process") as called, self.assertRaises(CodeSenseiError):
             self.phase("consumer", "c", sha)
         called.assert_not_called()
         self.assertEqual(self.base.claims(), 1)
@@ -283,7 +283,7 @@ class ConfiguredHandoffTests(unittest.TestCase):
         with patch.object(owner, "_process", side_effect=root_only) as called:
             first = self.phase("producer", "p")
             self.assertEqual(first["native"]["owned_descendant_cessation"], "unknown")
-            with self.assertRaises(TaskAlongError):
+            with self.assertRaises(CodeSenseiError):
                 self.phase("consumer", "c", hashlib.sha256(NOTE.encode()).hexdigest())
             self.assertEqual(called.call_count, 1)
 
@@ -294,15 +294,15 @@ class ConfiguredHandoffTests(unittest.TestCase):
         staged = Path(event["proposal_path"])
         staged.chmod(0o600)
         staged.write_bytes(b"changed retained patch")
-        with patch.object(owner, "run") as called, self.assertRaises(TaskAlongError):
+        with patch.object(owner, "run") as called, self.assertRaises(CodeSenseiError):
             self.service.configured_handoff_status("generated-campaign")
         called.assert_not_called()
         self.assertEqual(self.base.claims(), 1)
 
     def test_revocation_at_dispatch_boundary_and_uncertain_reservation_do_not_restart(self):
-        denied = TaskAlongError("m9_receipt_revoked", "Fixture proof was revoked.", exit_code=3)
+        denied = CodeSenseiError("m9_receipt_revoked", "Fixture proof was revoked.", exit_code=3)
         with patch.object(handoff_admission, "admit", side_effect=[self.admitted, denied]), \
-                patch.object(owner, "_process") as native_call, self.assertRaises(TaskAlongError) as caught:
+                patch.object(owner, "_process") as native_call, self.assertRaises(CodeSenseiError) as caught:
             self.service.configured_handoff(phase="producer", key="revoked", **self.options)
         self.assertEqual(caught.exception.code, "m9_receipt_revoked")
         native_call.assert_not_called()
@@ -323,7 +323,7 @@ class ConfiguredHandoffTests(unittest.TestCase):
 
         with patch.object(handoff_admission, "admit", side_effect=readmission), \
                 patch.object(handoff_admission, "mode_evidence", return_value=(self.admitted[0], {}, self.proof)), \
-                patch.object(owner, "_process", side_effect=native) as process, self.assertRaises(TaskAlongError) as rejected:
+                patch.object(owner, "_process", side_effect=native) as process, self.assertRaises(CodeSenseiError) as rejected:
             self.service.configured_handoff(phase="producer", key="changed-trust", **self.options)
         self.assertEqual(rejected.exception.code, "campaign_dispatch_binding_changed")
         process.assert_not_called()
@@ -348,7 +348,7 @@ class ConfiguredHandoffTests(unittest.TestCase):
 
         with patch.object(handoff_admission, "admit", return_value=self.admitted), \
                 patch.object(handoff_admission, "mode_evidence", side_effect=lambda _: (self.admitted[0], {}, current)), \
-                patch.object(owner, "_process", side_effect=gated_fixture), self.assertRaises(TaskAlongError) as rejected:
+                patch.object(owner, "_process", side_effect=gated_fixture), self.assertRaises(CodeSenseiError) as rejected:
             self.service.configured_handoff(phase="producer", key="release", **self.options)
         self.assertEqual(rejected.exception.code, "campaign_dispatch_binding_changed")
         self.assertEqual(released, [])
@@ -363,11 +363,11 @@ class ConfiguredHandoffTests(unittest.TestCase):
         (dist / "fixture.tar.gz").write_bytes(b"sdist fixture")
         for source in (self.base.root, self.base.repo):
             with self.subTest(source=source.name):
-                with self.assertRaises(TaskAlongError) as rejected:
+                with self.assertRaises(CodeSenseiError) as rejected:
                     handoff_admission.installed_build(source, dist, {"commit": self.base.base})
                 self.assertEqual((rejected.exception.code, rejected.exception.exit_code), ("campaign_build_mismatch", 3))
-        with patch("taskalong.workspace.subprocess.run", side_effect=FileNotFoundError), \
-                self.assertRaises(TaskAlongError) as unavailable:
+        with patch("code_sensei.workspace.subprocess.run", side_effect=FileNotFoundError), \
+                self.assertRaises(CodeSenseiError) as unavailable:
             handoff_admission.installed_build(self.base.repo, dist, {"commit": self.base.base})
         self.assertEqual(unavailable.exception.code, "git_unavailable")
 
@@ -386,14 +386,14 @@ class ConfiguredHandoffTests(unittest.TestCase):
         options = self.options | {"manifest": str(manifest), "trust_policy": str(trust),
             "campaign_sha256": hashlib.sha256(canonical_bytes(json.loads(manifest.read_bytes()))).hexdigest(),
             "destinations": ["destination-a", "destination-b"]}
-        with patch.object(owner, "run") as called, self.assertRaises(TaskAlongError) as caught:
+        with patch.object(owner, "run") as called, self.assertRaises(CodeSenseiError) as caught:
             self.service.configured_handoff(phase="producer", key="denied", **options)
         self.assertIn(caught.exception.code, {"proof_not_actual_provider", "proof_not_current"})
         called.assert_not_called()
         self.assertEqual(self.service.configured_handoff_status("generated-campaign")["phases"], {})
 
     def test_route_subject_is_checked_against_config_not_only_m9_declarations(self):
-        from taskalong import __version__
+        from code_sensei import __version__
         host = {"os": "linux", "architecture": "x86_64"}
         context = self.base.root / "context.json"
         context.write_bytes(b"synthetic independently supplied context")
@@ -427,9 +427,9 @@ class ConfiguredHandoffTests(unittest.TestCase):
                 with self.subTest(route=name, field=field):
                     changed = copy.deepcopy(route)
                     changed[part][field] = wrong
-                    with self.assertRaises(TaskAlongError):
+                    with self.assertRaises(CodeSenseiError):
                         handoff_admission.check_route(self.store, changed, name, context, host, spec)
             route["binding"]["budget"]["hard_token_cap_required"] = True
-            with self.assertRaises(TaskAlongError):
+            with self.assertRaises(CodeSenseiError):
                 handoff_admission.check_route(self.store, route, name, context, host, spec)
         self.assertEqual(self.base.claims(), 0)

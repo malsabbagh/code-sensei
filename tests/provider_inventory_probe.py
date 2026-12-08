@@ -14,18 +14,18 @@ def observe(installed):
     env.pop("PYTHONPATH", None)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     if installed:
-        command = [str(Path(sys.executable).with_name("taskalong"))]
+        command = [str(Path(sys.executable).with_name("code-sensei"))]
     else:
         src = Path(__file__).resolve().parents[1] / "src"
         env["PYTHONPATH"] = str(src)
-        command = [sys.executable, "-P", "-m", "taskalong"]
+        command = [sys.executable, "-P", "-m", "code_sensei"]
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp).resolve()
         if not installed:
             location = subprocess.run(
-                [sys.executable, "-P", "-c", "from importlib.util import find_spec; print(find_spec('taskalong').origin)"],
+                [sys.executable, "-P", "-c", "from importlib.util import find_spec; print(find_spec('code_sensei').origin)"],
                 cwd=root, env=env, text=True, capture_output=True, check=True, timeout=15)
-            if Path(location.stdout.strip()).resolve() != src / "taskalong" / "__init__.py":
+            if Path(location.stdout.strip()).resolve() != src / "code_sensei" / "__init__.py":
                 raise RuntimeError("The source probe did not select this checkout.")
 
         def cli(*args):

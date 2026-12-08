@@ -343,18 +343,18 @@ def _inventory_measurements(deadline, origin, artifact_inventory=None):
     if origin == "source" and str(source_root) not in sys.path:
         sys.path.insert(0, str(source_root))
     try:
-        package = importlib.import_module("taskalong")
+        package = importlib.import_module("code_sensei")
     except ImportError:
         raise _Blocked("runtime_package_unavailable") from None
     try:
-        rq = importlib.import_module("taskalong.runtime_qualification")
+        rq = importlib.import_module("code_sensei.runtime_qualification")
     except ImportError:
         raise _Blocked("runtime_dependency_unavailable") from None
     package_root = Path(package.__file__).absolute().parent
     watch = []
     frozen = None
     if origin == "source":
-        if package_root.resolve() != (source_root / "taskalong").resolve():
+        if package_root.resolve() != (source_root / "code_sensei").resolve():
             raise _Blocked("runtime_package_origin_mismatch")
         inventory_path = root / "distribution-inventory.json"
         raw = _bounded_input(inventory_path, deadline)
@@ -362,7 +362,7 @@ def _inventory_measurements(deadline, origin, artifact_inventory=None):
         paths = declared["wheel_sources"]
         if type(paths) is not list or len(paths) > 512 or len(set(paths)) != len(paths):
             raise _Blocked("runtime_inventory_invalid")
-        names = [name.removeprefix("src/") for name in paths if type(name) is str and name.startswith("src/taskalong/")]
+        names = [name.removeprefix("src/") for name in paths if type(name) is str and name.startswith("src/code_sensei/")]
         if len(names) != len(paths):
             raise _Blocked("runtime_inventory_invalid")
         watch.append((inventory_path, {"sha256": hashlib.sha256(raw).hexdigest(), "size_bytes": len(raw)}, False, 65536))
@@ -372,8 +372,8 @@ def _inventory_measurements(deadline, origin, artifact_inventory=None):
         if (package_root.is_symlink() or not package_root.resolve().is_relative_to(Path(sys.prefix).resolve())
                 or package_root.resolve().is_relative_to(root)):
             raise _Blocked("runtime_package_origin_mismatch")
-        distribution = _distribution("taskalong")
-        located = Path(distribution.locate_file("taskalong/__init__.py")).absolute()
+        distribution = _distribution("code-sensei")
+        located = Path(distribution.locate_file("code_sensei/__init__.py")).absolute()
         if (package_root / "__init__.py" != located or package_root.is_symlink()
                 or not package_root.resolve().is_relative_to(Path(sys.prefix).resolve())
                 or package_root.resolve().is_relative_to(root)):
@@ -392,11 +392,11 @@ def _inventory_measurements(deadline, origin, artifact_inventory=None):
             raise _Blocked("runtime_installed_inventory_invalid")
         names = sorted(frozen["payloads"])
         watch.append((Path(artifact_inventory), {"sha256": hashlib.sha256(raw).hexdigest(), "size_bytes": len(raw)}, False, 65536))
-    if not {"taskalong/runtime_qualification.py", "taskalong/resources/qualification/v1/proof-manifest.schema.json"} <= set(names):
+    if not {"code_sensei/runtime_qualification.py", "code_sensei/resources/qualification/v1/proof-manifest.schema.json"} <= set(names):
         raise _Blocked("runtime_inventory_invalid")
     payloads = {}
     for name in names:
-        if (type(name) is not str or not name.startswith("taskalong/") or len(name) > 512
+        if (type(name) is not str or not name.startswith("code_sensei/") or len(name) > 512
                 or any(re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", part) is None for part in name.split("/"))):
             raise _Blocked("runtime_inventory_invalid")
         path = package_root.parent / name
@@ -430,7 +430,7 @@ def _inventory_measurements(deadline, origin, artifact_inventory=None):
         project_info = {"sha256": hashlib.sha256(project_raw).hexdigest(), "size_bytes": len(project_raw)}
         package_version = tomllib.loads(project_raw.decode())["project"]["version"]
     else:
-        distribution = _distribution("taskalong")
+        distribution = _distribution("code-sensei")
         project_path = _metadata_path(distribution)
         project_info = _measure(project_path, deadline, maximum=1048576)
         package_version = distribution.version
@@ -449,7 +449,7 @@ def _inventory_measurements(deadline, origin, artifact_inventory=None):
             "version": platform.version(), "machine": platform.machine(), "privilege": _controller_privilege()}
     backend = ("linux-child-subreaper" if sys.platform == "linux" else
                "darwin-kqueue-no-fork" if sys.platform == "darwin" and hasattr(select, "kqueue") else "unsupported")
-    components = {name: payloads[name] for name in ("taskalong/process.py", "taskalong/_linux_lifetime.py")
+    components = {name: payloads[name] for name in ("code_sensei/process.py", "code_sensei/_linux_lifetime.py")
                   if name in payloads and (sys.platform == "linux" or name.endswith("/process.py"))}
     backend_digest = rq.digest(components, exclude_digest=False) if backend != "unsupported" else None
     runner = _measure(Path(__file__).absolute(), deadline)
@@ -475,7 +475,7 @@ def _run_canaries(rq, writer, plan, context, facts, campaign_deadline):
     import time
     from dataclasses import asdict
     from pathlib import Path
-    from taskalong import process
+    from code_sensei import process
 
     helper = _helper_path(plan["package_origin"])
     cases = []
@@ -498,7 +498,7 @@ def _run_canaries(rq, writer, plan, context, facts, campaign_deadline):
             cases.append(case)
             continue
         payload = context["payload"].encode()
-        control = ("taskalong-control-" + context["nonce"]).encode()
+        control = ("code-sensei-control-" + context["nonce"]).encode()
         directory = writer.case_directory(name, payload, control)
         writer.verify_paths()
         request = {"campaign_id": plan["campaign_id"], "case_id": name,
@@ -643,7 +643,7 @@ def _inventory(args, writer, deadline, started, campaign_deadline):
     writer.verifier_privilege = facts["host"]["privilege"]
     campaign = str(uuid.uuid4())
     context = rq.canonical_bytes({"campaign_id": campaign, "nonce": secrets.token_hex(32),
-                                   "payload": "taskalong-generated-canary-" + secrets.token_hex(16) + "\n"})
+                                   "payload": "code-sensei-generated-canary-" + secrets.token_hex(16) + "\n"})
     subject = {"kind": "host-experiment", "interpreter_digest": facts["interpreter"]["executable_sha256"],
                "backend_id": facts["backend"]["id"], "backend_digest": facts["backend"]["implementation_digest"],
                "context_digest": hashlib.sha256(context).hexdigest(),
@@ -681,7 +681,7 @@ def _inventory(args, writer, deadline, started, campaign_deadline):
     if writer.first_error is None and first_error is not None:
         writer.first_error = first_error
     document = {"kind": "runtime_qualification_manifest", "format_version": "1.0", "plan": plan,
-                "producer_id": "taskalong-owned-host-experiment", "inventory_ref": inventory_ref,
+                "producer_id": "code-sensei-owned-host-experiment", "inventory_ref": inventory_ref,
                 "context_ref": context_ref, "started_at": started,
                 "finished_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
                 "execution_ms": execution_ms, "finalization_ms": initial_finalize_ms + int((time.monotonic() - finalize_started) * 1000),
@@ -787,7 +787,7 @@ def _replay(args, writer, deadline, started, campaign_deadline):
     inventory_args = argparse.Namespace(**vars(args))
     inventory_args.stage = "inventory"
     verifier = _inventory(inventory_args, writer, deadline, started, campaign_deadline)
-    from taskalong import runtime_qualification as rq
+    from code_sensei import runtime_qualification as rq
     original_bytes, original_evidence, result = _read_proof_directory(args.replay_dir, rq, min(time.monotonic() + 10, campaign_deadline))
     verifier_bytes = writer.read_owned(writer.root_fd, "manifest.json", maximum=1048576)
     original = rq.RuntimeProofManifest.from_bytes(original_bytes)

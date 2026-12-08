@@ -14,7 +14,7 @@ possibly released remote exposure. Even completed local execution leaves usage
 unknown until an authentic settlement path exists; none is implemented here.
 An authoritative never-prepared/unreleased attempt may record not_sent.
 
-`taskalong --state-dir STATE --json muse-exposure` inspects this history without
+`code-sensei --state-dir STATE --json muse-exposure` inspects this history without
 launching, retrying, settling or modifying it. The existing cancel command requests
 owned local cancellation. On this Mac, observed forks retain uncertainty; do not
 signal a stored PID or promote disappearance to complete cessation.
@@ -31,7 +31,7 @@ not be reported as zero or as a successful provider cancellation.
 Use an owner-approved disposable Ubuntu24.04 Linux host with systemd255+, unified
 cgroupv2 and an existing Python3. Do not provision a paid host or install software
 by implication. With specific owner approval, copy the reviewed
-[unit](proposals/taskalong-muse-model-free.service) and
+[unit](proposals/code-sensei-muse-model-free.service) and
 [original helper](../tests/fixtures/muse_owned_tree.py) to root-owned paths on
 that host, then run its model-free cases. No Muse install, credential transfer,
 account access or network/inference change is included in this approval request.

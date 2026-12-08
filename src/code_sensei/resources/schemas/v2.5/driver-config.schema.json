@@ -1,0 +1,141 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:code-sensei:schema:v2.5:driver-config",
+  "title": "driver-config",
+  "$defs": {
+    "sha256": {
+      "type": "string",
+      "minLength": 64,
+      "maxLength": 64,
+      "pattern": "^[a-f0-9]{64}(?![\\s\\S])"
+    }
+  },
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "kind",
+    "schema_version",
+    "driver_id",
+    "driver_version",
+    "projection",
+    "wire_version",
+    "installation_digest",
+    "provider_profile_digest",
+    "qualification",
+    "registration",
+    "executable",
+    "credential_ref",
+    "policy_digests",
+    "launch",
+    "digest",
+    "expected_reported_model"
+  ],
+  "properties": {
+    "kind": {
+      "const": "driver_config"
+    },
+    "schema_version": {
+      "const": "2.5"
+    },
+    "driver_id": {
+      "const": "cursor-cli"
+    },
+    "driver_version": {
+      "const": "cursor-print-fixture-1"
+    },
+    "projection": {
+      "const": "cursor-print-fixture/1"
+    },
+    "wire_version": {
+      "const": "2.5"
+    },
+    "installation_digest": {
+      "$ref": "#/$defs/sha256"
+    },
+    "provider_profile_digest": {
+      "$ref": "#/$defs/sha256"
+    },
+    "qualification": {
+      "const": "synthetic"
+    },
+    "registration": {
+      "const": "operator_registered_fixture"
+    },
+    "executable": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "sha256"
+      ],
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 4096,
+          "pattern": "^/[^\\u0000-\\u001f\\u007f]+(?![\\s\\S])"
+        },
+        "sha256": {
+          "$ref": "#/$defs/sha256"
+        }
+      }
+    },
+    "credential_ref": {
+      "const": "fixture-cursor-account"
+    },
+    "policy_digests": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "instructions",
+        "tools",
+        "worker_sandbox",
+        "check_binding"
+      ],
+      "properties": {
+        "instructions": {
+          "$ref": "#/$defs/sha256"
+        },
+        "tools": {
+          "$ref": "#/$defs/sha256"
+        },
+        "worker_sandbox": {
+          "$ref": "#/$defs/sha256"
+        },
+        "check_binding": {
+          "$ref": "#/$defs/sha256"
+        }
+      }
+    },
+    "launch": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "mode",
+        "input_format",
+        "output_format",
+        "session_policy"
+      ],
+      "properties": {
+        "mode": {
+          "const": "print"
+        },
+        "input_format": {
+          "const": "text"
+        },
+        "output_format": {
+          "const": "stream-json"
+        },
+        "session_policy": {
+          "const": "fresh"
+        }
+      }
+    },
+    "digest": {
+      "$ref": "#/$defs/sha256"
+    },
+    "expected_reported_model": {
+      "const": "code-sensei-fixture-cursor-model"
+    }
+  }
+}

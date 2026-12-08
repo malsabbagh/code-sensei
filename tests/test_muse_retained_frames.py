@@ -4,8 +4,8 @@ import hashlib
 import json
 import unittest
 import uuid
-from taskalong import muse_retained_frames as frames
-from taskalong.validation import canonical_bytes
+from code_sensei import muse_retained_frames as frames
+from code_sensei.validation import canonical_bytes
 
 SESSION='11111111-1111-4111-8111-111111111111'
 

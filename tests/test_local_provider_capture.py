@@ -9,10 +9,10 @@ import threading
 import unittest
 from unittest.mock import patch
 
-from taskalong.errors import TaskAlongError
-from taskalong import local_provider_capture as capture_module
-from taskalong.local_provider_capture import PrivateCapture, read_capture
-from taskalong.validation import canonical_bytes, loads
+from code_sensei.errors import CodeSenseiError
+from code_sensei import local_provider_capture as capture_module
+from code_sensei.local_provider_capture import PrivateCapture, read_capture
+from code_sensei.validation import canonical_bytes, loads
 
 
 class PrivateCaptureTests(unittest.TestCase):
@@ -28,7 +28,7 @@ class PrivateCaptureTests(unittest.TestCase):
         return result
 
     def rejects(self, operation):
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             operation()
 
     def record(self, index):
@@ -297,7 +297,7 @@ class PrivateCaptureTests(unittest.TestCase):
     def test_partial_writes_are_retried_without_changing_bytes(self):
         sink = self.capture()
         real_write = os.write
-        with patch("taskalong.local_provider_capture.os.write", side_effect=lambda fd, data: real_write(fd, data[:2])):
+        with patch("code_sensei.local_provider_capture.os.write", side_effect=lambda fd, data: real_write(fd, data[:2])):
             sink.write("stdout", b"abcdefgh")
             sink.observe({"synthetic": True})
             receipt = sink.finalize()
@@ -314,7 +314,7 @@ class PrivateCaptureTests(unittest.TestCase):
             if calls == 1:
                 return real_write(fd, data[:2])
             raise OSError("synthetic failure")
-        with patch("taskalong.local_provider_capture.os.write", side_effect=fail_after_prefix):
+        with patch("code_sensei.local_provider_capture.os.write", side_effect=fail_after_prefix):
             self.rejects(lambda: sink.write("stdout", b"abcdef"))
         self.rejects(sink.finalize)
         sink.close()
@@ -326,7 +326,7 @@ class PrivateCaptureTests(unittest.TestCase):
     def test_raw_fsync_failure_creates_no_completion_record(self):
         sink = self.capture()
         sink.write("stdout", b"pending")
-        with patch("taskalong.local_provider_capture.os.fsync", side_effect=OSError("synthetic fsync")):
+        with patch("code_sensei.local_provider_capture.os.fsync", side_effect=OSError("synthetic fsync")):
             self.rejects(sink.finalize)
         sink.close()
         self.assertEqual(read_capture(self.root)["status"], "incomplete")
@@ -343,7 +343,7 @@ class PrivateCaptureTests(unittest.TestCase):
                 first = False
                 return real_write(fd, data[:8])
             raise OSError("synthetic torn index")
-        with patch("taskalong.local_provider_capture.os.write", side_effect=torn):
+        with patch("code_sensei.local_provider_capture.os.write", side_effect=torn):
             self.rejects(sink.finalize)
         sink.close()
         self.assertEqual((self.root / "stdout.bin").read_bytes(), b"evidence")
@@ -370,7 +370,7 @@ class PrivateCaptureTests(unittest.TestCase):
                 first = False
                 raise InterruptedError()
             return real_write(fd, data)
-        with patch("taskalong.local_provider_capture.os.write", side_effect=interrupted):
+        with patch("code_sensei.local_provider_capture.os.write", side_effect=interrupted):
             sink.write("stdout", b"retry")
         self.assertEqual(sink.finalize()["status"], "closed")
         self.assertEqual((self.root / "stdout.bin").read_bytes(), b"retry")
@@ -401,7 +401,7 @@ class PrivateCaptureTests(unittest.TestCase):
                 if stderr_checks == 2:
                     (self.root / "stdout.bin").write_bytes(b"evil")
             return result
-        with patch("taskalong.local_provider_capture._entry", side_effect=mutate_after_stdout_was_checked):
+        with patch("code_sensei.local_provider_capture._entry", side_effect=mutate_after_stdout_was_checked):
             self.rejects(lambda: read_capture(self.root))
         self.assertEqual((self.root / "stdout.bin").read_bytes(), b"evil")
 
@@ -441,7 +441,7 @@ class PrivateCaptureTests(unittest.TestCase):
                 errors.append(exc)
         first = threading.Thread(target=write, args=("stdout", b"aaaaaa"), name="capture-stdout")
         second = threading.Thread(target=write, args=("stderr", b"bbbbbb"), name="capture-stderr")
-        with patch("taskalong.local_provider_capture._write_all", side_effect=gated_write), patch("taskalong.local_provider_capture._entry", side_effect=entered):
+        with patch("code_sensei.local_provider_capture._write_all", side_effect=gated_write), patch("code_sensei.local_provider_capture._entry", side_effect=entered):
             try:
                 first.start()
                 self.assertTrue(first_writing.wait(5))
@@ -600,7 +600,7 @@ class PrivateCaptureTests(unittest.TestCase):
             self.assertLessEqual(count, 65536)
             return real_pread(fd, count, offset)
         position = os.lseek(sink._fds["stdout"], 0, os.SEEK_CUR)
-        with patch("taskalong.local_provider_capture.os.pread", side_effect=bounded):
+        with patch("code_sensei.local_provider_capture.os.pread", side_effect=bounded):
             iterator = sink.iter_records("stdout", max_record_bytes=maximum)
             first = next(iterator)
             self.assertEqual(len(first), maximum)
@@ -622,7 +622,7 @@ class PrivateCaptureTests(unittest.TestCase):
         real_pread = os.pread
         def corrupted_read(fd, count, offset):
             return real_pread(fd, count, offset).replace(b"good", b"evil")
-        with patch("taskalong.local_provider_capture.os.pread", side_effect=corrupted_read):
+        with patch("code_sensei.local_provider_capture.os.pread", side_effect=corrupted_read):
             iterator = sink.iter_records("stdout")
             self.assertEqual(next(iterator), b"evil")
             self.rejects(lambda: next(iterator))
@@ -764,7 +764,7 @@ class PrivateCaptureTests(unittest.TestCase):
             if str(path).startswith("record-") and flags & os.O_CREAT:
                 events.append(("index", path))
             return real_open(path, flags, *args, **kwargs)
-        with patch("taskalong.local_provider_capture.os.fsync", side_effect=sync), patch("taskalong.local_provider_capture.os.open", side_effect=opening):
+        with patch("code_sensei.local_provider_capture.os.fsync", side_effect=sync), patch("code_sensei.local_provider_capture.os.open", side_effect=opening):
             sink.finalize()
         creation = next(i for i, event in enumerate(events) if event[0] == "index")
         self.assertTrue(set(sink._fds.values()).issubset({event[1] for event in events[:creation] if event[0] == "sync"}))

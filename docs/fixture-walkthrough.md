@@ -9,16 +9,16 @@ an executor shipped inside the wheel.
 
 Use CPython 3.11–3.14, Git, a local filesystem, and matching candidate wheel and
 sdist files whose SHA-256 values you have verified. Current measured support and
-remaining platform gates are recorded in the qualification guide. No TaskAlong
+remaining platform gates are recorded in the qualification guide. No Code Sensei
 registry release is implied by these commands.
 
 ```sh
 python3 -m venv .venv
-.venv/bin/python -m pip install '/absolute/path/taskalong-0.1.0a1-py3-none-any.whl[review]'
-.venv/bin/taskalong --version
-.venv/bin/taskalong guide fixture
-.venv/bin/taskalong guide operations
-.venv/bin/taskalong guide contracts
+.venv/bin/python -m pip install '/absolute/path/code_sensei-0.1.0a1-py3-none-any.whl[review]'
+.venv/bin/code-sensei --version
+.venv/bin/code-sensei guide fixture
+.venv/bin/code-sensei guide operations
+.venv/bin/code-sensei guide contracts
 ```
 
 The guides are installed package resources and work from an empty directory.
@@ -32,14 +32,14 @@ Unpack the matching sdist outside site-packages. Set the absolute directory that
 contains its `tests/fixtures/fake_codex.py`:
 
 ```sh
-export TASKALONG_FIXTURE_SOURCE=/absolute/path/taskalong-0.1.0a1
+export CODE_SENSEI_FIXTURE_SOURCE=/absolute/path/code_sensei-0.1.0a1
 ```
 
 Save the following as `example.py`, then run `.venv/bin/python example.py`.
 It creates and preserves a private scratch directory; it does not adopt an
 existing repository. Git configuration overrides apply only to this generated
 fixture process, so inherited filters/signing settings do not change the example.
-Existing repositories must satisfy TaskAlong's policy checks themselves.
+Existing repositories must satisfy Code Sensei's policy checks themselves.
 
 ```python
 import hashlib
@@ -51,14 +51,14 @@ import sys
 import tempfile
 import time
 
-from taskalong.api import RunService
-from taskalong.errors import TaskAlongError
-from taskalong.validation import digest
+from code_sensei.api import RunService
+from code_sensei.errors import CodeSenseiError
+from code_sensei.validation import digest
 
-source = Path(os.environ["TASKALONG_FIXTURE_SOURCE"]).resolve()
+source = Path(os.environ["CODE_SENSEI_FIXTURE_SOURCE"]).resolve()
 fixture = source / "tests/fixtures/fake_codex.py"
 assert fixture.is_file(), "Select the unpacked matching source archive"
-root = Path(tempfile.mkdtemp(prefix="taskalong-example-")).resolve()
+root = Path(tempfile.mkdtemp(prefix="code-sensei-example-")).resolve()
 os.environ.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1",
                   PYTHONDONTWRITEBYTECODE="1")
 repo = root / "primary"
@@ -152,7 +152,7 @@ def retire(run):
         try:
             return service.retire_workspace(run["run_id"], operation_key="retire-" + run["run_id"],
                                             expected_revision=run["revision"])
-        except TaskAlongError as error:
+        except CodeSenseiError as error:
             if error.code not in {"supervisor_owned", "operation_in_progress"} or time.monotonic() >= deadline:
                 raise
             time.sleep(.05)  # Only a proven no-effect guard conflict may retry.
@@ -198,9 +198,9 @@ configured or permitted.
 Use the printed state directory, run ID and current revision with the CLI:
 
 ```sh
-taskalong --state-dir STATE_DIR status RUN_ID --json
-taskalong --state-dir STATE_DIR events RUN_ID --jsonl
-GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 taskalong --state-dir STATE_DIR verify RUN_ID --key fresh-verification --expected-revision REVISION --json
+code-sensei --state-dir STATE_DIR status RUN_ID --json
+code-sensei --state-dir STATE_DIR events RUN_ID --jsonl
+GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 code-sensei --state-dir STATE_DIR verify RUN_ID --key fresh-verification --expected-revision REVISION --json
 ```
 
 For this generated fixture only, the verification command uses the same

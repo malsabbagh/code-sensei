@@ -11,11 +11,11 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from taskalong.api import RunService
-from taskalong import muse_experimental as muse, muse_successor as successor
-from taskalong import muse_capture_recovery as recovery
-from taskalong.errors import TaskAlongError
-from taskalong.validation import canonical_bytes, digest
+from code_sensei.api import RunService
+from code_sensei import muse_experimental as muse, muse_successor as successor
+from code_sensei import muse_capture_recovery as recovery
+from code_sensei.errors import CodeSenseiError
+from code_sensei.validation import canonical_bytes, digest
 import test_muse_successor as fixtures
 
 
@@ -118,20 +118,20 @@ class ExpandedCaptureTests(unittest.TestCase):
         self.assertEqual(child['bundle_digest'], self.original['bundle_digest'])
         self.assertFalse(child['acceptance_allowed'])
         self.assertEqual(self.execute(proof), child)
-        with self.assertRaises(TaskAlongError) as caught:
+        with self.assertRaises(CodeSenseiError) as caught:
             self.service.provider_successor(predecessor=self.original['run_id'], key='expanded', plan_digest='f' * 64,
                 output=str(self.root/'expanded'), reason='capture')
         self.assertEqual(caught.exception.code, 'provider_successor_key_conflict')
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             self.execute(proof, key='duplicate')
         for reason in ('timeout', 'capture'):
-            with self.assertRaises(TaskAlongError):
+            with self.assertRaises(CodeSenseiError):
                 self.service.provider_successor_plan(predecessor=child['run_id'], reason=reason)
         self.assertEqual(len(self.c.calls), before + 1)
         self.c.assert_original()
 
     def test_existing_explicit_cli_plan_is_model_free_and_cannot_run_by_itself(self):
-        from taskalong.cli import main
+        from code_sensei.cli import main
         output = io.StringIO()
         before = len(self.c.calls)
         with contextlib.redirect_stdout(output), patch.object(muse, 'run', side_effect=AssertionError('plan attempted dispatch')):
@@ -160,10 +160,10 @@ class ExpandedCaptureTests(unittest.TestCase):
             tail.replace(b'"durability":"ephemeral"', b'"durability":"durable"'), tail + b'\\', tail + b'\\u00',
             tail + b'\\q', tail + b'\xff', tail + b'"}}', b'{"schem', tail + b'\\ud800']
         for value in invalid:
-            with self.subTest(prefix=value[:20]), self.assertRaises(TaskAlongError):
+            with self.subTest(prefix=value[:20]), self.assertRaises(CodeSenseiError):
                 recovery.inspect_prefix(complete + b'\n' + value, session, 2048)
         terminal = torn_record(session, native_run, last + 1, terminal=True)
-        with self.assertRaises(TaskAlongError) as caught:
+        with self.assertRaises(CodeSenseiError) as caught:
             recovery.inspect_prefix(complete + b'\n' + terminal, session, 2048)
         self.assertEqual(caught.exception.code, 'provider_successor_terminal_prefix')
         self.assertFalse(caught.exception.recovery[0]['new_dispatch_allowed'])
@@ -187,7 +187,7 @@ class ExpandedCaptureTests(unittest.TestCase):
                      complete | {'payload': complete['payload'] | {'run_stream': {'kind': 'run', 'id': 'foreign'}}}]
         for row in variants:
             raw = canonical_bytes(linked) + b'\n' + json.dumps(row, separators=(',', ':')).encode() + b'\n'
-            with self.subTest(payload=row['payload']), self.assertRaises(TaskAlongError):
+            with self.subTest(payload=row['payload']), self.assertRaises(CodeSenseiError):
                 recovery.inspect_prefix(raw, session, 2048)
 
     def test_cancelled_prefix_cannot_be_followed_by_output_or_torn_delta(self):
@@ -200,13 +200,13 @@ class ExpandedCaptureTests(unittest.TestCase):
                         'run_stream': {'kind': 'run', 'id': native_run}, 'text': 'later output'}}
         for suffix in (canonical_bytes(delta) + b'\n', torn_record(session, native_run, 3),
                        canonical_bytes(delta | {'payload_type': 'fixture.hidden_result', 'payload': {'kind': 'opaque', 'response': {}}}) + b'\n'):
-            with self.assertRaises(TaskAlongError):
+            with self.assertRaises(CodeSenseiError):
                 recovery.inspect_prefix(prefix + suffix, session, 2048)
         metadata = linked | {'sequence': 3, 'payload_type': 'session.metadata',
             'payload': {'kind': 'metadata', 'run_stream': {'kind': 'run', 'id': native_run}, 'record': {'duration': 1}}}
         self.assertEqual(recovery.inspect_prefix(prefix + canonical_bytes(metadata) + b'\n', session, 2048), (native_run, False))
         metadata['payload']['run_stream']['id'] = 'foreign'
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             recovery.inspect_prefix(prefix + canonical_bytes(metadata) + b'\n', session, 2048)
 
     def test_journal_terminal_requires_configuration_before_it(self):
@@ -214,7 +214,7 @@ class ExpandedCaptureTests(unittest.TestCase):
         rows = [json.loads(line) for line in path.read_bytes().splitlines()]
         for reordered in ([rows[0], rows[2], rows[1]], [rows[2], rows[0], rows[1]]):
             path.write_bytes(b''.join(canonical_bytes(row) + b'\n' for row in reordered))
-            with self.assertRaises(TaskAlongError):
+            with self.assertRaises(CodeSenseiError):
                 self.plan()
         path.write_bytes(b''.join(canonical_bytes(row) + b'\n' for row in rows))
         metadata = {'payload': {'kind': 'metadata', 'record': rows[0]['payload']['record'] | {'duration': 1}}}
@@ -224,7 +224,7 @@ class ExpandedCaptureTests(unittest.TestCase):
         for later in (rows[1], {'payload': {'kind': 'run', 'event': {'kind': 'output', 'text': 'late'}}},
                       {'payload': {'kind': 'metadata', 'record': rows[0]['payload']['record'] | {'nested': {'kind': 'model_request_configured'}}}}):
             path.write_bytes(b''.join(canonical_bytes(row) + b'\n' for row in [*rows, later]))
-            with self.assertRaises(TaskAlongError):
+            with self.assertRaises(CodeSenseiError):
                 self.plan()
 
     def test_journal_cannot_hide_second_terminal_in_session_or_unknown_wrapper(self):
@@ -241,7 +241,7 @@ class ExpandedCaptureTests(unittest.TestCase):
                     completed | {'payload': completed['payload'] | {'run_stream': {'kind': 'session', 'id': session}}}]
         for extra in variants:
             path.write_bytes(b''.join(canonical_bytes(row) + b'\n' for row in [*rows, extra]))
-            with self.subTest(extra=extra), self.assertRaises(TaskAlongError):
+            with self.subTest(extra=extra), self.assertRaises(CodeSenseiError):
                 self.plan()
 
     def test_event_snapshot_fences_all_files_after_last_read(self):
@@ -266,7 +266,7 @@ class ExpandedCaptureTests(unittest.TestCase):
                         first.write_bytes(original_bytes + b' ')
                         first.chmod(0o400)
                 return raw
-            with patch.object(recovery, 'read_regular', side_effect=read), self.assertRaises(TaskAlongError) as caught:
+            with patch.object(recovery, 'read_regular', side_effect=read), self.assertRaises(CodeSenseiError) as caught:
                 self.plan()
             self.assertEqual(caught.exception.code, 'provider_successor_history_changed')
             self.assertIsNone(self.service._store.setting('provider-successor:muse:' + self.original['run_id']))
@@ -278,7 +278,7 @@ class ExpandedCaptureTests(unittest.TestCase):
     def test_event_fd_ceiling_and_io_failures_are_typed_without_leaks(self):
         root = Path(self.original['output'])
         with patch.object(recovery.os, 'open', side_effect=AssertionError('event ceiling must precede opening')):
-            with self.assertRaises(TaskAlongError) as caught:
+            with self.assertRaises(CodeSenseiError) as caught:
                 recovery._events(root, self.original | {'revision': 65})
         self.assertEqual(caught.exception.code, 'provider_successor_history_changed')
         original_open, original_stat, original_read, original_seek = os.open, os.stat, os.read, os.lseek
@@ -306,7 +306,7 @@ class ExpandedCaptureTests(unittest.TestCase):
                     patch.object(recovery.os, 'read', side_effect=read), patch.object(recovery.os, 'lseek', side_effect=seek), \
                     patch.object(recovery.os, 'supports_dir_fd', os.supports_dir_fd | {open_mock, stat_mock}), \
                     patch.object(recovery.os, 'supports_follow_symlinks', os.supports_follow_symlinks | {stat_mock}):
-                with self.assertRaises(TaskAlongError) as caught:
+                with self.assertRaises(CodeSenseiError) as caught:
                     self.plan()
             self.assertEqual(caught.exception.code, 'provider_successor_history_changed')
             for fd in opened:
@@ -323,7 +323,7 @@ class ExpandedCaptureTests(unittest.TestCase):
         self.original = self.c.original
         self.configure(attempt_seconds=720)
         before = len(self.c.calls)
-        with patch.object(recovery, '_journal', side_effect=AssertionError('terminal prefix must stop before cancellation reuse')), self.assertRaises(TaskAlongError) as caught:
+        with patch.object(recovery, '_journal', side_effect=AssertionError('terminal prefix must stop before cancellation reuse')), self.assertRaises(CodeSenseiError) as caught:
             self.plan()
         self.assertEqual(caught.exception.code, 'provider_successor_terminal_prefix')
         self.assertFalse(caught.exception.recovery[0]['new_dispatch_allowed'])
@@ -338,13 +338,13 @@ class ExpandedCaptureTests(unittest.TestCase):
                 {'timed_out': True}, {'cancelled': True}, {'observed_output_bytes': 1048576},
                 {'protocol_record_limited': True}, {'protocol_record_limit': 8192}, {'protocol_records_observed': True}):
             self.c.replace_record(original, process=original['process'] | changes)
-            with self.subTest(changes=changes), self.assertRaises(TaskAlongError):
+            with self.subTest(changes=changes), self.assertRaises(CodeSenseiError):
                 self.plan()
         self.c.replace_record(original)
         root = Path(original['output'])
         for name in ('response.json', 'proposed.patch', 'review.json', 'response-claim.json'):
             (root / name).write_text('{}')
-            with self.assertRaises(TaskAlongError) as caught:
+            with self.assertRaises(CodeSenseiError) as caught:
                 self.plan()
             self.assertEqual(caught.exception.code, 'provider_successor_result_exists')
             (root / name).unlink()
@@ -354,7 +354,7 @@ class ExpandedCaptureTests(unittest.TestCase):
     def test_changed_scope_deadline_and_history_refuse(self):
         for change in ({'attempt_seconds': 720}, {'reasoning_effort': 'max'}, {'context': 'native-only'}, {'max_proposal_bytes': 65536}):
             self.configure(**change)
-            with self.subTest(change=change), self.assertRaises(TaskAlongError):
+            with self.subTest(change=change), self.assertRaises(CodeSenseiError):
                 self.plan()
         self.configure()
         proof = self.plan()
@@ -363,7 +363,7 @@ class ExpandedCaptureTests(unittest.TestCase):
         event.chmod(0o600)
         event.write_bytes(raw + b' ')
         event.chmod(0o400)
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             self.plan()
         event.chmod(0o600)
         event.write_bytes(raw)
@@ -381,34 +381,34 @@ class ExpandedCaptureTests(unittest.TestCase):
             [rows[0], rows[1], rows[2] | {'payload': rows[2]['payload'] | {'event': {'kind': 'terminal', 'terminal': 'completed'}}}]]
         for value in invalid:
             path.write_bytes(b''.join(canonical_bytes(row) + b'\n' for row in value))
-            with self.assertRaises(TaskAlongError):
+            with self.assertRaises(CodeSenseiError):
                 self.plan()
         path.write_bytes(raw[:-1])
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             self.plan()
         path.write_bytes(raw)
         self.assertEqual(self.plan(), proof)
         capture = Path(self.original['output']) / 'capture/stdout.bin'
         original = capture.read_bytes()
         capture.write_bytes(b'x' + original[1:])
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             self.plan()
 
     def test_preflight_failure_consumes_slot_and_repeated_command_only_observes(self):
         proof = self.plan()
         before = len(self.c.calls)
-        with patch.object(muse, '_preflight', side_effect=TaskAlongError('denied', 'Synthetic preflight denial.')):
-            with self.assertRaises(TaskAlongError):
+        with patch.object(muse, '_preflight', side_effect=CodeSenseiError('denied', 'Synthetic preflight denial.')):
+            with self.assertRaises(CodeSenseiError):
                 self.execute(proof)
         self.assertEqual(self.execute(proof)['state'], 'blocked')
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             self.execute(proof, key='second')
         self.assertEqual(len(self.c.calls), before)
         self.c.assert_original()
 
     def test_reserved_crash_restart_and_output_overlap_never_replay(self):
         proof = self.plan()
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             self.service.provider_successor(predecessor=self.original['run_id'], key='overlap', plan_digest=proof['digest'],
                 output=str(Path(self.original['output'])/'child'), reason='capture')
         before = len(self.c.calls)
@@ -417,7 +417,7 @@ class ExpandedCaptureTests(unittest.TestCase):
         with RunService(self.service._store.root) as restarted:
             self.assertEqual(self.execute(proof, service=restarted)['state'], 'reserved_incomplete')
         self.assertEqual(len(self.c.calls), before)
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             self.execute(proof, key='another')
         self.c.assert_original()
 
@@ -442,7 +442,7 @@ class ExpandedCaptureTests(unittest.TestCase):
                 with path.open('ab') as stream:
                     stream.write(b'{"payload":{}}\n')
             return result
-        with patch.object(muse, '_native_json', side_effect=mutate), self.assertRaises(TaskAlongError):
+        with patch.object(muse, '_native_json', side_effect=mutate), self.assertRaises(CodeSenseiError):
             self.plan()
 
     def test_independent_journal_resource_caps_do_not_reinterpret_old_profile(self):
@@ -467,7 +467,7 @@ class ExpandedCaptureTests(unittest.TestCase):
             stream.write(head)
             stream.write(empty * (131072 - 2))
             stream.write(terminal)
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             recovery._journal(*arguments)
         prefix, suffix = b'{"payload":{"padding":"', b'"}}\n'
         frame = prefix + b'x' * (16777216 + 1 - len(prefix) - len(suffix)) + suffix
@@ -481,7 +481,7 @@ class ExpandedCaptureTests(unittest.TestCase):
             stream.write(head)
             stream.write(frame[:-4] + b'x' + frame[-4:])
             stream.write(terminal)
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             recovery._journal(*arguments)
         # Three almost-full frames plus one remainder hit the independent64MiB cap.
         physical = frame[:-5] + frame[-4:]
@@ -498,7 +498,7 @@ class ExpandedCaptureTests(unittest.TestCase):
         self.assertEqual(len(recovery._journal(*arguments)), 64)
         with path.open('ab') as stream:
             stream.write(b'\n')
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             recovery._journal(*arguments)
         self.assertEqual(previous['format'], 'local-muse-provider/5')
 
@@ -509,10 +509,10 @@ class ExpandedCaptureTests(unittest.TestCase):
             self.c.mode = 'success'
             with patch.object(muse, 'run_foreground_experiment', side_effect=self.child):
                 self.execute(proof)
-            with self.assertRaises(TaskAlongError):
+            with self.assertRaises(CodeSenseiError):
                 copied.provider_successor_plan(predecessor=self.original['run_id'], reason='capture')
             copied._store.db.backup(self.service._store.db)
-            with self.assertRaises(TaskAlongError):
+            with self.assertRaises(CodeSenseiError):
                 self.plan()
 
     def test_key_conflicts_and_concurrent_commands_reserve_one_slot(self):
@@ -524,7 +524,7 @@ class ExpandedCaptureTests(unittest.TestCase):
                 barrier.wait(timeout=10)
                 try:
                     return self.execute(proof, key=key, service=service)['run_id']
-                except TaskAlongError:
+                except CodeSenseiError:
                     return None
         before = len(self.c.calls)
         with patch.object(muse, 'run_foreground_experiment', side_effect=self.child), concurrent.futures.ThreadPoolExecutor(2) as pool:

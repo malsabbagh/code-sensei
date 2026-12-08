@@ -4,12 +4,12 @@ from unittest import mock
 sys.path.insert(0,str(P(__file__).resolve().parents[1]))
 import release_bundle as rb
 # synthetic mocks below; not a real consumer smoke
-R=P(__file__).resolve().parents[2];F="package.json bin/taskalong.js README.md LICENSE".split();RT=tf.REGTYPE
+R=P(__file__).resolve().parents[2];F="package.json bin/code-sensei.js README.md LICENSE".split();RT=tf.REGTYPE
 def W(p,b):p.parent.mkdir(parents=True,exist_ok=True);p.write_bytes(b)
 class T(unittest.TestCase):
  def setUp(s):
   s.t=tempfile.TemporaryDirectory();s.addCleanup(s.t.cleanup);s.r=P(s.t.name)
-  for x in "pyproject.toml LICENSE README.md src/taskalong/__init__.py taskalong/__init__.py".split()+[f"packages/npm/cli/{y}" for y in F]:
+  for x in "pyproject.toml LICENSE README.md src/code_sensei/__init__.py code_sensei/__init__.py".split()+[f"packages/npm/cli/{y}" for y in F]:
    p=R/x
    if p.is_file():W(s.r/x,p.read_bytes())
   s.c=s.r/"packages/npm/cli"
@@ -30,7 +30,7 @@ class T(unittest.TestCase):
  def test_ok(s):
   a=rb.audit_npm(s.r,s.arc());assert len(a["members"])==4 and a["source_consistent"] and len(a["archive_sha256"])==64
  def test_hidden_tar(s):
-  it=s.its();raw=s.rawit(it);base=raw[:s.cut(it)];z=b"\0"*512;rep=[["package/bin/taskalong.js",b"evil\n",420,RT]];rr=s.rawit(rep)[:s.cut(rep)]
+  it=s.its();raw=s.rawit(it);base=raw[:s.cut(it)];z=b"\0"*512;rep=[["package/bin/code-sensei.js",b"evil\n",420,RT]];rr=s.rawit(rep)[:s.cut(rep)]
   s.assertTrue(rb.audit_npm(s.r,s.rgz(base+2*z))["source_consistent"])
   s.assertTrue(rb.audit_npm(s.r,s.rgz(raw))["source_consistent"])
   pad=bytearray(base+2*z);pad[512+len(it[0][1])]=1
@@ -60,7 +60,7 @@ class T(unittest.TestCase):
  def test_symlink_leaf(s):
   p=s.arc();e=tempfile.TemporaryDirectory();s.addCleanup(e.cleanup);x=P(e.name)/"README.md";x.write_bytes((s.c/"README.md").read_bytes());(s.c/"README.md").unlink();s.sym(x,s.c/"README.md");s.bad(p=p)
  def test_symlink_parent(s):
-  p=s.arc();e=tempfile.TemporaryDirectory();s.addCleanup(e.cleanup);x=P(e.name)/"bin";x.mkdir();(x/"taskalong.js").write_bytes((s.c/"bin/taskalong.js").read_bytes());(s.c/"bin/taskalong.js").unlink();(s.c/"bin").rmdir();s.sym(x,s.c/"bin");s.bad(p=p)
+  p=s.arc();e=tempfile.TemporaryDirectory();s.addCleanup(e.cleanup);x=P(e.name)/"bin";x.mkdir();(x/"code-sensei.js").write_bytes((s.c/"bin/code-sensei.js").read_bytes());(s.c/"bin/code-sensei.js").unlink();(s.c/"bin").rmdir();s.sym(x,s.c/"bin");s.bad(p=p)
  def test_venv_exe(s):
   vd=s.r/"venv";other=s.r/"other";other.mkdir()
   if os.name!="nt":
@@ -85,7 +85,7 @@ class T(unittest.TestCase):
   def f(a,cwd=None,env=None,shell=None,timeout=None,capture_output=None):
    calls.append((list(a),cwd,dict(env or {}),shell,timeout,capture_output))
    if len(calls)==1:
-    b=P(a[a.index("--prefix")+1])/"node_modules/@taskalong/cli/bin/taskalong.js";b.parent.mkdir(parents=True);b.write_bytes((s.c/"bin/taskalong.js").read_bytes() if data is None else data);return subprocess.CompletedProcess(a,0,b"",b"")
+    b=P(a[a.index("--prefix")+1])/"node_modules/@code-sensei/cli/bin/code-sensei.js";b.parent.mkdir(parents=True);b.write_bytes((s.c/"bin/code-sensei.js").read_bytes() if data is None else data);return subprocess.CompletedProcess(a,0,b"",b"")
    return subprocess.CompletedProcess(a,0,((ver or rb.EXP)+"\n").encode(),b"")
   return f
  def tools(s):
@@ -101,14 +101,14 @@ class T(unittest.TestCase):
   a,cwd,env,sh,to,cap=c[0];t=P(cwd);pre=t/"prefix";ca=t/"cache";u=t/"u.npmrc";g=t/"g.npmrc"
   s.assertEqual(a,[res[1],res[2],"install","--prefix",str(pre),"--offline","--ignore-scripts","--no-audit","--no-fund","--no-update-notifier","--no-package-lock","--cache",str(ca),"--userconfig",str(u),"--globalconfig",str(g),str(a0.resolve())])
   s.assertEqual((sh,to,cap),(False,120,True));s.assertFalse(t.resolve().is_relative_to(s.r.resolve()))
-  s.assertEqual(env["TASKALONG_PYTHON"],res[0]);s.assertEqual(env["NPM_CONFIG_CACHE"],str(ca));s.assertEqual(env["NPM_CONFIG_USERCONFIG"],str(u));s.assertEqual(env["KEEPME"],"1");s.assertNotIn("NPM_CONFIG_REGISTRY",env);s.assertNotIn("NPM_TOKEN",env)
-  s.assertEqual(c[1][0],[res[1],str(pre/"node_modules/@taskalong/cli/bin/taskalong.js"),"--version"])
+  s.assertEqual(env["CODE_SENSEI_PYTHON"],res[0]);s.assertEqual(env["NPM_CONFIG_CACHE"],str(ca));s.assertEqual(env["NPM_CONFIG_USERCONFIG"],str(u));s.assertEqual(env["KEEPME"],"1");s.assertNotIn("NPM_CONFIG_REGISTRY",env);s.assertNotIn("NPM_TOKEN",env)
+  s.assertEqual(c[1][0],[res[1],str(pre/"node_modules/@code-sensei/cli/bin/code-sensei.js"),"--version"])
  def test_mock_wrong_version(s):
   rel,res=s.tools();c=[]
   with mock.patch.object(rb.subprocess,"run",s.fake(c,"wrong")):s.assertRaises(rb.ReleaseError,rb.npm_consumer,s.r,s.arc(),rel[0],node=rel[1],npm_cli=rel[2])
   s.assertEqual(len(c),2)
  def test_mock_installed_bin_mismatch(s):
-  good=(s.c/"bin/taskalong.js").read_bytes();same=bytes([good[0]^1])+good[1:];a=s.arc()
+  good=(s.c/"bin/code-sensei.js").read_bytes();same=bytes([good[0]^1])+good[1:];a=s.arc()
   for data in (good+b"x",good[:-1],same):
    rel,res=s.tools();c=[]
    with mock.patch.object(rb.subprocess,"run",s.fake(c,data=data)):s.assertRaises(rb.ReleaseError,rb.npm_consumer,s.r,a,rel[0],node=rel[1],npm_cli=rel[2])

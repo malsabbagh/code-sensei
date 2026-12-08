@@ -8,8 +8,8 @@ import unittest
 from unittest.mock import patch
 import uuid
 
-from taskalong.errors import TaskAlongError
-from taskalong.validation import canonical_bytes, digest, seal, seal_versioned
+from code_sensei.errors import CodeSenseiError
+from code_sensei.validation import canonical_bytes, digest, seal, seal_versioned
 from test_trial_review import generated_review, observe_generated
 
 
@@ -19,7 +19,7 @@ def assessment_for(receipt, *, authority_id=None, authority_digest=None):
             "reviewer_profile_digest": value["selected_profile_digest"], "policy_digest": "f" * 64,
             "authority_id": authority_id or str(uuid.uuid4()), "authority_digest": authority_digest or "e" * 64,
             "assessor": {"principal": str(os.getuid()), "role": "delegated_engineering", "human_decision_observed": False},
-            "assessed_at": "2026-10-24T12:00:00Z", "gate": "taskalong_local_review_gate", "native_app_approval": False,
+            "assessed_at": "2026-10-24T12:00:00Z", "gate": "code_sensei_local_review_gate", "native_app_approval": False,
             "decisions": [{"fingerprint": item["fingerprint"], "disposition": "not_applicable",
                            "reason": "Generated counterexample: the source and declared regression contradict this allegation.",
                            "supporting_refs": ["source:arithmetic.py:1", "test:test_arithmetic.py"]}
@@ -34,14 +34,14 @@ class TrialAssessmentTests(unittest.TestCase):
         return values, receipt, evidence
 
     def test_complete_per_instance_assessment_is_consistency_only_and_preserves_original_exit2(self):
-        from taskalong.trial import LocalReviewAssessment
-        from taskalong.trial_control import assessment_consistency
+        from code_sensei.trial import LocalReviewAssessment
+        from code_sensei.trial_control import assessment_consistency
         _, receipt, evidence = self.example()
         original = receipt.to_bytes()
         assessed = LocalReviewAssessment.from_dict(seal_versioned("local-review-assessment", assessment_for(receipt), version="2.8"))
         result = assessment_consistency(receipt, assessed)
         self.assertEqual(result["assessment_status"], "consistent")
-        self.assertEqual(result["taskalong_local_review_gate"], "blocked")
+        self.assertEqual(result["code_sensei_local_review_gate"], "blocked")
         self.assertEqual(result["installation_qualification"], "unknown")
         self.assertIn("reviewer_qualification_unverified", result["reason_codes"])
         self.assertFalse(result["execution_available"])
@@ -50,8 +50,8 @@ class TrialAssessmentTests(unittest.TestCase):
         self.assertEqual(receipt.to_dict()["observed"]["exit_code"], 2)
 
     def test_missing_extra_duplicate_wrong_subject_unfixed_and_partial_cannot_be_assessed_as_consistent(self):
-        from taskalong.trial import LocalReviewAssessment
-        from taskalong.trial_control import assessment_consistency
+        from code_sensei.trial import LocalReviewAssessment
+        from code_sensei.trial_control import assessment_consistency
         values, receipt, _ = self.example()
         self.assertEqual(assessment_consistency(receipt)["assessment_status"], "awaiting_assessment")
         for defect in ("missing", "extra", "duplicate", "subject", "receipt", "unfixed", "human"):
@@ -66,7 +66,7 @@ class TrialAssessmentTests(unittest.TestCase):
                 elif defect == "human": value["assessor"]["human_decision_observed"] = True
                 try:
                     assessed = LocalReviewAssessment.from_dict(seal_versioned("local-review-assessment", value, version="2.8"))
-                except TaskAlongError:
+                except CodeSenseiError:
                     continue
                 self.assertNotEqual(assessment_consistency(receipt, assessed)["assessment_status"], "consistent")
         profile, subject, result, outcome, process = values
@@ -76,9 +76,9 @@ class TrialAssessmentTests(unittest.TestCase):
         self.assertEqual(assessment_consistency(partial, assessed)["assessment_status"], "blocked")
 
     def test_trusted_inspection_recomputes_originals_and_requires_current_stored_authority_and_policy(self):
-        from taskalong.store import Store, encode
-        from taskalong.trial import LocalReviewAssessment
-        from taskalong.trial_control import inspect_local_assessment
+        from code_sensei.store import Store, encode
+        from code_sensei.trial import LocalReviewAssessment
+        from code_sensei.trial_control import inspect_local_assessment
         from test_antigravity_store import upgrade_through
         from test_trial_contracts import example_trial_spec, reviewer_schema_bytes
         # All generated store rows below are explicit counterexamples. They do
@@ -119,7 +119,7 @@ class TrialAssessmentTests(unittest.TestCase):
                 store.add_authority(run["run_id"], authority)
                 generic = inspect_local_assessment(store, receipt, profile=profile, schemas=reviewer_schema_bytes(), assessment=assessed)
                 self.assertEqual(generic["assessment_status"], "blocked", "Generic task authority cannot authorize this exact assessment")
-                from taskalong.trial_control import assessment_intent_digest
+                from code_sensei.trial_control import assessment_intent_digest
                 draft = assessment_for(receipt, authority_id=str(uuid.uuid4()))
                 draft_document = LocalReviewAssessment.from_dict(seal_versioned("local-review-assessment", draft, version="2.8"))
                 authority = seal("authority", authority | {"authority_id": draft["authority_id"],
@@ -130,7 +130,7 @@ class TrialAssessmentTests(unittest.TestCase):
                 store.add_authority(run["run_id"], authority)
                 current = inspect_local_assessment(store, receipt, profile=profile, schemas=reviewer_schema_bytes(), assessment=assessed)
                 self.assertEqual(current["assessment_status"], "consistent")
-                self.assertEqual(current["taskalong_local_review_gate"], "blocked")
+                self.assertEqual(current["code_sensei_local_review_gate"], "blocked")
                 altered = assessed.to_dict()
                 altered["decisions"][0]["reason"] = "A different judgment requires a new exact authorization."
                 changed = LocalReviewAssessment.from_dict(seal_versioned("local-review-assessment", altered, version="2.8"))
@@ -142,14 +142,14 @@ class TrialAssessmentTests(unittest.TestCase):
 
 
     def assert_typed(self, call, code):
-        with self.assertRaises(TaskAlongError) as refused:
+        with self.assertRaises(CodeSenseiError) as refused:
             call()
         self.assertEqual(refused.exception.code, code)
 
     def test_assessment_times_are_typed_and_chronological_under_real_stored_authority(self):
-        from taskalong.store import Store, encode
-        from taskalong.trial import LocalReviewAssessment
-        from taskalong.trial_control import assessment_intent_digest, inspect_local_assessment
+        from code_sensei.store import Store, encode
+        from code_sensei.trial import LocalReviewAssessment
+        from code_sensei.trial_control import assessment_intent_digest, inspect_local_assessment
         from test_antigravity_store import upgrade_through
         from test_trial_contracts import example_trial_spec, reviewer_schema_bytes
         values, receipt, evidence = self.example()
@@ -186,7 +186,7 @@ class TrialAssessmentTests(unittest.TestCase):
                     store.set_setting("trial-review-assessment-policy", {"policy_digest": "f" * 64,
                                       "revoked_authority_ids": [], "revoked_receipt_digests": [], "revoked_profile_digests": []})
                     clock = "2026-10-24T12:00:00Z"
-                    with patch("taskalong.store.now", return_value=clock):
+                    with patch("code_sensei.store.now", return_value=clock):
                         for stamp, expected in (("2026-10-24T10:00:00Z", True),
                                                 ("2026-10-24Z10:00:00Z", True),
                                                 ("2026-10-24A18:00:00Z", False)):
@@ -207,7 +207,7 @@ class TrialAssessmentTests(unittest.TestCase):
                                              schemas=reviewer_schema_bytes(), assessment=assessed)
                                 self.assertEqual(result["authority_checked"], expected)
                                 self.assertEqual(result["assessment_status"], "consistent" if expected else "blocked")
-                                self.assertEqual(result["taskalong_local_review_gate"], "blocked")
+                                self.assertEqual(result["code_sensei_local_review_gate"], "blocked")
                                 self.assertFalse(result["execution_available"])
                                 self.assertFalse(result["native_app_approval"])
                                 self.assertEqual(assessed.to_bytes(), original_bytes)

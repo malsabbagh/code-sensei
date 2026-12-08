@@ -14,7 +14,7 @@ def main():
     args = parser.parse_args()
     payload = {name: (ROOT / path).read_text(encoding="utf-8") for name, path in GUIDES.items()}
     data = (json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False) + "\n").encode()
-    target = ROOT / "src/taskalong/resources/docs/guides.json"
+    target = ROOT / "src/code_sensei/resources/docs/guides.json"
     if args.check:
         if not target.is_file() or target.read_bytes() != data:
             parser.exit(1, "Packaged guides are stale; run python tools/sync_guides.py.\n")

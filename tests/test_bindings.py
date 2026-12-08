@@ -11,8 +11,8 @@ from unittest.mock import patch
 from jsonschema import Draft202012Validator
 from referencing.exceptions import Unresolvable
 
-from taskalong.errors import TaskAlongError
-from taskalong.validation import schema, schema_names, schema_registry
+from code_sensei.errors import CodeSenseiError
+from code_sensei.validation import schema, schema_names, schema_registry
 
 
 def installation():
@@ -48,7 +48,7 @@ def binding():
 
 class SemanticDocumentTests(unittest.TestCase):
     def test_identity_patterns_refuse_trailing_controls_in_schema_and_reader(self):
-        from taskalong.validation import seal_versioned
+        from code_sensei.validation import seal_versioned
         cases = []
         for key in ("installation_id", "adapter_id", "driver_version", "cli_version"):
             cases.append(("harness-installation", installation() | {key: installation()[key] + "\n"}))
@@ -62,14 +62,14 @@ class SemanticDocumentTests(unittest.TestCase):
             complete = {"kind": name.replace("-", "_"), "schema_version": "2.0", **data, "digest": "0" * 64}
             with self.subTest(name=name, data=data):
                 self.assertFalse(Draft202012Validator(schema(name, version="2.0")).is_valid(complete))
-                with self.assertRaises(TaskAlongError):
+                with self.assertRaises(CodeSenseiError):
                     seal_versioned(name, data, version="2.0")
         resume = schema("execution-binding", version="2.0")["properties"]["native_resume"]["anyOf"][0]["properties"]["protocol_version"]
         self.assertFalse(Draft202012Validator(resume).is_valid("fixture-1\n"))
 
     def test_documents_are_frozen_nested_copies_with_stable_digests(self):
-        from taskalong.bindings import ExecutionBinding, HarnessInstallation, ProviderProfile
-        from taskalong.validation import seal_versioned, validate_versioned
+        from code_sensei.bindings import ExecutionBinding, HarnessInstallation, ProviderProfile
+        from code_sensei.validation import seal_versioned, validate_versioned
         for name, cls, data in (("harness-installation", HarnessInstallation, installation()),
                                 ("provider-profile", ProviderProfile, provider()),
                                 ("execution-binding", ExecutionBinding, binding())):
@@ -88,17 +88,17 @@ class SemanticDocumentTests(unittest.TestCase):
         changed = doc.to_dict()
         changed["model"]["requested"] = "changed"
         self.assertEqual(doc.to_dict()["model"]["requested"], "synthetic-model")
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             ProviderProfile.from_dict(changed)
         first = seal_versioned("execution-binding", binding(), version="2.0")
         second = seal_versioned("execution-binding", binding() | {"required_capabilities": ["start", "structured_result"]}, version="2.0")
         self.assertEqual(first, second)
         for key in ("qualification_receipt_ids", "qualification_receipt_digest"):
-            with self.assertRaises(TaskAlongError):
+            with self.assertRaises(CodeSenseiError):
                 seal_versioned("execution-binding", binding() | {key: []}, version="2.0")
 
     def test_closed_boundaries_reject_malformed_documents(self):
-        from taskalong.validation import seal_versioned
+        from code_sensei.validation import seal_versioned
         changes = [
             ("harness-installation", installation() | {"argv": ["untrusted"]}),
             ("harness-installation", installation() | {"revision": True}),
@@ -115,16 +115,16 @@ class SemanticDocumentTests(unittest.TestCase):
             ("execution-binding", binding() | {"worker_sandbox_digest": "https://unapproved.invalid/policy"}),
         ]
         for name, data in changes:
-            with self.subTest(name=name, data=data), self.assertRaises(TaskAlongError):
+            with self.subTest(name=name, data=data), self.assertRaises(CodeSenseiError):
                 seal_versioned(name, data, version="2.0")
 
     def test_provider_discriminants_destinations_and_secrets(self):
-        from taskalong.validation import seal_versioned
+        from code_sensei.validation import seal_versioned
         for endpoint in ("https://unapproved.invalid", "http://localhost:11434", "file:///tmp/model", "http://127.0.0.1:11434?key=hidden", "http://127.0.0.1:0", "http://127.0.0.1:99999", "http://127.0.0.1/\nprivate"):
-            with self.subTest(endpoint=endpoint), self.assertRaises(TaskAlongError):
+            with self.subTest(endpoint=endpoint), self.assertRaises(CodeSenseiError):
                 seal_versioned("provider-profile", provider() | {"endpoint": endpoint}, version="2.0")
         for extra in ({"harness": "cursor"}, {"provider": "ollama-cloud"}, {"auth": {"mode": "credential-ref", "credential_ref": "raw"}}, {"model": provider()["model"] | {"api_key": "synthetic credential"}}):
-            with self.subTest(extra=extra), self.assertRaises(TaskAlongError):
+            with self.subTest(extra=extra), self.assertRaises(CodeSenseiError):
                 seal_versioned("provider-profile", provider() | extra, version="2.0")
         cloud = provider() | {"provider": "ollama-cloud", "endpoint": "https://example.invalid", "auth": {"mode": "credential-ref", "credential_ref": "fixture-account"}, "allowed_disclosure": "provider-only"}
         local = seal_versioned("provider-profile", provider(), version="2.0")
@@ -132,14 +132,14 @@ class SemanticDocumentTests(unittest.TestCase):
         for p, h, mode in (("openai-account", "codex", "account"), ("anthropic-account", "claude-code", "account"), ("anthropic-api", "claude-code", "credential-ref"), ("cursor-account", "cursor", "account"), ("google-account", "antigravity", "account")):
             self.assertEqual(seal_versioned("provider-profile", cloud | {"provider": p, "harness": h, "auth": {"mode": mode, "credential_ref": "fixture-account"}}, version="2.0")["provider"], p)
         secret = "sk-" + "x" * 30
-        with self.assertRaises(TaskAlongError) as failure:
+        with self.assertRaises(CodeSenseiError) as failure:
             seal_versioned("provider-profile", provider() | {"model": {"requested": secret, "resolved_digest": "3" * 64}}, version="2.0")
         self.assertEqual(failure.exception.code, "sensitive_input")
         self.assertNotIn(secret, str(failure.exception))
 
     def test_native_resume_and_hard_budget_identity(self):
-        from taskalong.bindings import ExecutionBinding
-        from taskalong.validation import seal_versioned
+        from code_sensei.bindings import ExecutionBinding
+        from code_sensei.validation import seal_versioned
         data = binding() | {"kind": "execution_binding", "schema_version": "2.0", "required_capabilities": ["native_resume", "start"], "native_resume": {"protocol_version": "fixture-1", "session_scope": "exact_stored_session"}}
         # Independent canonical oracle: hash the fully specified compatibility
         # inputs before either digest is added. No implementation helper here.
@@ -147,38 +147,38 @@ class SemanticDocumentTests(unittest.TestCase):
         data["native_resume"]["compatibility_digest"] = expected
         doc = seal_versioned("execution-binding", data, version="2.0")
         self.assertEqual(ExecutionBinding.from_dict(doc).to_dict()["native_resume"]["compatibility_digest"], expected)
-        from taskalong.bindings import native_resume_compatibility_digest
+        from code_sensei.bindings import native_resume_compatibility_digest
         unsorted = doc | {"required_capabilities": ["start", "native_resume"]}
         self.assertEqual(native_resume_compatibility_digest(unsorted), expected)
         for field in ("installation_digest", "provider_profile_digest", "instruction_bundle_digest", "tool_policy_digest", "worker_sandbox_digest", "check_binding_digest"):
-            with self.subTest(field=field), self.assertRaises(TaskAlongError):
+            with self.subTest(field=field), self.assertRaises(CodeSenseiError):
                 seal_versioned("execution-binding", data | {field: "f" * 64}, version="2.0")
         for limit, capability, flag in (("max_cost_micro_usd", "hard_cost_cap", "hard_cost_cap_required"), ("max_tokens", "hard_token_cap", "hard_token_cap_required")):
             missing = binding() | {"budget": binding()["budget"] | {flag: True}}
-            with self.assertRaises(TaskAlongError):
+            with self.assertRaises(CodeSenseiError):
                 seal_versioned("execution-binding", missing, version="2.0")
             explicit = missing | {"required_capabilities": ["start", capability], "budget": missing["budget"] | {limit: 0}}
             self.assertEqual(seal_versioned("execution-binding", explicit, version="2.0")["budget"][limit], 0)
 
     def test_readers_never_launch_resolve_or_admit_an_adapter(self):
-        from taskalong.bindings import HarnessInstallation
-        from taskalong.validation import seal_versioned, validate_versioned
-        from taskalong.executors.registry import executor_for
+        from code_sensei.bindings import HarnessInstallation
+        from code_sensei.validation import seal_versioned, validate_versioned
+        from code_sensei.executors.registry import executor_for
         with patch("subprocess.Popen", side_effect=AssertionError("offline reader spawned")), patch("socket.socket", side_effect=AssertionError("offline reader connected")):
             doc = seal_versioned("harness-installation", installation(), version="2.0")
             self.assertEqual(HarnessInstallation.from_dict(doc).to_dict(), doc)
-            with self.assertRaises(TaskAlongError):
+            with self.assertRaises(CodeSenseiError):
                 executor_for({"adapter": doc["adapter_id"]})
             for raw in ('{"kind":"provider_profile","kind":"provider_profile"}', '{"x":1.1}', '{"x":9007199254740992}'):
-                with self.assertRaises(TaskAlongError):
+                with self.assertRaises(CodeSenseiError):
                     HarnessInstallation(raw.encode())
-            with self.assertRaises(TaskAlongError):
+            with self.assertRaises(CodeSenseiError):
                 validate_versioned("harness-installation", doc, expected_version="1.0")
             with self.assertRaises(Unresolvable):
                 schema_registry(version="2.0").resolver().lookup("https://unapproved.invalid/schema")
 
     def test_v1_original_documents_and_schema_bytes_remain_unchanged(self):
-        from taskalong.validation import canonical_bytes, validate, validate_versioned
+        from code_sensei.validation import canonical_bytes, validate, validate_versioned
         fixture_root = Path(__file__).parent / "fixtures"
         fixtures = json.loads((fixture_root / "v1-canonical.json").read_text())
         for name, document in fixtures.items():
@@ -186,15 +186,15 @@ class SemanticDocumentTests(unittest.TestCase):
             self.assertEqual(canonical_bytes(validate(name, document)), original)
             self.assertEqual(canonical_bytes(validate_versioned(name, document, expected_version="1.0")), original)
         for relative, expected in json.loads((fixture_root / "v1-schema-hashes.json").read_text()).items():
-            self.assertEqual(hashlib.sha256(resources.files("taskalong.resources").joinpath(relative).read_bytes()).hexdigest(), expected)
+            self.assertEqual(hashlib.sha256(resources.files("code_sensei.resources").joinpath(relative).read_bytes()).hexdigest(), expected)
 
 
 class VersionedResourceTests(unittest.TestCase):
     def test_packaged_examples_are_complete_linked_semantic_data(self):
-        from taskalong.bindings import ExecutionBinding, HarnessInstallation, ProviderProfile
+        from code_sensei.bindings import ExecutionBinding, HarnessInstallation, ProviderProfile
         docs = {}
         for name, cls in (("harness-installation", HarnessInstallation), ("provider-profile", ProviderProfile), ("execution-binding", ExecutionBinding)):
-            raw = resources.files("taskalong.resources").joinpath("examples", "v2", name + ".json").read_bytes()
+            raw = resources.files("code_sensei.resources").joinpath("examples", "v2", name + ".json").read_bytes()
             docs[name] = cls(raw).to_dict()
         self.assertEqual(docs["execution-binding"]["installation_digest"], docs["harness-installation"]["digest"])
         self.assertEqual(docs["execution-binding"]["provider_profile_digest"], docs["provider-profile"]["digest"])
@@ -207,12 +207,12 @@ class VersionedResourceTests(unittest.TestCase):
         for name in expected:
             document = schema(name, version="2.0")
             Draft202012Validator.check_schema(document)
-            self.assertEqual(document["$id"], "urn:taskalong:schema:v2:" + name)
+            self.assertEqual(document["$id"], "urn:code-sensei:schema:v2:" + name)
             self.assertEqual(schema_registry(version="2.0").contents(document["$id"]), document)
         for version in ("2", "v2", "3.0", "../v1"):
-            with self.subTest(version=version), self.assertRaises(TaskAlongError):
+            with self.subTest(version=version), self.assertRaises(CodeSenseiError):
                 schema_names(version=version)
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             schema("harness-installation")
 
 

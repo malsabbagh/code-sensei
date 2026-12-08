@@ -5,10 +5,10 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from taskalong.errors import TaskAlongError
-from taskalong.executors.codex_cli import CodexCLI
-from taskalong.process import fingerprint
-from taskalong.validation import canonical_bytes, digest, seal
+from code_sensei.errors import CodeSenseiError
+from code_sensei.executors.codex_cli import CodexCLI
+from code_sensei.process import fingerprint
+from code_sensei.validation import canonical_bytes, digest, seal
 from test_codex_cli import fixture_profile
 
 
@@ -18,22 +18,22 @@ class RuntimePolicyTests(unittest.TestCase):
 
     def test_hard_money_or_tokens_fail_before_dispatch(self):
         for budget in ({"hard_cost_usd": "0.01", "hard_tokens": None}, {"hard_cost_usd": None, "hard_tokens": 1}):
-            with self.assertRaises(TaskAlongError) as result:
+            with self.assertRaises(CodeSenseiError) as result:
                 CodexCLI(self.profile).preflight(qualification="synthetic", budget=budget)
             self.assertEqual(result.exception.code, "hard_budget_unsupported")
 
     def test_synthetic_profile_and_receipt_strings_do_not_qualify_production(self):
         profile = self.profile | {"qualification": "production", "qualification_receipt_ids": ["operator-claimed-pass"]}
-        with self.assertRaises(TaskAlongError) as result:
+        with self.assertRaises(CodeSenseiError) as result:
             CodexCLI(profile).preflight(qualification="production", budget={})
         self.assertEqual(result.exception.code, "runtime_policy_unsupported")
-        with self.assertRaises(TaskAlongError) as result:
+        with self.assertRaises(CodeSenseiError) as result:
             CodexCLI(self.profile).preflight(qualification="production", budget={})
         self.assertEqual(result.exception.code, "qualification_mismatch")
 
     def test_production_recovery_names_required_observations_without_weakening_policy(self):
         profile = self.profile | {"qualification": "production"}
-        with self.assertRaises(TaskAlongError) as result:
+        with self.assertRaises(CodeSenseiError) as result:
             CodexCLI(profile).preflight(qualification="production", budget={})
         error = result.exception
         self.assertEqual((error.code, error.exit_code, error.effect_outcome),
@@ -104,14 +104,14 @@ class RuntimePolicyTests(unittest.TestCase):
         for changes, code in (({"executable_sha256":"0"*64}, "runtime_changed"),
                               ({"permission_policy_digest":"0"*64}, "runtime_policy_changed"),
                               ({"runtime_version":"0.164.0"}, "runtime_version_unsupported")):
-            with self.assertRaises(TaskAlongError) as result:
+            with self.assertRaises(CodeSenseiError) as result:
                 CodexCLI(self.profile|changes).preflight(qualification="synthetic", budget={})
             self.assertEqual(result.exception.code, code)
 
     def test_named_profile_uses_exact_roots_and_no_legacy_sandbox_flags(self):
         adapter = CodexCLI(self.profile)
         argv = adapter.sandbox_argv(["/usr/bin/true"], workspace="/tmp/workspace", git_common_dir="/tmp/common.git", control_dir="/tmp/control")
-        self.assertEqual(argv[1:7], ["--no-daemon", "sandbox", "-P", "taskalong", "-C", str(Path("/tmp/workspace").resolve())])
+        self.assertEqual(argv[1:7], ["--no-daemon", "sandbox", "-P", "code-sensei", "-C", str(Path("/tmp/workspace").resolve())])
         self.assertNotIn("--strict-config", argv)
         combined = " ".join(argv)
         self.assertIn('":minimal"="read"', combined)
@@ -123,7 +123,7 @@ class RuntimePolicyTests(unittest.TestCase):
 
     def test_unknown_permission_policy_escape_hatch_is_rejected(self):
         profile = self.profile | {"permission_policy": {"extra_args": ["--dangerously-bypass-approvals-and-sandbox"]}}
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             CodexCLI(profile).sandbox_argv(["/usr/bin/true"], workspace="/tmp/workspace", git_common_dir="/tmp/common.git", control_dir="/tmp/control")
 
 

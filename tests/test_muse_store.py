@@ -7,16 +7,16 @@ import tempfile
 import unittest
 
 from jsonschema import Draft202012Validator
-from taskalong.errors import TaskAlongError
-from taskalong.store import Store
-from taskalong.validation import schema, schema_names, seal_versioned
+from code_sensei.errors import CodeSenseiError
+from code_sensei.store import Store
+from code_sensei.validation import schema, schema_names, seal_versioned
 from test_antigravity_store import upgrade_through
 from test_contracts import example_spec
 
 
 class MuseStoreTests(unittest.TestCase):
     def test_format9_is_explicit_backed_up_and_actual_format8_client_refuses(self):
-        from taskalong.maintenance import verify_backup, verify_restored
+        from code_sensei.maintenance import verify_backup, verify_restored
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             state = root / "state"
@@ -24,7 +24,7 @@ class MuseStoreTests(unittest.TestCase):
                 original = store.create_run(example_spec(), "retained-v1")
                 blob = store.put_blob(b"retained original")
             with Store.maintenance(state) as store:
-                with self.assertRaises(TaskAlongError) as failure:
+                with self.assertRaises(CodeSenseiError) as failure:
                     store.upgrade(operation_key="skip", target_version=9,
                         backup_dir=root / "skip-backup", restore_dir=root / "skip-restore")
                 self.assertEqual(failure.exception.code, "store_migration_order")
@@ -41,12 +41,12 @@ class MuseStoreTests(unittest.TestCase):
                     expected_digest=backup["digest"])["quarantined"])
             fixture = Path(__file__).parent / "fixtures/legacy_store_v8.py"
             self.assertEqual(hashlib.sha256(fixture.read_bytes()).hexdigest(),
-                "c3c8c18e9eb8b5cbb041bf322ff3ba09fa433c6f04f56a2dea82dcb84bae081e")
-            spec = importlib.util.spec_from_file_location("taskalong._legacy_store_v8", fixture)
+                "e547f6c6c050075a92c35214833dfede95bc9a452dd6e4b71d4e6f39fb42c335")
+            spec = importlib.util.spec_from_file_location("code_sensei._legacy_store_v8", fixture)
             predecessor = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(predecessor)
             before = {p.name: p.read_bytes() for p in state.glob("state.sqlite3*")}
-            with self.assertRaises(TaskAlongError) as failure:
+            with self.assertRaises(CodeSenseiError) as failure:
                 predecessor.Store(state)
             self.assertEqual(failure.exception.code, "unsupported_store_version")
             self.assertEqual({p.name: p.read_bytes() for p in state.glob("state.sqlite3*")}, before)
@@ -65,7 +65,7 @@ class MuseStoreTests(unittest.TestCase):
                     return {name: [tuple(row) for row in store.db.execute('SELECT * FROM "' + name + '"')]
                             for name in tables}
                 before = rows()
-                with self.assertRaises(TaskAlongError) as failure:
+                with self.assertRaises(CodeSenseiError) as failure:
                     store.create_run(task, "unfenced-muse")
                 self.assertEqual(failure.exception.code, "store_upgrade_required")
                 self.assertEqual(rows(), before)
@@ -80,9 +80,9 @@ class MuseStoreTests(unittest.TestCase):
         # Frozen original resource inventory is generated from the base commit,
         # independently of the new reader and schemas.
         import json
-        root = resources.files("taskalong.resources")
+        root = resources.files("code_sensei.resources")
         for name, expected in json.loads((Path(__file__).parent / "fixtures/pre-muse-resources.json").read_bytes()).items():
-            raw = root.joinpath(name.removeprefix("src/taskalong/resources/")).read_bytes()
+            raw = root.joinpath(name.removeprefix("src/code_sensei/resources/")).read_bytes()
             self.assertEqual(hashlib.sha256(raw).hexdigest(), expected, name)
 
 
@@ -121,7 +121,7 @@ class MuseResultViewSchemaTests(unittest.TestCase):
                 acceptance_digest="a" * 64, execution_handoff_digest="b" * 64,
                 canonical_packet_digest="c" * 64)
             with self.subTest(state=state, outcome=outcome, accepted=accepted):
-                with self.assertRaises(TaskAlongError):
+                with self.assertRaises(CodeSenseiError):
                     self.seal(value)
 
     def test_accepted_requires_all_three_digests(self):
@@ -134,7 +134,7 @@ class MuseResultViewSchemaTests(unittest.TestCase):
                 if missing:
                     del changed[field]
                 with self.subTest(field=field, missing=missing):
-                    with self.assertRaises(TaskAlongError):
+                    with self.assertRaises(CodeSenseiError):
                         self.seal(changed)
 
     def test_handoff_ready_requires_handoff_and_packet_digests(self):
@@ -146,7 +146,7 @@ class MuseResultViewSchemaTests(unittest.TestCase):
                 if missing:
                     del changed[field]
                 with self.subTest(field=field, missing=missing):
-                    with self.assertRaises(TaskAlongError):
+                    with self.assertRaises(CodeSenseiError):
                         self.seal(changed)
 
 

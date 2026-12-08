@@ -22,10 +22,10 @@ import zipfile
 import copy
 from pathlib import Path
 
-_SPEC = importlib.util.spec_from_file_location("taskalong_distribution_auditor", Path(__file__).resolve().parents[1] / "tools" / "check_dist.py")
+_SPEC = importlib.util.spec_from_file_location("code_sensei_distribution_auditor", Path(__file__).resolve().parents[1] / "tools" / "check_dist.py")
 auditor = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(auditor)
-_QUALIFIER_SPEC = importlib.util.spec_from_file_location("taskalong_installed_qualifier", Path(__file__).resolve().parents[1] / "tools" / "qualify_installed.py")
+_QUALIFIER_SPEC = importlib.util.spec_from_file_location("code_sensei_installed_qualifier", Path(__file__).resolve().parents[1] / "tools" / "qualify_installed.py")
 qualifier = importlib.util.module_from_spec(_QUALIFIER_SPEC)
 _QUALIFIER_SPEC.loader.exec_module(qualifier)
 
@@ -509,20 +509,20 @@ class DistributionTests(unittest.TestCase):
         if npm_cli is None:
             self.skipTest('The existing npm CLI JavaScript entrypoint is unavailable')
         source = Path(__file__).resolve().parents[1]
-        relative = 'packages/npm/cli/bin/taskalong.js'
+        relative = 'packages/npm/cli/bin/code-sensei.js'
         canonical = (source / relative).read_bytes()
         self.assertTrue(canonical.startswith(b'#!/usr/bin/env node\n'))
         self.assertNotIn(b'\r\n', canonical)
-        with tempfile.TemporaryDirectory(prefix='taskalong-npm-bin-eol-') as directory:
+        with tempfile.TemporaryDirectory(prefix='code-sensei-npm-bin-eol-') as directory:
             root = Path(directory)
             package = root / 'packages/npm/cli'
             (package / 'bin').mkdir(parents=True)
             script = root / relative
             script.write_bytes(canonical)
             (package / 'package.json').write_text(json.dumps({
-                'name': 'taskalong-bin-eol-fixture', 'version': '1.0.0',
-                'bin': {'taskalong-bin-eol-fixture': 'bin/taskalong.js'},
-                'files': ['bin/taskalong.js']}), encoding='utf-8')
+                'name': 'code-sensei-bin-eol-fixture', 'version': '1.0.0',
+                'bin': {'code-sensei-bin-eol-fixture': 'bin/code-sensei.js'},
+                'files': ['bin/code-sensei.js']}), encoding='utf-8')
             user, global_config = root / 'user.npmrc', root / 'global.npmrc'
             user.write_bytes(b'')
             global_config.write_bytes(b'')
@@ -544,10 +544,10 @@ class DistributionTests(unittest.TestCase):
                 archives = list(packed.glob('*.tgz'))
                 self.assertEqual(len(archives), 1)
                 with tarfile.open(archives[0]) as archive:
-                    archived = archive.extractfile('package/bin/taskalong.js').read()
+                    archived = archive.extractfile('package/bin/code-sensei.js').read()
                 npm_run('install', '--prefix', str(prefix), '--offline', '--ignore-scripts', '--no-audit',
                     '--no-fund', '--no-update-notifier', '--no-package-lock', str(archives[0]))
-                installed = (prefix / 'node_modules/taskalong-bin-eol-fixture/bin/taskalong.js').read_bytes()
+                installed = (prefix / 'node_modules/code-sensei-bin-eol-fixture/bin/code-sensei.js').read_bytes()
                 return archived, installed
 
             git('init', '-q')
@@ -580,7 +580,7 @@ class DistributionTests(unittest.TestCase):
         source = Path(__file__).resolve().parents[1]
         notice = (source / 'LICENSE').read_bytes()
         self.assertEqual(hashlib.sha256(notice).hexdigest(), auditor.APPROVED_LICENSE_SHA256)
-        with tempfile.TemporaryDirectory(prefix='taskalong-license-eol-') as directory:
+        with tempfile.TemporaryDirectory(prefix='code-sensei-license-eol-') as directory:
             root = Path(directory)
             environment = dict(os.environ, GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=os.devnull,
                                GIT_ATTR_NOSYSTEM='1', PIP_NO_INDEX='1')
@@ -590,14 +590,14 @@ class DistributionTests(unittest.TestCase):
             git('init', '-q')
             (root / 'LICENSE').write_bytes(notice)
             git('-c', 'core.autocrlf=false', 'add', 'LICENSE')
-            package = root / 'src' / 'taskalong'
+            package = root / 'src' / 'code-sensei'
             package.mkdir(parents=True)
             (package / '__init__.py').write_bytes(b'')
             (root / 'pyproject.toml').write_text('''[build-system]
 requires = ["setuptools>=77,<85"]
 build-backend = "setuptools.build_meta"
 [project]
-name = "taskalong"
+name = "code-sensei"
 version = "0.1.0a1"
 requires-python = ">=3.11,<3.15"
 dependencies = ["jsonschema>=4.26,<5"]
@@ -606,18 +606,18 @@ license-files = ["LICENSE"]
 [project.optional-dependencies]
 review = ["review-sensei==0.8.8"]
 [project.scripts]
-taskalong = "taskalong.cli:main"
+code-sensei = "code_sensei.cli:main"
 [tool.setuptools]
 package-dir = {"" = "src"}
-packages = ["taskalong"]
+packages = ["code_sensei"]
 ''', encoding='utf-8')
-            inventory = {'wheel_sources': ['src/taskalong/__init__.py']}
+            inventory = {'wheel_sources': ['src/code_sensei/__init__.py']}
             def build(label):
                 output = root / label
                 subprocess.run([sys.executable, '-c',
                     'from setuptools.build_meta import build_wheel; import sys; build_wheel(sys.argv[1])', str(output)],
                     cwd=root, env=environment, capture_output=True, check=True, timeout=45)
-                return output / 'taskalong-0.1.0a1-py3-none-any.whl'
+                return output / 'code_sensei-0.1.0a1-py3-none-any.whl'
 
             (root / 'LICENSE').unlink()
             git('-c', 'core.autocrlf=true', 'checkout-index', '-f', '--', 'LICENSE')
@@ -650,17 +650,17 @@ packages = ["taskalong"]
             (work / "tools" / "qualify_runtime.py").write_bytes(b"reviewed runner")
             (work / "installed-tests" / "fixtures" / "runtime_canary.py").write_bytes(b"original finite helper")
             (work / "requirements-dev.lock").write_bytes(b"original lock")
-            wheel = root / "taskalong.whl"
+            wheel = root / "code_sensei.whl"
             with zipfile.ZipFile(wheel, "w") as archive:
-                archive.writestr("taskalong/runtime_qualification.py", b"original reader")
-                archive.writestr("taskalong-0.1.0a1.dist-info/METADATA", b"Name: taskalong\nVersion: 0.1.0a1\n")
+                archive.writestr("code_sensei/runtime_qualification.py", b"original reader")
+                archive.writestr("code_sensei-0.1.0a1.dist-info/METADATA", b"Name: code-sensei\nVersion: 0.1.0a1\n")
             with mock.patch.dict(sys.modules, {"check_dist": auditor}):
                 expected = qualifier.freeze_runtime_inventory(wheel, work, source_digest="a" * 64, source_kind="sdist")
             value = json.loads((work / "runtime-artifact-inventory.json").read_bytes())
             self.assertEqual(value["artifact_digest"], hashlib.sha256(wheel.read_bytes()).hexdigest())
             self.assertEqual(value["source_artifact_digest"], "a" * 64)
             self.assertEqual(value["source_artifact_kind"], "sdist")
-            self.assertEqual(value["payloads"], {"taskalong/runtime_qualification.py": {
+            self.assertEqual(value["payloads"], {"code_sensei/runtime_qualification.py": {
                 "sha256": hashlib.sha256(b"original reader").hexdigest(), "size_bytes": len(b"original reader")}})
             self.assertEqual(expected, hashlib.sha256((work / "runtime-artifact-inventory.json").read_bytes()).hexdigest())
 
@@ -1023,7 +1023,7 @@ packages = ["taskalong"]
             # The parent can import src/ while this deliberately isolated child
             # imports the wheel. Target the child's actual package in both modes.
             source = Path(subprocess.check_output([sys.executable, '-I', '-c',
-                'import taskalong;from pathlib import Path;print(Path(taskalong.__file__).resolve().parent.parent)'],
+                'import code_sensei;from pathlib import Path;print(Path(code_sensei.__file__).resolve().parent.parent)'],
                 cwd=root, env=qualifier.clean_environment(), text=True, timeout=5).strip())
             self.assertIn('site-packages', source.parts)
             for phase in ('inventory', 'sample', 'tests-0', 'tests-1'):
@@ -1056,9 +1056,9 @@ packages = ["taskalong"]
             env.update(GITHUB_SHA=git('rev-parse', 'HEAD'), GITHUB_RUN_ID='100', GITHUB_RUN_ATTEMPT='1', GITHUB_EVENT_NAME='pull_request')
             dist = root / 'dist'
             dist.mkdir()
-            wheel = dist / 'taskalong-0.1.0a1-py3-none-any.whl'
+            wheel = dist / 'code_sensei-0.1.0a1-py3-none-any.whl'
             wheel.write_bytes(b'synthetic wheel bytes')
-            (dist / 'taskalong-0.1.0a1.tar.gz').write_bytes(b'synthetic sdist bytes')
+            (dist / 'code_sensei-0.1.0a1.tar.gz').write_bytes(b'synthetic sdist bytes')
             profile = 'macos-15' if sys.platform == 'darwin' else 'ubuntu-24.04'
             def bundle(operation, local=None):
                 return subprocess.run([sys.executable, '-c',
@@ -1097,11 +1097,11 @@ packages = ["taskalong"]
             paths = [Path(directory) / name for name in ("first.tar.gz", "second.tar.gz")]
             for index, path in enumerate(paths, 1):
                 with tarfile.open(path, "w:gz", format=tarfile.PAX_FORMAT) as archive:
-                    folder = tarfile.TarInfo("taskalong-0.1.0a1")
+                    folder = tarfile.TarInfo("code_sensei-0.1.0a1")
                     folder.type = tarfile.DIRTYPE
                     folder.uid, folder.uname = index, "synthetic-builder"
                     archive.addfile(folder)
-                    item = tarfile.TarInfo("taskalong-0.1.0a1/synthetic.py")
+                    item = tarfile.TarInfo("code_sensei-0.1.0a1/synthetic.py")
                     item.size, item.mode = len(payload), 0o644
                     item.uid = item.gid = item.mtime = index
                     item.uname, item.gname = "synthetic-builder", "synthetic-group"
@@ -1111,7 +1111,7 @@ packages = ["taskalong"]
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(auditor.read_sdist(path), {"synthetic.py": payload})
                 with tarfile.open(path, "r:gz") as archive:
-                    self.assertEqual(archive.getmember("taskalong-0.1.0a1/synthetic.py").mode, 0o644)
+                    self.assertEqual(archive.getmember("code_sensei-0.1.0a1/synthetic.py").mode, 0o644)
             self.assertEqual(paths[0].read_bytes(), paths[1].read_bytes())
             before = paths[0].read_bytes()
             result = subprocess.run([sys.executable, str(tool), str(paths[0])], capture_output=True, text=True)
@@ -1120,8 +1120,8 @@ packages = ["taskalong"]
 
     def test_invalid_sdist_normalization_keeps_input_and_never_extracts(self):
         tool = Path(__file__).resolve().parents[1] / "tools" / "normalize_sdist.py"
-        cases = (("taskalong-0.1.0a1/../../outside", tarfile.REGTYPE),
-                 ("taskalong-0.1.0a1/link", tarfile.SYMTYPE),
+        cases = (("code_sensei-0.1.0a1/../../outside", tarfile.REGTYPE),
+                 ("code_sensei-0.1.0a1/link", tarfile.SYMTYPE),
                  ("unexpected-root/synthetic.py", tarfile.REGTYPE))
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -1148,7 +1148,7 @@ packages = ["taskalong"]
                 with self.subTest(fields=tuple(fields)):
                     raw = io.BytesIO()
                     with tarfile.open(fileobj=raw, mode="w", format=tarfile.PAX_FORMAT) as archive:
-                        item = tarfile.TarInfo("taskalong-0.1.0a1/synthetic.py")
+                        item = tarfile.TarInfo("code_sensei-0.1.0a1/synthetic.py")
                         for key, value in fields.items():
                             setattr(item, key, value)
                         archive.addfile(item, io.BytesIO())
@@ -1161,7 +1161,7 @@ packages = ["taskalong"]
             path = Path(directory) / "untrusted.tar.gz"
             raw = io.BytesIO()
             with tarfile.open(fileobj=raw, mode="w") as archive:
-                archive.addfile(tarfile.TarInfo("taskalong-0.1.0a1/synthetic.py"), io.BytesIO())
+                archive.addfile(tarfile.TarInfo("code_sensei-0.1.0a1/synthetic.py"), io.BytesIO())
             for filename, mtime in (("synthetic-builder.tar", 0), ("", 123)):
                 with self.subTest(filename=filename, mtime=mtime):
                     compressed = io.BytesIO()
@@ -1182,7 +1182,7 @@ packages = ["taskalong"]
             for field in ("archive-comment", "member-comment", "extra"):
                 with self.subTest(field=field):
                     with zipfile.ZipFile(path, "w") as archive:
-                        item = zipfile.ZipInfo("taskalong/synthetic.py")
+                        item = zipfile.ZipInfo("code_sensei/synthetic.py")
                         if field == "archive-comment":
                             archive.comment = b"synthetic-builder"
                         elif field == "member-comment":
@@ -1194,7 +1194,7 @@ packages = ["taskalong"]
                         auditor.read_wheel(path)
 
     def test_metadata_rejects_unapproved_contact_and_source_urls(self):
-        metadata = (b"Name: taskalong\nVersion: 0.1.0a1\nRequires-Python: >=3.11,<3.15\n"
+        metadata = (b"Name: code-sensei\nVersion: 0.1.0a1\nRequires-Python: >=3.11,<3.15\n"
                     b"Requires-Dist: jsonschema<5,>=4.26\n"
                     b'Requires-Dist: review-sensei==0.8.8; extra == "review"\n'
                     b"Provides-Extra: review\nLicense-Expression: MIT\nLicense-File: LICENSE\n")
@@ -1204,7 +1204,7 @@ packages = ["taskalong"]
                 auditor._metadata(metadata + field.encode() + b": synthetic@example.invalid\n")
 
     def test_metadata_rejects_missing_substituted_and_duplicate_license_fields(self):
-        metadata = (b"Name: taskalong\nVersion: 0.1.0a1\nRequires-Python: >=3.11,<3.15\n"
+        metadata = (b"Name: code-sensei\nVersion: 0.1.0a1\nRequires-Python: >=3.11,<3.15\n"
                     b"Requires-Dist: jsonschema<5,>=4.26\n"
                     b'Requires-Dist: review-sensei==0.8.8; extra == "review"\n'
                     b"Provides-Extra: review\nLicense-Expression: MIT\nLicense-File: LICENSE\n")
@@ -1223,30 +1223,30 @@ packages = ["taskalong"]
         for path in ("../outside", "/outside", "a/../../b", "a//b", "a\\b", "C:/outside", "a/./b", "a\0b"):
             with self.subTest(path=path), self.assertRaises(auditor.AuditError):
                 auditor.checked_name(path)
-        self.assertEqual(auditor.checked_name("taskalong/resources/templates/worker.txt"), "taskalong/resources/templates/worker.txt")
+        self.assertEqual(auditor.checked_name("code_sensei/resources/templates/worker.txt"), "code_sensei/resources/templates/worker.txt")
 
     def test_wheel_rejects_symlinks_executables_duplicates(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "untrusted.whl"
             for mode in (stat.S_IFLNK | 0o777, stat.S_IFREG | 0o755):
                 with zipfile.ZipFile(path, "w") as archive:
-                    item = zipfile.ZipInfo("taskalong/unsafe")
+                    item = zipfile.ZipInfo("code_sensei/unsafe")
                     item.external_attr = mode << 16
                     archive.writestr(item, "../../outside")
                 with self.assertRaises(auditor.AuditError):
                     auditor.read_wheel(path)
             with zipfile.ZipFile(path, "w") as archive:
-                archive.writestr(zipfile.ZipInfo("taskalong/safe.py"), "first")
+                archive.writestr(zipfile.ZipInfo("code_sensei/safe.py"), "first")
                 # Duplicate ZIP members have platform-dependent extraction behavior.
                 with self.assertWarns(UserWarning):
-                    archive.writestr(zipfile.ZipInfo("taskalong/safe.py"), "second")
+                    archive.writestr(zipfile.ZipInfo("code_sensei/safe.py"), "second")
             with self.assertRaises(auditor.AuditError):
                 auditor.read_wheel(path)
 
     def test_sdist_never_follows_link_or_root_escape(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "untrusted.tar.gz"
-            for name, kind in (("taskalong-0.1.0a1/linked", tarfile.SYMTYPE), ("taskalong-0.1.0a1/../outside", tarfile.REGTYPE), ("wrong-root/a", tarfile.REGTYPE)):
+            for name, kind in (("code_sensei-0.1.0a1/linked", tarfile.SYMTYPE), ("code_sensei-0.1.0a1/../outside", tarfile.REGTYPE), ("wrong-root/a", tarfile.REGTYPE)):
                 with tarfile.open(path, "w:gz") as archive:
                     item = tarfile.TarInfo(name)
                     item.type = kind
@@ -1258,11 +1258,11 @@ packages = ["taskalong"]
 
     def test_exact_inventory_does_not_accept_extra_file(self):
         with self.assertRaises(auditor.AuditError):
-            auditor._exact({"taskalong/__init__.py", "taskalong/auth.json"}, {"taskalong/__init__.py"}, "wheel")
+            auditor._exact({"code_sensei/__init__.py", "code_sensei/auth.json"}, {"code_sensei/__init__.py"}, "wheel")
 
     def test_record_tampering_and_self_hash_are_rejected(self):
         body = b"synthetic package bytes"
-        module_name = "taskalong/__init__.py"
+        module_name = "code_sensei/__init__.py"
         record_name = f"{auditor.DIST_INFO}/RECORD"
         encoded = base64.urlsafe_b64encode(hashlib.sha256(body).digest()).rstrip(b"=").decode()
         stream = io.StringIO()
@@ -1289,7 +1289,7 @@ packages = ["taskalong"]
     def test_rebuilding_input_cannot_relabel_qualified_snapshot(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            source = root / "taskalong-0.1.0a1-py3-none-any.whl"
+            source = root / "code_sensei-0.1.0a1-py3-none-any.whl"
             source.write_bytes(b"first artifact bytes")
             snapshots = root / "private-snapshots"
             snapshots.mkdir(mode=0o700)
@@ -1342,7 +1342,7 @@ class PortableReceiptTests(unittest.TestCase):
     def receipt(self):
         row = {'test_ids': list(self.portable.TEST_NAMES), 'passed': 8, 'skipped': [],
                'python': '3.14.10', 'implementation': 'cpython', 'gil_disabled': False, 'prefix': 'C:/scratch/venv',
-               'installed_origin': 'C:/scratch/venv/Lib/site-packages/taskalong/__init__.py'}
+               'installed_origin': 'C:/scratch/venv/Lib/site-packages/code_sensei/__init__.py'}
         return {'kind': 'windows_portable', 'format_version': 2, 'ok': True,
                 'implementation': 'cpython', 'gil_disabled': False,
                 'binding': {'run_id': '1234', 'run_attempt': '2', 'event': 'pull_request',
@@ -1369,7 +1369,7 @@ class PortableReceiptTests(unittest.TestCase):
             lambda v: v['results']['wheel'].update(implementation='pypy'),
             lambda v: v['results']['wheel'].update(gil_disabled=True),
             lambda v: v['results']['wheel'].update(prefix='C:/'),
-            lambda v: v['results']['wheel'].update(installed_origin='C:/scratch/venv/Lib/site-packages/../taskalong/__init__.py'),
+            lambda v: v['results']['wheel'].update(installed_origin='C:/scratch/venv/Lib/site-packages/../code_sensei/__init__.py'),
             lambda v: v['results']['wheel'].update(prefix=None),
             lambda v: v['installed_artifacts'].update(wheel='f' * 64),
             lambda v: v['installed_artifacts'].pop('sdist'),
@@ -1391,7 +1391,7 @@ class PortableReceiptTests(unittest.TestCase):
             lambda v: v['results']['wheel']['test_ids'].pop(),
             lambda v: v['results']['wheel'].update(passed=True),
             lambda v: v['results']['wheel'].update(skipped=['schemas']),
-            lambda v: v['results']['wheel'].update(installed_origin='C:/checkout/src/taskalong/__init__.py'),
+            lambda v: v['results']['wheel'].update(installed_origin='C:/checkout/src/code_sensei/__init__.py'),
         ]
         for mutation in mutations:
             with self.subTest(mutation=mutations.index(mutation)):
@@ -1528,7 +1528,7 @@ class PortableReceiptTests(unittest.TestCase):
                     label = Path(kwargs['cwd']).name
                     row = self.receipt()['results'][label]
                     row['prefix'] = f'C:/synthetic/{label}/venv'
-                    row['installed_origin'] = row['prefix'] + '/Lib/site-packages/taskalong/__init__.py'
+                    row['installed_origin'] = row['prefix'] + '/Lib/site-packages/code_sensei/__init__.py'
                     output = json.dumps(row).encode()
                 return subprocess.CompletedProcess(argv, 0, output, b'')
             output = project / 'windows-portable.json'
