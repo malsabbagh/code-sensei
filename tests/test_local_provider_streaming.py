@@ -10,9 +10,9 @@ import time
 import unittest
 from unittest.mock import patch
 
-from taskalong import process
-from taskalong.experimental_process import FOREGROUND_EXPERIMENT, run_foreground_experiment
-from taskalong.local_provider_capture import PrivateCapture, read_capture
+from code_sensei import process
+from code_sensei.experimental_process import FOREGROUND_EXPERIMENT, run_foreground_experiment
+from code_sensei.local_provider_capture import PrivateCapture, read_capture
 
 
 _LEGACY_RESULT_FIELDS = {

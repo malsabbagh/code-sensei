@@ -18,7 +18,7 @@ def install_exit_barrier(probe, function, *, event="call"):
     program = "import json,os,sys\n"
     program += "def observe(frame,event,arg):\n"
     program += f"    if event != {event!r} or frame.f_code.co_name != {function!r}: return observe\n"
-    program += "    if '/taskalong/' not in frame.f_code.co_filename.replace('\\\\','/'): return observe\n"
+    program += "    if '/code_sensei/' not in frame.f_code.co_filename.replace('\\\\','/'): return observe\n"
     program += "    sys.settrace(None)\n"
     program += f"    with open({str(marker)!r},'w') as stream:\n"
     program += "        json.dump({'pid':os.getpid(),'event':event,'function':frame.f_code.co_name,'file':frame.f_code.co_filename},stream); stream.flush(); os.fsync(stream.fileno())\n"

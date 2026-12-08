@@ -11,11 +11,11 @@ import threading
 import unittest
 from unittest.mock import patch
 
-from taskalong.api import RunService
-from taskalong import muse_experimental as muse, muse_interrupted_recovery as recovery
-from taskalong import muse_successor as successor
-from taskalong.errors import TaskAlongError
-from taskalong.validation import canonical_bytes, digest
+from code_sensei.api import RunService
+from code_sensei import muse_experimental as muse, muse_interrupted_recovery as recovery
+from code_sensei import muse_successor as successor
+from code_sensei.errors import CodeSenseiError
+from code_sensei.validation import canonical_bytes, digest
 import test_muse_successor as fixtures
 from test_muse_native_lifecycle import row as task_row, TASK, SECOND, SESSION, RUN, OTHER
 
@@ -76,9 +76,9 @@ class PassiveJournalSchemaTests(unittest.TestCase):
             wrong_known = 2 if index == 3 else 3
             for version in (False, None, 0, 1.5, 4, "2", wrong_known):
                 rows = passive_journal_rows(); rows[index]["payload_schema_version"] = version
-                with self.subTest(index=index, version=version), self.assertRaises(TaskAlongError): self.inspect_rows(rows)
+                with self.subTest(index=index, version=version), self.assertRaises(CodeSenseiError): self.inspect_rows(rows)
             rows = passive_journal_rows(); rows[index]["payload_type"] = "unknown.passive.namespace"
-            with self.subTest(index=index), self.assertRaises(TaskAlongError): self.inspect_rows(rows)
+            with self.subTest(index=index), self.assertRaises(CodeSenseiError): self.inspect_rows(rows)
         rows = passive_journal_rows(); rows[1]["payload_schema_version"] = 1
         self.assertEqual(self.inspect_rows(rows)["records"], 10)
 
@@ -88,9 +88,9 @@ class PassiveJournalSchemaTests(unittest.TestCase):
                           {"response": {}}, {"kind": "run_terminal", "terminal": "completed"},
                           {"kind": "model_request_configured"}, {"kind": "task", "task_kind": "model.meta.response"}):
                 rows = passive_journal_rows(); rows[index]["payload"]["hidden"] = extra
-                with self.subTest(index=index, extra=extra), self.assertRaises(TaskAlongError): self.inspect_rows(rows)
+                with self.subTest(index=index, extra=extra), self.assertRaises(CodeSenseiError): self.inspect_rows(rows)
         rows = passive_journal_rows(); rows[-1]["payload"]["event"]["command_id"] = OTHER
-        with self.assertRaises(TaskAlongError): self.inspect_rows(rows)
+        with self.assertRaises(CodeSenseiError): self.inspect_rows(rows)
 
     def test_passive_command_flow_requires_received_binding_and_one_settlement(self):
         for transform in (lambda r: r[:2] + r[3:], lambda r: r[:3] + r[4:],
@@ -98,18 +98,18 @@ class PassiveJournalSchemaTests(unittest.TestCase):
                           lambda r: r[:7] + r[8:], lambda r: r[:8] + r[9:], lambda r: r[:5] + r[6:]):
             rows = transform(passive_journal_rows())
             for index, row in enumerate(rows, 1): row["sequence"] = index
-            with self.subTest(transform=transform), self.assertRaises(TaskAlongError): self.inspect_rows(rows)
+            with self.subTest(transform=transform), self.assertRaises(CodeSenseiError): self.inspect_rows(rows)
         rows = passive_journal_rows(); rows[3]["payload"]["command_id"] = SECOND
-        with self.assertRaises(TaskAlongError): self.inspect_rows(rows)
+        with self.assertRaises(CodeSenseiError): self.inspect_rows(rows)
 
     def test_passive_command_exemption_is_one_dictionary_not_a_run_alias(self):
         rows = passive_journal_rows(); schema = recovery._JournalSchema(SESSION, RUN, "synthetic-model")
         slots = schema.observe(rows[2])
         recovery._bindings(rows[2], SESSION, RUN, command_slots=slots)
         rows[-1]["payload"]["event"]["command_id"] = OTHER
-        with self.assertRaises(TaskAlongError): recovery._bindings(rows[-1], SESSION, RUN, command_slots=slots)
+        with self.assertRaises(CodeSenseiError): recovery._bindings(rows[-1], SESSION, RUN, command_slots=slots)
         rows = passive_journal_rows(); rows[2]["payload"]["record"]["command_id"] = RUN
-        with self.assertRaises(TaskAlongError): self.inspect_rows(rows)
+        with self.assertRaises(CodeSenseiError): self.inspect_rows(rows)
 
     def test_passive_command_metadata_retention_is_bounded(self):
         schema = recovery._JournalSchema(SESSION, RUN, "synthetic-model")
@@ -119,7 +119,7 @@ class PassiveJournalSchemaTests(unittest.TestCase):
             schema.observe(row)
         self.assertEqual(len(schema.commands), 256)
         row["payload"]["record"]["command_id"] = "ffffffff-7777-4777-8777-777777777777"
-        with self.assertRaises(TaskAlongError): schema.observe(row)
+        with self.assertRaises(CodeSenseiError): schema.observe(row)
         self.assertEqual(len(schema.commands), 256)
 
     def test_passive_schema_types_and_bounds_are_strict(self):
@@ -135,7 +135,7 @@ class PassiveJournalSchemaTests(unittest.TestCase):
             rows = passive_journal_rows(); part = rows[index]["payload"]
             for key in path[:-1]: part = part[key]
             part[path[-1]] = invalid
-            with self.subTest(index=index, path=path, invalid=invalid), self.assertRaises(TaskAlongError): self.inspect_rows(rows)
+            with self.subTest(index=index, path=path, invalid=invalid), self.assertRaises(CodeSenseiError): self.inspect_rows(rows)
 
 
 @unittest.skipUnless(os.name == 'posix', 'Private local evidence requires POSIX')
@@ -245,29 +245,29 @@ class InterruptedSuccessorTests(unittest.TestCase):
         self.assertEqual(result['manual_successor']['native_lifecycle_policy'],recovery.POLICY)
         with patch.object(muse,'run_foreground_experiment',side_effect=AssertionError('no replay')):
             self.assertEqual(self.execute(proof),result)
-            with self.assertRaises(TaskAlongError):self.execute(proof,key='different')
-            with self.assertRaises(TaskAlongError):
+            with self.assertRaises(CodeSenseiError):self.execute(proof,key='different')
+            with self.assertRaises(CodeSenseiError):
                 self.service.provider_successor_plan(predecessor=result['run_id'],reason='interrupted')
         self.c.assert_original()
 
     def test_preflight_failure_consumes_slot_without_refunding_original_claim(self):
         proof=self.plan()
-        with patch.object(muse,'_preflight',side_effect=TaskAlongError('synthetic_preflight','unavailable')):
-            with self.assertRaises(TaskAlongError):self.execute(proof)
+        with patch.object(muse,'_preflight',side_effect=CodeSenseiError('synthetic_preflight','unavailable')):
+            with self.assertRaises(CodeSenseiError):self.execute(proof)
         first=self.service._store.setting('provider-successor:muse:'+self.original['run_id'])
         with patch.object(muse,'_preflight',side_effect=AssertionError('no replay')):
             result=self.execute(proof)
         self.assertEqual(result['run_id'],first['run_id'])
         self.assertEqual(result['state'],'blocked')
-        with self.assertRaises(TaskAlongError):self.execute(proof,key='other')
+        with self.assertRaises(CodeSenseiError):self.execute(proof,key='other')
         self.c.assert_original()
 
     def test_finalize_failure_retains_owned_process_result_and_consumes_replacement(self):
-        from taskalong.local_provider_capture import PrivateCapture
+        from code_sensei.local_provider_capture import PrivateCapture
         proof=self.plan()
         with patch.object(muse,'run_foreground_experiment',side_effect=self.child) as calls, \
                 patch.object(PrivateCapture,'finalize',side_effect=OSError('synthetic capture failure')):
-            with self.assertRaises(TaskAlongError):self.execute(proof)
+            with self.assertRaises(CodeSenseiError):self.execute(proof)
         self.assertEqual(calls.call_count,1)
         reservation=self.service._store.setting('provider-successor:muse:'+self.original['run_id'])
         result=self.service.result(reservation['run_id'])
@@ -284,20 +284,20 @@ class InterruptedSuccessorTests(unittest.TestCase):
         self.assertFalse((self.root/'replacement/proposal').exists())
         with patch.object(muse,'run_foreground_experiment',side_effect=AssertionError('no retry')):
             self.assertEqual(self.execute(proof),result)
-            with self.assertRaises(TaskAlongError):self.execute(proof,key='again')
+            with self.assertRaises(CodeSenseiError):self.execute(proof,key='again')
         self.c.assert_original()
 
     def test_either_current_process_probe_live_or_uncertain_refuses_before_slot(self):
         for observations in ([True],[False,True],[None]):
             with self.subTest(observations=observations),patch.object(recovery,'receipt_is_alive',side_effect=observations):
-                with self.assertRaises(TaskAlongError):self.plan()
+                with self.assertRaises(CodeSenseiError):self.plan()
             self.assertFalse(successor._anchor(self.original).exists())
 
     def test_exact_configuration_scope_and_deadline_are_required(self):
         for changes in ({'attempt_seconds':720},{'reasoning_effort':'max'},{'context':'native-only'},
                         {'model':'another-model'},{'max_proposal_bytes':65536}):
             self.configure(**changes)
-            with self.subTest(changes=changes),self.assertRaises(TaskAlongError):self.plan()
+            with self.subTest(changes=changes),self.assertRaises(CodeSenseiError):self.plan()
 
     def test_completed_committed_hidden_and_foreign_journal_material_refuses(self):
         original=self.c.original_journal.read_bytes()
@@ -307,7 +307,7 @@ class InterruptedSuccessorTests(unittest.TestCase):
                       {'payload':{'kind':'run','run_id':'foreign','event':{'kind':'status'}}}):
             self.c.original_journal.write_bytes(original)
             self.journal(lambda rows:rows+[extra])
-            with self.subTest(extra=extra),self.assertRaises(TaskAlongError):self.plan()
+            with self.subTest(extra=extra),self.assertRaises(CodeSenseiError):self.plan()
 
     def native_run(self):
         invocation=json.loads((self.root/'interrupted/invocation.json').read_bytes())
@@ -321,20 +321,20 @@ class InterruptedSuccessorTests(unittest.TestCase):
         for transform in (lambda r:r[:1],lambda r:r[:1]+[{'payload':r[1]['payload']|{'event':{'kind':'model_request_configured','toolset':{'active_tools':['tool']},'reminder_roster':{'agents':[]}}}}],
                           lambda r:[{'payload':{'kind':'metadata','record':{'provider_id':'meta','model_id':1.5}}}]+r[1:]):
             self.c.original_journal.write_bytes(original);self.journal(transform)
-            with self.assertRaises(TaskAlongError):self.plan()
+            with self.assertRaises(CodeSenseiError):self.plan()
 
     def test_torn_capture_or_invalid_row_after_old_timeout_refuses(self):
         path=self.root/'interrupted/capture/stdout.bin';original=path.read_bytes()
         for tail in (b'{',b'bad json\n',b'\xff\n'):
             path.write_bytes(original+tail)
-            with self.subTest(tail=tail),self.assertRaises(TaskAlongError):self.plan()
+            with self.subTest(tail=tail),self.assertRaises(CodeSenseiError):self.plan()
 
     def test_accepted_result_or_history_mutation_refuses(self):
         output=self.root/'interrupted/response.json';output.write_bytes(b'{}')
-        with self.assertRaises(TaskAlongError):self.plan()
+        with self.assertRaises(CodeSenseiError):self.plan()
         output.unlink()
         path=self.root/'interrupted/events/0001.json';path.chmod(0o600);path.write_bytes(path.read_bytes()+b' ');path.chmod(0o400)
-        with self.assertRaises(TaskAlongError):self.plan()
+        with self.assertRaises(CodeSenseiError):self.plan()
 
     def test_changed_journal_during_final_absence_check_refuses(self):
         calls=[]
@@ -342,7 +342,7 @@ class InterruptedSuccessorTests(unittest.TestCase):
             calls.append(1)
             if len(calls)==2:self.journal(lambda rows:rows+[{'payload':{'kind':'run','run_id':self.native_run(),'event':{'kind':'status'}}}])
             return False
-        with patch.object(recovery,'receipt_is_alive',side_effect=probe),self.assertRaises(TaskAlongError):self.plan()
+        with patch.object(recovery,'receipt_is_alive',side_effect=probe),self.assertRaises(CodeSenseiError):self.plan()
         self.assertFalse(successor._anchor(self.original).exists())
 
     def test_completed_or_disguised_capture_terminal_is_never_ignored(self):
@@ -352,7 +352,7 @@ class InterruptedSuccessorTests(unittest.TestCase):
             'kind':'run_terminal','run_stream':{'kind':'run','id':self.native_run()},'terminal':'completed','text':'{}'}}
         for row in (terminal,terminal|{'payload_type':'opaque'}):
             path.write_bytes(raw+canonical_bytes(row)+b'\n')
-            with self.subTest(row=row),self.assertRaises(TaskAlongError):self.plan()
+            with self.subTest(row=row),self.assertRaises(CodeSenseiError):self.plan()
 
     def test_foreign_session_sequence_and_payload_version_capture_refuse(self):
         path=self.root/'interrupted/capture/stdout.bin';raw=path.read_bytes()
@@ -360,14 +360,14 @@ class InterruptedSuccessorTests(unittest.TestCase):
         for changed in (rows[1]|{'sequence':999},rows[1]|{'stream':{'kind':'session','id':'foreign'}},
                         rows[1]|{'payload_schema_version':True},rows[1]|{'payload':rows[1]['payload']|{'command_id':'foreign'}}):
             path.write_bytes(b''.join(canonical_bytes(row)+b'\n' for row in [rows[0],changed,*rows[2:]]))
-            with self.subTest(changed=changed),self.assertRaises(TaskAlongError):self.plan()
+            with self.subTest(changed=changed),self.assertRaises(CodeSenseiError):self.plan()
 
     def test_first_command_accepted_requires_later_consistent_run_binding(self):
         self.assertEqual(self.plan()['original_capture']['records_observed'],10)
         path=self.root/'interrupted/capture/stdout.bin';rows=[json.loads(line) for line in path.read_bytes().splitlines()]
         rows[0]['payload']['command_id']='00000000-0000-4000-8000-000000000000'
         path.write_bytes(b''.join(canonical_bytes(row)+b'\n' for row in rows))
-        with self.assertRaises(TaskAlongError):self.plan()
+        with self.assertRaises(CodeSenseiError):self.plan()
 
     def test_cancelled_or_failed_journal_terminal_is_observation_not_required_settlement(self):
         original=self.c.original_journal.read_bytes()
@@ -384,14 +384,14 @@ class InterruptedSuccessorTests(unittest.TestCase):
             self.c.original_journal.write_bytes(original)
             self.journal(lambda rows:rows+[{'payload':{'kind':'run','run_id':self.native_run(),'event':{
                 'kind':'terminal','terminal':'cancelled','hidden':{'kind':kind,'text':'hidden'}}}}])
-            with self.subTest(kind=kind),self.assertRaises(TaskAlongError):self.plan()
+            with self.subTest(kind=kind),self.assertRaises(CodeSenseiError):self.plan()
 
     def test_changed_scope_between_reservation_and_preflight_is_consumed_not_rebased(self):
         proof=self.plan();real=muse.run
         def change(*args,**kwargs):
             self.configure(attempt_seconds=720)
             return real(*args,**kwargs)
-        with patch.object(muse,'run',side_effect=change),self.assertRaises(TaskAlongError):self.execute(proof)
+        with patch.object(muse,'run',side_effect=change),self.assertRaises(CodeSenseiError):self.execute(proof)
         reservation=self.service._store.setting('provider-successor:muse:'+self.original['run_id'])
         self.assertIsNotNone(reservation)
         self.configure()
@@ -401,22 +401,22 @@ class InterruptedSuccessorTests(unittest.TestCase):
 
     def test_guard_policy_mismatch_cannot_pass_predispatch_check(self):
         proof=self.plan()
-        with patch.object(muse,'run',side_effect=TaskAlongError('synthetic','stop before process')):
-            with self.assertRaises(TaskAlongError):self.execute(proof)
+        with patch.object(muse,'run',side_effect=CodeSenseiError('synthetic','stop before process')):
+            with self.assertRaises(CodeSenseiError):self.execute(proof)
         reservation=self.service._store.setting('provider-successor:muse:'+self.original['run_id'])
         forged=reservation|{'native_lifecycle_policy':'disabled'};forged['digest']=digest(forged)
         for name in ('provider-successor:muse:'+self.original['run_id'],'provider-successor-run:muse:'+forged['run_id'],
                      'provider-successor-key:muse:'+forged['key_digest']):self.service._store.set_setting(name,forged)
-        with self.assertRaises(TaskAlongError):successor._check(self.service._store,forged,muse._configuration(self.service._store))
+        with self.assertRaises(CodeSenseiError):successor._check(self.service._store,forged,muse._configuration(self.service._store))
 
     def test_reused_operation_key_different_output_and_reason_refuse(self):
         proof=self.plan()
-        with patch.object(muse,'_preflight',side_effect=TaskAlongError('synthetic','unavailable')):
-            with self.assertRaises(TaskAlongError):self.execute(proof)
+        with patch.object(muse,'_preflight',side_effect=CodeSenseiError('synthetic','unavailable')):
+            with self.assertRaises(CodeSenseiError):self.execute(proof)
         for changes in ({'output':str(self.root/'different')},{'reason':'capture'}):
             values={'predecessor':self.original['run_id'],'key':'replacement','plan_digest':proof['digest'],
                     'output':str(self.root/'replacement'),'reason':'interrupted'}|changes
-            with self.assertRaises(TaskAlongError):self.service.provider_successor(**values)
+            with self.assertRaises(CodeSenseiError):self.service.provider_successor(**values)
 
     def test_two_concurrent_requests_reserve_one_slot_before_preflight(self):
         proof=self.plan();barrier=threading.Barrier(2)
@@ -424,11 +424,11 @@ class InterruptedSuccessorTests(unittest.TestCase):
             with RunService(self.root/'state') as service:
                 barrier.wait()
                 try:return self.execute(proof,key=key,service=service)
-                except TaskAlongError as exc:return exc
-        with patch.object(muse,'_preflight',side_effect=TaskAlongError('synthetic','unavailable')) as preflight:
+                except CodeSenseiError as exc:return exc
+        with patch.object(muse,'_preflight',side_effect=CodeSenseiError('synthetic','unavailable')) as preflight:
             with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:results=list(pool.map(attempt,('first','second')))
         self.assertEqual(preflight.call_count,1)
-        self.assertTrue(all(isinstance(result,TaskAlongError) for result in results))
+        self.assertTrue(all(isinstance(result,CodeSenseiError) for result in results))
         self.c.assert_original()
 
     def test_running_or_mismatched_receipt_history_is_not_an_interrupted_original(self):
@@ -436,7 +436,7 @@ class InterruptedSuccessorTests(unittest.TestCase):
         for updates in ({'state':'running'}, {'controller_submissions':0}, {'remote_usage':'not_sent'},
                         {'process_receipt':original['process_receipt']|{'invocation_id':'00000000-0000-4000-8000-000000000000'}}):
             self.c.replace_record(original,**updates)
-            with self.subTest(updates=updates),self.assertRaises(TaskAlongError):self.plan()
+            with self.subTest(updates=updates),self.assertRaises(CodeSenseiError):self.plan()
         self.assertFalse(successor._anchor(original).exists())
 
     def test_owner_event_changed_after_journal_read_refuses_before_slot(self):
@@ -448,7 +448,7 @@ class InterruptedSuccessorTests(unittest.TestCase):
                 path=self.root/'interrupted/events/0001.json'
                 path.chmod(0o600);path.write_bytes(path.read_bytes()+b' ');path.chmod(0o400)
             return value
-        with patch.object(recovery,'_journal',side_effect=changed),self.assertRaises(TaskAlongError):self.plan()
+        with patch.object(recovery,'_journal',side_effect=changed),self.assertRaises(CodeSenseiError):self.plan()
         self.assertFalse(successor._anchor(self.original).exists())
 
     def test_same_bytes_capture_replacement_during_absence_probe_is_a_change(self):
@@ -459,15 +459,15 @@ class InterruptedSuccessorTests(unittest.TestCase):
                 path=self.root/'interrupted/capture/stdout.bin';raw=path.read_bytes()
                 path.unlink();path.write_bytes(raw);path.chmod(0o600)
             return False
-        with patch.object(recovery,'receipt_is_alive',side_effect=probe),self.assertRaises(TaskAlongError):self.plan()
+        with patch.object(recovery,'receipt_is_alive',side_effect=probe),self.assertRaises(CodeSenseiError):self.plan()
 
     def test_journal_alias_or_torn_tail_refuses_before_slot(self):
         path=self.c.original_journal;raw=path.read_bytes()
         other=path.with_name('alias.jsonl');other.write_bytes(raw)
         path.unlink();path.symlink_to(other)
-        with self.assertRaises(TaskAlongError):self.plan()
+        with self.assertRaises(CodeSenseiError):self.plan()
         path.unlink();path.write_bytes(raw+b'{')
-        with self.assertRaises(TaskAlongError):self.plan()
+        with self.assertRaises(CodeSenseiError):self.plan()
 
     def test_noncontiguous_journal_sequences_are_allowed_with_exactly_one_configuration(self):
         self.journal(lambda rows:[rows[0]|{'sequence':2},rows[1]|{'sequence':99}])
@@ -478,12 +478,12 @@ class InterruptedSuccessorTests(unittest.TestCase):
         for transform in (lambda rows:rows[:1]+[{'payload':{'kind':'run','run_id':native,'event':{'kind':'native_run_created'}}}],
                           lambda rows:rows+[rows[1]]):
             self.c.original_journal.write_bytes(original);self.journal(transform)
-            with self.assertRaises(TaskAlongError):self.plan()
+            with self.assertRaises(CodeSenseiError):self.plan()
 
     def test_foreign_identity_cannot_be_hidden_by_later_correct_metadata(self):
         self.journal(lambda rows:[{'payload':{'kind':'metadata','record':{
             'provider_id':'foreign','model_id':'muse-wonder-full-1.0'}}},*rows])
-        with self.assertRaises(TaskAlongError):self.plan()
+        with self.assertRaises(CodeSenseiError):self.plan()
 
     def test_capture_changed_during_last_journal_observation_is_refenced(self):
         real=recovery._journal;calls=[]
@@ -493,14 +493,14 @@ class InterruptedSuccessorTests(unittest.TestCase):
                 path=self.root/'interrupted/capture/stdout.bin'
                 with path.open('ab') as target:target.write(b'bad final frame\n')
             return result
-        with patch.object(recovery,'_journal',side_effect=changed),self.assertRaises(TaskAlongError):self.plan()
+        with patch.object(recovery,'_journal',side_effect=changed),self.assertRaises(CodeSenseiError):self.plan()
 
     def test_original_new_guard_failure_cannot_be_used_as_another_original(self):
         proof=self.plan()
-        with patch.object(muse,'_preflight',side_effect=TaskAlongError('synthetic','unavailable')):
-            with self.assertRaises(TaskAlongError):self.execute(proof)
+        with patch.object(muse,'_preflight',side_effect=CodeSenseiError('synthetic','unavailable')):
+            with self.assertRaises(CodeSenseiError):self.execute(proof)
         reservation=self.service._store.setting('provider-successor:muse:'+self.original['run_id'])
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             self.service.provider_successor_plan(predecessor=reservation['run_id'],reason='interrupted')
 
     def test_recursive_journal_run_session_and_command_bindings(self):
@@ -524,7 +524,7 @@ class InterruptedSuccessorTests(unittest.TestCase):
                     with self.subTest(location=location,key=key,value=value):
                         if value==valid:self.assertEqual(self.plan()['format'],'manual-muse-successor-plan/4')
                         else:
-                            with self.assertRaises(TaskAlongError):self.plan()
+                            with self.assertRaises(CodeSenseiError):self.plan()
 
     def test_recursive_task_references_are_local_to_declared_lifecycle_row(self):
         original=self.c.original_journal.read_bytes();native=self.native_run()
@@ -540,7 +540,7 @@ class InterruptedSuccessorTests(unittest.TestCase):
                         {'task_stream':{'kind':'session','id':TASK}},{'task_id':False}):
             self.c.original_journal.write_bytes(original)
             self.journal(lambda rows:rows+[{'payload':base|{'event':base['event']|{'details':details}}}])
-            with self.subTest(details=details),self.assertRaises(TaskAlongError):self.plan()
+            with self.subTest(details=details),self.assertRaises(CodeSenseiError):self.plan()
 
     def test_literal_json_text_does_not_create_structured_bindings_or_hidden_result(self):
         self.journal(lambda rows:rows+[{'payload':{'kind':'run','run_id':self.native_run(),'event':{
@@ -555,7 +555,7 @@ class InterruptedSuccessorTests(unittest.TestCase):
                 path=self.root/'interrupted/events/0001.json'
                 path.chmod(0o600);path.write_bytes(path.read_bytes()+b' ');path.chmod(0o400)
             return result
-        with patch.object(recovery,'_capture',side_effect=changed),self.assertRaises(TaskAlongError):self.plan()
+        with patch.object(recovery,'_capture',side_effect=changed),self.assertRaises(CodeSenseiError):self.plan()
         self.assertFalse(successor._anchor(self.original).exists())
 
     def test_new_result_path_during_last_capture_reader_refuses_before_reservation(self):
@@ -564,7 +564,7 @@ class InterruptedSuccessorTests(unittest.TestCase):
             result=real(*args);calls.append(1)
             if len(calls)==3:(self.root/'interrupted/response.json').write_bytes(b'{}')
             return result
-        with patch.object(recovery,'_capture',side_effect=changed),self.assertRaises(TaskAlongError):self.plan()
+        with patch.object(recovery,'_capture',side_effect=changed),self.assertRaises(CodeSenseiError):self.plan()
         self.assertFalse(successor._anchor(self.original).exists())
 
     def test_manifest_prompt_invocation_and_marker_refenced_after_last_reader(self):
@@ -576,7 +576,7 @@ class InterruptedSuccessorTests(unittest.TestCase):
                 if len(calls)==3:
                     path.chmod(0o600);path.write_bytes(raw+b' ');path.chmod(0o400)
                 return result
-            with self.subTest(relative=relative),patch.object(recovery,'_capture',side_effect=changed),self.assertRaises(TaskAlongError):self.plan()
+            with self.subTest(relative=relative),patch.object(recovery,'_capture',side_effect=changed),self.assertRaises(CodeSenseiError):self.plan()
             path.chmod(0o600);path.write_bytes(raw);path.chmod(0o400)
 
     def test_original_observation_open_failure_closes_all_owned_descriptors(self):
@@ -596,11 +596,11 @@ class InterruptedSuccessorTests(unittest.TestCase):
         proof=self.plan()
         with RunService(self.root/'copy') as copied:
             self.service._store.db.backup(copied._store.db)
-            with patch.object(muse,'_preflight',side_effect=TaskAlongError('synthetic','unavailable')):
-                with self.assertRaises(TaskAlongError):self.execute(proof)
-            with self.assertRaises(TaskAlongError):self.plan(copied)
+            with patch.object(muse,'_preflight',side_effect=CodeSenseiError('synthetic','unavailable')):
+                with self.assertRaises(CodeSenseiError):self.execute(proof)
+            with self.assertRaises(CodeSenseiError):self.plan(copied)
             copied._store.db.backup(self.service._store.db)
-            with self.assertRaises(TaskAlongError):self.execute(proof)
+            with self.assertRaises(CodeSenseiError):self.execute(proof)
 
 
 if __name__=='__main__':unittest.main()

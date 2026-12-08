@@ -6,12 +6,12 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from taskalong import local_provider_controls as controls
-from taskalong.artifact_io import stage_regular
-from taskalong.errors import TaskAlongError
-from taskalong.local_provider_capture import PrivateCapture
-from taskalong.store import Store
-from taskalong.validation import canonical_bytes, digest, loads
+from code_sensei import local_provider_controls as controls
+from code_sensei.artifact_io import stage_regular
+from code_sensei.errors import CodeSenseiError
+from code_sensei.local_provider_capture import PrivateCapture
+from code_sensei.store import Store
+from code_sensei.validation import canonical_bytes, digest, loads
 
 
 class ProviderControlsTests(unittest.TestCase):
@@ -56,7 +56,7 @@ class ProviderControlsTests(unittest.TestCase):
         return controls.reconcile(self.store, run_id, operation_key=key, expected_revision=revision)
 
     def assert_code(self, code, action):
-        with self.assertRaises(TaskAlongError) as caught:
+        with self.assertRaises(CodeSenseiError) as caught:
             action()
         self.assertEqual(caught.exception.code, code)
 
@@ -192,16 +192,16 @@ class ProviderControlsTests(unittest.TestCase):
     def test_missing_or_symlinked_or_nonprivate_roots_never_recreated(self):
         record, root, control = self.run_record()
         control.rmdir()
-        self.assertRaises((TaskAlongError, OSError), self.cancel)
+        self.assertRaises((CodeSenseiError, OSError), self.cancel)
         self.assertFalse(control.exists())
         elsewhere = self.parent / "elsewhere"
         elsewhere.mkdir(mode=0o700)
         control.symlink_to(elsewhere, target_is_directory=True)
-        self.assertRaises((TaskAlongError, OSError), self.cancel)
+        self.assertRaises((CodeSenseiError, OSError), self.cancel)
         self.assertEqual(list(elsewhere.iterdir()), [])
         control.unlink()
         control.mkdir(mode=0o755)
-        self.assertRaises(TaskAlongError, self.cancel)
+        self.assertRaises(CodeSenseiError, self.cancel)
         self.assertEqual(self.store.setting("provider-run:owner-1"), record)
 
     def test_failed_stage_preserves_intent_partial_bytes_and_never_replays(self):

@@ -18,10 +18,10 @@ import sys
 import time
 import unittest
 
-from taskalong.api import RunService
-from taskalong.errors import TaskAlongError
-from taskalong.store import Store
-from taskalong.validation import seal
+from code_sensei.api import RunService
+from code_sensei.errors import CodeSenseiError
+from code_sensei.store import Store
+from code_sensei.validation import seal
 from helpers import ServiceFixture, git
 
 
@@ -35,7 +35,7 @@ class RecoveryRegressions(ServiceFixture, unittest.TestCase):
         self.fail("The real process did not reach the requested recovery barrier")
 
     def cli_start(self, run, key, *, environment=None):
-        return subprocess.run([sys.executable, "-m", "taskalong", "--state-dir", str(self.state),
+        return subprocess.run([sys.executable, "-m", "code_sensei", "--state-dir", str(self.state),
                                "start", run["run_id"], "--expected-revision", str(run["revision"]),
                                "--key", key, "--json"], cwd=self.root,
                               env=environment or dict(os.environ), capture_output=True,
@@ -52,7 +52,7 @@ class RecoveryRegressions(ServiceFixture, unittest.TestCase):
             f"marker={str(marker)!r}; release={str(release)!r}\n"
             "def observe(frame,event,arg):\n"
             f"    if event != {event_kind!r} or frame.f_code.co_name != {function_name!r}: return observe\n"
-            "    if '/taskalong/' not in frame.f_code.co_filename.replace('\\\\','/'): return observe\n"
+            "    if '/code_sensei/' not in frame.f_code.co_filename.replace('\\\\','/'): return observe\n"
         )
         if command is not None:
             program += f"    if frame.f_locals.get('command') != {command!r}: return observe\n"
@@ -68,7 +68,7 @@ class RecoveryRegressions(ServiceFixture, unittest.TestCase):
         (directory / "sitecustomize.py").write_text(program)
         environment = dict(os.environ)
         # The trace directory contains only this barrier. The installed test
-        # interpreter still resolves TaskAlong from its ordinary installation.
+        # interpreter still resolves Code Sensei from its ordinary installation.
         previous = environment.get("PYTHONPATH")
         environment["PYTHONPATH"] = str(directory) + (os.pathsep + previous if previous else "")
         return environment, marker, release
@@ -103,7 +103,7 @@ class RecoveryRegressions(ServiceFixture, unittest.TestCase):
         run, _ = self.submit()
         reader, writer = os.pipe()
         program = ("import os,sys; fd=int(sys.argv[1]); os.read(fd,1); os.close(fd); "
-                   "from taskalong.cli import main; raise SystemExit(main(sys.argv[2:]))")
+                   "from code_sensei.cli import main; raise SystemExit(main(sys.argv[2:]))")
         clients = []
         try:
             for _ in range(2):
@@ -165,7 +165,7 @@ class RecoveryRegressions(ServiceFixture, unittest.TestCase):
         self.assertEqual(len(finished["attempts"]), 1)
         self.assertEqual(len(self.invocations()), 1)
         self.assertIsNone(finished["active_attempt_id"])
-        self.assertEqual(git(self.repo, "worktree", "list", "--porcelain").count("branch refs/heads/taskalong/" + run["run_id"]), 1)
+        self.assertEqual(git(self.repo, "worktree", "list", "--porcelain").count("branch refs/heads/code-sensei/" + run["run_id"]), 1)
         self.assertEqual(git(self.repo, "rev-parse", "HEAD"), self.base)
 
     def test_killed_supervisor_after_candidate_cas_reconciles_exact_candidate(self):
@@ -205,7 +205,7 @@ class RecoveryRegressions(ServiceFixture, unittest.TestCase):
         self.assertIsNone(stopped["active_attempt_id"])
         self.set_mode("good")
         environment, marker, _ = self.trace_environment(barrier, event_kind=event_kind)
-        client = subprocess.run([sys.executable, "-m", "taskalong", "--state-dir", str(self.state),
+        client = subprocess.run([sys.executable, "-m", "code_sensei", "--state-dir", str(self.state),
                                  "resume", run["run_id"], "--mode", "native", "--key", "resume-window",
                                  "--expected-revision", str(stopped["revision"]), "--json"],
                                 cwd=self.root, env=environment, capture_output=True, text=True, timeout=15)
@@ -222,15 +222,15 @@ class RecoveryRegressions(ServiceFixture, unittest.TestCase):
             old_workspace = attempt["workspace"]
             effect = private.detail("effects", attempt["workspace_effect_id"])
             self.assertEqual(effect["kind"], "workspace.reacquire")
-        marker_path = Path(old_workspace["common_dir"]) / "taskalong" / "workspaces" / (old_workspace["workspace_id"] + ".json")
+        marker_path = Path(old_workspace["common_dir"]) / "code-sensei" / "workspaces" / (old_workspace["workspace_id"] + ".json")
         owned_marker = json.loads(marker_path.read_text())
         expected_generation = stopped["lease_generation"] if barrier == "advance_generation" and event_kind == "call" else prepared["lease_generation"]
         self.assertEqual(owned_marker["generation"], expected_generation)
         if fault == "changed_content":
             changed = Path(old_workspace["path"]) / "arithmetic.py"
             changed.write_text("def add(a, b):\n    return 999\n")
-            from taskalong.errors import TaskAlongError
-            with self.assertRaises(TaskAlongError) as rejected:
+            from code_sensei.errors import CodeSenseiError
+            with self.assertRaises(CodeSenseiError) as rejected:
                 self.service.reconcile(run["run_id"], operation_key="recover-changed-resume",
                                        expected_revision=prepared["revision"])
             self.assertEqual(rejected.exception.code, "checkpoint_stale")
@@ -241,8 +241,8 @@ class RecoveryRegressions(ServiceFixture, unittest.TestCase):
         if fault == "foreign_generation":
             owned_marker["generation"] = owned_marker["lease_generation"] = prepared["lease_generation"] + 1
             marker_path.write_text(json.dumps(owned_marker))
-            from taskalong.errors import TaskAlongError
-            with self.assertRaises(TaskAlongError):
+            from code_sensei.errors import CodeSenseiError
+            with self.assertRaises(CodeSenseiError):
                 self.service.reconcile(run["run_id"], operation_key="recover-foreign-generation",
                                        expected_revision=prepared["revision"])
             self.assertEqual(json.loads(marker_path.read_text())["generation"], prepared["lease_generation"] + 1)
@@ -292,8 +292,8 @@ class RecoveryRegressions(ServiceFixture, unittest.TestCase):
         self.assertGreater(remaining, 0)
         self.assertLess(remaining, 1024)
         self.assertIsNone(stopped["active_attempt_id"])
-        from taskalong.errors import TaskAlongError
-        with self.assertRaises(TaskAlongError) as rejected:
+        from code_sensei.errors import CodeSenseiError
+        with self.assertRaises(CodeSenseiError) as rejected:
             self.service.resume(run["run_id"], mode="restart", operation_key="insufficient-output-remainder",
                                 expected_revision=stopped["revision"])
         self.assertEqual(rejected.exception.code, "budget_exhausted")
@@ -317,8 +317,8 @@ class RecoveryRegressions(ServiceFixture, unittest.TestCase):
             self.assertTrue(stopped["thread_id"])
         (Path(workspace["path"]) / "arithmetic.py").write_text("def add(a, b):\n    return 999\n")
         self.set_mode("good")
-        from taskalong.errors import TaskAlongError
-        with self.assertRaises(TaskAlongError) as blocked:
+        from code_sensei.errors import CodeSenseiError
+        with self.assertRaises(CodeSenseiError) as blocked:
             self.service.resume(run["run_id"], mode="native", operation_key="stale-native",
                                 expected_revision=before["revision"])
         self.assertEqual(blocked.exception.code, "checkpoint_stale")
@@ -346,8 +346,8 @@ class RecoveryRegressions(ServiceFixture, unittest.TestCase):
         self.assertEqual(finished["budget_consumed"]["attempts"], 2)
 
     def configure_released_review(self, *, hold_invocation=False):
-        executable = os.environ.get("TASKALONG_REVIEW_EXECUTABLE")
-        python = os.environ.get("TASKALONG_REVIEW_PYTHON", sys.executable)
+        executable = os.environ.get("CODE_SENSEI_REVIEW_EXECUTABLE")
+        python = os.environ.get("CODE_SENSEI_REVIEW_PYTHON", sys.executable)
         if not executable:
             try:
                 if importlib.metadata.version("review-sensei") == "0.8.8":
@@ -448,7 +448,7 @@ class RecoveryRegressions(ServiceFixture, unittest.TestCase):
                 finished = self.service.verify(run["run_id"], operation_key="stale-block-verify",
                                                expected_revision=current["revision"])
                 break
-            except TaskAlongError as exc:
+            except CodeSenseiError as exc:
                 # Only the preceding supervisor's proven no-effect guard
                 # conflict may be retried with the same verification intent.
                 if exc.code != "operation_in_progress" or time.monotonic() >= deadline:
@@ -528,7 +528,7 @@ class RecoveryRegressions(ServiceFixture, unittest.TestCase):
         deadline = time.monotonic() + 5
         while True:
             current = self.service.inspect(run["run_id"])
-            command = [sys.executable, "-m", "taskalong", "--state-dir", str(self.state), "verify", run["run_id"],
+            command = [sys.executable, "-m", "code_sensei", "--state-dir", str(self.state), "verify", run["run_id"],
                        "--key", "foreground-interrupt-" + stage, "--expected-revision", str(current["revision"]), "--json"]
             process = subprocess.Popen(command, cwd=self.root, env=dict(os.environ), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
             until = time.monotonic() + 20
@@ -561,7 +561,7 @@ class RecoveryRegressions(ServiceFixture, unittest.TestCase):
             self.assertEqual(stopped["blockers"][0]["effect_outcome"], "uncertain")
             for effect_id in stopped["pending_effect_ids"]:
                 self.assertEqual(self.service._store.detail("effects", effect_id)["phase"], "unknown")
-            with self.assertRaises(TaskAlongError) as unknown:
+            with self.assertRaises(CodeSenseiError) as unknown:
                 self.service.reconcile(run["run_id"], operation_key="uncertain-interrupt-reconcile",
                                        expected_revision=stopped["revision"])
             self.assertEqual(unknown.exception.effect_outcome, "uncertain")
@@ -598,7 +598,7 @@ class RecoveryRegressions(ServiceFixture, unittest.TestCase):
         accepted = self.wait(run["run_id"])
         self.assertEqual(accepted["state"], "accepted")
         environment, marker, release = self.trace_environment("run_bounded", mode="pause")
-        command = [sys.executable, "-m", "taskalong", "--state-dir", str(self.state), "verify", run["run_id"],
+        command = [sys.executable, "-m", "code_sensei", "--state-dir", str(self.state), "verify", run["run_id"],
                    "--key", "interrupt-before-dispatch", "--expected-revision", str(accepted["revision"]), "--json"]
         process = subprocess.Popen(command, cwd=self.root, env=environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         try:

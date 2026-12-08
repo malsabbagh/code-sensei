@@ -8,8 +8,8 @@ import sys
 from copy import deepcopy
 from unittest.mock import patch
 
-from taskalong.errors import TaskAlongError
-from taskalong.validation import canonical_bytes, digest, loads, seal_versioned
+from code_sensei.errors import CodeSenseiError
+from code_sensei.validation import canonical_bytes, digest, loads, seal_versioned
 from test_cursor_protocol import cursor_packet, example_cursor_config
 from test_execution_bindings import BindingFixture
 
@@ -18,7 +18,7 @@ def cursor_context(executable=None):
     profile = seal_versioned("provider-profile", {
         "profile_id": "fixture-cursor-route", "revision": 1, "harness": "cursor", "provider": "cursor-account",
         "model": {"requested": "synthetic-cursor-model", "resolved_digest":
-            hashlib.sha256(b"taskalong-cursor-fixture-model-v1").hexdigest()},
+            hashlib.sha256(b"code-sensei-cursor-fixture-model-v1").hexdigest()},
         "endpoint": "https://api2.cursor.sh", "auth": {"mode": "account", "credential_ref": "fixture-cursor-account"},
         "effort": None, "service_tier": None, "auxiliary_routes": [], "unlisted_auxiliary_routes": "deny",
         "allowed_disclosure": "provider-only", "fallback": "forbidden"}, version="2.0")
@@ -45,13 +45,13 @@ def cursor_compiler_inputs(config):
 
 class CursorDriverProjectionTests(unittest.TestCase):
     def test_compiler_and_argv_have_fresh_observed_session_and_no_foreign_flags(self):
-        from taskalong.executors.cursor_cli import CursorCLI, compile_packet
+        from code_sensei.executors.cursor_cli import CursorCLI, compile_packet
         config, provider = cursor_context()
         fields, admission = cursor_compiler_inputs(config)
         packet, wire, mapping = compile_packet(fields, admission)
         self.assertEqual(packet, wire)
         self.assertEqual(packet["schema_version"], "2.5")
-        self.assertEqual(packet["result_schema_id"], "urn:taskalong:schema:v2.5:worker-result")
+        self.assertEqual(packet["result_schema_id"], "urn:code-sensei:schema:v2.5:worker-result")
         self.assertEqual(packet["session_policy"], "fresh")
         self.assertEqual(mapping["session_policy"], "fresh")
         self.assertNotIn("session_id", packet)
@@ -66,22 +66,22 @@ class CursorDriverProjectionTests(unittest.TestCase):
             "--output-format", "stream-json", "--model", "synthetic-cursor-model"])
 
     def test_compiler_refuses_foreign_session_or_identity_fields_without_repair(self):
-        from taskalong.executors.cursor_cli import compile_packet
+        from code_sensei.executors.cursor_cli import compile_packet
         config, _ = cursor_context()
         fields, admission = cursor_compiler_inputs(config)
         changes = [{"session_policy": "latest"}, {"session_id": fields["attempt_id"]},
-            {"projection": "claude-print-fixture/1"}, {"result_schema_id": "urn:taskalong:schema:v1:worker-result"},
+            {"projection": "claude-print-fixture/1"}, {"result_schema_id": "urn:code-sensei:schema:v1:worker-result"},
             {"bindings": fields["bindings"] | {"driver_config_digest": "f" * 64}},
             {"bindings": fields["bindings"] | {"runtime_profile_digest": "f" * 64}}]
         for change in changes:
-            with self.subTest(change=change), self.assertRaises(TaskAlongError):
+            with self.subTest(change=change), self.assertRaises(CodeSenseiError):
                 compile_packet(fields | change, admission)
 
     def test_direct_construction_and_preflight_refuse_identity_route_and_hard_caps(self):
-        from taskalong.executors.cursor_cli import CursorCLI
+        from code_sensei.executors.cursor_cli import CursorCLI
         config, provider = cursor_context()
         other = seal_versioned("provider-profile", provider | {"revision": 2}, version="2.0")
-        with self.assertRaises(TaskAlongError) as identity:
+        with self.assertRaises(CodeSenseiError) as identity:
             CursorCLI(config, provider=other)
         self.assertEqual(identity.exception.code, "execution_identity_mismatch")
         changes = [{"model": provider["model"] | {"requested": "fallback"}},
@@ -93,21 +93,21 @@ class CursorDriverProjectionTests(unittest.TestCase):
         for change in changes:
             changed = seal_versioned("provider-profile", provider | change, version="2.0")
             rebound = seal_versioned("driver-config", config | {"provider_profile_digest": changed["digest"]}, version="2.5")
-            with self.subTest(change=change), self.assertRaises(TaskAlongError):
+            with self.subTest(change=change), self.assertRaises(CodeSenseiError):
                 CursorCLI(rebound, provider=changed)
         driver = CursorCLI(config, provider=provider)
-        with self.assertRaises(TaskAlongError) as production:
+        with self.assertRaises(CodeSenseiError) as production:
             driver.preflight(qualification="production", budget={})
         self.assertEqual(production.exception.code, "runtime_policy_unsupported")
         for budget in ({"hard_tokens": 1}, {"hard_cost_usd": "0.01"}):
-            with self.subTest(budget=budget), self.assertRaises(TaskAlongError) as hard:
+            with self.subTest(budget=budget), self.assertRaises(CodeSenseiError) as hard:
                 driver.preflight(qualification="synthetic", budget=budget)
             self.assertEqual(hard.exception.code, "hard_budget_unsupported")
 
 
 class CursorOwnedProcessTests(unittest.TestCase):
     def test_original_fixture_returns_actual_private_stream_and_separate_session(self):
-        from taskalong.executors.cursor_cli import CursorCLI, compile_packet
+        from code_sensei.executors.cursor_cli import CursorCLI, compile_packet
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             executable = root / "cursor-fixture"
@@ -141,8 +141,8 @@ class CursorBindingFixture(BindingFixture):
     """Neutral M4 fixture with a separate original Cursor worker and v1 verifier."""
     def setUp(self):
         super().setUp()
-        from taskalong.api import RunService
-        from taskalong.store import Store
+        from code_sensei.api import RunService
+        from code_sensei.store import Store
         from test_cursor_store import upgrade_through
         self.service.close()
         with Store.maintenance(self.state) as store:
@@ -217,7 +217,7 @@ class CursorBindingFixture(BindingFixture):
 class CursorRegistrationTests(CursorBindingFixture, unittest.TestCase):
     def test_explicit_closed_registration_on_format6_does_not_start_a_worker(self):
         summary = self.service.configure_execution(**self.configuration)
-        from taskalong.admission import registered_driver_config
+        from code_sensei.admission import registered_driver_config
         config, registration = registered_driver_config(self.service._store, self.binding["digest"])
         self.assertFalse(summary["production_dispatch_allowed"])
         self.assertEqual(config, self.driver_config)
@@ -274,7 +274,7 @@ class CursorPublicLifecycleTests(CursorBindingFixture, unittest.TestCase):
         self.assertNotIn(canary, canonical_bytes(public).decode())
 
     def test_finished_failure_cannot_block_a_newly_prepared_restart(self):
-        import taskalong.workflow as workflow
+        import code_sensei.workflow as workflow
         self.mode_file.write_text('{"mode":"scope_claim_mismatch"}')
         self.service.configure_execution(**self.configuration)
         run, _ = self.submit(self.task)
@@ -392,7 +392,7 @@ class CursorPublicLifecycleTests(CursorBindingFixture, unittest.TestCase):
         self.assertEqual(len(self.invocations()), 1)
 
     def test_corrupt_completed_capture_is_refused_by_every_consuming_public_read(self):
-        from taskalong.store import encode
+        from code_sensei.store import encode
         self.service.configure_execution(**self.configuration)
         run, _ = self.submit(self.task)
         self.start(run)
@@ -428,7 +428,7 @@ class CursorPublicLifecycleTests(CursorBindingFixture, unittest.TestCase):
                     db.execute("UPDATE attempts SET document=? WHERE attempt_id=?", (encode(changed), attempt_id))
                 before = self.service._store.db.total_changes
                 for label, action in actions.items():
-                    with self.subTest(index=index, action=label), self.assertRaises(TaskAlongError) as failure:
+                    with self.subTest(index=index, action=label), self.assertRaises(CodeSenseiError) as failure:
                         action()
                     self.assertEqual(failure.exception.code, "cursor_capture_invalid")
                 self.assertEqual(self.service._store.db.total_changes, before)
@@ -441,8 +441,8 @@ class CursorPublicLifecycleTests(CursorBindingFixture, unittest.TestCase):
 
 class CursorCaptureFaultTests(CursorBindingFixture, unittest.TestCase):
     def run_with_fault(self, change):
-        from taskalong.executors.cursor_cli import CursorCLI
-        from taskalong.workflow import drive_run
+        from code_sensei.executors.cursor_cli import CursorCLI
+        from code_sensei.workflow import drive_run
         self.service.configure_execution(**self.configuration)
         run, _ = self.submit(self.task)
         with patch.object(self.service._workflow, "_launch_supervisor"):
@@ -497,7 +497,7 @@ class CursorCaptureFaultTests(CursorBindingFixture, unittest.TestCase):
         self.assertIsNone(attempt["result_artifact"])
 
     def test_private_blob_write_failure_retains_unknown_effect(self):
-        from taskalong.store import Store
+        from code_sensei.store import Store
         original = Store.put_blob
         def fail_private(store, raw, **options):
             if options.get("redaction_version") == "private-unredacted-cursor-capture/1":
@@ -545,13 +545,13 @@ class CursorRecoveryTests(CursorBindingFixture, unittest.TestCase):
 
 class CursorPredecessorTests(CursorBindingFixture, unittest.TestCase):
     def completed_before_freeze(self):
-        from taskalong.workflow import Workflow, drive_run
+        from code_sensei.workflow import Workflow, drive_run
         self.service.configure_execution(**self.configuration)
         run, _ = self.submit(self.task)
         with patch.object(self.service._workflow, "_launch_supervisor"):
             prepared = self.start(run)
         # A controlled refusal, not a fake successful verifier or new authority.
-        with patch.object(Workflow, "verify", side_effect=TaskAlongError("authority_missing", "Synthetic expired verifier boundary.", exit_code=3)):
+        with patch.object(Workflow, "verify", side_effect=CodeSenseiError("authority_missing", "Synthetic expired verifier boundary.", exit_code=3)):
             drive_run(self.state, run["run_id"], prepared["active_attempt_id"])
         stopped = self.service.inspect(run["run_id"])
         attempt = self.service._store.detail("attempts", prepared["active_attempt_id"])
@@ -564,7 +564,7 @@ class CursorPredecessorTests(CursorBindingFixture, unittest.TestCase):
         return stopped, attempt
 
     def corrupt_previous(self, attempt):
-        from taskalong.store import encode
+        from code_sensei.store import encode
         attempt = deepcopy(attempt)
         attempt["cursor_capture"]["observation"]["frame_count"] += 1
         attempt["cursor_capture"]["digest"] = digest(attempt["cursor_capture"])
@@ -577,7 +577,7 @@ class CursorPredecessorTests(CursorBindingFixture, unittest.TestCase):
         self.corrupt_previous(previous)
         lease = self.service._store.lease(stopped)
         before = self.service._store.db.total_changes
-        with self.assertRaises(TaskAlongError) as failure:
+        with self.assertRaises(CodeSenseiError) as failure:
             self.service.resume(stopped["run_id"], mode="restart", operation_key="corrupt-predecessor", expected_revision=stopped["revision"])
         self.assertEqual(failure.exception.code, "cursor_capture_invalid")
         self.assertEqual(self.service._store.db.total_changes, before)
@@ -586,7 +586,7 @@ class CursorPredecessorTests(CursorBindingFixture, unittest.TestCase):
         self.assertEqual(len(self.invocations()), 1)
 
     def test_intact_completed_predecessor_allows_explicit_fresh_restart(self):
-        from taskalong.workflow import drive_run
+        from code_sensei.workflow import drive_run
         stopped, previous = self.completed_before_freeze()
         with patch.object(self.service._workflow, "_launch_supervisor"):
             prepared = self.service.resume(stopped["run_id"], mode="restart", operation_key="intact-predecessor", expected_revision=stopped["revision"])
@@ -596,7 +596,7 @@ class CursorPredecessorTests(CursorBindingFixture, unittest.TestCase):
         self.assertNotEqual(self.invocations()[0]["session_id"], self.invocations()[1]["session_id"])
 
     def test_corruption_after_restart_prepare_prevents_target_dispatch(self):
-        from taskalong.workflow import drive_run
+        from code_sensei.workflow import drive_run
         stopped, previous = self.completed_before_freeze()
         with patch.object(self.service._workflow, "_launch_supervisor"):
             prepared = self.service.resume(stopped["run_id"], mode="restart", operation_key="prepared-predecessor", expected_revision=stopped["revision"])
@@ -614,14 +614,14 @@ class CursorPredecessorTests(CursorBindingFixture, unittest.TestCase):
 
     def test_interrupted_reacquisition_validates_completed_predecessor(self):
         stopped, previous = self.completed_before_freeze()
-        with patch.object(self.service._workflow, "_workspace_ready", side_effect=TaskAlongError("synthetic_reacquire_interruption", "Synthetic interruption after generation advance.", effect_outcome="uncertain")):
-            with self.assertRaises(TaskAlongError):
+        with patch.object(self.service._workflow, "_workspace_ready", side_effect=CodeSenseiError("synthetic_reacquire_interruption", "Synthetic interruption after generation advance.", effect_outcome="uncertain")):
+            with self.assertRaises(CodeSenseiError):
                 self.service.resume(stopped["run_id"], mode="restart", operation_key="interrupted-predecessor", expected_revision=stopped["revision"])
         self.corrupt_previous(previous)
         interrupted = self.service.inspect(stopped["run_id"])
         before = self.service._store.db.total_changes
         with patch.object(self.service._workflow, "_launch_supervisor") as launch:
-            with self.assertRaises(TaskAlongError) as failure:
+            with self.assertRaises(CodeSenseiError) as failure:
                 self.service.reconcile(stopped["run_id"], operation_key="recover-predecessor", expected_revision=interrupted["revision"])
         self.assertEqual(failure.exception.code, "cursor_capture_invalid")
         launch.assert_not_called()
@@ -631,7 +631,7 @@ class CursorPredecessorTests(CursorBindingFixture, unittest.TestCase):
 
 class CursorRawOutputTests(unittest.TestCase):
     def test_trusted_capture_gets_original_bytes_while_default_result_stays_redacted(self):
-        from taskalong.process import run_bounded
+        from code_sensei.process import run_bounded
         seen = []
         code = "import sys;sys.stdout.buffer.write(b'Bearer abc');sys.stderr.buffer.write(b'Bearer xyz')"
         for enabled in (False, True):
@@ -644,10 +644,10 @@ class CursorRawOutputTests(unittest.TestCase):
         self.assertTrue(all(type(raw) is bytes for pair in seen for raw in pair))
 
     def test_closed_gate_refusal_still_delivers_exact_empty_capture_once(self):
-        from taskalong.process import ProcessBoundaryError, run_bounded
+        from code_sensei.process import ProcessBoundaryError, run_bounded
         seen = []
         def refuse(_):
-            raise TaskAlongError("cancel_pending", "Synthetic closed-gate cancellation.", effect_outcome="not_sent")
+            raise CodeSenseiError("cancel_pending", "Synthetic closed-gate cancellation.", effect_outcome="not_sent")
         with self.assertRaises(ProcessBoundaryError) as failure:
             run_bounded([sys.executable, "-c", "raise SystemExit(93)"], cwd=tempfile.gettempdir(),
                 on_spawn=refuse, _capture_private_output=lambda out, err: seen.append((out, err)))
@@ -657,14 +657,14 @@ class CursorRawOutputTests(unittest.TestCase):
         self.assertEqual(seen, [(b"", b"")])
 
     def test_capture_failure_cannot_hide_behind_earlier_gate_cancellation(self):
-        from taskalong.process import ProcessBoundaryError, run_bounded
+        from code_sensei.process import ProcessBoundaryError, run_bounded
         for gated in (False, True):
             seen = []
             def capture(out, err):
                 seen.append((out, err))
                 raise RuntimeError("SYNTHETIC_CALLBACK_PRIVATE_DETAIL")
             def refuse(_):
-                raise TaskAlongError("cancel_pending", "Synthetic closed-gate cancellation.", effect_outcome="not_sent")
+                raise CodeSenseiError("cancel_pending", "Synthetic closed-gate cancellation.", effect_outcome="not_sent")
             with self.subTest(gated=gated), self.assertRaises(ProcessBoundaryError) as failure:
                 run_bounded([sys.executable, "-c", "print('Bearer abc')"], cwd=tempfile.gettempdir(),
                     on_spawn=refuse if gated else None, _capture_private_output=capture)
@@ -678,7 +678,7 @@ class CursorRawOutputTests(unittest.TestCase):
             self.assertEqual(failure.exception.process_result.exit_code, None if gated else 0)
 
     def test_setup_refusal_does_not_invent_capture(self):
-        from taskalong.process import ProcessBoundaryError, run_bounded
+        from code_sensei.process import ProcessBoundaryError, run_bounded
         seen = []
         with self.assertRaises(ProcessBoundaryError):
             run_bounded([sys.executable, "-c", "pass"], cwd=tempfile.gettempdir(), timeout_seconds=0,
@@ -686,7 +686,7 @@ class CursorRawOutputTests(unittest.TestCase):
         self.assertEqual(seen, [])
 
     def test_output_limit_delivers_bounded_partial_bytes_without_completion(self):
-        from taskalong.process import run_bounded
+        from code_sensei.process import run_bounded
         seen = []
         result = run_bounded([sys.executable, "-c", "import sys;sys.stdout.buffer.write(b'x'*10000)"],
             cwd=tempfile.gettempdir(), max_output_bytes=100,
@@ -698,9 +698,9 @@ class CursorRawOutputTests(unittest.TestCase):
 
 class CursorRemoteCapabilityTests(CursorBindingFixture, unittest.TestCase):
     def test_remote_cancellation_refuses_even_when_approved_start_evidence_satisfies_binding(self):
-        from taskalong.bindings import ExecutionBinding, HarnessInstallation, ProviderProfile
-        from taskalong.qualification import EvidenceStore, QualificationReceipt, TrustPolicy, evaluate
-        from taskalong.store import now
+        from code_sensei.bindings import ExecutionBinding, HarnessInstallation, ProviderProfile
+        from code_sensei.qualification import EvidenceStore, QualificationReceipt, TrustPolicy, evaluate
+        from code_sensei.store import now
         from test_qualification import policy_for, reference
         self.binding = seal_versioned("execution-binding", self.binding | {
             "required_capabilities": ["remote_cancellation", "start"]}, version="2.0")
@@ -722,7 +722,7 @@ class CursorRemoteCapabilityTests(CursorBindingFixture, unittest.TestCase):
             trust=TrustPolicy.from_dict(self.trust), evidence=EvidenceStore.from_blobs(blobs), now=now(), minimum_level="offline_fixture")
         self.assertTrue(decision.decision.to_dict()["requirements_satisfied"])
         before = self.service._store.db.total_changes
-        with self.assertRaises(TaskAlongError) as failure:
+        with self.assertRaises(CodeSenseiError) as failure:
             self.service.configure_execution(**self.configuration)
         self.assertEqual(failure.exception.code, "remote_cancellation_unsupported")
         self.assertEqual(self.service._store.db.total_changes, before)

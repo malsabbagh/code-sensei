@@ -6,8 +6,8 @@ behavior only, never vendor runtime isolation or provider cancellation.
 """
 import unittest
 
-from taskalong.errors import TaskAlongError
-from taskalong.validation import seal_versioned
+from code_sensei.errors import CodeSenseiError
+from code_sensei.validation import seal_versioned
 from test_execution_bindings import BindingFixture
 
 
@@ -55,7 +55,7 @@ class DurableDriverContract:
 observed_signals=[]
 def capture_boundary(frame,event,arg):
     name=frame.f_code.co_name
-    if not frame.f_code.co_filename.replace('\\\\','/').endswith('/taskalong/process.py'): return None
+    if not frame.f_code.co_filename.replace('\\\\','/').endswith('/code_sensei/process.py'): return None
     if name=='_signal_owned' and event=='call':
         parent=frame.f_back
         start=parent.f_locals.get('started') if parent else None
@@ -130,7 +130,7 @@ def capture_boundary(frame,event,arg):
 
     def test_unsupported_native_resume_never_restarts(self):
         run = self.configured_task()
-        with self.assertRaises(TaskAlongError) as failure:
+        with self.assertRaises(CodeSenseiError) as failure:
             self.service.resume(run["run_id"], mode="native", operation_key="contract-native", expected_revision=run["revision"])
         self.assertEqual(failure.exception.code, "native_resume_unsupported")
         self.assertEqual(self.invocations(), [])
@@ -139,7 +139,7 @@ def capture_boundary(frame,event,arg):
     def test_production_task_cannot_use_fixture_qualification(self):
         self.service.configure_execution(**self.configuration)
         task = seal_versioned("task-spec", self.task | {"qualification":"production"}, version=self.task["schema_version"])
-        with self.assertRaises(TaskAlongError) as failure:
+        with self.assertRaises(CodeSenseiError) as failure:
             self.service.submit(task, operation_key="contract-production")
         self.assertEqual(failure.exception.code, "execution_identity_mismatch")
         self.assertEqual(self.invocations(), [])

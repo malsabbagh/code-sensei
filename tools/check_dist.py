@@ -19,10 +19,11 @@ import zipfile
 from email.parser import BytesParser
 from pathlib import Path, PurePosixPath
 
-NAME = "taskalong"
+NAME = "code-sensei"
+ARCHIVE_NAME = "code_sensei"
 VERSION = "0.1.0a1"
-DIST_INFO = f"{NAME}-{VERSION}.dist-info"
-EGG_INFO = f"src/{NAME}.egg-info"
+DIST_INFO = f"{ARCHIVE_NAME}-{VERSION}.dist-info"
+EGG_INFO = f"src/{ARCHIVE_NAME}.egg-info"
 WHEEL_METADATA = {f"{DIST_INFO}/{p}" for p in ("METADATA", "WHEEL", "entry_points.txt", "top_level.txt", "RECORD")}
 SDIST_GENERATED = {"PKG-INFO", "setup.cfg"} | {f"{EGG_INFO}/{p}" for p in ("PKG-INFO", "SOURCES.txt", "dependency_links.txt", "entry_points.txt", "requires.txt", "top_level.txt")}
 WHEEL_METADATA.add(f"{DIST_INFO}/licenses/LICENSE")
@@ -67,7 +68,7 @@ def load_inventory(root: Path) -> dict[str, list[str]]:
                 raise AuditError(f"inventory source traverses a symlink: {path}")
     if not set(value["wheel_sources"]).issubset(value["sdist_sources"]):
         raise AuditError("sdist must contain every wheel source")
-    if any(not p.startswith("src/taskalong/") for p in value["wheel_sources"]):
+    if any(not p.startswith("src/code_sensei/") for p in value["wheel_sources"]):
         raise AuditError("wheel source outside package")
     return value
 
@@ -106,7 +107,7 @@ def read_sdist(path: Path) -> dict[str, bytes]:
         raise AuditError("sdist gzip metadata is not normalized")
     result: dict[str, bytes] = {}
     directories: set[str] = set()
-    expected_root = f"{NAME}-{VERSION}/"
+    expected_root = f"{ARCHIVE_NAME}-{VERSION}/"
     with tarfile.open(path, "r:gz") as archive:
         for item in archive:
             if (item.uid != 0 or item.gid != 0 or item.uname or item.gname or item.mtime != 0
@@ -187,15 +188,15 @@ def _record(files: dict[str, bytes]) -> None:
 def audit(path: Path, *, root: Path, inventory: dict | None = None) -> dict:
     inventory = load_inventory(root) if inventory is None else inventory
     if path.name.endswith(".whl"):
-        if path.name != f"{NAME}-{VERSION}-py3-none-any.whl":
+        if path.name != f"{ARCHIVE_NAME}-{VERSION}-py3-none-any.whl":
             raise AuditError("unexpected wheel filename or compatibility tag")
         files = read_wheel(path)
         expected = {p.removeprefix("src/") for p in inventory["wheel_sources"]} | WHEEL_METADATA
         _exact(set(files), expected, "wheel")
         _metadata(files[f"{DIST_INFO}/METADATA"])
-        if files[f"{DIST_INFO}/entry_points.txt"].decode("utf-8").strip() != "[console_scripts]\ntaskalong = taskalong.cli:main":
+        if files[f"{DIST_INFO}/entry_points.txt"].decode("utf-8").strip() != "[console_scripts]\ncode-sensei = code_sensei.cli:main":
             raise AuditError("unexpected console entry points")
-        if files[f"{DIST_INFO}/top_level.txt"].decode().strip() != NAME:
+        if files[f"{DIST_INFO}/top_level.txt"].decode().strip() != ARCHIVE_NAME:
             raise AuditError("unexpected top-level package")
         if b"Root-Is-Purelib: true" not in files[f"{DIST_INFO}/WHEEL"]:
             raise AuditError("wheel must be pure Python")
@@ -205,7 +206,7 @@ def audit(path: Path, *, root: Path, inventory: dict | None = None) -> dict:
         mappings = {p.removeprefix("src/"): p for p in inventory["wheel_sources"]}
         artifact = "wheel"
     elif path.name.endswith(".tar.gz"):
-        if path.name != f"{NAME}-{VERSION}.tar.gz":
+        if path.name != f"{ARCHIVE_NAME}-{VERSION}.tar.gz":
             raise AuditError("unexpected sdist filename")
         files = read_sdist(path)
         _exact(set(files), set(inventory["sdist_sources"]) | SDIST_GENERATED, "sdist")

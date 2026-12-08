@@ -16,10 +16,10 @@ import unittest
 from unittest.mock import patch
 
 from helpers import ServiceFixture, git
-from taskalong.api import RunService
-from taskalong.errors import TaskAlongError
-from taskalong.store import Store, encode
-from taskalong.validation import digest
+from code_sensei.api import RunService
+from code_sensei.errors import CodeSenseiError
+from code_sensei.store import Store, encode
+from code_sensei.validation import digest
 
 
 class TrialHandoffRecoveryTests(ServiceFixture, unittest.TestCase):
@@ -34,10 +34,10 @@ class TrialHandoffRecoveryTests(ServiceFixture, unittest.TestCase):
         real_spawn = subprocess.Popen
         def record_spawn(argv, *args, **kwargs):
             child = real_spawn(argv, *args, **kwargs)
-            if "taskalong._supervisor" in argv:
+            if "code_sensei._supervisor" in argv:
                 owned.append(child)
             return child
-        with patch.dict(os.environ, environment), patch("taskalong.workflow.subprocess.Popen", record_spawn):
+        with patch.dict(os.environ, environment), patch("code_sensei.workflow.subprocess.Popen", record_spawn):
             self.service.start(run["run_id"], operation_key="one-worker", expected_revision=run["revision"])
         self.assertEqual(len(owned), 1)
         controller = owned[0]
@@ -122,7 +122,7 @@ class TrialHandoffRecoveryTests(ServiceFixture, unittest.TestCase):
         def verify(operation_key, environment=None):
             current = self.service.inspect(run["run_id"])
             return subprocess.run(
-                [sys.executable, "-m", "taskalong", "--state-dir", str(self.state),
+                [sys.executable, "-m", "code_sensei", "--state-dir", str(self.state),
                  "verify", run["run_id"], "--key", operation_key,
                  "--expected-revision", str(current["revision"]), "--json"],
                 cwd=self.root, env=environment, capture_output=True, text=True, timeout=15,
@@ -163,7 +163,7 @@ class TrialHandoffRecoveryTests(ServiceFixture, unittest.TestCase):
             attempt["termination_confirmed"] = False
             store.db.execute("UPDATE attempts SET document=? WHERE attempt_id=?", (encode(attempt), attempt["attempt_id"]))
         with RunService(self.state) as controller:
-            with self.assertRaises(TaskAlongError) as failure:
+            with self.assertRaises(CodeSenseiError) as failure:
                 controller.verify(checkpoint["run_id"], operation_key="must-refuse", expected_revision=checkpoint["revision"])
         self.assertEqual(failure.exception.code, "worker_handoff_missing")
         with Store(self.state) as store:
@@ -177,7 +177,7 @@ class TrialHandoffRecoveryTests(ServiceFixture, unittest.TestCase):
                 run["pending_effect_ids"] = ["11111111-1111-4111-8111-111111111111"]
             pending = store.mutate(checkpoint["run_id"], "generated-unknown-effect", "unknown-effect", None, {}, uncertain)
         with RunService(self.state) as controller:
-            with self.assertRaises(TaskAlongError) as failure:
+            with self.assertRaises(CodeSenseiError) as failure:
                 controller.verify(checkpoint["run_id"], operation_key="must-refuse", expected_revision=pending["revision"])
         self.assertEqual(failure.exception.code, "effect_unreconciled")
         with Store(self.state) as store:

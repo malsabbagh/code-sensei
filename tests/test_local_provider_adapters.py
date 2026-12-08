@@ -5,10 +5,10 @@ import json
 import unittest
 from unittest.mock import patch
 
-from taskalong.errors import TaskAlongError
-from taskalong.local_provider_contract import ProviderLimits
-from taskalong.validation import canonical_bytes, loads
-from taskalong.local_provider_adapters import (
+from code_sensei.errors import CodeSenseiError
+from code_sensei.local_provider_contract import ProviderLimits
+from code_sensei.validation import canonical_bytes, loads
+from code_sensei.local_provider_adapters import (
     adapter_invocation, capabilities, decoder, executable_descriptors,
     normalize_configuration, proposal_schema,
     validate_saved_model,
@@ -88,17 +88,17 @@ class LocalProviderAdapterTests(unittest.TestCase):
             self.assertEqual(normalized["limits"], cfg["limits"])
             self.assertEqual(normalize_configuration(provider, normalized), normalized)
             self.assertEqual(decoder(cfg, b, cfg["limits"]).limits.max_proposal_bytes, 1048576)
-            with self.assertRaises(TaskAlongError):
+            with self.assertRaises(CodeSenseiError):
                 normalize_configuration(provider, {k: v for k, v in cfg.items() if k != "native_roots"})
             if provider != "codex":
-                with self.assertRaises(TaskAlongError):
+                with self.assertRaises(CodeSenseiError):
                     normalize_configuration(provider, cfg | {"native_roots": {"CODEX_HOME": "/synthetic/root"}})
             maximum = cfg | {"limits": cfg["limits"] | {"max_record_bytes": 16777216,
                 "max_output_bytes": 67108864, "max_protocol_records": 131072}}
             self.assertEqual(normalize_configuration(provider, maximum)["limits"], maximum["limits"])
             for field, value in (("max_proposal_bytes", 1048577), ("max_record_bytes", 16777217),
                                  ("max_output_bytes", 67108865), ("max_protocol_records", 131073)):
-                with self.subTest(provider=provider, field=field), self.assertRaises(TaskAlongError):
+                with self.subTest(provider=provider, field=field), self.assertRaises(CodeSenseiError):
                     normalize_configuration(provider, cfg | {"limits": cfg["limits"] | {field: value}})
         for version in (1, 2, 3):
             cfg = configuration() | {"format": f"configured-provider-profile/{version}"}
@@ -106,7 +106,7 @@ class LocalProviderAdapterTests(unittest.TestCase):
                 cfg["native_roots"] = {}
             for field, value in (("max_proposal_bytes", 65537), ("max_record_bytes", 1048577),
                                  ("max_protocol_records", 8193), ("max_output_bytes", 4194305)):
-                with self.subTest(version=version, field=field), self.assertRaises(TaskAlongError):
+                with self.subTest(version=version, field=field), self.assertRaises(CodeSenseiError):
                     normalize_configuration("codex", cfg | {"limits": cfg["limits"] | {field: value}})
 
     def test_profile_four_accepts_exact_megabyte_proposals_inside_larger_native_frames(self):
@@ -128,7 +128,7 @@ class LocalProviderAdapterTests(unittest.TestCase):
             self.assertEqual(result["terminal_status"], "completed", result["protocol_errors"])
             self.assertEqual(hashlib.sha256(canonical_bytes(result["structured_result"])).hexdigest(), expected)
             self.assertIsNone(result["effective_effort"])
-            with self.assertRaises(TaskAlongError):
+            with self.assertRaises(CodeSenseiError):
                 loads(json.dumps(proposal).encode())  # Authority JSON stays one MiB.
 
     def test_profile_four_rejects_canonical_overflow_and_raw_flood_without_retry(self):
@@ -139,13 +139,13 @@ class LocalProviderAdapterTests(unittest.TestCase):
             try:
                 for name, raw in self.proposal_stream(cfg, b, proposal):
                     d.feed(name, raw)
-            except TaskAlongError:
+            except CodeSenseiError:
                 pass
             result = d.finish(0)
             self.assertEqual(result["terminal_status"], "failed")
             self.assertIsNone(result["structured_result"])
             d = decoder(cfg, b, cfg["limits"])
-            with self.assertRaises(TaskAlongError):
+            with self.assertRaises(CodeSenseiError):
                 d.feed("stdout", b"x" * 4194305)
             self.assertEqual(d.finish(0)["terminal_status"], "failed")
 
@@ -174,7 +174,7 @@ class LocalProviderAdapterTests(unittest.TestCase):
             else:
                 middle = {"type": "system", "subtype": "status", "session_id": b["attempt_id"]}
             d = decoder(cfg, b, cfg["limits"])
-            with self.assertRaises(TaskAlongError):
+            with self.assertRaises(CodeSenseiError):
                 d.feed("stdout", wire(frames[0], middle, frames[1]))
             result = d.finish(0)
             self.assertEqual(result["terminal_status"], "failed")
@@ -221,7 +221,7 @@ class LocalProviderAdapterTests(unittest.TestCase):
         cfg, b = self.extended(max_output_bytes=67108864, max_record_bytes=16777216,
                                max_protocol_records=131072)
         d = decoder(cfg, b, cfg["limits"])
-        with self.assertRaises(TaskAlongError) as caught:
+        with self.assertRaises(CodeSenseiError) as caught:
             d.feed("result", b" " * 4194305)
         self.assertEqual(caught.exception.code, "local_provider_result_limit")
         d = decoder(cfg, b, cfg["limits"])
@@ -254,7 +254,7 @@ class LocalProviderAdapterTests(unittest.TestCase):
                 d.feed(stream_name, raw)
             self.assertEqual(d.finish(0)["terminal_status"], "completed")
             d = decoder(cfg, b, cfg["limits"])
-            with self.assertRaises(TaskAlongError):
+            with self.assertRaises(CodeSenseiError):
                 d.feed("stdout", overflow)
             self.assertEqual(d.finish(0)["terminal_status"], "failed")
 
@@ -297,15 +297,15 @@ class LocalProviderAdapterTests(unittest.TestCase):
         invalid = [None, [], {"HOME": "/synthetic"}, {"API_KEY": "canary"}]
         invalid += [{"CODEX_HOME": value} for value in (None, True, "", "relative", "/", "/a/../b", "/a//b", "/bad\nroot", "/" + "a" * 4096)]
         for roots in invalid:
-            with self.subTest(roots=roots), self.assertRaises(TaskAlongError):
+            with self.subTest(roots=roots), self.assertRaises(CodeSenseiError):
                 normalize_configuration("codex", raw | {"native_roots": roots})
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             normalize_configuration("codex", {k: v for k, v in raw.items() if k != "native_roots"})
         for provider in ("antigravity", "claude-code"):
-            with self.assertRaises(TaskAlongError):
+            with self.assertRaises(CodeSenseiError):
                 normalize_configuration(provider, configuration(provider) | {"format": raw["format"], "native_roots": {}})
         for version in (1, 2):
-            with self.assertRaises(TaskAlongError):
+            with self.assertRaises(CodeSenseiError):
                 normalize_configuration("codex", raw | {"format": f"configured-provider-profile/{version}"})
 
     def test_profile_three_keeps_default_and_all_other_budget_bounds(self):
@@ -317,7 +317,7 @@ class LocalProviderAdapterTests(unittest.TestCase):
         for field, value in (("attempt_seconds", 1441), ("max_output_bytes", 4194305),
                 ("max_protocol_records", 8193), ("max_record_bytes", 1048577),
                 ("max_proposal_bytes", 65537), ("max_controller_submissions", 2)):
-            with self.subTest(field=field), self.assertRaises(TaskAlongError):
+            with self.subTest(field=field), self.assertRaises(CodeSenseiError):
                 normalize_configuration("codex", raw | {"limits": raw["limits"] | {field: value}})
 
     def test_profile_versions_preserve_defaults_shorter_limits_and_identity(self):
@@ -339,7 +339,7 @@ class LocalProviderAdapterTests(unittest.TestCase):
             for seconds in (721, 1440):
                 raw = configuration(provider)
                 raw["limits"]["attempt_seconds"] = seconds
-                with self.assertRaises(TaskAlongError):
+                with self.assertRaises(CodeSenseiError):
                     normalize_configuration(provider, raw)
                 raw["format"] = "configured-provider-profile/2"
                 self.assertEqual(normalize_configuration(provider, raw)["limits"]["attempt_seconds"], seconds)
@@ -347,7 +347,7 @@ class LocalProviderAdapterTests(unittest.TestCase):
                 raw = configuration(provider)
                 raw["format"] = "configured-provider-profile/2"
                 raw["limits"]["attempt_seconds"] = seconds
-                with self.subTest(provider=provider, seconds=seconds), self.assertRaises(TaskAlongError):
+                with self.subTest(provider=provider, seconds=seconds), self.assertRaises(CodeSenseiError):
                     normalize_configuration(provider, raw)
 
     def test_profile_two_preserves_other_bounds_for_every_provider(self):
@@ -358,7 +358,7 @@ class LocalProviderAdapterTests(unittest.TestCase):
             for field, value in (("max_output_bytes", 4 * 1024 * 1024 + 1),
                     ("max_protocol_records", 8193), ("max_record_bytes", 1024 * 1024 + 1),
                     ("max_proposal_bytes", 65537), ("max_controller_submissions", 2)):
-                with self.subTest(provider=provider, field=field), self.assertRaises(TaskAlongError):
+                with self.subTest(provider=provider, field=field), self.assertRaises(CodeSenseiError):
                     normalize_configuration(provider, raw | {"limits": raw["limits"] | {field: value}})
 
     def test_all_providers_consume_explicit_1440_without_effort_translation(self):
@@ -384,7 +384,7 @@ class LocalProviderAdapterTests(unittest.TestCase):
                 raw["adapter_configuration"]["print_timeout_seconds"] = 17
                 self.assertEqual(adapter_invocation(raw, b, b"Task")["argv"][position], "17s")
             b["remaining_budget"]["attempt_seconds"] = 1441
-            with self.assertRaises(TaskAlongError):
+            with self.assertRaises(CodeSenseiError):
                 adapter_invocation(raw, b, b"Task")
 
     def test_registry_is_closed_copies_config_and_does_no_io(self):
@@ -403,24 +403,24 @@ class LocalProviderAdapterTests(unittest.TestCase):
                 self.assertNotEqual(config["adapter_configuration"]["executable"]["path"], "/changed")
                 self.assertEqual(capabilities(config)["production_dispatch"], "unsupported")
         for provider in ("arbitrary", [], None):
-            with self.assertRaises(TaskAlongError):
+            with self.assertRaises(CodeSenseiError):
                 normalize_configuration(provider, configuration())
 
     def test_unknown_credentials_flags_context_and_expanded_limits_are_refused(self):
         for provider in ("codex", "antigravity", "claude-code"):
             raw = configuration(provider)
             for change in ({"token": "private-canary"}, {"args": ["--continue"]}, {"context": "exclude"}, {"runtime_closure": {}}):
-                with self.subTest(provider=provider, change=change), self.assertRaises(TaskAlongError):
+                with self.subTest(provider=provider, change=change), self.assertRaises(CodeSenseiError):
                     normalize_configuration(provider, raw | {"adapter_configuration": raw["adapter_configuration"] | change})
-            with self.assertRaises(TaskAlongError):
+            with self.assertRaises(CodeSenseiError):
                 normalize_configuration(provider, raw | {"limits": raw["limits"] | {"max_output_bytes": 4 * 1024 * 1024 + 1}})
         raw = configuration()
         raw["adapter_configuration"]["executable"]["version"] = ""
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             normalize_configuration("codex", raw)
         raw = configuration("claude-code")
         raw["adapter_configuration"]["backend_config"]["auth_mode"] = "api-key"
-        with self.assertRaises(TaskAlongError) as error:
+        with self.assertRaises(CodeSenseiError) as error:
             normalize_configuration("claude-code", raw)
         self.assertEqual(error.exception.code, "local_provider_auth_source_unsupported")
 
@@ -434,10 +434,10 @@ class LocalProviderAdapterTests(unittest.TestCase):
         self.assertEqual(plan["argv"][:2], ["/synthetic/node", "/synthetic/codex"])
         self.assertEqual(len(executable_descriptors(raw)), 3)
         raw["adapter_configuration"]["runtime_closure"]["entrypoint"] = descriptor("/other")
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             normalize_configuration("codex", raw)
         raw = configuration("claude-code", backend="ollama")
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             normalize_configuration("claude-code", raw)
         raw["adapter_configuration"]["runtime_closure"] = {"kind": "ollama-launch",
             "claude_on_path": descriptor("/synthetic/claude"), "path": "/synthetic",
@@ -458,16 +458,16 @@ class LocalProviderAdapterTests(unittest.TestCase):
             "model_pointer": ["integrations", "claude", "models", 0]})
         with patch("builtins.open", side_effect=AssertionError("file I/O")):
             self.assertEqual(validate_saved_model(raw, settings)["selected_model"], "synthetic-model")
-        with self.assertRaises(TaskAlongError) as failure:
+        with self.assertRaises(CodeSenseiError) as failure:
             validate_saved_model(raw, settings + b" ")
         self.assertEqual(failure.exception.code, "local_provider_saved_model_changed")
         changed = b'{"integrations":{"claude":{"models":["other"]}}}'
         raw["adapter_configuration"]["runtime_closure"]["settings_file"]["sha256"] = hashlib.sha256(changed).hexdigest()
-        with self.assertRaises(TaskAlongError) as failure:
+        with self.assertRaises(CodeSenseiError) as failure:
             validate_saved_model(raw, changed)
         self.assertEqual(failure.exception.code, "local_provider_saved_model_mismatch")
         raw["adapter_configuration"]["runtime_closure"]["model_pointer"][-1] = False
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             normalize_configuration("claude-code", raw)
 
     def test_native_argv_remains_fresh_and_remaining_budget_is_conserved(self):
@@ -484,7 +484,7 @@ class LocalProviderAdapterTests(unittest.TestCase):
             if provider == "claude-code":
                 self.assertEqual(plan["argv"][plan["argv"].index("--max-turns") + 1], "1")
             b["required_guarantees"] = ["hard_cost_cap"]
-            with self.assertRaises(TaskAlongError):
+            with self.assertRaises(CodeSenseiError):
                 adapter_invocation(raw, b, b"Task")
 
     def test_artifact_format_is_explicit_and_claude_diff_refuses_before_dispatch(self):
@@ -492,7 +492,7 @@ class LocalProviderAdapterTests(unittest.TestCase):
             b = binding(provider) | {"artifact_format": "unified-diff/1"}
             schema = proposal_schema(configuration(provider), b)
             self.assertEqual(schema["required"], ["bundle_digest", "patch"])
-        with self.assertRaises(TaskAlongError) as failure:
+        with self.assertRaises(CodeSenseiError) as failure:
             adapter_invocation(configuration("claude-code"), binding("claude-code", "anthropic") |
                                {"artifact_format": "unified-diff/1"}, b"Task")
         self.assertEqual(failure.exception.code, "local_provider_artifact_format_unsupported")
@@ -512,7 +512,7 @@ class LocalProviderAdapterTests(unittest.TestCase):
         self.assertIsNone(result["effective_effort"])
         result["structured_result"]["changes"].clear()
         self.assertEqual(d.finish(0)["structured_result"], PROPOSAL)
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             d.finish(1)
 
     def test_antigravity_nested_decimals_and_cumulative_usage(self):
@@ -547,9 +547,9 @@ class LocalProviderAdapterTests(unittest.TestCase):
     def test_sticky_errors_preserve_observed_session_and_do_not_expose_prose(self):
         d = decoder(configuration(), binding(), ProviderLimits())
         d.feed("stdout", wire({"type": "thread.started", "thread_id": "synthetic-session"}))
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             d.feed("stdout", b'{"private-canary":true}\n')
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             d.feed("stdout", wire({"type": "turn.completed"}))
         result = d.finish(0)
         self.assertEqual(result["session_id"], "synthetic-session")
@@ -567,7 +567,7 @@ class LocalProviderAdapterTests(unittest.TestCase):
             try:
                 d.feed("stdout", raw[:split])
                 d.feed("stdout", raw[split:])
-            except TaskAlongError:
+            except CodeSenseiError:
                 pass
             result = d.finish(0)
             self.assertEqual(result["terminal_status"], "failed")
@@ -577,7 +577,7 @@ class LocalProviderAdapterTests(unittest.TestCase):
         for options in ({"max_output_bytes": 32, "max_record_bytes": 32},):
             limits = ProviderLimits.from_dict(ProviderLimits().to_dict() | options)
             d = decoder(configuration(), binding(), limits)
-            with self.assertRaises(TaskAlongError):
+            with self.assertRaises(CodeSenseiError):
                 d.feed("result", b"x" * 33)
             self.assertEqual(d.finish(0)["terminal_status"], "failed")
         for tail, exit_code, proposal in ((b"x", 0, PROPOSAL), (b"", 1, PROPOSAL),
@@ -602,7 +602,7 @@ class LocalProviderAdapterTests(unittest.TestCase):
         self.assertEqual(d.finish(0)["terminal_status"],"failed")
         self.assertIn("local_provider_result_limit",d.finish(0)["protocol_errors"])
         d = decoder(configuration(),binding(),ProviderLimits())
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             d.feed("result",b" " * (1048576+1))
 
 

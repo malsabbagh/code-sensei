@@ -68,10 +68,10 @@ class OrderedCLITests(unittest.TestCase):
         self.probe.call("configure-sandbox", "--executable", launcher)
         self.review_config = self.root / "review.yml"
         self.review_config.write_text("schema: 1\n")
-        if (os.environ.get("M10_REVIEW") or os.environ.get("TASKALONG_REVIEW_EXECUTABLE")):
+        if (os.environ.get("M10_REVIEW") or os.environ.get("CODE_SENSEI_REVIEW_EXECUTABLE")):
             response = self.probe.write_json("review-response.json", {"summary": "Independent synthetic review.", "comments": []})
             self.probe.call("configure-review", "--config", self.review_config,
-                "--fixture-response", response, "--executable", (os.environ.get("M10_REVIEW") or os.environ["TASKALONG_REVIEW_EXECUTABLE"]),
+                "--fixture-response", response, "--executable", (os.environ.get("M10_REVIEW") or os.environ["CODE_SENSEI_REVIEW_EXECUTABLE"]),
                 "--python-executable", self.probe.python)
 
     def tearDown(self):
@@ -404,7 +404,7 @@ with sqlite3.connect(sys.argv[1]) as db:
         self.assertFalse((self.root / "checks.jsonl").exists())
 
     def test_two_step_happy_path_keeps_first_work_and_advances_once(self):
-        if not (os.environ.get("M10_REVIEW") or os.environ.get("TASKALONG_REVIEW_EXECUTABLE")):
+        if not (os.environ.get("M10_REVIEW") or os.environ.get("CODE_SENSEI_REVIEW_EXECUTABLE")):
             self.skipTest("Full acceptance needs owner-supplied installed fixture ReviewSensei executable")
         ready = self.complete_a()
         prior_step = copy.deepcopy(self.steps(ready)[0])

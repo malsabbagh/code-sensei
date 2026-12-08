@@ -10,10 +10,10 @@ import subprocess
 import tempfile
 import unittest
 
-from taskalong.errors import TaskAlongError
-from taskalong.local_provider_artifacts import validate_response
-from taskalong.local_provider_tasks import FORMAT, _intent
-from taskalong.validation import MAX_DOCUMENT_BYTES, canonical_bytes, digest, loads
+from code_sensei.errors import CodeSenseiError
+from code_sensei.local_provider_artifacts import validate_response
+from code_sensei.local_provider_tasks import FORMAT, _intent
+from code_sensei.validation import MAX_DOCUMENT_BYTES, canonical_bytes, digest, loads
 
 
 def blob(raw):
@@ -49,7 +49,7 @@ class ProviderArtifactTests(unittest.TestCase):
         return validate_response(plan, self.response(plan, changes), **kw)
 
     def rejected(self, plan, changes, **kw):
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             self.artifact(plan, changes, **kw)
 
     def test_replacement_new_edit_delete_empty_and_no_final_lf_preimages(self):
@@ -116,15 +116,15 @@ class ProviderArtifactTests(unittest.TestCase):
         for bad in (response | {"extra": True}, response | {"bundle_digest": "0" * 64},
                     {"changes": {}}, [], response | {"changes": {1: "x"}},
                     response | {"changes": {"new.txt": float("nan")}}):
-            with self.subTest(bad=bad), self.assertRaises(TaskAlongError):
+            with self.subTest(bad=bad), self.assertRaises(CodeSenseiError):
                 validate_response(plan, bad)
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             loads('{"bundle_digest":"a","changes":{"new.txt":"one","new.txt":"two"}}')
 
     def test_plan_alias_and_hostile_unicode_fail_with_typed_errors(self):
         for outputs in ({"a": None, "A": None}, {"a": None, "a/b": None},
                         {".git/config": None}, {"\ud800": None}):
-            with self.subTest(outputs=outputs), self.assertRaises(TaskAlongError):
+            with self.subTest(outputs=outputs), self.assertRaises(CodeSenseiError):
                 plan = synthetic_plan(outputs)
                 self.artifact(plan, {"a": "new\n"})
         plan = synthetic_plan()
@@ -161,7 +161,7 @@ class ProviderArtifactTests(unittest.TestCase):
         self.rejected(plan, {"new.txt": content}, max_patch_bytes=4194304)  # Proposal default stays 64 KiB.
         self.rejected(plan, {"new.txt": "x" + content}, max_proposal_bytes=cap, max_patch_bytes=4194304)
         self.assertEqual(MAX_DOCUMENT_BYTES, cap)
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             canonical_bytes({"ordinary_authority_document": "x" * cap})
 
     def test_megabyte_boundary_counts_utf8_and_json_escaping(self):

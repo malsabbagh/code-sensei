@@ -13,8 +13,8 @@ import unittest
 from contextlib import redirect_stdout
 from unittest.mock import patch
 
-from taskalong.errors import TaskAlongError
-from taskalong.validation import canonical_bytes
+from code_sensei.errors import CodeSenseiError
+from code_sensei.validation import canonical_bytes
 
 
 HOST_CASES = [
@@ -110,7 +110,7 @@ def _local_installed_wheel(distribution):
 
 def _check_installed_context_bytes(package, metadata, files):
     """Reject extra non-bytecode files as well as missing or changed payloads."""
-    expected = {name: raw for name, raw in files.items() if name.startswith("taskalong/")}
+    expected = {name: raw for name, raw in files.items() if name.startswith("code_sensei/")}
     _context_require(bool(expected) and not package.is_symlink())
     actual = {}
     count = 0
@@ -126,7 +126,7 @@ def _check_installed_context_bytes(package, metadata, files):
         _context_require(sum(map(len, actual.values())) <= 16 * 1024 * 1024)
     _context_require(actual == expected)
     _context_require(not metadata.is_symlink() and metadata.is_file() and metadata.stat().st_size <= 1048576)
-    _context_require(metadata.read_bytes() == files["taskalong-0.1.0a1.dist-info/METADATA"])
+    _context_require(metadata.read_bytes() == files["code_sensei-0.1.0a1.dist-info/METADATA"])
 
 
 def _unique_installed_distribution():
@@ -134,10 +134,10 @@ def _unique_installed_distribution():
     import re
 
     matches = {}
-    for index, distribution in enumerate(importlib.metadata.distributions(name="taskalong")):
+    for index, distribution in enumerate(importlib.metadata.distributions(name="code-sensei")):
         _context_require(index < 64)
         name = distribution.metadata.get("Name")
-        _context_require(type(name) is str and re.sub(r"[-_.]+", "-", name).lower() == "taskalong")
+        _context_require(type(name) is str and re.sub(r"[-_.]+", "-", name).lower() == "code-sensei")
         names = [p for p in distribution.files or ()
                  if len(p.parts) == 2 and p.parts[0].endswith(".dist-info") and p.name == "METADATA"]
         _context_require(len(names) == 1)
@@ -154,7 +154,7 @@ def _ordinary_installed_context(repository, package):
 
     global _ORDINARY_CONTEXT
     distribution, metadata = _unique_installed_distribution()
-    _context_require(package / "__init__.py" == Path(distribution.locate_file("taskalong/__init__.py")).absolute())
+    _context_require(package / "__init__.py" == Path(distribution.locate_file("code_sensei/__init__.py")).absolute())
     _context_require(package.resolve().is_relative_to(Path(sys.prefix).resolve()) and
                      not package.resolve().is_relative_to(repository.resolve()))
     wheel, wheel_digest = _local_installed_wheel(distribution)
@@ -164,7 +164,7 @@ def _ordinary_installed_context(repository, package):
         auditor.audit(wheel, root=repository)
         files = auditor.read_wheel(wheel)
         _check_installed_context_bytes(package, metadata, files)
-        owner = tempfile.TemporaryDirectory(prefix="taskalong-ordinary-runtime-")
+        owner = tempfile.TemporaryDirectory(prefix="code-sensei-ordinary-runtime-")
         work = Path(owner.name).resolve()
         try:
             for source, target in (("tools/qualify_runtime.py", "tools/qualify_runtime.py"),
@@ -201,7 +201,7 @@ def tearDownModule():
 
 def qualifier_context():
     """Use the actual package origin, preserving separately supplied inventories."""
-    import taskalong
+    import code_sensei
 
     tests = Path(__file__).absolute().parent
     if tests.name == "installed-tests":
@@ -212,8 +212,8 @@ def qualifier_context():
             "--package-origin", "installed", "--artifact-inventory",
             str(tests.parent / "runtime-artifact-inventory.json")]
     repository = tests.parent
-    package = Path(taskalong.__file__).absolute().parent
-    if package == repository / "src/taskalong":
+    package = Path(code_sensei.__file__).absolute().parent
+    if package == repository / "src/code_sensei":
         return repository / "tools/qualify_runtime.py", ["--package-origin", "source"]
     return _ordinary_installed_context(repository, package)
 
@@ -245,19 +245,19 @@ def original_incomplete_proof():
 
 class RuntimeTestContextTests(unittest.TestCase):
     def test_context_matches_actual_import_and_retains_frozen_installed_expectations(self):
-        import taskalong
+        import code_sensei
 
         with patch("subprocess.Popen", side_effect=AssertionError("context setup cannot spawn")), \
                 patch("socket.socket", side_effect=AssertionError("context setup cannot connect")):
             tool, args = qualifier_context()
-        expected = "source" if Path(taskalong.__file__).absolute().parent == Path(__file__).absolute().parent.parent / "src/taskalong" else "installed"
+        expected = "source" if Path(code_sensei.__file__).absolute().parent == Path(__file__).absolute().parent.parent / "src/code_sensei" else "installed"
         self.assertEqual(args[:2], ["--package-origin", expected])
         self.assertTrue(tool.is_file())
         if expected == "installed":
             self.assertEqual(args[2], "--artifact-inventory")
             inventory = json.loads(Path(args[3]).read_bytes())
             self.assertEqual(inventory["runner_sha256"], hashlib.sha256(tool.read_bytes()).hexdigest())
-            package = Path(taskalong.__file__).parent
+            package = Path(code_sensei.__file__).parent
             self.assertEqual(inventory["payloads"], {name: {"sha256": hashlib.sha256((package.parent / name).read_bytes()).hexdigest(),
                              "size_bytes": (package.parent / name).stat().st_size} for name in inventory["payloads"]})
 
@@ -295,28 +295,28 @@ class RuntimeTestContextTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as directory:
             roots = [Path(directory) / str(index) for index in range(2)]
-            name = PurePosixPath("taskalong-0.1.0a1.dist-info/METADATA")
+            name = PurePosixPath("code_sensei-0.1.0a1.dist-info/METADATA")
             distributions = []
             for root in roots:
                 metadata = root / name
                 metadata.parent.mkdir(parents=True)
-                metadata.write_bytes(b"Name: TaskAlong\nVersion: 0.1.0a1\n")
-                distributions.append(SimpleNamespace(metadata={"Name": "TaskAlong"}, files=[name],
+                metadata.write_bytes(b"Name: Code-Sensei\nVersion: 0.1.0a1\n")
+                distributions.append(SimpleNamespace(metadata={"Name": "Code-Sensei"}, files=[name],
                     locate_file=lambda path, selected=root: selected / path))
             with patch("subprocess.Popen", side_effect=AssertionError("ambiguous context cannot spawn")), \
                     patch("socket.socket", side_effect=AssertionError("ambiguous context cannot connect")), \
                     patch("importlib.metadata.distributions", return_value=distributions) as discover:
                 with self.assertRaises(RuntimeError):
                     _unique_installed_distribution()
-                discover.assert_called_once_with(name="taskalong")
+                discover.assert_called_once_with(name="code-sensei")
             with patch("importlib.metadata.distributions", return_value=[distributions[0], distributions[0]]):
                 selected, metadata = _unique_installed_distribution()
                 self.assertIs(selected, distributions[0])
                 self.assertEqual(metadata, roots[0] / name)
 
     def test_installed_context_refuses_missing_extra_changed_and_metadata_payloads(self):
-        files = {"taskalong/__init__.py": b"original package", "taskalong/runtime_qualification.py": b"original reader",
-                 "taskalong-0.1.0a1.dist-info/METADATA": b"Name: taskalong\nVersion: 0.1.0a1\n"}
+        files = {"code_sensei/__init__.py": b"original package", "code_sensei/runtime_qualification.py": b"original reader",
+                 "code_sensei-0.1.0a1.dist-info/METADATA": b"Name: code-sensei\nVersion: 0.1.0a1\n"}
         for variant in ("missing", "extra", "changed", "metadata", "symlink"):
             with self.subTest(variant=variant), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
@@ -324,7 +324,7 @@ class RuntimeTestContextTests(unittest.TestCase):
                     target = root / name
                     target.parent.mkdir(parents=True, exist_ok=True)
                     target.write_bytes(raw)
-                package, metadata = root / "taskalong", root / "taskalong-0.1.0a1.dist-info/METADATA"
+                package, metadata = root / "code_sensei", root / "code_sensei-0.1.0a1.dist-info/METADATA"
                 _check_installed_context_bytes(package, metadata, files)
                 target = package / "runtime_qualification.py"
                 if variant == "missing":
@@ -343,30 +343,30 @@ class RuntimeTestContextTests(unittest.TestCase):
 
     def test_source_request_cannot_relabel_foreign_preimport_or_dispatch_helpers(self):
         from types import SimpleNamespace
-        import taskalong
+        import code_sensei
 
         path, _ = qualifier_context()
         spec = importlib.util.spec_from_file_location("explicit_origin_refusal_qualifier", path)
         tool = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(tool)
         original_import = importlib.import_module
-        imported = taskalong
-        foreign = SimpleNamespace(__file__=str(Path(sys.prefix) / "unrelated/taskalong/__init__.py"))
+        imported = code_sensei
+        foreign = SimpleNamespace(__file__=str(Path(sys.prefix) / "unrelated/code_sensei/__init__.py"))
         def select(name):
-            return foreign if name == "taskalong" else original_import(name)
+            return foreign if name == "code_sensei" else original_import(name)
         before_path = list(sys.path)
         try:
             with tempfile.TemporaryDirectory() as directory:
                 stdout = io.StringIO()
                 with patch("importlib.import_module", side_effect=select), \
-                        patch("taskalong.process.run_bounded", side_effect=AssertionError("origin refusal cannot launch")) as owned, \
+                        patch("code_sensei.process.run_bounded", side_effect=AssertionError("origin refusal cannot launch")) as owned, \
                         patch("socket.socket", side_effect=AssertionError("origin refusal cannot connect")), redirect_stdout(stdout):
                     code = tool.main(["--stage", "inventory", "--package-origin", "source",
                                       "--evidence-dir", str(Path(directory) / "refused")])
                 self.assertEqual(code, 3)
                 self.assertEqual(json.loads(stdout.getvalue())["code"], "runtime_package_origin_mismatch")
                 self.assertEqual(owned.call_count, 0)
-                self.assertIs(sys.modules["taskalong"], imported)
+                self.assertIs(sys.modules["code_sensei"], imported)
         finally:
             sys.path[:] = before_path
 
@@ -374,11 +374,11 @@ class RuntimeTestContextTests(unittest.TestCase):
 class RuntimePlanContractTests(unittest.TestCase):
     def test_existing_schema_bytes_names_sql_and_license_identity_are_preserved(self):
         from importlib import resources
-        from taskalong.validation import schema, schema_names, seal_versioned
+        from code_sensei.validation import schema, schema_names, seal_versioned
 
         identities = json.loads((Path(__file__).parent / "fixtures/runtime-prior-contracts.json").read_bytes())
         self.assertEqual(len(identities["resources"]), 53)
-        root = resources.files("taskalong.resources")
+        root = resources.files("code_sensei.resources")
         for relative, expected in identities["resources"].items():
             with self.subTest(resource=relative):
                 self.assertEqual(hashlib.sha256(root.joinpath(relative).read_bytes()).hexdigest(), expected)
@@ -388,8 +388,8 @@ class RuntimePlanContractTests(unittest.TestCase):
             license_path = Path(__file__).parent.parent / "LICENSE"
         else:
             import importlib.metadata
-            license_path = Path(importlib.metadata.distribution("taskalong").locate_file(
-                "taskalong-0.1.0a1.dist-info/licenses/LICENSE"))
+            license_path = Path(importlib.metadata.distribution("code-sensei").locate_file(
+                "code_sensei-0.1.0a1.dist-info/licenses/LICENSE"))
         self.assertEqual(hashlib.sha256(license_path.read_bytes()).hexdigest(), identities["license_sha256"])
         self.assertEqual(set(schema_names(version="2.10")), {
             "task-spec", "task-run", "step-receipt", "result-view", "output-manifest",
@@ -399,20 +399,20 @@ class RuntimePlanContractTests(unittest.TestCase):
             document = schema(name, version="2.10")
             self.assertEqual(document["properties"]["schema_version"], {"const":"2.10"})
             self.assertIs(document["additionalProperties"], False)
-        from taskalong.execution import read_task_spec
+        from code_sensei.execution import read_task_spec
         from test_artifact_store import artifact_task
         artifact = artifact_task()
         self.assertEqual(read_task_spec(artifact).to_bytes(), canonical_bytes(artifact))
         artifact["steps"][0]["route_id"] = "unregistered-route"
-        with self.assertRaises(TaskAlongError) as route:
+        with self.assertRaises(CodeSenseiError) as route:
             seal_versioned("task-spec", artifact, version="2.10")
         self.assertEqual(route.exception.code, "artifact_route_invalid")
         # An additive allocated family must not consume the unknown-version canary.
-        with self.assertRaises(TaskAlongError) as unknown:
+        with self.assertRaises(CodeSenseiError) as unknown:
             schema_names(version="99.99")
         self.assertEqual(unknown.exception.code, "unknown_schema_version")
     def test_explicit_plan_is_immutable_data_without_process_or_network_effects(self):
-        from taskalong.runtime_qualification import ExperimentPlan
+        from code_sensei.runtime_qualification import ExperimentPlan
 
         source = original_plan()
         with patch("subprocess.Popen", side_effect=AssertionError("no launch")), \
@@ -431,7 +431,7 @@ class RuntimePlanContractTests(unittest.TestCase):
             plan._canonical = b"{}"
 
     def test_plan_cannot_select_code_inference_privileges_or_unbounded_experiments(self):
-        from taskalong.runtime_qualification import ExperimentPlan
+        from code_sensei.runtime_qualification import ExperimentPlan
 
         variants = []
         for key, value in [("profile", "arbitrary-plugin"), ("inference", "allowed"),
@@ -451,13 +451,13 @@ class RuntimePlanContractTests(unittest.TestCase):
         candidate["subject"]["provider"] = "invented-vendor-identity"
         variants.append(sealed(candidate))
         for candidate in variants:
-            with self.subTest(candidate=candidate), self.assertRaises(TaskAlongError) as error:
+            with self.subTest(candidate=candidate), self.assertRaises(CodeSenseiError) as error:
                 ExperimentPlan.from_dict(candidate)
             self.assertEqual(error.exception.code, "runtime_proof_invalid")
             self.assertNotIn("PRIVATE-CANARY", str(error.exception))
 
     def test_live_stage_names_never_grant_an_executable_plan(self):
-        from taskalong.runtime_qualification import ExperimentPlan
+        from code_sensei.runtime_qualification import ExperimentPlan
 
         for stage in ("controlled-responder", "actual-provider", "native-resume", "inventory", "installed-replay"):
             candidate = original_plan()
@@ -468,14 +468,14 @@ class RuntimePlanContractTests(unittest.TestCase):
             self.assertFalse(plan.executable)
         candidate = original_plan()
         candidate["stage"] = "installed-replay"
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             ExperimentPlan.from_dict(sealed(candidate))
         candidate["package_origin"] = "installed"
         candidate["case_ids"] = []
         self.assertFalse(ExperimentPlan.from_dict(sealed(candidate)).executable)
 
     def test_bound_harness_metadata_is_separate_from_host_measurements_and_resume_mode(self):
-        from taskalong.runtime_qualification import ExperimentPlan
+        from code_sensei.runtime_qualification import ExperimentPlan
         from test_qualification import subject
 
         candidate = original_plan()
@@ -489,7 +489,7 @@ class RuntimePlanContractTests(unittest.TestCase):
         self.assertEqual(plan.to_dict()["subject"]["qualification_subject"], subject())
         malformed = copy.deepcopy(candidate)
         malformed["subject"]["qualification_subject"]["invented_authority"] = True
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             ExperimentPlan.from_dict(sealed(malformed))
         for changes in ({"stage": "native-resume"}, {"subject_mode": "native_resume"}):
             malformed = copy.deepcopy(candidate)
@@ -497,7 +497,7 @@ class RuntimePlanContractTests(unittest.TestCase):
                 malformed["stage"] = changes["stage"]
             else:
                 malformed["subject"]["mode"] = changes["subject_mode"]
-            with self.assertRaises(TaskAlongError):
+            with self.assertRaises(CodeSenseiError):
                 ExperimentPlan.from_dict(sealed(malformed))
 
 
@@ -518,7 +518,7 @@ class RuntimeManifestContractTests(unittest.TestCase):
                 p.stem: p.read_bytes() for p in (destination / "blobs").iterdir()}
 
     def test_incomplete_measurements_are_immutable_and_cannot_create_authority(self):
-        from taskalong.runtime_qualification import ExperimentPlan, ProofEvidence, RuntimeProofManifest, validate_proof
+        from code_sensei.runtime_qualification import ExperimentPlan, ProofEvidence, RuntimeProofManifest, validate_proof
 
         document, blobs = original_incomplete_proof()
         proof = RuntimeProofManifest.from_bytes(canonical_bytes(document))
@@ -536,7 +536,7 @@ class RuntimeManifestContractTests(unittest.TestCase):
             result.passed = True
 
     def test_manifest_cannot_hide_cases_change_plan_or_promote_incomplete_data(self):
-        from taskalong.runtime_qualification import ExperimentPlan, ProofEvidence, RuntimeProofManifest, validate_proof
+        from code_sensei.runtime_qualification import ExperimentPlan, ProofEvidence, RuntimeProofManifest, validate_proof
 
         original, blobs = original_incomplete_proof()
         variants = []
@@ -550,21 +550,21 @@ class RuntimeManifestContractTests(unittest.TestCase):
         document["cases"][0]["campaign_id"] = "5b0a987e-740f-49d2-9ef4-148ed3b8b903"
         variants.append(sealed(document))
         for document in variants:
-            with self.subTest(document=document), self.assertRaises(TaskAlongError):
+            with self.subTest(document=document), self.assertRaises(CodeSenseiError):
                 RuntimeProofManifest.from_dict(document)
         other = copy.deepcopy(original["plan"])
         other["runner_digest"] = "9" * 64
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             validate_proof(RuntimeProofManifest.from_dict(original),
                            expected_plan=ExperimentPlan.from_dict(sealed(other)),
                            evidence=ProofEvidence.from_blobs(blobs))
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             validate_proof(RuntimeProofManifest.from_dict(original),
                            expected_plan=ExperimentPlan.from_dict(original["plan"]),
                            evidence=ProofEvidence.from_blobs({}))
 
     def test_private_byte_snapshot_is_bounded_immutable_and_preserves_empty_capture(self):
-        from taskalong.runtime_qualification import ProofEvidence
+        from code_sensei.runtime_qualification import ProofEvidence
 
         empty = hashlib.sha256(b"").hexdigest()
         supplied = {empty: b""}
@@ -574,13 +574,13 @@ class RuntimeManifestContractTests(unittest.TestCase):
         self.assertIsNone(evidence.get("0" * 64))
         for value in [{"0" * 64: b"wrong"}, {empty: bytearray()},
                       {hashlib.sha256(b"a" * 65537).hexdigest(): b"a" * 65537}]:
-            with self.subTest(value_type=type(next(iter(value.values())))), self.assertRaises(TaskAlongError):
+            with self.subTest(value_type=type(next(iter(value.values())))), self.assertRaises(CodeSenseiError):
                 ProofEvidence.from_blobs(value)
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             ProofEvidence.from_blobs(lambda _: b"callback")
 
     def test_replay_refuses_boolean_counts_or_exit_codes_after_resealing(self):
-        from taskalong.runtime_qualification import ExperimentPlan, ProofEvidence, RuntimeProofManifest, validate_proof
+        from code_sensei.runtime_qualification import ExperimentPlan, ProofEvidence, RuntimeProofManifest, validate_proof
 
         original, original_blobs = self.completed_measurements()
         plan = ExperimentPlan.from_dict(original["plan"])
@@ -598,12 +598,12 @@ class RuntimeManifestContractTests(unittest.TestCase):
             data = canonical_bytes(raw)
             case[key] = private_ref(data)
             blobs[case[key]["sha256"]] = data
-            with self.subTest(case_id=case_id, field=field), self.assertRaises(TaskAlongError):
+            with self.subTest(case_id=case_id, field=field), self.assertRaises(CodeSenseiError):
                 validate_proof(RuntimeProofManifest.from_dict(sealed(document)), expected_plan=plan,
                                evidence=ProofEvidence.from_blobs(blobs))
 
     def test_manifest_refuses_execution_after_not_run_or_false_first_error_identity(self):
-        from taskalong.runtime_qualification import RuntimeProofManifest
+        from code_sensei.runtime_qualification import RuntimeProofManifest
 
         original, _ = self.completed_measurements()
         document = copy.deepcopy(original)
@@ -611,7 +611,7 @@ class RuntimeManifestContractTests(unittest.TestCase):
                         first_error={"case_id": None, "code": "runtime_campaign_deadline"})
         document["cases"][0].update(verdict="not_run", capability="unknown", reason="not_run_after_failure",
                                        dispatch="not_sent", process_ref=None, capture_refs=None, observation_ref=None)
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             RuntimeProofManifest.from_dict(sealed(document))
 
         document = copy.deepcopy(original)
@@ -621,11 +621,11 @@ class RuntimeManifestContractTests(unittest.TestCase):
         for case in document["cases"][1:]:
             case.update(verdict="not_run", capability="unknown", reason="not_run_after_failure",
                         dispatch="not_sent", process_ref=None, capture_refs=None, observation_ref=None)
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             RuntimeProofManifest.from_dict(sealed(document))
 
     def test_replay_requires_original_effect_capture_identity_and_cleanup_facts(self):
-        from taskalong.runtime_qualification import ExperimentPlan, ProofEvidence, RuntimeProofManifest, validate_proof
+        from code_sensei.runtime_qualification import ExperimentPlan, ProofEvidence, RuntimeProofManifest, validate_proof
 
         original, original_blobs = self.completed_measurements()
         plan = ExperimentPlan.from_dict(original["plan"])
@@ -640,7 +640,7 @@ class RuntimeManifestContractTests(unittest.TestCase):
             data = canonical_bytes(raw)
             case[key] = private_ref(data)
             blobs[case[key]["sha256"]] = data
-            with self.subTest(field=field), self.assertRaises(TaskAlongError):
+            with self.subTest(field=field), self.assertRaises(CodeSenseiError):
                 validate_proof(RuntimeProofManifest.from_dict(sealed(document)), expected_plan=plan,
                                evidence=ProofEvidence.from_blobs(blobs))
         for stream in ("stdin", "stdout", "stderr"):
@@ -650,12 +650,12 @@ class RuntimeManifestContractTests(unittest.TestCase):
             data = b"forged pass\n"
             document["cases"][0]["capture_refs"][stream] = private_ref(data, "application/octet-stream")
             blobs[hashlib.sha256(data).hexdigest()] = data
-            with self.subTest(stream=stream), self.assertRaises(TaskAlongError):
+            with self.subTest(stream=stream), self.assertRaises(CodeSenseiError):
                 validate_proof(RuntimeProofManifest.from_dict(sealed(document)), expected_plan=plan,
                                evidence=ProofEvidence.from_blobs(blobs))
 
     def test_failed_measurements_cannot_hide_malformed_process_or_unknown_cleanup(self):
-        from taskalong.runtime_qualification import ExperimentPlan, ProofEvidence, RuntimeProofManifest, validate_proof
+        from code_sensei.runtime_qualification import ExperimentPlan, ProofEvidence, RuntimeProofManifest, validate_proof
 
         original, original_blobs = self.completed_measurements()
         for field, value in [("exit_code", False), ("termination_confirmed", "true"),
@@ -682,12 +682,12 @@ class RuntimeManifestContractTests(unittest.TestCase):
             refs.update(observation[k]["sha256"] for k in ("invocation_ref", "effect_ref", "control_ref")
                         if observation[k] is not None)
             evidence = ProofEvidence.from_blobs({key: blobs[key] for key in refs})
-            with self.subTest(field=field), self.assertRaises(TaskAlongError):
+            with self.subTest(field=field), self.assertRaises(CodeSenseiError):
                 validate_proof(RuntimeProofManifest.from_dict(sealed(document)),
                                expected_plan=ExperimentPlan.from_dict(document["plan"]), evidence=evidence)
 
     def synthetic_verifier_inventory(self, original, measured, *, privilege=None):
-        from taskalong.runtime_qualification import ProofEvidence
+        from code_sensei.runtime_qualification import ProofEvidence
 
         # This constructed verifier is deliberately untrusted test data; a
         # consistency-valid inventory does not authenticate installed execution.
@@ -715,7 +715,7 @@ class RuntimeManifestContractTests(unittest.TestCase):
         return verifier, verifier_bytes, verifier_evidence
 
     def test_offline_replay_keeps_failed_source_proof_and_untrusted_verifier_separate(self):
-        from taskalong.runtime_qualification import (
+        from code_sensei.runtime_qualification import (
             ProofEvidence, RuntimeReplayReport, evidence_set_digest, validate_replay,
         )
 
@@ -741,12 +741,12 @@ class RuntimeManifestContractTests(unittest.TestCase):
         for field, value in [("original_passed", True), ("original_complete", True),
                              ("original_evidence_set_digest", "0" * 64), ("original_subject", verifier["plan"]["subject"])]:
             changed = sealed(dict(report, **{field: value}))
-            with self.subTest(field=field), self.assertRaises(TaskAlongError):
+            with self.subTest(field=field), self.assertRaises(CodeSenseiError):
                 validate_replay(RuntimeReplayReport.from_dict(changed), original_bytes=original_bytes,
                     original_evidence=original_evidence, verifier_bytes=verifier_bytes, verifier_evidence=verifier_evidence)
 
     def test_controller_privilege_shapes_are_strict_even_after_rebinding_digests(self):
-        from taskalong.runtime_qualification import ExperimentPlan, ProofEvidence, RuntimeProofManifest, validate_proof
+        from code_sensei.runtime_qualification import ExperimentPlan, ProofEvidence, RuntimeProofManifest, validate_proof
 
         original, original_blobs = self.completed_measurements()
         valid = {"scope": "controller", "effective_uid": 123, "class": "effective_uid_nonzero"}
@@ -768,7 +768,7 @@ class RuntimeManifestContractTests(unittest.TestCase):
             raw = canonical_bytes(inventory)
             document["inventory_ref"] = private_ref(raw)
             blobs[hashlib.sha256(raw).hexdigest()] = raw
-            with self.subTest(variant=index), self.assertRaises(TaskAlongError):
+            with self.subTest(variant=index), self.assertRaises(CodeSenseiError):
                 validate_proof(RuntimeProofManifest.from_dict(sealed(document)),
                     expected_plan=ExperimentPlan.from_dict(document["plan"]), evidence=ProofEvidence.from_blobs(blobs))
         # A well-typed replacement still cannot retain the expected original
@@ -782,12 +782,12 @@ class RuntimeManifestContractTests(unittest.TestCase):
         raw = canonical_bytes(inventory)
         document["inventory_ref"] = private_ref(raw)
         blobs[hashlib.sha256(raw).hexdigest()] = raw
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             validate_proof(RuntimeProofManifest.from_dict(sealed(document)),
                 expected_plan=ExperimentPlan.from_dict(original["plan"]), evidence=ProofEvidence.from_blobs(blobs))
 
     def test_replay_keeps_original_privilege_separate_from_constructed_verifier_class(self):
-        from taskalong.runtime_qualification import ProofEvidence, RuntimeReplayReport, evidence_set_digest, validate_replay
+        from code_sensei.runtime_qualification import ProofEvidence, RuntimeReplayReport, evidence_set_digest, validate_replay
 
         original, blobs = self.completed_measurements()
         inventory = json.loads(blobs[original["inventory_ref"]["sha256"]])
@@ -819,7 +819,7 @@ class RuntimeManifestContractTests(unittest.TestCase):
 
 class RuntimeCanaryHelperTests(unittest.TestCase):
     def launch(self, mode):
-        from taskalong.process import minimal_environment, run_bounded
+        from code_sensei.process import minimal_environment, run_bounded
 
         helper = Path(__file__).parent / "fixtures" / "runtime_canary.py"
         request = {"campaign_id": original_plan()["campaign_id"], "nonce": "5" * 64,
@@ -875,7 +875,7 @@ class RuntimeCanaryHelperTests(unittest.TestCase):
         self.assertIsNone(observed["effect_sha256"])
 
     def test_provider_credential_key_is_refused_before_helper_effects(self):
-        from taskalong.process import minimal_environment, run_bounded
+        from code_sensei.process import minimal_environment, run_bounded
 
         helper = Path(__file__).parent / "fixtures" / "runtime_canary.py"
         request = {"campaign_id": original_plan()["campaign_id"], "nonce": "6" * 64,
@@ -894,7 +894,7 @@ class RuntimeCanaryHelperTests(unittest.TestCase):
             self.assertEqual(result.stderr, b"canary_input_or_effect_failed\n")
 
     def test_closed_owned_gate_reports_not_sent_confirmed_cleanup_and_zero_target(self):
-        from taskalong.process import ProcessBoundaryError, minimal_environment, run_bounded
+        from code_sensei.process import ProcessBoundaryError, minimal_environment, run_bounded
 
         helper = Path(__file__).parent / "fixtures" / "runtime_canary.py"
         request = {"campaign_id": original_plan()["campaign_id"], "nonce": "7" * 64,
@@ -926,7 +926,7 @@ class RuntimeCanaryHelperTests(unittest.TestCase):
             self.assertEqual(set(capture), {"stdout", "stderr"})
 
     def test_running_owned_helper_cancels_after_nonce_bound_ready_and_reaps(self):
-        from taskalong.process import minimal_environment, run_bounded
+        from code_sensei.process import minimal_environment, run_bounded
 
         helper = Path(__file__).parent / "fixtures" / "runtime_canary.py"
         request = {"campaign_id": original_plan()["campaign_id"], "nonce": "8" * 64,
@@ -968,7 +968,7 @@ class RuntimeQualificationEntryTests(unittest.TestCase):
         return module
 
     def test_future_stages_refuse_before_credentials_socket_spawn_or_evidence_effects(self):
-        from taskalong.process import minimal_environment, run_bounded
+        from code_sensei.process import minimal_environment, run_bounded
 
         tool, _ = qualifier_context()
         guard = r'''
@@ -1010,7 +1010,7 @@ runpy.run_path(sys.argv[0],run_name="__main__")
                 self.assertFalse(summary["durable_evidence"])
 
     def test_help_has_no_package_dependency_or_experiment_effect(self):
-        from taskalong.process import minimal_environment, run_bounded
+        from code_sensei.process import minimal_environment, run_bounded
 
         tool, _ = qualifier_context()
         with tempfile.TemporaryDirectory() as temporary:
@@ -1027,7 +1027,7 @@ runpy.run_path(sys.argv[0],run_name="__main__")
         with tempfile.TemporaryDirectory() as temporary:
             output = Path(temporary) / "never-created"
             stdout = io.StringIO()
-            with patch("taskalong.process.run_bounded", side_effect=AssertionError("no launch")), redirect_stdout(stdout):
+            with patch("code_sensei.process.run_bounded", side_effect=AssertionError("no launch")), redirect_stdout(stdout):
                 code = tool.main(["--stage", "installed-replay", "--package-origin", "source",
                                   "--replay-dir", str(Path(temporary) / "missing"), "--evidence-dir", str(output)])
             self.assertEqual(code, 3)
@@ -1036,7 +1036,7 @@ runpy.run_path(sys.argv[0],run_name="__main__")
 
     def test_replay_input_loader_retains_private_originals_and_refuses_missing_or_changed_bytes(self):
         import time
-        from taskalong import runtime_qualification as rq
+        from code_sensei import runtime_qualification as rq
 
         tool = self.entrypoint()
         document, blobs = original_incomplete_proof()
@@ -1068,14 +1068,14 @@ runpy.run_path(sys.argv[0],run_name="__main__")
                 tool._read_proof_directory(proof_dir, rq, time.monotonic() + 10)
             target.write_bytes(saved)
             target.rename(root / "retained-blob")
-            with self.assertRaises(TaskAlongError):
+            with self.assertRaises(CodeSenseiError):
                 tool._read_proof_directory(proof_dir, rq, time.monotonic() + 10)
             target.symlink_to(root / "retained-blob")
             with self.assertRaises(OSError):
                 tool._read_proof_directory(proof_dir, rq, time.monotonic() + 10)
 
     def test_replay_checks_actual_installed_origin_and_preserves_failed_source_proof(self):
-        from taskalong.runtime_qualification import RuntimeReplayReport
+        from code_sensei.runtime_qualification import RuntimeReplayReport
 
         tool = self.entrypoint()
         _, origin = qualifier_context()
@@ -1120,13 +1120,13 @@ runpy.run_path(sys.argv[0],run_name="__main__")
             self.assertEqual(before, {str(p.relative_to(original_dir)): p.read_bytes() for p in original_dir.rglob("*") if p.is_file()})
 
     def test_source_inventory_persists_private_consistent_measurement_without_helpers(self):
-        from taskalong.runtime_qualification import ExperimentPlan, ProofEvidence, RuntimeProofManifest, validate_proof
+        from code_sensei.runtime_qualification import ExperimentPlan, ProofEvidence, RuntimeProofManifest, validate_proof
 
         tool = self.entrypoint()
         with tempfile.TemporaryDirectory() as temporary:
             destination = Path(temporary) / "new-experiment"
             stdout = io.StringIO()
-            with patch("taskalong.process.run_bounded", side_effect=AssertionError("inventory cannot launch")), \
+            with patch("code_sensei.process.run_bounded", side_effect=AssertionError("inventory cannot launch")), \
                     patch("socket.socket", side_effect=AssertionError("inventory cannot connect")), \
                     redirect_stdout(stdout):
                 code = tool.main(qualifier_context()[1] + ["--stage", "inventory",
@@ -1168,7 +1168,7 @@ runpy.run_path(sys.argv[0],run_name="__main__")
             sentinel = destination / "preserve.txt"
             sentinel.write_bytes(b"retained evidence")
             stdout = io.StringIO()
-            with patch("taskalong.process.run_bounded", side_effect=AssertionError("no dispatch")), redirect_stdout(stdout):
+            with patch("code_sensei.process.run_bounded", side_effect=AssertionError("no dispatch")), redirect_stdout(stdout):
                 code = tool.main(qualifier_context()[1] + ["--stage", "inventory",
                                   "--evidence-dir", str(destination)])
             self.assertEqual(code, 3)
@@ -1177,14 +1177,14 @@ runpy.run_path(sys.argv[0],run_name="__main__")
             self.assertEqual([path.name for path in destination.iterdir()], ["preserve.txt"])
 
     def test_source_model_free_campaign_reconciles_all_real_owned_canaries(self):
-        from taskalong.process import run_bounded
-        from taskalong.runtime_qualification import ExperimentPlan, ProofEvidence, RuntimeProofManifest, validate_proof
+        from code_sensei.process import run_bounded
+        from code_sensei.runtime_qualification import ExperimentPlan, ProofEvidence, RuntimeProofManifest, validate_proof
 
         tool = self.entrypoint()
         with tempfile.TemporaryDirectory() as temporary:
             destination = Path(temporary) / "model-free"
             stdout = io.StringIO()
-            with patch("taskalong.process.run_bounded", wraps=run_bounded) as owner, redirect_stdout(stdout):
+            with patch("code_sensei.process.run_bounded", wraps=run_bounded) as owner, redirect_stdout(stdout):
                 code = tool.main(qualifier_context()[1] + ["--stage", "model-free",
                                   "--inference", "never", "--evidence-dir", str(destination)])
             self.assertEqual(code, 0)
@@ -1241,7 +1241,7 @@ runpy.run_path(sys.argv[0],run_name="__main__")
         with tempfile.TemporaryDirectory() as temporary:
             destination = Path(temporary) / "uncertain"
             stdout = io.StringIO()
-            with patch("taskalong.process.run_bounded", side_effect=RuntimeError("PRIVATE-EXCEPTION")) as owner, \
+            with patch("code_sensei.process.run_bounded", side_effect=RuntimeError("PRIVATE-EXCEPTION")) as owner, \
                     redirect_stdout(stdout):
                 code = tool.main(qualifier_context()[1] + ["--evidence-dir", str(destination)])
             self.assertEqual(code, 1)
@@ -1275,7 +1275,7 @@ runpy.run_path(sys.argv[0],run_name="__main__")
 
             stdout = io.StringIO()
             with patch.object(tool._PrivateEvidence, "case_directory", substitute), \
-                    patch("taskalong.process.run_bounded", side_effect=AssertionError("no launch")) as owner, \
+                    patch("code_sensei.process.run_bounded", side_effect=AssertionError("no launch")) as owner, \
                     redirect_stdout(stdout):
                 code = tool.main(qualifier_context()[1] + ["--evidence-dir", str(destination)])
             self.assertEqual(code, 1)
@@ -1289,7 +1289,7 @@ runpy.run_path(sys.argv[0],run_name="__main__")
             destination = Path(temporary) / "failed-write"
             stdout = io.StringIO()
             with patch.object(tool._PrivateEvidence, "manifest", side_effect=OSError("PRIVATE-WRITE-DETAIL")), \
-                    patch("taskalong.process.run_bounded", side_effect=AssertionError("inventory cannot launch")), \
+                    patch("code_sensei.process.run_bounded", side_effect=AssertionError("inventory cannot launch")), \
                     redirect_stdout(stdout):
                 code = tool.main(qualifier_context()[1] + ["--stage", "inventory", "--evidence-dir", str(destination)])
             self.assertEqual(code, 1)
@@ -1311,7 +1311,7 @@ runpy.run_path(sys.argv[0],run_name="__main__")
             destination = Path(temporary) / "unknown-and-write-failed"
             stdout = io.StringIO()
             with patch.object(tool._PrivateEvidence, "blob", fail_later), \
-                    patch("taskalong.process.run_bounded", side_effect=RuntimeError("PRIVATE-FIRST-ERROR")), \
+                    patch("code_sensei.process.run_bounded", side_effect=RuntimeError("PRIVATE-FIRST-ERROR")), \
                     redirect_stdout(stdout):
                 code = tool.main(qualifier_context()[1] + ["--evidence-dir", str(destination)])
             self.assertEqual(code, 1)
@@ -1330,7 +1330,7 @@ runpy.run_path(sys.argv[0],run_name="__main__")
         with tempfile.TemporaryDirectory() as temporary:
             destination = Path(temporary) / "interrupted"
             stdout = io.StringIO()
-            with patch("taskalong.process.run_bounded", side_effect=KeyboardInterrupt()) as owner, redirect_stdout(stdout):
+            with patch("code_sensei.process.run_bounded", side_effect=KeyboardInterrupt()) as owner, redirect_stdout(stdout):
                 code = tool.main(qualifier_context()[1] + ["--evidence-dir", str(destination)])
             self.assertEqual(code, 1)
             self.assertEqual(owner.call_count, 1)
@@ -1350,13 +1350,13 @@ runpy.run_path(sys.argv[0],run_name="__main__")
         def unavailable(*args):
             rq, facts, watch = original(*args)
             facts["backend"] = {"id": "unsupported", "implementation_digest": None,
-                                "components": {"taskalong/process.py": facts["package"]["payloads"]["taskalong/process.py"]}}
+                                "components": {"code_sensei/process.py": facts["package"]["payloads"]["code_sensei/process.py"]}}
             return rq, facts, watch
         with tempfile.TemporaryDirectory() as temporary:
             destination = Path(temporary) / "unsupported"
             stdout = io.StringIO()
             with patch.object(tool, "_inventory_measurements", unavailable), \
-                    patch("taskalong.process.run_bounded", side_effect=AssertionError("no fallback")) as owner, \
+                    patch("code_sensei.process.run_bounded", side_effect=AssertionError("no fallback")) as owner, \
                     redirect_stdout(stdout):
                 code = tool.main(qualifier_context()[1] + ["--evidence-dir", str(destination)])
             self.assertEqual(code, 3)
@@ -1421,7 +1421,7 @@ runpy.run_path(sys.argv[0],run_name="__main__")
             self.assertFalse((destination / "replay-report.json").exists())
 
     def test_missing_package_dependencies_are_blocked_before_helper_effects(self):
-        from taskalong.process import minimal_environment, run_bounded
+        from code_sensei.process import minimal_environment, run_bounded
         tool, _ = qualifier_context()
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -1451,7 +1451,7 @@ runpy.run_path(sys.argv[0],run_name="__main__")
             destination = Path(temporary) / "changed-inventory"
             stdout = io.StringIO()
             with patch.object(tool, "_measure", drift), \
-                    patch("taskalong.process.run_bounded", side_effect=AssertionError("inventory cannot launch")), \
+                    patch("code_sensei.process.run_bounded", side_effect=AssertionError("inventory cannot launch")), \
                     redirect_stdout(stdout):
                 code = tool.main(qualifier_context()[1] + ["--stage", "inventory", "--evidence-dir", str(destination)])
             self.assertEqual(code, 1)
@@ -1505,7 +1505,7 @@ runpy.run_path(sys.argv[0],run_name="__main__")
             stdout = io.StringIO()
             with patch("packaging.markers.default_environment", return_value=default_environment() | {"sys_platform": "darwin"}), \
                     patch.object(tool, "_distribution", side_effect=available), \
-                    patch("taskalong.process.run_bounded", side_effect=AssertionError("inventory cannot launch")), \
+                    patch("code_sensei.process.run_bounded", side_effect=AssertionError("inventory cannot launch")), \
                     redirect_stdout(stdout):
                 code = tool.main(qualifier_context()[1] + ["--stage", "inventory", "--evidence-dir", str(destination)])
             self.assertEqual(code, 0, stdout.getvalue())
@@ -1526,7 +1526,7 @@ runpy.run_path(sys.argv[0],run_name="__main__")
             stdout = io.StringIO()
             with patch("packaging.markers.default_environment", return_value=default_environment() | {"sys_platform": "win32"}), \
                     patch.object(tool, "_distribution", side_effect=missing) as distributions, \
-                    patch("taskalong.process.run_bounded", side_effect=AssertionError("no dependency fallback")) as owner, \
+                    patch("code_sensei.process.run_bounded", side_effect=AssertionError("no dependency fallback")) as owner, \
                     redirect_stdout(stdout):
                 code = tool.main(qualifier_context()[1] + ["--stage", "inventory",
                     "--evidence-dir", str(Path(temporary) / "missing-active-dependency")])
@@ -1546,7 +1546,7 @@ runpy.run_path(sys.argv[0],run_name="__main__")
         with tempfile.TemporaryDirectory() as temporary:
             stdout = io.StringIO()
             with patch("importlib.metadata.distribution", side_effect=missing), \
-                    patch("taskalong.process.run_bounded", side_effect=AssertionError("no dependency fallback")) as owner, \
+                    patch("code_sensei.process.run_bounded", side_effect=AssertionError("no dependency fallback")) as owner, \
                     redirect_stdout(stdout):
                 code = tool.main(qualifier_context()[1] + ["--stage", "inventory",
                     "--evidence-dir", str(Path(temporary) / "missing-locked-metadata")])
@@ -1563,7 +1563,7 @@ runpy.run_path(sys.argv[0],run_name="__main__")
                 stdout = io.StringIO()
                 options = {"side_effect": value} if isinstance(value, OSError) else {"return_value": value}
                 with self.subTest(value_type=type(value)), patch("os.geteuid", **options), \
-                        patch("taskalong.process.run_bounded", side_effect=AssertionError("no dispatch")) as owner, \
+                        patch("code_sensei.process.run_bounded", side_effect=AssertionError("no dispatch")) as owner, \
                         redirect_stdout(stdout):
                     code = tool.main(qualifier_context()[1] + ["--evidence-dir", str(Path(temporary) / str(index))])
                 self.assertEqual(code, 3)
@@ -1578,7 +1578,7 @@ runpy.run_path(sys.argv[0],run_name="__main__")
                 destination = Path(temporary) / label
                 stdout = io.StringIO()
                 with patch("os.geteuid", return_value=uid), \
-                        patch("taskalong.process.run_bounded", side_effect=AssertionError("no privileged execution")) as owner, \
+                        patch("code_sensei.process.run_bounded", side_effect=AssertionError("no privileged execution")) as owner, \
                         redirect_stdout(stdout):
                     code = tool.main(qualifier_context()[1] + ["--stage", "inventory", "--evidence-dir", str(destination)])
                 self.assertEqual(code, 0)
@@ -1589,7 +1589,7 @@ runpy.run_path(sys.argv[0],run_name="__main__")
                 self.assertNotIn("effective_uid", stdout.getvalue())
 
     def test_controller_identity_drift_stops_before_next_owned_dispatch(self):
-        from taskalong.process import run_bounded
+        from code_sensei.process import run_bounded
         tool = self.entrypoint()
         original = tool._controller_privilege
         finished = {"first": False}
@@ -1607,7 +1607,7 @@ runpy.run_path(sys.argv[0],run_name="__main__")
             destination = Path(temporary) / "identity-drift"
             stdout = io.StringIO()
             with patch.object(tool, "_controller_privilege", changed_identity), \
-                    patch("taskalong.process.run_bounded", side_effect=first_owned) as owner, redirect_stdout(stdout):
+                    patch("code_sensei.process.run_bounded", side_effect=first_owned) as owner, redirect_stdout(stdout):
                 code = tool.main(qualifier_context()[1] + ["--evidence-dir", str(destination)])
             self.assertEqual(code, 1)
             self.assertEqual(owner.call_count, 1)
@@ -1633,7 +1633,7 @@ runpy.run_path(sys.argv[0],run_name="__main__")
             destination = Path(temporary) / "final-identity-drift"
             stdout = io.StringIO()
             with patch.object(tool, "_controller_privilege", changed_at_finish), \
-                    patch("taskalong.process.run_bounded", side_effect=AssertionError("inventory cannot launch")) as owner, \
+                    patch("code_sensei.process.run_bounded", side_effect=AssertionError("inventory cannot launch")) as owner, \
                     redirect_stdout(stdout):
                 code = tool.main(qualifier_context()[1] + ["--stage", "inventory", "--evidence-dir", str(destination)])
             self.assertEqual(code, 1)
@@ -1652,11 +1652,11 @@ from test_execution_bindings import BindingFixture
 class RuntimeProofAdmissionTests(BindingFixture, unittest.TestCase):
     def test_host_canary_proof_cannot_replace_admission_or_independent_acceptance(self):
         import shutil
-        from taskalong.executors.codex_cli import CodexCLI
+        from code_sensei.executors.codex_cli import CodexCLI
 
         document, _ = RuntimeManifestContractTests().completed_measurements()
         self.assertTrue(document["complete"])
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             self.service.configure_execution(**(self.configuration | {"receipts": [document]}))
         self.assertEqual(self.invocations(), [])
         reviewer = shutil.which("review-sensei") or str(Path(sys.executable).parent / "review-sensei")
@@ -1664,7 +1664,7 @@ class RuntimeProofAdmissionTests(BindingFixture, unittest.TestCase):
         selected = self.service.configure_review(fixtures / "approved.yml", fixture_response=fixtures / "clean.json", executable=reviewer)
         self.task["review"]["config_digest"] = selected["config_digest"]
         self.check["review_config_digest"] = selected["config_digest"]
-        from taskalong.validation import seal_versioned
+        from code_sensei.validation import seal_versioned
         self.check = seal_versioned("check-binding", self.check, version="2.2")
         self.refresh_binding()
         self.service.configure_execution(**self.configuration)
@@ -1672,7 +1672,7 @@ class RuntimeProofAdmissionTests(BindingFixture, unittest.TestCase):
         approval = self.trust["approvals"][0]["digest"]
         self.trust["revoked_approval_digests"] = [approval]
         self.service.configure_execution(**self.configuration)
-        with self.assertRaises(TaskAlongError) as failure:
+        with self.assertRaises(CodeSenseiError) as failure:
             self.start(run)
         self.assertEqual(failure.exception.code, "qualification_unsatisfied")
         self.assertEqual(self.invocations(), [])
@@ -1686,7 +1686,7 @@ class RuntimeProofAdmissionTests(BindingFixture, unittest.TestCase):
         result = self.service.result(run["run_id"])
         self.assertTrue(result["independently_accepted"])
         self.assertIsNotNone(result["acceptance_digest"])
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             CodexCLI(self.profile).preflight(qualification="production", budget={})
 
 

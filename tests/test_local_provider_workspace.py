@@ -11,10 +11,10 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from taskalong.errors import TaskAlongError
-from taskalong import local_provider_workspace as owned
-from taskalong.local_provider_tasks import prepare_task
-from taskalong.validation import canonical_bytes, digest
+from code_sensei.errors import CodeSenseiError
+from code_sensei import local_provider_workspace as owned
+from code_sensei.local_provider_tasks import prepare_task
+from code_sensei.validation import canonical_bytes, digest
 from test_local_provider_artifacts import snapshot, synthetic_plan
 
 
@@ -78,7 +78,7 @@ class OwnedProviderWorkspaceTests(unittest.TestCase):
 
     def test_aggregate_git_setup_deadline_refuses_before_another_child(self):
         with patch.object(owned, "_clock", side_effect=(0, 121)), \
-                patch.object(owned, "run_bounded") as child, self.assertRaises(TaskAlongError):
+                patch.object(owned, "run_bounded") as child, self.assertRaises(CodeSenseiError):
             self.prepare()
         child.assert_not_called()
 
@@ -92,7 +92,7 @@ class OwnedProviderWorkspaceTests(unittest.TestCase):
             clock[0] += 14
             return result
         with patch.object(owned, "_clock", side_effect=lambda: clock[0]), \
-                patch.object(owned, "run_bounded", side_effect=child), self.assertRaises(TaskAlongError):
+                patch.object(owned, "run_bounded", side_effect=child), self.assertRaises(CodeSenseiError):
             self.prepare()
         self.assertLessEqual(len(calls), 9)
         self.assertLess(calls[-1], 15)
@@ -112,7 +112,7 @@ class OwnedProviderWorkspaceTests(unittest.TestCase):
                 config.chmod(0o400)
                 changed.append(True)
             return data
-        with patch.object(owned.os, "read", side_effect=reading), self.assertRaises(TaskAlongError):
+        with patch.object(owned.os, "read", side_effect=reading), self.assertRaises(CodeSenseiError):
             self.verify(receipt)
         self.assertEqual(changed, [True])
 
@@ -122,13 +122,13 @@ class OwnedProviderWorkspaceTests(unittest.TestCase):
         attempted = []
         real_close = os.close
         first = OSError(errno.EIO, "Synthetic close completed then failed")
-        primary = TaskAlongError("synthetic_workspace_failure", "Synthetic invalid snapshot.")
+        primary = CodeSenseiError("synthetic_workspace_failure", "Synthetic invalid snapshot.")
         def closing(fd):
             attempted.append(fd)
             real_close(fd)
             if len(attempted) == 1:
                 raise first
-        with patch.object(owned.os, "close", side_effect=closing), self.assertRaises(TaskAlongError) as caught:
+        with patch.object(owned.os, "close", side_effect=closing), self.assertRaises(CodeSenseiError) as caught:
             try:
                 raise primary
             finally:
@@ -143,7 +143,7 @@ class OwnedProviderWorkspaceTests(unittest.TestCase):
 
     def test_unsupported_quoted_unicode_paths_refuse_before_git(self):
         for path in ('"leading.txt', 'dir/with"quote.txt', 'unicode-é.txt'):
-            with self.subTest(path=path), patch.object(owned, "run_bounded") as child, self.assertRaises(TaskAlongError):
+            with self.subTest(path=path), patch.object(owned, "run_bounded") as child, self.assertRaises(CodeSenseiError):
                 self.prepare(synthetic_plan({path: snapshot("Public snapshot.\n")}))
             child.assert_not_called()
 
@@ -209,7 +209,7 @@ class OwnedProviderWorkspaceTests(unittest.TestCase):
         self.assertNotIn(b"remote", (self.workspace / ".git/config").read_bytes())
         self.assertEqual(self.git(self.workspace, "show", "HEAD:-literal.txt"), b"raw LF\n")
         self.assertEqual(self.git(self.workspace, "show", "-s", "--format=%an:%ae", "HEAD").strip(),
-                         b"TaskAlong Snapshot:snapshot@example.invalid")
+                         b"Code Sensei Snapshot:snapshot@example.invalid")
         self.assertFalse((evil / "index").exists())
 
     def test_initial_extra_files_gitfiles_and_symlinks_refuse_before_git(self):
@@ -220,14 +220,14 @@ class OwnedProviderWorkspaceTests(unittest.TestCase):
                     path.symlink_to(self.control, target_is_directory=True)
                 else:
                     path.write_text("gitdir: " + str(self.control) + "\n")
-                with patch.object(owned, "run_bounded", side_effect=AssertionError("Git must not start")), self.assertRaises(TaskAlongError):
+                with patch.object(owned, "run_bounded", side_effect=AssertionError("Git must not start")), self.assertRaises(CodeSenseiError):
                     self.prepare()
                 path.unlink()
         alias = self.root / "alias"
         alias.symlink_to(self.workspace, target_is_directory=True)
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             owned.prepare_owned_workspace(self.plan, workspace=alias, control_root=self.control)
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             owned.prepare_owned_workspace(self.plan, workspace=self.workspace, control_root=self.workspace)
 
     def test_file_content_mode_inode_and_read_only_reference_tampering_refuse(self):
@@ -261,7 +261,7 @@ class OwnedProviderWorkspaceTests(unittest.TestCase):
                         (self.workspace / "unexpected").mkdir(mode=0o700)
                     else:
                         (self.workspace / "unexpected").write_text("unexpected\n")
-                with patch.object(owned, "run_bounded", side_effect=AssertionError("Changed state must precede Git")), self.assertRaises(TaskAlongError):
+                with patch.object(owned, "run_bounded", side_effect=AssertionError("Changed state must precede Git")), self.assertRaises(CodeSenseiError):
                     self.verify(receipt)
 
     def test_git_metadata_tampering_and_external_git_directory_refuse_before_git(self):
@@ -286,30 +286,30 @@ class OwnedProviderWorkspaceTests(unittest.TestCase):
                         (self.workspace / ".git").symlink_to(old, target_is_directory=True)
                     else:
                         shutil.copytree(old, self.workspace / ".git")
-                with patch.object(owned, "run_bounded", side_effect=AssertionError("Changed Git metadata must not be interpreted")), self.assertRaises(TaskAlongError):
+                with patch.object(owned, "run_bounded", side_effect=AssertionError("Changed Git metadata must not be interpreted")), self.assertRaises(CodeSenseiError):
                     self.verify(receipt)
 
     def test_tampered_receipts_and_changed_plan_are_not_authority(self):
         receipt = self.prepare()
         broken = copy.deepcopy(receipt)
         broken["digest"] = "0" * 64
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             self.verify(broken)
         for change in ({"unknown": True}, {"head": "0" * 40},
                        {"plan_digest": "0" * 64}, {"git": {"path": "/outside", "sha256": "0" * 64}}):
             value = copy.deepcopy(receipt) | change
             value["digest"] = digest(value)
-            with self.subTest(change=change), self.assertRaises(TaskAlongError):
+            with self.subTest(change=change), self.assertRaises(CodeSenseiError):
                 self.verify(value)
         changed = copy.deepcopy(self.plan)
         changed["task"] = "A different synthetic task."
-        from taskalong.local_provider_tasks import _intent
+        from code_sensei.local_provider_tasks import _intent
         changed["intent_digest"] = _intent(changed)
         changed["digest"] = digest(changed)
         forged = copy.deepcopy(receipt)
         forged.update(plan_digest=changed["digest"], intent_digest=changed["intent_digest"])
         forged["digest"] = digest(forged)
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             self.verify(forged, changed)
         self.assertIsNone(self.verify(receipt))
 
@@ -318,14 +318,14 @@ class OwnedProviderWorkspaceTests(unittest.TestCase):
         identity = copy.deepcopy(receipt["git"])
         identity["sha256"] = "0" * 64
         with patch.object(owned, "_git_identity", return_value=identity), \
-                patch.object(owned, "run_bounded", side_effect=AssertionError("Changed tool must not start")), self.assertRaises(TaskAlongError):
+                patch.object(owned, "run_bounded", side_effect=AssertionError("Changed tool must not start")), self.assertRaises(CodeSenseiError):
             self.verify(receipt)
 
     def test_partial_preparation_is_preserved_and_never_replayed(self):
-        with patch.object(owned, "run_bounded", side_effect=owned.ProcessBoundaryError("Synthetic local Git failure")), self.assertRaises(TaskAlongError):
+        with patch.object(owned, "run_bounded", side_effect=owned.ProcessBoundaryError("Synthetic local Git failure")), self.assertRaises(CodeSenseiError):
             self.prepare()
         self.assertEqual((self.workspace / "src/target.py").read_bytes(), b"old, no final LF")
-        with patch.object(owned, "run_bounded", side_effect=AssertionError("Partial workspace must not be retried")), self.assertRaises(TaskAlongError):
+        with patch.object(owned, "run_bounded", side_effect=AssertionError("Partial workspace must not be retried")), self.assertRaises(CodeSenseiError):
             self.prepare()
 
 

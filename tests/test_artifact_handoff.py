@@ -15,10 +15,10 @@ import unittest
 from unittest.mock import patch
 
 from helpers import ServiceFixture, git
-from taskalong.api import RunService
-from taskalong.errors import TaskAlongError
-from taskalong.store import Store
-from taskalong.validation import canonical_bytes, digest, loads, seal, seal_versioned
+from code_sensei.api import RunService
+from code_sensei.errors import CodeSenseiError
+from code_sensei.store import Store
+from code_sensei.validation import canonical_bytes, digest, loads, seal, seal_versioned
 from test_antigravity_store import upgrade_through
 from test_claude_driver import ClaudeBindingFixture, fixture_driver_context
 from test_execution_bindings import BindingFixture
@@ -107,7 +107,7 @@ class HandoffFixture(ClaudeBindingFixture):
         self.checks = [{"id":"unit", "argv":[sys.executable,"-B","-c",
             "from arithmetic import add; from second import add as second; assert add(2,3)==5 and second(3,4)==7"],
             "cwd":".","timeout_seconds":5,"expected_exit_code":0,"criterion_ids":["addition"],"required":True}]
-        self.review_executable = os.environ.get("TASKALONG_REVIEW_EXECUTABLE")
+        self.review_executable = os.environ.get("CODE_SENSEI_REVIEW_EXECUTABLE")
         self.review_digest = self.task["review"]["config_digest"]
         if self.review_executable:
             configured = self.service.configure_review(Path(__file__).parent/"fixtures/reviewsensei/approved.yml",
@@ -187,7 +187,7 @@ class HandoffFixture(ClaudeBindingFixture):
             operation_key=key,expected_revision=first["revision"])
 
     def rehearse(self, run, spec_digest, phase, *, key, authority, artifact_sha256=None):
-        from taskalong.cli import main
+        from code_sensei.cli import main
 
         args = ["--state-dir", str(self.state), "handoff-rehearse", run["run_id"], "--phase", phase,
                 "--spec-digest", spec_digest, "--key", key, "--authority-id", authority,
@@ -219,14 +219,14 @@ class SharedHandoffContract:
         self.set_driver_mode(self.direction[1],"good")
         with patch.object(self.service._workflow,"_launch_supervisor",lambda *a:None):
             prepared=self.service.retry(first["run_id"],expected_step_id="B",operation_key="finish-identity-retry",expected_revision=failed["revision"])
-        from taskalong import workflow, steps
-        from taskalong.store import encode
+        from code_sensei import workflow, steps
+        from code_sensei.store import encode
         captured=[]
         finish=workflow._finish_attempt
         def retain_result(store,run_id,attempt_id,result,worker,**kwargs):
             captured.append((result,worker))
             return store.run(run_id)
-        with patch("taskalong.workflow._finish_attempt",side_effect=retain_result):
+        with patch("code_sensei.workflow._finish_attempt",side_effect=retain_result):
             workflow.drive_run(self.state,first["run_id"],prepared["active_attempt_id"])
         self.assertEqual(len(captured),1)
         result,worker=captured[0]
@@ -249,8 +249,8 @@ class SharedHandoffContract:
                         if not during_commit:
                             replace(item | {field:value})
                         blobs=self.service._store.db.execute("SELECT count(*) FROM blobs").fetchone()[0]
-                        with patch("taskalong.steps.completed_receipt",side_effect=corrupt_after_receipt if during_commit else AssertionError("No receipt may precede identity validation")):
-                            with self.assertRaises(TaskAlongError) as error:
+                        with patch("code_sensei.steps.completed_receipt",side_effect=corrupt_after_receipt if during_commit else AssertionError("No receipt may precede identity validation")):
+                            with self.assertRaises(CodeSenseiError) as error:
                                 finish(self.service._store,first["run_id"],attempt_id,result,worker)
                         self.assertEqual(error.exception.code,"step_identity_mismatch")
                         self.assertEqual(self.service._store.run(first["run_id"]),current)
@@ -283,7 +283,7 @@ class SharedHandoffContract:
         self.assertIsNone(first["candidate"])
         self.assertIsNone(first["acceptance_id"])
         self.assertEqual(len(self.invocations()),1)
-        with self.assertRaises(TaskAlongError) as incomplete:
+        with self.assertRaises(CodeSenseiError) as incomplete:
             self.service.handoff_proof(first["run_id"], spec_digest=task["digest"])
         self.assertEqual(incomplete.exception.code, "handoff_proof_incomplete")
         status, response = self.rehearse(first, task["digest"], "consumer", authority=authority,
@@ -337,7 +337,7 @@ class SharedHandoffContract:
             self.assertTrue(any(e["type"] == "command" and e["result"] == "passed"
                 for e in self.export(final["run_id"])["evidence"]))
 
-        from taskalong.cli import main
+        from code_sensei.cli import main
 
         stdout = io.StringIO()
         with redirect_stdout(stdout):
@@ -359,7 +359,7 @@ class SharedHandoffContract:
         self.assertEqual(self.service.inspect(final["run_id"]), final)
         for spec_digest, expected, code in (("0" * 64, artifact_sha, "handoff_proof_task_mismatch"),
                                             (task["digest"], "0" * 64, "handoff_proof_artifact_mismatch")):
-            with self.subTest(code=code), self.assertRaises(TaskAlongError) as refused:
+            with self.subTest(code=code), self.assertRaises(CodeSenseiError) as refused:
                 self.service.handoff_proof(final["run_id"], spec_digest=spec_digest, artifact_sha256=expected)
             self.assertEqual(refused.exception.code, code)
 
@@ -386,8 +386,8 @@ class SharedHandoffContract:
         self.assertEqual(self.invocations()[1]["staged"],[{"sha256":hashlib.sha256(b"").hexdigest(),"bytes":0}])
 
     def test_wire_artifact_mismatch_blocks_before_consumer_dispatch(self):
-        from taskalong import artifact_handoff, workflow
-        from taskalong._supervisor import run_guard
+        from code_sensei import artifact_handoff, workflow
+        from code_sensei._supervisor import run_guard
 
         first, _ = self.first()
         with patch.object(self.service._workflow, "_launch_supervisor"):
@@ -412,9 +412,9 @@ class SharedHandoffContract:
         self.assertIn("artifact_packet_changed", {blocker["code"] for blocker in stopped["blockers"]})
 
     def test_missing_dispatch_admission_has_a_typed_packet_error(self):
-        from taskalong.artifact_handoff import validate_packet
+        from code_sensei.artifact_handoff import validate_packet
 
-        with self.assertRaises(TaskAlongError) as refusal:
+        with self.assertRaises(CodeSenseiError) as refusal:
             validate_packet(self.service._store, {}, {})
         self.assertEqual(refusal.exception.code, "artifact_packet_changed")
 
@@ -427,8 +427,8 @@ class SharedHandoffContract:
         self.base = git(self.repo, "rev-parse", "HEAD")
 
     def assert_output_mismatch_blocks(self):
-        from taskalong import artifact_io, workflow
-        from taskalong._supervisor import run_guard
+        from code_sensei import artifact_io, workflow
+        from code_sensei._supervisor import run_guard
 
         run, _ = self.submit(self.handoff_task())
         with patch.object(self.service._workflow, "_launch_supervisor"):
@@ -477,7 +477,7 @@ class SharedHandoffContract:
                     task["steps"][0]["outputs"][0]["allowed_target_binding_digests"] = [task["execution"]["routes"][0]["binding_digest"]]
                     if self.direction[1] == "codex":
                         task["steps"][0]["outputs"][0]["allowed_target_binding_digests"] = [task["execution"]["routes"][1]["binding_digest"]]
-                with self.assertRaises(TaskAlongError):
+                with self.assertRaises(CodeSenseiError):
                     seal_versioned("task-spec",task,version="2.10")
                 self.assertEqual(self.invocations(),[])
 
@@ -496,7 +496,7 @@ class SharedHandoffContract:
                     task["schema_version"] = "2.11"
                 else:
                     task["qualification"] = "production"
-                with self.assertRaises(TaskAlongError):
+                with self.assertRaises(CodeSenseiError):
                     seal_versioned("task-spec",task,version="2.10")
                 self.assertEqual(self.invocations(),[])
 
@@ -541,7 +541,7 @@ class SharedHandoffContract:
         manifest = loads(self.service._store.get_blob(first["steps"][0]["output_manifest_blob_sha256"]))
         artifact = manifest["outputs"][0]["artifact"]
         (self.service._store.blob_root/artifact["sha256"]).write_bytes(b"tampered synthetic handoff")
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             self.advance(first)
         observed = self.assert_no_target(first["run_id"])
         self.assertEqual(observed["steps"][0],first["steps"][0])
@@ -558,7 +558,7 @@ class SharedHandoffContract:
         # core mutation or proof validation is replaced by this negative fixture.
         self.service._store.db.execute("UPDATE runs SET document=? WHERE run_id=?",
             (canonical_bytes(changed).decode(),first["run_id"]))
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             self.advance(first)
         self.assert_no_target(first["run_id"])
         self.run_ids.remove(first["run_id"])
@@ -579,7 +579,7 @@ class SharedHandoffContract:
         with store.transaction() as db:
             db.execute("UPDATE runs SET document=? WHERE run_id=?",(canonical_bytes(run).decode(),run["run_id"]))
             db.execute("UPDATE attempts SET document=? WHERE attempt_id=?",(canonical_bytes(attempt).decode(),aid))
-        with self.assertRaises(TaskAlongError) as error:
+        with self.assertRaises(CodeSenseiError) as error:
             self.advance(first)
         self.assertEqual(error.exception.code,"artifact_proof_forged")
         self.assert_no_target(first["run_id"])
@@ -590,14 +590,14 @@ class SharedHandoffContract:
         workspace = Path(self.service._store.lease(first)["workspace"]["path"])
         git(workspace,"add","arithmetic.py","handoff/note.txt")
         git(workspace,"commit","-m","Unapproved synthetic worker commit")
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             self.advance(first)
         self.assert_no_target(first["run_id"])
 
     def test_rehearsal_pin_rejects_a_changed_resolution_before_staging(self):
-        from taskalong import artifact_handoff
-        from taskalong._supervisor import run_guard
-        from taskalong.workflow import drive_run
+        from code_sensei import artifact_handoff
+        from code_sensei._supervisor import run_guard
+        from code_sensei.workflow import drive_run
 
         first, task = self.first()
         store = self.service._store
@@ -618,7 +618,7 @@ class SharedHandoffContract:
 
         # Model a divergent import resolution after the reservation committed.
         with patch.object(artifact_handoff, "producer", side_effect=changed_producer), \
-             patch("taskalong.artifact_io.stage_regular", side_effect=AssertionError("unexpected staging")) as stage, \
+             patch("code_sensei.artifact_io.stage_regular", side_effect=AssertionError("unexpected staging")) as stage, \
              run_guard(self.state, first["run_id"]):
             drive_run(self.state, first["run_id"], attempt_id)
         stage.assert_not_called()
@@ -630,9 +630,9 @@ class SharedHandoffContract:
         self.assertNotIn("import_journal_blob_sha256", attempt)
 
     def test_staged_bytes_changed_after_packet_compile_prevent_gate_release(self):
-        from taskalong import artifact_handoff
-        from taskalong._supervisor import run_guard
-        from taskalong.workflow import drive_run
+        from code_sensei import artifact_handoff
+        from code_sensei._supervisor import run_guard
+        from code_sensei.workflow import drive_run
         first,_ = self.first()
         with patch.object(self.service._workflow,"_launch_supervisor") as launch:
             prepared = self.advance(first)
@@ -643,7 +643,7 @@ class SharedHandoffContract:
         def compile_then_change(store,run,attempt,fields,admission):
             compiled = compile_packet(store,run,attempt,fields,admission)
             wire = compiled[1]
-            entry = wire["extensions"]["taskalong:handoff"]["staged_inputs"][0]
+            entry = wire["extensions"]["code-sensei:handoff"]["staged_inputs"][0]
             target = Path(attempt["workspace"]["path"])/entry["path"]
             target.chmod(0o600)
             target.write_bytes(b"Changed staged synthetic bytes.")
@@ -658,8 +658,8 @@ class SharedHandoffContract:
         self.assertNotEqual(final["steps"][1]["status"],"completed")
 
     def test_unknown_owner_cessation_at_finish_keeps_output_unadmitted(self):
-        from taskalong import workflow
-        from taskalong._supervisor import run_guard
+        from code_sensei import workflow
+        from code_sensei._supervisor import run_guard
         run,task = self.submit(self.handoff_task())
         with patch.object(self.service._workflow,"_launch_supervisor"):
             prepared = self.start(run)
@@ -682,7 +682,7 @@ class SharedHandoffContract:
         self.assertTrue(observed["pending_effect_ids"])
         self.assertIsNone(observed["steps"][0]["receipt_digest"])
         self.assertIsNone(observed["steps"][0]["output_manifest_blob_sha256"])
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             self.service.advance(run["run_id"],expected_step_id="B",predecessor_digest="0"*64,
                 operation_key="after-unknown",expected_revision=observed["revision"])
         self.assert_no_target(run["run_id"])

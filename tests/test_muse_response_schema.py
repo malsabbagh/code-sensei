@@ -1,9 +1,9 @@
 """Versioned schema transport uses synthetic source only; no provider calls."""
 import json
 import unittest
-from taskalong import muse_response_schema as schema
-from taskalong.errors import TaskAlongError
-from taskalong.validation import canonical_bytes
+from code_sensei import muse_response_schema as schema
+from code_sensei.errors import CodeSenseiError
+from code_sensei.validation import canonical_bytes
 
 
 class ResponseSchemaTests(unittest.TestCase):
@@ -37,14 +37,14 @@ class ResponseSchemaTests(unittest.TestCase):
                 {'bundle_digest': self.bundle, 'changes': [dict(item, extra=True)]},
                 {'bundle_digest': self.bundle, 'changes': [item], 'extra': True}]
         for value in bad:
-            with self.subTest(value=value), self.assertRaises(TaskAlongError):
+            with self.subTest(value=value), self.assertRaises(CodeSenseiError):
                 schema.normalize(value, self.request, self.bundle, 32768)
 
     def test_native_envelope_and_utf8_byte_limit_are_independent(self):
         value = {'bundle_digest': self.bundle, 'changes': [{'path':'one.py', 'content':'é'*1000}]}
         size = len(canonical_bytes(value))
         schema.normalize(value, self.request, self.bundle, size)
-        with self.assertRaises(TaskAlongError): schema.normalize(value, self.request, self.bundle, size-1)
+        with self.assertRaises(CodeSenseiError): schema.normalize(value, self.request, self.bundle, size-1)
 
     def test_transport_prompt_is_explicit_and_deterministic(self):
         original = b'legacy map contract'

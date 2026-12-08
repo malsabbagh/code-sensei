@@ -5,13 +5,13 @@ import sys
 
 # Installed qualification copies this wrapper beside its tests without a src tree.
 src = Path(__file__).resolve().parents[1] / "src"
-package = src / "taskalong"
-if "taskalong" not in sys.modules and package.is_dir():
+package = src / "code_sensei"
+if "code_sensei" not in sys.modules and package.is_dir():
     if not all((package / name).is_file() for name in ("__init__.py", "handoff_preparation.py")):
-        raise ImportError("Incomplete TaskAlong checkout; run the preparer from its reviewed source or installed wheel.")
+        raise ImportError("Incomplete Code Sensei checkout; run the preparer from its reviewed source or installed wheel.")
     sys.path.insert(0, str(src))
 
-from taskalong.handoff_preparation import (
+from code_sensei.handoff_preparation import (
     CampaignError, MAX_ARTIFACT, MAX_MANIFEST, MODES, main, prepare, validate_manifest,
 )
 

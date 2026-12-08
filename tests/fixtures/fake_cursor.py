@@ -33,7 +33,7 @@ fd = os.open(Path(__file__).with_suffix(".invocations.jsonl"), os.O_CREAT | os.O
 with os.fdopen(fd, "w") as log:
     log.write(json.dumps(observed) + "\n")
 print(json.dumps({"type": "system", "subtype": "init", "session_id": session,
-                  "model": "taskalong-fixture-cursor-model"}), flush=True)
+                  "model": "code-sensei-fixture-cursor-model"}), flush=True)
 if mode["mode"] == "stderr":
     print(mode["diagnostic"], file=sys.stderr, flush=True)
 # Only trusted test-owned barriers are consulted; no task field selects a mode.

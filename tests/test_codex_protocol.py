@@ -2,8 +2,8 @@
 import json
 import unittest
 
-from taskalong.errors import TaskAlongError
-from taskalong.executors.codex_protocol import CodexEventDecoder, MAX_USAGE_TOKENS
+from code_sensei.errors import CodeSenseiError
+from code_sensei.executors.codex_protocol import CodexEventDecoder, MAX_USAGE_TOKENS
 
 
 def record(**value):
@@ -23,7 +23,7 @@ class CodexProtocolTests(unittest.TestCase):
         for kw in ({"max_line_bytes": 1048577}, {"extended_wire": 1},
                    {"extended_wire": True, "max_line_bytes": 16777217},
                    {"extended_wire": True, "max_records": 131073}):
-            with self.assertRaises(TaskAlongError):
+            with self.assertRaises(CodeSenseiError):
                 CodexEventDecoder(**kw)
 
     def test_extended_wire_preserves_strict_shape_and_bounded_record_flood(self):
@@ -128,7 +128,7 @@ class CodexProtocolTests(unittest.TestCase):
                           {"mode": "native_resume", "thread_id": "--last"},
                           {"thread_id": "unrequested"}, {"max_records": True},
                           {"max_records": 65537}, {"max_line_bytes": 0}):
-            with self.subTest(arguments=arguments), self.assertRaises(TaskAlongError) as raised:
+            with self.subTest(arguments=arguments), self.assertRaises(CodeSenseiError) as raised:
                 CodexEventDecoder(**arguments)
             self.assertEqual(raised.exception.effect_outcome, "not_sent")
 

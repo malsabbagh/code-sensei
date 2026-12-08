@@ -12,8 +12,8 @@ from unittest.mock import patch
 import uuid
 from pathlib import Path
 
-from taskalong.errors import TaskAlongError
-from taskalong.workspace import WorkspaceManager, inspect_repository, repository_guard
+from code_sensei.errors import CodeSenseiError
+from code_sensei.workspace import WorkspaceManager, inspect_repository, repository_guard
 
 
 def git(path, *args):
@@ -62,13 +62,13 @@ class WorkspaceTests(WorkspaceFixture, unittest.TestCase):
     def test_alternate_state_store_cannot_bypass_common_directory_owner(self):
         self.workspace()
         other = WorkspaceManager(self.repo, str(uuid.uuid4()))
-        with self.assertRaises(TaskAlongError) as caught:
+        with self.assertRaises(CodeSenseiError) as caught:
             other.prepare(str(uuid.uuid4()), self.root / "other", self.base)
         self.assertEqual(caught.exception.code, "repository_store_conflict")
 
     def test_guard_contention_is_not_expiry_or_takeover(self):
         with repository_guard(self.manager.repository, self.store):
-            with self.assertRaises(TaskAlongError) as caught:
+            with self.assertRaises(CodeSenseiError) as caught:
                 with repository_guard(self.manager.repository, self.store):
                     pass
         self.assertEqual(caught.exception.code, "repository_busy")
@@ -80,10 +80,10 @@ class WorkspaceTests(WorkspaceFixture, unittest.TestCase):
         common = alternate / ".git"
         store = str(uuid.uuid4())
         with repository_guard(common, store):
-            self.assertTrue((common / "taskalong" / "store.json").is_file())
+            self.assertTrue((common / "code-sensei" / "store.json").is_file())
 
     def test_guard_inode_is_not_unlinked_after_release(self):
-        lock = Path(self.manager.repository["common_dir"]) / "taskalong" / "control.lock"
+        lock = Path(self.manager.repository["common_dir"]) / "code-sensei" / "control.lock"
         before = lock.stat().st_ino
         with repository_guard(self.manager.repository, self.store):
             pass
@@ -91,7 +91,7 @@ class WorkspaceTests(WorkspaceFixture, unittest.TestCase):
 
     def test_dirty_primary_is_preserved_and_rejected(self):
         (self.repo / "calc.py").write_text("private uncommitted work\n")
-        with self.assertRaises(TaskAlongError) as caught:
+        with self.assertRaises(CodeSenseiError) as caught:
             WorkspaceManager(self.repo, self.store)
         self.assertEqual(caught.exception.code, "dirty_repository")
         self.assertEqual((self.repo / "calc.py").read_text(), "private uncommitted work\n")
@@ -100,31 +100,31 @@ class WorkspaceTests(WorkspaceFixture, unittest.TestCase):
         path = Path(self.intent["path"])
         path.mkdir(parents=True)
         (path / "foreign.txt").write_text("foreign data\n")
-        with self.assertRaises(TaskAlongError) as caught:
+        with self.assertRaises(CodeSenseiError) as caught:
             self.manager.create(self.intent)
         self.assertEqual(caught.exception.code, "workspace_occupied")
         self.assertEqual((path / "foreign.txt").read_text(), "foreign data\n")
 
     def test_existing_branch_is_not_overwritten(self):
         git(self.repo, "branch", self.intent["branch"], self.base)
-        with self.assertRaises(TaskAlongError) as caught:
+        with self.assertRaises(CodeSenseiError) as caught:
             self.manager.create(self.intent)
         self.assertEqual(caught.exception.code, "branch_occupied")
         self.assertEqual(git(self.repo, "rev-parse", self.intent["branch"]), self.base)
 
     def test_foreign_marker_and_stale_generation_block(self):
         workspace = self.workspace()
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             self.manager.validate({**workspace, "run_id": str(uuid.uuid4())})
         changed = self.manager.advance_generation(workspace, 1, 2)
         self.assertEqual(changed["generation"], 2)
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             self.manager.validate(workspace, 1)
         self.assertEqual(self.manager.validate(changed, 2)["generation"], 2)
 
     def test_reconcile_exact_prepared_marker_preserves_workspace(self):
         workspace = self.workspace()
-        marker = Path(workspace["common_dir"]) / "taskalong" / "workspaces" / (workspace["workspace_id"] + ".json")
+        marker = Path(workspace["common_dir"]) / "code-sensei" / "workspaces" / (workspace["workspace_id"] + ".json")
         # Synthetic crash image: worktree creation finished but marker's final
         # owned receipt did not. Its original allocation tuple remains exact.
         data = json.loads(marker.read_text())
@@ -136,7 +136,7 @@ class WorkspaceTests(WorkspaceFixture, unittest.TestCase):
     def test_actual_caller_death_after_creation_reconciles_without_second_worktree(self):
         intent_path = self.root / "allocation-intent.json"
         intent_path.write_text(json.dumps(self.intent))
-        program = "import json,os,signal,sys; from taskalong.workspace import WorkspaceManager; i=json.load(open(sys.argv[1])); WorkspaceManager(i['repository_path'],i['store_uuid']).create(i); os.kill(os.getpid(),signal.SIGKILL)"
+        program = "import json,os,signal,sys; from code_sensei.workspace import WorkspaceManager; i=json.load(open(sys.argv[1])); WorkspaceManager(i['repository_path'],i['store_uuid']).create(i); os.kill(os.getpid(),signal.SIGKILL)"
         result = subprocess.run([sys.executable, "-c", program, str(intent_path)], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.assertEqual(result.returncode, -9, result.stderr.decode())
         recovered = self.manager.reconcile(self.intent)
@@ -146,9 +146,9 @@ class WorkspaceTests(WorkspaceFixture, unittest.TestCase):
 
     def test_unmarked_worktree_is_never_recovered_by_name(self):
         workspace = self.workspace()
-        marker = Path(workspace["common_dir"]) / "taskalong" / "workspaces" / (workspace["workspace_id"] + ".json")
+        marker = Path(workspace["common_dir"]) / "code-sensei" / "workspaces" / (workspace["workspace_id"] + ".json")
         marker.unlink()
-        with self.assertRaises(TaskAlongError) as caught:
+        with self.assertRaises(CodeSenseiError) as caught:
             self.manager.reconcile(self.intent)
         self.assertEqual(caught.exception.code, "workspace_unowned")
         self.assertTrue(Path(workspace["path"]).exists())
@@ -158,19 +158,19 @@ class WorkspaceTests(WorkspaceFixture, unittest.TestCase):
         hook = self.repo / ".git" / "hooks" / "post-checkout"
         hook.write_text("#!/bin/sh\ntouch " + str(canary) + "\n")
         hook.chmod(0o700)
-        with self.assertRaises(TaskAlongError) as caught:
+        with self.assertRaises(CodeSenseiError) as caught:
             WorkspaceManager(self.repo, self.store)
         self.assertEqual(caught.exception.code, "repository_policy_unsupported")
         self.assertFalse(canary.exists())
 
     def test_filters_and_required_signing_are_explicit_blocks(self):
         git(self.repo, "config", "filter.unapproved.smudge", "false")
-        with self.assertRaises(TaskAlongError) as caught:
+        with self.assertRaises(CodeSenseiError) as caught:
             WorkspaceManager(self.repo, self.store)
         self.assertEqual(caught.exception.code, "repository_policy_unsupported")
         git(self.repo, "config", "--remove-section", "filter.unapproved")
         git(self.repo, "config", "commit.gpgsign", "true")
-        with self.assertRaises(TaskAlongError) as caught:
+        with self.assertRaises(CodeSenseiError) as caught:
             WorkspaceManager(self.repo, self.store)
         self.assertEqual(caught.exception.code, "signing_policy_unsupported")
 
@@ -180,7 +180,7 @@ class WorkspaceTests(WorkspaceFixture, unittest.TestCase):
         result = subprocess.run(["git", "-C", str(alternate), "init", "--object-format=sha256"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         if result.returncode:
             self.skipTest("Installed Git lacks SHA-256 repository support")
-        with self.assertRaises(TaskAlongError) as caught:
+        with self.assertRaises(CodeSenseiError) as caught:
             inspect_repository(alternate)
         self.assertEqual(caught.exception.code, "unsupported_git_object_format")
 

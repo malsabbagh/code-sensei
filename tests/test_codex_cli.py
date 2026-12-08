@@ -10,12 +10,12 @@ import tempfile
 import unittest
 import uuid
 
-from taskalong.errors import TaskAlongError
-from taskalong.executors.registry import executor_for
-from taskalong.executors.codex_cli import CodexCLI
-from taskalong.executors.base import ExecutionRequest, ExecutionLookup, ExecutionHandle
-from taskalong.process import fingerprint
-from taskalong.validation import canonical_bytes, digest, seal
+from code_sensei.errors import CodeSenseiError
+from code_sensei.executors.registry import executor_for
+from code_sensei.executors.codex_cli import CodexCLI
+from code_sensei.executors.base import ExecutionRequest, ExecutionLookup, ExecutionHandle
+from code_sensei.process import fingerprint
+from code_sensei.validation import canonical_bytes, digest, seal
 
 
 def fixture_profile(executable):
@@ -36,7 +36,7 @@ def fixture_packet(profile, mode="good", *, run_id=None):
                      "workspace_id": str(uuid.uuid4()), "lease_generation": 1, "runtime_profile_digest": profile["digest"]},
         "remaining_budget": {"max_attempts": 2, "attempt_seconds": 10, "total_active_seconds": 30,
                              "max_output_bytes": 1048576, "hard_cost_usd": None, "hard_tokens": None},
-        "result_schema_id": "urn:taskalong:schema:v1:worker-result", "qualification": "synthetic"})
+        "result_schema_id": "urn:code-sensei:schema:v1:worker-result", "qualification": "synthetic"})
 
 
 class CodexCLITests(unittest.TestCase):
@@ -144,14 +144,14 @@ class CodexCLITests(unittest.TestCase):
     def test_private_capture_failure_cannot_complete_or_expose_callback_text(self):
         def fail_capture(stdout, stderr):
             raise OSError("private sink contents must not escape")
-        with self.assertRaises(TaskAlongError) as raised:
+        with self.assertRaises(CodeSenseiError) as raised:
             self.invoke(capture_private_output=fail_capture)
         self.assertEqual(raised.exception.code, "process_capture_failed")
         self.assertEqual(raised.exception.effect_outcome, "uncertain")
         self.assertNotIn("private sink contents", str(raised.exception.to_dict()))
 
     def test_invalid_capture_sink_refuses_before_any_dispatch(self):
-        with self.assertRaises(TaskAlongError) as raised:
+        with self.assertRaises(CodeSenseiError) as raised:
             self.invoke(capture_private_output="task-selected-import")
         self.assertEqual((raised.exception.code, raised.exception.effect_outcome),
                          ("runtime_capture_invalid", "not_sent"))
@@ -184,13 +184,13 @@ class CodexCLITests(unittest.TestCase):
         self.assertEqual(argv[1:5], ["--no-daemon", "exec", "resume", first["thread_id"]])
         self.assertNotIn("-C", argv)
         self.assertNotIn("--last", argv)
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             self.adapter.build_argv(workspace=self.workspace, git_common_dir=self.root/"git", control_dir=self.root/"control",
                                     schema_path="/schema", result_path="/result", mode="native_resume")
 
     def test_native_resume_never_interprets_an_observed_thread_as_a_flag(self):
         for thread in ("--last", "--all", "-m", "-thread"):
-            with self.subTest(thread=thread), self.assertRaises(TaskAlongError) as raised:
+            with self.subTest(thread=thread), self.assertRaises(CodeSenseiError) as raised:
                 self.adapter.build_argv(workspace=self.workspace, git_common_dir=self.root/"git", control_dir=self.root/"control",
                                         schema_path="/schema", result_path="/result", mode="native_resume", thread_id=thread)
             self.assertEqual(raised.exception.code, "native_resume_unavailable")
@@ -200,7 +200,7 @@ class CodexCLITests(unittest.TestCase):
         directory = self.root / "old"
         directory.mkdir(mode=0o700)
         (directory/"worker-result.json").write_text("{}")
-        with self.assertRaises(TaskAlongError) as error:
+        with self.assertRaises(CodeSenseiError) as error:
             self.adapter.run(fixture_packet(self.profile), workspace=self.workspace, output_dir=directory)
         self.assertEqual(error.exception.code, "stale_output")
 

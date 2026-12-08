@@ -10,7 +10,7 @@ else:
     from release_version import check_tree
 class ReleaseGateError(ValueError): pass
 class ReleaseNotFound(ReleaseGateError): pass
-_REPO='malsabbagh/taskalong';_MAXID=2**53-1;_FILE=1048576;_JSON=4194304
+_REPO='malsabbagh/code-sensei';_MAXID=2**53-1;_FILE=1048576;_JSON=4194304
 _GITLIM=65536;_GIT_TIMEOUT=20;_CLEANUP=2;_TIMEOUT=20
 _SHA=re.compile('[0-9a-f]{40}')
 _CI='.github/workflows/ci.yml';_DISTWF='.github/workflows/npm-consumer.yml'
@@ -82,7 +82,7 @@ def _url_kind(url,for_json):
     host=(u.hostname or '').lower()
     if u.scheme!='https' or u.fragment or u.username or u.password or port is not None or u.netloc.lower()!=host:
         raise ReleaseGateError('URL not allowed')
-    _meta=host=='registry.npmjs.org' and re.fullmatch('/@taskalong(?i:%2f)cli/0[.]1[.]0-alpha[.]1',u.path) is not None
+    _meta=host=='registry.npmjs.org' and re.fullmatch('/@code-sensei(?i:%2f)cli/0[.]1[.]0-alpha[.]1',u.path) is not None
     if host=='api.github.com':
         if _GHPATH.fullmatch(u.path) is None: raise ReleaseGateError('URL not allowed')
         if u.query:
@@ -92,10 +92,10 @@ def _url_kind(url,for_json):
                 raise ReleaseGateError('URL not allowed')
         return host
     if u.query: raise ReleaseGateError('URL not allowed')
-    if host=='pypi.org' and u.path=='/pypi/taskalong/0.1.0a1/json': return host
+    if host=='pypi.org' and u.path=='/pypi/code-sensei/0.1.0a1/json': return host
     if host=='registry.npmjs.org':
         if _meta: return host
-        if u.path=='/@taskalong/cli/-/cli-0.1.0-alpha.1.tgz' and not for_json: return host
+        if u.path=='/@code-sensei/cli/-/cli-0.1.0-alpha.1.tgz' and not for_json: return host
     raise ReleaseGateError('URL not allowed')
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self,req,fp,code,msg,headers,newurl): return None
@@ -109,7 +109,7 @@ class HttpsClient:
         self._opener=opener if opener is not None else urllib.request.build_opener(_NoRedirect(),urllib.request.HTTPSHandler(context=ssl.create_default_context()))
     def _read(self,url,limit,for_json):
         host=_url_kind(url,for_json)
-        h={'User-Agent':'taskalong-release-remote/1','Accept':'application/json' if for_json else 'application/octet-stream'}
+        h={'User-Agent':'code-sensei-release-remote/1','Accept':'application/json' if for_json else 'application/octet-stream'}
         if host=='api.github.com':
             h['Accept']='application/vnd.github+json';h['X-GitHub-Api-Version']='2022-11-28'
             if self._token: h['Authorization']='Bearer '+self._token
@@ -280,7 +280,7 @@ def qualify_source(root,core_run_id,distribution_run_id,*,client):
     if {j['id'] for j in core['jobs']} & {j['id'] for j in dist['jobs']}: raise ReleaseGateError('job ids overlap across runs')
     s2=_snapshot(root)
     if canonical_bytes(s1)!=canonical_bytes(s2): raise ReleaseGateError('source changed during qualification')
-    r={'format':'taskalong-source-qualification/1','repository':_REPO,'source_sha':s1['source_sha'],'source_tree':s1['source_tree'],'versions':s1['versions'],'core':core,'distribution':dist,'evidence_provenance':'remote_github_readback','publication_allowed':False,'tag_creation_allowed':False}
+    r={'format':'code-sensei-source-qualification/1','repository':_REPO,'source_sha':s1['source_sha'],'source_tree':s1['source_tree'],'versions':s1['versions'],'core':core,'distribution':dist,'evidence_provenance':'remote_github_readback','publication_allowed':False,'tag_creation_allowed':False}
     r['digest']=hashlib.sha256(canonical_bytes(r)).hexdigest()
     return _loads(canonical_bytes(r))
 __all__=['ReleaseGateError','ReleaseNotFound','canonical_bytes','read_json','HttpsClient','git_read','fetch_run','qualify_source']

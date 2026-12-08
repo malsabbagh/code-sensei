@@ -307,7 +307,7 @@ No available tool, schema, healthy process or synthetic/Linux canary alone prove
 that tuple. Unknown token/cost limits or remote effects remain unsupported.
 Attaching an unrelated version output cannot authenticate a review invocation.
 The actual native App approval stage is separate from local CLI output and
-TaskAlong's attributed engineering assessment.
+Code Sensei's attributed engineering assessment.
 
 The first real trial must agree a bounded genuine bug and expected behavior,
 show RED before/GREEN after, retain a completed-worker interruption/recovery

@@ -1,6 +1,6 @@
 # Provenance
 
-This is an original TaskAlong implementation snapshot prepared for owner review.
+This is an original Code Sensei implementation snapshot prepared for owner review.
 No source implementation from earlier unrelated projects or vendor SDKs is
 included. Interface research is documented where relevant; it is not a source
 adaptation or license grant. Synthetic fixtures contain generated tasks and

@@ -10,9 +10,9 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from taskalong.errors import TaskAlongError
-from taskalong.store import Store, identifier, _private
-from taskalong.validation import digest, seal, validate
+from code_sensei.errors import CodeSenseiError
+from code_sensei.store import Store, identifier, _private
+from code_sensei.validation import digest, seal, validate
 from test_contracts import example_spec
 
 
@@ -34,10 +34,10 @@ class StoreFixture(unittest.TestCase):
 
 
 class StoreTests(StoreFixture):
-    def test_new_store_has_explicit_taskalong_application_marker(self):
+    def test_new_store_has_explicit_code_sensei_application_marker(self):
         row = self.store.db.execute("SELECT value FROM metadata WHERE key='application'").fetchone()
         self.assertIsNotNone(row)
-        self.assertEqual(row[0], "taskalong")
+        self.assertEqual(row[0], "code-sensei")
 
     def test_foreign_or_untagged_store_is_rejected_without_database_mutation(self):
         for label, application in (("untagged", None), ("foreign", "synthetic.other")):
@@ -50,7 +50,7 @@ class StoreTests(StoreFixture):
                     expected = dict(store.db.execute("SELECT key,value FROM metadata"))
                 database = state / "state.sqlite3"
                 before = database.read_bytes()
-                with self.assertRaises(TaskAlongError) as failure:
+                with self.assertRaises(CodeSenseiError) as failure:
                     with Store(state):
                         pass
                 self.assertEqual(failure.exception.code, "unsupported_store_application")
@@ -60,10 +60,10 @@ class StoreTests(StoreFixture):
                     self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 1)
 
     def test_sensitive_submission_is_rejected_before_persistence(self):
-        from taskalong.workflow import Workflow
+        from code_sensei.workflow import Workflow
         credential = "ghp_" + "x" * 30
         for change in ({"goal": credential}, {"extensions": {"org:metadata": {"api_key": "synthetic credential"}}}):
-            with self.subTest(field=next(iter(change))), self.assertRaises(TaskAlongError) as failure:
+            with self.subTest(field=next(iter(change))), self.assertRaises(CodeSenseiError) as failure:
                 Workflow(self.store).submit(self.spec | change, operation_key="never-retain-sensitive")
             self.assertEqual(failure.exception.code, "sensitive_input")
         stored = "".join(row[0] for row in self.store.db.execute("SELECT document FROM task_specs"))
@@ -89,8 +89,8 @@ class StoreTests(StoreFixture):
         def failure(run, db):
             run["state"] = "ready"
             self.store._event(db, run, "run.ready")
-            raise TaskAlongError("synthetic_failure", "Expected transactional failure.", exit_code=1)
-        with self.assertRaises(TaskAlongError):
+            raise CodeSenseiError("synthetic_failure", "Expected transactional failure.", exit_code=1)
+        with self.assertRaises(CodeSenseiError):
             self.store.mutate(self.run["run_id"], "failing", "one", 1, {}, failure)
         self.assertEqual(self.store.run(self.run["run_id"]), self.run)
         self.assertEqual(len(self.store.events(self.run["run_id"])), 1)
@@ -104,28 +104,28 @@ class StoreTests(StoreFixture):
         self.assertEqual(path.stat().st_mode & 0o777, 0o600)
         self.assertEqual(self.store.get_blob(receipt["sha256"]), b"private synthetic result")
         path.write_bytes(b"tampered")
-        with self.assertRaises(TaskAlongError) as failure:
+        with self.assertRaises(CodeSenseiError) as failure:
             self.store.get_blob(receipt["sha256"])
         self.assertEqual(failure.exception.code, "blob_integrity")
         path.unlink()
-        with self.assertRaises(TaskAlongError) as failure:
+        with self.assertRaises(CodeSenseiError) as failure:
             self.store.get_blob(receipt["sha256"])
         self.assertEqual(failure.exception.code, "blob_missing")
         (self.root / "outside").write_bytes(b"not an artifact")
         path.symlink_to(self.root / "outside")
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             self.store.get_blob(receipt["sha256"])
         self.assertEqual((self.root / "outside").read_bytes(), b"not an artifact")
 
     def test_insecure_existing_control_path_is_preserved_and_rejected(self):
         insecure = self.root / "insecure"
         insecure.mkdir(mode=0o755)
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             Store(insecure)
         self.assertEqual(insecure.stat().st_mode & 0o777, 0o755)
         linked = self.root / "linked"
         linked.symlink_to(self.state, target_is_directory=True)
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             Store(linked)
         self.assertTrue(linked.is_symlink())
         self.assertEqual(self.store.run(self.run["run_id"]), self.run)
@@ -146,7 +146,7 @@ class StoreTests(StoreFixture):
                 _private(path, directory=False, optional_ephemeral=True)
                 self.assertEqual(metadata.call_count, 1, "Private-path validation must use one inode snapshot")
             with patch.object(Path, "lstat", autospec=True, side_effect=observed):
-                with self.assertRaises(TaskAlongError) as blocked:
+                with self.assertRaises(CodeSenseiError) as blocked:
                     _private(path, directory=False)
                 self.assertEqual(blocked.exception.code, "unsafe_state_path")
         finally:
@@ -196,7 +196,7 @@ class StoreTests(StoreFixture):
         directory.mkdir(mode=0o700)
         for path, expected_code in ((linked, "unsafe_state_path"), (symlink, "unsafe_state_path"),
                                     (insecure, "unsafe_state_permissions"), (directory, "unsafe_state_path")):
-            with self.subTest(path=path.name), self.assertRaises(TaskAlongError) as rejected:
+            with self.subTest(path=path.name), self.assertRaises(CodeSenseiError) as rejected:
                 _private(path, directory=False, optional_ephemeral=True)
             self.assertEqual(rejected.exception.code, expected_code)
         self.assertEqual(target.read_bytes(), b"original synthetic target")
@@ -216,7 +216,7 @@ class StoreTests(StoreFixture):
             store.db.execute("PRAGMA user_version=27")
         db = other / "state.sqlite3"
         before = hashlib.sha256(db.read_bytes()).hexdigest()
-        with self.assertRaises(TaskAlongError) as failure:
+        with self.assertRaises(CodeSenseiError) as failure:
             Store(other)
         self.assertEqual(failure.exception.code, "unsupported_store_version")
         self.assertEqual(hashlib.sha256(db.read_bytes()).hexdigest(), before)
@@ -230,7 +230,7 @@ class StoreTests(StoreFixture):
             store.db.execute("UPDATE metadata SET value='27' WHERE key='format_version'")
         db = other / "state.sqlite3"
         before = hashlib.sha256(db.read_bytes()).hexdigest()
-        with self.assertRaises(TaskAlongError) as failure:
+        with self.assertRaises(CodeSenseiError) as failure:
             Store(other)
         self.assertEqual(failure.exception.exit_code, 70)
         self.assertEqual(hashlib.sha256(db.read_bytes()).hexdigest(), before)
@@ -239,7 +239,7 @@ class StoreTests(StoreFixture):
         other = self.root / "missing-metadata"
         with Store(other) as store:
             store.db.execute("DELETE FROM metadata WHERE key='store_uuid'")
-        with self.assertRaises(TaskAlongError) as failure:
+        with self.assertRaises(CodeSenseiError) as failure:
             Store(other)
         self.assertEqual(failure.exception.exit_code, 70)
         connection = sqlite3.connect(other / "state.sqlite3")
@@ -264,7 +264,7 @@ class StoreTests(StoreFixture):
         self.assertEqual([e["seq"] for e in self.store.events(self.run["run_id"], after_seq=1, limit=1)], [2])
         self.assertEqual(self.store.events(self.run["run_id"], after_seq=3), [])
         for cursor, limit in ((True, 5), (-1, 5), (0, 1001), (0, False)):
-            with self.assertRaises(TaskAlongError):
+            with self.assertRaises(CodeSenseiError):
                 self.store.events(self.run["run_id"], cursor, limit)
 
     def test_backup_api_includes_committed_wal_state_and_remains_private(self):
@@ -275,7 +275,7 @@ class StoreTests(StoreFixture):
         self.assertEqual(connection.execute("SELECT state FROM runs WHERE run_id=?", (self.run["run_id"],)).fetchone()[0], "ready")
         self.assertEqual(connection.execute("SELECT count(*) FROM events").fetchone()[0], 2)
         connection.close()
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             self.store.backup(backup)
 
     def test_run_and_event_public_documents_match_versioned_schema(self):

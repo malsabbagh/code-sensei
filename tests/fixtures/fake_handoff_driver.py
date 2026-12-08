@@ -34,8 +34,8 @@ def main():
     mode = settings["mode"]
     assert packet["qualification"] == "synthetic"
     assert packet["schema_version"] == ("1.0" if codex else "2.3")
-    ordered = packet["extensions"]["taskalong:ordered_step"]
-    handoff = packet["extensions"]["taskalong:handoff"]
+    ordered = packet["extensions"]["code-sensei:ordered_step"]
+    handoff = packet["extensions"]["code-sensei:handoff"]
     selectors = [item for item in ordered["inputs"] if "from_step_id" in item]
     assert len(handoff["staged_inputs"]) == len(selectors)
     staged = []

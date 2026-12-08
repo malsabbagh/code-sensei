@@ -1,4 +1,4 @@
-"""CLI-only observation helpers. No taskalong imports or private store writes."""
+"""CLI-only observation helpers. No code-sensei imports or private store writes."""
 from __future__ import annotations
 import hashlib
 import json
@@ -38,7 +38,7 @@ class CLIProbe:
         self.commands = []
 
     def call(self, *args, ok=True, timeout=20):
-        argv = [self.python, "-m", "taskalong", "--state-dir", str(self.state), *map(str, args), "--json"]
+        argv = [self.python, "-m", "code_sensei", "--state-dir", str(self.state), *map(str, args), "--json"]
         result = subprocess.run(argv, cwd=self.cwd, env=self.env,
                                 capture_output=True, timeout=timeout)
         record = {"argv": argv, "returncode": result.returncode,
@@ -96,7 +96,7 @@ class CLIProbe:
         return path
 
     def identity(self):
-        result = subprocess.run([self.python, "-c", "import json,sys,taskalong; print(json.dumps({'python':sys.version,'module':taskalong.__file__}))"],
+        result = subprocess.run([self.python, "-c", "import json,sys,code_sensei; print(json.dumps({'python':sys.version,'module':code_sensei.__file__}))"],
             cwd=self.cwd, env=self.env, capture_output=True, text=True, timeout=10, check=True)
         return json.loads(result.stdout)
 
@@ -104,7 +104,7 @@ class CLIProbe:
         """Trusted disposable-store maintenance precondition, not CLI evidence."""
         program = """import sys
 from pathlib import Path
-from taskalong.store import Store
+from code_sensei.store import Store
 state, root, target = Path(sys.argv[1]), Path(sys.argv[2]), int(sys.argv[3])
 with Store(state):
     pass

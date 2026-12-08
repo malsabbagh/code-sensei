@@ -11,15 +11,15 @@ import time
 import unittest
 from unittest.mock import patch
 
-from taskalong.errors import TaskAlongError
-from taskalong.store import Store, encode, identifier
+from code_sensei.errors import CodeSenseiError
+from code_sensei.store import Store, encode, identifier
 from helpers import ServiceFixture, git
 
 
 class CancelResumeTests(ServiceFixture, unittest.TestCase):
     def _closed_gate_verifier_cleanup_failure(self, stage, *, interrupted=False, receipt_missing=False):
-        from taskalong import process as boundary
-        from taskalong.validation import seal
+        from code_sensei import process as boundary
+        from code_sensei.validation import seal
         target = self.root / "verifier-target-entered"
         config = self.root / "closed-gate-review.yml"
         config.write_text("schema: 1\n")
@@ -66,8 +66,8 @@ class CancelResumeTests(ServiceFixture, unittest.TestCase):
                     # a successful process result or final workflow state.
                     exc.process_result = None
                 raise
-        selected = ("taskalong.integrations.reviewsensei.run_bounded" if stage == "review"
-                    else "taskalong.process.run_bounded")
+        selected = ("code_sensei.integrations.reviewsensei.run_bounded" if stage == "review"
+                    else "code_sensei.process.run_bounded")
         failure = None
         with patch(selected, side_effect=failed_boundary):
             deadline = time.monotonic() + 5
@@ -76,7 +76,7 @@ class CancelResumeTests(ServiceFixture, unittest.TestCase):
                     self.service.verify(run["run_id"], operation_key="verify-closed-gate",
                                         expected_revision=stopped["revision"])
                     break
-                except TaskAlongError as exc:
+                except CodeSenseiError as exc:
                     if exc.code == "operation_in_progress" and time.monotonic() < deadline:
                         time.sleep(.025)
                         continue
@@ -112,11 +112,11 @@ class CancelResumeTests(ServiceFixture, unittest.TestCase):
                              ("verification_interrupted", 130, "uncertain"))
             self.assertEqual(failure.recovery, [{"action": "inspect_and_reconcile"}])
         for method in (self.service.verify, self.service.reconcile):
-            with self.assertRaises(TaskAlongError) as blocked:
+            with self.assertRaises(CodeSenseiError) as blocked:
                 method(run["run_id"], operation_key="refuse-" + method.__name__,
                        expected_revision=current["revision"])
             self.assertEqual(blocked.exception.effect_outcome, "uncertain")
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             self.service.retire_workspace(run["run_id"], operation_key="refuse-retirement",
                                           expected_revision=current["revision"])
         self.assertEqual(len(self.invocations()), 1)
@@ -146,7 +146,7 @@ class CancelResumeTests(ServiceFixture, unittest.TestCase):
         while True:
             try:
                 return self.service.retire_workspace(run["run_id"], operation_key=key, expected_revision=run["revision"])
-            except TaskAlongError as exc:
+            except CodeSenseiError as exc:
                 # Retry only a proven no-effect guard conflict during the
                 # completed supervisor's final return, never uncertainty.
                 if exc.code not in {"supervisor_owned", "operation_in_progress"} or time.monotonic() >= deadline:
@@ -159,15 +159,15 @@ class CancelResumeTests(ServiceFixture, unittest.TestCase):
         old_head = git(old_path, "rev-parse", "HEAD")
         old_bytes = (old_path / "arithmetic.py").read_bytes()
         old_events = self.service.events(cancelled["run_id"])
-        marker = self.repo / ".git" / "taskalong" / "workspaces" / (cancelled["workspace_id"] + ".json")
+        marker = self.repo / ".git" / "code-sensei" / "workspaces" / (cancelled["workspace_id"] + ".json")
         old_marker = marker.read_bytes()
         next_run, _ = self.submit(key="next-task")
-        with self.assertRaises(TaskAlongError) as occupied:
+        with self.assertRaises(CodeSenseiError) as occupied:
             self.start(next_run, key="before-retirement")
         self.assertEqual(occupied.exception.code, "workspace_occupied")
         retired = self.retire_when_quiescent(cancelled)
         self.assertEqual(retired["state"], "cancelled")
-        self.assertTrue(retired["extensions"]["taskalong:workspace_retirement"]["preserved"])
+        self.assertTrue(retired["extensions"]["code-sensei:workspace_retirement"]["preserved"])
         self.assertEqual(retired["evidence_ids"], cancelled["evidence_ids"])
         self.assertEqual(self.service.events(cancelled["run_id"])[:-1], old_events)
         self.assertEqual(self.service.events(cancelled["run_id"])[-1]["type"], "workspace.retired")
@@ -179,24 +179,24 @@ class CancelResumeTests(ServiceFixture, unittest.TestCase):
         self.assertNotEqual(next_finished["workspace_id"], cancelled["workspace_id"])
         self.assertEqual((old_path / "arithmetic.py").read_bytes(), old_bytes)
         self.assertEqual(git(old_path, "rev-parse", "HEAD"), old_head)
-        self.assertEqual(git(self.repo, "rev-parse", "taskalong/" + cancelled["run_id"]), old_head)
+        self.assertEqual(git(self.repo, "rev-parse", "code-sensei/" + cancelled["run_id"]), old_head)
         self.assertEqual(marker.read_bytes(), old_marker)
         self.assertEqual(self.service.retire_workspace(cancelled["run_id"], operation_key="retire", expected_revision=0), retired)
         with Store(self.state) as private:
             self.assertEqual(private.retired_lease(retired)["workspace"]["path"], str(old_path))
-            with self.assertRaises(TaskAlongError) as old_lease:
+            with self.assertRaises(CodeSenseiError) as old_lease:
                 private.lease(retired)
             self.assertEqual(old_lease.exception.code, "lease_retired")
-            with self.assertRaises(TaskAlongError):
+            with self.assertRaises(CodeSenseiError):
                 private.require_fence(retired, retired["lease_generation"])
         for method, kwargs in ((self.service.resume, {"mode": "restart"}), (self.service.verify, {}), (self.service.publish, {"intent_digest": "f" * 64})):
-            with self.subTest(method=method.__name__), self.assertRaises(TaskAlongError):
+            with self.subTest(method=method.__name__), self.assertRaises(CodeSenseiError):
                 method(retired["run_id"], operation_key="retired-" + method.__name__, expected_revision=retired["revision"], **kwargs)
         self.assertEqual(len(self.invocations()), 2)
 
     def test_cli_retirement_result_is_versioned_idempotent_and_preserves_workspace(self):
         cancelled = self.cancelled_run()
-        command = [sys.executable, "-m", "taskalong", "--state-dir", str(self.state), "retire-workspace", cancelled["run_id"],
+        command = [sys.executable, "-m", "code_sensei", "--state-dir", str(self.state), "retire-workspace", cancelled["run_id"],
                    "--expected-revision", str(cancelled["revision"]), "--key", "cli-retire", "--json"]
         deadline = time.monotonic() + 5
         while True:
@@ -216,15 +216,15 @@ class CancelResumeTests(ServiceFixture, unittest.TestCase):
         run, _ = self.submit()
         self.start(run)
         running = self.wait(run["run_id"], states=("running",))
-        with self.assertRaises(TaskAlongError) as active:
+        with self.assertRaises(CodeSenseiError) as active:
             self.service.retire_workspace(run["run_id"], operation_key="retire-running", expected_revision=running["revision"])
         self.assertEqual(active.exception.code, "retirement_not_terminal")
         pending = self.service.cancel(run["run_id"], operation_key="cancel-pending", expected_revision=running["revision"])
-        with self.assertRaises(TaskAlongError) as request:
+        with self.assertRaises(CodeSenseiError) as request:
             self.service.retire_workspace(run["run_id"], operation_key="retire-pending", expected_revision=pending["revision"])
         self.assertIn(request.exception.code, {"retirement_not_terminal", "revision_conflict"})
         cancelled = self.wait(run["run_id"], states=("cancelled",))
-        self.assertNotIn("taskalong:workspace_retirement", cancelled["extensions"])
+        self.assertNotIn("code-sensei:workspace_retirement", cancelled["extensions"])
 
     def test_retirement_never_invents_missing_cessation_or_ignores_unknown_effects(self):
         cancelled = self.cancelled_run()
@@ -235,7 +235,7 @@ class CancelResumeTests(ServiceFixture, unittest.TestCase):
             original = private.detail("attempts", attempt_id)
             with private.transaction() as db:
                 db.execute("UPDATE attempts SET document=? WHERE attempt_id=?", (encode({**original, "termination_confirmed": False}), attempt_id))
-        with self.assertRaises(TaskAlongError) as missing:
+        with self.assertRaises(CodeSenseiError) as missing:
             self.retire_when_quiescent(cancelled, "missing-proof")
         self.assertEqual(missing.exception.code, "retirement_cessation_unconfirmed")
         self.assertEqual(missing.exception.effect_outcome, "uncertain")
@@ -244,7 +244,7 @@ class CancelResumeTests(ServiceFixture, unittest.TestCase):
                 db.execute("UPDATE attempts SET document=? WHERE attempt_id=?", (encode(original), attempt_id))
                 effect = {"effect_id": identifier(), "run_id": cancelled["run_id"], "operation_key": "unknown-fixture-effect", "kind": "fixture.unknown", "request_digest": "a" * 64, "phase": "unknown", "request": {}, "response": None}
                 db.execute("INSERT INTO effects VALUES (?,?,?,?,?,?,?)", (effect["effect_id"], cancelled["run_id"], effect["operation_key"], effect["kind"], effect["request_digest"], effect["phase"], encode(effect)))
-        with self.assertRaises(TaskAlongError) as uncertain:
+        with self.assertRaises(CodeSenseiError) as uncertain:
             self.retire_when_quiescent(cancelled, "pending-proof")
         self.assertEqual(uncertain.exception.code, "retirement_effects_pending")
         self.assertEqual(self.service.inspect(cancelled["run_id"]), cancelled)
@@ -274,14 +274,14 @@ class CancelResumeTests(ServiceFixture, unittest.TestCase):
         # a different immutable task identity and an entirely fresh workspace.
         next_spec = self.spec()
         next_spec["review"] = dict(spec["review"])
-        from taskalong.validation import seal
+        from code_sensei.validation import seal
         next_run, _ = self.submit(seal("task-spec", next_spec), key="after-accepted")
         self.start(next_run, key="new-start-after-accepted")
         finished = self.wait(next_run["run_id"])
         self.assertEqual(finished["state"], "accepted")
         self.assertGreater(finished["lease_generation"], retired["lease_generation"])
         self.assertNotEqual(finished["workspace_id"], retired["workspace_id"])
-        with self.assertRaises(TaskAlongError) as revoked:
+        with self.assertRaises(CodeSenseiError) as revoked:
             self.service.verify(retired["run_id"], operation_key="retired-reverify", expected_revision=retired["revision"])
         self.assertEqual(revoked.exception.code, "lease_retired")
 
@@ -312,9 +312,9 @@ class CancelResumeTests(ServiceFixture, unittest.TestCase):
         def uncertain_review(*args, **kwargs):
             current = self.service.inspect(run["run_id"])
             self.service.cancel(run["run_id"], operation_key="cancel-review", expected_revision=current["revision"])
-            raise TaskAlongError("review_process_unreconciled", "Synthetic missing cessation receipt.", exit_code=5, effect_outcome="uncertain")
+            raise CodeSenseiError("review_process_unreconciled", "Synthetic missing cessation receipt.", exit_code=5, effect_outcome="uncertain")
 
-        with patch("taskalong.integrations.reviewsensei.ReviewSenseiAdapter.review", uncertain_review):
+        with patch("code_sensei.integrations.reviewsensei.ReviewSenseiAdapter.review", uncertain_review):
             observed = self.service.verify(run["run_id"], operation_key="verify-uncertain", expected_revision=stopped["revision"])
         self.assertEqual(observed["state"], "blocked")
         self.assertTrue(observed["pending_effect_ids"])
@@ -325,7 +325,7 @@ class CancelResumeTests(ServiceFixture, unittest.TestCase):
             effect = self.service._store.detail("effects", effect_id)
             self.assertEqual(effect["kind"], "verifier.capture")
             self.assertEqual(effect["phase"], "unknown")
-        with self.assertRaises(TaskAlongError) as caught:
+        with self.assertRaises(CodeSenseiError) as caught:
             self.service.reconcile(run["run_id"], operation_key="reconcile-unknown", expected_revision=observed["revision"])
         self.assertEqual(caught.exception.effect_outcome, "uncertain")
 
@@ -340,7 +340,7 @@ class CancelResumeTests(ServiceFixture, unittest.TestCase):
         self.assertEqual(repeated["revision"], requested["revision"])
         finished = self.wait(run["run_id"], states=("cancelled",))
         self.assertIsNone(finished["active_attempt_id"])
-        with self.assertRaises(TaskAlongError) as caught:
+        with self.assertRaises(CodeSenseiError) as caught:
             self.service.resume(run["run_id"], mode="restart", operation_key="terminal-restart", expected_revision=finished["revision"])
         self.assertEqual(caught.exception.exit_code, 3)
         self.assertEqual(len(self.invocations()), 1)
@@ -383,7 +383,7 @@ class CancelResumeTests(ServiceFixture, unittest.TestCase):
         self.service.resume(run["run_id"], mode="restart", operation_key="second-attempt", expected_revision=failed["revision"])
         exhausted = self.wait(run["run_id"])
         self.assertEqual(exhausted["budget_consumed"]["attempts"], 2)
-        with self.assertRaises(TaskAlongError) as caught:
+        with self.assertRaises(CodeSenseiError) as caught:
             self.service.resume(run["run_id"], mode="restart", operation_key="third-attempt", expected_revision=exhausted["revision"])
         self.assertEqual(caught.exception.code, "budget_exhausted")
         self.assertEqual(len(self.invocations()), 2)

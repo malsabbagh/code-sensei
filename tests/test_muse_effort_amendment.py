@@ -8,9 +8,9 @@ import subprocess
 import unittest
 from unittest.mock import patch
 
-from taskalong import muse_effort_amendment as amendment, supervised_pilot as pilot
-from taskalong.errors import TaskAlongError
-from taskalong.validation import canonical_bytes, digest
+from code_sensei import muse_effort_amendment as amendment, supervised_pilot as pilot
+from code_sensei.errors import CodeSenseiError
+from code_sensei.validation import canonical_bytes, digest
 
 
 def originals(model="muse-wonder-full-1.0", request_model=None):
@@ -32,7 +32,7 @@ def originals(model="muse-wonder-full-1.0", request_model=None):
 
 class MuseEffortAmendmentTests(unittest.TestCase):
     def invalid(self, config, manifest, effort="high"):
-        with self.assertRaises(TaskAlongError) as caught:
+        with self.assertRaises(CodeSenseiError) as caught:
             amendment.derive(config, manifest, effort)
         self.assertEqual(caught.exception.code, "provider_successor_effort_amendment_invalid")
         self.assertEqual(caught.exception.exit_code, 3)

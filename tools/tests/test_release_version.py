@@ -10,12 +10,12 @@ def _ver(v):
   return '__version__=' + repr(v)
 
 class ReleaseVersionTests(unittest.TestCase):
-  def make(self, root, v='0.1.0a1', init=None, npm='0.1.0-alpha.1', name='@taskalong/cli', toml=None, pkg=None):
+  def make(self, root, v='0.1.0a1', init=None, npm='0.1.0-alpha.1', name='@code-sensei/cli', toml=None, pkg=None):
     r = Path(root)
     files = {
-      'pyproject.toml': toml if toml is not None else 'project={name="taskalong",version="' + v + '"}',
-      'src/taskalong/__init__.py': _ver(v) if init is None else init,
-      'packages/npm/cli/package.json': pkg if pkg is not None else json.dumps({'name': name, 'version': npm, 'taskalong': {'pythonVersion': v}}),
+      'pyproject.toml': toml if toml is not None else 'project={name="code-sensei",version="' + v + '"}',
+      'src/code_sensei/__init__.py': _ver(v) if init is None else init,
+      'packages/npm/cli/package.json': pkg if pkg is not None else json.dumps({'name': name, 'version': npm, 'codeSensei': {'pythonVersion': v}}),
     }
     for rel, text in files.items():
       p = r / rel
@@ -44,8 +44,8 @@ class ReleaseVersionTests(unittest.TestCase):
 
   def test_bad_trees(self):
     bad = [
-      {'v': '1.2'}, {'init': _ver('0.1.0a2')}, {'npm': '0.1.0a1'}, {'name': 'taskalong'},
-      {'pkg': '{"name":"@taskalong/cli","version":"0.1.0-alpha.1","version":"9.9.9"}'},
+      {'v': '1.2'}, {'init': _ver('0.1.0a2')}, {'npm': '0.1.0a1'}, {'name': 'code-sensei'},
+      {'pkg': '{"name":"@code-sensei/cli","version":"0.1.0-alpha.1","version":"9.9.9"}'},
       {'init': _ver('0.1.0a1') + ';' + _ver('0.1.0a1')}, {'init': '__version__=get_version()'},
       {'init': '__version__=('}, {'toml': 'project={'}, {'toml': 'project={}'}, {'pkg': '{'},
     ]
@@ -59,7 +59,7 @@ class ReleaseVersionTests(unittest.TestCase):
 
   def test_missing_and_oversized(self):
     big = 1024 * 1024
-    cases = [('pyproject.toml', b' #' + b'x' * big), ('src/taskalong/__init__.py', b' #' + b'x' * big), ('packages/npm/cli/package.json', b' ' * (big + 1))]
+    cases = [('pyproject.toml', b' #' + b'x' * big), ('src/code_sensei/__init__.py', b' #' + b'x' * big), ('packages/npm/cli/package.json', b' ' * (big + 1))]
     with tempfile.TemporaryDirectory() as d:
       r = self.make(d)
       def bad():
@@ -79,17 +79,17 @@ class ReleaseVersionTests(unittest.TestCase):
       self.assertFalse(sentinel.exists())
 
   def test_regressions(self):
-    h = '{"name":"@taskalong/cli","version":"0.1.0-alpha.1","taskalong":{"pythonVersion":"0.1.0a1"},"x":'
+    h = '{"name":"@code-sensei/cli","version":"0.1.0-alpha.1","codeSensei":{"pythonVersion":"0.1.0a1"},"x":'
     ts = ('NaN', 'Infinity', '-Infinity')
     bad = [h + t + '}' for t in ts] + [h + '{"y":[' + t + ']}}' for t in ts]
-    b = {'name': '@taskalong/cli', 'version': '0.1.0-alpha.1', 'taskalong': {'pythonVersion': '0.1.0a1'}}
-    bad += [json.dumps(dict(b, taskalong=m)) for m in (None, 1, 'x', [], {}, {'pythonVersion': '0.1.0a2'}, {'pythonVersion': 1})]
-    p = dict(b); del p['taskalong']; bad.append(json.dumps(p))
+    b = {'name': '@code-sensei/cli', 'version': '0.1.0-alpha.1', 'codeSensei': {'pythonVersion': '0.1.0a1'}}
+    bad += [json.dumps(dict(b, codeSensei=m)) for m in (None, 1, 'x', [], {}, {'pythonVersion': '0.1.0a2'}, {'pythonVersion': 1})]
+    p = dict(b); del p['codeSensei']; bad.append(json.dumps(p))
     with tempfile.TemporaryDirectory() as d:
       for pkg in bad:
         with self.subTest(pkg=pkg), self.assertRaises(ValueError):
           rv.check_tree(self.make(d, pkg=pkg), 'v0.1.0a1')
-      deeps = [{'toml': 'project={name="taskalong",version="0.1.0a1"}\nx=' + '[' * 2000 + ']' * 2000}, {'pkg': h + '[' * 2000 + ']' * 2000 + '}'}, {'init': _ver('0.1.0a1') + '\nx=' + '(' * 2000 + '1' + ')' * 2000}]
+      deeps = [{'toml': 'project={name="code-sensei",version="0.1.0a1"}\nx=' + '[' * 2000 + ']' * 2000}, {'pkg': h + '[' * 2000 + ']' * 2000 + '}'}, {'init': _ver('0.1.0a1') + '\nx=' + '(' * 2000 + '1' + ')' * 2000}]
       for kw in deeps:
         with self.subTest(kw=list(kw)):
           try:

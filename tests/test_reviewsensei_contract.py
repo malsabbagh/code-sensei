@@ -12,9 +12,9 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from taskalong.errors import TaskAlongError
-from taskalong.process import ProcessBoundaryError, run_bounded as actual_run_bounded
-from taskalong.integrations.reviewsensei import ReviewSenseiAdapter, diff_inventory, validate_review_documents
+from code_sensei.errors import CodeSenseiError
+from code_sensei.process import ProcessBoundaryError, run_bounded as actual_run_bounded
+from code_sensei.integrations.reviewsensei import ReviewSenseiAdapter, diff_inventory, validate_review_documents
 
 DIFF = (b"diff --git a/answer.py b/answer.py\nindex 1111111..2222222 100644\n--- a/answer.py\n+++ b/answer.py\n"
         b"@@ -1 +1 @@\n-answer = 1\n+answer = 2\n")
@@ -64,7 +64,7 @@ class DiffInventoryTests(unittest.TestCase):
     def test_unsupported_or_ambiguous_changes_fail_closed(self):
         for value in (b"", DIFF.replace(b"b/answer.py", b"b/../escape"), DIFF + DIFF,
                       DIFF.replace(b"@@ -1 +1 @@", b"@@ invalid"), DIFF + b"GIT binary patch\n"):
-            with self.subTest(value=value[:40]), self.assertRaises(TaskAlongError):
+            with self.subTest(value=value[:40]), self.assertRaises(CodeSenseiError):
                 diff_inventory(value)
 
 
@@ -135,7 +135,7 @@ class ReviewProcessOutcomeTests(unittest.TestCase):
         for stage in self.STAGES:
             with self.subTest(stage=stage):
                 root, adapter, invoke = self.invocation("escaped-" + stage, detached_stage=stage)
-                with self.assertRaises(TaskAlongError) as failure:
+                with self.assertRaises(CodeSenseiError) as failure:
                     invoke()
                 self.assertEqual(failure.exception.effect_outcome, "uncertain")
                 self.assertEqual(failure.exception.exit_code, 5)
@@ -156,8 +156,8 @@ class ReviewProcessOutcomeTests(unittest.TestCase):
                         fields.pop("termination_confirmed")
                         return SimpleNamespace(**fields)
                     return process
-                with patch("taskalong.integrations.reviewsensei.run_bounded", side_effect=boundary):
-                    with self.assertRaises(TaskAlongError) as failure:
+                with patch("code_sensei.integrations.reviewsensei.run_bounded", side_effect=boundary):
+                    with self.assertRaises(CodeSenseiError) as failure:
                         invoke()
                 self.assertEqual(failure.exception.effect_outcome, "uncertain")
                 self.assertEqual(failure.exception.exit_code, 5)
@@ -173,8 +173,8 @@ class ReviewProcessOutcomeTests(unittest.TestCase):
                             raise ProcessBoundaryError("synthetic unavailable gate", code="runtime_lifecycle_unsupported", effect_outcome="not_sent")
                         kwargs["on_spawn"] = fail_gate
                     return actual_run_bounded(argv, **kwargs)
-                with patch("taskalong.integrations.reviewsensei.run_bounded", side_effect=boundary):
-                    with self.assertRaises(TaskAlongError) as failure:
+                with patch("code_sensei.integrations.reviewsensei.run_bounded", side_effect=boundary):
+                    with self.assertRaises(CodeSenseiError) as failure:
                         invoke()
                 self.assertEqual(failure.exception.effect_outcome, "not_sent")
                 self.assertEqual(failure.exception.exit_code, 3)
@@ -191,8 +191,8 @@ class ReviewProcessOutcomeTests(unittest.TestCase):
                             raise ProcessBoundaryError("synthetic lost receipt", effect_outcome="uncertain")
                         kwargs["on_stdout_line"] = lose_receipt
                     return actual_run_bounded(argv, **kwargs)
-                with patch("taskalong.integrations.reviewsensei.run_bounded", side_effect=boundary):
-                    with self.assertRaises(TaskAlongError) as failure:
+                with patch("code_sensei.integrations.reviewsensei.run_bounded", side_effect=boundary):
+                    with self.assertRaises(CodeSenseiError) as failure:
                         invoke()
                 self.assertEqual(failure.exception.effect_outcome, "uncertain")
                 self.assertEqual(failure.exception.exit_code, 5)
@@ -200,7 +200,7 @@ class ReviewProcessOutcomeTests(unittest.TestCase):
                 self.assert_stopped_before_later_stages(root, stage)
 
     def test_unconfirmed_closed_gate_cleanup_stays_uncertain_in_every_stage(self):
-        from taskalong import process as boundary
+        from code_sensei import process as boundary
         tracker_type = boundary._LinuxTracker if sys.platform == "linux" else boundary._DescendantTracker
         real_close = tracker_type.close
         for stage in self.STAGES:
@@ -222,8 +222,8 @@ class ReviewProcessOutcomeTests(unittest.TestCase):
                     except ProcessBoundaryError as exc:
                         observed.append(exc)
                         raise
-                with patch("taskalong.integrations.reviewsensei.run_bounded", side_effect=owned_boundary):
-                    with self.assertRaises(TaskAlongError) as failure:
+                with patch("code_sensei.integrations.reviewsensei.run_bounded", side_effect=owned_boundary):
+                    with self.assertRaises(CodeSenseiError) as failure:
                         invoke()
                 self.assertEqual(len(observed), 1)
                 self.assertEqual(observed[0].effect_outcome, "not_sent")
@@ -239,8 +239,8 @@ class ReviewProcessOutcomeTests(unittest.TestCase):
         root, adapter, invoke = self.invocation("heartbeat", slow_stage="schemas")
         def lost_control():
             if (root / "schemas.dispatched").exists():
-                raise TaskAlongError("revision_conflict", "Synthetic changed control-plane revision.", exit_code=4)
-        with self.assertRaises(TaskAlongError) as failure:
+                raise CodeSenseiError("revision_conflict", "Synthetic changed control-plane revision.", exit_code=4)
+        with self.assertRaises(CodeSenseiError) as failure:
             invoke(heartbeat=lost_control)
         self.assertEqual(failure.exception.effect_outcome, "uncertain")
         self.assertEqual(failure.exception.exit_code, 5)
@@ -252,7 +252,7 @@ class ReviewProcessOutcomeTests(unittest.TestCase):
         source = Path(adapter.executable)
         source.write_text(source.read_text().replace("review-sensei 0.8.8", "review-sensei 99.0.0"))
         adapter = ReviewSenseiAdapter(source, python_executable=adapter.python_executable)
-        with self.assertRaises(TaskAlongError) as failure:
+        with self.assertRaises(CodeSenseiError) as failure:
             adapter.review(DIFF, self.subject, config_path=root / "config.yml", qualification="synthetic",
                            invocation_dir=root / "output", expected_config_digest=hashlib.sha256((root / "config.yml").read_bytes()).hexdigest(),
                            fixture_response=root / "fixture.json")
@@ -265,8 +265,8 @@ class ReviewProcessOutcomeTests(unittest.TestCase):
 class ReleasedReviewTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.python = os.environ.get("TASKALONG_REVIEW_PYTHON", sys.executable)
-        cls.executable = os.environ.get("TASKALONG_REVIEW_EXECUTABLE")
+        cls.python = os.environ.get("CODE_SENSEI_REVIEW_PYTHON", sys.executable)
+        cls.executable = os.environ.get("CODE_SENSEI_REVIEW_EXECUTABLE")
         if not cls.executable:
             try:
                 if importlib.metadata.version("review-sensei") == "0.8.8":
@@ -305,18 +305,18 @@ class ReleasedReviewTests(unittest.TestCase):
 
     def test_existing_output_directory_and_changed_config_block(self):
         (self.root / "stale").mkdir()
-        with self.assertRaises(TaskAlongError) as exc:
+        with self.assertRaises(CodeSenseiError) as exc:
             self.review("stale")
         self.assertEqual(exc.exception.code, "review_stale_output")
         self.assertEqual(exc.exception.effect_outcome, "not_sent")
         self.config.write_text("schema: 1\n# changed\n")
-        with self.assertRaises(TaskAlongError) as exc:
+        with self.assertRaises(CodeSenseiError) as exc:
             self.review()
         self.assertEqual(exc.exception.code, "review_config_changed")
         self.assertEqual(exc.exception.effect_outcome, "not_sent")
 
     def test_aggregate_output_budget_blocks_before_fixture_dispatch(self):
-        with self.assertRaises(TaskAlongError) as exc:
+        with self.assertRaises(CodeSenseiError) as exc:
             self.review(max_output_bytes=10)
         self.assertEqual(exc.exception.code,"review_output_budget_exhausted")
         self.assertEqual(exc.exception.effect_outcome,"known")
@@ -328,13 +328,13 @@ class ReleasedReviewTests(unittest.TestCase):
             fake.write_text(f"#!{sys.executable}\nimport sys\nif '--version' in sys.argv: print('review-sensei {version}')\n")
             fake.chmod(0o700)
             adapter=ReviewSenseiAdapter(fake,python_executable=self.python)
-            with self.subTest(version=version),self.assertRaises(TaskAlongError) as exc:
+            with self.subTest(version=version),self.assertRaises(CodeSenseiError) as exc:
                 adapter.review(DIFF,self.subject,config_path=self.config,qualification="synthetic",
                                invocation_dir=self.root / version,expected_config_digest=self.config_digest,fixture_response=self.fixture)
             self.assertEqual(exc.exception.code,expected)
 
     def test_fixture_never_enters_production(self):
-        with self.assertRaises(TaskAlongError) as exc:
+        with self.assertRaises(CodeSenseiError) as exc:
             self.adapter.review(DIFF, self.subject, config_path=self.config, qualification="production",
                                 invocation_dir=self.root / "live", expected_config_digest=self.config_digest,
                                 fixture_response=self.fixture)
@@ -343,7 +343,7 @@ class ReleasedReviewTests(unittest.TestCase):
 
     def test_real_nonzero_review_with_blocking_finding(self):
         self.fixture.write_text('{"summary":"Required fix.","comments":[{"path":"answer.py","line":1,"body":"[P1] Synthetic required fix.","blocking":true}]}')
-        with self.assertRaises(TaskAlongError) as failure:
+        with self.assertRaises(CodeSenseiError) as failure:
             self.review()
         self.assertEqual(failure.exception.effect_outcome, "known")
         self.assertEqual(failure.exception.exit_code, 3)
@@ -366,11 +366,11 @@ class ReleasedReviewTests(unittest.TestCase):
         for label, mutate in mutations:
             result, outcome = copy.deepcopy(receipt.result), copy.deepcopy(receipt.outcome)
             mutate(result, outcome)
-            with self.subTest(label=label), self.assertRaises(TaskAlongError):
+            with self.subTest(label=label), self.assertRaises(CodeSenseiError):
                 validate_review_documents(result, outcome, schemas=schemas, diff=DIFF, subject=self.subject,
                                           exit_code=0, qualification="synthetic", expected_provider="fixture")
         for code in (1, 2, 130, None):
-            with self.subTest(exit=code), self.assertRaises(TaskAlongError):
+            with self.subTest(exit=code), self.assertRaises(CodeSenseiError):
                 validate_review_documents(receipt.result, receipt.outcome, schemas=schemas, diff=DIFF,
                                           subject=self.subject, exit_code=code,
                                           qualification="synthetic", expected_provider="fixture")

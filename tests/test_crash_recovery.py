@@ -11,13 +11,13 @@ import subprocess
 import sys
 import unittest
 
-from taskalong.errors import TaskAlongError
-from taskalong.store import Store
+from code_sensei.errors import CodeSenseiError
+from code_sensei.store import Store
 from test_store import StoreFixture
 
 _TRANSACTION_CHILD = r'''
 import os, signal, sys
-from taskalong.store import Store, encode
+from code_sensei.store import Store, encode
 root, run_id, barrier_fd, position = sys.argv[1:]
 barrier_fd = int(barrier_fd)
 with Store(root) as store:
@@ -40,7 +40,7 @@ with Store(root) as store:
 
 _BLOB_CHILD = r'''
 import os, signal, sys
-from taskalong.store import Store
+from code_sensei.store import Store
 root, barrier_fd, position = sys.argv[1:]
 barrier_fd = int(barrier_fd)
 with Store(root) as store:
@@ -120,7 +120,7 @@ class CrashRecoveryTests(StoreFixture):
         with Store(self.state) as reopened:
             self.assertTrue((reopened.blob_root / sha).is_file())
             self.assertEqual(reopened.db.execute("SELECT count(*) FROM blobs WHERE sha256=?", (sha,)).fetchone()[0], 0)
-            with self.assertRaises(TaskAlongError):
+            with self.assertRaises(CodeSenseiError):
                 reopened.get_blob(sha)
             self.assertEqual(reopened.run(self.run["run_id"]), self.run)
 

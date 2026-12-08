@@ -10,9 +10,9 @@ import subprocess
 import sys
 from importlib import resources
 from unittest.mock import patch
-from taskalong.errors import TaskAlongError
+from code_sensei.errors import CodeSenseiError
 
-from taskalong.validation import canonical_bytes, digest, schema_names, seal_versioned
+from code_sensei.validation import canonical_bytes, digest, schema_names, seal_versioned
 from test_contracts import example_spec
 from helpers import ServiceFixture
 
@@ -43,9 +43,9 @@ class BindingFixture(ServiceFixture):
 
     def setUp(self):
         super().setUp()
-        from taskalong.api import RunService
-        from taskalong.store import Store
-        from taskalong.validation import digest, seal
+        from code_sensei.api import RunService
+        from code_sensei.store import Store
+        from code_sensei.validation import digest, seal
         self.service.close()
         with Store.maintenance(self.state) as store:
             store.upgrade(operation_key="m3", backup_dir=self.root/"backup2", restore_dir=self.root/"restore2")
@@ -94,18 +94,18 @@ class ExecutionAdmissionTests(BindingFixture, unittest.TestCase):
         self.service.configure_execution(**self.configuration)
         self.assertEqual(self.service.submit(self.task, operation_key="submit"), run)
         changed = seal_versioned("task-spec", self.task | {"execution":{"binding_digest":"f"*64}}, version="2.2")
-        with self.assertRaises(TaskAlongError) as failure:
+        with self.assertRaises(CodeSenseiError) as failure:
             self.service.submit(changed, operation_key="submit")
         self.assertEqual(failure.exception.code, "operation_key_conflict")
         self.assert_no_attempt(run)
 
     def test_cancel_between_initial_check_and_executor_prepare_is_confirmed(self):
-        from taskalong.workflow import drive_run
-        from taskalong.workspace import WorkspaceManager
+        from code_sensei.workflow import drive_run
+        from code_sensei.workspace import WorkspaceManager
         run = self.configure_and_submit()
         original_launch = self.service._workflow._launch_supervisor
         def capture_supervisor(*arguments):
-            with patch("taskalong.workflow.subprocess.Popen") as launch:
+            with patch("code_sensei.workflow.subprocess.Popen") as launch:
                 launch.return_value.wait.return_value = 0
                 original_launch(*arguments)
                 self.assertEqual(launch.call_count, 1)
@@ -141,7 +141,7 @@ class ExecutionAdmissionTests(BindingFixture, unittest.TestCase):
         self.assertFalse((self.root/"workspaces"/run["run_id"]).exists())
 
     def test_unregistered_binding_cannot_submit_from_portable_claims(self):
-        with self.assertRaises(TaskAlongError) as failure:
+        with self.assertRaises(CodeSenseiError) as failure:
             self.service.submit(self.task, operation_key="portable-claim")
         self.assertEqual(failure.exception.code, "execution_binding_unregistered")
         self.assertEqual(self.service._store.db.execute("SELECT count(*) FROM runs").fetchone()[0], 0)
@@ -151,7 +151,7 @@ class ExecutionAdmissionTests(BindingFixture, unittest.TestCase):
         run = self.configure_and_submit()
         self.trust["revoked_approval_digests"] = [self.trust["approvals"][0]["digest"]]
         self.service.configure_execution(**self.configuration)
-        with self.assertRaises(TaskAlongError) as failure:
+        with self.assertRaises(CodeSenseiError) as failure:
             self.start(run)
         self.assertEqual(failure.exception.code, "qualification_unsatisfied")
         self.assert_no_attempt(run)
@@ -163,7 +163,7 @@ class ExecutionAdmissionTests(BindingFixture, unittest.TestCase):
         before = self.service._store.detail("attempts", prepared["active_attempt_id"])["admission"]
         self.trust["revoked_receipt_digests"] = [self.receipt["digest"]]
         self.service.configure_execution(**self.configuration)
-        from taskalong.workflow import drive_run
+        from code_sensei.workflow import drive_run
         drive_run(self.state, run["run_id"], prepared["active_attempt_id"])
         current = self.service.inspect(run["run_id"])
         attempt = self.service._store.detail("attempts", prepared["active_attempt_id"])
@@ -177,8 +177,8 @@ class ExecutionAdmissionTests(BindingFixture, unittest.TestCase):
         run = self.configure_and_submit()
         with patch.object(self.service._workflow, "_launch_supervisor"):
             prepared = self.start(run)
-        from taskalong.workflow import drive_run
-        with patch("taskalong.store.now", return_value="2028-01-01T00:00:00Z"):
+        from code_sensei.workflow import drive_run
+        with patch("code_sensei.store.now", return_value="2028-01-01T00:00:00Z"):
             drive_run(self.state, run["run_id"], prepared["active_attempt_id"])
         current = self.service.inspect(run["run_id"])
         self.assertEqual(current["blockers"][0]["code"], "authority_missing")
@@ -190,7 +190,7 @@ class ExecutionAdmissionTests(BindingFixture, unittest.TestCase):
         self.binding["native_resume"]["compatibility_digest"] = digest(self.binding)
         self.refresh_binding()
         self.service.configure_execution(**self.configuration)
-        with self.assertRaises(TaskAlongError) as failure:
+        with self.assertRaises(CodeSenseiError) as failure:
             self.service.submit(self.task, operation_key="requires-resume")
         self.assertEqual(failure.exception.code, "qualification_unsatisfied")
         self.assertEqual(self.invocations(), [])
@@ -199,7 +199,7 @@ class ExecutionAdmissionTests(BindingFixture, unittest.TestCase):
         for field in ("max_cost_micro_usd", "max_tokens"):
             self.binding["budget"][field] = 1
             self.refresh_binding()
-            with self.subTest(field=field), self.assertRaises(TaskAlongError) as failure:
+            with self.subTest(field=field), self.assertRaises(CodeSenseiError) as failure:
                 self.service.configure_execution(**self.configuration)
             self.assertEqual(failure.exception.code, "hard_budget_unsupported")
             self.binding["budget"][field] = None
@@ -209,17 +209,17 @@ class ExecutionAdmissionTests(BindingFixture, unittest.TestCase):
         self.instructions = seal_versioned("instruction-bundle", self.instructions | {"texts":["Additional instruction that v1 cannot enforce."]}, version="2.2")
         self.binding["instruction_bundle_digest"] = self.instructions["digest"]
         self.refresh_binding()
-        with self.assertRaises(TaskAlongError) as failure:
+        with self.assertRaises(CodeSenseiError) as failure:
             self.service.configure_execution(**self.configuration)
         self.assertEqual(failure.exception.code, "execution_projection_unsupported")
         self.configuration["policies"] = []
-        with self.assertRaises(TaskAlongError) as failure:
+        with self.assertRaises(CodeSenseiError) as failure:
             self.service.configure_execution(**self.configuration)
         self.assertEqual(failure.exception.code, "policy_unresolved")
         self.assertEqual(self.invocations(), [])
 
     def test_unrepresentable_legacy_profile_policy_is_not_silently_projected(self):
-        from taskalong.validation import seal
+        from code_sensei.validation import seal
         self.profile = seal("runtime-profile", self.profile | {
             "profile_id":"unrepresentable-fixture", "permission_policy":{"unknown_enforcement":True},
             "permission_policy_digest":digest({"unknown_enforcement":True})})
@@ -231,7 +231,7 @@ class ExecutionAdmissionTests(BindingFixture, unittest.TestCase):
             "permission_policy_digest":self.profile["permission_policy_digest"]}, version="2.2")
         self.binding.update(instruction_bundle_digest=self.instructions["digest"], worker_sandbox_digest=self.worker_sandbox["digest"])
         self.refresh_binding()
-        with self.assertRaises(TaskAlongError) as failure:
+        with self.assertRaises(CodeSenseiError) as failure:
             self.service.configure_execution(**self.configuration)
         self.assertEqual(failure.exception.code, "execution_projection_unsupported")
         self.assertEqual(self.invocations(), [])
@@ -239,14 +239,14 @@ class ExecutionAdmissionTests(BindingFixture, unittest.TestCase):
     def test_changed_executable_blocks_before_intent(self):
         run = self.configure_and_submit()
         self.executable.write_text(self.executable.read_text()+"\n# changed selected executable\n")
-        with self.assertRaises(TaskAlongError) as failure:
+        with self.assertRaises(CodeSenseiError) as failure:
             self.start(run)
         self.assertEqual(failure.exception.code, "runtime_changed")
         self.assert_no_attempt(run)
 
     def test_readonly_views_do_not_prepare_reconcile_or_issue_authority(self):
         run = self.configure_and_submit()
-        from taskalong.maintenance import database_state
+        from code_sensei.maintenance import database_state
         before = database_state(self.service._store.db)
         with patch.object(self.service._workflow, "_launch_supervisor") as launch, patch.object(self.service._workflow, "reconcile") as reconcile:
             view = self.service.result(run["run_id"])
@@ -262,11 +262,11 @@ class ExecutionAdmissionTests(BindingFixture, unittest.TestCase):
         reconcile.assert_not_called()
 
     def test_cli_exposes_offline_capability_assessment_without_dispatch(self):
-        from taskalong.maintenance import database_state
+        from code_sensei.maintenance import database_state
 
         run = self.configure_and_submit()
         before = database_state(self.service._store.db)
-        command = [sys.executable, "-m", "taskalong", "--state-dir", str(self.state),
+        command = [sys.executable, "-m", "code_sensei", "--state-dir", str(self.state),
                    "capabilities", run["run_id"], "--json"]
 
         for mode, supported in (("start", True), ("native_resume", False)):
@@ -288,8 +288,8 @@ class ExecutionAdmissionTests(BindingFixture, unittest.TestCase):
         self.assertEqual(self.invocations(), [])
 
     def test_revocation_at_owned_gate_never_executes_target(self):
-        from taskalong.executors.codex_cli import CodexCLI
-        from taskalong.workflow import drive_run
+        from code_sensei.executors.codex_cli import CodexCLI
+        from code_sensei.workflow import drive_run
         run = self.configure_and_submit()
         with patch.object(self.service._workflow, "_launch_supervisor"):
             prepared = self.start(run)
@@ -314,7 +314,7 @@ class ExecutionAdmissionTests(BindingFixture, unittest.TestCase):
             first = self.start(run)
             replay = self.start(run)
             self.assertEqual(first, replay)
-            with self.assertRaises(TaskAlongError) as failure:
+            with self.assertRaises(CodeSenseiError) as failure:
                 self.service.start(run["run_id"], operation_key="start", expected_revision=run["revision"], authority_id="changed")
             self.assertEqual(failure.exception.code, "operation_key_conflict")
             self.assertEqual(launch.call_count, 1)
@@ -325,7 +325,7 @@ class ExecutionAdmissionTests(BindingFixture, unittest.TestCase):
 
     def test_full_independent_acceptance_keeps_verifier_binding_distinct(self):
         import shutil
-        from taskalong.validation import load_json
+        from code_sensei.validation import load_json
         reviewer = shutil.which("review-sensei") or str(Path(sys.executable).parent / "review-sensei")
         config = Path(__file__).parent/"fixtures/reviewsensei/approved.yml"
         selected = self.service.configure_review(config, fixture_response=Path(__file__).parent/"fixtures/reviewsensei/clean.json", executable=reviewer)
@@ -360,7 +360,7 @@ class ExecutionAdmissionTests(BindingFixture, unittest.TestCase):
         mapping = attempt["packet_projection"]
         self.assertEqual(mapping["canonical_packet_digest"], attempt["canonical_packet"]["digest"])
         self.assertEqual(mapping["wire_packet_digest"], attempt["packet"]["digest"])
-        self.assertEqual(attempt["packet"]["extensions"]["taskalong:canonical_packet_digest"], attempt["canonical_packet"]["digest"])
+        self.assertEqual(attempt["packet"]["extensions"]["code-sensei:canonical_packet_digest"], attempt["canonical_packet"]["digest"])
         self.assertEqual(attempt["canonical_packet"]["spec_digest"], self.task["digest"])
         self.assertEqual(attempt["canonical_packet"]["admission_digest"], attempt["dispatch_admission"]["digest"])
         self.assertEqual(stopped["budget_consumed"]["attempts"], 1)
@@ -393,7 +393,7 @@ class ExecutionAdmissionTests(BindingFixture, unittest.TestCase):
 
 class ExecutionDocumentTests(unittest.TestCase):
     def test_policy_documents_are_closed_frozen_and_exactly_resolved(self):
-        from taskalong.execution import InstructionBundle, ToolPolicy, SandboxPolicy, PolicyResolver
+        from code_sensei.execution import InstructionBundle, ToolPolicy, SandboxPolicy, PolicyResolver
         instruction = InstructionBundle.from_dict(seal_versioned("instruction-bundle", {
             "texts": [], "ambient_context": "deny", "protective_policy_digest": "c" * 64}, version="2.2"))
         tools = ToolPolicy.from_dict(seal_versioned("tool-policy", {
@@ -407,14 +407,14 @@ class ExecutionDocumentTests(unittest.TestCase):
         exposed["allowed_tools"].append("network")
         self.assertEqual(resolver.resolve(tools.digest, ToolPolicy).to_dict()["allowed_tools"], ["fixture.edit"])
         for key, kind in (("e" * 64, InstructionBundle), (instruction.digest, ToolPolicy)):
-            with self.assertRaises(TaskAlongError) as failure:
+            with self.assertRaises(CodeSenseiError) as failure:
                 resolver.resolve(key, kind)
             self.assertEqual(failure.exception.code, "policy_unresolved")
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             seal_versioned("tool-policy", tools.to_dict() | {"discovery": "automatic"}, version="2.2")
 
     def test_explicit_reader_preserves_v1_bytes_and_adds_separate_v2_family(self):
-        from taskalong.execution import TaskSpecV2, read_task_spec
+        from code_sensei.execution import TaskSpecV2, read_task_spec
         legacy = example_spec()
         self.assertEqual(read_task_spec(legacy).to_bytes(), canonical_bytes(legacy))
         current = dict(legacy, schema_version="2.2", execution={"binding_digest": "b" * 64})
@@ -427,7 +427,7 @@ class ExecutionDocumentTests(unittest.TestCase):
 
 class ExecutionStoreTests(unittest.TestCase):
     def test_format3_is_explicit_backed_up_and_excludes_predecessor(self):
-        from taskalong.store import Store
+        from code_sensei.store import Store
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             state = root / "state"
@@ -442,12 +442,12 @@ class ExecutionStoreTests(unittest.TestCase):
                 self.assertEqual(receipt["to_version"], 3)
                 self.assertEqual(store.upgrade(**request), receipt)
                 self.assertEqual(store.run(original["run_id"]), original)
-            module_spec = importlib.util.spec_from_file_location("taskalong._legacy_store_v2", Path(__file__).parent/"fixtures/legacy_store_v2.py")
-            self.assertEqual(hashlib.sha256(Path(module_spec.origin).read_bytes()).hexdigest(), "35f28559442890427999f5e40fc0dba137d40e0d98319c6140ab610edb7ea9f6")
+            module_spec = importlib.util.spec_from_file_location("code_sensei._legacy_store_v2", Path(__file__).parent/"fixtures/legacy_store_v2.py")
+            self.assertEqual(hashlib.sha256(Path(module_spec.origin).read_bytes()).hexdigest(), "81c0860c0080646fe834b56fe64e215c4c306061b14af09f015c96d119aaf3a3")
             predecessor = importlib.util.module_from_spec(module_spec)
             module_spec.loader.exec_module(predecessor)
             before = (state/"state.sqlite3").read_bytes()
-            with self.assertRaises(TaskAlongError) as failure:
+            with self.assertRaises(CodeSenseiError) as failure:
                 predecessor.Store(state)
             self.assertEqual(failure.exception.code, "unsupported_store_version")
             self.assertEqual((state/"state.sqlite3").read_bytes(), before)

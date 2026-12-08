@@ -5,10 +5,10 @@ import importlib.util
 import tempfile
 import unittest
 
-from taskalong.errors import TaskAlongError
-from taskalong.executors.config import AntigravityDriverConfig
-from taskalong.store import Store
-from taskalong.validation import seal_versioned
+from code_sensei.errors import CodeSenseiError
+from code_sensei.executors.config import AntigravityDriverConfig
+from code_sensei.store import Store
+from code_sensei.validation import seal_versioned
 from test_contracts import example_profile, example_spec
 from test_antigravity_protocol import example_agy_config
 
@@ -26,7 +26,7 @@ class AntigravityStoreFenceTests(unittest.TestCase):
             with Store(root / "state"):
                 pass
             with Store.maintenance(root / "state") as store:
-                with self.assertRaises(TaskAlongError) as order:
+                with self.assertRaises(CodeSenseiError) as order:
                     store.upgrade(operation_key="skip-agy-fence", backup_dir=root / "backup-7",
                                   restore_dir=root / "restore-7", target_version=7)
                 self.assertEqual(order.exception.code, "store_migration_order")
@@ -40,7 +40,7 @@ class AntigravityStoreFenceTests(unittest.TestCase):
                 sentinel = restored / "foreign.txt"
                 sentinel.write_bytes(b"existing restore destination")
                 sentinel.chmod(0o600)
-                with self.assertRaises(TaskAlongError) as destination:
+                with self.assertRaises(CodeSenseiError) as destination:
                     store.upgrade(operation_key="existing-restore", backup_dir=root / "backup-7",
                                   restore_dir=restored, target_version=7)
                 self.assertEqual(destination.exception.code, "restore_integrity")
@@ -64,10 +64,10 @@ class AntigravityStoreFenceTests(unittest.TestCase):
                         upgrade_through(store, root, version)
                 with Store(root / "state") as store:
                     operations = [tuple(row) for row in store.db.execute("SELECT * FROM operations")]
-                    with self.assertRaises(TaskAlongError) as task_failure:
+                    with self.assertRaises(CodeSenseiError) as task_failure:
                         store.create_run(task, "unfenced-agy-task")
                     self.assertEqual(task_failure.exception.code, "store_upgrade_required")
-                    with self.assertRaises(TaskAlongError) as history_failure:
+                    with self.assertRaises(CodeSenseiError) as history_failure:
                         store.record_document(config, operation_key="unfenced-agy-config")
                     self.assertEqual(history_failure.exception.code, "store_upgrade_required")
                     self.assertEqual(store.db.execute("SELECT count(*) FROM runs").fetchone()[0], 0)
@@ -76,7 +76,7 @@ class AntigravityStoreFenceTests(unittest.TestCase):
                     self.assertEqual(store.format_version, version)
 
     def test_backed_up_format7_preserves_history_and_exact_format6_client_refuses(self):
-        from taskalong.contracts import RuntimeProfile
+        from code_sensei.contracts import RuntimeProfile
         config = AntigravityDriverConfig.from_dict(seal_versioned("driver-config", example_agy_config(), version="2.6"))
         legacy = RuntimeProfile.from_dict(example_profile())
         task = seal_versioned("task-spec", example_spec() | {"task_id": "agy-task", "schema_version": "2.6", "execution": {
@@ -109,13 +109,13 @@ class AntigravityStoreFenceTests(unittest.TestCase):
                 self.assertEqual(store.run(original["run_id"]), original)
                 self.assertEqual(store.get_blob(blob["sha256"]), b"retained synthetic fixture bytes")
             fixture = Path(__file__).parent / "fixtures/legacy_store_v6.py"
-            self.assertEqual(hashlib.sha256(fixture.read_bytes()).hexdigest(), "83003f2e4571f7bc7126e62251621fcdf8208c617184e6cdf11a875d7dec4b7c")
-            spec = importlib.util.spec_from_file_location("taskalong._legacy_store_v6", fixture)
+            self.assertEqual(hashlib.sha256(fixture.read_bytes()).hexdigest(), "76e5500655e809b51fad4a52fd490d66597507bbfe323e3f59645141d36782c6")
+            spec = importlib.util.spec_from_file_location("code_sensei._legacy_store_v6", fixture)
             predecessor = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(predecessor)
             before = (state / "state.sqlite3").read_bytes()
             auxiliary = {p.name: p.read_bytes() for p in state.glob("state.sqlite3-*")}
-            with self.assertRaises(TaskAlongError) as old:
+            with self.assertRaises(CodeSenseiError) as old:
                 predecessor.Store(state)
             self.assertEqual(old.exception.code, "unsupported_store_version")
             self.assertEqual((state / "state.sqlite3").read_bytes(), before)

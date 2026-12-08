@@ -12,11 +12,11 @@ import tempfile
 import unittest
 from unittest.mock import patch, Mock
 
-from taskalong.api import RunService
-from taskalong.errors import TaskAlongError
-from taskalong import local_provider_runtime as owner
-from taskalong.process import ProcessReceipt, ProcessResult, ProcessBoundaryError
-from taskalong.validation import canonical_bytes, digest
+from code_sensei.api import RunService
+from code_sensei.errors import CodeSenseiError
+from code_sensei import local_provider_runtime as owner
+from code_sensei.process import ProcessReceipt, ProcessResult, ProcessBoundaryError
+from code_sensei.validation import canonical_bytes, digest
 from test_local_provider_adapters import configuration, wire
 
 
@@ -120,7 +120,7 @@ class ProviderOwnerTests(unittest.TestCase):
         with patch.object(owner,"_process",side_effect=self.process):
             original = self.service.run_provider("codex",request=self.request())
         self.service.configure_provider("codex",self.route_configuration("existing-ollama-proxy"))
-        with patch.object(owner,"_process") as native,self.assertRaises(TaskAlongError) as caught:
+        with patch.object(owner,"_process") as native,self.assertRaises(CodeSenseiError) as caught:
             self.service.run_provider("codex",request=self.request())
         self.assertEqual(caught.exception.code,"provider_already_submitted")
         self.assertEqual(self.claims(),1)
@@ -147,11 +147,11 @@ class ProviderOwnerTests(unittest.TestCase):
         self.assertEqual(self.git("status", "--porcelain=v1"), "")
 
     def test_owned_workspace_failure_precedes_provider_claim_and_dispatch(self):
-        from taskalong import local_provider_workspace as owned
+        from code_sensei import local_provider_workspace as owned
         self.configure()
-        failure = TaskAlongError("provider_workspace_invalid", "Synthetic setup failure.", effect_outcome="not_sent")
+        failure = CodeSenseiError("provider_workspace_invalid", "Synthetic setup failure.", effect_outcome="not_sent")
         with patch.object(owned, "prepare_owned_workspace", side_effect=failure), \
-                patch.object(owner, "_process") as native, self.assertRaises(TaskAlongError) as caught:
+                patch.object(owner, "_process") as native, self.assertRaises(CodeSenseiError) as caught:
             self.service.run_provider("codex", request=self.request())
         self.assertEqual(caught.exception.effect_outcome, "not_sent")
         self.assertEqual(self.claims(), 0)
@@ -167,7 +167,7 @@ class ProviderOwnerTests(unittest.TestCase):
             callbacks["spawned"](ProcessReceipt("synthetic-invocation", 100, 100, 101, 1234567, self.sha))
             reached.append(True)
             self.fail("Native gate must remain closed")
-        with patch.object(owner, "_process", side_effect=process), self.assertRaises(TaskAlongError) as caught:
+        with patch.object(owner, "_process", side_effect=process), self.assertRaises(CodeSenseiError) as caught:
             self.service.run_provider("codex", request=self.request())
         self.assertEqual(caught.exception.effect_outcome, "uncertain")
         self.assertEqual(self.claims(), 1)
@@ -182,11 +182,11 @@ class ProviderOwnerTests(unittest.TestCase):
             for value in ("", "relative", "/synthetic/ambient-root"):
                 with self.subTest(version=version, value=value), patch.dict(os.environ, {"CODEX_HOME": value}), \
                         patch.object(owner, "_process") as native:
-                    with self.assertRaises(TaskAlongError) as caught:
+                    with self.assertRaises(CodeSenseiError) as caught:
                         self.service.run_provider("codex", request=self.request())
                     self.assertEqual((caught.exception.code, caught.exception.effect_outcome),
                                      ("provider_native_root_unsupported", "not_sent"))
-                    with self.assertRaises(TaskAlongError):
+                    with self.assertRaises(CodeSenseiError):
                         self.configure(**fields)
                     native.assert_not_called()
             self.assertEqual(self.claims(), 0)
@@ -194,7 +194,7 @@ class ProviderOwnerTests(unittest.TestCase):
 
     def test_profile_three_default_root_keeps_existing_owner_entry(self):
         self.configure(format="configured-provider-profile/3", native_roots={})
-        from taskalong.executors.codex_cli import CodexCLI
+        from code_sensei.executors.codex_cli import CodexCLI
         original = CodexCLI.run
         entries = []
         def counted(executor, *args, **kwargs):
@@ -234,7 +234,7 @@ class ProviderOwnerTests(unittest.TestCase):
         link = self.root / "link"
         link.symlink_to(target, target_is_directory=True)
         for root in (self.root / "missing", file, link, link / "child"):
-            with self.subTest(root=root), self.assertRaises(TaskAlongError) as caught:
+            with self.subTest(root=root), self.assertRaises(CodeSenseiError) as caught:
                 self.configure(format="configured-provider-profile/3", native_roots={"CODEX_HOME": str(root)})
             self.assertEqual(caught.exception.code, "provider_native_root_unavailable")
         self.assertIsNone(self.service._store.setting("provider:codex"))
@@ -251,13 +251,13 @@ class ProviderOwnerTests(unittest.TestCase):
         self.configure(**fields)
         self.assertEqual(self.service._store.setting("provider-native-roots:" + config["digest"]), old_pointer)
         root.rename(self.root / "retained-original")
-        with patch.object(owner, "_process") as native, self.assertRaises(TaskAlongError) as caught:
+        with patch.object(owner, "_process") as native, self.assertRaises(CodeSenseiError) as caught:
             self.service.run_provider("codex", request=self.request())
         self.assertEqual((caught.exception.code, caught.exception.effect_outcome), ("provider_native_root_unavailable", "not_sent"))
         native.assert_not_called()
         root.mkdir()
         with patch.object(owner, "_process") as native:
-            with self.assertRaises(TaskAlongError) as caught:
+            with self.assertRaises(CodeSenseiError) as caught:
                 self.service.run_provider("codex", request=self.request())
             self.assertEqual((caught.exception.code, caught.exception.effect_outcome), ("provider_native_root_changed", "not_sent"))
             native.assert_not_called()
@@ -282,7 +282,7 @@ class ProviderOwnerTests(unittest.TestCase):
             root.mkdir()
             return original(*args, **kwargs)
         with patch.object(owner, "verify_task", side_effect=verify), patch.object(owner, "_process") as native, \
-                self.assertRaises(TaskAlongError) as caught:
+                self.assertRaises(CodeSenseiError) as caught:
             self.service.run_provider("codex", request=self.request())
         self.assertEqual((caught.exception.code, caught.exception.effect_outcome), ("provider_native_root_changed", "not_sent"))
         self.assertEqual(self.claims(), 0)
@@ -299,7 +299,7 @@ class ProviderOwnerTests(unittest.TestCase):
             self.service.configure_provider("codex", owner._passive(config))
             callbacks["spawned"](ProcessReceipt("synthetic", 100, 100, 101, 1234567, self.sha))
             self.fail("target gate released")
-        with patch.object(owner, "_process", side_effect=process), self.assertRaises(TaskAlongError) as caught:
+        with patch.object(owner, "_process", side_effect=process), self.assertRaises(CodeSenseiError) as caught:
             self.service.run_provider("codex", request=self.request())
         self.assertEqual(caught.exception.code, "provider_native_root_changed")
         self.assertEqual(self.claims(), 1)
@@ -315,7 +315,7 @@ class ProviderOwnerTests(unittest.TestCase):
         root.rename(self.root / "retained-original")
         root.mkdir()
         self.configure(**fields)
-        with patch.object(owner, "_process") as native, self.assertRaises(TaskAlongError) as caught:
+        with patch.object(owner, "_process") as native, self.assertRaises(CodeSenseiError) as caught:
             self.service.run_provider("codex", request=self.request())
         self.assertEqual(caught.exception.code, "provider_already_submitted")
         native.assert_not_called()
@@ -336,7 +336,7 @@ class ProviderOwnerTests(unittest.TestCase):
         config.update(format="configured-provider-profile/3", native_roots={"CODEX_HOME": str(root)})
         config["limits"]["attempt_seconds"] = 1440
         self.service.configure_provider("codex", config)
-        with patch.object(owner, "_process") as native, self.assertRaises(TaskAlongError) as caught:
+        with patch.object(owner, "_process") as native, self.assertRaises(CodeSenseiError) as caught:
             self.service.run_provider("codex", request=self.request())
         self.assertEqual(caught.exception.code, "provider_already_submitted")
         native.assert_not_called()
@@ -443,7 +443,7 @@ class ProviderOwnerTests(unittest.TestCase):
         path.chmod(0o600)
         path.write_bytes(b"{}")
         path.chmod(0o400)
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             self.service.inspect(result["run_id"])
         self.assertEqual(self.claims(), 1)
 
@@ -452,7 +452,7 @@ class ProviderOwnerTests(unittest.TestCase):
         with patch.object(owner, "_process", side_effect=self.process):
             first = self.service.run_provider("codex", request=self.request())
         with patch.object(owner, "_process") as spawn:
-            with self.assertRaises(TaskAlongError) as caught:
+            with self.assertRaises(CodeSenseiError) as caught:
                 self.service.run_provider("codex", request=self.request(artifact_format="unified-diff/1"))
             self.assertEqual(caught.exception.code, "provider_already_submitted")
             spawn.assert_not_called()
@@ -462,7 +462,7 @@ class ProviderOwnerTests(unittest.TestCase):
         config["limits"]["attempt_seconds"]=1440
         self.service.configure_provider("codex",config)
         with patch.object(owner,"_process") as spawn:
-            with self.assertRaises(TaskAlongError) as caught:
+            with self.assertRaises(CodeSenseiError) as caught:
                 self.service.run_provider("codex",request=self.request())
             self.assertEqual(caught.exception.code,"provider_already_submitted")
             spawn.assert_not_called()
@@ -481,7 +481,7 @@ class ProviderOwnerTests(unittest.TestCase):
         self.configure()
         self.exe.write_bytes(b"changed")
         with patch.object(owner, "_process") as native:
-            with self.assertRaises(TaskAlongError):
+            with self.assertRaises(CodeSenseiError):
                 self.service.run_provider("codex", request=self.request())
             native.assert_not_called()
         self.assertEqual(self.service._store.db.execute("SELECT count(*) FROM settings WHERE name LIKE 'configured-provider-claim:%'").fetchone()[0], 0)
@@ -508,14 +508,14 @@ class ProviderOwnerTests(unittest.TestCase):
         self.assertTrue(result["process"]["process_stream_complete"])
         self.assertEqual(result["capture"]["streams"]["stderr"]["retained_bytes"], len(b"retained after parser rejection\n"))
         with patch.object(owner, "_process") as native:
-            with self.assertRaises(TaskAlongError):
+            with self.assertRaises(CodeSenseiError):
                 self.service.run_provider("codex", request=self.request())
             native.assert_not_called()
         self.assertEqual(len(self.calls), 1)
 
     def test_codex_run_is_only_entry_and_does_not_change_production_refusal(self):
         self.configure()
-        from taskalong.executors.codex_cli import CodexCLI
+        from code_sensei.executors.codex_cli import CodexCLI
         original = CodexCLI.run
         entries = []
         def counted(executor, *a, **kw):
@@ -525,7 +525,7 @@ class ProviderOwnerTests(unittest.TestCase):
             self.service.run_provider("codex", request=self.request())
         self.assertEqual(entries, ["codex"])
         config = self.service._store.setting("provider:codex")
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             CodexCLI(config).run({}, workspace="/wrong", output_dir="/wrong")
 
     def test_actual_stdlib_process_roundtrip_and_darwin_diagnostics_are_json(self):
@@ -593,7 +593,7 @@ class ProviderOwnerTests(unittest.TestCase):
             Path(prepared["result_file"]).write_bytes(b" " * (1048576 + 1))
             return process
         with patch.object(owner, "_process", side_effect=oversized):
-            with self.assertRaises(TaskAlongError):
+            with self.assertRaises(CodeSenseiError):
                 self.service.run_provider("codex", request=self.request())
         run_id = self.calls[0]["run_id"]
         result = self.service.inspect(run_id)
@@ -646,7 +646,7 @@ class ProviderOwnerTests(unittest.TestCase):
         self.assertEqual(result["remote_usage"], "unknown")
         self.assertEqual(self.service.inspect(result["run_id"])["process"], result["process"])
         with patch.object(owner, "_process") as dispatch:
-            with self.assertRaises(TaskAlongError) as caught:
+            with self.assertRaises(CodeSenseiError) as caught:
                 self.service.run_provider("codex", request=self.request())
             self.assertEqual(caught.exception.code, "provider_already_submitted")
             dispatch.assert_not_called()

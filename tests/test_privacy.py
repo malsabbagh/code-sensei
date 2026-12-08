@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from taskalong.process import minimal_environment, run_bounded
+from code_sensei.process import minimal_environment, run_bounded
 
 
 class PrivacyTests(unittest.TestCase):
@@ -29,9 +29,9 @@ class PrivacyTests(unittest.TestCase):
             self.assertNotIn(key, env)
 
     def test_package_directory_has_no_generated_control_state(self):
-        import taskalong
-        package = Path(taskalong.__file__).parent
-        for forbidden in ("state.sqlite", "taskalong.sqlite3", "auth.json", "runs", ".taskalong", "evidence"):
+        import code_sensei
+        package = Path(code_sensei.__file__).parent
+        for forbidden in ("state.sqlite", "code-sensei.sqlite3", "auth.json", "runs", ".code-sensei", "evidence"):
             self.assertFalse((package / forbidden).exists())
 
 

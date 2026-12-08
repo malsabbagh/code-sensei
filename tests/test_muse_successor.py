@@ -14,11 +14,11 @@ import unittest
 from unittest.mock import patch
 import uuid
 
-from taskalong.api import RunService
-from taskalong import muse_experimental as muse
-from taskalong import muse_successor as successor
-from taskalong.errors import TaskAlongError
-from taskalong.validation import canonical_bytes,digest,validate
+from code_sensei.api import RunService
+from code_sensei import muse_experimental as muse
+from code_sensei import muse_successor as successor
+from code_sensei.errors import CodeSenseiError
+from code_sensei.validation import canonical_bytes,digest,validate
 
 
 @unittest.skipUnless(os.name=='posix','Private local artifacts require POSIX')
@@ -132,13 +132,13 @@ class SuccessorTests(unittest.TestCase):
         self.assertEqual([x[1]['timeout_seconds'] for x in self.calls],[20,360,720])
         self.assertEqual(first['bundle_digest'],self.original['bundle_digest']);self.assertEqual(last['bundle_digest'],self.original['bundle_digest'])
         self.assertEqual(first['manual_successor']['history'][0]['remote_usage'],'unknown')
-        with self.assertRaises(TaskAlongError) as exc:self.plan(last)
+        with self.assertRaises(CodeSenseiError) as exc:self.plan(last)
         self.assertEqual(exc.exception.code,'provider_successor_limit');self.assertEqual(len(self.calls),3);self.assert_original()
 
     def test_successful_next_attempt_stops_the_ladder_and_does_not_apply(self):
         self.configure(360);self.mode='success';first=self.execute();self.assertEqual(first['state'],'proposal_ready')
         self.assertFalse(first['patch_applied']);self.configure(720)
-        with self.assertRaises(TaskAlongError):self.plan(first)
+        with self.assertRaises(CodeSenseiError):self.plan(first)
         self.assertEqual(len(self.calls),2);self.assert_original()
 
     def test_original_360_gets_only_one_explicit_720_with_same_max_scope(self):
@@ -159,27 +159,27 @@ class SuccessorTests(unittest.TestCase):
         self.assertEqual(last['manual_successor']['history'][0]['descendant_cessation'],'unknown')
         self.assertEqual([call[1]['timeout_seconds'] for call in self.calls[-2:]],[360,720])
         self.assertEqual(self.execute(key='direct-last',plan=proof),last)
-        with self.assertRaises(TaskAlongError):self.execute(key='another-last',plan=proof)
-        with self.assertRaises(TaskAlongError) as exc:self.plan(last)
+        with self.assertRaises(CodeSenseiError):self.execute(key='another-last',plan=proof)
+        with self.assertRaises(CodeSenseiError) as exc:self.plan(last)
         self.assertEqual(exc.exception.code,'provider_successor_limit')
         self.assertEqual(len(self.calls),before+1);self.assert_original()
 
     def test_other_long_original_deadlines_do_not_gain_a_successor(self):
         for seconds in (61,359,361,719,720):
             self.original_at(seconds);self.configure(720);before=len(self.calls)
-            with self.subTest(seconds=seconds),self.assertRaises(TaskAlongError) as exc:self.plan()
+            with self.subTest(seconds=seconds),self.assertRaises(CodeSenseiError) as exc:self.plan()
             self.assertEqual(exc.exception.code,'provider_successor_limit');self.assertEqual(len(self.calls),before)
             self.assertIsNone(self.service._store.setting('provider-successor:muse:'+self.original['run_id']))
             self.assert_original()
 
     def test_original_360_requires_exact_720_and_unchanged_context_and_limits(self):
         self.original_at(360);self.configure(360)
-        with self.assertRaises(TaskAlongError) as exc:self.plan()
+        with self.assertRaises(CodeSenseiError) as exc:self.plan()
         self.assertEqual(exc.exception.code,'provider_successor_deadline')
         for options in ({'context':'native-only'},{'model':'different-model'},{'reasoning_effort':'max'},
                         {'max_output_bytes':524288},{'max_proposal_bytes':8192}):
             self.configure(720,**options)
-            with self.subTest(options=options),self.assertRaises(TaskAlongError) as exc:self.plan()
+            with self.subTest(options=options),self.assertRaises(CodeSenseiError) as exc:self.plan()
             self.assertEqual(exc.exception.code,'provider_successor_configuration_mismatch')
         self.assertIsNone(self.service._store.setting('provider-successor:muse:'+self.original['run_id']))
         self.assertEqual(len(self.calls),2);self.assert_original()
@@ -190,14 +190,14 @@ class SuccessorTests(unittest.TestCase):
                         {'tracking_errors':['lost']},{'failure_code':'cleanup_failed'},
                         {'protocol_error':'partial'},{'output_limited':True},{'cancelled':True},{'timed_out':False}):
             changed=self.replace_record(original,process={**original['process'],**changes})
-            with self.subTest(changes=changes),self.assertRaises(TaskAlongError):self.plan(changed)
+            with self.subTest(changes=changes),self.assertRaises(CodeSenseiError):self.plan(changed)
         self.assertIsNone(self.service._store.setting('provider-successor:muse:'+original['run_id']))
         self.assertEqual(len(self.calls),2)
 
     def test_original_360_successful_720_stops_without_application(self):
         self.original_at(360);self.configure(720);self.mode='success';last=self.execute(key='success-last')
         self.assertEqual(last['state'],'proposal_ready');self.assertFalse(last['patch_applied'])
-        with self.assertRaises(TaskAlongError):self.plan(last)
+        with self.assertRaises(CodeSenseiError):self.plan(last)
         self.assertEqual(len(self.calls),3);self.assert_original()
 
     def test_original_360_restored_state_cannot_reopen_its_single_slot(self):
@@ -206,22 +206,22 @@ class SuccessorTests(unittest.TestCase):
             self.service._store.db.backup(snapshot._store.db)
             self.execute(key='one-long-slot')
             snapshot._store.db.backup(self.service._store.db)
-            with self.assertRaises(TaskAlongError):self.plan()
+            with self.assertRaises(CodeSenseiError):self.plan()
         self.assertEqual(len(self.calls),3);self.assert_original()
 
     def test_original_360_rejects_an_unexpected_second_slot_file(self):
         self.original_at(360);self.configure(720);self.execute(key='one-long-slot')
         anchor=successor._anchor(self.original)
         (anchor/'slot-2.json').write_bytes(b'{}');(anchor/'slot-2.json').chmod(0o400)
-        with self.assertRaises(TaskAlongError) as exc:self.plan()
+        with self.assertRaises(CodeSenseiError) as exc:self.plan()
         self.assertEqual(exc.exception.code,'provider_successor_history_changed')
         self.assertEqual(len(self.calls),3);self.assert_original()
 
     def test_repeated_same_key_only_observes_and_different_key_cannot_repeat_parent(self):
         self.configure(360);proof=self.plan();first=self.execute(plan=proof)
         self.assertEqual(self.execute(plan=proof),first);self.assertEqual(len(self.calls),2)
-        with self.assertRaises(TaskAlongError):self.execute(key='another',plan=proof)
-        with self.assertRaises(TaskAlongError):self.execute(plan=proof,output=self.root/'different')
+        with self.assertRaises(CodeSenseiError):self.execute(key='another',plan=proof)
+        with self.assertRaises(CodeSenseiError):self.execute(plan=proof,output=self.root/'different')
         self.assertEqual(len(self.calls),2);self.assert_original()
 
     def test_reserved_crash_is_observable_but_never_resumes_or_frees_slot(self):
@@ -230,24 +230,24 @@ class SuccessorTests(unittest.TestCase):
             with self.assertRaises(OSError):self.execute(plan=proof)
         result=self.execute(plan=proof);self.assertEqual(result['state'],'reserved_incomplete')
         self.assertEqual(self.service.result(result['run_id']),result);self.assertIsNone(result['controller_submissions'])
-        with self.assertRaises(TaskAlongError):self.execute(key='new-key',plan=proof)
+        with self.assertRaises(CodeSenseiError):self.execute(key='new-key',plan=proof)
         self.configure(720)
-        with self.assertRaises(TaskAlongError):self.plan(result)
+        with self.assertRaises(CodeSenseiError):self.plan(result)
         self.assertEqual(len(self.calls),1);self.assert_original()
 
     def test_denied_preflight_consumes_slot_and_blocks_final_without_meta_call(self):
         self.configure(360);proof=self.plan()
-        with patch.object(muse,'_preflight',side_effect=TaskAlongError('permission_denied','Synthetic denial.')):
-            with self.assertRaises(TaskAlongError):self.execute(plan=proof)
+        with patch.object(muse,'_preflight',side_effect=CodeSenseiError('permission_denied','Synthetic denial.')):
+            with self.assertRaises(CodeSenseiError):self.execute(plan=proof)
         result=self.execute(plan=proof);self.assertEqual(result['state'],'blocked');self.assertEqual(result['controller_submissions'],0)
         self.configure(720)
-        with self.assertRaises(TaskAlongError):self.plan(result)
+        with self.assertRaises(CodeSenseiError):self.plan(result)
         self.assertEqual(len(self.calls),1);self.assert_original()
 
     def test_final_refuses_every_original_ancestor_overlap_before_reservation(self):
         self.configure(360);first=self.execute();self.configure(720);proof=self.plan(first)
         for folder in (self.root/'original/new-final',Path(self.original['bundle'])/'new-final'):
-            with self.subTest(folder=folder),self.assertRaises(TaskAlongError) as exc:self.execute(first,key='bad-path',output=folder,plan=proof)
+            with self.subTest(folder=folder),self.assertRaises(CodeSenseiError) as exc:self.execute(first,key='bad-path',output=folder,plan=proof)
             self.assertEqual(exc.exception.code,'provider_successor_output_overlap');self.assertFalse(folder.exists())
         self.assertIsNone(self.service._store.setting('provider-successor:muse:'+first['run_id']));self.assert_original()
 
@@ -258,14 +258,14 @@ class SuccessorTests(unittest.TestCase):
                         {'tracking_errors':['lost']},{'failure_code':'cleanup_failed'},{'boundary_failures':[['cleanup',1]]},
                         {'timed_out':False},{'protocol_error':'partial'},{'root_exit_code':None}):
             changed=self.replace_record(original,process={**original['process'],**changes})
-            with self.subTest(changes=changes),self.assertRaises(TaskAlongError):self.plan(changed)
+            with self.subTest(changes=changes),self.assertRaises(CodeSenseiError):self.plan(changed)
         self.assertEqual(len(self.calls),1)
 
     def test_inprogress_unknown_and_success_states_refuse(self):
         self.configure(360)
         for state in ('running','interrupted','blocked','proposal_ready'):
             changed=self.replace_record(self.original,state=state)
-            with self.subTest(state=state),self.assertRaises(TaskAlongError):self.plan(changed)
+            with self.subTest(state=state),self.assertRaises(CodeSenseiError):self.plan(changed)
         self.assertEqual(len(self.calls),1)
 
     def test_completed_invalid_or_contradictory_stdout_is_not_timeout_authority(self):
@@ -279,7 +279,7 @@ class SuccessorTests(unittest.TestCase):
         ]):
             self.configure(20);self.tail=tail;value={**self.request,'task':'Distinct synthetic intent '+str(index)}
             record=self.service.run_provider(request=value,output=str(self.root/f'conflict-{index}'));self.configure(360)
-            with self.subTest(index=index),self.assertRaises(TaskAlongError) as exc:self.plan(record)
+            with self.subTest(index=index),self.assertRaises(CodeSenseiError) as exc:self.plan(record)
             self.assertEqual(exc.exception.code,'provider_successor_result_exists')
 
     def test_changed_configuration_at_gate_stops_release(self):
@@ -290,33 +290,33 @@ class SuccessorTests(unittest.TestCase):
                 self.configure(360,context='native-only');callback(receipt)
             options['on_spawn']=gate
             return original_owner(argv,**options)
-        with patch.object(muse,'run_foreground_experiment',side_effect=change),self.assertRaises(TaskAlongError) as exc:
+        with patch.object(muse,'run_foreground_experiment',side_effect=change),self.assertRaises(CodeSenseiError) as exc:
             self.execute(plan=proof)
         self.assertEqual(exc.exception.code,'provider_successor_plan_changed');self.assert_original()
 
     def test_same_intent_config_and_original_state_are_required(self):
         self.configure(360,model='different-model')
-        with self.assertRaises(TaskAlongError):self.plan()
+        with self.assertRaises(CodeSenseiError):self.plan()
         self.configure(360)
         with RunService(self.root/'fresh-state') as fresh:
             fresh.configure_provider('muse',{'executable':str(self.binary),'account_home':str(self.home),'muse_home':str(self.data),'attempt_seconds':360})
-            with self.assertRaises(TaskAlongError):fresh.provider_successor_plan(predecessor=self.original['run_id'])
-        with self.assertRaises(TaskAlongError):self.service.run_provider(request=self.request,output=str(self.root/'ordinary-replay'))
+            with self.assertRaises(CodeSenseiError):fresh.provider_successor_plan(predecessor=self.original['run_id'])
+        with self.assertRaises(CodeSenseiError):self.service.run_provider(request=self.request,output=str(self.root/'ordinary-replay'))
         self.assertEqual(len(self.calls),1);self.assert_original()
 
     def test_deadline_range_and_default_are_finite_and_versioned(self):
         for seconds in (1,60,360,720):
             self.configure(seconds);self.assertEqual(muse._configuration(self.service._store)['attempt_seconds'],seconds)
         for seconds in (0,721,-1,True,360.0,None):
-            with self.subTest(seconds=seconds),self.assertRaises(TaskAlongError):self.configure(seconds)
+            with self.subTest(seconds=seconds),self.assertRaises(CodeSenseiError):self.configure(seconds)
         self.service.configure_provider('muse',{'executable':str(self.binary),'account_home':str(self.home),'muse_home':str(self.data)})
         config=muse._configuration(self.service._store);self.assertEqual(config['attempt_seconds'],20);self.assertEqual(config['format'],'local-muse-provider/3')
         config['format']='local-muse-provider/2';config['attempt_seconds']=360;config['digest']=digest(config)
         self.service._store.set_setting('provider:muse',config)
-        with self.assertRaises(TaskAlongError):muse._configuration(self.service._store)
+        with self.assertRaises(CodeSenseiError):muse._configuration(self.service._store)
 
     def test_cli_plan_and_successor_are_same_explicit_idempotent_service(self):
-        from taskalong.cli import main
+        from code_sensei.cli import main
         self.configure(360)
         def cli(args):
             out=io.StringIO()
@@ -329,19 +329,19 @@ class SuccessorTests(unittest.TestCase):
 
     def test_final_can_only_follow_exact_360_timeout_with_no_proposal(self):
         self.configure(360);self.flags={'output_limited':True};first=self.execute();self.configure(720)
-        with self.assertRaises(TaskAlongError):self.plan(first)
+        with self.assertRaises(CodeSenseiError):self.plan(first)
         self.assertEqual(len(self.calls),2);self.assert_original()
 
     def test_original_native_history_change_blocks_final_even_if_still_cancelled(self):
         self.configure(360);first=self.execute();self.configure(720)
         with self.journals[0].open('ab') as f:f.write(b'{"payload":{}}\n')
-        with self.assertRaises(TaskAlongError) as exc:self.plan(first)
+        with self.assertRaises(CodeSenseiError) as exc:self.plan(first)
         self.assertEqual(exc.exception.code,'provider_successor_history_changed');self.assertEqual(len(self.calls),2)
 
     def test_stale_plan_capture_changes_refuse_before_reservation_or_preflight(self):
         self.configure(360);proof=self.plan();path=Path(self.original['output'])/'stdout.bin'
         raw=path.read_bytes();path.chmod(0o600);path.write_bytes(raw[:-1]+b' ');path.chmod(0o400)
-        with patch.object(muse,'_preflight') as preflight,self.assertRaises(TaskAlongError) as exc:self.execute(plan=proof)
+        with patch.object(muse,'_preflight') as preflight,self.assertRaises(CodeSenseiError) as exc:self.execute(plan=proof)
         self.assertEqual(exc.exception.code,'provider_successor_plan_changed');preflight.assert_not_called()
         self.assertIsNone(self.service._store.setting('provider-successor:muse:'+self.original['run_id']));self.assertEqual(len(self.calls),1)
 
@@ -349,7 +349,7 @@ class SuccessorTests(unittest.TestCase):
         self.configure(360);first=self.execute();self.configure(720)
         with RunService(self.root/'copied-state') as copied:
             self.service._store.db.backup(copied._store.db)
-            with self.assertRaises(TaskAlongError) as exc:copied.provider_successor_plan(predecessor=first['run_id'])
+            with self.assertRaises(CodeSenseiError) as exc:copied.provider_successor_plan(predecessor=first['run_id'])
         self.assertEqual(exc.exception.code,'provider_successor_history_changed');self.assertEqual(len(self.calls),2);self.assert_original()
 
     def test_competing_keys_reserve_only_one_provider_submission(self):
@@ -365,12 +365,12 @@ class SuccessorTests(unittest.TestCase):
             done,_=concurrent.futures.wait(futures,timeout=5,return_when=concurrent.futures.FIRST_COMPLETED)
             try:
                 self.assertEqual(len(done),1)
-                with self.assertRaises(TaskAlongError):next(iter(done)).result()
+                with self.assertRaises(CodeSenseiError):next(iter(done)).result()
             finally:release.set()
             results=[]
             for future in futures:
                 try:results.append(future.result(timeout=5))
-                except TaskAlongError:pass
+                except CodeSenseiError:pass
         self.assertEqual(len(results),1);self.assertEqual(len(self.calls),2);self.assert_original()
 
     def test_pre_enrollment_copy_and_database_restore_do_not_reopen_consumed_slots(self):
@@ -378,9 +378,9 @@ class SuccessorTests(unittest.TestCase):
         with RunService(self.root/'old-snapshot') as snapshot:
             self.service._store.db.backup(snapshot._store.db)
             first=self.execute()
-            with self.assertRaises(TaskAlongError):snapshot.provider_successor_plan(predecessor=self.original['run_id'])
+            with self.assertRaises(CodeSenseiError):snapshot.provider_successor_plan(predecessor=self.original['run_id'])
             # Restore the old database to the SAME path. The separate retained
             # control directory must still stop reinitialization.
             snapshot._store.db.backup(self.service._store.db)
-            with self.assertRaises(TaskAlongError):self.plan()
+            with self.assertRaises(CodeSenseiError):self.plan()
         self.assertEqual(len(self.calls),2);self.assert_original()

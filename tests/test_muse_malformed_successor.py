@@ -7,10 +7,10 @@ import shutil
 import unittest
 from unittest.mock import patch
 
-from taskalong import muse_experimental as muse, muse_successor as successor
-from taskalong import muse_response_schema as schema
-from taskalong.errors import TaskAlongError
-from taskalong.validation import canonical_bytes, digest
+from code_sensei import muse_experimental as muse, muse_successor as successor
+from code_sensei import muse_response_schema as schema
+from code_sensei.errors import CodeSenseiError
+from code_sensei.validation import canonical_bytes, digest
 import test_muse_high_result_recovery as helpers
 
 
@@ -59,7 +59,7 @@ class MalformedSuccessorTests(unittest.TestCase):
 
     def make_original(self):
         request = {**self.fixture.request,'reasoning_effort':'high','task':'Independent malformed complete response.'}
-        with patch.object(muse,'run_foreground_experiment',side_effect=self.owner), self.assertRaises(TaskAlongError) as caught:
+        with patch.object(muse,'run_foreground_experiment',side_effect=self.owner), self.assertRaises(CodeSenseiError) as caught:
             self.service.run_provider(request=request,output=str(self.root/'malformed'))
         self.assertEqual(caught.exception.code,'provider_response_unrecognized')
         self.original = next(value for row in self.store.db.execute('SELECT document FROM settings WHERE name LIKE ?',('provider-run:%',))
@@ -110,18 +110,18 @@ class MalformedSuccessorTests(unittest.TestCase):
         self.assertEqual((root/'output-schema.json').stat().st_mode & 0o777,0o400)
         response = json.loads((root/'response.json').read_bytes())
         self.assertEqual(response['changes'],{'source.py':'Synthetic schema replacement.\n'})
-        with self.assertRaises(TaskAlongError): self.plan()
-        with self.assertRaises(TaskAlongError): self.execute(proof,key='different')
+        with self.assertRaises(CodeSenseiError): self.plan()
+        with self.assertRaises(CodeSenseiError): self.execute(proof,key='different')
         self.assert_original()
 
     def test_configuration_changes_or_result_artifacts_refuse_before_reservation(self):
         for field,value in (('reasoning_effort','max'),('attempt_seconds',720),('context','native-only')):
             changed = self.config | {field:value}; changed['digest']=digest(changed)
             self.store.set_setting('provider:muse',changed)
-            with self.subTest(field=field), self.assertRaises(TaskAlongError): self.plan()
+            with self.subTest(field=field), self.assertRaises(CodeSenseiError): self.plan()
             self.store.set_setting('provider:muse',self.config)
         (self.root/'malformed/response.json').write_text('{}')
-        with self.assertRaises(TaskAlongError) as caught: self.plan()
+        with self.assertRaises(CodeSenseiError) as caught: self.plan()
         self.assertEqual(caught.exception.code,'provider_successor_result_exists')
         self.assertIsNone(self.store.setting('provider-successor:muse:'+self.original['run_id']))
 
@@ -130,15 +130,15 @@ class MalformedSuccessorTests(unittest.TestCase):
         snapshot = self.root/'saved.sqlite3'
         import sqlite3
         target=sqlite3.connect(snapshot); self.store.db.backup(target); target.close()
-        with patch.object(muse,'_preflight',side_effect=TaskAlongError('preflight_denied','synthetic')), self.assertRaises(TaskAlongError):
+        with patch.object(muse,'_preflight',side_effect=CodeSenseiError('preflight_denied','synthetic')), self.assertRaises(CodeSenseiError):
             self.execute(proof)
-        with self.assertRaises(TaskAlongError): self.execute(proof,key='another')
+        with self.assertRaises(CodeSenseiError): self.execute(proof,key='another')
         # A database restored from before enrollment is fenced by the retained
         # original-run sibling anchor, without deleting or repairing history.
-        from taskalong.api import RunService
+        from code_sensei.api import RunService
         copied=self.root/'copied-state';copied.mkdir(mode=0o700)
         shutil.copyfile(snapshot,copied/'state.sqlite3'); (copied/'state.sqlite3').chmod(0o600)
-        with RunService(copied) as service, self.assertRaises(TaskAlongError):
+        with RunService(copied) as service, self.assertRaises(CodeSenseiError):
             service.provider_successor_plan(predecessor=self.original['run_id'],reason='malformed-response')
         self.assert_original()
 
@@ -156,7 +156,7 @@ class MalformedSuccessorTests(unittest.TestCase):
 
     def test_truncated_inner_json_after_invalid_escape_is_not_eligible(self):
         fixture = self.case(text='{"bundle_digest":"DIGEST","changes":{"source.py":"bad \\x01')
-        with self.assertRaises(TaskAlongError): fixture.plan()
+        with self.assertRaises(CodeSenseiError): fixture.plan()
         fixture.assert_original()
 
     def test_observed_second_native_attempt_refuses(self):
@@ -165,7 +165,7 @@ class MalformedSuccessorTests(unittest.TestCase):
                 if row['payload_type'] == 'task.lifecycle.status':
                     row['payload']['event']['details']['facets'][0]['attempt'] = 2
         fixture = self.case(mutation=mutate)
-        with self.assertRaises(TaskAlongError): fixture.plan()
+        with self.assertRaises(CodeSenseiError): fixture.plan()
         fixture.assert_original()
 
     def test_conflicting_usable_delta_text_refuses(self):
@@ -176,14 +176,14 @@ class MalformedSuccessorTests(unittest.TestCase):
                     row['payload']['text'] = '{"bundle_digest":"valid","changes":{"source.py":"usable"}}' if first else ''
                     first = False
         fixture = self.case(mutation=mutate)
-        with self.assertRaises(TaskAlongError): fixture.plan()
+        with self.assertRaises(CodeSenseiError): fixture.plan()
         fixture.assert_original()
 
     def test_hidden_committed_output_refuses(self):
         def mutate(rows):
             rows[0]['payload']['hidden'] = {'kind':'assistant_message_committed','text':'conflicting'}
         fixture = self.case(mutation=mutate)
-        with self.assertRaises(TaskAlongError): fixture.plan()
+        with self.assertRaises(CodeSenseiError): fixture.plan()
         fixture.assert_original()
 
     def test_explicit_retrying_status_refuses(self):
@@ -193,7 +193,7 @@ class MalformedSuccessorTests(unittest.TestCase):
                 if row['payload_type'] == 'task.lifecycle.status':
                     row['payload']['event']['details'] = status_details('retrying')
         fixture = self.case(mutation=mutate)
-        with self.assertRaises(TaskAlongError): fixture.plan()
+        with self.assertRaises(CodeSenseiError): fixture.plan()
         fixture.assert_original()
 
     def test_ordinary_schema_run_is_opt_in_and_model_free_budget_uses_projected_prompt(self):
@@ -205,7 +205,7 @@ class MalformedSuccessorTests(unittest.TestCase):
         self.assertEqual(config['format'],schema.FORMAT)
         request={**self.fixture.request,'reasoning_effort':'high','task':'Independent opt-in schema task.'}
         # _manifest returns (manifest,prompt); budget measures actual transport prompt.
-        from taskalong import supervised_pilot as pilot
+        from code_sensei import supervised_pilot as pilot
         manifest,_=pilot._manifest(request)
         measured=self.service.provider_budget(request=request)
         self.assertEqual(measured['prompt_bytes'],len(muse._prompt(config,manifest)))
@@ -222,7 +222,7 @@ class MalformedSuccessorTests(unittest.TestCase):
             path=Path(argv[argv.index('--output-schema')+1])
             path.chmod(0o600);path.write_bytes(b'{}');path.chmod(0o400)
             return result
-        with patch.object(muse,'run_foreground_experiment',side_effect=owner), self.assertRaises(TaskAlongError):
+        with patch.object(muse,'run_foreground_experiment',side_effect=owner), self.assertRaises(CodeSenseiError):
             self.execute(proof)
         child=self.store.setting('provider-successor:muse:'+self.original['run_id'])
         self.assertIsNotNone(child)
@@ -238,4 +238,4 @@ class MalformedSuccessorTests(unittest.TestCase):
         rows=[json.loads(line) for line in fixture.journal.read_bytes().splitlines()]
         rows[0]['content_sha256']='sha256:'+'0'*64
         fixture.journal.write_bytes(b''.join(canonical_bytes(row)+b'\n' for row in rows))
-        with self.assertRaises(TaskAlongError):fixture.plan()
+        with self.assertRaises(CodeSenseiError):fixture.plan()

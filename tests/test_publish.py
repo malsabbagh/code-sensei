@@ -11,9 +11,9 @@ import tempfile
 import unittest
 import uuid
 
-from taskalong.errors import TaskAlongError
-from taskalong.integrations.github import GitHubPublisher, build_publish_intent
-from taskalong.validation import digest, seal
+from code_sensei.errors import CodeSenseiError
+from code_sensei.integrations.github import GitHubPublisher, build_publish_intent
+from code_sensei.validation import digest, seal
 
 
 class PublicationFixture(unittest.TestCase):
@@ -41,14 +41,14 @@ class PublicationFixture(unittest.TestCase):
                           "base_commit":self.base, "git_remote":str(self.remote), "prs":[]})
         fixture = Path(__file__).parent / "fixtures" / "fake_gh.py"
         self.gh = self.root / "fake-gh"
-        self.gh.write_text(f"#!{sys.executable}\nimport os,runpy\nos.environ['TASKALONG_FAKE_GH_STATE']={str(self.state_path)!r}\nrunpy.run_path({str(fixture)!r},run_name='__main__')\n")
+        self.gh.write_text(f"#!{sys.executable}\nimport os,runpy\nos.environ['CODE_SENSEI_FAKE_GH_STATE']={str(self.state_path)!r}\nrunpy.run_path({str(fixture)!r},run_name='__main__')\n")
         self.gh.chmod(0o700)
         self.publisher = GitHubPublisher(self.gh, git_remote=self.remote, qualification="synthetic")
         self.run = {"run_id":str(uuid.uuid4()), "state":"accepted", "qualification":"synthetic",
                     "candidate":{"commit":self.head,"tree":self.tree,"base_commit":self.base,"diff_sha256":"1"*64}}
         self.spec = {"digest":"2"*64,"review":{"required":True},"repository":{"base_commit":self.base},"publication":{"host":"github.com","repository_id":4242,
                      "repository_full_name":"fixture/repository","base_branch":"main","title":"Synthetic bounded change",
-                     "body_template_digest":hashlib.sha256(b"TaskAlong independently accepted this bounded candidate.").hexdigest()}}
+                     "body_template_digest":hashlib.sha256(b"Code Sensei independently accepted this bounded candidate.").hexdigest()}}
         self.acceptance = seal("acceptance", {"acceptance_id":str(uuid.uuid4()),"run_id":self.run["run_id"],"spec_digest":self.spec["digest"],"candidate":self.run["candidate"],"policy_digest":digest(self.spec["review"]),"evidence_ids":[],"evidence_set_digest":digest([]),"verifier":{"identity":"synthetic-core","version":"0.1.0a1"},"decision":"accepted","reasons":[],"at":"2026-10-22T00:00:00Z","qualification":"synthetic"})
         self.run["acceptance_id"] = self.acceptance["acceptance_id"]
         self.intent = build_publish_intent(self.run,self.spec,self.acceptance)
@@ -90,13 +90,13 @@ class PublicationTests(PublicationFixture):
 
     def test_stale_acceptance_for_another_exact_candidate_blocks(self):
         self.run["candidate"] = dict(self.run["candidate"], commit=self.base)
-        with self.assertRaises(TaskAlongError) as exc:
+        with self.assertRaises(CodeSenseiError) as exc:
             build_publish_intent(self.run,self.spec,self.acceptance)
         self.assertEqual(exc.exception.code,"acceptance_stale")
 
     def test_changed_payload_without_fresh_intent_blocks_before_effect(self):
         self.intent["body"] += "\nchanged"
-        with self.assertRaises(TaskAlongError) as exc:
+        with self.assertRaises(CodeSenseiError) as exc:
             self.publish()
         self.assertEqual(exc.exception.code,"publication_intent_changed")
         self.assertEqual(self.events,[])
@@ -104,7 +104,7 @@ class PublicationTests(PublicationFixture):
 
     def test_foreign_remote_branch_is_never_replaced(self):
         self.git("--git-dir",str(self.remote),"fetch",str(self.repo),f"{self.base}:refs/heads/{self.intent['branch']}",cwd=self.root)
-        with self.assertRaises(TaskAlongError) as exc:
+        with self.assertRaises(CodeSenseiError) as exc:
             self.publish()
         self.assertEqual(exc.exception.code,"publication_branch_conflict")
         self.assertEqual(self.git("--git-dir",str(self.remote),"rev-parse",f"refs/heads/{self.intent['branch']}",cwd=self.root).strip(),self.base)
@@ -112,7 +112,7 @@ class PublicationTests(PublicationFixture):
     def test_target_privacy_id_permission_and_base_block(self):
         for key,value in (("private",False),("repository_id",999),("push",False),("base_commit","4"*40)):
             state=self.read_state(); original=copy.deepcopy(state);state[key]=value;self.write_state(state)
-            with self.subTest(key=key),self.assertRaises(TaskAlongError):
+            with self.subTest(key=key),self.assertRaises(CodeSenseiError):
                 self.publish()
             self.write_state(original)
         self.assertEqual(self.events,[])
@@ -122,13 +122,13 @@ class PublicationTests(PublicationFixture):
         original=self.read_state()
         for key,value in (("state","closed"),("draft",False),("title","Another intent"),("body","foreign marker")):
             state=copy.deepcopy(original);state["prs"][0][key]=value;self.write_state(state)
-            with self.subTest(key=key),self.assertRaises(TaskAlongError) as exc:
+            with self.subTest(key=key),self.assertRaises(CodeSenseiError) as exc:
                 self.publish()
             self.assertEqual(exc.exception.code,"publication_pr_conflict")
             self.assertEqual(self.read_state()["create_calls"],1)
 
     def test_synthetic_transport_rejected_by_production_configuration(self):
-        with self.assertRaises(TaskAlongError) as exc:
+        with self.assertRaises(CodeSenseiError) as exc:
             GitHubPublisher(self.gh,git_remote=self.remote,qualification="production")
         self.assertEqual(exc.exception.code,"fixture_in_production")
 

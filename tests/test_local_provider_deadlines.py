@@ -7,11 +7,11 @@ import time
 import unittest
 from unittest.mock import patch
 
-from taskalong.errors import TaskAlongError
-from taskalong import muse_experimental as muse
-from taskalong import local_provider_runtime as owner
-from taskalong.local_provider_contract import ProviderLimits
-from taskalong.validation import canonical_bytes, digest
+from code_sensei.errors import CodeSenseiError
+from code_sensei import muse_experimental as muse
+from code_sensei import local_provider_runtime as owner
+from code_sensei.local_provider_contract import ProviderLimits
+from code_sensei.validation import canonical_bytes, digest
 import test_muse_experimental as experimental_tests
 
 
@@ -35,7 +35,7 @@ class LongDeadlineTests(unittest.TestCase):
         self.assertEqual(canonical_bytes(f.service._store.setting("provider-config:"+old["digest"])),old_bytes)
         self.assertEqual(muse._checked_configuration(old),old)
         changed=deepcopy(old);changed["attempt_seconds"]=1440;changed["digest"]=digest(changed)
-        with self.assertRaises(TaskAlongError):muse._checked_configuration(changed)
+        with self.assertRaises(CodeSenseiError):muse._checked_configuration(changed)
 
     def test_muse_shorter_explicit_deadline_default_and_strict_finite_ceiling(self):
         f=self.fixture
@@ -47,20 +47,20 @@ class LongDeadlineTests(unittest.TestCase):
         f.configure()
         self.assertEqual(f.service._store.setting("provider:muse")["attempt_seconds"],20)
         for seconds in (0,True,1441,1440.0,float("inf")):
-            with self.subTest(seconds=seconds),self.assertRaises(TaskAlongError):
+            with self.subTest(seconds=seconds),self.assertRaises(CodeSenseiError):
                 f.configure(capture_profile="large-task",attempt_seconds=seconds)
         for key,value in (("max_output_bytes",4194305),("max_proposal_bytes",65537),("max_protocol_records",8193)):
-            with self.subTest(key=key),self.assertRaises(TaskAlongError):
+            with self.subTest(key=key),self.assertRaises(CodeSenseiError):
                 f.configure(capture_profile="large-task",**{key:value})
 
     def test_legacy_profiles_and_fixed_implementation_cohort_do_not_grow(self):
         f=self.fixture
         for profile in (None,"implementation"):
-            with self.assertRaises(TaskAlongError):
+            with self.assertRaises(CodeSenseiError):
                 f.configure(attempt_seconds=1440,**({"capture_profile":profile} if profile else {}))
         self.assertEqual(ProviderLimits().attempt_seconds,720)
         self.assertEqual(ProviderLimits(attempt_seconds=1440).max_output_bytes,4194304)
-        with self.assertRaises(TaskAlongError):ProviderLimits(attempt_seconds=1441)
+        with self.assertRaises(CodeSenseiError):ProviderLimits(attempt_seconds=1441)
 
     def test_long_muse_cancel_remains_one_claim_and_never_restarts(self):
         f=self.fixture
@@ -81,7 +81,7 @@ class LongDeadlineTests(unittest.TestCase):
         self.assertEqual(record["state"],"failed")
         before=canonical_bytes(record)
         with patch.object(muse.sys,"platform","darwin"),patch.object(muse,"run_foreground_experiment") as dispatch:
-            with self.assertRaises(TaskAlongError):
+            with self.assertRaises(CodeSenseiError):
                 f.service.run_provider("muse",bundle=str(f.bundle),output=str(f.root/"do-not-restart"))
             dispatch.assert_not_called()
         self.assertEqual(canonical_bytes(f.service.result(record["run_id"])),before)
@@ -95,18 +95,18 @@ class LongDeadlineTests(unittest.TestCase):
         invocation={"argv":["/synthetic/native"],"stdin":b"public","env_overrides":{}}
         from types import SimpleNamespace
         result=SimpleNamespace(output_bytes=0,to_dict=lambda:{"root_exit_code":0,"stdout":"","stderr":"","tracking_errors":(),"boundary_failures":()})
-        with patch.object(owner.sys,"platform","darwin"),patch("taskalong.experimental_process.run_foreground_experiment",return_value=result) as run:
+        with patch.object(owner.sys,"platform","darwin"),patch("code_sensei.experimental_process.run_foreground_experiment",return_value=result) as run:
             owner._process({},prepared,invocation,output_chunk=lambda *_:None,cancelled=lambda:False,spawned=lambda _:None)
             self.assertGreater(run.call_args.kwargs["timeout_seconds"],1439)
             self.assertLessEqual(run.call_args.kwargs["timeout_seconds"],1440)
         prepared["absolute_deadline"]=int(time.time()*1000)-1
-        with patch("taskalong.experimental_process.run_foreground_experiment") as run:
-            with self.assertRaises(TaskAlongError):
+        with patch("code_sensei.experimental_process.run_foreground_experiment") as run:
+            with self.assertRaises(CodeSenseiError):
                 owner._process({},prepared,invocation,output_chunk=lambda *_:None,cancelled=lambda:False,spawned=lambda _:None)
             run.assert_not_called()
 
     def test_cli_budget_reports1440_and_preserved_caps_without_native_call(self):
-        from taskalong.cli import main
+        from code_sensei.cli import main
         f=self.fixture
         f.configure(capture_profile="large-task",attempt_seconds=1440,
                     max_output_bytes=1048576,max_proposal_bytes=12288,max_protocol_records=2048)

@@ -18,7 +18,7 @@ keys, floats/nonfinite numbers, oversized integers, malformed nested types,
 unterminated lines and extra/unknown fields refuse. The state machine requires
 one first `system/init`, recognized events, one successful `result`, then EOF.
 The init has a canonical UUID distinct from core run/attempt/packet identities
-and model `taskalong-fixture-cursor-model`. Every later event repeats that exact
+and model `code-sensei-fixture-cursor-model`. Every later event repeats that exact
 session; later supported model observations must agree.
 
 Assistant/user text observations are never results. A terminal's `result` is a

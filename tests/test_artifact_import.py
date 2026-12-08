@@ -11,8 +11,8 @@ import sys
 import unittest
 from unittest.mock import patch
 
-from taskalong.errors import TaskAlongError
-from taskalong.validation import canonical_bytes, loads, seal_versioned
+from code_sensei.errors import CodeSenseiError
+from code_sensei.validation import canonical_bytes, loads, seal_versioned
 from test_artifact_handoff import HandoffFixture
 
 FIXED = "def add(a, b):\n    return a + b\n"
@@ -68,9 +68,9 @@ class ArtifactImportTests(HandoffFixture, unittest.TestCase):
         # Settled import effects remain eligible for ordinary exclusive complete
         # maintenance; merely setting an effect phase to observed is insufficient.
         self.service.close()
-        from taskalong.api import RunService
-        from taskalong.store import Store
-        from taskalong.maintenance import verify_backup
+        from code_sensei.api import RunService
+        from code_sensei.store import Store
+        from code_sensei.maintenance import verify_backup
         with Store.maintenance(self.state) as maintenance:
             backed=maintenance.backup(self.root/"completed-handoff-backup",complete=True)
             self.assertEqual(verify_backup(self.root/"completed-handoff-backup",expected_digest=backed["digest"])["database"]["user_version"],11)
@@ -110,7 +110,7 @@ class ArtifactImportTests(HandoffFixture, unittest.TestCase):
         task = self.patch_task()
         value = loads(self.executables[self.direction[0]].with_suffix(".mode.json").read_bytes())["patch"]
         for change in (value | {"files":value["files"]*2}, value | {"shell":"never execute"}):
-            with self.assertRaises(TaskAlongError):
+            with self.assertRaises(CodeSenseiError):
                 seal_versioned("file-set-patch",change,version="2.10")
 
     def test_patch_cannot_disclose_a_source_only_referenced_payload(self):
@@ -150,14 +150,14 @@ class ArtifactImportTests(HandoffFixture, unittest.TestCase):
         first,_ = self.first(self.patch_task())
         with patch.object(self.service._workflow,"_launch_supervisor",lambda *a:None):
             prepared=self.advance(first)
-        from taskalong.workflow import drive_run
-        from taskalong.artifact_io import apply_regular
+        from code_sensei.workflow import drive_run
+        from code_sensei.artifact_io import apply_regular
         def cancel_after_write(*args,**kwargs):
             apply_regular(*args,**kwargs)
             current=self.service._store.run(first["run_id"])
             self.service.cancel(first["run_id"],operation_key="cancel-import",expected_revision=current["revision"])
-        with patch("taskalong.artifact_io.apply_regular",side_effect=cancel_after_write), \
-             patch("taskalong.artifact_io.stage_regular") as stage:
+        with patch("code_sensei.artifact_io.apply_regular",side_effect=cancel_after_write), \
+             patch("code_sensei.artifact_io.stage_regular") as stage:
             drive_run(self.state,first["run_id"],prepared["active_attempt_id"])
         stage.assert_not_called()
         stopped=self.service.inspect(first["run_id"])
@@ -175,21 +175,21 @@ class ArtifactImportTests(HandoffFixture, unittest.TestCase):
         first,_=self.first(self.patch_task())
         with patch.object(self.service._workflow,"_launch_supervisor",lambda *a:None):
             prepared=self.advance(first)
-        from taskalong.workflow import drive_run
-        from taskalong.artifact_io import stage_regular
+        from code_sensei.workflow import drive_run
+        from code_sensei.artifact_io import stage_regular
         staged=[]
         def cancel_after_stage(*args,**kwargs):
             stage_regular(*args,**kwargs)
             staged.append(Path(args[0])/args[1])
             current=self.service._store.run(first["run_id"])
             self.service.cancel(first["run_id"],operation_key="cancel-staged-envelope",expected_revision=current["revision"])
-        with patch("taskalong.artifact_io.stage_regular",side_effect=cancel_after_stage):
+        with patch("code_sensei.artifact_io.stage_regular",side_effect=cancel_after_stage):
             drive_run(self.state,first["run_id"],prepared["active_attempt_id"])
         self.assertEqual(len(staged),1,"Cancellation must prevent the referenced payload staging write")
         original=(staged[0].read_bytes(),staged[0].stat().st_mtime_ns)
         stopped=self.service.inspect(first["run_id"])
         reserved=copy.deepcopy(stopped["reservation_totals"])
-        with patch("taskalong.artifact_io.stage_regular") as stage:
+        with patch("code_sensei.artifact_io.stage_regular") as stage:
             final=self.service.reconcile(first["run_id"],operation_key="observe-cancelled-stage",expected_revision=stopped["revision"])
         stage.assert_not_called()
         self.assertEqual(final["state"],"cancelled",final)
@@ -245,9 +245,9 @@ class ArtifactImportTests(HandoffFixture, unittest.TestCase):
         reader,writer=os.pipe()
         program=r'''
 import os,signal,sys
-from taskalong._supervisor import run_guard
-from taskalong.workflow import drive_run
-from taskalong import artifact_io
+from code_sensei._supervisor import run_guard
+from code_sensei.workflow import drive_run
+from code_sensei import artifact_io
 state,run,attempt,fd,barrier_count=sys.argv[1:];fd=int(fd);barrier_count=int(barrier_count)
 original=artifact_io.apply_regular
 count=0
@@ -279,7 +279,7 @@ with run_guard(state,run):drive_run(state,run,attempt)
             original_attempt=self.service._store.detail("attempts",prepared["active_attempt_id"])
             self.assertIsNotNone(original_attempt["import_journal_blob_sha256"])
             self.assertFalse(original_attempt.get("import_committed",False))
-            from taskalong.api import RunService
+            from code_sensei.api import RunService
             self.service.close();self.service=RunService(self.state)
             self.service.reconcile(first["run_id"],operation_key="recover-exact-import",expected_revision=current["revision"])
             final=self.wait(first["run_id"],timeout=35)

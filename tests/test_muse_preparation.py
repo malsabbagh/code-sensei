@@ -11,9 +11,9 @@ import sys
 import unittest
 
 from helpers import ServiceFixture, git
-from taskalong.api import RunService
-from taskalong.errors import TaskAlongError
-from taskalong.validation import canonical_bytes, digest, seal_versioned
+from code_sensei.api import RunService
+from code_sensei.errors import CodeSenseiError
+from code_sensei.validation import canonical_bytes, digest, seal_versioned
 
 
 class MusePreparationTests(ServiceFixture, unittest.TestCase):
@@ -60,7 +60,7 @@ class MusePreparationTests(ServiceFixture, unittest.TestCase):
                              'events', 'operations', 'task_specs')}
 
     def public(self, *args, expected=0):
-        result = subprocess.run([sys.executable, '-m', 'taskalong', '--state-dir', str(self.state),
+        result = subprocess.run([sys.executable, '-m', 'code_sensei', '--state-dir', str(self.state),
                                  '--json', *map(str, args)], cwd=self.root, env=dict(os.environ),
                                 capture_output=True, text=True, timeout=20)
         self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
@@ -97,8 +97,8 @@ class MusePreparationTests(ServiceFixture, unittest.TestCase):
         self.assertIsNone(result['run_id'])
 
     def test_symbolic_bindings_do_not_replace_an_executable_with_the_same_path(self):
-        from taskalong.muse_preparation import _projection
-        for path in ('/__taskalong_owned_workspace__', '/__taskalong_owned_attempt__/prompt.txt'):
+        from code_sensei.muse_preparation import _projection
+        for path in ('/__code_sensei_owned_workspace__', '/__code_sensei_owned_attempt__/prompt.txt'):
             projected = _projection(self.production | {'executable_path': path})
             self.assertEqual(projected[0], path)
             self.assertEqual(projected[projected.index('--workspace') + 1], {'core_binding': 'owned_workspace'})
@@ -119,7 +119,7 @@ class MusePreparationTests(ServiceFixture, unittest.TestCase):
             with path.open('wb') as stream:
                 stream.truncate(44 * 1024 * 1024)
             large_paths.append(str(path))
-        with self.assertRaises(TaskAlongError) as caught:
+        with self.assertRaises(CodeSenseiError) as caught:
             self.service.prepare_muse(self.task, inputs=self.inputs | {'dependency_paths': large_paths})
         self.assertEqual(caught.exception.code, 'muse_dependency_limit')
         self.assertEqual(self.service._store.db.execute(
@@ -137,7 +137,7 @@ class MusePreparationTests(ServiceFixture, unittest.TestCase):
             raw = path.read_bytes()
             try:
                 path.write_bytes(raw + b'changed')
-                with self.subTest(path=path.name), self.assertRaises(TaskAlongError) as caught:
+                with self.subTest(path=path.name), self.assertRaises(CodeSenseiError) as caught:
                     self.service.muse_preparation(value['preparation_digest'])
                 self.assertEqual(caught.exception.code, code)
                 self.assertEqual(caught.exception.effect_outcome, 'not_sent')
@@ -151,7 +151,7 @@ class MusePreparationTests(ServiceFixture, unittest.TestCase):
         value = self.service.prepare_muse(self.task, inputs=self.inputs)
         mode = self.dependency.stat().st_mode & 0o777
         self.dependency.chmod(mode ^ 0o100)
-        with self.assertRaises(TaskAlongError) as caught:
+        with self.assertRaises(CodeSenseiError) as caught:
             self.service.muse_preparation(value['preparation_digest'])
         self.assertEqual(caught.exception.code, 'muse_preparation_stale')
         updated = self.service.prepare_muse(self.task, inputs=self.inputs)
@@ -163,7 +163,7 @@ class MusePreparationTests(ServiceFixture, unittest.TestCase):
                        {'dependency_paths': [str(self.dependency)] * 2}, {'dependency_paths': [True]},
                        {'dependency_paths': [str(self.root / str(i)) for i in range(33)]},
                        {'instructions_path': None}):
-            with self.subTest(change=change), self.assertRaises(TaskAlongError) as caught:
+            with self.subTest(change=change), self.assertRaises(CodeSenseiError) as caught:
                 self.service.prepare_muse(self.task, inputs=self.inputs | change)
             self.assertEqual(caught.exception.code, 'muse_preparation_inputs_invalid')
         self.assertEqual(self.service._store.db.execute(
@@ -176,7 +176,7 @@ class MusePreparationTests(ServiceFixture, unittest.TestCase):
         with large.open('wb') as stream:
             stream.truncate(64 * 1024 * 1024 + 1)
         for path in (fifo, link, large, self.root, self.root / 'missing'):
-            with self.subTest(path=path.name), self.assertRaises(TaskAlongError):
+            with self.subTest(path=path.name), self.assertRaises(CodeSenseiError):
                 self.service.prepare_muse(self.task, inputs=self.inputs | {'dependency_paths': [str(path)]})
         self.assertEqual(self.invocations(), [])
 
@@ -187,15 +187,15 @@ class MusePreparationTests(ServiceFixture, unittest.TestCase):
         changed = copy.deepcopy(original)
         changed['assessment']['production_dispatch_allowed'] = True
         self.service._store.set_setting(key, changed)
-        with self.assertRaises(TaskAlongError) as caught:
+        with self.assertRaises(CodeSenseiError) as caught:
             self.service.muse_preparation(value['preparation_digest'])
         self.assertEqual(caught.exception.code, 'muse_preparation_corrupt')
         changed['digest'] = digest(changed)
         self.service._store.set_setting('muse-production-preparation:' + changed['digest'], changed)
-        with self.assertRaises(TaskAlongError) as caught:
+        with self.assertRaises(CodeSenseiError) as caught:
             self.service.muse_preparation(changed['digest'])
         self.assertEqual(caught.exception.code, 'muse_preparation_stale')
-        with self.assertRaises(TaskAlongError) as caught:
+        with self.assertRaises(CodeSenseiError) as caught:
             self.service.submit(self.task, operation_key='forged-preparation')
         self.assertEqual(caught.exception.code, 'muse_runtime_unqualified')
         self.assertEqual(self.invocations(), [])
@@ -215,7 +215,7 @@ class MusePreparationTests(ServiceFixture, unittest.TestCase):
             changed['digest'] = digest(changed)
             self.service._store.set_setting('muse-production-preparation:' + changed['digest'], changed)
             with self.subTest(mutation=mutation):
-                with self.assertRaises(TaskAlongError) as caught:
+                with self.assertRaises(CodeSenseiError) as caught:
                     self.service.muse_preparation(changed['digest'])
                 self.assertEqual(caught.exception.code, 'muse_preparation_stale')
         self.assertEqual(self.service.muse_preparation(value['preparation_digest']), value)
@@ -235,13 +235,13 @@ class MusePreparationTests(ServiceFixture, unittest.TestCase):
 
     def test_dirty_and_unsupported_source_refuse_before_retention(self):
         (self.repo / 'untracked').write_text('Not part of the intended base.\n')
-        with self.assertRaises(TaskAlongError) as caught:
+        with self.assertRaises(CodeSenseiError) as caught:
             self.service.prepare_muse(self.task, inputs=self.inputs)
         self.assertEqual(caught.exception.code, 'dirty_repository')
         (self.repo / 'untracked').unlink()
         (self.repo / 'external-link').symlink_to(self.instructions)
         git(self.repo, 'add', 'external-link'); git(self.repo, 'commit', '-m', 'Unsupported disposable link')
-        with self.assertRaises(TaskAlongError) as caught:
+        with self.assertRaises(CodeSenseiError) as caught:
             self.service.prepare_muse(self.task, inputs=self.inputs)
         self.assertEqual(caught.exception.code, 'unsupported_git_tree')
 
@@ -259,7 +259,7 @@ class MusePreparationTests(ServiceFixture, unittest.TestCase):
         spec_path.write_bytes(canonical_bytes(self.task)); inputs_path.write_bytes(canonical_bytes(self.inputs))
         program = '''
 import json,os,signal,sys
-from taskalong.api import RunService
+from code_sensei.api import RunService
 with RunService(sys.argv[1]) as service:
     def barrier(statement):
         if statement == 'COMMIT':

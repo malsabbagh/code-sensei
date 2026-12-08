@@ -8,10 +8,10 @@ import sqlite3
 import unittest
 from unittest.mock import patch
 
-from taskalong import muse_experimental as muse, muse_successor as successor
-from taskalong import muse_malformed_successor as completed, muse_response_schema as schema
-from taskalong.errors import TaskAlongError
-from taskalong.validation import canonical_bytes, digest
+from code_sensei import muse_experimental as muse, muse_successor as successor
+from code_sensei import muse_malformed_successor as completed, muse_response_schema as schema
+from code_sensei.errors import CodeSenseiError
+from code_sensei.validation import canonical_bytes, digest
 import test_muse_malformed_successor as fixtures
 
 
@@ -29,7 +29,7 @@ def fixture(*, size=33000, mutation=None, response=None):
             with patch.object(muse,'run_foreground_experiment',side_effect=self.owner):
                 try:
                     result=self.service.run_provider(request=request,output=str(self.root/'malformed'))
-                except TaskAlongError as exc:
+                except CodeSenseiError as exc:
                     self.assertEqual(exc.code,'provider_proposal_too_large')
                 else:
                     self.assertEqual(result.get('error'),'provider_native_lifecycle_stop')
@@ -88,11 +88,11 @@ class ProposalSuccessorTests(unittest.TestCase):
         self.assertEqual(document['properties']['changes']['items']['properties']['content']['maxLength'],131072)
         self.assertEqual(result['capture_budget']['max_proposal_bytes'],131072)
         self.assertEqual(result['capture_budget']['max_output_bytes'],67108864)
-        with self.assertRaises(TaskAlongError): f.plan()
-        with self.assertRaises(TaskAlongError): f.execute(proof,key='another')
-        with patch.object(muse,'run_foreground_experiment',side_effect=AssertionError('no replay')), self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError): f.plan()
+        with self.assertRaises(CodeSenseiError): f.execute(proof,key='another')
+        with patch.object(muse,'run_foreground_experiment',side_effect=AssertionError('no replay')), self.assertRaises(CodeSenseiError):
             f.service.run_provider(request=json.loads((root/'bundle/bundle.json').read_bytes())['request'],output=str(f.root/'ordinary'))
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             f.service.provider_successor_plan(predecessor=result['run_id'],reason='proposal-limit')
         f.assert_original()
 
@@ -101,10 +101,10 @@ class ProposalSuccessorTests(unittest.TestCase):
         for field,value in (('reasoning_effort','max'),('attempt_seconds',720),('context','native-only'),('max_proposal_bytes',131072),('max_output_bytes',4194304),('response_contract',None)):
             changed=f.config|{field:value};changed['digest']=digest(changed)
             f.store.set_setting('provider:muse',changed)
-            with self.subTest(field=field),self.assertRaises(TaskAlongError):f.plan()
+            with self.subTest(field=field),self.assertRaises(CodeSenseiError):f.plan()
             f.store.set_setting('provider:muse',f.config)
         for value in (1024,32767,32769,65536,131072,True):
-            with self.subTest(cap=value),self.assertRaises(TaskAlongError):completed.derive_proposal(f.config|{'max_proposal_bytes':value})
+            with self.subTest(cap=value),self.assertRaises(CodeSenseiError):completed.derive_proposal(f.config|{'max_proposal_bytes':value})
         f.assert_original()
 
     def test_same_key_crash_observes_and_restored_state_is_fenced(self):
@@ -114,24 +114,24 @@ class ProposalSuccessorTests(unittest.TestCase):
             self.assertTrue(connectivity)
             self.assertEqual(config['max_proposal_bytes'],131072)
             self.assertEqual(f.store.setting('provider-config:'+config['digest']),config)
-            raise TaskAlongError('preflight_denied','synthetic')
-        with patch.object(muse,'_preflight',side_effect=denied),patch.object(muse,'run_foreground_experiment',side_effect=AssertionError('no process')),self.assertRaises(TaskAlongError):f.execute(proof)
+            raise CodeSenseiError('preflight_denied','synthetic')
+        with patch.object(muse,'_preflight',side_effect=denied),patch.object(muse,'run_foreground_experiment',side_effect=AssertionError('no process')),self.assertRaises(CodeSenseiError):f.execute(proof)
         reservation=f.store.setting('provider-successor:muse:'+f.original['run_id'])
         self.assertIsNotNone(reservation)
         with patch.object(muse,'_preflight',side_effect=AssertionError('no retry')):
             self.assertEqual(f.execute(proof)['run_id'],reservation['run_id'])
-            with self.assertRaises(TaskAlongError):f.execute(proof,key='another')
-        from taskalong.api import RunService
+            with self.assertRaises(CodeSenseiError):f.execute(proof,key='another')
+        from code_sensei.api import RunService
         copied=f.root/'copy';copied.mkdir(mode=0o700);shutil.copyfile(snapshot,copied/'state.sqlite3');(copied/'state.sqlite3').chmod(0o600)
-        with RunService(copied) as service,self.assertRaises(TaskAlongError):
+        with RunService(copied) as service,self.assertRaises(CodeSenseiError):
             service.provider_successor_plan(predecessor=f.original['run_id'],reason='proposal-limit')
         f.assert_original()
 
     def test_overlap_or_stale_plan_refuses_before_reservation(self):
         f=self.f;proof=f.plan()
-        with self.assertRaises(TaskAlongError):f.execute(proof|{'digest':'0'*64})
+        with self.assertRaises(CodeSenseiError):f.execute(proof|{'digest':'0'*64})
         for output in (f.original['output'],f.original['bundle'],str(Path(f.original['output'])/'nested')):
-            with self.subTest(output=output),self.assertRaises(TaskAlongError):
+            with self.subTest(output=output),self.assertRaises(CodeSenseiError):
                 f.service.provider_successor(predecessor=f.original['run_id'],reason='proposal-limit',key='overlap',plan_digest=proof['digest'],output=output)
         self.assertIsNone(f.store.setting('provider-successor:muse:'+f.original['run_id']))
         f.assert_original()
@@ -144,7 +144,7 @@ class ProposalSuccessorTests(unittest.TestCase):
             changed=f.original|update;changed['digest']=digest(changed)
             event=Path(f.original['output'])/'events/0004.json';event.chmod(0o600);event.write_bytes(canonical_bytes(changed));event.chmod(0o400)
             f.store.set_setting('provider-run:'+f.original['run_id'],changed)
-            with self.subTest(update=update),self.assertRaises(TaskAlongError):f.plan()
+            with self.subTest(update=update),self.assertRaises(CodeSenseiError):f.plan()
             event.chmod(0o600);event.write_bytes(canonical_bytes(f.original));event.chmod(0o400)
             f.store.set_setting('provider-run:'+f.original['run_id'],f.original)
         f.assert_original()
@@ -154,7 +154,7 @@ class ProposalSuccessorTests(unittest.TestCase):
                {'response':json.dumps({'bundle_digest':'bad','changes':[{'path':'source.py','content':'x'*33000}]})}]
         for options in cases:
             f=fixture(**options);self.addCleanup(f.doCleanups)
-            with self.subTest(options=list(options)),self.assertRaises(TaskAlongError):f.plan()
+            with self.subTest(options=list(options)),self.assertRaises(CodeSenseiError):f.plan()
             self.assertIsNone(f.store.setting('provider-successor:muse:'+f.original['run_id']));f.assert_original()
 
     def test_retrying_and_conflicting_delta_refuse(self):
@@ -166,7 +166,7 @@ class ProposalSuccessorTests(unittest.TestCase):
                 if row['payload_type']=='run.output.delta':row['payload']['text']='conflict';break
         for mutation in (second,conflicting):
             f=fixture(mutation=mutation);self.addCleanup(f.doCleanups)
-            with self.assertRaises(TaskAlongError):f.plan()
+            with self.assertRaises(CodeSenseiError):f.plan()
             f.assert_original()
 
     def test_changed_schema_journal_or_existing_artifact_refuses(self):
@@ -174,22 +174,22 @@ class ProposalSuccessorTests(unittest.TestCase):
         for path in (Path(f.original['output'])/'output-schema.json',f.journal):
             before=path.read_bytes();mode=path.stat().st_mode&0o777
             path.chmod(0o600);path.write_bytes(b'{}\n');path.chmod(mode)
-            with self.subTest(name=path.name),self.assertRaises(TaskAlongError):f.plan()
+            with self.subTest(name=path.name),self.assertRaises(CodeSenseiError):f.plan()
             path.chmod(0o600);path.write_bytes(before);path.chmod(mode)
         (Path(f.original['output'])/'response.json').write_text('{}')
-        with self.assertRaises(TaskAlongError):f.plan()
+        with self.assertRaises(CodeSenseiError):f.plan()
         self.assertIsNone(f.store.setting('provider-successor:muse:'+f.original['run_id']))
 
     def test_torn_anchor_never_reopens_slot(self):
         f=self.f;proof=f.plan();anchor=successor._anchor(f.original)
         anchor.mkdir(mode=0o700)
-        with patch.object(muse,'_preflight',side_effect=AssertionError('no preflight')),self.assertRaises(TaskAlongError):f.execute(proof)
+        with patch.object(muse,'_preflight',side_effect=AssertionError('no preflight')),self.assertRaises(CodeSenseiError):f.execute(proof)
         self.assertIsNone(f.store.setting('provider-successor:muse:'+f.original['run_id']))
         f.assert_original()
 
     def test_old_malformed_mode_never_accepts_size_failure(self):
         f=self.f
-        with self.assertRaises(TaskAlongError):f.service.provider_successor_plan(predecessor=f.original['run_id'],reason='malformed-response')
+        with self.assertRaises(CodeSenseiError):f.service.provider_successor_plan(predecessor=f.original['run_id'],reason='malformed-response')
         f.assert_original()
 
     def test_exact_target_boundary_is_eligible_but_one_byte_over_refuses(self):
@@ -200,7 +200,7 @@ class ProposalSuccessorTests(unittest.TestCase):
             if allowed:
                 self.assertEqual(f.plan()['proposal_amendment']['canonical_bytes'],limit)
             else:
-                with self.assertRaises(TaskAlongError):f.plan()
+                with self.assertRaises(CodeSenseiError):f.plan()
             f.assert_original()
 
     def test_unknown_local_cleanup_refuses_even_with_consistent_run_record(self):
@@ -210,12 +210,12 @@ class ProposalSuccessorTests(unittest.TestCase):
                        {'root_exit_code':130},{'process_stream_complete':False},
                        {'tracking_errors':['unknown']},{'timed_out':True}):
             path.chmod(0o600);path.write_bytes(canonical_bytes(process|change));path.chmod(0o400)
-            with self.subTest(change=change),self.assertRaises(TaskAlongError):f.plan()
+            with self.subTest(change=change),self.assertRaises(CodeSenseiError):f.plan()
         path.chmod(0o600);path.write_bytes(before);path.chmod(0o400)
         f.assert_original()
 
     def test_anchor_write_crash_consumes_slot_without_dispatch(self):
-        from taskalong import supervised_pilot as pilot
+        from code_sensei import supervised_pilot as pilot
         f=self.f;proof=f.plan();writing=pilot._write
         def broken(root,name,data):
             if name=='slot-1.json':raise OSError('synthetic disk failure')
@@ -223,6 +223,6 @@ class ProposalSuccessorTests(unittest.TestCase):
         with patch.object(pilot,'_write',side_effect=broken),patch.object(muse,'_preflight',side_effect=AssertionError('no preflight')),self.assertRaises(OSError):
             f.execute(proof)
         self.assertIsNone(f.store.setting('provider-successor:muse:'+f.original['run_id']))
-        with self.assertRaises(TaskAlongError):f.plan()
-        with self.assertRaises(TaskAlongError):f.execute(proof)
+        with self.assertRaises(CodeSenseiError):f.plan()
+        with self.assertRaises(CodeSenseiError):f.execute(proof)
         f.assert_original()

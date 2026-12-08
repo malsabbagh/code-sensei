@@ -5,16 +5,16 @@ import unittest
 import uuid
 from unittest.mock import patch
 
-from taskalong.errors import TaskAlongError
-from taskalong.process import ProcessReceipt, ProcessResult
-from taskalong.validation import canonical_bytes, seal_versioned
+from code_sensei.errors import CodeSenseiError
+from code_sensei.process import ProcessReceipt, ProcessResult
+from code_sensei.validation import canonical_bytes, seal_versioned
 from test_trial_contracts import example_reviewer_profile, reviewer_schema_bytes
 
 DIFF = b"diff --git a/arithmetic.py b/arithmetic.py\n--- a/arithmetic.py\n+++ b/arithmetic.py\n@@ -1 +1 @@\n-old\n+new\n"
 
 
 def generated_review(comments=None, exit_code=0):
-    from taskalong.trial import TrialReviewerProfile
+    from code_sensei.trial import TrialReviewerProfile
     profile = TrialReviewerProfile.from_dict(seal_versioned("reviewer-profile", example_reviewer_profile(), version="2.8"))
     subject = {"run_id": str(uuid.uuid4()), "spec_digest": "a" * 64, "base_commit": "b" * 40,
                "candidate_commit": "c" * 40, "candidate_tree": "d" * 40,
@@ -36,7 +36,7 @@ def generated_review(comments=None, exit_code=0):
 
 
 def observe_generated(profile, subject, result, outcome, process, *, schemas=None, stdout=b"", stderr=b""):
-    from taskalong.trial_review import TrialReviewEvidence, observe_review
+    from code_sensei.trial_review import TrialReviewEvidence, observe_review
     blobs = {"diff": DIFF, "result": canonical_bytes(result), "outcome": canonical_bytes(outcome),
              "process": canonical_bytes(process.to_dict()), "stdout": stdout, "stderr": stderr}
     refs = {name: {"sha256": hashlib.sha256(data).hexdigest(), "size_bytes": len(data)} for name, data in blobs.items()}
@@ -67,12 +67,12 @@ class TrialReviewObservationTests(unittest.TestCase):
         with patch('socket.socket', side_effect=AssertionError('No network')), patch('subprocess.Popen', side_effect=AssertionError('No process')):
             for invalid in (None, [], 'subject', 7):
                 with self.subTest(root=type(invalid).__name__):
-                    with self.assertRaises(TaskAlongError) as caught:
+                    with self.assertRaises(CodeSenseiError) as caught:
                         observe_generated(values[0], invalid, *values[2:])
                     self.assertEqual(caught.exception.code, 'trial_review_invalid')
             for invalid in ({}, good | {'foreign': True}, good | {'base_commit': None}):
                 with self.subTest(closed_subject=invalid):
-                    with self.assertRaises(TaskAlongError):
+                    with self.assertRaises(CodeSenseiError):
                         observe_generated(values[0], invalid, *values[2:])
             first, evidence = observe_generated(*values)
             second, _ = observe_generated(*values)
@@ -91,7 +91,7 @@ class TrialReviewObservationTests(unittest.TestCase):
         with patch('socket.socket', side_effect=AssertionError('No network')), patch('subprocess.Popen', side_effect=AssertionError('No process')):
             for invalid in (None, [], 'process', 7, list(values[-1].to_dict()), [[]]):
                 with self.subTest(root=type(invalid).__name__, value=invalid):
-                    with self.assertRaises(TaskAlongError) as caught:
+                    with self.assertRaises(CodeSenseiError) as caught:
                         observe_generated(*values[:-1], CapturedProcess(invalid))
                     self.assertEqual(caught.exception.code, 'invalid_document')
             receipt, _ = observe_generated(*values)
@@ -99,7 +99,7 @@ class TrialReviewObservationTests(unittest.TestCase):
         self.assertFalse(receipt.to_dict()['native_app_approval'])
 
     def test_each_original_stream_matches_the_fixed_process_representation(self):
-        from taskalong.process import redact
+        from code_sensei.process import redact
         for stdout, stderr, process_stdout, process_stderr in (
             (b"", b"", b"unrelated", b""),
             (b"a", b"b", b"x", b"b"),
@@ -157,18 +157,18 @@ class TrialReviewObservationTests(unittest.TestCase):
                 elif defect == "transaction": result["transaction"] = {"foreign": True}
                 try:
                     receipt, _ = observe_generated(profile, subject, result, outcome, process)
-                except TaskAlongError:
+                except CodeSenseiError:
                     continue  # Invalid raw schemas refuse instead of being repaired.
                 self.assertFalse(receipt.to_dict()["observation_complete"])
                 self.assertTrue(receipt.to_dict()["reason_codes"])
         values = generated_review()
         changed = reviewer_schema_bytes()
         changed["review-result"] += b" "
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             observe_generated(*values, schemas=changed)
 
     def test_empty_original_streams_are_valid_but_evidence_is_immutable_hash_bound_and_bounded(self):
-        from taskalong.trial_review import TrialReviewEvidence
+        from code_sensei.trial_review import TrialReviewEvidence
         value = b"original private bytes"
         key = hashlib.sha256(value).hexdigest()
         blobs = {key: value, hashlib.sha256(b"").hexdigest(): b""}
@@ -176,7 +176,7 @@ class TrialReviewObservationTests(unittest.TestCase):
         blobs[key] = b"changed"
         self.assertEqual(evidence.get(key), value)
         for invalid in ({"0" * 64: value}, {key: bytearray(value)}, {key: b"x" * 1_048_577}):
-            with self.assertRaises(TaskAlongError):
+            with self.assertRaises(CodeSenseiError):
                 TrialReviewEvidence.from_blobs(invalid)
 
 
