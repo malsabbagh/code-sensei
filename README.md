@@ -1,14 +1,19 @@
-# TaskAlong
+# CodeSensei
 
-Experimental local CLI for durable development tasks and configured provider
-coding runs. Provider output is staged for manual patch review. This candidate
-is not a package-registry release.
+CodeSensei is an experimental local coding harness. It lets you choose the
+language model that fits each task without switching interfaces. You describe
+the work, choose a configured provider, and review the proposed patch before
+applying it yourself.
 
-TaskAlong exposes `taskalong.api.RunService` and the `taskalong` console command.
-It records immutable tasks, attempts, ordered events, effects and independent
-evidence in SQLite, with fenced Git worktrees, bounded process supervision and
-exact-intent publication contracts. Independent checks and separately installed
-ReviewSensei results govern acceptance; worker output cannot grant authority.
+The CLI and Python package still use the name `taskalong`, so the examples
+below use that command. The Python entry point is `taskalong.api.RunService`.
+This candidate is not a package-registry release.
+
+CodeSensei records immutable tasks, attempts, ordered events, effects and
+independent evidence in SQLite. It uses fenced Git worktrees, bounded process
+supervision and exact-intent publication contracts. Independent checks and
+separately installed ReviewSensei results govern acceptance. A worker cannot
+approve its own output.
 
 ## What is available
 
@@ -64,7 +69,7 @@ receipt that Manager can retain after a manually reviewed proposal.
 ## Run a configured Muse provider
 
 Create a local JSON config containing the direct native executable path. Muse keeps
-its existing login; TaskAlong does not take an API key or start a login flow.
+its existing login. CodeSensei does not take an API key or start a login flow.
 `context` defaults to `include`, preserving preconfigured local context.
 
 ```json
@@ -96,7 +101,7 @@ permits only one linked 720-second successor. Both schedules retain
 the original claims and task. Nothing automatically retries or applies a patch.
 
 Set `context` to `exclude` to request full exclusion. The currently supported Muse
-client cannot guarantee that with its existing login, so TaskAlong fails clearly
+client cannot guarantee that with its existing login, so CodeSensei fails clearly
 before provider dispatch. `native-only` is an explicit partial option that passes
 Muse's foreign-context exclusion flag while retaining native personal context.
 For explicitly larger implementation tasks, opt in to the fixed
@@ -122,7 +127,7 @@ taskalong --version
 taskalong guide fixture
 ```
 
-This does not assume a TaskAlong registry upload exists. The complete synthetic
+This does not assume a `taskalong` registry upload exists. The complete synthetic
 [walkthrough](docs/fixture-walkthrough.md) uses external fixtures from the matching
 sdist and the separately installed released ReviewSensei 0.8.8 fixture backend.
 A core-only installation correctly blocks required review and acceptance.
@@ -145,7 +150,7 @@ claimed.
 
 ## License and provenance
 
-TaskAlong is licensed under the [MIT License](LICENSE). The complete copyright
+CodeSensei is licensed under the [MIT License](LICENSE). The complete copyright
 and permission notice is included in source and built distributions.
 See [provenance](PROVENANCE.md) and [dependency inventory](THIRD_PARTY.md).
 Dependencies retain their own licenses. Registry publication is a separate
