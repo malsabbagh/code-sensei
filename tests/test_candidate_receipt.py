@@ -9,7 +9,7 @@ import test_local_provider_runtime as runtime_controls
 from code_sensei import local_provider_runtime as owner
 from code_sensei.errors import CodeSenseiError
 from code_sensei.provider_evidence import retained_proposal
-from code_sensei.validation import canonical_bytes
+from code_sensei.validation import canonical_bytes, digest
 from code_sensei.workspace import git
 
 
@@ -317,6 +317,17 @@ class MuseCandidateReceiptTests(unittest.TestCase):
         self.assertEqual(len(fixture.calls), 1)
         self.assertEqual(result["implementation"]["qualification"], "experimental_proposal")
         self.assertFalse(result["independently_accepted"])
+        key = "provider-run:" + run["run_id"]
+        changed = run | {"execution": run["execution"] | {"reported_effort": "changed"}}
+        changed["digest"] = digest({k: v for k, v in changed.items() if k != "digest"})
+        # Even a resealed setting must equal the original full terminal event.
+        fixture.service._store.set_setting(key, changed)
+        try:
+            with self.assertRaises(CodeSenseiError) as caught:
+                receipt()
+            self.assertEqual(caught.exception.code, "muse_candidate_claim_mismatch")
+        finally:
+            fixture.service._store.set_setting(key, run)
         g("update-index", "--chmod=+x", "greeting.txt")
         (repo / "greeting.txt").chmod(0o755)
         g("commit", "-m", "Unapproved mode change")
