@@ -319,6 +319,12 @@ class MuseCandidateReceiptTests(unittest.TestCase):
         self.assertEqual(len(fixture.calls), 1)
         self.assertEqual(result["implementation"]["qualification"], "experimental_proposal")
         self.assertFalse(result["independently_accepted"])
+        for field, wrong in (("tree", "0" * 40), ("diff_sha256", "0" * 64),
+                             ("commit", earlier_base), ("repository", str(fixture.root))):
+            with self.subTest(candidate_field=field), self.assertRaises(CodeSenseiError) as caught:
+                fixture.service.candidate_receipt(repository=repo, candidate=shared() | {field: wrong},
+                                                  run_id=run["run_id"])
+            self.assertEqual(caught.exception.code, "candidate_source_mismatch")
         key = "provider-run:" + run["run_id"]
         changed = run | {"execution": run["execution"] | {"reported_effort": "changed"}}
         changed["digest"] = digest({k: v for k, v in changed.items() if k != "digest"})
@@ -376,3 +382,56 @@ class MuseCandidateReceiptTests(unittest.TestCase):
         with self.assertRaises(CodeSenseiError) as caught:
             receipt()
         self.assertEqual(caught.exception.code, "muse_candidate_proposal_mismatch")
+
+
+    def test_retained_muse_deletion_requires_the_file_to_be_absent(self):
+        import json
+        import test_muse_experimental as muse_controls
+        from code_sensei import supervised_pilot
+
+        fixture = muse_controls.ExperimentalMuseTests()
+        fixture.setUp()
+        self.addCleanup(fixture.tearDown)
+        repo = fixture.root / "delete-product"
+        repo.mkdir()
+        def g(*args, **kwargs):
+            return git(repo, *args, **kwargs)
+        g("init")
+        g("config", "user.name", "Receipt Fixture")
+        g("config", "user.email", "fixture@example.invalid")
+        g("config", "commit.gpgsign", "false")
+        original = repo / "greeting.txt"
+        original.write_text("hello\n")
+        (repo / ".gitignore").write_text("greeting.txt\n")
+        g("add", ".gitignore")
+        g("add", "-f", "greeting.txt")
+        g("commit", "-m", "Tracked base")
+        base = g("rev-parse", "HEAD")
+        fixture.bundle = fixture.root / "delete-bundle"
+        supervised_pilot.prepare(muse_controls.request() | {"base_commit": base, "task": "Delete greeting."},
+                                 output=str(fixture.bundle))
+        _, fixture.manifest = supervised_pilot._bundle(str(fixture.bundle))
+        fixture.configure()
+        process = fixture.process
+        def deletion(argv, **options):
+            result = process(argv, **options)
+            session = argv[argv.index("--session-id") + 1]
+            result.stdout = muse_controls.native_output(session, json.dumps({
+                "bundle_digest": fixture.manifest["digest"], "changes": {"greeting.txt": None}}))
+            return result
+        with patch.object(fixture, "process", side_effect=deletion):
+            run = fixture.run_fixture()
+        g("apply", "--index", run["proposal_path"])
+        g("commit", "-m", "Apply deletion")
+        head = g("rev-parse", "HEAD")
+        diff = g("diff", "--no-ext-diff", "--no-textconv", "--binary", base, head, "--", binary=True)
+        candidate = {"schema": "sensei.candidate/1.0", "repository": str(repo), "base_commit": base,
+                     "commit": head, "tree": g("rev-parse", "HEAD^{tree}"), "diff_sha256": hashlib.sha256(diff).hexdigest(),
+                     "dirty": False, "untracked_sha256": hashlib.sha256(b"[]").hexdigest(),
+                     "fixture_sha256": "a" * 64, "environment_sha256": "b" * 64}
+        self.assertFalse(original.exists())
+        self.assertEqual(fixture.service.candidate_receipt(repository=repo, candidate=candidate,
+                         run_id=run["run_id"])["state"], "candidate_observed")
+        original.write_text("ignored physical leftover\n")
+        with self.assertRaises(CodeSenseiError):
+            fixture.service.candidate_receipt(repository=repo, candidate=candidate, run_id=run["run_id"])
