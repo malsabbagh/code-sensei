@@ -9,8 +9,8 @@ import unittest
 import uuid
 from unittest.mock import patch
 
-from taskalong.errors import TaskAlongError
-from taskalong.executors.base import ExecutionRequest
+from code_sensei.errors import CodeSenseiError
+from code_sensei.executors.base import ExecutionRequest
 
 
 FIXTURE = '''import argparse,json,os,pathlib,sys,time
@@ -35,7 +35,7 @@ sys.exit(data.get('exit_code',0))
 
 class MuseCaptureTests(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory(prefix="taskalong-muse-synthetic-")
+        self.temp = tempfile.TemporaryDirectory(prefix="code-sensei-muse-synthetic-")
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name).resolve()
         self.workspace, self.output = self.root / "workspace", self.root / "output"
@@ -48,7 +48,7 @@ class MuseCaptureTests(unittest.TestCase):
             b'{}', self.workspace, self.output, 1, "b" * 64)
 
     def run_capture(self, data, **options):
-        from taskalong.executors.muse_capture import MuseCaptureConfig, capture_muse_turn
+        from code_sensei.executors.muse_capture import MuseCaptureConfig, capture_muse_turn
         config = MuseCaptureConfig(str(self.worker), hashlib.sha256(self.worker.read_bytes()).hexdigest(),
                                    "1.4.10-R6427.1", "requested-model", "fixture-profile", 1)
         request = replace(self.request, packet=json.dumps(data).encode())
@@ -93,7 +93,7 @@ class MuseCaptureTests(unittest.TestCase):
         self.assertFalse(receipt["independently_accepted"])
 
     def test_exit_zero_incorrect_code_still_fails_a_predetermined_independent_check(self):
-        from taskalong.process import run_bounded
+        from code_sensei.process import run_bounded
         receipt = self.run_capture({"write_bad": True}).observation()
         self.assertEqual(receipt["status"], "local_turn_completed")
         check = run_bounded([sys.executable, "-I", "-S", "-c",
@@ -152,7 +152,7 @@ class MuseCaptureTests(unittest.TestCase):
 
     def test_callback_refusal_is_not_sent_and_has_no_target_invocation(self):
         def refuse(_receipt):
-            raise TaskAlongError("synthetic_admission_revoked", "Safe refusal.", effect_outcome="not_sent")
+            raise CodeSenseiError("synthetic_admission_revoked", "Safe refusal.", effect_outcome="not_sent")
         receipt = self.run_capture({}, on_spawn=refuse).observation()
         self.assertEqual(receipt["status"], "not_sent")
         self.assertEqual(receipt["error"], "synthetic_admission_revoked")
@@ -169,7 +169,7 @@ class MuseCaptureTests(unittest.TestCase):
         self.assertTrue(receipt["process"]["termination_confirmed"])
 
     def test_uncertain_descendant_observation_cannot_complete_or_replay(self):
-        from taskalong.executors import muse_capture
+        from code_sensei.executors import muse_capture
         original = muse_capture.run_bounded
         def uncertain(*args, **kwargs):
             observed = original(*args, **kwargs)
@@ -178,13 +178,13 @@ class MuseCaptureTests(unittest.TestCase):
             receipt = self.run_capture({}).observation()
         self.assertEqual(receipt["status"], "unknown")
         self.assertEqual(receipt["error"], "muse_termination_unconfirmed")
-        with self.assertRaises(TaskAlongError) as failure:
+        with self.assertRaises(CodeSenseiError) as failure:
             self.run_capture({})
         self.assertEqual(failure.exception.code, "muse_capture_exists")
         self.assertEqual((self.workspace / "invocations.log").read_bytes(), b"1\n")
 
     def test_unstructured_supervisor_error_after_dispatch_is_unknown_not_not_sent(self):
-        from taskalong.executors import muse_capture
+        from code_sensei.executors import muse_capture
         original = muse_capture.run_bounded
         def lose_result(*args, **kwargs):
             observed = original(*args, **kwargs)
@@ -199,42 +199,42 @@ class MuseCaptureTests(unittest.TestCase):
         self.assertFalse(receipt["owned_cessation_confirmed"])
         self.assertEqual((result.directory / "stdout.bin").read_bytes(), b"retained")
         self.assertTrue((result.directory / "spawn.json").is_file())
-        with self.assertRaises(TaskAlongError) as failure:
+        with self.assertRaises(CodeSenseiError) as failure:
             self.run_capture({})
         self.assertEqual(failure.exception.code, "muse_capture_exists")
 
     def test_repeated_capture_never_overwrites_retained_result_or_launches_again(self):
         result = self.run_capture({})
-        with self.assertRaises(TaskAlongError) as failure:
+        with self.assertRaises(CodeSenseiError) as failure:
             self.run_capture({"stdout": [b"different".hex()]})
         self.assertEqual(failure.exception.code, "muse_capture_exists")
         self.assertEqual((result.directory / "receipt.json").read_bytes(), result.receipt_json)
         self.assertEqual((self.workspace / "invocations.log").read_bytes(), b"1\n")
 
     def test_capture_write_failure_preserves_primary_callback_error_and_blocks_replay(self):
-        from taskalong.executors import muse_capture
+        from code_sensei.executors import muse_capture
         original = muse_capture._save
         def write(directory, name, data):
             if name == "receipt.json":
                 raise OSError("PRIVATE_FILE_ERROR")
             return original(directory, name, data)
         def refuse(_receipt):
-            raise TaskAlongError("synthetic_admission_revoked", "Safe refusal.", effect_outcome="not_sent")
-        with patch.object(muse_capture, "_save", write), self.assertRaises(TaskAlongError) as failure:
+            raise CodeSenseiError("synthetic_admission_revoked", "Safe refusal.", effect_outcome="not_sent")
+        with patch.object(muse_capture, "_save", write), self.assertRaises(CodeSenseiError) as failure:
             self.run_capture({}, on_spawn=refuse)
         self.assertEqual(failure.exception.code, "muse_capture_not_durable")
         self.assertEqual(failure.exception.effect_outcome, "not_sent")
         self.assertEqual(failure.exception.recovery[0]["primary_error"], "synthetic_admission_revoked")
         self.assertNotIn("PRIVATE_FILE_ERROR", str(failure.exception))
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             self.run_capture({})
 
     def test_production_native_resume_and_invalid_limits_refuse_without_invocation(self):
-        from taskalong.executors.muse_capture import capabilities
+        from code_sensei.executors.muse_capture import capabilities
         for options in [{"qualification": "production"}, {"mode": "native"}, {"thread_id": "old"},
                         {"timeout_seconds": 0}, {"timeout_seconds": True}, {"max_output_bytes": True}]:
             with self.subTest(options=options):
-                with self.assertRaises(TaskAlongError) as failure:
+                with self.assertRaises(CodeSenseiError) as failure:
                     self.run_capture({}, **options)
                 self.assertEqual(failure.exception.effect_outcome, "not_sent")
         self.assertFalse(capabilities().structured_result)
@@ -244,7 +244,7 @@ class MuseCaptureTests(unittest.TestCase):
 
     def test_capture_control_directory_cannot_overlap_worker_workspace(self):
         self.request = replace(self.request, output_dir=self.workspace)
-        with self.assertRaises(TaskAlongError) as failure:
+        with self.assertRaises(CodeSenseiError) as failure:
             self.run_capture({})
         self.assertEqual(failure.exception.code, "muse_capture_path_unsafe")
         self.assertEqual(failure.exception.effect_outcome, "not_sent")

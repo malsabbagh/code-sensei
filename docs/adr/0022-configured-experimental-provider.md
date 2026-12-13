@@ -3,7 +3,7 @@
 Status: proposed; local configuration enables the experimental route.
 
 The user's product requirement replaces the development-only permanent refusal:
-a locally configured Muse provider must be usable through normal TaskAlong
+a locally configured Muse provider must be usable through normal Code Sensei
 configure-provider/run/status/result operations. There is no additional production
 activation, opaque proof receipt or unconditional live gate in this route.
 Existing production-qualified workflow contracts remain separate.

@@ -6,9 +6,9 @@ from pathlib import Path
 import unittest
 import uuid
 
-from taskalong.executors.claude_protocol import ClaudeStreamDecoder
-from taskalong.errors import TaskAlongError
-from taskalong.validation import loads
+from code_sensei.executors.claude_protocol import ClaudeStreamDecoder
+from code_sensei.errors import CodeSenseiError
+from code_sensei.validation import loads
 from test_codex_cli import fixture_packet, fixture_profile
 
 
@@ -66,7 +66,7 @@ class ClaudeProtocolTests(unittest.TestCase):
     def test_missing_denial_metadata_is_unknown_not_an_observed_denial(self):
         del self.result["permission_denials"]
         decoder = self.decoder()
-        with self.assertRaises(TaskAlongError) as error:
+        with self.assertRaises(CodeSenseiError) as error:
             decoder.feed(self.wire(self.init, self.result))
         self.assertEqual(error.exception.code, "claude_permission_status_unknown")
         self.assertEqual(error.exception.effect_outcome, "uncertain")
@@ -75,13 +75,13 @@ class ClaudeProtocolTests(unittest.TestCase):
         event = {"type": "user", "session_id": self.session,
                  "message": {"content": [{"type": "tool_result", "is_error": 1}]}}
         decoder = self.decoder()
-        with self.assertRaises(TaskAlongError) as error:
+        with self.assertRaises(CodeSenseiError) as error:
             decoder.feed(self.wire(self.init, event, self.result))
         self.assertEqual(error.exception.code, "claude_tool_status_invalid")
 
     def expect_wire_error(self, events, code, *, exit_code=0, **limits):
         decoder = self.decoder(**limits)
-        with self.assertRaises(TaskAlongError) as caught:
+        with self.assertRaises(CodeSenseiError) as caught:
             decoder.feed(self.wire(*events))
             decoder.finish(exit_code=exit_code)
         self.assertEqual(caught.exception.code, code)
@@ -101,7 +101,7 @@ class ClaudeProtocolTests(unittest.TestCase):
         for extra in ({"status": "blocked"}, {"blockers": ["still blocked"]}, {"deviations": ["changed scope"]}):
             # Values not admitted by the schema are also invalid, never repaired.
             decoder = self.decoder()
-            with self.subTest(extra=extra), self.assertRaises(TaskAlongError):
+            with self.subTest(extra=extra), self.assertRaises(CodeSenseiError):
                 decoder.feed(self.wire(self.init, self.result | {"structured_output": self.worker | extra}))
 
     def test_session_and_reported_model_never_silently_change(self):
@@ -142,7 +142,7 @@ class ClaudeProtocolTests(unittest.TestCase):
             self.expect_wire_error([self.init, {"type": kind, "session_id": self.session}], "claude_event_unsupported")
         decoder = self.decoder()
         decoder.feed(self.wire(self.init, self.result).rstrip(b"\n"))
-        with self.assertRaises(TaskAlongError) as error:decoder.finish(exit_code=0)
+        with self.assertRaises(CodeSenseiError) as error:decoder.finish(exit_code=0)
         self.assertEqual(error.exception.code, "claude_stream_truncated")
 
     def test_json_encoding_duplicate_keys_and_nesting_are_bounded(self):
@@ -152,16 +152,16 @@ class ClaudeProtocolTests(unittest.TestCase):
                     b'{"x":'+b'['*40+b'0'+b']'*40+b'}\n'):
             with self.subTest(raw_hash=hashlib.sha256(raw).hexdigest()):
                 decoder = self.decoder()
-                with self.assertRaises(TaskAlongError) as error:decoder.feed(raw)
+                with self.assertRaises(CodeSenseiError) as error:decoder.feed(raw)
                 self.assertEqual(error.exception.code, "claude_frame_invalid")
 
     def test_line_total_and_frame_limits_fail_before_unbounded_retention(self):
         decoder = self.decoder(max_line_bytes=16)
-        with self.assertRaises(TaskAlongError) as error:decoder.feed(b"x"*17)
+        with self.assertRaises(CodeSenseiError) as error:decoder.feed(b"x"*17)
         self.assertEqual(error.exception.code, "claude_line_limit")
         raw = self.wire(self.init, self.result)
         decoder = self.decoder(max_output_bytes=len(raw)-1)
-        with self.assertRaises(TaskAlongError) as error:decoder.feed(raw)
+        with self.assertRaises(CodeSenseiError) as error:decoder.feed(raw)
         self.assertEqual(error.exception.code, "claude_output_limit")
         self.expect_wire_error([self.init, self.result], "claude_frame_limit", max_frames=1)
 
@@ -180,30 +180,30 @@ class ClaudeProtocolTests(unittest.TestCase):
     def test_parser_failure_is_sticky_and_does_not_echo_vendor_text(self):
         decoder = self.decoder()
         canary = b"SYNTHETIC_PRIVATE_PAYLOAD"
-        with self.assertRaises(TaskAlongError) as first:decoder.feed(b"{"+canary+b"\n")
+        with self.assertRaises(CodeSenseiError) as first:decoder.feed(b"{"+canary+b"\n")
         self.assertNotIn(canary.decode(), str(first.exception))
-        with self.assertRaises(TaskAlongError) as later:decoder.feed(self.wire(self.init, self.result))
+        with self.assertRaises(CodeSenseiError) as later:decoder.feed(self.wire(self.init, self.result))
         self.assertIs(first.exception, later.exception)
-        with self.assertRaises(TaskAlongError) as finish:decoder.finish(exit_code=0)
+        with self.assertRaises(CodeSenseiError) as finish:decoder.finish(exit_code=0)
         self.assertIs(first.exception, finish.exception)
 
     def test_sealed_result_is_idempotent_but_more_input_is_refused(self):
         decoder = self.decoder();decoder.feed(self.wire(self.init, self.result))
         first = decoder.finish(exit_code=0)
         self.assertIs(first, decoder.finish(exit_code=0))
-        with self.assertRaises(TaskAlongError):decoder.feed(b"new input\n")
-        with self.assertRaises(TaskAlongError):decoder.finish(exit_code=0)
+        with self.assertRaises(CodeSenseiError):decoder.feed(b"new input\n")
+        with self.assertRaises(CodeSenseiError):decoder.finish(exit_code=0)
 
     def test_limits_and_binding_errors_are_predecode_not_sent(self):
         for kwargs in ({"max_frames": True}, {"max_output_bytes": -1}, {"max_line_bytes": 0}):
-            with self.subTest(kwargs=kwargs), self.assertRaises(TaskAlongError) as error:self.decoder(**kwargs)
+            with self.subTest(kwargs=kwargs), self.assertRaises(CodeSenseiError) as error:self.decoder(**kwargs)
             self.assertEqual(error.exception.effect_outcome, "not_sent")
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             ClaudeStreamDecoder(self.packet, expected_session_id="latest", expected_model=self.model)
 
     def test_module_installation_does_not_register_a_claude_launcher(self):
-        from taskalong.executors.registry import executor_for
-        with self.assertRaises(TaskAlongError) as error:executor_for({"adapter": "claude-code"})
+        from code_sensei.executors.registry import executor_for
+        with self.assertRaises(CodeSenseiError) as error:executor_for({"adapter": "claude-code"})
         self.assertEqual(error.exception.code, "adapter_unavailable")
 
     def test_cost_normalization_is_independent_of_ambient_decimal_context(self):
@@ -219,11 +219,11 @@ class ClaudeProtocolTests(unittest.TestCase):
 
     def test_initial_provider_failure_is_not_ignored(self):
         for change in ({"error": "synthetic provider failure"}, {"api_error_status": 401}):
-            with self.subTest(change=change), self.assertRaises(TaskAlongError):
+            with self.subTest(change=change), self.assertRaises(CodeSenseiError):
                 decoder = self.decoder()
                 decoder.feed(self.wire(self.init | change, self.result))
 
     def test_initial_unsolicited_origin_is_not_ignored(self):
         decoder = self.decoder()
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             decoder.feed(self.wire(self.init | {"origin": {"kind": "peer"}}, self.result))

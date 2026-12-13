@@ -6,12 +6,12 @@ from pathlib import Path
 import unittest
 from unittest.mock import patch
 
-from taskalong.api import RunService
-from taskalong import muse_experimental as muse, muse_successor as successor
-from taskalong import supervised_pilot as pilot
-from taskalong.muse_effort_amendment import derive
-from taskalong.errors import TaskAlongError
-from taskalong.validation import canonical_bytes, digest
+from code_sensei.api import RunService
+from code_sensei import muse_experimental as muse, muse_successor as successor
+from code_sensei import supervised_pilot as pilot
+from code_sensei.muse_effort_amendment import derive
+from code_sensei.errors import CodeSenseiError
+from code_sensei.validation import canonical_bytes, digest
 import test_muse_interrupted_recovery as interrupted_fixtures
 
 
@@ -59,7 +59,7 @@ class MuseHighSuccessorTests(unittest.TestCase):
         for model in (None, False, [], {}, ""):
             invalid.append({**self.high_manifest["request"], "model": model})
         for request in invalid:
-            with self.subTest(request=request), patch.object(self.store, "setting", side_effect=AssertionError("no history lookup")), self.assertRaises(TaskAlongError) as caught:
+            with self.subTest(request=request), patch.object(self.store, "setting", side_effect=AssertionError("no history lookup")), self.assertRaises(CodeSenseiError) as caught:
                 successor.guard_effort_replay(self.store, request)
             self.assertEqual(caught.exception.code, "pilot_request_invalid")
             self.assertEqual(caught.exception.effect_outcome, "not_sent")
@@ -74,7 +74,7 @@ class MuseHighSuccessorTests(unittest.TestCase):
             output = self.root / f"invalid-high-{index}"
             with self.subTest(index=index), patch.object(successor, "guard_effort_replay", side_effect=AssertionError("validated requests only")), \
                     patch.object(muse, "_preflight", side_effect=AssertionError("no preflight")), \
-                    patch.object(muse, "run_foreground_experiment", side_effect=AssertionError("no provider")), self.assertRaises(TaskAlongError) as caught:
+                    patch.object(muse, "run_foreground_experiment", side_effect=AssertionError("no provider")), self.assertRaises(CodeSenseiError) as caught:
                 self.service.run_provider(request=request, output=str(output))
             self.assertEqual(caught.exception.code, "pilot_request_invalid")
             self.assertFalse(output.exists())
@@ -134,17 +134,17 @@ class MuseHighSuccessorTests(unittest.TestCase):
         with patch.object(muse, "_preflight", side_effect=AssertionError("no preflight replay")), \
                 patch.object(muse, "run_foreground_experiment", side_effect=AssertionError("no provider replay")):
             self.assertEqual(self.execute(proof), result)
-            with self.assertRaises(TaskAlongError): self.execute(proof, key="another-key")
-            with self.assertRaises(TaskAlongError): self.execute(proof, key="wrong-reason", reason="interrupted")
-            with self.assertRaises(TaskAlongError):
+            with self.assertRaises(CodeSenseiError): self.execute(proof, key="another-key")
+            with self.assertRaises(CodeSenseiError): self.execute(proof, key="wrong-reason", reason="interrupted")
+            with self.assertRaises(CodeSenseiError):
                 self.service.provider_successor_plan(predecessor=result["run_id"], reason="interrupted-high")
         self.assert_original()
 
     def test_preflight_failure_consumes_shared_original_slot_and_retains_high_config(self):
         proof = self.plan()
-        with patch.object(muse, "_preflight", side_effect=TaskAlongError("synthetic_preflight", "Unavailable.")) as preflight, \
+        with patch.object(muse, "_preflight", side_effect=CodeSenseiError("synthetic_preflight", "Unavailable.")) as preflight, \
                 patch.object(muse, "run_foreground_experiment", side_effect=AssertionError("no provider")):
-            with self.assertRaises(TaskAlongError): self.execute(proof)
+            with self.assertRaises(CodeSenseiError): self.execute(proof)
         self.assertEqual(preflight.call_count, 1)
         reservation = self.store.setting("provider-successor:muse:" + self.original["run_id"])
         self.assertEqual(reservation["format"], "manual-muse-successor/5")
@@ -156,15 +156,15 @@ class MuseHighSuccessorTests(unittest.TestCase):
             observed = self.execute(proof)
             self.assertEqual(observed["state"], "blocked")
             self.assertEqual(observed["run_id"], reservation["run_id"])
-            with self.assertRaises(TaskAlongError): self.execute(proof, key="fresh-key")
+            with self.assertRaises(CodeSenseiError): self.execute(proof, key="fresh-key")
         self.assert_original()
 
     def test_wrong_reason_and_changed_scope_refuse_before_reservation(self):
         proof = self.plan()
-        with self.assertRaises(TaskAlongError): self.execute(proof, reason="interrupted")
+        with self.assertRaises(CodeSenseiError): self.execute(proof, reason="interrupted")
         for changes in ({"context": "native-only"}, {"attempt_seconds": 720}, {"reasoning_effort": "high"}, {"model": "other-model"}):
             self.fixture.configure(**changes)
-            with self.subTest(changes=changes), self.assertRaises(TaskAlongError): self.execute(proof)
+            with self.subTest(changes=changes), self.assertRaises(CodeSenseiError): self.execute(proof)
             self.assertIsNone(self.store.setting("provider-successor:muse:" + self.original["run_id"]))
             self.assertFalse(successor._anchor(self.original).exists())
             self.fixture.configure()
@@ -174,12 +174,12 @@ class MuseHighSuccessorTests(unittest.TestCase):
         proof = self.plan()
         with RunService(self.root / "copied-state") as copied:
             self.store.db.backup(copied._store.db)
-            with patch.object(muse, "_preflight", side_effect=TaskAlongError("synthetic_preflight", "Unavailable.")):
-                with self.assertRaises(TaskAlongError): self.execute(proof)
-            with self.assertRaises(TaskAlongError): self.plan(copied)
+            with patch.object(muse, "_preflight", side_effect=CodeSenseiError("synthetic_preflight", "Unavailable.")):
+                with self.assertRaises(CodeSenseiError): self.execute(proof)
+            with self.assertRaises(CodeSenseiError): self.plan(copied)
             copied._store.db.backup(self.store.db)
             with patch.object(muse, "_preflight", side_effect=AssertionError("no restored replay")):
-                with self.assertRaises(TaskAlongError): self.execute(proof)
+                with self.assertRaises(CodeSenseiError): self.execute(proof)
         self.assert_original()
 
     def test_reserved_high_run_alias_blocks_ordinary_high_after_explicit_reconfigure(self):
@@ -193,7 +193,7 @@ class MuseHighSuccessorTests(unittest.TestCase):
         self.assertEqual(self.store.setting("provider:muse"), self.high_config)
         output = self.root / "ordinary-high-replay"
         with patch.object(muse, "_preflight") as preflight, patch.object(muse, "run_foreground_experiment") as owner, \
-                self.assertRaises(TaskAlongError):
+                self.assertRaises(CodeSenseiError):
             self.service.run_provider(request=copy.deepcopy(self.high_manifest["request"]), output=str(output))
         preflight.assert_not_called(); owner.assert_not_called()
         self.assertFalse(output.exists())
@@ -206,8 +206,8 @@ class MuseHighSuccessorTests(unittest.TestCase):
         proof = self.plan()
         with RunService(self.root / "before-high-state") as backup:
             self.store.db.backup(backup._store.db)
-            with patch.object(muse, "_preflight", side_effect=TaskAlongError("synthetic_preflight", "Unavailable.")):
-                with self.assertRaises(TaskAlongError): self.execute(proof)
+            with patch.object(muse, "_preflight", side_effect=CodeSenseiError("synthetic_preflight", "Unavailable.")):
+                with self.assertRaises(CodeSenseiError): self.execute(proof)
             self.assertTrue(successor._anchor(self.original).is_dir())
             backup._store.db.backup(self.store.db)
         self.assertIsNone(self.store.setting("provider-claim:muse:" + self.high_manifest["digest"]))
@@ -217,7 +217,7 @@ class MuseHighSuccessorTests(unittest.TestCase):
             request = copy.deepcopy(self.high_manifest["request"]); request["model"] = model
             output = self.root / f"restored-high-replay-{index}"
             with self.subTest(model=model), patch.object(muse, "_preflight") as preflight, \
-                    patch.object(muse, "run_foreground_experiment") as owner, self.assertRaises(TaskAlongError):
+                    patch.object(muse, "run_foreground_experiment") as owner, self.assertRaises(CodeSenseiError):
                 self.service.run_provider(request=request, output=str(output))
             preflight.assert_not_called(); owner.assert_not_called()
             self.assertFalse(output.exists())
@@ -232,7 +232,7 @@ class MuseHighSuccessorTests(unittest.TestCase):
             manifest, _ = pilot._manifest(request)
             output = self.root / f"unlinked-high-{index}"
             with self.subTest(model=model), patch.object(muse, "_preflight") as preflight, \
-                    patch.object(muse, "run_foreground_experiment") as owner, self.assertRaises(TaskAlongError) as caught:
+                    patch.object(muse, "run_foreground_experiment") as owner, self.assertRaises(CodeSenseiError) as caught:
                 self.service.run_provider(request=request, output=str(output))
             self.assertEqual(caught.exception.code, "provider_successor_link_required")
             preflight.assert_not_called(); owner.assert_not_called()
@@ -257,8 +257,8 @@ class MuseHighSuccessorTests(unittest.TestCase):
         self.assertEqual(alias["run_id"], existing["run_id"])
         self.fixture.configure()
         with patch.object(muse, "_preflight") as preflight, patch.object(muse, "run_foreground_experiment") as owner:
-            with self.assertRaises(TaskAlongError): self.plan()
-            with self.assertRaises(TaskAlongError): self.execute(proof)
+            with self.assertRaises(CodeSenseiError): self.plan()
+            with self.assertRaises(CodeSenseiError): self.execute(proof)
         preflight.assert_not_called(); owner.assert_not_called()
         self.assertFalse(successor._anchor(self.original).exists())
         self.assertIsNone(self.store.setting("provider-successor:muse:" + self.original["run_id"]))
@@ -284,7 +284,7 @@ class MuseHighSuccessorTests(unittest.TestCase):
         self.fixture.configure()
         with patch.object(muse, "_preflight") as preflight, patch.object(muse, "run_foreground_experiment") as owner:
             for action in (self.plan, lambda: self.execute(proof)):
-                with self.assertRaises(TaskAlongError) as caught: action()
+                with self.assertRaises(CodeSenseiError) as caught: action()
                 self.assertEqual(caught.exception.code, "provider_successor_effort_already_submitted")
         preflight.assert_not_called(); owner.assert_not_called()
         self.assertFalse(successor._anchor(self.original).exists())
@@ -307,7 +307,7 @@ class MuseHighSuccessorTests(unittest.TestCase):
             return config
         with patch.object(successor, "_dispatch_configuration", side_effect=raced) as dispatch, \
                 patch.object(muse, "_preflight") as preflight, patch.object(muse, "run_foreground_experiment") as owner, \
-                self.assertRaises(TaskAlongError) as caught:
+                self.assertRaises(CodeSenseiError) as caught:
             self.execute(proof)
         self.assertEqual(caught.exception.code, "provider_successor_effort_already_submitted")
         self.assertEqual(dispatch.call_count, 1)
@@ -321,7 +321,7 @@ class MuseHighSuccessorTests(unittest.TestCase):
 
     def test_original_high_run_is_not_a_max_to_high_amendment(self):
         fixture = interrupted_fixture("high"); self.addCleanup(fixture.doCleanups)
-        with patch.object(muse, "run_foreground_experiment", side_effect=AssertionError("no provider")), self.assertRaises(TaskAlongError):
+        with patch.object(muse, "run_foreground_experiment", side_effect=AssertionError("no provider")), self.assertRaises(CodeSenseiError):
             fixture.service.provider_successor_plan(predecessor=fixture.original["run_id"], reason="interrupted-high")
         self.assertFalse(successor._anchor(fixture.original).exists())
         self.assertEqual(fixture.plan()["format"], "manual-muse-successor-plan/4")
@@ -332,7 +332,7 @@ class MuseHighSuccessorTests(unittest.TestCase):
         for field, value in (("to_effort", "max"), ("configuration_digest", "0" * 64), ("bundle_digest", "0" * 64)):
             forged = copy.deepcopy(proof); forged["amendment"][field] = value
             forged["amendment"]["digest"] = digest(forged["amendment"]); forged["digest"] = digest(forged)
-            with self.subTest(field=field), patch.object(muse, "run_foreground_experiment") as owner, self.assertRaises(TaskAlongError):
+            with self.subTest(field=field), patch.object(muse, "run_foreground_experiment") as owner, self.assertRaises(CodeSenseiError):
                 self.execute(forged)
             owner.assert_not_called()
             self.assertFalse(successor._anchor(self.original).exists())
@@ -345,7 +345,7 @@ class MuseHighSuccessorTests(unittest.TestCase):
             self.fixture.configure(reasoning_effort="high")
             return real(*args, **kwargs)
         with patch.object(muse, "run", side_effect=reconfigured), patch.object(muse, "_preflight") as preflight, \
-                patch.object(muse, "run_foreground_experiment") as owner, self.assertRaises(TaskAlongError) as caught:
+                patch.object(muse, "run_foreground_experiment") as owner, self.assertRaises(CodeSenseiError) as caught:
             self.execute(proof)
         self.assertEqual(caught.exception.code, "provider_successor_plan_changed")
         preflight.assert_not_called(); owner.assert_not_called()
@@ -375,7 +375,7 @@ class MuseHighSuccessorTests(unittest.TestCase):
             kwargs["_successor"] = reservation
             return real(*args, **kwargs)
         with patch.object(muse, "run", side_effect=aliased), \
-                patch.object(muse, "run_foreground_experiment", side_effect=self.fixture.child) as owner, self.assertRaises(TaskAlongError) as caught:
+                patch.object(muse, "run_foreground_experiment", side_effect=self.fixture.child) as owner, self.assertRaises(CodeSenseiError) as caught:
             self.execute(proof)
         self.assertEqual(caught.exception.code, "provider_successor_history_changed")
         owner.assert_not_called()
@@ -389,7 +389,7 @@ class MuseHighSuccessorTests(unittest.TestCase):
             value["context"] = "native-only"; value["digest"] = digest(value)
             self.store.set_setting("provider-config:" + self.high_config["digest"], value)
             return real(*args, **kwargs)
-        with patch.object(muse, "run", side_effect=changed), patch.object(muse, "run_foreground_experiment") as owner, self.assertRaises(TaskAlongError):
+        with patch.object(muse, "run", side_effect=changed), patch.object(muse, "run_foreground_experiment") as owner, self.assertRaises(CodeSenseiError):
             self.execute(proof)
         owner.assert_not_called()
         self.assertIsNotNone(self.store.setting("provider-successor:muse:" + self.original["run_id"]))
@@ -410,7 +410,7 @@ class MuseHighSuccessorTests(unittest.TestCase):
             path.chmod(0o600); path.write_bytes(canonical_bytes(reservation)); path.chmod(0o400)
             kwargs["_successor"] = reservation
             return real(*args, **kwargs)
-        with patch.object(muse, "run", side_effect=changed), patch.object(muse, "run_foreground_experiment") as owner, self.assertRaises(TaskAlongError):
+        with patch.object(muse, "run", side_effect=changed), patch.object(muse, "run_foreground_experiment") as owner, self.assertRaises(CodeSenseiError):
             self.execute(proof)
         owner.assert_not_called()
         self.assert_original()

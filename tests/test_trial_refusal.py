@@ -4,10 +4,10 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from taskalong.errors import TaskAlongError
-from taskalong.store import Store
-from taskalong.validation import seal_versioned
-from taskalong.workflow import Workflow
+from code_sensei.errors import CodeSenseiError
+from code_sensei.store import Store
+from code_sensei.validation import seal_versioned
+from code_sensei.workflow import Workflow
 from test_antigravity_store import upgrade_through
 from test_trial_contracts import example_trial_spec
 
@@ -19,9 +19,9 @@ class TrialOperationalRefusalTests(unittest.TestCase):
             before = list(store.db.iterdump())
             with patch.object(store, "operation", side_effect=AssertionError("replay reached")), \
                     patch.object(store, "repository", side_effect=AssertionError("repository reached")), \
-                    patch("taskalong.workflow.inspect_repository", side_effect=AssertionError("Git reached")), \
+                    patch("code_sensei.workflow.inspect_repository", side_effect=AssertionError("Git reached")), \
                     patch("subprocess.Popen", side_effect=AssertionError("process reached")):
-                with self.assertRaises(TaskAlongError) as failure:
+                with self.assertRaises(CodeSenseiError) as failure:
                     Workflow(store).submit(task, operation_key="e1-submit")
             self.assertEqual(failure.exception.code, "trial_runtime_unqualified")
             self.assertEqual(list(store.db.iterdump()), before)
@@ -56,7 +56,7 @@ class TrialOperationalRefusalTests(unittest.TestCase):
                         patch("subprocess.Popen", side_effect=AssertionError("process reached")):
                     for name, call in calls.items():
                         with self.subTest(operation=name):
-                            with self.assertRaises(TaskAlongError) as failure:
+                            with self.assertRaises(CodeSenseiError) as failure:
                                 call()
                             self.assertEqual(failure.exception.code, "trial_runtime_unqualified")
                 self.assertEqual(list(store.db.iterdump()), before)

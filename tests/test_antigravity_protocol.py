@@ -9,8 +9,8 @@ import uuid
 
 from jsonschema import Draft202012Validator
 
-from taskalong.errors import TaskAlongError
-from taskalong.validation import canonical_bytes, loads, schema, schema_names, seal_versioned
+from code_sensei.errors import CodeSenseiError
+from code_sensei.validation import canonical_bytes, loads, schema, schema_names, seal_versioned
 
 
 def example_agy_config():
@@ -19,7 +19,7 @@ def example_agy_config():
         "projection": "antigravity-headless-fixture/1", "wire_version": "2.6",
         "installation_digest": "a" * 64, "provider_profile_digest": "b" * 64,
         "qualification": "synthetic", "registration": "operator_registered_fixture",
-        "executable": {"path": "/opt/taskalong/fixture-agy", "sha256": "c" * 64},
+        "executable": {"path": "/opt/code_sensei/fixture-agy", "sha256": "c" * 64},
         "credential_ref": "fixture-google-account", "expected_reported_model": "fixture-agy-model",
         "policy_digests": {"instructions": "d" * 64, "tools": "e" * 64,
                            "worker_sandbox": "f" * 64, "check_binding": "1" * 64},
@@ -39,7 +39,7 @@ def agy_packet():
             "workspace_id": str(uuid.uuid4()), "lease_generation": 1,
             "driver_config_digest": "a" * 64, "provider_profile_digest": "b" * 64},
         "remaining_budget": task["budget"], "qualification": "synthetic", "extensions": {},
-        "result_schema_id": "urn:taskalong:schema:v2.5:worker-result",
+        "result_schema_id": "urn:code-sensei:schema:v2.5:worker-result",
         "binding_digest": "4" * 64, "admission_digest": "3" * 64,
         "projection": "antigravity-headless-fixture/1", "session_policy": "fresh", "allowed_tools": ["write_file"],
     }, version="2.6")
@@ -61,21 +61,21 @@ class AntigravityContractTests(unittest.TestCase):
                          ("driver-config", "task-spec", "worker-packet", "packet-projection"))
         for name in schema_names(version="2.6"):
             value = schema(name, version="2.6")
-            self.assertEqual(value["$id"], "urn:taskalong:schema:v2.6:" + name)
+            self.assertEqual(value["$id"], "urn:code-sensei:schema:v2.6:" + name)
             Draft202012Validator.check_schema(value)
-        with self.assertRaises(TaskAlongError) as result_family:
+        with self.assertRaises(CodeSenseiError) as result_family:
             schema("worker-result", version="2.6")
         self.assertEqual(result_family.exception.code, "unknown_schema")
-        self.assertEqual(agy_packet()["result_schema_id"], "urn:taskalong:schema:v2.5:worker-result")
+        self.assertEqual(agy_packet()["result_schema_id"], "urn:code-sensei:schema:v2.5:worker-result")
         prior = json.loads((Path(__file__).parent / "fixtures/m7-contract-hashes.json").read_text())
         self.assertEqual(len(prior), 48)
         for path, expected in prior.items():
-            actual = resources.files("taskalong.resources").joinpath(path.removeprefix("src/taskalong/resources/")).read_bytes()
+            actual = resources.files("code_sensei.resources").joinpath(path.removeprefix("src/code_sensei/resources/")).read_bytes()
             self.assertEqual(hashlib.sha256(actual).hexdigest(), expected, path)
 
     def test_reader_is_immutable_and_refuses_foreign_or_unbounded_launch_options(self):
-        from taskalong.execution import read_task_spec, AntigravityTaskSpec
-        from taskalong.executors.config import AntigravityDriverConfig, CursorDriverConfig, read_driver_config
+        from code_sensei.execution import read_task_spec, AntigravityTaskSpec
+        from code_sensei.executors.config import AntigravityDriverConfig, CursorDriverConfig, read_driver_config
         from test_contracts import example_spec
         value = seal_versioned("driver-config", example_agy_config(), version="2.6")
         config = read_driver_config(value)
@@ -85,7 +85,7 @@ class AntigravityContractTests(unittest.TestCase):
         self.assertEqual(config.to_bytes(), before)
         with self.assertRaises(FrozenInstanceError):
             config._canonical = b"{}"
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             CursorDriverConfig.from_dict(config.to_dict())
         task = seal_versioned("task-spec", example_spec() | {"schema_version": "2.6", "execution": {
             "binding_digest": "a" * 64, "driver_config_digest": config.digest}}, version="2.6")
@@ -93,7 +93,7 @@ class AntigravityContractTests(unittest.TestCase):
         for change in ({"session_policy": "continue"}, {"extra_args": ["--dangerously-skip-permissions"]},
                        {"print_timeout_seconds": 0}, {"print_timeout_seconds": True},
                        {"input_framing": "text"}, {"print_timeout_seconds": 301}):
-            with self.subTest(change=change), self.assertRaises(TaskAlongError):
+            with self.subTest(change=change), self.assertRaises(CodeSenseiError):
                 seal_versioned("driver-config", example_agy_config() | {
                     "launch": example_agy_config()["launch"] | change}, version="2.6")
 
@@ -114,7 +114,7 @@ class AntigravityProtocolTests(unittest.TestCase):
         return b"".join((json.dumps(value, ensure_ascii=False) + "\n").encode() for value in events)
 
     def decoder(self, **limits):
-        from taskalong.executors.antigravity_protocol import AntigravityStreamDecoder
+        from code_sensei.executors.antigravity_protocol import AntigravityStreamDecoder
         return AntigravityStreamDecoder(self.packet, expected_model=self.model, expected_cwd=self.cwd, **limits)
 
     def step(self, index=7, status="DONE", **changes):
@@ -125,7 +125,7 @@ class AntigravityProtocolTests(unittest.TestCase):
 
     def expect_failure(self, events, code=None, *, exit_code=0, **limits):
         decoder = self.decoder(**limits)
-        with self.assertRaises(TaskAlongError) as failure:
+        with self.assertRaises(CodeSenseiError) as failure:
             decoder.feed(self.wire(*events))
             decoder.finish(exit_code=exit_code)
         if code:
@@ -187,12 +187,12 @@ class AntigravityProtocolTests(unittest.TestCase):
             event = self.step(tool_info=self.step()["step"]["tool_info"] | change)
             with self.subTest(change=change):
                 decoder = self.decoder()
-                with self.assertRaises(TaskAlongError) as first:
+                with self.assertRaises(CodeSenseiError) as first:
                     decoder.feed(self.wire(self.init, event, self.terminal))
-                with self.assertRaises(TaskAlongError) as later:
+                with self.assertRaises(CodeSenseiError) as later:
                     decoder.feed(self.wire(self.terminal))
                 self.assertIs(first.exception, later.exception)
-                with self.assertRaises(TaskAlongError):
+                with self.assertRaises(CodeSenseiError):
                     decoder.finish(exit_code=0)
         self.expect_failure([self.init, self.step(tool="shell"), self.terminal], "agy_tool_invalid")
 
@@ -247,18 +247,18 @@ class AntigravityProtocolTests(unittest.TestCase):
         self.expect_failure([self.init], "agy_stream_incomplete")
         self.expect_failure([self.init, self.terminal, self.terminal], "agy_event_after_terminal")
         for raw in (b'{"type":"init","type":"init"}\n', b'\xff\n', b'[]\n', b'\n', b'{"type":NaN}\n'):
-            with self.subTest(raw=raw), self.assertRaises(TaskAlongError):
+            with self.subTest(raw=raw), self.assertRaises(CodeSenseiError):
                 self.decoder().feed(raw)
         raw = self.wire(self.init, self.terminal)
         decoder = self.decoder()
         decoder.feed(raw[:-1])
-        with self.assertRaises(TaskAlongError) as truncated:
+        with self.assertRaises(CodeSenseiError) as truncated:
             decoder.finish(exit_code=0)
         self.assertEqual(truncated.exception.code, "agy_truncated_frame")
         for limits, code in (({"max_output_bytes": 10}, "agy_output_limit"),
                              ({"max_line_bytes": 10}, "agy_line_limit"),
                              ({"max_frames": 1}, "agy_frame_limit")):
-            with self.subTest(limits=limits), self.assertRaises(TaskAlongError) as failure:
+            with self.subTest(limits=limits), self.assertRaises(CodeSenseiError) as failure:
                 self.decoder(**limits).feed(raw)
             self.assertEqual(failure.exception.code, code)
 

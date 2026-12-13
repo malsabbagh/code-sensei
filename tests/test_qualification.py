@@ -10,17 +10,17 @@ from jsonschema import Draft202012Validator
 from unittest.mock import patch
 from pathlib import Path
 
-from taskalong.errors import TaskAlongError
+from code_sensei.errors import CodeSenseiError
 
-from taskalong.validation import canonical_bytes, schema, schema_names, seal_versioned
+from code_sensei.validation import canonical_bytes, schema, schema_names, seal_versioned
 
 
 NOW = "2026-10-22T12:00:00Z"
 
 
 def inputs():
-    from taskalong.bindings import ExecutionBinding, HarnessInstallation, ProviderProfile
-    root = resources.files("taskalong.resources").joinpath("examples/v2")
+    from code_sensei.bindings import ExecutionBinding, HarnessInstallation, ProviderProfile
+    root = resources.files("code_sensei.resources").joinpath("examples/v2")
     installation = HarnessInstallation(root.joinpath("harness-installation.json").read_bytes())
     provider = ProviderProfile(root.joinpath("provider-profile.json").read_bytes())
     b = json.loads(root.joinpath("execution-binding.json").read_bytes())
@@ -87,7 +87,7 @@ def measured(capability, facts, outcome="supported", *, binding=None, context=No
 
 
 def run_case(receipt, blobs, *, policy=None, binding=None, context=None, mode="start", now=NOW):
-    from taskalong.qualification import EvidenceStore, TrustPolicy, evaluate
+    from code_sensei.qualification import EvidenceStore, TrustPolicy, evaluate
     b, i, p, original_context = inputs()
     return evaluate(binding if binding is not None else b, installation=i, provider=p,
         context=context if context is not None else original_context, mode=mode, receipts=[receipt],
@@ -97,9 +97,9 @@ def run_case(receipt, blobs, *, policy=None, binding=None, context=None, mode="s
 
 class QualificationResourceTests(unittest.TestCase):
     def test_packaged_offline_example_reproduces_sealed_decision_and_report(self):
-        from taskalong.bindings import ExecutionBinding, HarnessInstallation, ProviderProfile
-        from taskalong.qualification import EvidenceStore, QualificationReceipt, QualificationDecision, CapabilityReport, TrustPolicy, evaluate
-        root = resources.files("taskalong.resources")
+        from code_sensei.bindings import ExecutionBinding, HarnessInstallation, ProviderProfile
+        from code_sensei.qualification import EvidenceStore, QualificationReceipt, QualificationDecision, CapabilityReport, TrustPolicy, evaluate
+        root = resources.files("code_sensei.resources")
         example = root.joinpath("examples/v2.1")
         binding = ExecutionBinding(example.joinpath("binding-fixture.json").read_bytes())
         installation = HarnessInstallation(root.joinpath("examples/v2/harness-installation.json").read_bytes())
@@ -117,26 +117,26 @@ class QualificationResourceTests(unittest.TestCase):
         self.assertFalse(result.report.to_dict()["production_dispatch_allowed"])
 
     def test_new_records_do_not_redefine_m1_version_or_examples(self):
-        from taskalong.qualification import QualificationReceipt
+        from code_sensei.qualification import QualificationReceipt
         self.assertEqual(set(schema_names(version="2.0")), {"harness-installation", "provider-profile", "execution-binding"})
         expected = {"qualification-receipt", "qualification-decision", "capability-report"}
         self.assertEqual(set(schema_names(version="2.1")), expected)
         for name in expected:
             doc = schema(name, version="2.1")
             Draft202012Validator.check_schema(doc)
-            self.assertEqual(doc["$id"], "urn:taskalong:schema:v2.1:" + name)
-        raw = resources.files("taskalong.resources").joinpath("examples/v2.1/qualification-receipt.json").read_bytes()
+            self.assertEqual(doc["$id"], "urn:code-sensei:schema:v2.1:" + name)
+        raw = resources.files("code_sensei.resources").joinpath("examples/v2.1/qualification-receipt.json").read_bytes()
         receipt = QualificationReceipt(raw)
         self.assertEqual(receipt.to_dict()["schema_version"], "2.1")
         frozen = json.loads((Path(__file__).parent / "fixtures/m1-contract-hashes.json").read_text())
         for name, expected_hash in frozen.items():
-            self.assertEqual(hashlib.sha256(resources.files("taskalong.resources").joinpath(name).read_bytes()).hexdigest(), expected_hash)
+            self.assertEqual(hashlib.sha256(resources.files("code_sensei.resources").joinpath(name).read_bytes()).hexdigest(), expected_hash)
 
 
 class QualificationTests(unittest.TestCase):
     def test_start_mode_cannot_report_native_resume_support(self):
-        from taskalong.bindings import ExecutionBinding
-        from taskalong.qualification import EvidenceStore, TrustPolicy, evaluate
+        from code_sensei.bindings import ExecutionBinding
+        from code_sensei.qualification import EvidenceStore, TrustPolicy, evaluate
         b, i, p, context = inputs()
         data = b.to_dict()
         data["required_capabilities"] = ["native_resume", "start"]
@@ -160,7 +160,7 @@ class QualificationTests(unittest.TestCase):
                 self.assertEqual(result["rejected_receipts"], [{"input_index": 1, "reason_code": "mode_mismatch"}])
 
     def test_native_resume_requires_exact_prior_session_and_separate_mode(self):
-        from taskalong.bindings import ExecutionBinding
+        from code_sensei.bindings import ExecutionBinding
         b, _, _, context = inputs()
         data = b.to_dict()
         data["required_capabilities"] = ["native_resume"]
@@ -176,11 +176,11 @@ class QualificationTests(unittest.TestCase):
         self.assertEqual(changed.decision.to_dict()["rejected_receipts"][0]["reason_code"], "subject_mismatch")
         start = reseal(receipt | {"mode": "start"})
         self.assertEqual(run_case(start, blobs, binding=binding, context=context, mode="native_resume").decision.to_dict()["rejected_receipts"][0]["reason_code"], "mode_mismatch")
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             run_case(receipt, blobs, binding=binding, mode="native_resume")
 
     def test_rotation_preserves_binding_and_prior_decision_and_conflicts_fail_closed(self):
-        from taskalong.qualification import EvidenceStore, TrustPolicy, evaluate
+        from code_sensei.qualification import EvidenceStore, TrustPolicy, evaluate
         b, i, p, context = inputs()
         original, blobs = example_receipt()
         first = run_case(original, blobs)
@@ -201,18 +201,18 @@ class QualificationTests(unittest.TestCase):
             self.assertEqual(len(result.decision.to_dict()["verified_receipt_digests"]), 2)
 
     def test_snapshot_inputs_and_contracts_are_strict_and_bounded(self):
-        from taskalong.qualification import EvidenceStore, TrustPolicy, evaluate
+        from code_sensei.qualification import EvidenceStore, TrustPolicy, evaluate
         receipt, blobs = example_receipt()
         bad = policy_for(receipt)
         bad["approvals"][0]["digest"] = "0" * 64
-        with self.assertRaises(TaskAlongError):TrustPolicy.from_dict(bad)
+        with self.assertRaises(CodeSenseiError):TrustPolicy.from_dict(bad)
         data = b"x" * 1_048_577
-        with self.assertRaises(TaskAlongError):EvidenceStore.from_blobs({hashlib.sha256(data).hexdigest(): data})
+        with self.assertRaises(CodeSenseiError):EvidenceStore.from_blobs({hashlib.sha256(data).hexdigest(): data})
         b, i, p, context = inputs()
         trust = TrustPolicy.from_dict(policy_for(receipt))
         for extra in ({"mode": {}}, {"minimum_level": []}, {"now": "2026-10-22 12:00:00Z"}, {"receipts": [receipt] * 65}):
             args = {"installation": i, "provider": p, "context": context, "mode": "start", "receipts": [receipt], "trust": trust, "evidence": EvidenceStore.from_blobs(blobs), "now": NOW, **extra}
-            with self.subTest(extra=extra), self.assertRaises(TaskAlongError):evaluate(b, **args)
+            with self.subTest(extra=extra), self.assertRaises(CodeSenseiError):evaluate(b, **args)
 
     def test_verified_receipt_limitations_survive_the_report(self):
         receipt, blobs = example_receipt()
@@ -262,12 +262,12 @@ class QualificationTests(unittest.TestCase):
             self.assertEqual(run_case(receipt, blobs, now=now).decision.to_dict()["rejected_receipts"][0]["reason_code"], "receipt_not_current")
 
     def test_missing_tampered_or_mismatched_raw_evidence_never_qualifies(self):
-        from taskalong.qualification import EvidenceStore
+        from code_sensei.qualification import EvidenceStore
         receipt, blobs = example_receipt()
         obs_ref = receipt["results"][0]["evidence_refs"][0]
         for data in ({}, {obs_ref["sha256"]: blobs[obs_ref["sha256"]]}):
             self.assertEqual(run_case(receipt, data).decision.to_dict()["rejected_receipts"][0]["reason_code"], "evidence_missing")
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             EvidenceStore.from_blobs({obs_ref["sha256"]: b"tampered bytes"})
         wrong_size = copy.deepcopy(receipt)
         wrong_size["results"][0]["evidence_refs"][0]["size_bytes"] += 1
@@ -285,7 +285,7 @@ class QualificationTests(unittest.TestCase):
         self.assertEqual(run_case(reseal(changed), {**blobs, hashlib.sha256(malformed).hexdigest(): malformed}).decision.to_dict()["rejected_receipts"][0]["reason_code"], "evidence_invalid")
 
     def test_delivered_signal_is_not_cessation_and_local_is_not_remote(self):
-        from taskalong.bindings import ExecutionBinding
+        from code_sensei.bindings import ExecutionBinding
         b = inputs()[0].to_dict() | {"required_capabilities": ["local_cessation"]}
         binding = ExecutionBinding.from_dict(seal_versioned("execution-binding", b, version="2.0"))
         for descendant, outcome in ((None, "unknown"), (False, "unsupported"), (True, "supported")):
@@ -299,7 +299,7 @@ class QualificationTests(unittest.TestCase):
                 self.assertEqual(run_case(forged, blobs, binding=binding, mode="cancel").decision.to_dict()["rejected_receipts"][0]["reason_code"], "evidence_outcome_mismatch")
 
     def test_hard_caps_require_complete_facts_and_exact_numeric_limit(self):
-        from taskalong.bindings import ExecutionBinding
+        from code_sensei.bindings import ExecutionBinding
         for cap, key, flag in (("hard_token_cap", "max_tokens", "hard_token_cap_required"), ("hard_cost_cap", "max_cost_micro_usd", "hard_cost_cap_required")):
             b = inputs()[0].to_dict()
             b["required_capabilities"] = [cap]
@@ -315,7 +315,7 @@ class QualificationTests(unittest.TestCase):
                 self.assertFalse(result["production_dispatch_allowed"])
 
     def test_frozen_receipts_policy_and_report_preserve_null_usage(self):
-        from taskalong.qualification import QualificationReceipt, TrustPolicy
+        from code_sensei.qualification import QualificationReceipt, TrustPolicy
         receipt, blobs = example_receipt()
         frozen = QualificationReceipt.from_dict(receipt)
         receipt["subject"]["host_digest"] = "e" * 64
@@ -329,11 +329,11 @@ class QualificationTests(unittest.TestCase):
         result = run_case(frozen.to_dict(), blobs)
         self.assertIsNone(result.report.to_dict()["per_receipt_usage"][0]["usage"]["cost_micro_usd"])
         for change in ({"qualified": True}, {"schema_version": "2.0"}, {"usage": {"input_tokens": 1.5, "output_tokens": None, "cost_micro_usd": None}}, {"usage": {"input_tokens": 2**53, "output_tokens": None, "cost_micro_usd": None}}):
-            with self.subTest(change=change), self.assertRaises(TaskAlongError):
+            with self.subTest(change=change), self.assertRaises(CodeSenseiError):
                 QualificationReceipt.from_dict(frozen.to_dict() | change)
 
     def test_exact_approved_capture_satisfies_only_requested_fixture_level(self):
-        from taskalong.qualification import EvidenceStore, QualificationReceipt, TrustPolicy, evaluate
+        from code_sensei.qualification import EvidenceStore, QualificationReceipt, TrustPolicy, evaluate
         b, i, p, context = inputs()
         receipt, blobs = example_receipt()
         kwargs = dict(installation=i, provider=p, context=context, mode="start", receipts=[QualificationReceipt.from_dict(receipt)],
@@ -350,7 +350,7 @@ class QualificationTests(unittest.TestCase):
         self.assertEqual(actual.decision.to_dict()["rejected_receipts"][0]["reason_code"], "evidence_level_insufficient")
 
     def test_empty_trust_defaults_unknown_without_external_effects_or_runtime_permission(self):
-        from taskalong.qualification import EvidenceStore, TrustPolicy, evaluate
+        from code_sensei.qualification import EvidenceStore, TrustPolicy, evaluate
         b, i, p, context = inputs()
         trust = TrustPolicy.from_dict({"producers": [], "approvals": [], "revoked_receipt_digests": [], "revoked_approval_digests": [], "revoked_evidence_digests": []})
         with patch("subprocess.Popen", side_effect=AssertionError("spawn")), patch("socket.socket", side_effect=AssertionError("network")), patch("builtins.open", side_effect=AssertionError("discovery")):

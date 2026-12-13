@@ -9,10 +9,10 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from taskalong import supervised_muse_runner as runner
-from taskalong import supervised_pilot as pilot
-from taskalong.errors import TaskAlongError
-from taskalong.validation import canonical_bytes, digest
+from code_sensei import supervised_muse_runner as runner
+from code_sensei import supervised_pilot as pilot
+from code_sensei.errors import CodeSenseiError
+from code_sensei.validation import canonical_bytes, digest
 
 
 def request():
@@ -67,7 +67,7 @@ class SupervisedMuseRunnerTests(unittest.TestCase):
         for key,value in [('live_dispatch_allowed',True),('limits',dict(runner.LIMITS,turn_submissions=True))]:
             altered=json.loads(original);altered[key]=value;altered['digest']=digest(altered)
             path.chmod(0o600);path.write_bytes(canonical_bytes(altered));path.chmod(0o400)
-            with self.assertRaises(TaskAlongError):runner.load_plan(str(path))
+            with self.assertRaises(CodeSenseiError):runner.load_plan(str(path))
         path.chmod(0o600);path.write_bytes(original);path.chmod(0o400)
 
     def test_replay_extracts_unverified_response_only_after_terminal(self):
@@ -121,7 +121,7 @@ class SupervisedMuseRunnerTests(unittest.TestCase):
     def test_malformed_response_and_out_of_scope_json_never_yield_proposal(self):
         for text in ('not json',json.dumps({'bundle_digest':self.manifest['digest'],'changes':{'outside':'x\n'}})):
             fold=self.fold();fold.feed(self.final(text));fold.feed(self.event('turn/completed',terminal='completed',viewCursor='v-terminal'))
-            with self.assertRaises(TaskAlongError):fold.result(manifest=self.manifest)
+            with self.assertRaises(CodeSenseiError):fold.result(manifest=self.manifest)
 
     def test_output_limit_and_conflicting_cursor_do_not_retry(self):
         fold=self.fold();frame=self.final();fold.feed(frame)
@@ -144,7 +144,7 @@ class SupervisedMuseRunnerTests(unittest.TestCase):
             if changed=='profile':transcript['responses'][4]['result']['session']['permissionState']['profileId']=':unrestricted'
             if changed=='queue':transcript['responses'][5]['result']['disposition']='queued'
             if changed=='rpc_id':transcript['responses'][0]['id']=True
-            with self.subTest(changed=changed),self.assertRaises(TaskAlongError):runner.replay(plan_path=self.prepared['plan_path'],bundle=str(self.bundle),transcript=transcript,output=str(self.root/'bad'))
+            with self.subTest(changed=changed),self.assertRaises(CodeSenseiError):runner.replay(plan_path=self.prepared['plan_path'],bundle=str(self.bundle),transcript=transcript,output=str(self.root/'bad'))
         self.assertFalse((self.root/'bad').exists())
 
     def test_usage_snapshot_is_preserved_as_reported_without_turn_count_invention(self):
@@ -205,7 +205,7 @@ class SupervisedMuseRunnerTests(unittest.TestCase):
     def test_account_key_material_or_numeric_boolean_is_rejected(self):
         for value in ({'state':'apiKey','credentialRequired':True,'apiKey':'fixture-only'},
                       {'state':'loggedOut','credentialRequired':0}):
-            with self.assertRaises(TaskAlongError):runner.observe_account(value)
+            with self.assertRaises(CodeSenseiError):runner.observe_account(value)
 
     def test_exec_projection_uses_supported_control_combination_without_alias_fallback(self):
         argv=runner.exec_argv(executable='/fixed/native',workspace='/fixed/workspace',prompt_file='/fixed/prompt',model_id='muse-wonder-full-1.0')
@@ -215,13 +215,13 @@ class SupervisedMuseRunnerTests(unittest.TestCase):
         self.assertEqual(argv[argv.index('--reasoning-effort')+1],'high')
         self.assertNotIn('--sandbox-network',argv);self.assertNotIn('--approval-judge',argv)
         self.assertNotIn('--trust-workspace',argv);self.assertNotIn('--disable-sandbox',argv)
-        with self.assertRaises(TaskAlongError):runner.exec_argv(executable='/fixed/native',workspace='/fixed/workspace',prompt_file='/fixed/prompt',model_id='wonder-full')
+        with self.assertRaises(CodeSenseiError):runner.exec_argv(executable='/fixed/native',workspace='/fixed/workspace',prompt_file='/fixed/prompt',model_id='wonder-full')
 
     def test_exec_plan_and_cli_are_intent_only_and_do_not_claim_context_isolation(self):
-        from taskalong.cli import main
+        from code_sensei.cli import main
         identity={'path':'/fixed/native','sha256':runner.BINARY_SHA256,'bytes':1,'mode':448}
         stream=io.StringIO()
-        with patch.object(runner,'_observe_file',return_value=identity),contextlib.redirect_stdout(stream),patch('taskalong.api.RunService',side_effect=AssertionError('Store opened')):
+        with patch.object(runner,'_observe_file',return_value=identity),contextlib.redirect_stdout(stream),patch('code_sensei.api.RunService',side_effect=AssertionError('Store opened')):
             code=main(['--json','supervised-muse-exec-plan','--bundle',str(self.bundle),'--executable','/fixed/native','--model-id','muse-wonder-full-1.0','--output',str(self.root/'exec')])
         self.assertEqual(code,0);value=json.loads(stream.getvalue())['data']
         self.assertFalse(value['live_transport_admitted']);self.assertFalse(value['account_context_admitted'])
@@ -232,13 +232,13 @@ class SupervisedMuseRunnerTests(unittest.TestCase):
     def test_observed_canonical_unknown_effort_catalog_does_not_qualify_alias(self):
         transcript=self.transcript();row=transcript['responses'][2]['result']['models'][0]
         row['modelId']='muse-wonder-full-1.0';row['variants']='unknown'
-        with self.assertRaises(TaskAlongError):runner.replay(plan_path=self.prepared['plan_path'],bundle=str(self.bundle),transcript=transcript,output=str(self.root/'canonical'))
+        with self.assertRaises(CodeSenseiError):runner.replay(plan_path=self.prepared['plan_path'],bundle=str(self.bundle),transcript=transcript,output=str(self.root/'canonical'))
         self.assertFalse((self.root/'canonical').exists())
 
     def test_cli_plan_and_replay_open_no_store_and_do_not_launch(self):
-        from taskalong.cli import main
+        from code_sensei.cli import main
         transcript=self.root/'transcript.json';transcript.write_bytes(canonical_bytes(self.transcript()))
         stream=io.StringIO()
-        with contextlib.redirect_stdout(stream),patch('taskalong.api.RunService',side_effect=AssertionError('Store opened')):
+        with contextlib.redirect_stdout(stream),patch('code_sensei.api.RunService',side_effect=AssertionError('Store opened')):
             code=main(['--json','supervised-muse-replay','--plan',self.prepared['plan_path'],'--bundle',str(self.bundle),'--transcript',str(transcript),'--output',str(self.root/'cli')])
         self.assertEqual(code,0);self.assertFalse(json.loads(stream.getvalue())['data']['live_dispatch_allowed'])

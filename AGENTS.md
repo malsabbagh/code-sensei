@@ -1,4 +1,4 @@
-# TaskAlong agent guide
+# Code Sensei agent guide
 
 Read [contribution guidance](CONTRIBUTING.md), [operations](docs/operations.md)
 and [configured providers](docs/configured-providers.md) before development.
@@ -7,12 +7,12 @@ manual patch review, durable history and unknown-effect quarantine.
 
 ## Development tools and context
 
-The user chooses whether to use TaskAlong, ReviewSensei or ReleaseMarshal through
+The user chooses whether to use Code Sensei, ReviewSensei or ReleaseMarshal through
 current task instructions. They are permitted workflow options, not mandatory
 steps. This guidance does not grant execution permission, force a custom approval
 rule, bypass tool/platform policy, or waive repository protections.
 
-- **TaskAlong:** use it for development orchestration when selected by the user.
+- **Code Sensei:** use it for development orchestration when selected by the user.
   Keep the configured provider, model, account, default development context and
   approved budgets. Normal task context can include relevant source, diffs,
   tests, task instructions, and the configured development tool catalog, rules
@@ -60,7 +60,7 @@ request does not imply authority for package uploads, credentials, account setup
 deployment or changes to protections. Those actions need their applicable user
 grant; neither green CI nor a clean review grants it.
 
-## TaskAlong-specific boundaries
+## Code Sensei-specific boundaries
 
 Use [qualification](docs/qualification.md) and configured-provider contracts for
 actual route admission; documenting a tool does not qualify or enable a runtime.

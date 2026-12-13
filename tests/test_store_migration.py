@@ -15,16 +15,16 @@ import select
 import signal
 from unittest.mock import patch
 
-from taskalong.errors import TaskAlongError
-from taskalong.store import Store
+from code_sensei.errors import CodeSenseiError
+from code_sensei.store import Store
 from test_contracts import example_spec, example_profile
 from helpers import ServiceFixture
-from taskalong.api import RunService
+from code_sensei.api import RunService
 
 
 def legacy_store():
     path = Path(__file__).parent / "fixtures/legacy_store_v1.py"
-    spec = importlib.util.spec_from_file_location("taskalong._legacy_store_v1", path)
+    spec = importlib.util.spec_from_file_location("code_sensei._legacy_store_v1", path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module.Store
@@ -276,16 +276,16 @@ class StoreMigrationTests(unittest.TestCase):
 
     def test_current_client_lifetime_gate_refuses_maintenance(self):
         with Store(self.state):
-            with self.assertRaises(TaskAlongError) as failure:
+            with self.assertRaises(CodeSenseiError) as failure:
                 Store.maintenance(self.state)
             self.assertEqual(failure.exception.code, "maintenance_busy")
         with Store.maintenance(self.state):
-            with self.assertRaises(TaskAlongError) as failure:
+            with self.assertRaises(CodeSenseiError) as failure:
                 Store(self.state)
             self.assertEqual(failure.exception.code, "maintenance_busy")
 
     def test_system_alias_and_directory_identity_cannot_hide_overlapping_targets(self):
-        from taskalong.maintenance import restore_backup
+        from code_sensei.maintenance import restore_backup
         aliases = [(alias,alias.resolve()) for alias in (Path("/var"),Path("/tmp"))
                    if alias.is_symlink() and self.root.is_relative_to(alias.resolve())]
         if not aliases:self.skipTest("No trusted OS directory alias contains this fixture root")
@@ -297,7 +297,7 @@ class StoreMigrationTests(unittest.TestCase):
             selected = alias/nested.relative_to(canonical)
             with self.subTest(operation=operation):
                 with Store.maintenance(state) as store:
-                    with self.assertRaises(TaskAlongError) as failure:
+                    with self.assertRaises(CodeSenseiError) as failure:
                         if operation == "backup":store.backup(selected,complete=True)
                         else:store.upgrade(operation_key="alias-refused",backup_dir=self.root/"outside",restore_dir=selected)
                     self.assertEqual(failure.exception.code,"backup_target" if operation=="backup" else "maintenance_target")
@@ -309,26 +309,26 @@ class StoreMigrationTests(unittest.TestCase):
         alternate = case_source.with_name(case_source.name.swapcase())
         if alternate.exists() and alternate.samefile(case_source):
             with Store.maintenance(case_source) as store:
-                with self.assertRaises(TaskAlongError) as failure:store.backup(alternate/"nested",complete=True)
+                with self.assertRaises(CodeSenseiError) as failure:store.backup(alternate/"nested",complete=True)
                 self.assertEqual(failure.exception.code,"backup_target")
                 self.assertFalse((case_source/"nested").exists())
         backup = self.root/"valid-backup"
         with Store.maintenance(self.state) as store:manifest=store.backup(backup,complete=True)
-        with self.assertRaises(TaskAlongError) as failure:
+        with self.assertRaises(CodeSenseiError) as failure:
             restore_backup(backup,alias/(backup/"nested").relative_to(canonical),expected_digest=manifest["digest"])
         self.assertEqual(failure.exception.code,"restore_target")
         self.assertFalse((backup/"nested").exists())
 
     def test_selected_and_captured_directory_symlinks_stay_rejected(self):
-        from taskalong.maintenance import restore_backup
+        from code_sensei.maintenance import restore_backup
         selected = self.root/"operator-link"
         selected.symlink_to(self.state,target_is_directory=True)
         backup = self.root/"valid-backup"
         with Store.maintenance(self.state) as store:
             manifest=store.backup(backup,complete=True)
-            with self.assertRaises(TaskAlongError) as failure:store.backup(selected/"nested",complete=True)
+            with self.assertRaises(CodeSenseiError) as failure:store.backup(selected/"nested",complete=True)
             self.assertEqual(failure.exception.code,"unsafe_state_path")
-        with self.assertRaises(TaskAlongError) as failure:
+        with self.assertRaises(CodeSenseiError) as failure:
             restore_backup(backup,selected/"nested",expected_digest=manifest["digest"])
         self.assertEqual(failure.exception.code,"unsafe_state_path")
         self.assertFalse((self.state/"nested").exists())
@@ -340,7 +340,7 @@ class StoreMigrationTests(unittest.TestCase):
         (self.state/"redirect").symlink_to(outside,target_is_directory=True)
         partial=self.root/"refused-copy"
         with Store.maintenance(self.state) as store:
-            with self.assertRaises(TaskAlongError) as failure:store.backup(partial,complete=True)
+            with self.assertRaises(CodeSenseiError) as failure:store.backup(partial,complete=True)
             self.assertEqual(failure.exception.code,"unsafe_state_path")
         self.assertTrue(partial.exists())
         self.assertFalse((partial/"redirect/private-capture").exists())
@@ -348,7 +348,7 @@ class StoreMigrationTests(unittest.TestCase):
 
     def test_predecessor_ignores_gate_but_kernel_refuses_exclusivity(self):
         with legacy_store()(self.state):
-            with self.assertRaises(TaskAlongError) as failure:
+            with self.assertRaises(CodeSenseiError) as failure:
                 Store.maintenance(self.state)
             self.assertEqual(failure.exception.code, "maintenance_exclusivity_unproven")
         with Store.maintenance(self.state) as maintenance:
@@ -369,7 +369,7 @@ class StoreMigrationTests(unittest.TestCase):
                 store.db.execute("INSERT INTO attempts VALUES(?,?,?,?,?)", ("fixture-attempt", self.run["run_id"], 1, active,
                     json.dumps({"termination_confirmed": confirmed})))
             try:
-                with self.subTest(active=active, confirmed=confirmed), self.assertRaises(TaskAlongError) as failure:
+                with self.subTest(active=active, confirmed=confirmed), self.assertRaises(CodeSenseiError) as failure:
                     with Store.maintenance(self.state):
                         pass
                 self.assertEqual(failure.exception.code, "maintenance_not_quiescent")
@@ -379,13 +379,13 @@ class StoreMigrationTests(unittest.TestCase):
         with Store(self.state) as store:
             store.db.execute("INSERT INTO effects VALUES(?,?,?,?,?,?,?)", ("fixture-effect", self.run["run_id"], "fixture", "executor.start", "a"*64,
                 "unknown", json.dumps({"phase":"unknown", "kind":"executor.start", "response":None})))
-        with self.assertRaises(TaskAlongError) as failure:
+        with self.assertRaises(CodeSenseiError) as failure:
             with Store.maintenance(self.state):
                 pass
         self.assertEqual(failure.exception.code, "maintenance_not_quiescent")
 
     def test_complete_backup_and_fresh_restore_preserve_private_control_and_rows(self):
-        from taskalong.maintenance import restore_backup, verify_backup
+        from code_sensei.maintenance import restore_backup, verify_backup
         capture = self.state / "attempts/retained/capture.txt"
         capture.parent.parent.mkdir(mode=0o700)
         capture.parent.mkdir(mode=0o700)
@@ -417,14 +417,14 @@ class StoreMigrationTests(unittest.TestCase):
             self.assertEqual(db.execute("PRAGMA integrity_check").fetchall(), [("ok",)])
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
         for client in (Store, legacy_store()):
-            with self.assertRaises(TaskAlongError) as failure:
+            with self.assertRaises(CodeSenseiError) as failure:
                 client(restored)
             self.assertEqual(failure.exception.code, "unsupported_store_application")
-        with self.assertRaises(TaskAlongError):restore_backup(backup, self.state, expected_digest=manifest["digest"])
-        with self.assertRaises(TaskAlongError):restore_backup(backup, restored, expected_digest=manifest["digest"])
+        with self.assertRaises(CodeSenseiError):restore_backup(backup, self.state, expected_digest=manifest["digest"])
+        with self.assertRaises(CodeSenseiError):restore_backup(backup, restored, expected_digest=manifest["digest"])
 
     def test_complete_backup_includes_uncheckpointed_committed_wal(self):
-        code = "from taskalong.store import Store;import os,sys;s=Store(sys.argv[1]);s.set_setting('wal-only',{'retained':True});os._exit(0)"
+        code = "from code_sensei.store import Store;import os,sys;s=Store(sys.argv[1]);s.set_setting('wal-only',{'retained':True});os._exit(0)"
         subprocess.run([sys.executable, "-c", code, str(self.state)], check=True, timeout=10)
         self.assertTrue(Path(str(self.state / "state.sqlite3") + "-wal").is_file())
         with Store.maintenance(self.state) as store:
@@ -446,7 +446,7 @@ class StoreMigrationTests(unittest.TestCase):
             self.assertEqual(store.db.execute("PRAGMA user_version").fetchone()[0], 2)
             self.assertEqual(store.db.execute("SELECT value FROM metadata WHERE key='format_version'").fetchone()[0], "2")
             self.assertEqual(store.upgrade(**arguments), receipt)
-            with self.assertRaises(TaskAlongError) as conflict:
+            with self.assertRaises(CodeSenseiError) as conflict:
                 store.upgrade(**(arguments | {"restore_dir":self.root / "other-restore"}))
             self.assertEqual(conflict.exception.code, "operation_key_conflict")
             for name, rows in original.items():
@@ -460,21 +460,21 @@ class StoreMigrationTests(unittest.TestCase):
             self.assertEqual(reopened.db.execute("PRAGMA integrity_check").fetchone()[0], "ok")
             self.assertEqual(reopened.db.execute("PRAGMA foreign_key_check").fetchall(), [])
         before = (self.state / "state.sqlite3").read_bytes()
-        with self.assertRaises(TaskAlongError) as old:
+        with self.assertRaises(CodeSenseiError) as old:
             legacy_store()(self.state)
         self.assertEqual(old.exception.code, "unsupported_store_version")
         self.assertEqual((self.state / "state.sqlite3").read_bytes(), before)
 
     def test_versioned_history_is_exact_immutable_and_never_current_authority(self):
-        from taskalong.bindings import ProviderProfile
-        from taskalong.qualification import QualificationDecision
-        from taskalong.validation import seal_versioned
-        resource = resources.files("taskalong.resources")
+        from code_sensei.bindings import ProviderProfile
+        from code_sensei.qualification import QualificationDecision
+        from code_sensei.validation import seal_versioned
+        resource = resources.files("code_sensei.resources")
         first = ProviderProfile(resource.joinpath("examples/v2/provider-profile.json").read_bytes())
         second = ProviderProfile.from_dict(seal_versioned("provider-profile", first.to_dict() | {"revision":2}, version="2.0"))
         decision = QualificationDecision(resource.joinpath("examples/v2.1/qualification-decision.json").read_bytes())
         with Store(self.state) as old:
-            with self.assertRaises(TaskAlongError) as failure:
+            with self.assertRaises(CodeSenseiError) as failure:
                 old.record_document(first, operation_key="before-upgrade")
             self.assertEqual(failure.exception.code, "store_upgrade_required")
         with Store.maintenance(self.state) as maintenance:
@@ -483,7 +483,7 @@ class StoreMigrationTests(unittest.TestCase):
             receipt = store.record_document(first, operation_key="profile-one")
             self.assertTrue(receipt["historical_only"])
             self.assertEqual(store.record_document(first, operation_key="profile-one"), receipt)
-            with self.assertRaises(TaskAlongError) as conflict:
+            with self.assertRaises(CodeSenseiError) as conflict:
                 store.record_document(second, operation_key="profile-one")
             self.assertEqual(conflict.exception.code, "operation_key_conflict")
             store.record_document(second, operation_key="profile-two")
@@ -510,7 +510,7 @@ class StoreMigrationTests(unittest.TestCase):
                 path.symlink_to(external)
             target = self.root / ("backup-" + mode)
             with Store.maintenance(self.state) as store:
-                with self.subTest(mode=mode), self.assertRaises(TaskAlongError):
+                with self.subTest(mode=mode), self.assertRaises(CodeSenseiError):
                     store.backup(target, complete=True)
                 self.assertEqual(store.db.execute("PRAGMA user_version").fetchone()[0], 1)
                 self.assertTrue(target.is_dir())
@@ -521,7 +521,7 @@ class StoreMigrationTests(unittest.TestCase):
         self.assertEqual((self.root / "external").read_bytes(), b"must remain untouched")
 
     def test_backup_tamper_missing_and_symlink_refuse_restore_before_destination(self):
-        from taskalong.maintenance import restore_backup
+        from code_sensei.maintenance import restore_backup
         for mode in ("changed", "missing", "symlink", "manifest"):
             backup = self.root / ("backup-" + mode)
             with Store.maintenance(self.state) as store:
@@ -534,24 +534,24 @@ class StoreMigrationTests(unittest.TestCase):
                 blob.symlink_to(self.state / "blobs" / self.blob["sha256"])
             else:(backup / "backup-manifest.json").write_bytes(b"{}")
             target = self.root / ("restore-" + mode)
-            with self.subTest(mode=mode), self.assertRaises(TaskAlongError):
+            with self.subTest(mode=mode), self.assertRaises(CodeSenseiError):
                 restore_backup(backup, target, expected_digest=manifest["digest"])
             self.assertFalse(target.exists())
 
     def test_disk_full_during_backup_and_restore_retains_partial_artifacts(self):
-        from taskalong.maintenance import restore_backup
+        from code_sensei.maintenance import restore_backup
         backup = self.root / "backup-full"
         with Store.maintenance(self.state) as store:
-            with patch("taskalong.maintenance.os.fsync", side_effect=OSError(errno.ENOSPC,"synthetic full device")):
-                with self.assertRaises(TaskAlongError) as failure:
+            with patch("code_sensei.maintenance.os.fsync", side_effect=OSError(errno.ENOSPC,"synthetic full device")):
+                with self.assertRaises(CodeSenseiError) as failure:
                     store.backup(backup, complete=True)
             self.assertEqual(failure.exception.code, "backup_io")
             self.assertTrue(backup.is_dir())
             self.assertFalse((backup / "backup-manifest.json").exists())
             manifest = store.backup(self.root / "complete", complete=True)
         restored = self.root / "restore-full"
-        with patch("taskalong.maintenance.os.fsync", side_effect=OSError(errno.ENOSPC,"synthetic full device")):
-            with self.assertRaises(TaskAlongError) as failure:
+        with patch("code_sensei.maintenance.os.fsync", side_effect=OSError(errno.ENOSPC,"synthetic full device")):
+            with self.assertRaises(CodeSenseiError) as failure:
                 restore_backup(self.root / "complete", restored, expected_digest=manifest["digest"])
         self.assertEqual(failure.exception.code, "restore_io")
         self.assertFalse(restored.exists())
@@ -566,7 +566,7 @@ class StoreMigrationTests(unittest.TestCase):
                 return sqlite3.SQLITE_DENY if action == sqlite3.SQLITE_INSERT and first == "store_migrations" else sqlite3.SQLITE_OK
             store.db.set_authorizer(deny)
             try:
-                with self.assertRaises(TaskAlongError) as failure:store.upgrade(**arguments)
+                with self.assertRaises(CodeSenseiError) as failure:store.upgrade(**arguments)
                 self.assertEqual(failure.exception.code, "store_upgrade_failed")
             finally:store.db.set_authorizer(None)
             self.assertEqual(store.db.execute("PRAGMA user_version").fetchone()[0], 1)
@@ -583,14 +583,14 @@ class StoreMigrationTests(unittest.TestCase):
                 store.db.execute("UPDATE metadata SET value=? WHERE key='format_version'", (marker,))
                 store.db.execute("PRAGMA user_version=" + str(version))
             before = (state / "state.sqlite3").read_bytes()
-            with self.subTest(version=version,marker=marker), self.assertRaises(TaskAlongError):Store(state)
+            with self.subTest(version=version,marker=marker), self.assertRaises(CodeSenseiError):Store(state)
             self.assertEqual((state / "state.sqlite3").read_bytes(), before)
         with Store.maintenance(self.state) as store:
             store.upgrade(operation_key="upgrade", backup_dir=self.root / "backup", restore_dir=self.root / "restore")
             store.db.execute("DROP TRIGGER immutable_document_history_delete")
             store.db.execute("CREATE TRIGGER immutable_document_history_delete BEFORE DELETE ON document_history BEGIN SELECT 1; END")
         before = (self.state / "state.sqlite3").read_bytes()
-        with self.assertRaises(TaskAlongError) as failure:Store(self.state)
+        with self.assertRaises(CodeSenseiError) as failure:Store(self.state)
         self.assertEqual(failure.exception.code, "store_integrity")
         self.assertEqual((self.state / "state.sqlite3").read_bytes(), before)
 
@@ -621,7 +621,7 @@ class StoreMigrationTests(unittest.TestCase):
             program = r'''
 import os,signal,sys
 from pathlib import Path
-from taskalong.store import Store
+from code_sensei.store import Store
 root,position,fd = sys.argv[1:];root=Path(root);fd=int(fd)
 with Store.maintenance(root) as store:
     def barrier(statement):
@@ -646,8 +646,8 @@ with Store.maintenance(root) as store:
             program = r'''
 import os,signal,sys
 from pathlib import Path
-from taskalong.store import Store
-import taskalong.maintenance as maintenance
+from code_sensei.store import Store
+import code_sensei.maintenance as maintenance
 root,position,fd=sys.argv[1:];root=Path(root);fd=int(fd)
 def stop():os.write(fd,b'R');signal.pause()
 if position=='backup':
@@ -679,10 +679,10 @@ with Store.maintenance(root) as store:
                 stages = list(self.root.glob("."+restored.name+"-restore-*"))
                 self.assertEqual(len(stages),1)
                 for client in (Store,legacy_store()):
-                    with self.assertRaises(TaskAlongError):client(stages[0])
+                    with self.assertRaises(CodeSenseiError):client(stages[0])
 
     def test_early_restore_failure_never_exposes_initializable_payload(self):
-        from taskalong import maintenance
+        from code_sensei import maintenance
         with Store.maintenance(self.state) as store:
             manifest = store.backup(self.root / "backup", complete=True)
         original = maintenance._file
@@ -693,7 +693,7 @@ with Store.maintenance(root) as store:
                 raise OSError(errno.ENOSPC, "synthetic early copy failure")
             return result
         with patch.object(maintenance, "_file", side_effect=fail_after_copy):
-            with self.assertRaises(TaskAlongError) as failure:
+            with self.assertRaises(CodeSenseiError) as failure:
                 maintenance.restore_backup(self.root / "backup", target, expected_digest=manifest["digest"])
         self.assertEqual(failure.exception.code,"restore_io")
         self.assertFalse(target.exists())
@@ -701,12 +701,12 @@ with Store.maintenance(root) as store:
         self.assertEqual(len(stages),1)
         self.assertTrue((stages[0]/"blobs"/self.blob["sha256"]).is_file())
         for client in (Store,legacy_store()):
-            with self.assertRaises(TaskAlongError) as refused:client(stages[0])
+            with self.assertRaises(CodeSenseiError) as refused:client(stages[0])
             self.assertEqual(refused.exception.code,"unsupported_store_application")
 
     def test_restore_directories_are_bound_to_trusted_backup_not_self_signed_receipt(self):
-        from taskalong.maintenance import restore_backup, verify_restored
-        from taskalong.validation import digest, canonical_bytes
+        from code_sensei.maintenance import restore_backup, verify_restored
+        from code_sensei.validation import digest, canonical_bytes
         empty = self.state / "empty-private-control"
         empty.mkdir(mode=0o700)
         with Store.maintenance(self.state) as store:
@@ -723,13 +723,13 @@ with Store.maintenance(root) as store:
             receipt["digest"] = digest(receipt)
             (target/"restore-receipt.json").write_bytes(canonical_bytes(receipt))
             with self.subTest(change=change):
-                with self.assertRaises(TaskAlongError) as failure:
+                with self.assertRaises(CodeSenseiError) as failure:
                     verify_restored(self.root / "backup", target, expected_digest=manifest["digest"])
                 self.assertEqual(failure.exception.code,"restore_integrity")
             if change == "mode":(target/empty.name).chmod(0o700)
 
     def test_atomic_restore_publication_preserves_racing_directory_and_refuses_missing_primitive(self):
-        from taskalong import maintenance
+        from code_sensei import maintenance
         with Store.maintenance(self.state) as store:
             manifest = store.backup(self.root / "backup", complete=True)
         original = maintenance._publish_restore
@@ -740,26 +740,26 @@ with Store.maintenance(root) as store:
                 if occupied:(destination/"later-state").write_bytes(b"must survive")
                 return original(stage, destination)
             with patch.object(maintenance,"_publish_restore",side_effect=race):
-                with self.assertRaises(TaskAlongError) as failure:
+                with self.assertRaises(CodeSenseiError) as failure:
                     maintenance.restore_backup(self.root/"backup",target,expected_digest=manifest["digest"])
             self.assertEqual(failure.exception.code,"restore_exists")
             self.assertEqual(sorted(item.name for item in target.iterdir()),["later-state"] if occupied else [])
             if occupied:self.assertEqual((target/"later-state").read_bytes(),b"must survive")
         target = self.root/"unsupported"
         with patch.object(maintenance.ctypes,"CDLL",return_value=object()):
-            with self.assertRaises(TaskAlongError) as failure:
+            with self.assertRaises(CodeSenseiError) as failure:
                 maintenance.restore_backup(self.root/"backup",target,expected_digest=manifest["digest"])
         self.assertEqual(failure.exception.code,"restore_publication_unsupported")
         self.assertFalse(target.exists())
 
     def test_sigkill_early_restore_and_after_publication_preserve_quarantine(self):
-        from taskalong.maintenance import verify_restored
+        from code_sensei.maintenance import verify_restored
         with Store.maintenance(self.state) as store:
             manifest = store.backup(self.root / "backup", complete=True)
         program = r'''
 import os,signal,sys
 from pathlib import Path
-import taskalong.maintenance as maintenance
+import code_sensei.maintenance as maintenance
 source,target,identity,position,fd=sys.argv[1:];fd=int(fd)
 def stop():os.write(fd,b'R');signal.pause()
 if position=='early':
@@ -789,11 +789,11 @@ maintenance.restore_backup(source,target,expected_digest=identity)
                 inspected=target
                 self.assertTrue(verify_restored(self.root/"backup",target,expected_digest=manifest["digest"])["quarantined"])
             for client in (Store,legacy_store()):
-                with self.assertRaises(TaskAlongError) as failure:client(inspected)
+                with self.assertRaises(CodeSenseiError) as failure:client(inspected)
                 self.assertEqual(failure.exception.code,"unsupported_store_application")
 
     def test_concurrent_public_facade_cannot_open_during_maintenance(self):
-        program = "from taskalong.api import RunService;from taskalong.errors import TaskAlongError;import sys\ntry:RunService(sys.argv[1])\nexcept TaskAlongError as e:print(e.code)"
+        program = "from code_sensei.api import RunService;from code_sensei.errors import CodeSenseiError;import sys\ntry:RunService(sys.argv[1])\nexcept CodeSenseiError as e:print(e.code)"
         with Store.maintenance(self.state):
             result = subprocess.run([sys.executable,"-c",program,str(self.state)],capture_output=True,text=True,check=True,timeout=10)
         self.assertEqual(result.stdout.strip(),"maintenance_busy")
@@ -814,7 +814,7 @@ maintenance.restore_backup(source,target,expected_digest=identity)
                 document={"effect_id":"effect", "run_id":self.run["run_id"], "kind":document_kind, "phase":"observed", "response":{"termination_confirmed":True}}
                 store.db.execute("INSERT INTO effects VALUES(?,?,?,?,?,?,?)",("effect",self.run["run_id"],"once",kind,"a"*64,"observed",json.dumps(document)))
             try:
-                with self.subTest(kind=kind), self.assertRaises(TaskAlongError):
+                with self.subTest(kind=kind), self.assertRaises(CodeSenseiError):
                     with Store.maintenance(self.state):pass
             finally:
                 with Store(self.state) as store:store.db.execute("DELETE FROM effects")
@@ -824,10 +824,10 @@ maintenance.restore_backup(source,target,expected_digest=identity)
         with Store.maintenance(self.state) as store:
             store.db.set_authorizer(lambda action,first,second,database,trigger:
                 sqlite3.SQLITE_DENY if action==sqlite3.SQLITE_INSERT and first=="store_migrations" else sqlite3.SQLITE_OK)
-            with self.assertRaises(TaskAlongError):store.upgrade(**arguments)
+            with self.assertRaises(CodeSenseiError):store.upgrade(**arguments)
             store.db.set_authorizer(None)
             store.set_setting("later-change",{"must_remain":True})
-            with self.assertRaises(TaskAlongError) as failure:store.upgrade(**arguments)
+            with self.assertRaises(CodeSenseiError) as failure:store.upgrade(**arguments)
             self.assertEqual(failure.exception.code,"backup_stale")
             self.assertEqual(store.setting("later-change"),{"must_remain":True})
             self.assertEqual(store.format_version,1)
@@ -839,7 +839,7 @@ maintenance.restore_backup(source,target,expected_digest=identity)
                     document={"effect_id":"effect", "run_id":self.run["run_id"], "kind":"executor.start", "phase":"observed", "response":response}
                     store.db.execute("INSERT INTO effects VALUES(?,?,?,?,?,?,?)",("effect",self.run["run_id"],"once","executor.start","a"*64,"observed",json.dumps(document)))
                 try:
-                    with self.assertRaises(TaskAlongError) as failure:
+                    with self.assertRaises(CodeSenseiError) as failure:
                         with Store.maintenance(self.state):pass
                     self.assertEqual(failure.exception.code,"store_integrity")
                     with Store(self.state) as store:
@@ -852,14 +852,14 @@ maintenance.restore_backup(source,target,expected_digest=identity)
     def test_exact_predecessor_opens_before_after_and_prevents_maintenance_while_active(self):
         fixture=Path(__file__).parent/'fixtures/legacy_store_v1.py'
         self.assertEqual(hashlib.sha256(fixture.read_bytes()).hexdigest(),
-                         '356f4286ed1113d6d528093c208adb641dcb0c0dc5a3c8e8072cf75da5eeca55')
+                         '5669be0d4ee8c6515933936cc12d5a41a252a112ea58122cf743b21c2ae97388')
         # The pinned predecessor's first protected file read is PRAGMA user_version.
         # This full-client proof complements the independent real lock witnesses;
         # it makes no claim about its default busy-handler wall-time latency.
         program=r'''
 import importlib.util,json,os,signal,sys
 from pathlib import Path
-spec=importlib.util.spec_from_file_location('taskalong._legacy_store_v1',sys.argv[1])
+spec=importlib.util.spec_from_file_location('code_sensei._legacy_store_v1',sys.argv[1])
 module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
 with module.Store(sys.argv[2]) as store:
     info=(Path(sys.argv[2])/'state.sqlite3').stat()
@@ -891,7 +891,7 @@ with module.Store(sys.argv[2]) as store:
             self.assertTrue(select.select([reader],[],[],10)[0],'Exact predecessor did not open')
             check(os.read(reader,4096).decode(),nonce)
             self.assertIsNone(child.poll())
-            with self.assertRaises(TaskAlongError) as failure:
+            with self.assertRaises(CodeSenseiError) as failure:
                 with Store.maintenance(self.state):pass
             self.assertEqual(failure.exception.code,'maintenance_exclusivity_unproven')
             self.assertIsNone(child.poll(),'A dead predecessor is not active-client refusal proof')

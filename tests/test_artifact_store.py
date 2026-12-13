@@ -14,19 +14,19 @@ import unittest
 
 from jsonschema import Draft202012Validator
 
-from taskalong.errors import TaskAlongError
-from taskalong.execution import read_task_spec
-from taskalong.maintenance import verify_backup, verify_restored
-from taskalong.muse_handoff import MuseConfiguration
-from taskalong.store import Store
-from taskalong.trial import TrialDriverConfig
-from taskalong.validation import canonical_bytes, schema, schema_names, seal_versioned
+from code_sensei.errors import CodeSenseiError
+from code_sensei.execution import read_task_spec
+from code_sensei.maintenance import verify_backup, verify_restored
+from code_sensei.muse_handoff import MuseConfiguration
+from code_sensei.store import Store
+from code_sensei.trial import TrialDriverConfig
+from code_sensei.validation import canonical_bytes, schema, schema_names, seal_versioned
 from test_antigravity_store import upgrade_through
 from test_contracts import example_spec
 from test_trial_contracts import example_trial_config, example_trial_spec
 
 
-PINNED_READER_SHA256 = "a5161ba52757250fa8a0076d831cc39a8c48f688da722b83cc394a8747e1842b"
+PINNED_READER_SHA256 = "a12af58d42a0fc7aebd63fe6b3bbc5a417facdb0434578d55ffc0348e23e96f4"
 
 
 def ordered_task():
@@ -71,9 +71,9 @@ class ArtifactStoreTests(unittest.TestCase):
     def test_all_78_inherited_resources_and_explicit_closed_handoff_family(self):
         inventory = json.loads((Path(__file__).parent / "fixtures/pre-artifact-resources.json").read_bytes())
         self.assertEqual(len(inventory), 78)
-        root = resources.files("taskalong.resources")
+        root = resources.files("code_sensei.resources")
         for path, expected in inventory.items():
-            raw = root.joinpath(path.removeprefix("src/taskalong/resources/")).read_bytes()
+            raw = root.joinpath(path.removeprefix("src/code_sensei/resources/")).read_bytes()
             self.assertEqual(hashlib.sha256(raw).hexdigest(), expected, path)
         names = {"task-spec", "task-run", "step-receipt", "result-view", "output-manifest",
                  "resolved-inputs", "import-journal", "file-set-patch", "worker-packet", "packet-projection"}
@@ -94,7 +94,7 @@ class ArtifactStoreTests(unittest.TestCase):
                 upgrade_through(store, root, 10)
             with Store(root / "state") as store:
                 operations = [tuple(row) for row in store.db.execute("SELECT * FROM operations")]
-                with self.assertRaises(TaskAlongError) as error:
+                with self.assertRaises(CodeSenseiError) as error:
                     store.create_run(task, "never-admit-unfenced-artifact")
                 self.assertEqual(error.exception.code, "store_upgrade_required")
                 self.assertEqual(store.format_version, 10)
@@ -108,7 +108,7 @@ class ArtifactStoreTests(unittest.TestCase):
             with Store(root / "state"):
                 pass
             with Store.maintenance(root / "state") as store:
-                with self.assertRaises(TaskAlongError) as order:
+                with self.assertRaises(CodeSenseiError) as order:
                     store.upgrade(operation_key="skip-to-artifact", target_version=11,
                         backup_dir=root / "skip-backup", restore_dir=root / "skip-restore")
                 self.assertEqual(order.exception.code, "store_migration_order")
@@ -116,7 +116,7 @@ class ArtifactStoreTests(unittest.TestCase):
                 self.assertFalse((root / "skip-backup").exists())
                 upgrade_through(store, root, 10)
             with Store(root / "state") as opened:
-                with self.assertRaises(TaskAlongError) as overlap:
+                with self.assertRaises(CodeSenseiError) as overlap:
                     Store.maintenance(root / "state")
                 self.assertEqual(overlap.exception.code, "maintenance_busy")
                 self.assertEqual(opened.format_version, 10)
@@ -126,7 +126,7 @@ class ArtifactStoreTests(unittest.TestCase):
                 sentinel = restored / "foreign.txt"
                 sentinel.write_bytes(b"Retain unrelated synthetic bytes")
                 sentinel.chmod(0o600)
-                with self.assertRaises(TaskAlongError) as occupied:
+                with self.assertRaises(CodeSenseiError) as occupied:
                     store.upgrade(operation_key="occupied-artifact-restore", target_version=11,
                         backup_dir=root / "occupied-backup", restore_dir=restored)
                 self.assertEqual(occupied.exception.code, "restore_integrity")
@@ -141,7 +141,7 @@ class ArtifactStoreTests(unittest.TestCase):
         task = ordered_task()
         fixture = Path(__file__).parent / "fixtures/legacy_store_v10.py"
         self.assertEqual(hashlib.sha256(fixture.read_bytes()).hexdigest(), PINNED_READER_SHA256)
-        loader = importlib.util.spec_from_file_location("taskalong._artifact_predecessor_10", fixture)
+        loader = importlib.util.spec_from_file_location("code_sensei._artifact_predecessor_10", fixture)
         predecessor = importlib.util.module_from_spec(loader)
         loader.loader.exec_module(predecessor)
         with tempfile.TemporaryDirectory() as directory:
@@ -196,13 +196,13 @@ class ArtifactStoreTests(unittest.TestCase):
                 self.assertEqual(store.events(ordered["run_id"]), before_events)
                 self.assertEqual(store.document_history("driver_config", trial_config.digest), before_e1)
                 self.assertEqual(store.document_history("capture_config", muse.digest), before_muse)
-                from taskalong.trial_control import register_trial_document
+                from code_sensei.trial_control import register_trial_document
                 retained=register_trial_document(store,trial_config,operation_key="format11-e1-public-history")
                 self.assertTrue(retained["historical_only"])
                 self.assertEqual(store.get_blob(artifact["sha256"]), b"Original private predecessor bytes")
                 self.assertEqual(store.get_blob(receipt_blob["sha256"]), canonical_bytes(receipt))
             before = {p.name:p.read_bytes() for p in state.glob("state.sqlite3*")}
-            with self.assertRaises(TaskAlongError) as refusal:
+            with self.assertRaises(CodeSenseiError) as refusal:
                 predecessor.Store(state)
             self.assertEqual(refusal.exception.code, "unsupported_store_version")
             self.assertEqual({p.name:p.read_bytes() for p in state.glob("state.sqlite3*")}, before)
@@ -225,10 +225,10 @@ class ArtifactStoreTests(unittest.TestCase):
                 changed["steps"][0]["outputs"] = []
             else:
                 changed["steps"][0]["route_id"] = "claude"
-            with self.subTest(mutation=mutation), self.assertRaises(TaskAlongError) as refusal:
+            with self.subTest(mutation=mutation), self.assertRaises(CodeSenseiError) as refusal:
                 seal_versioned("task-spec", changed, version="2.7")
             self.assertEqual(refusal.exception.code, "schema_validation")
-        with self.assertRaises(TaskAlongError) as unknown:
+        with self.assertRaises(CodeSenseiError) as unknown:
             read_task_spec(artifact_task() | {"schema_version":"2.11"})
         self.assertEqual(unknown.exception.code, "unknown_schema_version")
 

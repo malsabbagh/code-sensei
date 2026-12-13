@@ -12,11 +12,11 @@ import threading
 import unittest
 from uuid import uuid4
 import test_muse_lifecycle as lifecycle
-from taskalong.api import RunService
-from taskalong.errors import TaskAlongError
-from taskalong.store import Store, encode
-from taskalong.validation import canonical_bytes, digest, seal_versioned
-from taskalong import muse_exposure as exposure, muse_runtime
+from code_sensei.api import RunService
+from code_sensei.errors import CodeSenseiError
+from code_sensei.store import Store, encode
+from code_sensei.validation import canonical_bytes, digest, seal_versioned
+from code_sensei import muse_exposure as exposure, muse_runtime
 
 
 class MuseExposureTests(unittest.TestCase):
@@ -69,14 +69,14 @@ class MuseExposureTests(unittest.TestCase):
         before=list(self.store.db.iterdump());v=self.f.service.muse_exposure()
         self.assertFalse(v['production_dispatch_allowed']);self.assertEqual(v['entries'],[])
         self.assertFalse(v['account_spending_cap_enforced'])
-        r=subprocess.run([sys.executable,'-m','taskalong','--state-dir',str(self.f.state),'--json','muse-exposure'],
+        r=subprocess.run([sys.executable,'-m','code_sensei','--state-dir',str(self.f.state),'--json','muse-exposure'],
             cwd=self.f.root,env=dict(os.environ),capture_output=True,text=True,timeout=20)
         self.assertEqual(r.returncode,0,r.stderr);self.assertEqual(json.loads(r.stdout)['data'],v)
         self.assertEqual(list(self.store.db.iterdump()),before);self.assertEqual(self.f.invocations(),[])
 
     def test_release_is_reserved_durably_and_cannot_be_repeated(self):
         a=self.attempt();self.reserve(a);self.release(a)
-        with self.assertRaises(TaskAlongError) as e:self.release(a)
+        with self.assertRaises(CodeSenseiError) as e:self.release(a)
         self.assertEqual(e.exception.code,'muse_redispatch_forbidden')
         with RunService(self.f.state) as reopened:
             v=reopened.muse_exposure();self.assertTrue(v['entries'][0]['held'])
@@ -85,7 +85,7 @@ class MuseExposureTests(unittest.TestCase):
 
     def test_one_global_slot_blocks_new_run_and_destination_alias(self):
         first,second=self.attempt(),self.attempt('alternate-destination');self.reserve(first)
-        with self.assertRaises(TaskAlongError) as e:self.reserve(second)
+        with self.assertRaises(CodeSenseiError) as e:self.reserve(second)
         self.assertEqual(e.exception.code,'muse_remote_exposure_held')
         self.assertEqual(self.store.db.execute('SELECT count(*) FROM muse_exposure_events').fetchone()[0],1)
 
@@ -94,7 +94,7 @@ class MuseExposureTests(unittest.TestCase):
         with self.assertRaises(RuntimeError),self.store.transaction() as db:
             exposure.reserve(self.store,db,a);raise RuntimeError('original test fault')
         self.assertEqual(exposure.view(self.store)['entries'],[])
-        with self.assertRaises(TaskAlongError):exposure.reserve(self.store,self.store.db,a)
+        with self.assertRaises(CodeSenseiError):exposure.reserve(self.store,self.store.db,a)
 
     def test_two_independent_writers_cannot_both_reserve(self):
         a,b=self.attempt(),self.attempt();barrier=threading.Barrier(2)
@@ -104,7 +104,7 @@ class MuseExposureTests(unittest.TestCase):
                 try:
                     with other.transaction() as db:exposure.reserve(other,db,item)
                     return 'reserved'
-                except TaskAlongError as e:return e.code
+                except CodeSenseiError as e:return e.code
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
             results=list(pool.map(reserve,[a,b]))
         self.assertCountEqual(results,['reserved','muse_remote_exposure_held'])
@@ -116,7 +116,7 @@ class MuseExposureTests(unittest.TestCase):
         v=exposure.view(self.store);self.assertTrue(v['entries'][0]['local_cessation_confirmed'])
         self.assertEqual(v['entries'][0]['phase'],'local_stopped')
         self.assertTrue(v['entries'][0]['held']);self.assertFalse(v['remote_settlement_supported'])
-        with self.assertRaises(TaskAlongError):self.reserve(self.attempt())
+        with self.assertRaises(CodeSenseiError):self.reserve(self.attempt())
 
     def test_no_send_before_prepare_can_release_only_that_local_slot(self):
         a=self.attempt();self.reserve(a)
@@ -146,11 +146,11 @@ class MuseExposureTests(unittest.TestCase):
             with self.assertRaises(sqlite3.IntegrityError):self.store.db.execute(sql)
         changed={**a,'admission':{'runtime_subject_digest':'c'*64}}
         self.store.db.execute('UPDATE attempts SET document=? WHERE attempt_id=?',(encode(changed),a['attempt_id']))
-        with self.assertRaises(TaskAlongError):self.f.service.muse_exposure()
+        with self.assertRaises(CodeSenseiError):self.f.service.muse_exposure()
 
     def test_foreign_owned_receipt_cannot_be_attached_to_release(self):
         a=self.attempt();self.reserve(a)
-        with self.assertRaises(TaskAlongError),self.store.transaction() as db:
+        with self.assertRaises(CodeSenseiError),self.store.transaction() as db:
             stored=self.store.detail('attempts',a['attempt_id']);stored['process_receipt']={'invocation_id':'original'}
             db.execute('UPDATE attempts SET document=? WHERE attempt_id=?',(encode(stored),a['attempt_id']))
             exposure.before_release(self.store,db,a,{'invocation_id':'foreign'})
@@ -160,7 +160,7 @@ class MuseExposureTests(unittest.TestCase):
         a=self.attempt();self.reserve(a)
         with self.store.transaction() as db:
             db.execute('INSERT INTO operations VALUES(?,?,?,?,?)',('executor.prepare',a['run_id'],a['attempt_id'],'a'*64,'{}'))
-        with self.assertRaises(TaskAlongError),self.store.transaction() as db:
+        with self.assertRaises(CodeSenseiError),self.store.transaction() as db:
             self.finish(db,a,{'termination_confirmed':True},local_confirmed=True,not_dispatched=True)
         self.assertTrue(self.f.service.muse_exposure()['entries'][0]['held'])
 
@@ -168,7 +168,7 @@ class MuseExposureTests(unittest.TestCase):
         a=self.attempt();self.reserve(a);self.release(a)
         prior=json.loads(self.store.db.execute('SELECT document FROM muse_exposure_events ORDER BY sequence DESC LIMIT 1').fetchone()[0])
         forged={**prior,'phase':'not_sent','previous_digest':prior['digest']};forged['digest']=digest(forged)
-        with self.assertRaises(TaskAlongError),self.store.transaction() as db:
+        with self.assertRaises(CodeSenseiError),self.store.transaction() as db:
             db.execute('INSERT INTO muse_exposure_events(attempt_id,run_id,phase,document) VALUES(?,?,?,?)',
                 (a['attempt_id'],a['run_id'],'not_sent',encode(forged)))
             self.f.service.muse_exposure()
@@ -179,16 +179,16 @@ class MuseExposureTests(unittest.TestCase):
         with self.store.transaction() as db:
             db.execute('INSERT INTO muse_exposure_events(attempt_id,run_id,phase,document) VALUES(?,?,?,?)',
                 (a['attempt_id'],a['run_id'],'reserved','[]'))
-        with self.assertRaises(TaskAlongError) as e:self.f.service.muse_exposure()
+        with self.assertRaises(CodeSenseiError) as e:self.f.service.muse_exposure()
         self.assertEqual(e.exception.code,'muse_exposure_invalid')
 
     def test_actual_format12_reader_refuses13_before_database_write(self):
         path=Path(__file__).parent/'fixtures/legacy_store_v12.py'
-        self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(),'b7ad4f84cfd1843da5c5e2f326d0aa64a9194607902a7b45cf1da6452083c65b')
-        spec=importlib.util.spec_from_file_location('taskalong._legacy_store_v12',path)
+        self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(),'8509d5690736478873a6a54b182cdb06e8690e842abad1a676bf2b77093f8429')
+        spec=importlib.util.spec_from_file_location('code_sensei._legacy_store_v12',path)
         module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
         before={p.name:p.read_bytes() for p in self.f.state.glob('state.sqlite3*')}
-        with self.assertRaises(TaskAlongError) as e:module.Store(self.f.state)
+        with self.assertRaises(CodeSenseiError) as e:module.Store(self.f.state)
         self.assertEqual(e.exception.code,'unsupported_store_version')
         self.assertEqual({p.name:p.read_bytes() for p in self.f.state.glob('state.sqlite3*')},before)
 

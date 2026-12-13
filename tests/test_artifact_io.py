@@ -8,9 +8,9 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from taskalong import artifact_io
-from taskalong.artifact_io import apply_regular, read_regular, stage_regular
-from taskalong.errors import TaskAlongError
+from code_sensei import artifact_io
+from code_sensei.artifact_io import apply_regular, read_regular, stage_regular
+from code_sensei.errors import CodeSenseiError
 
 
 class ArtifactIOTests(unittest.TestCase):
@@ -66,7 +66,7 @@ class ArtifactIOTests(unittest.TestCase):
                     self.assertEqual(closed.exception.errno, errno.EBADF)
 
     def test_body_failure_retains_type_and_outcome_when_cleanup_also_fails(self):
-        primary = TaskAlongError("synthetic_validation_failure", "Synthetic evidence invalid.",
+        primary = CodeSenseiError("synthetic_validation_failure", "Synthetic evidence invalid.",
                                 exit_code=4, effect_outcome="uncertain")
         real_close = os.close
         attempted = []
@@ -77,7 +77,7 @@ class ArtifactIOTests(unittest.TestCase):
             if len(attempted) == 1:
                 raise cleanup
         with patch.object(artifact_io.os, "close", side_effect=closing), \
-                self.assertRaises(TaskAlongError) as failure:
+                self.assertRaises(CodeSenseiError) as failure:
             with artifact_io._parent(self.root, "value", private=True):
                 raise primary
         self.assertIs(failure.exception, primary)
@@ -110,7 +110,7 @@ class ArtifactIOTests(unittest.TestCase):
         self.assertEqual(target.stat().st_mtime_ns,before)
 
     def test_os_controlled_alias_prefixes_preserve_private_store_readback(self):
-        from taskalong.store import Store
+        from code_sensei.store import Store
         selected = self.root
         for alias, destination in ((Path("/tmp"),Path("/private/tmp")),(Path("/var"),Path("/private/var"))):
             if alias.is_symlink() and self.root.is_relative_to(destination):
@@ -122,7 +122,7 @@ class ArtifactIOTests(unittest.TestCase):
             self.assertEqual(store.get_blob(reference["sha256"]),self.payload)
 
     def rejects(self, action, *, uncertain=False):
-        with self.assertRaises(TaskAlongError) as failure:
+        with self.assertRaises(CodeSenseiError) as failure:
             action()
         self.assertEqual(failure.exception.code, "artifact_file_invalid")
         self.assertEqual(failure.exception.effect_outcome, "uncertain" if uncertain else "not_sent")

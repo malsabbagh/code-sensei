@@ -1,15 +1,14 @@
-# CodeSensei
+# Code Sensei
 
-CodeSensei is an experimental local coding harness. It lets you choose the
+Code Sensei is an experimental local coding harness. It lets you choose the
 language model that fits each task without switching interfaces. You describe
 the work, choose a configured provider, and review the proposed patch before
 applying it yourself.
 
-The CLI and Python package still use the name `taskalong`, so the examples
-below use that command. The Python entry point is `taskalong.api.RunService`.
+Use the `code-sensei` command or call `code_sensei.api.RunService` from Python.
 This candidate is not a package-registry release.
 
-CodeSensei records immutable tasks, attempts, ordered events, effects and
+Code Sensei records immutable tasks, attempts, ordered events, effects and
 independent evidence in SQLite. It uses fenced Git worktrees, bounded process
 supervision and exact-intent publication contracts. Independent checks and
 separately installed ReviewSensei results govern acceptance. A worker cannot
@@ -29,8 +28,8 @@ approve its own output.
   capture, cancellation and manual patch validation. See the
   [configured providers guide](docs/configured-providers.md) for supported
   configurations and the separate native qualification limitations.
-- Installed read-only guides: `taskalong guide`, `taskalong guide operations`,
-  `taskalong guide contracts` and `taskalong guide qualification`.
+- Installed read-only guides: `code-sensei guide`, `code-sensei guide operations`,
+  `code-sensei guide contracts` and `code-sensei guide qualification`.
 - Explicit Codex, Claude, Cursor and Antigravity synthetic driver projections sharing one supervisor,
   with offline wire decoders and contract tests. Separate local/direct-cloud
   Ollama profiles run through the same Claude fixture driver. These older fixture projections do not imply live execution support.
@@ -53,15 +52,15 @@ is selected. macOS results do not qualify Linux or a real model/backend.
 | Antigravity | Single-step fixture | Experimental proposals | Pending exact-route qualification |
 | Muse | Offline capture and lifecycle | Experimental proposals on macOS with a bounded disposable coding trial | Pending exact-route qualification |
 
-`taskalong providers --json` lists the configured experimental routes. For a
-submitted core task, `taskalong capabilities RUN_ID --mode start --json` reads the
+`code-sensei providers --json` lists the configured experimental routes. For a
+submitted core task, `code-sensei capabilities RUN_ID --mode start --json` reads the
 existing exact-mode assessment. Modes include `observe`, `cancel`, `result`,
 `restart` and `native_resume`. Check the returned `requirements_satisfied`,
 `reason_codes` and `production_dispatch_allowed` fields for that run and mode.
 The assessment confers no dispatch authority. Fixture, installed, and
 actual-provider evidence are tracked in the [qualification guide](docs/qualification.md).
 Actual two-harness handoff and the bug-to-reviewed-PR trial remain in
-[issue #12](https://github.com/malsabbagh/taskalong/issues/12).
+[issue #12](https://github.com/malsabbagh/code-sensei/issues/12).
 The [handoff guide](docs/handoff-campaign.md) includes the opt-in configured
 phase commands, their host and route limits, and the installed candidate
 receipt that Manager can retain after a manually reviewed proposal.
@@ -69,7 +68,7 @@ receipt that Manager can retain after a manually reviewed proposal.
 ## Run a configured Muse provider
 
 Create a local JSON config containing the direct native executable path. Muse keeps
-its existing login. CodeSensei does not take an API key or start a login flow.
+its existing login. Code Sensei does not take an API key or start a login flow.
 `context` defaults to `include`, preserving preconfigured local context.
 
 ```json
@@ -77,12 +76,12 @@ its existing login. CodeSensei does not take an API key or start a login flow.
 ```
 
 ```sh
-taskalong configure-provider muse --config provider.json
-taskalong providers
-taskalong provider-budget muse --request task.json
-taskalong provider-context muse --output /absolute/private-context-review
-taskalong run --provider muse --request task.json --output /absolute/new-run
-taskalong result RUN_ID
+code-sensei configure-provider muse --config provider.json
+code-sensei providers
+code-sensei provider-budget muse --request task.json
+code-sensei provider-context muse --output /absolute/private-context-review
+code-sensei run --provider muse --request task.json --output /absolute/new-run
+code-sensei result RUN_ID
 ```
 
 The task JSON explicitly selects a source snapshot and task; see the
@@ -101,7 +100,7 @@ permits only one linked 720-second successor. Both schedules retain
 the original claims and task. Nothing automatically retries or applies a patch.
 
 Set `context` to `exclude` to request full exclusion. The currently supported Muse
-client cannot guarantee that with its existing login, so CodeSensei fails clearly
+client cannot guarantee that with its existing login, so Code Sensei fails clearly
 before provider dispatch. `native-only` is an explicit partial option that passes
 Muse's foreign-context exclusion flag while retaining native personal context.
 For explicitly larger implementation tasks, opt in to the fixed
@@ -122,12 +121,12 @@ installer compatibility alone is not qualification. Install an explicitly
 reviewed local wheel:
 
 ```sh
-python -m pip install path/to/taskalong-0.1.0a1-py3-none-any.whl
-taskalong --version
-taskalong guide fixture
+python -m pip install path/to/code_sensei-0.1.0a1-py3-none-any.whl
+code-sensei --version
+code-sensei guide fixture
 ```
 
-This does not assume a `taskalong` registry upload exists. The complete synthetic
+The example uses a local `code-sensei` wheel. The complete synthetic
 [walkthrough](docs/fixture-walkthrough.md) uses external fixtures from the matching
 sdist and the separately installed released ReviewSensei 0.8.8 fixture backend.
 A core-only installation correctly blocks required review and acceptance.
@@ -150,7 +149,7 @@ claimed.
 
 ## License and provenance
 
-CodeSensei is licensed under the [MIT License](LICENSE). The complete copyright
+Code Sensei is licensed under the [MIT License](LICENSE). The complete copyright
 and permission notice is included in source and built distributions.
 See [provenance](PROVENANCE.md) and [dependency inventory](THIRD_PARTY.md).
 Dependencies retain their own licenses. Registry publication is a separate

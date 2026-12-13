@@ -5,7 +5,7 @@ import json
 import unittest
 from unittest.mock import MagicMock, patch
 
-from taskalong.cli import main
+from code_sensei.cli import main
 
 
 class ConfiguredProviderCLITests(unittest.TestCase):
@@ -16,7 +16,7 @@ class ConfiguredProviderCLITests(unittest.TestCase):
         context = MagicMock()
         context.__enter__.return_value = service
         output = io.StringIO()
-        with patch("taskalong.api.RunService", return_value=context), patch("taskalong.cli.time.sleep"), redirect_stdout(output):
+        with patch("code_sensei.api.RunService", return_value=context), patch("code_sensei.cli.time.sleep"), redirect_stdout(output):
             code = main(["--json", "cancel", "synthetic-run", "--key", "synthetic-key",
                          "--expected-revision", "3", "--wait", str(wait)])
         return code, json.loads(output.getvalue()), service

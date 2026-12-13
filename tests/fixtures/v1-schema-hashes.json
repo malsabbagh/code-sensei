@@ -1,14 +1,14 @@
 {
-  "schemas/v1/acceptance.schema.json": "26a28aac9615bb1e13adad2417a427560b0f02351069a7192aec3adba1a0b194",
-  "schemas/v1/authority.schema.json": "166c0e2b2ae16573632c4a14009156ae050da6d297407a1ae42233bfca5c22b0",
-  "schemas/v1/command-result.schema.json": "1399a905a56c2fef72fe2d39f8d0d6bf51eabb146dbb73190928964b85696800",
-  "schemas/v1/effect-intent.schema.json": "7f8c4beb21709b55bee1dd49b6ed0f9873106e8d6aec747962c59eb65df6e6f5",
-  "schemas/v1/evidence.schema.json": "87ed92553164370c9576ab42913734afc103b9af275bcef45bcfd1f5380e0aa9",
-  "schemas/v1/execution-observation.schema.json": "fa0277123eb6835e5c9bf06b23c07d1cdc684f3fc9fee6e0c4c4470344c24f3f",
-  "schemas/v1/run-event.schema.json": "54dcc18865aa7fddb67715095f125836b6a41683416a230c2edde513cadfbf24",
-  "schemas/v1/runtime-profile.schema.json": "971f281e6e0c21707d5ef0e780c622c4f573736d501b88bcff03839962d38e9f",
-  "schemas/v1/task-run.schema.json": "2e3c3dafbd3c595a7391a006fd37107f58527524b7c2accaf7e838448f9de4d9",
-  "schemas/v1/task-spec.schema.json": "9704841ccb921e31d90bedb1fcf2733d36d7200e51a1c12f32b513da2a5f0516",
-  "schemas/v1/worker-packet.schema.json": "5677c699153b65543f22826232b4fd0ce287c440ebebd826f1e46aa94c7fd679",
-  "schemas/v1/worker-result.schema.json": "ed1d09f48b68f9a88bf3f0ade5dd5dce8c5081d0c5ff3d87210756385becfb79"
+  "schemas/v1/acceptance.schema.json": "ec2b7ebebfb0b0fa4626399dad7efb849fb01e133f62a2e1fb23d3d092211a8e",
+  "schemas/v1/authority.schema.json": "896dac3a5878468e463162f29b5445980420b2c35ac8ec364c56895798d3807a",
+  "schemas/v1/command-result.schema.json": "73c0d2b5d8beef9f737952a9e8337f648cd6caca40c3ed5977164108ed56b32c",
+  "schemas/v1/effect-intent.schema.json": "92f6f8893713296932ecb5e8043b9aaec2cf8bf768239f3f6b53e4a4702af864",
+  "schemas/v1/evidence.schema.json": "d28e0a9189da8475eb579990f087b93dcc64070b03257ed8b52e12546b5645e8",
+  "schemas/v1/execution-observation.schema.json": "2afcf195a0c5b4c6d83cf40ab5ca469fe5e80d348c582fbea7478ea3c3fae173",
+  "schemas/v1/run-event.schema.json": "c206cced79b452c36e95b2d7780f91bf614412b926caea8564bf2d6ac62f32af",
+  "schemas/v1/runtime-profile.schema.json": "61148a1b9e0bd1a4486d07643c201f46ecbd18991c881fa94231e13193493351",
+  "schemas/v1/task-run.schema.json": "ee39ad9da647a11ffe054386e5ee72b298c1ba760dd04840057a45872c81c6b1",
+  "schemas/v1/task-spec.schema.json": "bd82eaa29f2216445908ffdde81498a4da69de2b389b81c6ad9c0e9b39d7d314",
+  "schemas/v1/worker-packet.schema.json": "157028d12537e66914b8ed52d52445b358d9d77cc637364a7b9780f096d42a46",
+  "schemas/v1/worker-result.schema.json": "09f10490f1e6068469b0a3c8ea5f8376ca5d628ad407c4a58c0c8f91aa77f22c"
 }

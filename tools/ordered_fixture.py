@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Create a disposable two-step CLI example using original synthetic test data.
 
-Run from a matching source archive with an installed TaskAlong interpreter.
+Run from a matching source archive with an installed Code Sensei interpreter.
 This setup writes only a new directory and performs no provider or publication
 request. The fake worker is not installed as a product executor.
 """
@@ -44,16 +44,16 @@ def main():
     response=root/'review-response.json';response.write_text('{"summary":"Generated fixture review.","comments":[]}\n')
     state=root/'state'
     def cli(*argv):
-        process=subprocess.run([sys.executable,'-m','taskalong','--state-dir',str(state),'--json',*map(str,argv)],capture_output=True,text=True,check=True,timeout=30)
+        process=subprocess.run([sys.executable,'-m','code_sensei','--state-dir',str(state),'--json',*map(str,argv)],capture_output=True,text=True,check=True,timeout=30)
         return json.loads(process.stdout)['data']
     registration=cli('register-repository',repo,'--workspace-root',root/'workspaces')
     # Maintenance is an explicit trusted setup action, never implicit submission.
-    from taskalong.store import Store
+    from code_sensei.store import Store
     with Store.maintenance(state) as store:
         for number in range(2,11):
             store.upgrade(operation_key='example-format-'+str(number),backup_dir=root/('backup-'+str(number)),
                 restore_dir=root/('restore-'+str(number)),target_version=number)
-    from taskalong.validation import digest,seal_versioned
+    from code_sensei.validation import digest,seal_versioned
     profile={'profile_id':'ordered-example','qualification':'synthetic','adapter':'codex-cli',
         'executable_path':str(worker),'executable_sha256':hashlib.sha256(worker.read_bytes()).hexdigest(),
         'runtime_version':'0.163.0','model':'synthetic','reasoning_effort':'low','service_tier':None,

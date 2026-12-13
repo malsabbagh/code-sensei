@@ -18,10 +18,10 @@ import zipfile
 from contextlib import redirect_stdout
 from unittest.mock import patch
 
-import taskalong
-from taskalong.errors import TaskAlongError
-from taskalong.qualification import TrustPolicy
-from taskalong.validation import canonical_bytes, seal_versioned
+import code_sensei
+from code_sensei.errors import CodeSenseiError
+from code_sensei.qualification import TrustPolicy
+from code_sensei.validation import canonical_bytes, seal_versioned
 from test_contracts import example_spec
 from test_qualification import NOW, policy_for, reference
 
@@ -32,7 +32,7 @@ SPEC.loader.exec_module(campaign)
 
 def fixture():
     """Generate bounded public data; no repo, process, login or State setup."""
-    documents = resources.files('taskalong.resources').joinpath('examples/v2')
+    documents = resources.files('code_sensei.resources').joinpath('examples/v2')
     installation = json.loads(documents.joinpath('harness-installation.json').read_bytes())
     provider = json.loads(documents.joinpath('provider-profile.json').read_bytes())
     binding = json.loads(documents.joinpath('execution-binding.json').read_bytes())
@@ -362,7 +362,7 @@ class CampaignTests(unittest.TestCase):
         self.assertIn('m9_receipt_revoked', self.codes(self.report(trust=TrustPolicy.from_dict(policy))))
 
     def test_pure_api_never_spawns_connects_or_opens_state(self):
-        from taskalong.store import Store
+        from code_sensei.store import Store
         with patch.object(subprocess,'Popen',side_effect=AssertionError('spawn')), patch.object(socket,'socket',side_effect=AssertionError('network')), patch.object(Store,'__init__',side_effect=AssertionError('state')):
             self.assertEqual(self.report()['controller_submissions'],0)
 
@@ -439,12 +439,12 @@ except SystemExit as exc:
     if exc.code != 0: raise
 else:
     raise AssertionError('help did not exit')
-blocked = {'taskalong.artifact_handoff', 'taskalong.bindings', 'taskalong.qualification',
-           'taskalong.contracts', 'taskalong.validation', 'taskalong.local_provider_runtime'}
+blocked = {'code_sensei.artifact_handoff', 'code_sensei.bindings', 'code_sensei.qualification',
+           'code_sensei.contracts', 'code_sensei.validation', 'code_sensei.local_provider_runtime'}
 assert not blocked.intersection(sys.modules), sorted(blocked.intersection(sys.modules))
 """
         result = subprocess.run([sys.executable, '-I', '-B', '-S', '-c', probe,
-                                 str(Path(taskalong.__file__).resolve().parents[1]), SPEC.origin, '--help'],
+                                 str(Path(code_sensei.__file__).resolve().parents[1]), SPEC.origin, '--help'],
                                 capture_output=True, text=True, timeout=10)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('--dry-run', result.stdout)
@@ -452,8 +452,8 @@ assert not blocked.intersection(sys.modules), sorted(blocked.intersection(sys.mo
 
 class AdmissionInputTests(unittest.TestCase):
     def test_missing_manifest_has_a_campaign_input_refusal(self):
-        from taskalong.handoff_admission import mode_evidence
-        with tempfile.TemporaryDirectory() as directory, self.assertRaises(TaskAlongError) as caught:
+        from code_sensei.handoff_admission import mode_evidence
+        with tempfile.TemporaryDirectory() as directory, self.assertRaises(CodeSenseiError) as caught:
             root = Path(directory)
             mode_evidence({'manifest': root / 'missing.json', 'trust_policy': root / 'policy.json',
                            'destinations': [], 'campaign_sha256': 'a' * 64})
@@ -462,7 +462,7 @@ class AdmissionInputTests(unittest.TestCase):
 
     @unittest.skipUnless(os.name == 'posix', 'descriptor-relative fixture reads require POSIX')
     def test_working_fixture_missing_or_changed_is_a_repository_mismatch(self):
-        from taskalong import handoff_admission as admission
+        from code_sensei import handoff_admission as admission
         commit = 'a' * 40
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -473,28 +473,28 @@ class AdmissionInputTests(unittest.TestCase):
                     if content == 'new\n':
                         admission._check_fixture(root, commit, {'note': 'new\n'})
                     else:
-                        with self.assertRaises(TaskAlongError) as caught:
+                        with self.assertRaises(CodeSenseiError) as caught:
                             admission._check_fixture(root, commit, {'note': 'new\n'})
                         self.assertEqual((caught.exception.code, caught.exception.exit_code),
                                          ('campaign_fixture_repository_mismatch', 3))
 
     @unittest.skipUnless(os.name == 'posix', 'descriptor-relative installed-wheel checks require POSIX')
     def test_pinned_package_accepts_verbatim_bytes_and_classifies_unreadable_installed_files(self):
-        from taskalong import handoff_admission as admission
+        from code_sensei import handoff_admission as admission
         content, commit = b'# public fixture\n', 'b' * 40
         lock = b''.join(name + b'==1.0\n' for name in
                         (b'jsonschema', b'jsonschema-specifications', b'referencing', b'attrs', b'rpds-py', b'typing-extensions'))
         oid = hashlib.sha1(b'blob ' + str(len(content)).encode() + b'\0' + content).hexdigest().encode()
-        tree = b'100644 blob ' + oid + b'\tsrc/taskalong/note.py\0'
+        tree = b'100644 blob ' + oid + b'\tsrc/code_sensei/note.py\0'
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            package = root / 'site-packages' / 'taskalong'
+            package = root / 'site-packages' / 'code_sensei'
             package.mkdir(parents=True)
             dist = root / 'dist'
             dist.mkdir()
             wheel = dist / 'fixture.whl'
             with zipfile.ZipFile(wheel, 'w', compression=zipfile.ZIP_DEFLATED) as archive:
-                archive.writestr('taskalong/note.py', content)
+                archive.writestr('code_sensei/note.py', content)
             (dist / 'fixture.tar.gz').write_bytes(b'fixture sdist')
             expected = {'commit': commit, 'wheel_sha256': hashlib.sha256(wheel.read_bytes()).hexdigest(),
                         'dependency_lock_sha256': hashlib.sha256(lock).hexdigest(),
@@ -507,6 +507,6 @@ class AdmissionInputTests(unittest.TestCase):
                     if installed == content:
                         admission.installed_build(root, dist, expected)
                     else:
-                        with self.assertRaises(TaskAlongError) as caught:
+                        with self.assertRaises(CodeSenseiError) as caught:
                             admission.installed_build(root, dist, expected)
                         self.assertEqual((caught.exception.code, caught.exception.exit_code), ('campaign_build_mismatch', 3))

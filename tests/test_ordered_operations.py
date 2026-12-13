@@ -1,7 +1,7 @@
 """Step-relative operations, independently of cumulative task-base scope."""
 import hashlib
 import unittest
-from taskalong.validation import seal, seal_versioned
+from code_sensei.validation import seal, seal_versioned
 from test_ordered_tasks import OrderedFixture
 
 

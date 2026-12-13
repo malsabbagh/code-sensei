@@ -2,7 +2,7 @@
 
 Status: proposed.
 
-TaskAlong implements a configured experimental route for `codex`, `antigravity`,
+Code Sensei implements a configured experimental route for `codex`, `antigravity`,
 and `claude-code`. Claude Code has explicit `anthropic` and `ollama` backends.
 Local operator configuration enables this route; there is no additional permanent
 activation gate. The route produces proposals for human review and manual
@@ -338,10 +338,10 @@ explicit successor workflow remains separate from the shared owner. Ordinary
 [ADR0024](adr/0024-bounded-implementation-capture.md).
 
 The authoritative closed configuration and behavior contracts are
-[local_provider_adapters.py](../src/taskalong/local_provider_adapters.py),
-[local_provider_contract.py](../src/taskalong/local_provider_contract.py),
-[local_provider_runtime.py](../src/taskalong/local_provider_runtime.py), and
-[claude_local_config.py](../src/taskalong/executors/claude_local_config.py).
+[local_provider_adapters.py](../src/code_sensei/local_provider_adapters.py),
+[local_provider_contract.py](../src/code_sensei/local_provider_contract.py),
+[local_provider_runtime.py](../src/code_sensei/local_provider_runtime.py), and
+[claude_local_config.py](../src/code_sensei/executors/claude_local_config.py).
 The proposed ownership decision is [ADR0026](adr/0026-configured-provider-owner.md).
 
 ## One-MiB final proposals
@@ -411,7 +411,7 @@ manual application.
 An interrupted original Muse `/6` run has a separate successor decision:
 
 ```text
-taskalong --state-dir EXISTING_STATE --json provider-successor-plan muse --predecessor INTERRUPTED_RUN --reason interrupted
+code-sensei --state-dir EXISTING_STATE --json provider-successor-plan muse --predecessor INTERRUPTED_RUN --reason interrupted
 ```
 
 This is an observation, not a submission. It validates the original claim,
@@ -428,7 +428,7 @@ An eligible plan can reserve one explicitly requested replacement using the same
 State, task, account, context and finite configuration:
 
 ```text
-taskalong --state-dir EXISTING_STATE --json provider-successor muse --predecessor INTERRUPTED_RUN --reason interrupted --key REPLACEMENT_KEY --plan-digest PLAN_DIGEST --output FRESH_OUTPUT
+code-sensei --state-dir EXISTING_STATE --json provider-successor muse --predecessor INTERRUPTED_RUN --reason interrupted --key REPLACEMENT_KEY --plan-digest PLAN_DIGEST --output FRESH_OUTPUT
 ```
 
 The versioned `/4` lineage retains the old consumed claim and observations. Its
@@ -472,7 +472,7 @@ and its one unspent slot; it is not another ladder or a budget refund. A prior
 reservation or a prior High submission under either accepted model spelling
 prevents another allocation.
 
-At reservation, TaskAlong stores a detached High configuration image and a
+At reservation, Code Sensei stores a detached High configuration image and a
 claim alias pointing to that same successor run. The active global configuration
 and every original Max record, invocation, request, capture and claim remain
 unchanged. Only this authenticated successor selects the derived image. Its new
@@ -502,7 +502,7 @@ The earlier timeout ladder and `/3` to `/4` capture path remain unchanged.
 Request a decision with the existing command:
 
 ```text
-taskalong --state-dir EXISTING_STATE --json provider-successor-plan muse --predecessor FAILED_RUN --reason capture
+code-sensei --state-dir EXISTING_STATE --json provider-successor-plan muse --predecessor FAILED_RUN --reason capture
 ```
 
 Eligibility requires independently checked limited-capture hashes and counters,
@@ -569,14 +569,14 @@ allowance. Plans expose hashes, sizes and provenance rather than response text.
 Inspect the decision without staging:
 
 ```text
-taskalong --state-dir EXISTING_STATE --json provider-result-recovery-plan muse --run-id FAILED_RUN
+code-sensei --state-dir EXISTING_STATE --json provider-result-recovery-plan muse --run-id FAILED_RUN
 ```
 
 If the exact plan is eligible, an explicit local recovery operation can reserve
 one separately recorded result observation and stage its proposed patch:
 
 ```text
-taskalong --state-dir EXISTING_STATE --json provider-result-recover muse --run-id FAILED_RUN --key RECOVERY_KEY --plan-digest PLAN_DIGEST --output FRESH_OUTPUT
+code-sensei --state-dir EXISTING_STATE --json provider-result-recover muse --run-id FAILED_RUN --key RECOVERY_KEY --plan-digest PLAN_DIGEST --output FRESH_OUTPUT
 ```
 
 This operation makes no inference request. It retains a private response and a
@@ -693,7 +693,7 @@ do not impose a hard provider-internal request cap or settle remote usage.
 An operator can request a model-free plan with:
 
 ```sh
-taskalong --state-dir STATE provider-successor-plan muse \
+code-sensei --state-dir STATE provider-successor-plan muse \
   --predecessor FAILED_RUN --reason malformed-response
 ```
 
@@ -752,7 +752,7 @@ and descendant uncertainty remain unchanged.
 Explicitly execute the reviewed plan using the same State:
 
 ```sh
-taskalong --state-dir STATE provider-successor muse --reason proposal-limit \
+code-sensei --state-dir STATE provider-successor muse --reason proposal-limit \
   --predecessor FAILED_RUN --plan-digest EXACT_DIGEST --key UNIQUE_KEY \
   --output NEW_PRIVATE_OUTPUT
 ```
@@ -767,7 +767,7 @@ cancellation or account-usage guarantee.
 
 ### Muse transport prevention
 
-Before a new Muse submission consumes its claim, TaskAlong performs one
+Before a new Muse submission consumes its claim, Code Sensei performs one
 unauthenticated HTTPS HEAD against the pinned Meta responses endpoint using the
 same scrubbed environment as native execution. It sends no prompt or credentials,
 follows no redirects, disables curl configuration, performs no retries and keeps
