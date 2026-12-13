@@ -1,6 +1,6 @@
 # Dependency inventory
 
-No dependency implementation source or wheel is vendored in TaskAlong's distribution. Runtime,
+No dependency implementation source or wheel is vendored in Code Sensei's distribution. Runtime,
 optional-review and locked development dependencies are installed separately.
 The current lock/qualification inventory records:
 
@@ -24,7 +24,7 @@ This table is an inventory, not a claim to relicense dependencies or independent
 legal clearance. Retain upstream license/attribution requirements when separately
 redistributing dependencies. No vendor SDK implementation or private source is
 adapted into the package. GitHub Actions are external pinned workflow uses, not
-vendored package code. TaskAlong itself uses the [MIT License](LICENSE); dependency licenses are unchanged.
+vendored package code. Code Sensei itself uses the [MIT License](LICENSE); dependency licenses are unchanged.
 
 The four released 0.8.12 schemas in `tests/fixtures/reviewsensei-0.8.12/` are
 offline validation inputs, not an embedded reviewer. Their `PROVENANCE.json`

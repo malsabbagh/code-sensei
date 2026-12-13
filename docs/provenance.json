@@ -45,325 +45,325 @@
       "verification": "M7_synthetic_cursor_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/admission.py",
+      "destination_path": "src/code_sensei/admission.py",
       "classification": "original",
       "license": "MIT",
       "verification": "candidate_manifest_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/execution.py",
+      "destination_path": "src/code_sensei/execution.py",
       "classification": "original",
       "license": "MIT",
       "verification": "candidate_manifest_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/executors/claude_code.py",
+      "destination_path": "src/code_sensei/executors/claude_code.py",
       "classification": "original",
       "license": "MIT",
       "verification": "M5_synthetic_driver_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/executors/codex_projection.py",
+      "destination_path": "src/code_sensei/executors/codex_projection.py",
       "classification": "original",
       "license": "MIT",
       "verification": "M5_synthetic_driver_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/executors/config.py",
+      "destination_path": "src/code_sensei/executors/config.py",
       "classification": "original",
       "license": "MIT",
       "verification": "M5_synthetic_driver_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/executors/cursor_capture.py",
+      "destination_path": "src/code_sensei/executors/cursor_capture.py",
       "classification": "original",
       "license": "MIT",
       "verification": "M7_synthetic_cursor_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/executors/cursor_cli.py",
+      "destination_path": "src/code_sensei/executors/cursor_cli.py",
       "classification": "original",
       "license": "MIT",
       "verification": "M7_synthetic_cursor_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/executors/cursor_protocol.py",
+      "destination_path": "src/code_sensei/executors/cursor_protocol.py",
       "classification": "original",
       "license": "MIT",
       "verification": "M7_synthetic_cursor_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/history.py",
+      "destination_path": "src/code_sensei/history.py",
       "classification": "original",
       "license": "MIT",
       "verification": "candidate_manifest_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/maintenance.py",
+      "destination_path": "src/code_sensei/maintenance.py",
       "classification": "original",
       "license": "MIT",
       "verification": "candidate_manifest_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/resources/schemas/v2.2/capabilities-view.schema.json",
+      "destination_path": "src/code_sensei/resources/schemas/v2.2/capabilities-view.schema.json",
       "classification": "original",
       "license": "MIT",
       "verification": "candidate_manifest_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/resources/schemas/v2.2/check-binding.schema.json",
+      "destination_path": "src/code_sensei/resources/schemas/v2.2/check-binding.schema.json",
       "classification": "original",
       "license": "MIT",
       "verification": "candidate_manifest_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/resources/schemas/v2.2/evidence.schema.json",
+      "destination_path": "src/code_sensei/resources/schemas/v2.2/evidence.schema.json",
       "classification": "original",
       "license": "MIT",
       "verification": "candidate_manifest_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/resources/schemas/v2.2/instruction-bundle.schema.json",
+      "destination_path": "src/code_sensei/resources/schemas/v2.2/instruction-bundle.schema.json",
       "classification": "original",
       "license": "MIT",
       "verification": "candidate_manifest_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/resources/schemas/v2.2/packet-projection.schema.json",
+      "destination_path": "src/code_sensei/resources/schemas/v2.2/packet-projection.schema.json",
       "classification": "original",
       "license": "MIT",
       "verification": "candidate_manifest_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/resources/schemas/v2.2/result-view.schema.json",
+      "destination_path": "src/code_sensei/resources/schemas/v2.2/result-view.schema.json",
       "classification": "original",
       "license": "MIT",
       "verification": "candidate_manifest_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/resources/schemas/v2.2/sandbox-policy.schema.json",
+      "destination_path": "src/code_sensei/resources/schemas/v2.2/sandbox-policy.schema.json",
       "classification": "original",
       "license": "MIT",
       "verification": "candidate_manifest_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/resources/schemas/v2.2/task-spec.schema.json",
+      "destination_path": "src/code_sensei/resources/schemas/v2.2/task-spec.schema.json",
       "classification": "original",
       "license": "MIT",
       "verification": "candidate_manifest_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/resources/schemas/v2.2/tool-policy.schema.json",
+      "destination_path": "src/code_sensei/resources/schemas/v2.2/tool-policy.schema.json",
       "classification": "original",
       "license": "MIT",
       "verification": "candidate_manifest_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/resources/schemas/v2.2/worker-packet.schema.json",
+      "destination_path": "src/code_sensei/resources/schemas/v2.2/worker-packet.schema.json",
       "classification": "original",
       "license": "MIT",
       "verification": "candidate_manifest_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/resources/schemas/v2.3/driver-config.schema.json",
+      "destination_path": "src/code_sensei/resources/schemas/v2.3/driver-config.schema.json",
       "classification": "original",
       "license": "MIT",
       "verification": "M5_synthetic_driver_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/resources/schemas/v2.3/packet-projection.schema.json",
+      "destination_path": "src/code_sensei/resources/schemas/v2.3/packet-projection.schema.json",
       "classification": "original",
       "license": "MIT",
       "verification": "M5_synthetic_driver_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/resources/schemas/v2.3/task-spec.schema.json",
+      "destination_path": "src/code_sensei/resources/schemas/v2.3/task-spec.schema.json",
       "classification": "original",
       "license": "MIT",
       "verification": "M5_synthetic_driver_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/resources/schemas/v2.3/worker-packet.schema.json",
+      "destination_path": "src/code_sensei/resources/schemas/v2.3/worker-packet.schema.json",
       "classification": "original",
       "license": "MIT",
       "verification": "M5_synthetic_driver_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/resources/schemas/v2.3/worker-result.schema.json",
+      "destination_path": "src/code_sensei/resources/schemas/v2.3/worker-result.schema.json",
       "classification": "original",
       "license": "MIT",
       "verification": "M5_synthetic_driver_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/resources/schemas/v2.4/driver-config.schema.json",
+      "destination_path": "src/code_sensei/resources/schemas/v2.4/driver-config.schema.json",
       "classification": "original",
       "license": "MIT",
       "verification": "candidate_manifest_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/resources/schemas/v2.4/packet-projection.schema.json",
+      "destination_path": "src/code_sensei/resources/schemas/v2.4/packet-projection.schema.json",
       "classification": "original",
       "license": "MIT",
       "verification": "candidate_manifest_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/resources/schemas/v2.4/task-spec.schema.json",
+      "destination_path": "src/code_sensei/resources/schemas/v2.4/task-spec.schema.json",
       "classification": "original",
       "license": "MIT",
       "verification": "candidate_manifest_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/resources/schemas/v2.4/worker-packet.schema.json",
+      "destination_path": "src/code_sensei/resources/schemas/v2.4/worker-packet.schema.json",
       "classification": "original",
       "license": "MIT",
       "verification": "candidate_manifest_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/resources/schemas/v2.5/driver-config.schema.json",
+      "destination_path": "src/code_sensei/resources/schemas/v2.5/driver-config.schema.json",
       "classification": "original",
       "license": "MIT",
       "verification": "M7_synthetic_cursor_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/resources/schemas/v2.5/packet-projection.schema.json",
+      "destination_path": "src/code_sensei/resources/schemas/v2.5/packet-projection.schema.json",
       "classification": "original",
       "license": "MIT",
       "verification": "M7_synthetic_cursor_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/resources/schemas/v2.5/task-spec.schema.json",
+      "destination_path": "src/code_sensei/resources/schemas/v2.5/task-spec.schema.json",
       "classification": "original",
       "license": "MIT",
       "verification": "M7_synthetic_cursor_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/resources/schemas/v2.5/worker-packet.schema.json",
+      "destination_path": "src/code_sensei/resources/schemas/v2.5/worker-packet.schema.json",
       "classification": "original",
       "license": "MIT",
       "verification": "M7_synthetic_cursor_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/resources/schemas/v2.5/worker-result.schema.json",
+      "destination_path": "src/code_sensei/resources/schemas/v2.5/worker-result.schema.json",
       "classification": "original",
       "license": "MIT",
       "verification": "M7_synthetic_cursor_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/resources/schemas/v2.8/driver-config.schema.json",
+      "destination_path": "src/code_sensei/resources/schemas/v2.8/driver-config.schema.json",
       "classification": "original",
       "license": "MIT",
       "verification": "E1_offline_contract_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/resources/schemas/v2.8/local-review-assessment.schema.json",
+      "destination_path": "src/code_sensei/resources/schemas/v2.8/local-review-assessment.schema.json",
       "classification": "original",
       "license": "MIT",
       "verification": "E1_offline_contract_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/resources/schemas/v2.8/packet-projection.schema.json",
+      "destination_path": "src/code_sensei/resources/schemas/v2.8/packet-projection.schema.json",
       "classification": "original",
       "license": "MIT",
       "verification": "E1_offline_contract_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/resources/schemas/v2.8/publish-intent.schema.json",
+      "destination_path": "src/code_sensei/resources/schemas/v2.8/publish-intent.schema.json",
       "classification": "original",
       "license": "MIT",
       "verification": "E1_offline_contract_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/resources/schemas/v2.8/review-receipt.schema.json",
+      "destination_path": "src/code_sensei/resources/schemas/v2.8/review-receipt.schema.json",
       "classification": "original",
       "license": "MIT",
       "verification": "E1_offline_contract_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/resources/schemas/v2.8/reviewer-profile.schema.json",
+      "destination_path": "src/code_sensei/resources/schemas/v2.8/reviewer-profile.schema.json",
       "classification": "original",
       "license": "MIT",
       "verification": "E1_offline_contract_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/resources/schemas/v2.8/task-spec.schema.json",
+      "destination_path": "src/code_sensei/resources/schemas/v2.8/task-spec.schema.json",
       "classification": "original",
       "license": "MIT",
       "verification": "E1_offline_contract_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/resources/schemas/v2.8/trial-activation.schema.json",
+      "destination_path": "src/code_sensei/resources/schemas/v2.8/trial-activation.schema.json",
       "classification": "original",
       "license": "MIT",
       "verification": "E1_offline_contract_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/resources/schemas/v2.8/worker-packet.schema.json",
+      "destination_path": "src/code_sensei/resources/schemas/v2.8/worker-packet.schema.json",
       "classification": "original",
       "license": "MIT",
       "verification": "E1_offline_contract_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/resources/schemas/v2.8/worker-result.schema.json",
+      "destination_path": "src/code_sensei/resources/schemas/v2.8/worker-result.schema.json",
       "classification": "original",
       "license": "MIT",
       "verification": "E1_offline_contract_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/resources/sql/002-document-history.sql",
+      "destination_path": "src/code_sensei/resources/sql/002-document-history.sql",
       "classification": "original",
       "license": "MIT",
       "verification": "candidate_manifest_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/resources/sql/003-execution-projections.sql",
+      "destination_path": "src/code_sensei/resources/sql/003-execution-projections.sql",
       "classification": "original",
       "license": "MIT",
       "verification": "candidate_manifest_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/resources/sql/004-driver-compatibility.sql",
+      "destination_path": "src/code_sensei/resources/sql/004-driver-compatibility.sql",
       "classification": "original",
       "license": "MIT",
       "verification": "M5_synthetic_driver_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/resources/sql/005-ollama-compatibility.sql",
+      "destination_path": "src/code_sensei/resources/sql/005-ollama-compatibility.sql",
       "classification": "original",
       "license": "MIT",
       "verification": "candidate_manifest_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/resources/sql/006-cursor-compatibility.sql",
+      "destination_path": "src/code_sensei/resources/sql/006-cursor-compatibility.sql",
       "classification": "original",
       "license": "MIT",
       "verification": "M7_synthetic_cursor_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/resources/sql/008-e1-trial-compatibility.sql",
+      "destination_path": "src/code_sensei/resources/sql/008-e1-trial-compatibility.sql",
       "classification": "original",
       "license": "MIT",
       "verification": "E1_offline_contract_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/runtime_profiles.py",
+      "destination_path": "src/code_sensei/runtime_profiles.py",
       "classification": "original",
       "license": "MIT",
       "verification": "candidate_manifest_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/trial.py",
+      "destination_path": "src/code_sensei/trial.py",
       "classification": "original",
       "license": "MIT",
       "verification": "E1_offline_contract_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/trial_control.py",
+      "destination_path": "src/code_sensei/trial_control.py",
       "classification": "original",
       "license": "MIT",
       "verification": "E1_offline_contract_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/trial_review.py",
+      "destination_path": "src/code_sensei/trial_review.py",
       "classification": "original",
       "license": "MIT",
       "verification": "E1_offline_contract_and_distribution_inventory"
@@ -734,463 +734,463 @@
       "verification": "candidate_manifest_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/__init__.py",
+      "destination_path": "src/code_sensei/__init__.py",
       "classification": "original",
       "license": "MIT",
       "verification": "candidate_manifest_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/__main__.py",
+      "destination_path": "src/code_sensei/__main__.py",
       "classification": "original",
       "license": "MIT",
       "verification": "candidate_manifest_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/_linux_lifetime.py",
+      "destination_path": "src/code_sensei/_linux_lifetime.py",
       "classification": "original",
       "license": "MIT",
       "verification": "candidate_manifest_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/_supervisor.py",
+      "destination_path": "src/code_sensei/_supervisor.py",
       "classification": "original",
       "license": "MIT",
       "verification": "candidate_manifest_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/api.py",
+      "destination_path": "src/code_sensei/api.py",
       "classification": "original",
       "license": "MIT",
       "verification": "candidate_manifest_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/bindings.py",
+      "destination_path": "src/code_sensei/bindings.py",
       "classification": "original",
       "license": "MIT",
       "verification": "M1_semantic_contracts_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/cli.py",
+      "destination_path": "src/code_sensei/cli.py",
       "classification": "original",
       "license": "MIT",
       "verification": "candidate_manifest_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/command_sandbox.py",
+      "destination_path": "src/code_sensei/command_sandbox.py",
       "classification": "original",
       "license": "MIT",
       "verification": "candidate_manifest_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/contracts.py",
+      "destination_path": "src/code_sensei/contracts.py",
       "classification": "original",
       "license": "MIT",
       "verification": "candidate_manifest_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/errors.py",
+      "destination_path": "src/code_sensei/errors.py",
       "classification": "original",
       "license": "MIT",
       "verification": "candidate_manifest_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/evidence.py",
+      "destination_path": "src/code_sensei/evidence.py",
       "classification": "original",
       "license": "MIT",
       "verification": "candidate_manifest_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/executors/__init__.py",
+      "destination_path": "src/code_sensei/executors/__init__.py",
       "classification": "original",
       "license": "MIT",
       "verification": "candidate_manifest_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/executors/base.py",
+      "destination_path": "src/code_sensei/executors/base.py",
       "classification": "original",
       "license": "MIT",
       "verification": "candidate_manifest_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/executors/claude_code.py",
+      "destination_path": "src/code_sensei/executors/claude_code.py",
       "classification": "original",
       "license": "MIT",
       "verification": "M5_synthetic_driver_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/executors/claude_protocol.py",
+      "destination_path": "src/code_sensei/executors/claude_protocol.py",
       "classification": "original",
       "license": "MIT",
       "verification": "candidate_manifest_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/executors/codex_cli.py",
+      "destination_path": "src/code_sensei/executors/codex_cli.py",
       "classification": "original",
       "license": "MIT",
       "verification": "candidate_manifest_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/executors/codex_projection.py",
+      "destination_path": "src/code_sensei/executors/codex_projection.py",
       "classification": "original",
       "license": "MIT",
       "verification": "M5_synthetic_driver_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/executors/config.py",
+      "destination_path": "src/code_sensei/executors/config.py",
       "classification": "original",
       "license": "MIT",
       "verification": "M5_synthetic_driver_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/executors/cursor_capture.py",
+      "destination_path": "src/code_sensei/executors/cursor_capture.py",
       "classification": "original",
       "license": "MIT",
       "verification": "M7_synthetic_cursor_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/executors/cursor_cli.py",
+      "destination_path": "src/code_sensei/executors/cursor_cli.py",
       "classification": "original",
       "license": "MIT",
       "verification": "M7_synthetic_cursor_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/executors/cursor_protocol.py",
+      "destination_path": "src/code_sensei/executors/cursor_protocol.py",
       "classification": "original",
       "license": "MIT",
       "verification": "M7_synthetic_cursor_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/executors/registry.py",
+      "destination_path": "src/code_sensei/executors/registry.py",
       "classification": "original",
       "license": "MIT",
       "verification": "candidate_manifest_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/integrations/__init__.py",
+      "destination_path": "src/code_sensei/integrations/__init__.py",
       "classification": "original",
       "license": "MIT",
       "verification": "candidate_manifest_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/integrations/github.py",
+      "destination_path": "src/code_sensei/integrations/github.py",
       "classification": "original",
       "license": "MIT",
       "verification": "candidate_manifest_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/integrations/reviewsensei.py",
+      "destination_path": "src/code_sensei/integrations/reviewsensei.py",
       "classification": "original",
       "license": "MIT",
       "verification": "candidate_manifest_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/paths.py",
+      "destination_path": "src/code_sensei/paths.py",
       "classification": "original",
       "license": "MIT",
       "verification": "candidate_manifest_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/process.py",
+      "destination_path": "src/code_sensei/process.py",
       "classification": "original",
       "license": "MIT",
       "verification": "candidate_manifest_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/qualification.py",
+      "destination_path": "src/code_sensei/qualification.py",
       "classification": "original",
       "license": "MIT",
       "verification": "M2_offline_qualification_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/resources/__init__.py",
+      "destination_path": "src/code_sensei/resources/__init__.py",
       "classification": "original",
       "license": "MIT",
       "verification": "candidate_manifest_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/resources/docs/guides.json",
+      "destination_path": "src/code_sensei/resources/docs/guides.json",
       "classification": "original",
       "license": "MIT",
       "verification": "candidate_manifest_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/resources/examples/v2.1/binding-fixture.json",
+      "destination_path": "src/code_sensei/resources/examples/v2.1/binding-fixture.json",
       "classification": "original",
       "license": "MIT",
       "verification": "M2_offline_qualification_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/resources/examples/v2.1/capability-report.json",
+      "destination_path": "src/code_sensei/resources/examples/v2.1/capability-report.json",
       "classification": "original",
       "license": "MIT",
       "verification": "M2_offline_qualification_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/resources/examples/v2.1/capture.txt",
+      "destination_path": "src/code_sensei/resources/examples/v2.1/capture.txt",
       "classification": "original",
       "license": "MIT",
       "verification": "M2_offline_qualification_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/resources/examples/v2.1/evidence-observation.json",
+      "destination_path": "src/code_sensei/resources/examples/v2.1/evidence-observation.json",
       "classification": "original",
       "license": "MIT",
       "verification": "M2_offline_qualification_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/resources/examples/v2.1/qualification-decision.json",
+      "destination_path": "src/code_sensei/resources/examples/v2.1/qualification-decision.json",
       "classification": "original",
       "license": "MIT",
       "verification": "M2_offline_qualification_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/resources/examples/v2.1/qualification-receipt.json",
+      "destination_path": "src/code_sensei/resources/examples/v2.1/qualification-receipt.json",
       "classification": "original",
       "license": "MIT",
       "verification": "M2_offline_qualification_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/resources/examples/v2.1/trust-policy.json",
+      "destination_path": "src/code_sensei/resources/examples/v2.1/trust-policy.json",
       "classification": "original",
       "license": "MIT",
       "verification": "M2_offline_qualification_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/resources/examples/v2/execution-binding.json",
+      "destination_path": "src/code_sensei/resources/examples/v2/execution-binding.json",
       "classification": "original",
       "license": "MIT",
       "verification": "M1_semantic_contracts_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/resources/examples/v2/harness-installation.json",
+      "destination_path": "src/code_sensei/resources/examples/v2/harness-installation.json",
       "classification": "original",
       "license": "MIT",
       "verification": "M1_semantic_contracts_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/resources/examples/v2/provider-profile.json",
+      "destination_path": "src/code_sensei/resources/examples/v2/provider-profile.json",
       "classification": "original",
       "license": "MIT",
       "verification": "M1_semantic_contracts_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/resources/schemas/v1/acceptance.schema.json",
+      "destination_path": "src/code_sensei/resources/schemas/v1/acceptance.schema.json",
       "classification": "original",
       "license": "MIT",
       "verification": "candidate_manifest_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/resources/schemas/v1/authority.schema.json",
+      "destination_path": "src/code_sensei/resources/schemas/v1/authority.schema.json",
       "classification": "original",
       "license": "MIT",
       "verification": "candidate_manifest_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/resources/schemas/v1/command-result.schema.json",
+      "destination_path": "src/code_sensei/resources/schemas/v1/command-result.schema.json",
       "classification": "original",
       "license": "MIT",
       "verification": "candidate_manifest_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/resources/schemas/v1/effect-intent.schema.json",
+      "destination_path": "src/code_sensei/resources/schemas/v1/effect-intent.schema.json",
       "classification": "original",
       "license": "MIT",
       "verification": "candidate_manifest_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/resources/schemas/v1/evidence.schema.json",
+      "destination_path": "src/code_sensei/resources/schemas/v1/evidence.schema.json",
       "classification": "original",
       "license": "MIT",
       "verification": "candidate_manifest_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/resources/schemas/v1/execution-observation.schema.json",
+      "destination_path": "src/code_sensei/resources/schemas/v1/execution-observation.schema.json",
       "classification": "original",
       "license": "MIT",
       "verification": "candidate_manifest_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/resources/schemas/v1/run-event.schema.json",
+      "destination_path": "src/code_sensei/resources/schemas/v1/run-event.schema.json",
       "classification": "original",
       "license": "MIT",
       "verification": "candidate_manifest_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/resources/schemas/v1/runtime-profile.schema.json",
+      "destination_path": "src/code_sensei/resources/schemas/v1/runtime-profile.schema.json",
       "classification": "original",
       "license": "MIT",
       "verification": "candidate_manifest_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/resources/schemas/v1/task-run.schema.json",
+      "destination_path": "src/code_sensei/resources/schemas/v1/task-run.schema.json",
       "classification": "original",
       "license": "MIT",
       "verification": "candidate_manifest_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/resources/schemas/v1/task-spec.schema.json",
+      "destination_path": "src/code_sensei/resources/schemas/v1/task-spec.schema.json",
       "classification": "original",
       "license": "MIT",
       "verification": "candidate_manifest_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/resources/schemas/v1/worker-packet.schema.json",
+      "destination_path": "src/code_sensei/resources/schemas/v1/worker-packet.schema.json",
       "classification": "original",
       "license": "MIT",
       "verification": "candidate_manifest_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/resources/schemas/v1/worker-result.schema.json",
+      "destination_path": "src/code_sensei/resources/schemas/v1/worker-result.schema.json",
       "classification": "original",
       "license": "MIT",
       "verification": "candidate_manifest_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/resources/schemas/v2.1/capability-report.schema.json",
+      "destination_path": "src/code_sensei/resources/schemas/v2.1/capability-report.schema.json",
       "classification": "original",
       "license": "MIT",
       "verification": "M2_offline_qualification_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/resources/schemas/v2.1/qualification-decision.schema.json",
+      "destination_path": "src/code_sensei/resources/schemas/v2.1/qualification-decision.schema.json",
       "classification": "original",
       "license": "MIT",
       "verification": "M2_offline_qualification_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/resources/schemas/v2.1/qualification-receipt.schema.json",
+      "destination_path": "src/code_sensei/resources/schemas/v2.1/qualification-receipt.schema.json",
       "classification": "original",
       "license": "MIT",
       "verification": "M2_offline_qualification_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/resources/schemas/v2.3/driver-config.schema.json",
+      "destination_path": "src/code_sensei/resources/schemas/v2.3/driver-config.schema.json",
       "classification": "original",
       "license": "MIT",
       "verification": "M5_synthetic_driver_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/resources/schemas/v2.3/packet-projection.schema.json",
+      "destination_path": "src/code_sensei/resources/schemas/v2.3/packet-projection.schema.json",
       "classification": "original",
       "license": "MIT",
       "verification": "M5_synthetic_driver_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/resources/schemas/v2.3/task-spec.schema.json",
+      "destination_path": "src/code_sensei/resources/schemas/v2.3/task-spec.schema.json",
       "classification": "original",
       "license": "MIT",
       "verification": "M5_synthetic_driver_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/resources/schemas/v2.3/worker-packet.schema.json",
+      "destination_path": "src/code_sensei/resources/schemas/v2.3/worker-packet.schema.json",
       "classification": "original",
       "license": "MIT",
       "verification": "M5_synthetic_driver_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/resources/schemas/v2.3/worker-result.schema.json",
+      "destination_path": "src/code_sensei/resources/schemas/v2.3/worker-result.schema.json",
       "classification": "original",
       "license": "MIT",
       "verification": "M5_synthetic_driver_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/resources/schemas/v2.5/driver-config.schema.json",
+      "destination_path": "src/code_sensei/resources/schemas/v2.5/driver-config.schema.json",
       "classification": "original",
       "license": "MIT",
       "verification": "M7_synthetic_cursor_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/resources/schemas/v2.5/packet-projection.schema.json",
+      "destination_path": "src/code_sensei/resources/schemas/v2.5/packet-projection.schema.json",
       "classification": "original",
       "license": "MIT",
       "verification": "M7_synthetic_cursor_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/resources/schemas/v2.5/task-spec.schema.json",
+      "destination_path": "src/code_sensei/resources/schemas/v2.5/task-spec.schema.json",
       "classification": "original",
       "license": "MIT",
       "verification": "M7_synthetic_cursor_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/resources/schemas/v2.5/worker-packet.schema.json",
+      "destination_path": "src/code_sensei/resources/schemas/v2.5/worker-packet.schema.json",
       "classification": "original",
       "license": "MIT",
       "verification": "M7_synthetic_cursor_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/resources/schemas/v2.5/worker-result.schema.json",
+      "destination_path": "src/code_sensei/resources/schemas/v2.5/worker-result.schema.json",
       "classification": "original",
       "license": "MIT",
       "verification": "M7_synthetic_cursor_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/resources/schemas/v2/execution-binding.schema.json",
+      "destination_path": "src/code_sensei/resources/schemas/v2/execution-binding.schema.json",
       "classification": "original",
       "license": "MIT",
       "verification": "M1_semantic_contracts_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/resources/schemas/v2/harness-installation.schema.json",
+      "destination_path": "src/code_sensei/resources/schemas/v2/harness-installation.schema.json",
       "classification": "original",
       "license": "MIT",
       "verification": "M1_semantic_contracts_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/resources/schemas/v2/provider-profile.schema.json",
+      "destination_path": "src/code_sensei/resources/schemas/v2/provider-profile.schema.json",
       "classification": "original",
       "license": "MIT",
       "verification": "M1_semantic_contracts_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/resources/sql/001-initial.sql",
+      "destination_path": "src/code_sensei/resources/sql/001-initial.sql",
       "classification": "original",
       "license": "MIT",
       "verification": "candidate_manifest_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/resources/sql/004-driver-compatibility.sql",
+      "destination_path": "src/code_sensei/resources/sql/004-driver-compatibility.sql",
       "classification": "original",
       "license": "MIT",
       "verification": "M5_synthetic_driver_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/resources/sql/006-cursor-compatibility.sql",
+      "destination_path": "src/code_sensei/resources/sql/006-cursor-compatibility.sql",
       "classification": "original",
       "license": "MIT",
       "verification": "M7_synthetic_cursor_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/resources/templates/draft-pr.md",
+      "destination_path": "src/code_sensei/resources/templates/draft-pr.md",
       "classification": "original",
       "license": "MIT",
       "verification": "candidate_manifest_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/resources/templates/worker.txt",
+      "destination_path": "src/code_sensei/resources/templates/worker.txt",
       "classification": "original",
       "license": "MIT",
       "verification": "candidate_manifest_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/store.py",
+      "destination_path": "src/code_sensei/store.py",
       "classification": "original",
       "license": "MIT",
       "verification": "candidate_manifest_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/validation.py",
+      "destination_path": "src/code_sensei/validation.py",
       "classification": "original",
       "license": "MIT",
       "verification": "candidate_manifest_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/workflow.py",
+      "destination_path": "src/code_sensei/workflow.py",
       "classification": "original",
       "license": "MIT",
       "verification": "candidate_manifest_and_distribution_inventory"
     },
     {
-      "destination_path": "src/taskalong/workspace.py",
+      "destination_path": "src/code_sensei/workspace.py",
       "classification": "original",
       "license": "MIT",
       "verification": "candidate_manifest_and_distribution_inventory"

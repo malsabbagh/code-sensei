@@ -10,7 +10,7 @@ its supported kqueue boundary. Root exit and an empty process group do not prove
 that a descendant which changed its session or group stopped. The existing
 production result must continue to refuse complete cessation after a fork.
 
-Add `taskalong.experimental_process.run_foreground_experiment`, requiring the
+Add `code_sensei.experimental_process.run_foreground_experiment`, requiring the
 literal `darwin-foreground-experiment/1` mode in trusted caller code. Reuse
 `process.run_bounded` for its gated launch, bounded streams, deadlines, callbacks,
 cancellation and existing live-handle group signalling. A private observation

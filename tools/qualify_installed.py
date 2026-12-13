@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Qualify built TaskAlong artifacts in fresh venvs outside the checkout.
+"""Qualify built Code Sensei artifacts in fresh venvs outside the checkout.
 
 Only synthetic task data reaches external boundary fixtures. Dependency artifact
 downloads are permitted by this explicit qualification command; no model call,
@@ -527,7 +527,7 @@ def freeze_runtime_inventory(wheel: Path, work: Path, *, source_digest: str, sou
         'source_artifact_digest': source_digest, 'source_artifact_kind': source_kind,
         'package_version': '0.1.0a1',
         'payloads': {name: {'sha256': hashlib.sha256(raw).hexdigest(), 'size_bytes': len(raw)}
-                     for name, raw in sorted(files.items()) if name.startswith('taskalong/')},
+                     for name, raw in sorted(files.items()) if name.startswith('code_sensei/')},
         'metadata_sha256': hashlib.sha256(files[f'{DIST_INFO}/METADATA']).hexdigest(),
         'lock_sha256': hashlib.sha256((work / 'requirements-dev.lock').read_bytes()).hexdigest(),
         'runner_sha256': hashlib.sha256((work / 'tools/qualify_runtime.py').read_bytes()).hexdigest(),
@@ -577,7 +577,7 @@ def verify_harness(work: Path, expected_sha256: str):
 
 @contextmanager
 def qualification_directory():
-    directory = Path(tempfile.mkdtemp(prefix="taskalong-installed-")).resolve()
+    directory = Path(tempfile.mkdtemp(prefix="code-sensei-installed-")).resolve()
     try:
         yield directory
     except Exception as error:
@@ -629,7 +629,7 @@ def wrapper(path: Path, python: str, program: str) -> None:
 
 
 def cli(python: str, state: Path, *args: str, ok_codes: tuple[int, ...] = (0,)) -> dict:
-    result = subprocess.run([python, "-m", "taskalong", "--state-dir", str(state), *args, "--json"],
+    result = subprocess.run([python, "-m", "code_sensei", "--state-dir", str(state), *args, "--json"],
                             cwd=Path.cwd(), env=clean_environment(), capture_output=True, text=True, timeout=30)
     if result.returncode not in ok_codes:
         raise AssertionError(f"CLI command {args[0]} returned {result.returncode}")
@@ -657,17 +657,17 @@ def installed_context(args: argparse.Namespace):
     sys.addaudithook(deny_checkout_reads)
     import importlib.metadata
     from importlib import resources
-    import taskalong
-    from taskalong.api import RunService
-    from taskalong.validation import canonical_bytes, digest, seal, schema_names
+    import code_sensei
+    from code_sensei.api import RunService
+    from code_sensei.validation import canonical_bytes, digest, seal, schema_names
 
     cwd = Path.cwd()
-    package = Path(taskalong.__file__).resolve()
+    package = Path(code_sensei.__file__).resolve()
     assert not package.is_relative_to(source_root), "source checkout import leaked into installed qualification"
     assert not any(p and Path(p).resolve().is_relative_to(source_root) for p in sys.path), "source checkout remains importable"
     assert not any(p and Path(p).resolve().is_relative_to(root) for p in sys.path for root in denied_source_roots), "build source remains importable"
     assert os.environ.get("PYTHONPATH") is None
-    assert importlib.metadata.version("taskalong") == "0.1.0a1"
+    assert importlib.metadata.version("code-sensei") == "0.1.0a1"
 
     def package_snapshot() -> dict:
         return {str(path.relative_to(package.parent)): {"sha256": hashlib.sha256(path.read_bytes()).hexdigest(), "mode": path.stat().st_mode}
@@ -681,18 +681,18 @@ def child_journey(args: argparse.Namespace, progress: Progress) -> dict:
     before = package_snapshot()
     from importlib import resources
     import importlib.metadata
-    from taskalong.api import RunService
-    from taskalong.validation import digest, seal, schema_names
+    from code_sensei.api import RunService
+    from code_sensei.validation import digest, seal, schema_names
     cwd = Path.cwd()
     py = sys.executable
     env = clean_environment()
-    for argv in ([py, "-m", "taskalong", "--version"], [str(Path(py).parent / "taskalong"), "--version"], [str(Path(py).parent / "taskalong"), "--help"]):
-        assert "taskalong" in command(argv, cwd=cwd, env=env).lower()
+    for argv in ([py, "-m", "code_sensei", "--version"], [str(Path(py).parent / "code-sensei"), "--version"], [str(Path(py).parent / "code-sensei"), "--help"]):
+        assert "code-sensei" in command(argv, cwd=cwd, env=env).lower()
     assert len(schema_names()) == 12
     for name in schema_names():
-        assert resources.files("taskalong.resources").joinpath(f"schemas/v1/{name}.schema.json").is_file()
+        assert resources.files("code_sensei.resources").joinpath(f"schemas/v1/{name}.schema.json").is_file()
     for name in ("templates/worker.txt", "templates/draft-pr.md", "sql/001-initial.sql"):
-        assert resources.files("taskalong.resources").joinpath(name).read_bytes()
+        assert resources.files("code_sensei.resources").joinpath(name).read_bytes()
 
     progress.emit('sample-baseline-start')
     repo = cwd / "tiny-project"
@@ -735,7 +735,7 @@ def child_journey(args: argparse.Namespace, progress: Progress) -> dict:
                                "base_commit": base, "git_remote": str(bare), "prs": [],
                                "lose_create_response": True})
     fake_gh = fixtures / "fake-gh"
-    wrapper(fake_gh, py, "import os,runpy\n" + f"os.environ['TASKALONG_FAKE_GH_STATE']={str(fake_gh_state)!r}\n"
+    wrapper(fake_gh, py, "import os,runpy\n" + f"os.environ['CODE_SENSEI_FAKE_GH_STATE']={str(fake_gh_state)!r}\n"
             + f"runpy.run_path({str(fixtures / 'fake_gh.py')!r},run_name='__main__')")
     service.configure_publication(fake_gh, bare, qualification="synthetic")
     config = cwd / "review.yml"
@@ -763,7 +763,7 @@ def child_journey(args: argparse.Namespace, progress: Progress) -> dict:
         "review": {"required": True, "integration": "reviewsensei", "contract": "0.8.8/v1", "config_digest": config_sha, "require_full_coverage": True},
         "publication": {"host": "github.com", "repository_id": 4242, "repository_full_name": "fixture/repository",
                         "base_branch": "main", "title": "Correct synthetic addition",
-                        "body_template_digest": hashlib.sha256(b"TaskAlong independently accepted this bounded candidate.").hexdigest()},
+                        "body_template_digest": hashlib.sha256(b"Code Sensei independently accepted this bounded candidate.").hexdigest()},
         "qualification": "synthetic",
     })
     spec_path = cwd / "task.json"
@@ -821,7 +821,7 @@ def child_journey(args: argparse.Namespace, progress: Progress) -> dict:
         assert run["publication"]["kind"] == "fixture" and run["publication"]["draft"] is True
         fake_state = json.loads(fake_gh_state.read_text())
         assert fake_state["create_calls"] == 1 and len(fake_state["prs"]) == 1
-        assert command(["git", "--git-dir", str(bare), "rev-parse", f"refs/heads/taskalong/{run_id}"], cwd=cwd, env=env).strip() == run["candidate"]["commit"]
+        assert command(["git", "--git-dir", str(bare), "rev-parse", f"refs/heads/code-sensei/{run_id}"], cwd=cwd, env=env).strip() == run["candidate"]["commit"]
         publication = "fixture-lost-response-reconciled-one-create"
         events = service.events(run_id)
         assert [event["seq"] for event in events] == list(range(1, len(events) + 1))
@@ -965,14 +965,14 @@ def qualify(args: argparse.Namespace) -> dict:
             # The archive has already been checked for exact paths and links.
             with tarfile.open(artifact, "r:gz") as archive:
                 archive.extractall(source, filter="data")
-            extracted = source / "taskalong-0.1.0a1"
+            extracted = source / "code_sensei-0.1.0a1"
         harness_inputs_sha256 = snapshot_harness(extracted or root, work)
         env = clean_environment()
         venv_path = base / "venv"
         python = create_environment(venv_path, timeout=budget())
         env["PATH"] = str(venv_path / "bin") + os.pathsep + env.get("PATH", os.defpath)
-        env["TASKALONG_REVIEW_EXECUTABLE"] = str(venv_path / "bin" / "review-sensei")
-        env["TASKALONG_REVIEW_PYTHON"] = python
+        env["CODE_SENSEI_REVIEW_EXECUTABLE"] = str(venv_path / "bin" / "review-sensei")
+        env["CODE_SENSEI_REVIEW_PYTHON"] = python
         install = [python, "-m", "pip", "--isolated", "--disable-pip-version-check", "install"]
         if args.wheelhouse:
             install += ["--no-index", "--find-links", str(args.wheelhouse.resolve())]

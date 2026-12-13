@@ -8,8 +8,8 @@ import time
 import unittest
 from unittest.mock import patch
 
-from taskalong import process
-from taskalong.experimental_process import FOREGROUND_EXPERIMENT, run_foreground_experiment
+from code_sensei import process
+from code_sensei.experimental_process import FOREGROUND_EXPERIMENT, run_foreground_experiment
 
 
 class ForegroundExperimentTests(unittest.TestCase):
@@ -38,7 +38,7 @@ class ForegroundExperimentTests(unittest.TestCase):
 
     def test_invalid_arguments_refuse_before_foreground_spawn_or_release(self):
         for argv in ([], [''], [sys.executable, None], [sys.executable, 'nul\0byte'], [sys.executable, '\ud800']):
-            with self.subTest(argv=repr(argv)), patch('taskalong.experimental_process.sys.platform', 'darwin'), \
+            with self.subTest(argv=repr(argv)), patch('code_sensei.experimental_process.sys.platform', 'darwin'), \
                     patch.object(process.subprocess, 'Popen') as spawn, patch.object(process.os, 'write') as release:
                 with self.assertRaises(process.ProcessBoundaryError) as caught:
                     run_foreground_experiment(argv, cwd='.', mode=FOREGROUND_EXPERIMENT)
@@ -50,7 +50,7 @@ class ForegroundExperimentTests(unittest.TestCase):
             with self.assertRaises(process.ProcessBoundaryError) as caught:
                 run_foreground_experiment([sys.executable, '-c', 'pass'], cwd='.', mode='production')
             self.assertEqual(caught.exception.effect_outcome, 'not_sent')
-            with patch('taskalong.experimental_process.sys.platform', 'linux'):
+            with patch('code_sensei.experimental_process.sys.platform', 'linux'):
                 with self.assertRaises(process.ProcessBoundaryError) as caught:
                     run_foreground_experiment([sys.executable, '-c', 'pass'], cwd='.',
                                              mode=FOREGROUND_EXPERIMENT)

@@ -9,8 +9,8 @@ import unittest
 from importlib import resources
 from unittest.mock import patch
 
-from taskalong.errors import TaskAlongError
-from taskalong.validation import digest, schema, schema_names, seal_versioned
+from code_sensei.errors import CodeSenseiError
+from code_sensei.validation import digest, schema, schema_names, seal_versioned
 
 
 def example_trial_config():
@@ -21,7 +21,7 @@ def example_trial_config():
         "registration": "operator_registered_trial",
         "installation_digest": "a" * 64, "provider_profile_digest": "b" * 64,
         "binding_digest": "c" * 64,
-        "executable": {"path": "/opt/taskalong/example-codex", "sha256": "d" * 64},
+        "executable": {"path": "/opt/code_sensei/example-codex", "sha256": "d" * 64},
         "credential_ref": "example-account-reference", "expected_reported_model": "example-model",
         "policy_digests": {"instructions": "e" * 64, "tools": "f" * 64,
                            "worker_sandbox": "1" * 64, "check_binding": "2" * 64},
@@ -61,7 +61,7 @@ def example_trial_packet():
                      "lease_generation": 1, "driver_config_digest": task["execution"]["driver_config_digest"],
                      "provider_profile_digest": "b" * 64},
         "remaining_budget": task["budget"], "qualification": "production", "extensions": {},
-        "result_schema_id": "urn:taskalong:schema:v2.8:worker-result",
+        "result_schema_id": "urn:code-sensei:schema:v2.8:worker-result",
         "binding_digest": task["execution"]["binding_digest"], "admission_digest": "8" * 64,
         "activation_digest": "9" * 64, "reviewer_profile_digest": task["review"]["reviewer_profile_digest"],
         "projection": "codex-real-start/1", "session_policy": "fresh",
@@ -91,15 +91,15 @@ def example_reviewer_profile():
         "profile_id": "example-independent-reviewer",
         "contract": "reviewsensei-installed-0.8.12/full-diff-v1", "version": "0.8.12",
         "published_wheel_sha256": "ed13addc413752ba968564550be7e300c1c69d3ccd9e4a832782a4f7cb12b8c3",
-        "entrypoint": {"path": "/opt/taskalong/example/review-sensei", "sha256": "a" * 64},
-        "interpreter": {"path": "/opt/taskalong/example/python", "sha256": "b" * 64},
-        "import_root": "/opt/taskalong/example/site-packages/review_sensei",
+        "entrypoint": {"path": "/opt/code_sensei/example/review-sensei", "sha256": "a" * 64},
+        "interpreter": {"path": "/opt/code_sensei/example/python", "sha256": "b" * 64},
+        "import_root": "/opt/code_sensei/example/site-packages/review_sensei",
         "runtime_closure_digest": "c" * 64, "import_closure_digest": "d" * 64,
         "backend": "cloud-ollama", "expected_reported_provider": "ollama",
         "expected_model": "example-review-model", "credential_ref": "example-review-account",
         "config_digest": "e" * 64, "effective_context_digest": "f" * 64,
-        "allowed_read_roots": ["/opt/taskalong/example/workspace"],
-        "allowed_context_roots": ["/opt/taskalong/example/approved-context"],
+        "allowed_read_roots": ["/opt/code_sensei/example/workspace"],
+        "allowed_context_roots": ["/opt/code_sensei/example/approved-context"],
         "invocation": {"diff_scope": "base-to-candidate", "format": "json", "exit_semantics": "review",
                        "learning_proposals": False, "fixture_response": False,
                        "custom_endpoint_override": False, "unqualified_profile_override": False},
@@ -117,14 +117,14 @@ class TrialDriverContractTests(unittest.TestCase):
             Draft202012Validator.check_schema(schema(name, version="2.8"))
         retained = json.loads((Path(__file__).parent / "fixtures/pre-e1-resources.json").read_bytes())
         self.assertEqual(len(retained["resources"]), 54)
-        root = resources.files("taskalong.resources")
+        root = resources.files("code_sensei.resources")
         for name, wanted in retained["resources"].items():
             with self.subTest(resource=name):
-                raw = root.joinpath(name.removeprefix("src/taskalong/resources/")).read_bytes()
+                raw = root.joinpath(name.removeprefix("src/code_sensei/resources/")).read_bytes()
                 self.assertEqual(hashlib.sha256(raw).hexdigest(), wanted)
     def test_exact_immutable_start_description_refuses_fixture_and_unbounded_options_without_effects(self):
         self.assertIn("driver-config", schema_names(version="2.8"))
-        from taskalong.trial import TrialDriverConfig
+        from code_sensei.trial import TrialDriverConfig
         with patch("subprocess.Popen", side_effect=AssertionError("Reading cannot launch")) as spawn, \
                 patch("socket.socket", side_effect=AssertionError("Reading cannot connect")) as sockets:
             original = example_trial_config()
@@ -146,7 +146,7 @@ class TrialDriverContractTests(unittest.TestCase):
                 with self.subTest(section=section, key=key):
                     changed = example_trial_config()
                     (changed if section is None else changed[section])[key] = value
-                    with self.assertRaises(TaskAlongError) as failure:
+                    with self.assertRaises(CodeSenseiError) as failure:
                         seal_versioned("driver-config", changed, version="2.8")
                     self.assertEqual(failure.exception.code, "schema_validation")
             self.assertEqual((spawn.call_count, sockets.call_count), (0, 0))
@@ -154,7 +154,7 @@ class TrialDriverContractTests(unittest.TestCase):
 
 class TrialTaskContractTests(unittest.TestCase):
     def test_explicit_task_keeps_core_check_invariants_and_requires_real_review_and_durable_recovery(self):
-        from taskalong.execution import read_task_spec
+        from code_sensei.execution import read_task_spec
         with patch("subprocess.Popen", side_effect=AssertionError("Intent cannot launch")) as spawn:
             value = seal_versioned("task-spec", example_trial_spec(), version="2.8")
             task = read_task_spec(value)
@@ -167,12 +167,12 @@ class TrialTaskContractTests(unittest.TestCase):
                 ("review", "require_full_coverage", False), ("recovery", "policy", "native-resume"),
                 ("recovery", "repeat_completed_worker", True), ("recovery", "reset_budget", True),
             ]:
-                with self.subTest(section=section, key=key), self.assertRaises(TaskAlongError):
+                with self.subTest(section=section, key=key), self.assertRaises(CodeSenseiError):
                     changed = example_trial_spec()
                     (changed if section is None else changed[section])[key] = replacement
                     seal_versioned("task-spec", changed, version="2.8")
             for defect in ("shell", "scope", "criteria", "budget"):
-                with self.subTest(defect=defect), self.assertRaises(TaskAlongError):
+                with self.subTest(defect=defect), self.assertRaises(CodeSenseiError):
                     changed = example_trial_spec()
                     if defect == "shell":
                         changed["checks"][0]["argv"] = ["sh", "-c", "true"]
@@ -188,7 +188,7 @@ class TrialTaskContractTests(unittest.TestCase):
 
 class TrialCommitIdentityTests(unittest.TestCase):
     def commit_documents(self):
-        from taskalong.trial import TrialPublishIntent, TrialTaskSpec, TrialWorkerPacket
+        from code_sensei.trial import TrialPublishIntent, TrialTaskSpec, TrialWorkerPacket
         from test_trial_control import example_publish_intent
         repository_only = example_trial_spec() | {"publication": None}
         intent = example_publish_intent()
@@ -216,11 +216,11 @@ class TrialCommitIdentityTests(unittest.TestCase):
             changed[coupled[0]][coupled[1]] = replacement
         changed["digest"] = digest(changed)
         before = copy.deepcopy(changed)
-        with self.assertRaises(TaskAlongError) as refused:
+        with self.assertRaises(CodeSenseiError) as refused:
             reader.from_dict(changed)
         self.assertEqual(refused.exception.code, "schema_validation")
         self.assertEqual(changed, before)
-        with self.assertRaises(TaskAlongError) as sealing:
+        with self.assertRaises(CodeSenseiError) as sealing:
             seal_versioned(name, changed, version="2.8")
         self.assertEqual(sealing.exception.code, "schema_validation")
 
@@ -243,7 +243,7 @@ class TrialResultContractTests(unittest.TestCase):
                          {"const": "synthetic"})
         self.assertEqual(schema("worker-result", version="2.8")["properties"]["qualification"],
                          {"const": "production"})
-        from taskalong.trial import TrialDriverConfig, TrialTaskSpec, TrialWorkerPacket, TrialWorkerResult, validate_linked_result
+        from code_sensei.trial import TrialDriverConfig, TrialTaskSpec, TrialWorkerPacket, TrialWorkerResult, validate_linked_result
         packet = TrialWorkerPacket.from_dict(example_trial_packet())
         raw = example_trial_result(packet.to_dict())
         result = TrialWorkerResult.from_dict(raw)
@@ -258,17 +258,17 @@ class TrialResultContractTests(unittest.TestCase):
                         "driver_config_digest", "provider_profile_digest"):
                 changed = dict(raw)
                 changed[key] = str(uuid.uuid4()) if key.endswith("_id") else "0" * 64
-                with self.subTest(key=key), self.assertRaises(TaskAlongError) as failure:
+                with self.subTest(key=key), self.assertRaises(CodeSenseiError) as failure:
                     validate_linked_result(packet, TrialWorkerResult.from_dict(changed), **context)
                 self.assertEqual(failure.exception.code, "trial_result_mismatch")
             for change in ({"schema_version": "2.5", "qualification": "synthetic"},
                            {"schema_version": "1.0"}, {"qualification": "synthetic"},
                            {"reported_model": "invented"}):
-                with self.subTest(change=change), self.assertRaises(TaskAlongError):
+                with self.subTest(change=change), self.assertRaises(CodeSenseiError):
                     TrialWorkerResult.from_dict(raw | change)
             for field, replacement in (("run_id", str(uuid.uuid4())), ("attempt_id", str(uuid.uuid4())),
                                        ("lease_generation", 2), ("provider_profile_digest", "0" * 64)):
-                with self.subTest(context=field), self.assertRaises(TaskAlongError):
+                with self.subTest(context=field), self.assertRaises(CodeSenseiError):
                     validate_linked_result(packet, result, **(context | {field: replacement}))
             self.assertEqual((spawn.call_count, sockets.call_count), (0, 0))
 
@@ -276,7 +276,7 @@ class TrialResultContractTests(unittest.TestCase):
 class TrialProjectionContractTests(unittest.TestCase):
     def test_projection_binds_original_canonical_wire_and_lease_without_digest_cycles(self):
         self.assertIn("packet-projection", schema_names(version="2.8"))
-        from taskalong.trial import TrialPacketProjection, TrialWorkerPacket, validate_projection
+        from code_sensei.trial import TrialPacketProjection, TrialWorkerPacket, validate_projection
         packet = TrialWorkerPacket.from_dict(example_trial_packet())
         p = packet.to_dict()
         wire = packet.to_bytes()
@@ -296,16 +296,16 @@ class TrialProjectionContractTests(unittest.TestCase):
             self.assertEqual(validate_projection(projection, packet, **context).to_bytes(), projection.to_bytes())
             for key in ("canonical_packet_digest", "activation_digest", "reviewer_profile_digest",
                         "wire_packet_digest", "registration_digest", "driver_config_digest"):
-                with self.subTest(key=key), self.assertRaises(TaskAlongError) as failure:
+                with self.subTest(key=key), self.assertRaises(CodeSenseiError) as failure:
                     changed = seal_versioned("packet-projection", fields | {key: "0" * 64}, version="2.8")
                     validate_projection(TrialPacketProjection.from_dict(changed), packet, **context)
                 self.assertEqual(failure.exception.code, "trial_projection_mismatch")
             altered_wire = wire + b" "
             updated = TrialPacketProjection.from_dict(seal_versioned("packet-projection", fields | {
                 "wire_packet_digest": hashlib.sha256(altered_wire).hexdigest()}, version="2.8"))
-            with self.assertRaises(TaskAlongError):
+            with self.assertRaises(CodeSenseiError):
                 validate_projection(updated, packet, **(context | {"wire_bytes": altered_wire}))
-            with self.assertRaises(TaskAlongError):
+            with self.assertRaises(CodeSenseiError):
                 seal_versioned("worker-packet", p | {"projection_digest": projection.digest}, version="2.8")
             self.assertEqual(packet.to_bytes(), wire)
             self.assertEqual(spawn.call_count, 0)
@@ -314,7 +314,7 @@ class TrialProjectionContractTests(unittest.TestCase):
 class TrialReviewerProfileTests(unittest.TestCase):
     def test_exact_released_reviewer_keeps_backend_distinct_and_refuses_fixture_or_bypass(self):
         self.assertIn("reviewer-profile", schema_names(version="2.8"))
-        from taskalong.trial import TrialReviewerProfile
+        from code_sensei.trial import TrialReviewerProfile
         with patch("subprocess.Popen", side_effect=AssertionError("Profile inspection cannot launch")) as spawn, \
                 patch("socket.socket", side_effect=AssertionError("Profile inspection cannot connect")) as sockets:
             value = seal_versioned("reviewer-profile", example_reviewer_profile(), version="2.8")
@@ -327,16 +327,16 @@ class TrialReviewerProfileTests(unittest.TestCase):
             for key, replacement in (("version", "0.8.8"), ("version", "latest"), ("backend", "fixture"),
                                      ("expected_reported_provider", "openrouter"), ("expected_model", "*"),
                                      ("published_wheel_sha256", "0" * 64), ("argv", ["--allow-unqualified-profile"])):
-                with self.subTest(key=key, replacement=replacement), self.assertRaises(TaskAlongError):
+                with self.subTest(key=key, replacement=replacement), self.assertRaises(CodeSenseiError):
                     seal_versioned("reviewer-profile", example_reviewer_profile() | {key: replacement}, version="2.8")
             for key in ("fixture_response", "custom_endpoint_override", "unqualified_profile_override", "learning_proposals"):
                 changed = example_reviewer_profile()
                 changed["invocation"][key] = True
-                with self.subTest(invocation=key), self.assertRaises(TaskAlongError):
+                with self.subTest(invocation=key), self.assertRaises(CodeSenseiError):
                     seal_versioned("reviewer-profile", changed, version="2.8")
             changed = example_reviewer_profile()
             changed["schema_digests"]["run-outcome"] = "0" * 64
-            with self.assertRaises(TaskAlongError):
+            with self.assertRaises(CodeSenseiError):
                 seal_versioned("reviewer-profile", changed, version="2.8")
             self.assertEqual((spawn.call_count, sockets.call_count), (0, 0))
 

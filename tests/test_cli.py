@@ -10,23 +10,23 @@ import sys
 import unittest
 from unittest.mock import patch
 
-from taskalong.paths import default_state_dir
+from code_sensei.paths import default_state_dir
 
-from taskalong.validation import canonical_bytes, seal, validate
+from code_sensei.validation import canonical_bytes, seal, validate
 from test_store import StoreFixture
 
 
 class NamespaceTests(unittest.TestCase):
-    def test_default_state_directories_use_taskalong_namespace(self):
+    def test_default_state_directories_use_code_sensei_namespace(self):
         home = Path("/synthetic-home")
-        with patch("taskalong.paths.Path.home", return_value=home):
-            with patch("taskalong.paths.sys.platform", "darwin"):
-                self.assertEqual(default_state_dir(), home / "Library/Application Support/TaskAlong")
-            with patch("taskalong.paths.sys.platform", "linux"):
+        with patch("code_sensei.paths.Path.home", return_value=home):
+            with patch("code_sensei.paths.sys.platform", "darwin"):
+                self.assertEqual(default_state_dir(), home / "Library/Application Support/CodeSensei")
+            with patch("code_sensei.paths.sys.platform", "linux"):
                 with patch.dict(os.environ, {"XDG_STATE_HOME": "/synthetic-state"}, clear=True):
-                    self.assertEqual(default_state_dir(), Path("/synthetic-state/taskalong"))
+                    self.assertEqual(default_state_dir(), Path("/synthetic-state/code-sensei"))
                 with patch.dict(os.environ, {"XDG_STATE_HOME": "relative"}, clear=True):
-                    self.assertEqual(default_state_dir(), home / ".local/state/taskalong")
+                    self.assertEqual(default_state_dir(), home / ".local/state/code-sensei")
 
 
 class CLITests(StoreFixture):
@@ -43,7 +43,7 @@ class CLITests(StoreFixture):
         self.environment["PYTHONDONTWRITEBYTECODE"] = "1"
 
     def cli(self, *arguments, expected=0, with_state=True):
-        argv = [sys.executable, "-m", "taskalong"]
+        argv = [sys.executable, "-m", "code_sensei"]
         if with_state:
             argv += ["--state-dir", str(self.state)]
         result = subprocess.run([*argv, *arguments], cwd=self.cwd, env=self.environment,
@@ -64,7 +64,7 @@ class CLITests(StoreFixture):
         new = self.root / "must-not-exist"
         for flag in ("--version", "--help"):
             result = self.cli("--state-dir", str(new), flag, with_state=False)
-            self.assertIn("taskalong", result.stdout.lower())
+            self.assertIn("code-sensei", result.stdout.lower())
             self.assertFalse(new.exists())
 
     def test_status_and_events_do_not_change_revision_or_launch_work(self):

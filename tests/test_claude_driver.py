@@ -10,8 +10,8 @@ from contextlib import contextmanager
 from dataclasses import FrozenInstanceError
 from pathlib import Path
 
-from taskalong.errors import TaskAlongError
-from taskalong.validation import canonical_bytes, digest, loads, schema_names, seal_versioned
+from code_sensei.errors import CodeSenseiError
+from code_sensei.validation import canonical_bytes, digest, loads, schema_names, seal_versioned
 from test_execution_bindings import BindingFixture
 from test_executor_contract import DurableDriverContract
 
@@ -22,7 +22,7 @@ def example_driver_config():
         "projection": "claude-print-fixture/1", "wire_version": "2.3",
         "installation_digest": "a" * 64, "provider_profile_digest": "b" * 64,
         "qualification": "synthetic", "registration": "operator_registered_fixture",
-        "executable": {"path": "/opt/taskalong/fixture-claude", "sha256": "c" * 64},
+        "executable": {"path": "/opt/code_sensei/fixture-claude", "sha256": "c" * 64},
         "credential_ref": "fixture-auth",
         "policy_digests": {"instructions": "d" * 64, "tools": "e" * 64,
                            "worker_sandbox": "f" * 64, "check_binding": "1" * 64},
@@ -106,7 +106,7 @@ def assert_settled_failed_attempt(test, run):
 
 class DriverConfigurationTests(unittest.TestCase):
     def test_driver_config_is_closed_frozen_and_explicitly_versioned(self):
-        from taskalong.executors.config import DriverConfig
+        from code_sensei.executors.config import DriverConfig
         original_names = schema_names(version="2.2")
         value = seal_versioned("driver-config", example_driver_config(), version="2.3")
         document = DriverConfig.from_dict(value)
@@ -114,7 +114,7 @@ class DriverConfigurationTests(unittest.TestCase):
         self.assertEqual(document.to_dict()["launch"]["mode"], "print")
         with self.assertRaises(FrozenInstanceError):
             document._canonical = b"{}"
-        with self.assertRaises(TaskAlongError) as failure:
+        with self.assertRaises(CodeSenseiError) as failure:
             seal_versioned("driver-config", example_driver_config() | {
                 "launch": example_driver_config()["launch"] | {"extra_args": ["--dangerously-skip-permissions"]}}, version="2.3")
         self.assertEqual(failure.exception.code, "schema_validation")
@@ -124,21 +124,21 @@ class DriverConfigurationTests(unittest.TestCase):
 
 class DriverTaskContractTests(unittest.TestCase):
     def test_malformed_version_values_preserve_typed_legacy_admission(self):
-        from taskalong.workflow import Workflow
+        from code_sensei.workflow import Workflow
         for version in ([], {}, True, 2):
             with self.subTest(version=version):
-                with self.assertRaises(TaskAlongError) as failure:
+                with self.assertRaises(CodeSenseiError) as failure:
                     Workflow(None).submit({"schema_version":version}, operation_key="malformed-version")
                 self.assertEqual(failure.exception.code, "schema_validation")
 
     def test_store_cannot_persist_driver_task_before_format4(self):
-        from taskalong.store import Store
+        from code_sensei.store import Store
         from test_contracts import example_spec
         task = seal_versioned("task-spec", example_spec() | {"schema_version":"2.3",
             "execution":{"binding_digest":"a" * 64, "driver_config_digest":"b" * 64}}, version="2.3")
         with tempfile.TemporaryDirectory() as directory:
             with Store(Path(directory).resolve()/"state") as store:
-                with self.assertRaises(TaskAlongError) as failure:
+                with self.assertRaises(CodeSenseiError) as failure:
                     store.create_run(task, "premature-driver-task")
                 self.assertEqual(failure.exception.code, "store_upgrade_required")
                 self.assertEqual(store.db.execute("SELECT count(*) FROM runs").fetchone()[0], 0)
@@ -146,8 +146,8 @@ class DriverTaskContractTests(unittest.TestCase):
                 self.assertEqual(store.format_version, 1)
 
     def test_task_binds_explicit_driver_config_without_repurposing_legacy_profile(self):
-        from taskalong.contracts import TaskSpec
-        from taskalong.execution import DriverTaskSpec, read_task_spec
+        from code_sensei.contracts import TaskSpec
+        from code_sensei.execution import DriverTaskSpec, read_task_spec
         from test_contracts import example_spec
         legacy = example_spec()
         before = TaskSpec.from_dict(legacy).to_bytes()
@@ -159,7 +159,7 @@ class DriverTaskContractTests(unittest.TestCase):
         self.assertEqual(admitted.to_dict()["execution"], {
             "binding_digest":"a" * 64, "driver_config_digest":config["digest"]})
         self.assertEqual(read_task_spec(legacy).to_bytes(), before)
-        with self.assertRaises(TaskAlongError) as failure:
+        with self.assertRaises(CodeSenseiError) as failure:
             seal_versioned("task-spec", task | {"execution":task["execution"] | {
                 "runtime_profile_digest":"f" * 64}}, version="2.3")
         self.assertEqual(failure.exception.code, "schema_validation")
@@ -167,7 +167,7 @@ class DriverTaskContractTests(unittest.TestCase):
 
 class DriverPacketContractTests(unittest.TestCase):
     def test_compiler_binds_attempt_session_config_and_canonical_wire_identity(self):
-        from taskalong.executors.claude_code import compile_packet
+        from code_sensei.executors.claude_code import compile_packet
         fields, admission = driver_packet_inputs()
         canonical, wire, mapping = compile_packet(fields, admission)
         self.assertEqual(canonical["session_id"], fields["attempt_id"])
@@ -180,15 +180,15 @@ class DriverPacketContractTests(unittest.TestCase):
         self.assertEqual(mapping["admission_digest"], admission["digest"])
         wire["bindings"]["driver_config_digest"] = "f" * 64
         self.assertEqual(canonical["bindings"]["driver_config_digest"], admission["driver_config"]["digest"])
-        with self.assertRaises(TaskAlongError) as failure:
+        with self.assertRaises(CodeSenseiError) as failure:
             compile_packet(fields | {"spec_digest":"f" * 64}, admission)
         self.assertEqual(failure.exception.code, "execution_identity_mismatch")
 
 
 class DriverStreamContractTests(unittest.TestCase):
     def test_reported_tool_invocations_must_match_packet_policy(self):
-        from taskalong.executors.claude_code import compile_packet
-        from taskalong.executors.claude_protocol import ClaudeDriverStreamDecoder
+        from code_sensei.executors.claude_code import compile_packet
+        from code_sensei.executors.claude_protocol import ClaudeDriverStreamDecoder
         fields, admission = driver_packet_inputs()
         packet, _, _ = compile_packet(fields, admission)
         init = {"type":"system", "subtype":"init", "model":"fixture-model", "tools":["Edit"], "session_id":packet["session_id"]}
@@ -211,7 +211,7 @@ class DriverStreamContractTests(unittest.TestCase):
                         event = {"type":"assistant", "message":{"model":"fixture-model", "content":[block]}}
                     event["session_id"] = packet["session_id"]
                     with self.subTest(kind=kind, name=name, streamed=streamed):
-                        with self.assertRaises(TaskAlongError) as failure:
+                        with self.assertRaises(CodeSenseiError) as failure:
                             decoder = ClaudeDriverStreamDecoder(packet, expected_session_id=packet["session_id"], expected_model="fixture-model")
                             decoder.feed(b"\n".join(canonical_bytes(frame) for frame in (init,event,terminal))+b"\n")
                             decoder.finish(exit_code=0)
@@ -220,14 +220,14 @@ class DriverStreamContractTests(unittest.TestCase):
             event = {"type":"stream_event", "session_id":packet["session_id"], "event":{
                 "type":"content_block_start", "index":0, "content_block":{"type":block_type}}}
             with self.subTest(block_type=block_type):
-                with self.assertRaises(TaskAlongError) as failure:
+                with self.assertRaises(CodeSenseiError) as failure:
                     decoder = ClaudeDriverStreamDecoder(packet, expected_session_id=packet["session_id"], expected_model="fixture-model")
                     decoder.feed(canonical_bytes(init)+b"\n"+canonical_bytes(event)+b"\n")
                 self.assertEqual(failure.exception.code, "claude_tool_unsupported")
 
     def test_versioned_decoder_binds_config_provider_and_attempt_session(self):
-        from taskalong.executors.claude_code import compile_packet
-        from taskalong.executors.claude_protocol import ClaudeDriverStreamDecoder
+        from code_sensei.executors.claude_code import compile_packet
+        from code_sensei.executors.claude_protocol import ClaudeDriverStreamDecoder
         fields, admission = driver_packet_inputs()
         packet, _, _ = compile_packet(fields, admission)
         worker = {"kind":"worker_result", "schema_version":"2.3", "extensions":{},
@@ -248,25 +248,25 @@ class DriverStreamContractTests(unittest.TestCase):
         self.assertEqual(loads(result.worker_result_json), worker)
         self.assertEqual(result.protocol_version, 2)
         self.assertFalse(hasattr(result, "termination_confirmed"))
-        with self.assertRaises(TaskAlongError) as failure:
+        with self.assertRaises(CodeSenseiError) as failure:
             decode(terminal | {"structured_output":worker | {"driver_config_digest":"f" * 64}})
         self.assertEqual(failure.exception.code, "claude_result_binding_mismatch")
 
 
 class ClaudeDriverBoundaryTests(unittest.TestCase):
     def test_nonregular_executable_has_typed_refusal_before_dispatch(self):
-        from taskalong.executors.claude_code import ClaudeCode
+        from code_sensei.executors.claude_code import ClaudeCode
         with tempfile.TemporaryDirectory() as directory:
             config, provider = fixture_driver_context(Path("/usr/bin/false"))
             config = seal_versioned("driver-config", config | {"executable":{
                 "path":str(Path(directory).resolve()), "sha256":"c"*64}}, version="2.3")
-            with self.assertRaises(TaskAlongError) as failure:
+            with self.assertRaises(CodeSenseiError) as failure:
                 ClaudeCode(config, provider=provider).preflight(qualification="synthetic", budget={})
             self.assertEqual(failure.exception.code, "runtime_unavailable")
 
     @contextmanager
     def fixture(self, mode, **budget):
-        from taskalong.executors.claude_code import ClaudeCode, compile_packet
+        from code_sensei.executors.claude_code import ClaudeCode, compile_packet
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             executable = root/"fake-claude"
@@ -310,8 +310,8 @@ class ClaudeDriverBoundaryTests(unittest.TestCase):
     @unittest.skipUnless(sys.platform == "darwin", "Darwin actual driver signal denial")
     def test_malformed_provider_with_denied_signal_is_typed_failure_even_after_cessation(self):
         from unittest.mock import patch
-        from taskalong import process as boundary
-        from taskalong.executors.claude_code import ClaudeCode, compile_packet
+        from code_sensei import process as boundary
+        from code_sensei.executors.claude_code import ClaudeCode, compile_packet
         with self.fixture("wrong-provider") as (_, _, workspace, root):
             executable = root/"fake-claude"
             # Register these exact original finite fixture bytes afresh before
@@ -338,7 +338,7 @@ class ClaudeDriverBoundaryTests(unittest.TestCase):
                 return real_signal(pgid, sig)
             try:
                 with patch.object(boundary.os, "killpg", deny):
-                    with self.assertRaises(TaskAlongError) as failure:
+                    with self.assertRaises(CodeSenseiError) as failure:
                         driver.run(packet, workspace=workspace, output_dir=root/"output")
             finally:
                 release.touch()
@@ -374,7 +374,7 @@ class ClaudeDriverBoundaryTests(unittest.TestCase):
             self.assertIsNone(result["result"])
 
     def test_owned_fixture_edit_and_report_do_not_become_acceptance_or_billing_proof(self):
-        from taskalong.executors.claude_code import ClaudeCode, compile_packet
+        from code_sensei.executors.claude_code import ClaudeCode, compile_packet
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             executable = root/"fake-claude"
@@ -408,15 +408,15 @@ class ClaudeDriverBoundaryTests(unittest.TestCase):
 
 class ClaudeRegistryContractTests(unittest.TestCase):
     def test_explicit_version_projection_and_config_select_one_driver_without_fallback(self):
-        from taskalong.executors.claude_code import ClaudeCode
-        from taskalong.executors.registry import executor_for
+        from code_sensei.executors.claude_code import ClaudeCode
+        from code_sensei.executors.registry import executor_for
         config, provider = fixture_driver_context(Path("/usr/bin/false"))
         selected = executor_for(config, provider=provider, task_version="2.3", projection="claude-print-fixture/1")
         self.assertIsInstance(selected, ClaudeCode)
         self.assertFalse(selected.capabilities().native_resume)
         for version, projection in (("2.2", "claude-print-fixture/1"), ("2.3", "unknown/1"), ("1.0", "codex-v1")):
             with self.subTest(version=version, projection=projection):
-                with self.assertRaises(TaskAlongError) as failure:
+                with self.assertRaises(CodeSenseiError) as failure:
                     executor_for(config, provider=provider, task_version=version, projection=projection)
                 self.assertEqual(failure.exception.code, "adapter_unavailable")
 
@@ -425,8 +425,8 @@ class ClaudeBindingFixture(BindingFixture):
     """Public control-plane fixture with a genuine separate v1 check profile."""
     def setUp(self):
         super().setUp()
-        from taskalong.api import RunService
-        from taskalong.store import Store
+        from code_sensei.api import RunService
+        from code_sensei.store import Store
         from test_qualification import reference, policy_for
         self.service.close()
         with Store.maintenance(self.state) as store:
@@ -537,7 +537,7 @@ class ClaudeAdmissionTests(ClaudeBindingFixture, unittest.TestCase):
 
 class ClaudePublicLifecycleTests(ClaudeBindingFixture, unittest.TestCase):
     def test_result_rejects_a_resealed_mapping_for_another_projection(self):
-        from taskalong.store import encode
+        from code_sensei.store import encode
         self.service.configure_execution(**self.configuration)
         run, _ = self.submit(self.task)
         self.start(run)
@@ -548,7 +548,7 @@ class ClaudePublicLifecycleTests(ClaudeBindingFixture, unittest.TestCase):
         # Fault injection changes stored data; no successful core call is mocked.
         with self.service._store.transaction() as db:
             db.execute("UPDATE attempts SET document=? WHERE attempt_id=?", (encode(attempt), attempt["attempt_id"]))
-        with self.assertRaises(TaskAlongError) as failure:
+        with self.assertRaises(CodeSenseiError) as failure:
             self.service.result(run["run_id"])
         self.assertEqual(failure.exception.code, "store_integrity")
 
@@ -571,7 +571,7 @@ class ClaudePublicLifecycleTests(ClaudeBindingFixture, unittest.TestCase):
         self.assertEqual(self.service.result(run["run_id"])["outcome"], "worker_completed")
         for field in ("input_tokens", "output_tokens", "cost_usd"):
             self.assertIsNone(stopped["budget_consumed"][field])
-        with self.assertRaises(TaskAlongError) as failure:
+        with self.assertRaises(CodeSenseiError) as failure:
             self.service.resume(run["run_id"], mode="restart", operation_key="exhausted", expected_revision=stopped["revision"])
         self.assertEqual(failure.exception.code, "resume_candidate_unsupported")
         self.assertEqual(len(self.invocations()), 2)
@@ -587,7 +587,7 @@ class ClaudePublicLifecycleTests(ClaudeBindingFixture, unittest.TestCase):
         stopped = self.wait(run["run_id"])
         assert_settled_failed_attempt(self, stopped)
         self.assertEqual(stopped["budget_consumed"]["attempts"], 2)
-        with self.assertRaises(TaskAlongError) as failure:
+        with self.assertRaises(CodeSenseiError) as failure:
             self.service.resume(run["run_id"], mode="restart", operation_key="exhausted", expected_revision=stopped["revision"])
         self.assertEqual(failure.exception.code, "budget_exhausted")
         self.assertEqual(self.service.inspect(run["run_id"]), stopped)
@@ -599,7 +599,7 @@ class ClaudePublicLifecycleTests(ClaudeBindingFixture, unittest.TestCase):
         self.executable.write_text("#!/bin/sh\nexit 1\n")
         self.trust["revoked_receipt_digests"] = [self.receipt["digest"]]
         self.service.configure_execution(**self.configuration)
-        with self.assertRaises(TaskAlongError) as failure:
+        with self.assertRaises(CodeSenseiError) as failure:
             self.start(run)
         self.assertEqual(failure.exception.code, "qualification_unsatisfied")
         self.assertEqual(self.invocations(), [])
@@ -628,7 +628,7 @@ class ClaudePublicLifecycleTests(ClaudeBindingFixture, unittest.TestCase):
 
 class ClaudeStoreFenceTests(unittest.TestCase):
     def test_format4_restore_refusal_preserves_source_backup_and_foreign_destination(self):
-        from taskalong.store import Store
+        from code_sensei.store import Store
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             with Store(root/"state"):
@@ -643,7 +643,7 @@ class ClaudeStoreFenceTests(unittest.TestCase):
                 sentinel = destination/"foreign.txt"
                 sentinel.write_bytes(b"preserve existing destination")
                 sentinel.chmod(0o600)
-                with self.assertRaises(TaskAlongError) as failure:
+                with self.assertRaises(CodeSenseiError) as failure:
                     store.upgrade(operation_key="claude-fence", backup_dir=root/"backup4",
                                   restore_dir=destination, target_version=4)
                 self.assertEqual(failure.exception.code, "restore_integrity")
@@ -654,13 +654,13 @@ class ClaudeStoreFenceTests(unittest.TestCase):
                 self.assertTrue((root/"backup4").is_dir())
 
     def test_out_of_sequence_format4_refuses_without_migration_effects(self):
-        from taskalong.store import Store
+        from code_sensei.store import Store
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             with Store(root/"state"):
                 pass
             with Store.maintenance(root/"state") as store:
-                with self.assertRaises(TaskAlongError) as failure:
+                with self.assertRaises(CodeSenseiError) as failure:
                     store.upgrade(operation_key="skip-history", backup_dir=root/"backup4",
                                   restore_dir=root/"restore4", target_version=4)
                 self.assertEqual(failure.exception.code, "store_migration_order")
@@ -671,8 +671,8 @@ class ClaudeStoreFenceTests(unittest.TestCase):
                 self.assertFalse((root/"restore4").exists())
 
     def test_driver_history_requires_backed_up_format4_and_old_client_refuses(self):
-        from taskalong.executors.config import DriverConfig
-        from taskalong.store import Store
+        from code_sensei.executors.config import DriverConfig
+        from code_sensei.store import Store
         from test_contracts import example_spec
         config = DriverConfig.from_dict(seal_versioned("driver-config", example_driver_config(), version="2.3"))
         with tempfile.TemporaryDirectory() as directory:
@@ -684,7 +684,7 @@ class ClaudeStoreFenceTests(unittest.TestCase):
                 for version in (2, 3):
                     store.upgrade(operation_key="upgrade-" + str(version), backup_dir=root/("backup" + str(version)),
                                   restore_dir=root/("restore" + str(version)), target_version=version)
-                with self.assertRaises(TaskAlongError) as failure:
+                with self.assertRaises(CodeSenseiError) as failure:
                     store.record_document(config, operation_key="unfenced-config")
                 self.assertEqual(failure.exception.code, "store_upgrade_required")
                 request = dict(operation_key="claude-fence", backup_dir=root/"backup4", restore_dir=root/"restore4", target_version=4)
@@ -696,12 +696,12 @@ class ClaudeStoreFenceTests(unittest.TestCase):
                 self.assertEqual(store.document_history("driver_config", config.digest), (config,))
                 self.assertEqual(store.run(original["run_id"]), original)
             predecessor_file = Path(__file__).parent/"fixtures/legacy_store_v3.py"
-            self.assertEqual(hashlib.sha256(predecessor_file.read_bytes()).hexdigest(), "208309f4bd363f8eaf38b9f7d6386e55dcc6add6aaa04a9f062bb80877a4cea7")
-            module_spec = importlib.util.spec_from_file_location("taskalong._legacy_store_v3", predecessor_file)
+            self.assertEqual(hashlib.sha256(predecessor_file.read_bytes()).hexdigest(), "63c902e2c299728250d4341b3c1720455b6a686e83f0cece271dde8fde00e49c")
+            module_spec = importlib.util.spec_from_file_location("code_sensei._legacy_store_v3", predecessor_file)
             predecessor = importlib.util.module_from_spec(module_spec)
             module_spec.loader.exec_module(predecessor)
             before = (state/"state.sqlite3").read_bytes()
-            with self.assertRaises(TaskAlongError) as failure:
+            with self.assertRaises(CodeSenseiError) as failure:
                 predecessor.Store(state)
             self.assertEqual(failure.exception.code, "unsupported_store_version")
             self.assertEqual((state/"state.sqlite3").read_bytes(), before)
@@ -767,7 +767,7 @@ class ClaudeRecoveryTests(ClaudeBindingFixture, unittest.TestCase):
             lease = self.service._store.lease(observed)
             counts = {table:self.service._store.db.execute("SELECT count(*) FROM " + table).fetchone()[0]
                       for table in ("attempts", "effects", "operations")}
-            with self.assertRaises(TaskAlongError) as failure:
+            with self.assertRaises(CodeSenseiError) as failure:
                 self.service.resume(run["run_id"], mode="restart", operation_key="exhausted-but-unreconciled",
                                     expected_revision=observed["revision"])
             self.assertEqual(failure.exception.code, "resume_not_reconciled")

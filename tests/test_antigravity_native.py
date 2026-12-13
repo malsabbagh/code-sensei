@@ -4,11 +4,11 @@ import hashlib
 import json
 import unittest
 
-from taskalong.errors import TaskAlongError
-from taskalong.executors.antigravity_native import (
+from code_sensei.errors import CodeSenseiError
+from code_sensei.executors.antigravity_native import (
     NativeAntigravityConfig, native_capabilities, plan_native_turn,
 )
-from taskalong.executors.antigravity_native_protocol import encode_native_input
+from code_sensei.executors.antigravity_native_protocol import encode_native_input
 
 
 class NativeAntigravityPlanTests(unittest.TestCase):
@@ -42,7 +42,7 @@ class NativeAntigravityPlanTests(unittest.TestCase):
         self.assertEqual(self.plan(remaining_seconds=3600).print_timeout_seconds, 1200)
         self.assertEqual(self.plan(remaining_seconds=1).print_timeout_seconds, 1)
         for value in (0, -1, True, 1.5, "720", None):
-            with self.subTest(value=value), self.assertRaises(TaskAlongError) as failure:
+            with self.subTest(value=value), self.assertRaises(CodeSenseiError) as failure:
                 self.plan(remaining_seconds=value)
             self.assertEqual(failure.exception.effect_outcome, "not_sent")
 
@@ -53,7 +53,7 @@ class NativeAntigravityPlanTests(unittest.TestCase):
                        {"executable": "relative/agy"}, {"executable": "/"},
                        {"executable": "/synthetic/../agy"}, {"executable": "/synthetic//agy"},
                        {"executable": "/synthetic/agy\x00"}, {"executable_sha256": "A" * 64}):
-            with self.subTest(change=change), self.assertRaises(TaskAlongError) as failure:
+            with self.subTest(change=change), self.assertRaises(CodeSenseiError) as failure:
                 replace(self.config, **change)
             self.assertEqual(failure.exception.code, "agy_native_plan_invalid")
         self.assertEqual(replace(self.config, executable="C:\\synthetic\\agy.exe").executable,
@@ -69,13 +69,13 @@ class NativeAntigravityPlanTests(unittest.TestCase):
         for schema in ({"$ref": "https://example.invalid/schema"}, {"$ref": "file:///private/schema"},
                        {"$defs": {"nested": {"$id": "https://example.invalid/nested", "$ref": "#x"}}},
                        {"type": "imaginary"}, {"const": float("nan")}, {1: "invalid key"}):
-            with self.subTest(schema=schema), self.assertRaises(TaskAlongError) as failure:
+            with self.subTest(schema=schema), self.assertRaises(CodeSenseiError) as failure:
                 self.plan(result_schema=schema)
             self.assertEqual(failure.exception.code, "agy_native_schema_invalid")
 
     def test_input_is_bounded_and_no_capability_can_enable_production(self):
         for prompt in ("", None, b"task", "\ud800", "x" * (8 * 1024 * 1024 + 1)):
-            with self.assertRaises(TaskAlongError) as failure:
+            with self.assertRaises(CodeSenseiError) as failure:
                 encode_native_input(prompt)
             self.assertEqual(failure.exception.code, "agy_native_input_invalid")
         capabilities = native_capabilities()

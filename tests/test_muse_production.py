@@ -10,11 +10,11 @@ import unittest
 from unittest.mock import patch
 
 from helpers import ServiceFixture
-from taskalong.api import RunService
-from taskalong.cli import main
-from taskalong.errors import TaskAlongError
-from taskalong.executors.muse_protocol import project_production_exec_argv
-from taskalong.validation import digest, seal_versioned, validate, validate_versioned
+from code_sensei.api import RunService
+from code_sensei.cli import main
+from code_sensei.errors import CodeSenseiError
+from code_sensei.executors.muse_protocol import project_production_exec_argv
+from code_sensei.validation import digest, seal_versioned, validate, validate_versioned
 
 
 class MuseProductionTests(ServiceFixture, unittest.TestCase):
@@ -93,7 +93,7 @@ class MuseProductionTests(ServiceFixture, unittest.TestCase):
                          lambda:self.service.validate_task(task),
                          lambda:self.service.submit(task,operation_key='stale'),
                          lambda:self.service.configure_muse(self.config)):
-                with self.assertRaises(TaskAlongError) as caught: call()
+                with self.assertRaises(CodeSenseiError) as caught: call()
                 self.assertEqual(caught.exception.code,code)
                 self.assertEqual(caught.exception.effect_outcome,'not_sent')
             path.write_bytes(original)
@@ -102,13 +102,13 @@ class MuseProductionTests(ServiceFixture, unittest.TestCase):
         task = self.setup_intent()
         changed = copy.deepcopy(self.production); changed.pop('digest')
         changed['inference_destination_id']='different'
-        with self.assertRaises(TaskAlongError) as caught: self.service.register_profile(changed)
+        with self.assertRaises(CodeSenseiError) as caught: self.service.register_profile(changed)
         self.assertEqual(caught.exception.code,'muse_registration_immutable')
         task['execution']['profile_digest']='f'*64; task.pop('digest')
-        with self.assertRaises(TaskAlongError) as caught: self.service.validate_task(task)
+        with self.assertRaises(CodeSenseiError) as caught: self.service.validate_task(task)
         self.assertEqual(caught.exception.code,'muse_profile_mismatch')
         config = copy.deepcopy(self.config); config['profile_digest']='f'*64;config.pop('digest')
-        with self.assertRaises(TaskAlongError) as caught:self.service.configure_muse(config)
+        with self.assertRaises(CodeSenseiError) as caught:self.service.configure_muse(config)
         self.assertEqual(caught.exception.code,'muse_profile_mismatch')
 
     def test_contract_refuses_fallback_receipts_unknown_fields_and_legacy_reinterpretation(self):
@@ -116,23 +116,23 @@ class MuseProductionTests(ServiceFixture, unittest.TestCase):
                             ('qualification_receipt_ids',['00000000-0000-0000-0000-000000000000']),
                             ('runtime_version','future'),('production_dispatch_allowed',True)]:
             document=copy.deepcopy(self.production);document.pop('digest');document[field]=value
-            with self.subTest(field=field),self.assertRaises(TaskAlongError):
+            with self.subTest(field=field),self.assertRaises(CodeSenseiError):
                 self.service.register_profile(document)
-        with self.assertRaises(TaskAlongError):validate('runtime-profile',self.production)
+        with self.assertRaises(CodeSenseiError):validate('runtime-profile',self.production)
         task=self.setup_intent();task['budget']['max_model_steps']=True;task.pop('digest')
-        with self.assertRaises(TaskAlongError):self.service.validate_task(task)
+        with self.assertRaises(CodeSenseiError):self.service.validate_task(task)
         for name in ('runtime-profile','task-spec','driver-config'):
             doc={'runtime-profile':self.production,'task-spec':self.setup_intent(),'driver-config':self.config}[name]
             self.assertEqual(validate_versioned(name,doc,expected_version='2.11'),doc)
 
     def test_nonregular_symlink_and_oversized_inputs_refuse_without_reading(self):
-        from taskalong.muse_production import _fingerprint
+        from code_sensei.muse_production import _fingerprint
         fifo=self.root/'fifo';os.mkfifo(fifo)
         link=self.root/'link';link.symlink_to(self.executable)
         oversized=self.root/'oversized'
         with oversized.open('wb') as stream:stream.truncate(512*1024*1024+1)
         for path in (fifo,link,oversized,self.root):
-            with self.subTest(path=path.name),self.assertRaises(TaskAlongError):
+            with self.subTest(path=path.name),self.assertRaises(CodeSenseiError):
                 _fingerprint(str(path),executable=True)
 
     def test_closed_projection_does_not_change_legacy_projection(self):
@@ -143,7 +143,7 @@ class MuseProductionTests(ServiceFixture, unittest.TestCase):
         self.assertNotIn('--json',argv)
         self.assertIn('--disable-request-user-input',argv)
         for override in ({'reasoning_effort':'medium'},{'model':'other'},{'max_model_steps':True},{'max_model_steps':2}):
-            with self.assertRaises(TaskAlongError):
+            with self.assertRaises(CodeSenseiError):
                 project_production_exec_argv(**(options|{'reasoning_effort':'high'}|override))
 
 

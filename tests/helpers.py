@@ -17,9 +17,9 @@ import time
 from unittest.mock import patch
 import uuid
 
-from taskalong.api import RunService
-from taskalong.errors import TaskAlongError
-from taskalong.validation import digest, seal
+from code_sensei.api import RunService
+from code_sensei.errors import CodeSenseiError
+from code_sensei.validation import digest, seal
 
 
 def git(path, *arguments):
@@ -94,14 +94,14 @@ class ServiceFixture:
     def tearDown(self):
         # Cancellation goes through the public control plane; test cleanup never
         # signals a numeric PID recovered from the store or removes a worktree.
-        from taskalong._supervisor import run_guard
+        from code_sensei._supervisor import run_guard
         self.release_file.touch(exist_ok=True)
         for run_id in self.run_ids:
             observed = self.service.inspect(run_id)
             if observed.get("active_attempt_id") and observed["state"] not in {"blocked", "cancelled", "failed", "draft_published", "accepted", "cancel_pending"}:
                 try:
                     self.service.cancel(run_id, operation_key="fixture-cleanup:" + str(uuid.uuid4()), expected_revision=observed["revision"])
-                except TaskAlongError:
+                except CodeSenseiError:
                     pass
             deadline = time.monotonic() + 12
             while time.monotonic() < deadline:
@@ -113,7 +113,7 @@ class ServiceFixture:
                     try:
                         with run_guard(self.state, run_id):
                             break
-                    except TaskAlongError:
+                    except CodeSenseiError:
                         pass
                 time.sleep(0.05)
         self.service.close()

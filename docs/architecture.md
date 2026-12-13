@@ -43,7 +43,7 @@ Cross-harness continuation must use explicit immutable artifacts and a
 new session; opaque sessions are not transferable. No scheduler or task DAG is
 provided.
 
-`taskalong.bindings` describes installation identity separately from provider
+`code_sensei.bindings` describes installation identity separately from provider
 selection and immutable policy references. Explicit version-aware readers do
 not resolve references, look up credentials or register drivers. The proposed
 [semantic contracts ADR](adr/0001-semantic-execution-documents.md) records this

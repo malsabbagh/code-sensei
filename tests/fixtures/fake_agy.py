@@ -21,7 +21,7 @@ parser.add_argument("--sandbox", action="store_true", required=True)
 args = parser.parse_args()
 assert args.print_timeout.endswith("s") and 1 <= int(args.print_timeout[:-1]) <= 300
 result_schema = json.loads(args.json_schema)
-assert result_schema["$id"] == "urn:taskalong:schema:v2.5:worker-result"
+assert result_schema["$id"] == "urn:code-sensei:schema:v2.5:worker-result"
 raw = sys.stdin.buffer.read()
 assert raw.endswith(b"\n") and len(raw.splitlines()) == 1
 envelope = json.loads(raw)

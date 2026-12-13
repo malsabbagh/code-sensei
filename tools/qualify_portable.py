@@ -19,9 +19,9 @@ from check_dist import audit
 
 BUDGET = 900
 SCOPE = 'stateless-installed-contracts-only'
-ARTIFACT_PATHS = {'wheel': 'dist/taskalong-0.1.0a1-py3-none-any.whl',
-                  'sdist': 'dist/taskalong-0.1.0a1.tar.gz',
-                  'rebuilt': 'portable-rebuilt/taskalong-0.1.0a1-py3-none-any.whl'}
+ARTIFACT_PATHS = {'wheel': 'dist/code_sensei-0.1.0a1-py3-none-any.whl',
+                  'sdist': 'dist/code_sensei-0.1.0a1.tar.gz',
+                  'rebuilt': 'portable-rebuilt/code_sensei-0.1.0a1-py3-none-any.whl'}
 
 
 def validate_receipt(value, binding):
@@ -61,7 +61,7 @@ def validate_receipt(value, binding):
                 or '..' in origin.parts or '..' in prefix.parts
                 or prefix.name.lower() != 'venv' or origin == prefix or not origin.is_relative_to(prefix)
                 or tuple(p.lower() for p in origin.relative_to(prefix).parts) !=
-                   ('lib', 'site-packages', 'taskalong', '__init__.py')):
+                   ('lib', 'site-packages', 'code_sensei', '__init__.py')):
             raise ValueError('Windows installed origin outside isolated environment')
     return {'scope': SCOPE, 'artifacts': value['artifacts'],
             'installed_artifacts': value['installed_artifacts'], 'tests_per_artifact': len(TEST_NAMES)}
@@ -131,7 +131,7 @@ def main():
     results, installed_artifacts = {}, {}
     retained_rebuilt = root / 'portable-rebuilt'
     retained_rebuilt.mkdir(exist_ok=False)
-    with tempfile.TemporaryDirectory(prefix='taskalong portable λ ') as scratch:
+    with tempfile.TemporaryDirectory(prefix='code-sensei portable λ ') as scratch:
         base = Path(scratch)
         for label, artifact in [('wheel', wheel), ('sdist', sdist)]:
             work = base / label

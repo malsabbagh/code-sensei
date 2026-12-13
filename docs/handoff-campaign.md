@@ -3,7 +3,7 @@
 `tools/qualify_handoff.py` validates a bounded manifest and its local evidence
 snapshots. It is preparation only: it cannot start a campaign, reserve a provider
 submission, run task checks, open a Store, register trust or change durable state.
-The installed `taskalong` command supports the registered fixture rehearsal below
+The installed `code-sensei` command supports the registered fixture rehearsal below
 and a separate, opt-in configured-provider handoff.
 Issue #12 still requires a qualified actual campaign and separate E1 evidence.
 
@@ -101,17 +101,17 @@ falling back to an unsafe reader.
 
 Use a submitted [2.10 fixture task](artifact-handoff.md) with two registered
 Codex and Claude fixture routes and one text import from the producer. Use the
-scoped authority ID returned by `taskalong authorize` for that run and task.
+scoped authority ID returned by `code-sensei authorize` for that run and task.
 The producer command starts the ordinary durable workflow. Read `status` until
 the producer is complete and its attempt has stopped. Then supply the current
 revision and the expected SHA-256 of the artifact to the consumer command.
 
 ```sh
-taskalong --state-dir STATE handoff-rehearse RUN_ID --phase producer \
+code-sensei --state-dir STATE handoff-rehearse RUN_ID --phase producer \
   --spec-digest SPEC_SHA256 --authority-id AUTHORITY_ID \
   --key campaign-producer --expected-revision SUBMITTED_REVISION --json
-taskalong --state-dir STATE status RUN_ID --json
-taskalong --state-dir STATE handoff-rehearse RUN_ID --phase consumer \
+code-sensei --state-dir STATE status RUN_ID --json
+code-sensei --state-dir STATE handoff-rehearse RUN_ID --phase consumer \
   --spec-digest SPEC_SHA256 --authority-id AUTHORITY_ID \
   --artifact-sha256 EXPECTED_ARTIFACT_SHA256 \
   --key campaign-consumer --expected-revision STOPPED_REVISION --json
@@ -130,7 +130,7 @@ After a two-step 2.10 fixture run has stopped, use its original
 `task_spec.digest` to verify the handoff against the controller's local store:
 
 ```sh
-taskalong --state-dir STATE handoff-proof RUN_ID --spec-digest SPEC_SHA256 \
+code-sensei --state-dir STATE handoff-proof RUN_ID --spec-digest SPEC_SHA256 \
   --artifact-sha256 EXPECTED_ARTIFACT_SHA256 --json
 ```
 
@@ -147,7 +147,7 @@ containment and settlement evidence.
 
 ## Hand off a generated fixture between configured coding harnesses
 
-`taskalong handoff-run` calls the existing configured provider owner once per
+`code-sensei handoff-run` calls the existing configured provider owner once per
 explicit phase. It reads the same preparation manifest and M9 evidence as the
 dry-run. For generated output, set `handoff_artifact` to null. If the manifest
 pins expected bytes, the runtime also checks that pin against the native proposal.
@@ -175,16 +175,16 @@ policy and current context observations, and the exact previously reviewed
 canonical campaign SHA-256. Supply the registered generated repository in the
 manifest. Its tracked files and selected input bytes must match the fixture
 and it must contain no non-ignored untracked files. Use a clean, dedicated
-fixture checkout rather than deleting local development files. Use absolute canonical paths. `--source` identifies the TaskAlong build
+fixture checkout rather than deleting local development files. Use absolute canonical paths. `--source` identifies the Code Sensei build
 checkout at the declared commit. `--dist` contains its wheel and normalized
 sdist. Admission compares the pinned lock and artifacts, installed package bytes,
 Git source blobs and locked runtime dependency versions. Use the reviewed wheel in
 a user-owned virtual environment: its installed package in `site-packages` must
-contain exactly the tracked `src/taskalong` payload (no generated modules).
+contain exactly the tracked `src/code_sensei` payload (no generated modules).
 Editable and system-package layouts are not qualified by this check.
 
 For this adapter the installation IDs for the drivers are `claude-local` and
-`codex-local` in `adapter_id`. The driver version is the TaskAlong package
+`codex-local` in `adapter_id`. The driver version is the Code Sensei package
 version. The backend ID is `linux-child-subreaper`. The runtime-closure digest
 covers the configured adapter's `runtime_closure` object. The host digest covers
 the OS, architecture, kernel release, host name, operator UID, Python version
@@ -194,7 +194,7 @@ root binding and SHA-256 of the separately selected private context observation.
 The observations must come from the existing qualified host/operator process.
 Hashing a file records its identity. The separate M9 receipts and approvals
 provide its trust and freshness. Keep those files and the policy outside worker
-write authority. At the native release gate, TaskAlong checks validity at the
+write authority. At the native release gate, Code Sensei checks validity at the
 current time and requires the policy and operator-input digests to match the
 phase reservation.
 
@@ -203,7 +203,7 @@ POSIX shell.
 
 ```sh
 handoff_phase() {
-  taskalong --state-dir "$STATE" handoff-run \
+  code-sensei --state-dir "$STATE" handoff-run \
     --manifest "$MANIFEST" --campaign-sha256 "$CAMPAIGN_SHA256" \
     --producer claude-code --consumer codex --source "$SOURCE" --dist "$DIST" \
     --trust-policy "$POLICY" --producer-context "$PRODUCER_CONTEXT" \
@@ -212,7 +212,7 @@ handoff_phase() {
     --json "$@"
 }
 handoff_phase --phase producer --key plan
-taskalong --state-dir "$STATE" handoff-status --campaign-id "$CAMPAIGN_ID" --json
+code-sensei --state-dir "$STATE" handoff-status --campaign-id "$CAMPAIGN_ID" --json
 handoff_phase --phase consumer --key edit --artifact-sha256 "$PRODUCER_ARTIFACT_SHA256"
 ```
 
@@ -244,7 +244,7 @@ with the trial. Supply a stable operation key to record the native handle before
 dispatch.
 
 ```sh
-taskalong --state-dir "$STATE" run --provider "$PROVIDER" --request "$REQUEST" --key implement-bug --json
+code-sensei --state-dir "$STATE" run --provider "$PROVIDER" --request "$REQUEST" --key implement-bug --json
 ```
 
 After an interruption, repeat the original request and key to read the retained
@@ -254,29 +254,29 @@ held. A conflicting request refuses. Inspect the staged patch, apply
 it manually in a disposable worktree, run the same regression, and freeze the
 resulting clean commit. Have QASensei produce its shared `sensei.candidate/1.0`
 manifest. For the shared configured owner (Codex, Claude Code or Antigravity),
-TaskAlong can bind the candidate to its retained proposal.
+Code Sensei can bind the candidate to its retained proposal.
 
 ```sh
-taskalong --state-dir "$STATE" candidate-receipt --repository "$CANDIDATE_WORKTREE" \
+code-sensei --state-dir "$STATE" candidate-receipt --repository "$CANDIDATE_WORKTREE" \
   --candidate "$SHARED_CANDIDATE" --run-id "$NATIVE_RUN_ID" --json
 ```
 
 The command checks the native repository identity, Git base, HEAD, tree, binary diff and physical tracked
 bytes, then verifies the complete changed file set, modes and postimages against
 the revalidated native proposal. The fixture and environment hashes are carried
-from the shared manifest. The TaskAlong store retains the exact receipt and
+from the shared manifest. The Code Sensei store retains the exact receipt and
 native event under their returned blob references. Manager can retain those
 originals and the shared candidate. Keep private receipt bytes local.
 
 For a separately retained 2.8 local ReviewSensei observation, supply
-`--local-review-digest SHA` together with its `--run-id`. TaskAlong checks the exact subject, opens the
+`--local-review-digest SHA` together with its `--run-id`. Code Sensei checks the exact subject, opens the
 stored reviewer profile, schemas and original captures and reproduces the
 assessment. Local observations, installation qualification and later GitHub App
 approval have separate fields. A local receipt cannot issue a GitHub review or
 approve the candidate. This command makes no publication or reviewer call.
 
 Omitting `--run-id` lets Manager record a locally authored reference candidate
-truthfully. TaskAlong verifies the frozen Git bytes, returns
+truthfully. Code Sensei verifies the frozen Git bytes, returns
 `implementation_run_not_observed` and exits 3. An incompatible native format
 refuses. Muse retains its own proposal history. The repo-owned
 `tests/provider_inventory_probe.py` is the ordinary provider-listing regression.

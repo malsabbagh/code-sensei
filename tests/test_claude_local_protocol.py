@@ -8,9 +8,9 @@ import unittest
 
 from jsonschema import validate
 
-from taskalong.errors import TaskAlongError
-from taskalong.executors.claude_local import new_decoder
-from taskalong.executors.claude_local_protocol import ClaudeLocalDecoder, response_schema
+from code_sensei.errors import CodeSenseiError
+from code_sensei.executors.claude_local import new_decoder
+from code_sensei.executors.claude_local_protocol import ClaudeLocalDecoder, response_schema
 from test_claude_local_config import binding, config
 
 
@@ -26,7 +26,7 @@ class ClaudeLocalProtocolTests(unittest.TestCase):
         for value in ([[0] * 4096 for _ in range(17)], [0] * 4097,
                       {str(i): 0 for i in range(4097)}, nested, "\ud800"):
             d = ClaudeLocalDecoder(self.binding, limits, extended_wire=True)
-            with self.assertRaises(TaskAlongError) as caught:
+            with self.assertRaises(CodeSenseiError) as caught:
                 d.feed("stdout", (json.dumps(self.init | {"unknown": value}, ensure_ascii=True) + "\n").encode())
             self.assertEqual(caught.exception.code, "claude_local_frame_invalid")
         legacy = new_decoder(self.binding, LIMITS | {"max_record_bytes": 8388608})
@@ -38,14 +38,14 @@ class ClaudeLocalProtocolTests(unittest.TestCase):
         proposal = self.proposal | {"changes": {"src/app.py": "x" * 70000 + "\n"}}
         raw = self.wire(self.init, self.result | {"structured_output": proposal})
         legacy = new_decoder(self.binding, limits)
-        with self.assertRaises(TaskAlongError) as caught:
+        with self.assertRaises(CodeSenseiError) as caught:
             legacy.feed("stdout", raw)
         self.assertEqual(caught.exception.code, "claude_local_proposal_text_invalid")
         extended = ClaudeLocalDecoder(self.binding, limits, max_content_bytes=1048576)
         extended.feed("stdout", raw)
         self.assertEqual(extended.finish()["structured_response"], proposal)
         for bound in (True, 0, 1048577):
-            with self.assertRaises(TaskAlongError):
+            with self.assertRaises(CodeSenseiError):
                 ClaudeLocalDecoder(self.binding, limits, max_content_bytes=bound)
 
     def setUp(self):
@@ -63,7 +63,7 @@ class ClaudeLocalProtocolTests(unittest.TestCase):
 
     def fail(self, events, code, **limits):
         decoder = new_decoder(self.binding, LIMITS | limits)
-        with self.assertRaises(TaskAlongError) as caught:
+        with self.assertRaises(CodeSenseiError) as caught:
             decoder.feed("stdout", self.wire(*events))
             decoder.finish()
         self.assertEqual(caught.exception.code, code)
@@ -117,12 +117,12 @@ class ClaudeLocalProtocolTests(unittest.TestCase):
                        {"writable_outputs": [".GIT/config"]},
                        {"writable_outputs": ["a", "A"]}, {"writable_outputs": ["a", "a/b"]},
                        {"writable_outputs": []}, {"context": "exclude"}):
-            with self.subTest(change=change), self.assertRaises(TaskAlongError) as caught:
+            with self.subTest(change=change), self.assertRaises(CodeSenseiError) as caught:
                 new_decoder(self.binding | change, LIMITS)
             self.assertEqual(caught.exception.effect_outcome, "not_sent")
         for change in ({"max_protocol_records": 0}, {"max_record_bytes": True},
                        {"max_proposal_bytes": 4 * 1024 * 1024 + 1}):
-            with self.assertRaises(TaskAlongError):
+            with self.assertRaises(CodeSenseiError):
                 new_decoder(self.binding, LIMITS | change)
 
     def test_session_model_and_reported_auxiliary_model_cannot_change(self):
@@ -166,7 +166,7 @@ class ClaudeLocalProtocolTests(unittest.TestCase):
     def test_unsolicited_origins_and_contradictory_partial_context_fail(self):
         self.fail([self.init, self.result | {"origin": {"kind": "peer"}}], "claude_local_unsolicited_turn")
         decoder = new_decoder(self.binding | {"context": "native-only"}, LIMITS)
-        with self.assertRaises(TaskAlongError) as error:
+        with self.assertRaises(CodeSenseiError) as error:
             decoder.feed("stdout", self.wire(self.init | {"mcp_servers": [{"name": "unexpected"}]}))
         self.assertEqual(error.exception.code, "claude_local_context_mismatch")
 
@@ -229,7 +229,7 @@ class ClaudeLocalProtocolTests(unittest.TestCase):
         self.fail([self.init, duplicate, duplicate, self.result], "claude_local_duplicate_event")
         decoder = new_decoder(self.binding, LIMITS)
         decoder.feed("stdout", self.wire(self.init, self.result).rstrip(b"\n"))
-        with self.assertRaises(TaskAlongError) as caught:
+        with self.assertRaises(CodeSenseiError) as caught:
             decoder.finish()
         self.assertEqual(caught.exception.code, "claude_local_stream_truncated")
 
@@ -237,7 +237,7 @@ class ClaudeLocalProtocolTests(unittest.TestCase):
         self.fail([self.init, self.result], "claude_local_record_count_limit", max_protocol_records=1)
         self.fail([self.init, self.result], "claude_local_proposal_limit", max_proposal_bytes=16)
         decoder = new_decoder(self.binding, LIMITS | {"max_record_bytes": 8})
-        with self.assertRaises(TaskAlongError) as caught:
+        with self.assertRaises(CodeSenseiError) as caught:
             decoder.feed("stdout", b"x" * 9)
         self.assertEqual(caught.exception.code, "claude_local_record_limit")
 
@@ -247,35 +247,35 @@ class ClaudeLocalProtocolTests(unittest.TestCase):
                     b'{"x":"\xff"}\n', b'{"x":"\\ud800"}\n',
                     b'{"x":' + b'[' * 40 + b'0' + b']' * 40 + b'}\n', b'{PRIVATE_CANARY\n'):
             decoder = new_decoder(self.binding, LIMITS)
-            with self.subTest(raw=hashlib.sha256(raw).hexdigest()), self.assertRaises(TaskAlongError) as caught:
+            with self.subTest(raw=hashlib.sha256(raw).hexdigest()), self.assertRaises(CodeSenseiError) as caught:
                 decoder.feed("stdout", raw)
             self.assertEqual(caught.exception.code, "claude_local_frame_invalid")
             self.assertNotIn("PRIVATE_CANARY", str(caught.exception))
-            with self.assertRaises(TaskAlongError) as later:
+            with self.assertRaises(CodeSenseiError) as later:
                 decoder.finish()
             self.assertIs(later.exception, caught.exception)
 
     def test_stderr_cannot_supply_a_result_and_owner_exit_is_not_ignored(self):
         decoder = new_decoder(self.binding, LIMITS)
         decoder.feed("stderr", self.wire(self.init, self.result))
-        with self.assertRaises(TaskAlongError) as caught:
+        with self.assertRaises(CodeSenseiError) as caught:
             decoder.finish()
         self.assertEqual(caught.exception.code, "claude_local_terminal_missing")
         for exit_code in (1, -15, True, False, "0"):
             decoder = new_decoder(self.binding, LIMITS)
             decoder.feed("stdout", self.wire(self.init, self.result))
-            with self.assertRaises(TaskAlongError) as caught:
+            with self.assertRaises(CodeSenseiError) as caught:
                 decoder.finish(exit_code=exit_code)
             self.assertEqual(caught.exception.code, "claude_local_exit_failed")
 
     def test_closed_decoder_and_invalid_stream_inputs_refuse(self):
         decoder = new_decoder(self.binding, LIMITS)
         decoder.feed("stdout", self.wire(self.init, self.result)); decoder.finish()
-        with self.assertRaises(TaskAlongError) as caught:
+        with self.assertRaises(CodeSenseiError) as caught:
             decoder.feed("stderr", b"late")
         self.assertEqual(caught.exception.code, "claude_local_decoder_closed")
         for stream, chunk in (("result", b"x"), ([], b"x"), ("stdout", "text")):
-            with self.assertRaises(TaskAlongError):
+            with self.assertRaises(CodeSenseiError):
                 new_decoder(self.binding, LIMITS).feed(stream, chunk)
 
 

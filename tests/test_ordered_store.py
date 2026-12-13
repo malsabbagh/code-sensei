@@ -7,12 +7,12 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from taskalong.errors import TaskAlongError
-from taskalong.store import Store
-from taskalong.maintenance import verify_backup, verify_restored
-from taskalong.muse_handoff import MuseConfiguration
-from taskalong.trial import TrialDriverConfig
-from taskalong.validation import schema, schema_names, seal_versioned
+from code_sensei.errors import CodeSenseiError
+from code_sensei.store import Store
+from code_sensei.maintenance import verify_backup, verify_restored
+from code_sensei.muse_handoff import MuseConfiguration
+from code_sensei.trial import TrialDriverConfig
+from code_sensei.validation import schema, schema_names, seal_versioned
 from jsonschema import Draft202012Validator
 from test_antigravity_store import upgrade_through
 from test_contracts import example_spec
@@ -23,9 +23,9 @@ class OrderedStoreTests(unittest.TestCase):
     def test_all_73_inherited_resources_and_new_closed_schemas(self):
         inventory=json.loads((Path(__file__).parent/'fixtures/pre-ordered-resources.json').read_bytes())
         self.assertEqual(len(inventory),73)
-        root=resources.files('taskalong.resources')
+        root=resources.files('code_sensei.resources')
         for name,expected in inventory.items():
-            self.assertEqual(hashlib.sha256(root.joinpath(name.removeprefix('src/taskalong/resources/')).read_bytes()).hexdigest(),expected,name)
+            self.assertEqual(hashlib.sha256(root.joinpath(name.removeprefix('src/code_sensei/resources/')).read_bytes()).hexdigest(),expected,name)
         self.assertEqual(set(schema_names(version='2.7')),{'task-spec','task-run','step-receipt','result-view'})
         for name in schema_names(version='2.7'):
             Draft202012Validator.check_schema(schema(name,version='2.7'))
@@ -65,13 +65,13 @@ class OrderedStoreTests(unittest.TestCase):
                     self.assertEqual(store.spec(trial),task)
                     self.assertEqual(store.document_history('driver_config',config.digest),histories)
                 self.assertEqual(store.document_history('capture_config',muse.digest),(muse,))
-            for version,expected in [(8,'c3c8c18e9eb8b5cbb041bf322ff3ba09fa433c6f04f56a2dea82dcb84bae081e'),(9,'53dceaca13b10eea2414d361fb89c5c911fd2e9082a44d2c6f29b47b2028c3cf')]:
+            for version,expected in [(8,'e547f6c6c050075a92c35214833dfede95bc9a452dd6e4b71d4e6f39fb42c335'),(9,'29426e229d643ca5a13a33492409918250e337e175e29196f6276a3b7230c375')]:
                 fixture=Path(__file__).parent/f'fixtures/legacy_store_v{version}.py'
                 self.assertEqual(hashlib.sha256(fixture.read_bytes()).hexdigest(),expected)
-                spec=importlib.util.spec_from_file_location(f'taskalong._ordered_predecessor_{version}',fixture)
+                spec=importlib.util.spec_from_file_location(f'code_sensei._ordered_predecessor_{version}',fixture)
                 module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
                 before={p.name:p.read_bytes() for p in state.glob('state.sqlite3*')}
-                with self.assertRaises(TaskAlongError) as error:module.Store(state)
+                with self.assertRaises(CodeSenseiError) as error:module.Store(state)
                 self.assertEqual(error.exception.code,'unsupported_store_version')
                 self.assertEqual({p.name:p.read_bytes() for p in state.glob('state.sqlite3*')},before)
             with Store(state) as store:

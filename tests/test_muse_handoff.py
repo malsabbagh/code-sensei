@@ -7,10 +7,10 @@ import unittest
 from unittest.mock import patch
 
 from helpers import ServiceFixture
-from taskalong.api import RunService
-from taskalong.errors import TaskAlongError
-from taskalong.store import Store
-from taskalong.validation import canonical_bytes, digest, seal_versioned
+from code_sensei.api import RunService
+from code_sensei.errors import CodeSenseiError
+from code_sensei.store import Store
+from code_sensei.validation import canonical_bytes, digest, seal_versioned
 from dataclasses import replace
 
 
@@ -90,7 +90,7 @@ class MuseHandoffTests(ServiceFixture, unittest.TestCase):
         self.assertEqual(view["outcome"], "pending")
         self.assertFalse(view["independently_accepted"])
         operations = self.service._store.db.execute("SELECT count(*) FROM operations").fetchone()[0]
-        with self.assertRaises(TaskAlongError) as refused:
+        with self.assertRaises(CodeSenseiError) as refused:
             self.service.verify(run["run_id"], operation_key="verify-during-cancel",
                 expected_revision=pending["revision"])
         self.assertEqual(refused.exception.code, "workspace_not_quiescent")
@@ -115,7 +115,7 @@ class MuseHandoffTests(ServiceFixture, unittest.TestCase):
         for action in (lambda: self.service.result(run["run_id"]),
                 lambda: self.service.reconcile(run["run_id"], operation_key="reconcile-missing-handoff",
                     expected_revision=pending["revision"])):
-            with self.assertRaises(TaskAlongError) as refused:
+            with self.assertRaises(CodeSenseiError) as refused:
                 action()
             self.assertEqual(refused.exception.code, "muse_handoff_missing")
         self.assertEqual(self.service.inspect(run["run_id"])["state"], "cancel_pending")
@@ -135,7 +135,7 @@ class MuseHandoffTests(ServiceFixture, unittest.TestCase):
                     db.execute("UPDATE attempts SET document=? WHERE attempt_id=?",
                         (canonical_bytes(attempt).decode(), attempt_id))
                 operations = self.service._store.db.execute("SELECT count(*) FROM operations").fetchone()[0]
-                with self.assertRaises(TaskAlongError) as refused:
+                with self.assertRaises(CodeSenseiError) as refused:
                     self.service.result(run["run_id"])
                 self.assertEqual(refused.exception.code, "muse_capture_invalid")
                 self.assertEqual(self.service._store.db.execute("SELECT count(*) FROM operations").fetchone()[0], operations)
@@ -151,7 +151,7 @@ class MuseHandoffTests(ServiceFixture, unittest.TestCase):
         for action in (lambda: self.service.result(run["run_id"]),
                 lambda: self.service.reconcile(run["run_id"], operation_key="reconcile-tampered-handoff",
                     expected_revision=pending["revision"])):
-            with self.assertRaises(TaskAlongError):
+            with self.assertRaises(CodeSenseiError):
                 action()
         self.assertEqual(self.service.inspect(run["run_id"])["state"], "cancel_pending")
 
@@ -164,7 +164,7 @@ class MuseHandoffTests(ServiceFixture, unittest.TestCase):
         pending = self.service.cancel(run["run_id"], operation_key="cancel-pending-effect",
             expected_revision=current["revision"])
         self.assertEqual(self.service.result(run["run_id"])["outcome"], "pending")
-        with self.assertRaises(TaskAlongError) as refused:
+        with self.assertRaises(CodeSenseiError) as refused:
             self.service.reconcile(run["run_id"], operation_key="reconcile-pending-effect",
                 expected_revision=pending["revision"])
         self.assertEqual(refused.exception.code, "effect_unreconciled")
@@ -175,7 +175,7 @@ class MuseHandoffTests(ServiceFixture, unittest.TestCase):
 
     def test_accepted_retirement_preserves_history_but_refuses_current_lease_operations(self):
         import shutil
-        from taskalong.muse_handoff import configuration
+        from code_sensei.muse_handoff import configuration
         from test_cancel_resume import CancelResumeTests
         reviewer = shutil.which("review-sensei") or str(Path(sys.executable).parent / "review-sensei")
         if not Path(reviewer).is_file():
@@ -202,7 +202,7 @@ class MuseHandoffTests(ServiceFixture, unittest.TestCase):
                     expected_revision=retired["revision"]), "invalid_run_state"),
                 (lambda: self.service.verify(accepted["run_id"], operation_key="retired-verify",
                     expected_revision=retired["revision"]), "lease_retired")):
-            with self.assertRaises(TaskAlongError) as refused:
+            with self.assertRaises(CodeSenseiError) as refused:
                 action()
             self.assertEqual(refused.exception.code, code)
         self.assertEqual(self.service.inspect(accepted["run_id"]), retired)
@@ -248,9 +248,9 @@ class MuseHandoffTests(ServiceFixture, unittest.TestCase):
         ref = attempt["muse_capture"]["refs"]["stdout.bin"]
         path = self.state / "blobs" / ref["sha256"]
         path.write_bytes(b"tampered")
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             self.service.result(run["run_id"])
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             self.service.verify(run["run_id"], operation_key="verify-tampered", expected_revision=run["revision"])
         self.assertEqual(len((self.root / "muse-invocations.jsonl").read_text().splitlines()), 1)
 
@@ -263,13 +263,13 @@ class MuseHandoffTests(ServiceFixture, unittest.TestCase):
         attempt["execution_handoff"] = self.service._store.put_blob(canonical_bytes(forged))
         with self.service._store.transaction() as db:
             db.execute("UPDATE attempts SET document=? WHERE attempt_id=?", (canonical_bytes(attempt).decode(), attempt["attempt_id"]))
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             self.service.result(run["run_id"])
         self.assertIsNone(self.service.inspect(run["run_id"])["acceptance_id"])
 
     def foreground(self, fault):
         """Inject a supervisor boundary fault after public start, with real capture."""
-        from taskalong import workflow, muse_handoff
+        from code_sensei import workflow, muse_handoff
         run, _ = self.submit(self.task)
         with patch.object(self.service._workflow, "_launch_supervisor", lambda *_: None):
             self.start(run)
@@ -279,10 +279,10 @@ class MuseHandoffTests(ServiceFixture, unittest.TestCase):
         return self.service.inspect(run["run_id"])
 
     def test_expired_authority_prevents_handoff_after_capture(self):
-        from taskalong import muse_handoff
+        from code_sensei import muse_handoff
         create = muse_handoff.create_handoff
         def stale(*args):
-            with patch("taskalong.store.now", return_value="2099-01-01T00:00:00Z"):
+            with patch("code_sensei.store.now", return_value="2099-01-01T00:00:00Z"):
                 return create(*args)
         run = self.foreground(stale)
         attempt = self.service._store.detail("attempts", run["attempts"][-1]["attempt_id"])
@@ -291,7 +291,7 @@ class MuseHandoffTests(ServiceFixture, unittest.TestCase):
         self.assertNotEqual(run["state"], "accepted")
 
     def test_stale_lease_proof_prevents_handoff_after_capture(self):
-        from taskalong import muse_handoff
+        from code_sensei import muse_handoff
         create = muse_handoff.create_handoff
         def stale(store, *args):
             require = store.require_fence
@@ -305,8 +305,8 @@ class MuseHandoffTests(ServiceFixture, unittest.TestCase):
         self.assertEqual(run["evidence_ids"], [])
 
     def test_missing_capture_file_prevents_handoff_and_independent_checks(self):
-        from taskalong.executors.muse_fixture import MuseFixtureDriver
-        from taskalong.workflow import drive_run
+        from code_sensei.executors.muse_fixture import MuseFixtureDriver
+        from code_sensei.workflow import drive_run
         run, _ = self.submit(self.task)
         with patch.object(self.service._workflow, "_launch_supervisor", lambda *_: None):
             self.start(run)
@@ -325,8 +325,8 @@ class MuseHandoffTests(ServiceFixture, unittest.TestCase):
         self.assertIsNone(stopped["acceptance_id"])
 
     def test_workspace_change_between_handoff_observation_and_finish_refuses_transition(self):
-        from taskalong import muse_handoff
-        from taskalong.workflow import drive_run
+        from code_sensei import muse_handoff
+        from code_sensei.workflow import drive_run
         run, _ = self.submit(self.task)
         with patch.object(self.service._workflow, "_launch_supervisor", lambda *_: None):
             self.start(run)
@@ -345,14 +345,14 @@ class MuseHandoffTests(ServiceFixture, unittest.TestCase):
         self.assertIsNone(stopped["candidate"])
 
     def test_cancel_between_handoff_creation_and_finish_cannot_commit_completion(self):
-        from taskalong import muse_handoff
+        from code_sensei import muse_handoff
         create = muse_handoff.create_handoff
         def cancelled_after_creation(store, run_id, *args):
             handoff = create(store, run_id, *args)
             current = self.service.inspect(run_id)
             self.service.cancel(run_id, operation_key="cancel-before-finish",
                 expected_revision=current["revision"])
-            with self.assertRaises(TaskAlongError):
+            with self.assertRaises(CodeSenseiError):
                 create(store, run_id, *args)
             return handoff
         stopped = self.foreground(cancelled_after_creation)
@@ -370,8 +370,8 @@ class MuseHandoffTests(ServiceFixture, unittest.TestCase):
         self.assertEqual(len((self.root / "muse-invocations.jsonl").read_text().splitlines()), 1)
 
     def test_unknown_termination_retains_quarantine_and_never_manufactures_handoff(self):
-        from taskalong.executors.muse_fixture import MuseFixtureDriver
-        from taskalong.workflow import drive_run
+        from code_sensei.executors.muse_fixture import MuseFixtureDriver
+        from code_sensei.workflow import drive_run
         run, _ = self.submit(self.task)
         with patch.object(self.service._workflow, "_launch_supervisor", lambda *_: None):
             self.start(run)
@@ -398,7 +398,7 @@ class MuseHandoffTests(ServiceFixture, unittest.TestCase):
         pending = self.service.cancel(run["run_id"], operation_key="cancel-unknown",
             expected_revision=stopped["revision"])
         # Root disappearance is not complete descendant-cessation proof.
-        with patch("taskalong.process.receipt_is_alive", return_value=False):
+        with patch("code_sensei.process.receipt_is_alive", return_value=False):
             reconciled = self.service.reconcile(run["run_id"], operation_key="reconcile-unknown-cancel",
                 expected_revision=pending["revision"])
         self.assertEqual(reconciled["state"], "blocked")
@@ -410,8 +410,8 @@ class MuseHandoffTests(ServiceFixture, unittest.TestCase):
         # ceased, as asserted above; teardown does not reconcile the quarantine.
 
     def test_failed_handoff_validation_preserves_uncertain_cessation_outcome(self):
-        from taskalong.executors.muse_fixture import MuseFixtureDriver
-        from taskalong.workflow import drive_run
+        from code_sensei.executors.muse_fixture import MuseFixtureDriver
+        from code_sensei.workflow import drive_run
         run, _ = self.submit(self.task)
         with patch.object(self.service._workflow, "_launch_supervisor", lambda *_: None):
             self.start(run)
@@ -440,8 +440,8 @@ class MuseHandoffTests(ServiceFixture, unittest.TestCase):
         # The real fixture stopped; only the returned observation was faulted.
 
     def test_incomplete_capture_persistence_cannot_manufacture_handoff(self):
-        from taskalong.executors.muse_fixture import MuseFixtureDriver
-        from taskalong.workflow import drive_run
+        from code_sensei.executors.muse_fixture import MuseFixtureDriver
+        from code_sensei.workflow import drive_run
         run, _ = self.submit(self.task)
         with patch.object(self.service._workflow, "_launch_supervisor", lambda *_: None):
             self.start(run)

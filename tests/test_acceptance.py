@@ -3,8 +3,8 @@ import copy
 import unittest
 import uuid
 
-from taskalong.evidence import acceptance_reasons, canonical_subject
-from taskalong.validation import digest
+from code_sensei.evidence import acceptance_reasons, canonical_subject
+from code_sensei.validation import digest
 
 
 def identity():
@@ -35,7 +35,7 @@ class AcceptanceTests(unittest.TestCase):
         review=self.records[2]
         review["producer"].update(tool="review-sensei",version="0.8.8")
         review["inputs"]["review_config_digest"]="7"*64
-        review["extensions"]["taskalong:review"]={"invocation_id":review["producer"]["invocation_id"],
+        review["extensions"]["code-sensei:review"]={"invocation_id":review["producer"]["invocation_id"],
               "executable_sha256":review["producer"]["executable_sha256"],"version":"0.8.8","provider":"fixture",
               "config_digest":"7"*64,"subject":self.subject,"qualification":"synthetic",
               "assurance":"full-reviewed-diff-v1","producer_role":"verifier","result":"passed"}
@@ -45,7 +45,7 @@ class AcceptanceTests(unittest.TestCase):
         return {"kind":"evidence","schema_version":"1.0","extensions":{},"evidence_id":identity(),
                 "run_id":self.run_id,"task_revision":1,"spec_digest":"5"*64,"attempt_id":self.attempt,
                 "packet_digest":self.packet,"lease_generation":1,"producer":{"role":"verifier",
-                "invocation_id":invocation,"tool":"taskalong","version":"0.1.0a1","executable_sha256":"9"*64},
+                "invocation_id":invocation,"tool":"code-sensei","version":"0.1.0a1","executable_sha256":"9"*64},
                 "type":kind,"criterion_ids":[],"subject":self.subject,"inputs":{"check_digest":None,
                 "review_config_digest":None,"runtime_profile_digest":"6"*64},"result":"passed",
                 "started_at":"2026-10-22T00:00:00Z","finished_at":"2026-10-22T00:00:01Z","duration_ms":1000,
@@ -96,14 +96,14 @@ class AcceptanceTests(unittest.TestCase):
         review["producer"]["version"]="0.9.0"
         self.assertIn("review_receipt_mismatch",self.codes())
         review["producer"]["version"]="0.8.8"
-        review["extensions"]["taskalong:review"]["invocation_id"]=identity()
+        review["extensions"]["code-sensei:review"]["invocation_id"]=identity()
         self.assertIn("review_receipt_mismatch",self.codes())
 
     def test_production_rejects_fixture_evidence(self):
         self.run["qualification"]=self.spec["qualification"]="production"
         for record in self.records:
             record["qualification"]="production"
-        self.records[2]["extensions"]["taskalong:review"]["qualification"]="production"
+        self.records[2]["extensions"]["code-sensei:review"]["qualification"]="production"
         self.assertIn("fixture_in_production",self.codes())
 
     def test_scope_missing_unquiescent_and_pending_effects_block(self):

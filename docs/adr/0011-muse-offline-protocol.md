@@ -3,7 +3,7 @@
 Status: proposed; offline argument projection and private raw capture only.
 Semantic event decoding remains unsupported. No live driver is registered.
 
-The integration goal is one TaskAlong task interface across the named coding
+The integration goal is one Code Sensei task interface across the named coding
 CLIs. RunService, Workflow and the existing closed executor registry continue to
 own authority, attempts, effects, workspace fences, cancellation and acceptance.
 A separate generic command runner would duplicate those responsibilities and

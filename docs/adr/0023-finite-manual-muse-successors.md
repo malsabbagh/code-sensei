@@ -32,7 +32,7 @@ Alternative: changing the task nonce or creating a fresh state would abandon the
 old claim and liability. Alternative: trusting only SQLite permits an older backup
 to reopen a slot. Instead, append exclusive reservation indexes in the same store
 and retain a separate private control directory beside the original output, named
-`.taskalong-muse-successors-<root-run-id>`. Its immutable enrollment and at most two slot
+`.code-sensei-muse-successors-<root-run-id>`. Its immutable enrollment and at most two slot
 files bind the original root, original state scope and exact successor descriptors.
 Original run/bundle/native journal bytes are never modified by the successor.
 

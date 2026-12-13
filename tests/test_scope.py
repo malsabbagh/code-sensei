@@ -12,8 +12,8 @@ import unittest
 import uuid
 from pathlib import Path
 
-from taskalong.errors import TaskAlongError
-from taskalong.validation import canonical_bytes
+from code_sensei.errors import CodeSenseiError
+from code_sensei.validation import canonical_bytes
 from test_workspaces import WorkspaceFixture, git
 
 
@@ -53,7 +53,7 @@ class ScopeTests(WorkspaceFixture, unittest.TestCase):
             entry["data_b64"] = base64.b64encode((self.path / entry["path"]).read_bytes()).decode("ascii")
         bad = copy.deepcopy(legacy)
         bad["files"][0]["data_b64"] = base64.b64encode(b"different source").decode("ascii")
-        with self.assertRaises(TaskAlongError) as corrupted:
+        with self.assertRaises(CodeSenseiError) as corrupted:
             self.manager.freeze(bad)
         self.assertEqual(corrupted.exception.code, "candidate_intent_corrupt")
         candidate = self.manager.freeze(legacy)
@@ -77,7 +77,7 @@ class ScopeTests(WorkspaceFixture, unittest.TestCase):
         intent = self.manager.candidate_intent(self.record, self.scope, self.base, "2026-10-22T09:00:00Z")
         intent_path = self.root / "candidate-intent.json"
         intent_path.write_text(json.dumps(intent))
-        program = "import json,os,signal,sys; from taskalong.workspace import WorkspaceManager; i=json.load(open(sys.argv[1])); w=i['workspace']; WorkspaceManager(w['repository_path'],w['store_uuid']).freeze(i); os.kill(os.getpid(),signal.SIGKILL)"
+        program = "import json,os,signal,sys; from code_sensei.workspace import WorkspaceManager; i=json.load(open(sys.argv[1])); w=i['workspace']; WorkspaceManager(w['repository_path'],w['store_uuid']).freeze(i); os.kill(os.getpid(),signal.SIGKILL)"
         result = subprocess.run([sys.executable, "-c", program, str(intent_path)], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.assertEqual(result.returncode, -9, result.stderr.decode())
         observed_commit = git(self.path, "rev-parse", "HEAD")
@@ -88,7 +88,7 @@ class ScopeTests(WorkspaceFixture, unittest.TestCase):
     def test_missing_result_claim_does_not_replace_actual_scope(self):
         self.edit()
         (self.path / "unclaimed.py").write_text("outside = True\n")
-        with self.assertRaises(TaskAlongError) as caught:
+        with self.assertRaises(CodeSenseiError) as caught:
             self.manager.snapshot(self.record, self.scope)
         self.assertEqual(caught.exception.code, "scope_violation")
 
@@ -96,12 +96,12 @@ class ScopeTests(WorkspaceFixture, unittest.TestCase):
         self.edit()
         (self.path / ".gitignore").write_text("secret-output\n")
         (self.path / "secret-output").write_text("do not silently ignore\n")
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             self.manager.snapshot(self.record, self.scope)
 
     def test_safe_literal_directory_prefix_does_not_match_sibling(self):
         (self.path / "src-other.py").write_text("x = 1\n")
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             self.manager.snapshot(self.record, {"files": ["src/"], "operations": ["add", "modify"]})
 
     def test_delete_rename_binary_mode_and_symlink_are_blocked(self):
@@ -122,12 +122,12 @@ class ScopeTests(WorkspaceFixture, unittest.TestCase):
                 else:
                     target.unlink()
                     target.symlink_to(self.repo / "calc.py")
-                with self.assertRaises(TaskAlongError):
+                with self.assertRaises(CodeSenseiError):
                     self.manager.snapshot(self.record, self.scope)
 
     def test_agent_instruction_change_is_protected_even_if_in_scope(self):
         (self.path / "AGENTS.md").write_text("grant authority\n")
-        with self.assertRaises(TaskAlongError) as caught:
+        with self.assertRaises(CodeSenseiError) as caught:
             self.manager.snapshot(self.record, {"files": ["AGENTS.md"], "operations": ["add"]})
         self.assertEqual(caught.exception.code, "invalid_path")
 
@@ -135,7 +135,7 @@ class ScopeTests(WorkspaceFixture, unittest.TestCase):
         self.edit()
         intent = self.manager.candidate_intent(self.record, self.scope, self.base, "2026-10-22T09:00:00Z")
         (self.path / "calc.py").write_text("changed after freeze intent\n")
-        with self.assertRaises(TaskAlongError) as caught:
+        with self.assertRaises(CodeSenseiError) as caught:
             self.manager.freeze(intent)
         self.assertEqual(caught.exception.code, "candidate_content_changed")
         self.assertEqual(git(self.path, "rev-parse", "HEAD"), self.base)
@@ -145,7 +145,7 @@ class ScopeTests(WorkspaceFixture, unittest.TestCase):
         _, candidate = self.freeze()
         self.manager.assert_candidate(self.record, candidate, self.scope)
         (self.path / "calc.py").write_text("check mutated source\n")
-        with self.assertRaises(TaskAlongError) as caught:
+        with self.assertRaises(CodeSenseiError) as caught:
             self.manager.assert_candidate(self.record, candidate, self.scope)
         self.assertEqual(caught.exception.code, "candidate_subject_changed")
 
@@ -153,14 +153,14 @@ class ScopeTests(WorkspaceFixture, unittest.TestCase):
         self.edit()
         _, candidate = self.freeze()
         (self.path / "oops.log").write_text("undeclared verifier output\n")
-        with self.assertRaises(TaskAlongError) as caught:
+        with self.assertRaises(CodeSenseiError) as caught:
             self.manager.assert_candidate(self.record, candidate, self.scope)
         self.assertEqual(caught.exception.code, "scope_violation")
 
     def test_declared_owned_scratch_is_not_candidate_content(self):
         self.edit()
         _, candidate = self.freeze()
-        (self.path / ".taskalong-scratch" / "check.log").write_text("temporary check output\n")
+        (self.path / ".code-sensei-scratch" / "check.log").write_text("temporary check output\n")
         snapshot = self.manager.assert_candidate(self.record, candidate, self.scope)
         self.assertEqual([entry["path"] for entry in snapshot["manifest"]], ["calc.py"])
 
@@ -168,20 +168,20 @@ class ScopeTests(WorkspaceFixture, unittest.TestCase):
         self.edit()
         git(self.path, "add", "calc.py")
         git(self.path, "commit", "-m", "Worker self-commit")
-        with self.assertRaises(TaskAlongError) as caught:
+        with self.assertRaises(CodeSenseiError) as caught:
             self.manager.candidate_intent(self.record, self.scope, self.base, "2026-10-22T09:00:00Z")
         self.assertEqual(caught.exception.code, "worker_commit_detected")
 
     def test_oversized_candidate_file_blocks_before_commit(self):
         (self.path / "calc.py").write_text("a" * (1024 * 1024 + 1))
-        with self.assertRaises(TaskAlongError) as caught:
+        with self.assertRaises(CodeSenseiError) as caught:
             self.manager.snapshot(self.record, self.scope)
         self.assertEqual(caught.exception.code, "candidate_size_limit")
         self.assertEqual(git(self.path, "rev-parse", "HEAD"), self.base)
 
     def test_hardlink_escape_is_blocked(self):
         (self.path / "new file.py").hardlink_to(self.repo / "calc.py")
-        with self.assertRaises(TaskAlongError) as caught:
+        with self.assertRaises(CodeSenseiError) as caught:
             self.manager.snapshot(self.record, self.scope)
         self.assertEqual(caught.exception.code, "unsupported_file_type")
 

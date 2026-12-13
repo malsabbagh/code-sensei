@@ -1,9 +1,9 @@
 import argparse,gzip,hashlib,io,json,os,shutil,stat,subprocess,sys,tempfile,zlib
 from pathlib import Path
 import check_dist,release_version
-PY="0.1.0a1";NV="0.1.0-alpha.1";MAX=1048576;LIM=262144;EXP="taskalong 0.1.0a1 (API/schema 1.0)"
-URL="git+https://github.com/malsabbagh/taskalong.git"
-M={"package/package.json":"package.json","package/bin/taskalong.js":"bin/taskalong.js","package/README.md":"README.md","package/LICENSE":"LICENSE"}
+PY="0.1.0a1";NV="0.1.0-alpha.1";MAX=1048576;LIM=262144;EXP="code-sensei 0.1.0a1 (API/schema 1.0)"
+URL="git+https://github.com/malsabbagh/code-sensei.git"
+M={"package/package.json":"package.json","package/bin/code-sensei.js":"bin/code-sensei.js","package/README.md":"README.md","package/LICENSE":"LICENSE"}
 class ReleaseError(ValueError):pass
 E=ReleaseError
 def _read(p,n):
@@ -36,8 +36,8 @@ def _meta(b):
  if not isinstance(m,dict) or any(k in m for k in bad):raise E("bad metadata")
  q=m.get("repository");u=q if isinstance(q,str) else q.get("url") if isinstance(q,dict) else None
  if isinstance(q,dict) and q.get("type","git")!="git":raise E("bad metadata")
- e=m.get("engines");c=m.get("publishConfig");t=m.get("taskalong")
- ok=(m.get("name"),m.get("version"),m.get("license"),m.get("type"),u)==("@taskalong/cli",NV,"MIT","commonjs",URL) and m.get("bin")=={"taskalong":"bin/taskalong.js"} and m.get("files")==["bin/taskalong.js","README.md","LICENSE"] and isinstance(e,dict) and e.get("node")==">=22.14.0" and isinstance(c,dict) and c.get("access")=="public" and isinstance(t,dict) and t.get("pythonVersion")==PY
+ e=m.get("engines");c=m.get("publishConfig");t=m.get("codeSensei")
+ ok=(m.get("name"),m.get("version"),m.get("license"),m.get("type"),u)==("@code-sensei/cli",NV,"MIT","commonjs",URL) and m.get("bin")=={"code-sensei":"bin/code-sensei.js"} and m.get("files")==["bin/code-sensei.js","README.md","LICENSE"] and isinstance(e,dict) and e.get("node")==">=22.14.0" and isinstance(c,dict) and c.get("access")=="public" and isinstance(t,dict) and t.get("pythonVersion")==PY
  if not ok:raise E("bad metadata")
 def _oct(x):
  if x[0]&128:raise E("bad tar")
@@ -98,15 +98,15 @@ def _npm(node,x):
  raise E("npm-cli.js unavailable")
 def npm_consumer(root,archive,python,*,node=None,npm_cli=None):
  a=audit_npm(root,archive);py=_exe(python,"python");nd=_exe(node or "node","node");cli=_npm(nd,npm_cli);arc=str(Path(archive).resolve());co=Path(root).resolve()
- with tempfile.TemporaryDirectory(prefix="taskalong-consumer-") as td:
+ with tempfile.TemporaryDirectory(prefix="code-sensei-consumer-") as td:
   t=Path(td)
   if t.resolve().is_relative_to(co):raise E("temp in checkout")
   pre=t/"prefix";cache=t/"cache";pre.mkdir();cache.mkdir();u=t/"u.npmrc";g=t/"g.npmrc";u.write_text("");g.write_text("")
   env={k:v for k,v in os.environ.items() if not k.upper().startswith("NPM_CONFIG_") and k not in ("NODE_AUTH_TOKEN","NPM_TOKEN")}
-  env.update(NPM_CONFIG_USERCONFIG=str(u),NPM_CONFIG_GLOBALCONFIG=str(g),NPM_CONFIG_CACHE=str(cache),TASKALONG_PYTHON=py)
+  env.update(NPM_CONFIG_USERCONFIG=str(u),NPM_CONFIG_GLOBALCONFIG=str(g),NPM_CONFIG_CACHE=str(cache),CODE_SENSEI_PYTHON=py)
   _run([nd,cli,"install","--prefix",str(pre),"--offline","--ignore-scripts","--no-audit","--no-fund","--no-update-notifier","--no-package-lock","--cache",str(cache),"--userconfig",str(u),"--globalconfig",str(g),arc],t,env)
-  m=next(x for x in a["members"] if x["name"]=="package/bin/taskalong.js");b=pre
-  for x in Path("node_modules/@taskalong/cli/bin/taskalong.js").parts:
+  m=next(x for x in a["members"] if x["name"]=="package/bin/code-sensei.js");b=pre
+  for x in Path("node_modules/@code-sensei/cli/bin/code-sensei.js").parts:
    b/=x
    if b.is_symlink():raise E("installed bin unsafe")
   if not b.resolve().is_relative_to(pre.resolve()):raise E("installed bin unsafe")
@@ -116,7 +116,7 @@ def npm_consumer(root,archive,python,*,node=None,npm_cli=None):
   try:s=o.decode()
   except UnicodeDecodeError as e:raise E("bad version output") from e
   if s.rstrip("\r\n")!=EXP:raise E("bad version output")
- return {"archive_sha256":a["archive_sha256"],"archive_size":a["archive_size"],"consumer":"ok","invocation":"node installed bin/taskalong.js --version","npm_shim_tested":False,"npm_version":NV,"python_version":PY,"version_output":EXP}
+ return {"archive_sha256":a["archive_sha256"],"archive_size":a["archive_size"],"consumer":"ok","invocation":"node installed bin/code-sensei.js --version","npm_shim_tested":False,"npm_version":NV,"python_version":PY,"version_output":EXP}
 def main(argv=None):
  p=argparse.ArgumentParser();s=p.add_subparsers(dest="c",required=True);a=s.add_parser("audit-npm");b=s.add_parser("npm-consumer")
  for q in (a,b):q.add_argument("--root",required=True);q.add_argument("--archive",required=True)

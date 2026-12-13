@@ -6,12 +6,12 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from taskalong import muse_experimental as muse
-from taskalong import process
-from taskalong.errors import TaskAlongError
-from taskalong.experimental_process import FOREGROUND_EXPERIMENT, run_foreground_experiment
-from taskalong.local_provider_capture import PrivateCapture, read_capture
-from taskalong.validation import canonical_bytes, loads
+from code_sensei import muse_experimental as muse
+from code_sensei import process
+from code_sensei.errors import CodeSenseiError
+from code_sensei.experimental_process import FOREGROUND_EXPERIMENT, run_foreground_experiment
+from code_sensei.local_provider_capture import PrivateCapture, read_capture
+from code_sensei.validation import canonical_bytes, loads
 from test_muse_native_lifecycle import SESSION, SECOND, row, raw, start_rows
 
 
@@ -28,7 +28,7 @@ class NativeGuardSelectionTests(unittest.TestCase):
         config = {"format": "local-muse-provider/6", "max_protocol_records": 131072}
         with patch.object(process.subprocess, "Popen") as spawn:
             for policy in (None, False, "unbound-policy"):
-                with self.subTest(policy=policy), self.assertRaises(TaskAlongError) as error:
+                with self.subTest(policy=policy), self.assertRaises(CodeSenseiError) as error:
                     muse._native_guard({"format": "manual-muse-successor/4", "native_lifecycle_policy": policy}, config, SESSION)
                 self.assertEqual(error.exception.code, "provider_successor_invalid")
                 self.assertEqual(error.exception.effect_outcome, "not_sent")

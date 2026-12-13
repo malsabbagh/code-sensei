@@ -30,7 +30,7 @@ DIST_JOBS = (
 
 def _run(run_id, attempt, workflow, names, start):
     return {
-        'id': run_id, 'attempt': attempt, 'repository': 'malsabbagh/taskalong',
+        'id': run_id, 'attempt': attempt, 'repository': 'malsabbagh/code-sensei',
         'workflow': workflow, 'event': 'push', 'ref': 'refs/heads/main',
         'head_sha': SHA, 'status': 'completed', 'conclusion': 'success',
         'jobs': [{'id': start + i, 'name': name, 'run_id': run_id,
@@ -48,13 +48,13 @@ def _artifact(filename, size, run_id, attempt, artifact_id):
 def _kwargs():
     return {
         'version': '0.1.0a1',
-        'source': {'repository': 'malsabbagh/taskalong', 'sha': SHA, 'tree': TREE},
+        'source': {'repository': 'malsabbagh/code-sensei', 'sha': SHA, 'tree': TREE},
         'core': _run(101, 2, '.github/workflows/ci.yml', CORE_JOBS, 1000),
         'distribution': _run(202, 3, '.github/workflows/npm-consumer.yml', DIST_JOBS, 2000),
         'artifacts': [
-            _artifact('taskalong-cli-0.1.0-alpha.1.tgz', 10, 303, 1, 900),
-            _artifact('taskalong-0.1.0a1.tar.gz', 20, 101, 2, 500),
-            _artifact('taskalong-0.1.0a1-py3-none-any.whl', 30, 101, 2, 500),
+            _artifact('code-sensei-cli-0.1.0-alpha.1.tgz', 10, 303, 1, 900),
+            _artifact('code_sensei-0.1.0a1.tar.gz', 20, 101, 2, 500),
+            _artifact('code_sensei-0.1.0a1-py3-none-any.whl', 30, 101, 2, 500),
         ],
     }
 
@@ -68,7 +68,7 @@ class ReleaseManifestTests(unittest.TestCase):
 
     def test_valid_candidate_has_no_authority(self):
         result = plan_candidate(**_kwargs())
-        self.assertEqual(result['format'], 'taskalong-release-manifest/1')
+        self.assertEqual(result['format'], 'code-sensei-release-manifest/1')
         self.assertEqual(result['versions'], {'python': '0.1.0a1', 'npm': '0.1.0-alpha.1', 'tag': 'v0.1.0a1'})
         self.assertEqual(result['evidence_provenance'], 'unverified_input_declarations')
         self.assertIs(result['publication_allowed'], False)
@@ -128,11 +128,11 @@ class ReleaseManifestTests(unittest.TestCase):
             lambda d: d.__setitem__('version', '0.1.0'),
             lambda d: d.__setitem__('version', 'v0.1.0a1'),
             lambda d: d.__setitem__('version', 1),
-            lambda d: d['source'].__setitem__('repository', 'other/taskalong'),
+            lambda d: d['source'].__setitem__('repository', 'other/code-sensei'),
             lambda d: d['source'].__setitem__('sha', 'A' * 40),
             lambda d: d['source'].__setitem__('sha', 'a' * 39),
             lambda d: d['source'].__setitem__('tree', 'g' * 40),
-            lambda d: d['core'].__setitem__('repository', 'other/taskalong'),
+            lambda d: d['core'].__setitem__('repository', 'other/code-sensei'),
             lambda d: d['distribution'].__setitem__('repository', 'malsabbagh/other'),
             lambda d: d['core'].__setitem__('workflow', '.github/workflows/npm-consumer.yml'),
             lambda d: d['distribution'].__setitem__('workflow', '.github/workflows/ci.yml'),
@@ -185,8 +185,8 @@ class ReleaseManifestTests(unittest.TestCase):
             lambda d: d['artifacts'].pop(),
             lambda d: d['artifacts'].append(copy.deepcopy(d['artifacts'][0])),
             lambda d: d['artifacts'][1].__setitem__('filename', d['artifacts'][0]['filename']),
-            lambda d: d['artifacts'][0].__setitem__('filename', '../taskalong-cli-0.1.0-alpha.1.tgz'),
-            lambda d: d['artifacts'][0].__setitem__('filename', 'dist/taskalong-cli-0.1.0-alpha.1.tgz'),
+            lambda d: d['artifacts'][0].__setitem__('filename', '../code-sensei-cli-0.1.0-alpha.1.tgz'),
+            lambda d: d['artifacts'][0].__setitem__('filename', 'dist/code-sensei-cli-0.1.0-alpha.1.tgz'),
             lambda d: d['artifacts'][0].__setitem__('filename', 'foreign.tgz'),
             lambda d: d['artifacts'][0].__setitem__('sha256', 'C' * 64),
             lambda d: d['artifacts'][0].__setitem__('sha256', 'c' * 63),

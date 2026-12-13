@@ -6,11 +6,11 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from taskalong import muse_experimental as muse, muse_malformed_successor as malformed
-from taskalong import muse_response_schema as schema, muse_successor as successor
-from taskalong import supervised_pilot as pilot
-from taskalong.errors import TaskAlongError
-from taskalong.validation import digest
+from code_sensei import muse_experimental as muse, muse_malformed_successor as malformed
+from code_sensei import muse_response_schema as schema, muse_successor as successor
+from code_sensei import supervised_pilot as pilot
+from code_sensei.errors import CodeSenseiError
+from code_sensei.validation import digest
 import test_muse_interrupted_recovery as interrupted_fixtures
 import test_muse_malformed_successor as malformed_fixtures
 
@@ -83,7 +83,7 @@ class SchemaCompatibilityTests(unittest.TestCase):
                      {"capture_profile": "megabyte-proposal", "max_protocol_records": True},
                      {"capture_profile": "megabyte-proposal", "max_output_bytes": True}]
             for changes in cases:
-                with self.subTest(changes=changes), self.assertRaises(TaskAlongError) as caught:
+                with self.subTest(changes=changes), self.assertRaises(CodeSenseiError) as caught:
                     muse.configure(None, {**base, **changes})
                 self.assertEqual(caught.exception.code, "provider_config_invalid")
 
@@ -99,8 +99,8 @@ class SchemaCompatibilityTests(unittest.TestCase):
         def denied(config, root, *, connectivity=False):
             self.assertTrue(connectivity)
             self.assertEqual(fixture.store.setting(key), derived)
-            raise TaskAlongError("preflight_denied", "synthetic")
-        with patch.object(muse, "_preflight", side_effect=denied), patch.object(muse, "run_foreground_experiment", side_effect=AssertionError("no process")), self.assertRaises(TaskAlongError):
+            raise CodeSenseiError("preflight_denied", "synthetic")
+        with patch.object(muse, "_preflight", side_effect=denied), patch.object(muse, "run_foreground_experiment", side_effect=AssertionError("no process")), self.assertRaises(CodeSenseiError):
             fixture.execute(proof)
         self.assertEqual(fixture.store.setting(key), derived)
         self.assertEqual(fixture.store.setting("provider:muse"), fixture.config)
@@ -116,7 +116,7 @@ class SchemaCompatibilityTests(unittest.TestCase):
         proof = fixture.plan()
         fixture.configure(response_contract=schema.CONTRACT)
         self.assertEqual(muse._configuration(fixture.service._store)["format"], schema.FORMAT)
-        with patch.object(muse, "_preflight") as preflight, patch.object(muse, "run_foreground_experiment") as owner, self.assertRaises(TaskAlongError):
+        with patch.object(muse, "_preflight") as preflight, patch.object(muse, "run_foreground_experiment") as owner, self.assertRaises(CodeSenseiError):
             fixture.execute(proof)
         preflight.assert_not_called(); owner.assert_not_called()
         self.assertIsNone(fixture.service._store.setting("provider-successor:muse:" + fixture.original["run_id"]))

@@ -2,9 +2,9 @@
 import unittest
 from unittest.mock import patch
 
-from taskalong.bindings import ProviderProfile
-from taskalong.errors import TaskAlongError
-from taskalong.validation import canonical_bytes, digest, loads, seal_versioned
+from code_sensei.bindings import ProviderProfile
+from code_sensei.errors import CodeSenseiError
+from code_sensei.validation import canonical_bytes, digest, loads, seal_versioned
 from test_claude_driver import ClaudeBindingFixture
 from test_executor_contract import DurableDriverContract
 from test_ollama_profiles import route_observation
@@ -15,8 +15,8 @@ class OllamaBindingFixture(ClaudeBindingFixture):
 
     def setUp(self):
         super().setUp()
-        from taskalong.api import RunService
-        from taskalong.store import Store
+        from code_sensei.api import RunService
+        from code_sensei.store import Store
         self.service.close()
         with Store.maintenance(self.state) as store:
             store.upgrade(operation_key="m6", backup_dir=self.root/"backup5", restore_dir=self.root/"restore5", target_version=5)
@@ -91,7 +91,7 @@ class OllamaAdmissionTests(OllamaBindingFixture, unittest.TestCase):
     def test_external_server_cancellation_requirement_is_outside_the_projection(self):
         self.binding["required_capabilities"] = ["remote_cancellation", "start"]
         self.refresh_binding()
-        with self.assertRaises(TaskAlongError) as failure:
+        with self.assertRaises(CodeSenseiError) as failure:
             self.service.configure_execution(**self.configuration)
         self.assertEqual(failure.exception.code, "remote_cancellation_unsupported")
         self.assertEqual(self.invocations(), [])
@@ -104,7 +104,7 @@ class OllamaAdmissionTests(OllamaBindingFixture, unittest.TestCase):
         view = self.service.capabilities(run["run_id"])
         self.assertTrue(view["requirements_satisfied"])
         self.assertFalse(view["production_dispatch_allowed"])
-        from taskalong.admission import resolve
+        from code_sensei.admission import resolve
         snapshot, _, _ = resolve(self.service._store, self.task)
         self.assertEqual(snapshot["decision"]["mode"], "start")
         self.assertEqual(snapshot["provider_lookup_decision"]["mode"], "provider_lookup")
@@ -131,7 +131,7 @@ class OllamaLifecycleContract:
     def test_missing_lookup_evidence_can_be_registered_but_cannot_admit_or_dispatch(self):
         self.configuration["receipts"] = [self.receipt]
         self.service.configure_execution(**self.configuration)
-        with self.assertRaises(TaskAlongError) as failure:
+        with self.assertRaises(CodeSenseiError) as failure:
             self.service.submit(self.task, operation_key="without-lookup")
         self.assertEqual(failure.exception.code, "provider_route_evidence_unqualified")
         self.assertEqual(self.service._store.db.execute("SELECT count(*) FROM runs").fetchone()[0], 0)
@@ -140,7 +140,7 @@ class OllamaLifecycleContract:
     def expire_at_dispatch(self, selected_mode):
         from datetime import datetime, timedelta, timezone
         from test_qualification import policy_for
-        from taskalong.workflow import drive_run
+        from code_sensei.workflow import drive_run
         current = datetime.now(timezone.utc)
         expiry = (current+timedelta(hours=1)).isoformat(timespec="seconds").replace("+00:00", "Z")
         later = (current+timedelta(hours=2)).isoformat(timespec="seconds").replace("+00:00", "Z")
@@ -153,7 +153,7 @@ class OllamaLifecycleContract:
         run = self.configured_task()
         with patch.object(self.service._workflow, "_launch_supervisor"):
             prepared = self.start(run)
-        with patch("taskalong.admission.now", return_value=later):
+        with patch("code_sensei.admission.now", return_value=later):
             drive_run(self.state, run["run_id"], prepared["active_attempt_id"])
         attempt = self.service._store.detail("attempts", prepared["active_attempt_id"])
         self.assertEqual(attempt["error"], "qualification_unsatisfied" if selected_mode == "start" else "provider_route_evidence_unqualified")
@@ -197,7 +197,7 @@ class OllamaLifecycleContract:
         rendered = canonical_bytes({"invocations": self.invocations(), "result": self.service.result(run["run_id"]),
                                     "events": self.service.events(run["run_id"])})
         self.assertNotIn(b"synthetic-inherited-value", rendered)
-        self.assertNotIn(b"taskalong-fixture-ollama-cloud-1", rendered)
+        self.assertNotIn(b"code-sensei-fixture-ollama-cloud-1", rendered)
         self.assertIsNone(stopped["budget_consumed"]["cost_usd"])
 
     def test_lookup_revocation_before_start_refuses_without_reservation_or_fallback(self):
@@ -208,14 +208,14 @@ class OllamaLifecycleContract:
         caps = self.service.capabilities(run["run_id"])
         self.assertFalse(caps["requirements_satisfied"])
         self.assertEqual(caps["reason_codes"], ["provider_route_evidence_unqualified"])
-        with self.assertRaises(TaskAlongError) as failure:
+        with self.assertRaises(CodeSenseiError) as failure:
             self.start(run)
         self.assertEqual(failure.exception.code, "provider_route_evidence_unqualified")
         self.assert_no_attempt(run)
 
     def test_lookup_revocation_at_owned_gate_never_executes_target(self):
-        from taskalong.executors.claude_code import ClaudeCode
-        from taskalong.workflow import drive_run
+        from code_sensei.executors.claude_code import ClaudeCode
+        from code_sensei.workflow import drive_run
         run = self.configured_task()
         with patch.object(self.service._workflow, "_launch_supervisor"):
             prepared = self.start(run)

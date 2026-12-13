@@ -11,11 +11,11 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from taskalong.api import RunService
-from taskalong import muse_experimental as muse
-from taskalong import supervised_pilot as pilot
-from taskalong.errors import TaskAlongError
-from taskalong.validation import canonical_bytes, validate, digest, loads
+from code_sensei.api import RunService
+from code_sensei import muse_experimental as muse
+from code_sensei import supervised_pilot as pilot
+from code_sensei.errors import CodeSenseiError
+from code_sensei.validation import canonical_bytes, validate, digest, loads
 
 
 def request(model='muse-wonder-full-1.0'):
@@ -116,7 +116,7 @@ class ExperimentalMuseTests(unittest.TestCase):
         self.assertEqual(sealed['digest'], digest(sealed))
         self.assertEqual(muse._checked_configuration(sealed), sealed)
         self.assertEqual(muse._budget(sealed, b'prompt')['response_fit_guaranteed'], False)
-        with self.assertRaises(TaskAlongError) as caught:
+        with self.assertRaises(CodeSenseiError) as caught:
             muse._budget(sealed, b'x' * 1048577)
         self.assertEqual(caught.exception.code, 'provider_prompt_too_large')
         for seconds in (1, 360, 720, 1440):
@@ -126,16 +126,16 @@ class ExperimentalMuseTests(unittest.TestCase):
         for field, value in (('attempt_seconds', True), ('attempt_seconds', 1441), ('attempt_seconds', 0),
                 ('max_proposal_bytes', True), ('max_proposal_bytes', 1023), ('max_proposal_bytes', 1048577),
                 ('max_output_bytes', 4194304), ('max_protocol_records', 8192), ('max_protocol_records', True)):
-            with self.subTest(field=field, value=value), self.assertRaises(TaskAlongError):
+            with self.subTest(field=field, value=value), self.assertRaises(CodeSenseiError):
                 self.configure(capture_profile='megabyte-proposal', **{field: value})
             altered = sealed | {field: value}
             altered['digest'] = digest(altered)
-            with self.assertRaises(TaskAlongError):
+            with self.assertRaises(CodeSenseiError):
                 muse._checked_configuration(altered)
         for old_format in ('local-muse-provider/3', 'local-muse-provider/4', 'local-muse-provider/5'):
             altered = sealed | {'format': old_format}
             altered['digest'] = digest(altered)
-            with self.assertRaises(TaskAlongError):
+            with self.assertRaises(CodeSenseiError):
                 muse._checked_configuration(altered)
 
     def test_megabyte_canonical_exact_bound_and_escaped_transport_are_independent(self):
@@ -147,10 +147,10 @@ class ExperimentalMuseTests(unittest.TestCase):
             self.assertEqual(muse._decode(raw, 'session', max_proposal_bytes=1048576, max_records=131072, megabyte=True)[0], response)
         self.assertEqual(len(canonical_bytes(response)), 1048576)
         response['changes']['greeting.txt'] += 'x'
-        with self.assertRaises(TaskAlongError) as caught:
+        with self.assertRaises(CodeSenseiError) as caught:
             muse._decode(large_native_output('session', response), 'session', max_proposal_bytes=1048576, max_records=131072, megabyte=True)
         self.assertEqual(caught.exception.code, 'provider_proposal_too_large')
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             canonical_bytes(response)  # Global authority JSON ceiling is unchanged.
 
     def test_megabyte_wire_byte_and_record_boundaries(self):
@@ -175,7 +175,7 @@ class ExperimentalMuseTests(unittest.TestCase):
                 yield b''
         self.assertEqual(len(first) + sum(sizes) + len(terminal), 67108864)
         self.assertEqual(muse._decode(records(), 'session', max_proposal_bytes=1048576, max_records=131072, megabyte=True)[0], response)
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             muse._decode(records(extra=True), 'session', max_proposal_bytes=1048576, max_records=131072, megabyte=True)
         # Per-frame count excludes its terminating LF, independently of aggregate.
         for extra in (0, 1):
@@ -183,14 +183,14 @@ class ExperimentalMuseTests(unittest.TestCase):
             terminal_size = len(raw.splitlines()[-1])
             raw = large_native_output('session', response, padding=16777216 - terminal_size + extra)
             if extra:
-                with self.assertRaises(TaskAlongError):
+                with self.assertRaises(CodeSenseiError):
                     muse._decode(raw, 'session', max_proposal_bytes=1048576, max_records=131072, megabyte=True)
             else:
                 self.assertEqual(muse._decode(raw, 'session', max_proposal_bytes=1048576, max_records=131072, megabyte=True)[0], response)
         for count in (131072, 131073):
             records = (line[:-1] for line in large_native_records('session', response, count=count))
             if count == 131073:
-                with self.assertRaises(TaskAlongError):
+                with self.assertRaises(CodeSenseiError):
                     muse._decode(records, 'session', max_proposal_bytes=1048576, max_records=131072, megabyte=True)
             else:
                 self.assertEqual(muse._decode(records, 'session', max_proposal_bytes=1048576, max_records=131072, megabyte=True)[0], response)
@@ -205,7 +205,7 @@ class ExperimentalMuseTests(unittest.TestCase):
             large_native_output('session', '{"x":1,"x":2}'), large_native_output('session', '{"x":1.0}'),
             large_native_output('session', '[]'), large_native_output('session', '{"x":"\\ud800"}'))
         for value in invalid:
-            with self.subTest(prefix=value[:20]), self.assertRaises(TaskAlongError) as caught:
+            with self.subTest(prefix=value[:20]), self.assertRaises(CodeSenseiError) as caught:
                 muse._decode(value, 'session', max_proposal_bytes=1048576, max_records=131072, megabyte=True)
             self.assertEqual(caught.exception.code, 'provider_response_unrecognized')
 
@@ -215,7 +215,7 @@ class ExperimentalMuseTests(unittest.TestCase):
         text += ' ' * (4194304 - len(text.encode()))
         raw = large_native_output('session', text)
         self.assertEqual(muse._decode(raw, 'session', max_proposal_bytes=1048576, max_records=131072, megabyte=True)[0], response)
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             muse._decode(large_native_output('session', text + ' '), 'session', max_proposal_bytes=1048576, max_records=131072, megabyte=True)
 
     def test_megabyte_cumulative_prefix_framing_has_no_four_mib_fit_assumption(self):
@@ -247,8 +247,8 @@ class ExperimentalMuseTests(unittest.TestCase):
         def records():
             for line in large_native_records('session', response):
                 yield line[:-1]
-            raise TaskAlongError('private_capture_invalid', 'Synthetic final hash mismatch.')
-        with self.assertRaises(TaskAlongError) as caught:
+            raise CodeSenseiError('private_capture_invalid', 'Synthetic final hash mismatch.')
+        with self.assertRaises(CodeSenseiError) as caught:
             muse._decode(records(), 'session', max_proposal_bytes=1048576, max_records=131072, megabyte=True)
         self.assertEqual(caught.exception.code, 'provider_response_unrecognized')
 
@@ -273,14 +273,14 @@ class ExperimentalMuseTests(unittest.TestCase):
                                'payload': terminal['payload'] | {'terminal': 'failed'}}]
         for trailing in invalid:
             raw = b''.join(original) + json.dumps(trailing, separators=(',', ':')).encode() + b'\n'
-            with self.assertRaises(TaskAlongError):
+            with self.assertRaises(CodeSenseiError):
                 muse._decode(raw, 'session', max_proposal_bytes=1048576, max_records=131072, megabyte=True)
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             muse._decode(b''.join(original) + encoded[:-1], 'session', max_proposal_bytes=1048576, max_records=131072, megabyte=True)
         def failed_fence():
             yield from (line[:-1] for line in [*original, encoded])
-            raise TaskAlongError('private_capture_invalid', 'Synthetic metadata hash mismatch.')
-        with self.assertRaises(TaskAlongError):
+            raise CodeSenseiError('private_capture_invalid', 'Synthetic metadata hash mismatch.')
+        with self.assertRaises(CodeSenseiError):
             muse._decode(failed_fence(), 'session', max_proposal_bytes=1048576, max_records=131072, megabyte=True)
 
     def test_megabyte_native_frames_bound_shape_and_unicode_preserving_decimal_text(self):
@@ -336,7 +336,7 @@ class ExperimentalMuseTests(unittest.TestCase):
         self.assertEqual(review['replacement_profile'], 'megabyte-proposal/1')
         self.configure(capture_profile='megabyte-proposal', max_proposal_bytes=1024)
         with patch.object(muse.sys, 'platform', 'darwin'), \
-                patch.object(muse, 'run_foreground_experiment') as native, self.assertRaises(TaskAlongError) as caught:
+                patch.object(muse, 'run_foreground_experiment') as native, self.assertRaises(CodeSenseiError) as caught:
             self.service.run_provider('muse', bundle=str(self.bundle), output=str(self.root/'retry'))
         self.assertEqual(caught.exception.code, 'provider_already_submitted')
         native.assert_not_called()
@@ -360,7 +360,7 @@ class ExperimentalMuseTests(unittest.TestCase):
         self.assertEqual(metadata, {'provider_id': 'meta', 'model_id': 'muse-wonder-full-1.0', 'reasoning_effort': 'high'})
         self.write_journal([self.journal_rows()[0]])
         self.assertEqual(muse._journal_identity(config, 'session'), (0, {'provider_id': 'meta', 'model_id': 'muse-wonder-full-1.0'}))
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             muse._journal_identity(config | {'format': 'local-muse-provider/5'}, 'session')
 
     def test_megabyte_journal_refuses_bad_framing_identity_and_metadata_bounds(self):
@@ -377,7 +377,7 @@ class ExperimentalMuseTests(unittest.TestCase):
                    json.dumps({'payload': {'kind': 'metadata', 'record': {'model_id': 'x' * 257}}}).encode() + b'\n']
         for raw in invalid:
             path.write_bytes(raw)
-            with self.subTest(prefix=raw[:30]), self.assertRaises(TaskAlongError) as caught:
+            with self.subTest(prefix=raw[:30]), self.assertRaises(CodeSenseiError) as caught:
                 muse._journal_identity(config, 'session', native_run='11111111-1111-4111-8111-111111111111')
             self.assertEqual(caught.exception.code, 'provider_journal_invalid')
         # Exactly 64 KiB of metadata is accepted; only identity fields are retained.
@@ -394,7 +394,7 @@ class ExperimentalMuseTests(unittest.TestCase):
                 rows = self.journal_rows()
                 rows[0]['payload']['record'][field] = value
                 self.write_journal(rows)
-                with self.subTest(field=field, value=value), self.assertRaises(TaskAlongError):
+                with self.subTest(field=field, value=value), self.assertRaises(CodeSenseiError):
                     muse._journal_identity(config, 'session')
             for value, valid in (('é' * 128, True), ('é' * 128 + 'x', False)):
                 rows = self.journal_rows()
@@ -403,13 +403,13 @@ class ExperimentalMuseTests(unittest.TestCase):
                 if valid:
                     self.assertEqual(muse._journal_identity(config, 'session')[1][field], value)
                 else:
-                    with self.assertRaises(TaskAlongError):
+                    with self.assertRaises(CodeSenseiError):
                         muse._journal_identity(config, 'session')
         for field in ('provider_id', 'model_id'):
             rows = self.journal_rows()
             rows[0]['payload']['record'][field] = None
             self.write_journal(rows)
-            with self.assertRaises(TaskAlongError):
+            with self.assertRaises(CodeSenseiError):
                 muse._journal_identity(config, 'session')
         rows = self.journal_rows()
         rows[0]['payload']['record'].update(reasoning_effort=None, duration=1.5)
@@ -448,7 +448,7 @@ class ExperimentalMuseTests(unittest.TestCase):
                     changed = copy.deepcopy(row)
                     location(changed, path)[key] = wrong
                     self.write_journal([changed])
-                    with self.subTest(path=path, key=key, wrong=wrong), self.assertRaises(TaskAlongError):
+                    with self.subTest(path=path, key=key, wrong=wrong), self.assertRaises(CodeSenseiError):
                         muse._journal_identity(config, 'session', native_run=expected)
         # Multiple simultaneous references agree; a contradictory nested one fails.
         row = copy.deepcopy(base)
@@ -459,7 +459,7 @@ class ExperimentalMuseTests(unittest.TestCase):
         self.assertEqual(muse._journal_identity(config, 'session', native_run=expected)[0], 0)
         row['payload']['record']['run_id'] = 'foreign'
         self.write_journal([row])
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             muse._journal_identity(config, 'session', native_run=expected)
 
     def test_megabyte_journal_refuses_path_alias_hardlink_and_ambiguous_dates(self):
@@ -469,11 +469,11 @@ class ExperimentalMuseTests(unittest.TestCase):
         original = path.with_name('retained.jsonl')
         path.rename(original)
         path.symlink_to(original)
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             muse._journal_identity(config, 'session')
         path.unlink()
         os.link(original, path)
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             muse._journal_identity(config, 'session')
         path.unlink()
         original.rename(path)
@@ -481,14 +481,14 @@ class ExperimentalMuseTests(unittest.TestCase):
         retained = directory.with_name('retained-session')
         directory.rename(retained)
         directory.symlink_to(retained, target_is_directory=True)
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             muse._journal_identity(config, 'session')
         directory.unlink()
         retained.rename(directory)
         self.write_journal(self.journal_rows(), day=muse.datetime.datetime.now().astimezone().date() + muse.datetime.timedelta(days=1))
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             muse._journal_identity(config, 'session')
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             muse._journal_identity(config, '../session')
 
     def test_megabyte_journal_refuses_observed_mutation_and_replacement(self):
@@ -513,7 +513,7 @@ class ExperimentalMuseTests(unittest.TestCase):
                         path.rename(path.with_name('old-' + change))
                         path.write_bytes(b'{"payload":{}}\n')
                 return value
-            with patch.object(muse, '_native_json', side_effect=mutate), self.assertRaises(TaskAlongError) as caught:
+            with patch.object(muse, '_native_json', side_effect=mutate), self.assertRaises(CodeSenseiError) as caught:
                 muse._journal_identity(config, 'session')
             self.assertEqual(caught.exception.code, 'provider_journal_invalid')
 
@@ -523,13 +523,13 @@ class ExperimentalMuseTests(unittest.TestCase):
         path = self.write_journal(self.journal_rows())
         with path.open('wb') as stream:
             stream.truncate(67108865)
-        with patch.object(muse, '_native_json', side_effect=AssertionError('oversized source parsed')), self.assertRaises(TaskAlongError):
+        with patch.object(muse, '_native_json', side_effect=AssertionError('oversized source parsed')), self.assertRaises(CodeSenseiError):
             muse._journal_identity(config, 'session')
         path.write_bytes(b'{"payload":{}}\n' * 131072)
         self.assertEqual(muse._journal_identity(config, 'session'), (0, {}))
         with path.open('ab') as stream:
             stream.write(b'{"payload":{}}\n')
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             muse._journal_identity(config, 'session')
         frame = b'{"payload":{"padding":"' + b'x' * (16777216 - len(b'{"payload":{"padding":""}}')) + b'"}}'
         self.assertEqual(len(frame), 16777216)
@@ -544,7 +544,7 @@ class ExperimentalMuseTests(unittest.TestCase):
         self.assertEqual(path.stat().st_size, 67108864)
         self.assertEqual(muse._journal_identity(config, 'session'), (0, {}))
         path.write_bytes(frame[:-3] + b'x' + frame[-3:] + b'\n')
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             muse._journal_identity(config, 'session')
 
     def test_megabyte_journal_hash_pass_must_match_parsed_bytes(self):
@@ -559,7 +559,7 @@ class ExperimentalMuseTests(unittest.TestCase):
                 changed.append(True)
                 return b'x' + chunk[1:]
             return chunk
-        with patch.object(muse.os, 'read', side_effect=altered), self.assertRaises(TaskAlongError) as caught:
+        with patch.object(muse.os, 'read', side_effect=altered), self.assertRaises(CodeSenseiError) as caught:
             muse._journal_identity(config, 'session')
         self.assertEqual(changed, [True])
         self.assertEqual(caught.exception.code, 'provider_journal_invalid')
@@ -578,7 +578,7 @@ class ExperimentalMuseTests(unittest.TestCase):
             with patch.object(muse.sys, 'platform', 'darwin'), patch.object(muse, '_preflight', return_value={}), \
                     patch.object(muse, 'run_foreground_experiment', side_effect=self.large_process(response, broken=broken)):
                 if broken == 'partial':
-                    with self.assertRaises(TaskAlongError) as caught:
+                    with self.assertRaises(CodeSenseiError) as caught:
                         self.service.run_provider('muse', bundle=str(bundle), output=str(output))
                     self.assertEqual(caught.exception.effect_outcome, 'uncertain')
                 else:
@@ -592,7 +592,7 @@ class ExperimentalMuseTests(unittest.TestCase):
         response = sized_response(self.manifest['digest'], 1048577)
         output = self.root/'overlarge-proposal'
         with patch.object(muse.sys, 'platform', 'darwin'), patch.object(muse, '_preflight', return_value={}), \
-                patch.object(muse, 'run_foreground_experiment', side_effect=self.large_process(response)), self.assertRaises(TaskAlongError) as caught:
+                patch.object(muse, 'run_foreground_experiment', side_effect=self.large_process(response)), self.assertRaises(CodeSenseiError) as caught:
             self.service.run_provider('muse', bundle=str(self.bundle), output=str(output))
         self.assertEqual((caught.exception.code, caught.exception.effect_outcome), ('provider_proposal_too_large', 'uncertain'))
         self.assertTrue((output/'capture').is_dir())
@@ -648,7 +648,7 @@ class ExperimentalMuseTests(unittest.TestCase):
             self.assertEqual(options['cwd'], self.root/'transport-real'/'workspace')
             return SimpleNamespace(returncode=0, stdout=b'429')
         with patch.object(muse.sys, 'platform', 'darwin'), patch.object(muse, 'run_foreground_experiment', side_effect=self.process), patch.object(muse, '_journal', return_value=([], [event], {})), patch.object(muse.subprocess, 'run', side_effect=curl), patch.object(muse, '_claim') as claim:
-            with self.assertRaises(TaskAlongError) as error:
+            with self.assertRaises(CodeSenseiError) as error:
                 self.service.run_provider('muse', bundle=str(self.bundle), output=str(self.root/'transport-real'))
         self.assertEqual(error.exception.effect_outcome, 'not_sent')
         claim.assert_not_called()
@@ -671,7 +671,7 @@ class ExperimentalMuseTests(unittest.TestCase):
                 raise OSError('private filesystem detail')
             return write(root, name, data)
         with patch.object(muse.sys, 'platform', 'darwin'), patch.object(muse, 'run_foreground_experiment', side_effect=self.process), patch.object(muse, '_journal', return_value=([], [event], {})), patch.object(muse.subprocess, 'run', return_value=SimpleNamespace(returncode=0, stdout=b'401')), patch.object(muse.pilot, '_write', side_effect=fail_connectivity_receipt), patch.object(muse, '_claim') as claim:
-            with self.assertRaises(TaskAlongError) as error:
+            with self.assertRaises(CodeSenseiError) as error:
                 self.service.run_provider('muse', bundle=str(self.bundle), output=str(self.root/'transport-write-failure'))
         self.assertEqual(error.exception.code, 'provider_transport_evidence_unavailable')
         self.assertEqual(error.exception.effect_outcome, 'not_sent')
@@ -689,9 +689,9 @@ class ExperimentalMuseTests(unittest.TestCase):
 
     def test_transport_preflight_failure_does_not_consume_submission(self):
         self.configure()
-        failure = TaskAlongError('provider_transport_unreachable', 'Synthetic transport failure.')
+        failure = CodeSenseiError('provider_transport_unreachable', 'Synthetic transport failure.')
         with patch.object(muse.sys, 'platform', 'darwin'), patch.object(muse, '_preflight', side_effect=failure) as preflight, patch.object(muse, '_claim') as claim, patch.object(muse, 'run_foreground_experiment') as owner:
-            with self.assertRaises(TaskAlongError) as error:
+            with self.assertRaises(CodeSenseiError) as error:
                 self.service.run_provider('muse', bundle=str(self.bundle), output=str(self.root/'transport-output'))
         self.assertEqual(error.exception.effect_outcome, 'not_sent')
         self.assertTrue(preflight.call_args.kwargs['connectivity'])
@@ -705,14 +705,14 @@ class ExperimentalMuseTests(unittest.TestCase):
 
     def test_repeated_bundle_refuses_without_another_provider_or_preflight_call(self):
         self.configure();self.run_fixture()
-        with patch.object(muse.sys,'platform','darwin'),patch.object(muse,'_preflight') as preflight,patch.object(muse,'run_foreground_experiment') as owner,self.assertRaises(TaskAlongError) as exc:
+        with patch.object(muse.sys,'platform','darwin'),patch.object(muse,'_preflight') as preflight,patch.object(muse,'run_foreground_experiment') as owner,self.assertRaises(CodeSenseiError) as exc:
             self.service.run_provider('muse',bundle=str(self.bundle),output=str(self.root/'second'))
         self.assertEqual(exc.exception.code,'provider_already_submitted');owner.assert_not_called();preflight.assert_not_called()
         self.assertFalse((self.root/'second').exists())
 
     def test_context_exclusion_is_honestly_unsupported_and_never_dispatches(self):
         self.configure(context='exclude')
-        with patch.object(muse.sys,'platform','darwin'),patch.object(muse,'run_foreground_experiment') as owner,self.assertRaises(TaskAlongError) as exc:
+        with patch.object(muse.sys,'platform','darwin'),patch.object(muse,'run_foreground_experiment') as owner,self.assertRaises(CodeSenseiError) as exc:
             self.service.run_provider('muse',bundle=str(self.bundle),output=str(self.root/'output'))
         self.assertEqual(exc.exception.code,'provider_context_exclusion_unsupported');owner.assert_not_called()
         self.assertEqual(exc.exception.effect_outcome,'not_sent')
@@ -722,32 +722,32 @@ class ExperimentalMuseTests(unittest.TestCase):
         self.assertIn('--no-foreign-personal-context',self.calls[0][0])
 
     def test_unconfigured_and_unknown_providers_fail_with_configuration_errors(self):
-        with self.assertRaises(TaskAlongError) as exc:self.service.run_provider('muse',bundle=str(self.bundle))
+        with self.assertRaises(CodeSenseiError) as exc:self.service.run_provider('muse',bundle=str(self.bundle))
         self.assertEqual(exc.exception.code,'provider_not_configured')
-        with self.assertRaises(TaskAlongError) as exc:self.service.configure_provider('other',{})
+        with self.assertRaises(CodeSenseiError) as exc:self.service.configure_provider('other',{})
         self.assertEqual(exc.exception.code,'provider_unavailable')
 
     def test_non_mac_host_refuses_without_owner_call_or_task_claim(self):
         self.configure()
-        with patch.object(muse.sys,'platform','linux'),patch.object(muse,'run_foreground_experiment') as owner,self.assertRaises(TaskAlongError) as exc:
+        with patch.object(muse.sys,'platform','linux'),patch.object(muse,'run_foreground_experiment') as owner,self.assertRaises(CodeSenseiError) as exc:
             self.service.run_provider('muse',bundle=str(self.bundle),output=str(self.root/'output'))
         self.assertEqual(exc.exception.code,'provider_platform_unsupported');owner.assert_not_called()
         self.assertFalse((self.root/'output').exists());self.assertFalse((self.bundle/'provider-submission.json').exists())
 
     def test_binary_or_model_changes_are_normal_validation_not_fallback(self):
         self.configure(model='another-model')
-        with patch.object(muse.sys,'platform','darwin'),self.assertRaises(TaskAlongError) as exc:
+        with patch.object(muse.sys,'platform','darwin'),self.assertRaises(CodeSenseiError) as exc:
             self.service.run_provider('muse',bundle=str(self.bundle))
         self.assertEqual(exc.exception.code,'provider_task_model_mismatch')
         self.configure();self.binary.write_text('changed fixture\n')
-        with self.assertRaises(TaskAlongError) as exc:self.service.run_provider('muse',bundle=str(self.bundle))
+        with self.assertRaises(CodeSenseiError) as exc:self.service.run_provider('muse',bundle=str(self.bundle))
         self.assertEqual(exc.exception.code,'provider_executable_changed')
 
     def test_secret_inputs_or_credential_config_fields_refuse_before_execution(self):
-        with self.assertRaises(TaskAlongError):self.configure(api_key='fixture-only')
+        with self.assertRaises(CodeSenseiError):self.configure(api_key='fixture-only')
         self.configure()
         sensitive=request();sensitive['files']['greeting.txt']='password=abcdefghijk\n'
-        with patch.object(muse,'run_foreground_experiment') as owner,self.assertRaises(TaskAlongError):
+        with patch.object(muse,'run_foreground_experiment') as owner,self.assertRaises(CodeSenseiError):
             self.service.run_provider('muse',request=sensitive,output=str(self.root/'output'))
         owner.assert_not_called()
 
@@ -759,22 +759,22 @@ class ExperimentalMuseTests(unittest.TestCase):
             result=self.service.run_provider('muse',bundle=str(self.bundle),output=str(self.root/'output'))
         self.assertEqual(result['state'],'failed');self.assertEqual(result['remote_usage'],'unknown');self.assertEqual(len(self.calls),1)
         self.assertTrue((self.root/'output/stdout.bin').exists());self.assertTrue((self.bundle/'provider-submission.json').exists())
-        with self.assertRaises(TaskAlongError):self.service.run_provider('muse',bundle=str(self.bundle),output=str(self.root/'retry'))
+        with self.assertRaises(CodeSenseiError):self.service.run_provider('muse',bundle=str(self.bundle),output=str(self.root/'retry'))
 
     def test_bad_response_is_retained_and_cannot_trigger_another_submission(self):
         self.configure()
         with patch.object(muse.sys,'platform','darwin'),patch.object(muse,'_preflight',return_value={}),\
-             patch.object(muse,'run_foreground_experiment',side_effect=self.process),patch.object(muse,'_decode',side_effect=TaskAlongError('fixture_parse','Synthetic parse failure.')):
-            with self.assertRaises(TaskAlongError):self.service.run_provider('muse',bundle=str(self.bundle),output=str(self.root/'output'))
+             patch.object(muse,'run_foreground_experiment',side_effect=self.process),patch.object(muse,'_decode',side_effect=CodeSenseiError('fixture_parse','Synthetic parse failure.')):
+            with self.assertRaises(CodeSenseiError):self.service.run_provider('muse',bundle=str(self.bundle),output=str(self.root/'output'))
         self.assertTrue((self.root/'output/stdout.bin').exists());self.assertEqual(len(self.calls),1)
-        with self.assertRaises(TaskAlongError):self.service.run_provider('muse',bundle=str(self.bundle),output=str(self.root/'retry'))
+        with self.assertRaises(CodeSenseiError):self.service.run_provider('muse',bundle=str(self.bundle),output=str(self.root/'retry'))
 
     def test_startup_context_pin_is_data_scope_not_a_production_receipt(self):
         self.configure(catalog_digest='a'*64)
         config=muse._configuration(self.service._store)
         root=self.root/'probe';root.mkdir(mode=0o700);(root/'workspace').mkdir();(root/'tmp').mkdir()
         event={'toolset':{'active_tools':[]},'reminder_roster':{'agents':[]},'run_context_messages':[]}
-        with patch.object(muse,'run_foreground_experiment',side_effect=self.process),patch.object(muse,'_journal',return_value=([],[event],{})),self.assertRaises(TaskAlongError) as exc:
+        with patch.object(muse,'run_foreground_experiment',side_effect=self.process),patch.object(muse,'_journal',return_value=([],[event],{})),self.assertRaises(CodeSenseiError) as exc:
             muse._preflight(config,root)
         self.assertEqual(exc.exception.code,'provider_context_changed');self.assertTrue((root/'context-check/context.json').exists())
         self.assertNotIn('--no-foreign-personal-context',self.calls[0][0])
@@ -783,7 +783,7 @@ class ExperimentalMuseTests(unittest.TestCase):
         self.configure();config=muse._configuration(self.service._store)
         root=self.root/'probe';root.mkdir(mode=0o700);(root/'workspace').mkdir();(root/'tmp').mkdir()
         event={'toolset':{'active_tools':[]},'reminder_roster':{'agents':[]},'run_context_messages':[{'id':'fixture','source':'fixture','text':'password=abcdefghijk'}]}
-        with patch.object(muse,'run_foreground_experiment',side_effect=self.process),patch.object(muse,'_journal',return_value=([],[event],{})),self.assertRaises(TaskAlongError) as exc:muse._preflight(config,root)
+        with patch.object(muse,'run_foreground_experiment',side_effect=self.process),patch.object(muse,'_journal',return_value=([],[event],{})),self.assertRaises(CodeSenseiError) as exc:muse._preflight(config,root)
         self.assertEqual(exc.exception.code,'sensitive_input');self.assertFalse((root/'context-check/context.json').exists())
 
     def test_public_context_snapshot_never_submits_or_claims_task(self):
@@ -803,7 +803,7 @@ class ExperimentalMuseTests(unittest.TestCase):
             self.assertEqual(db.execute("SELECT count(*) FROM settings WHERE name LIKE 'provider-claim:%'").fetchone()[0],0)
 
     def test_conflicting_overlapping_context_pins_refuse_and_identical_pins_remain_valid(self):
-        with self.assertRaises(TaskAlongError) as exc:
+        with self.assertRaises(CodeSenseiError) as exc:
             self.configure(public_context_hashes={'security_mode':'a'*64},context_hashes={'security_mode':'b'*64})
         self.assertEqual(exc.exception.code,'provider_config_invalid')
         result=self.configure(public_context_hashes={'security_mode':'a'*64},context_hashes={'security_mode':'a'*64})
@@ -822,7 +822,7 @@ class ExperimentalMuseTests(unittest.TestCase):
         self.assertTrue(result['model_free']);self.assertNotIn('--no-foreign-personal-context',self.calls[0][0])
         event['run_context_messages'][0]['text']='Changed synthetic rule.'
         with patch.object(muse.sys,'platform','darwin'),patch.object(muse,'run_foreground_experiment',side_effect=self.process),\
-             patch.object(muse,'_journal',return_value=([],[event],{})),self.assertRaises(TaskAlongError) as exc:
+             patch.object(muse,'_journal',return_value=([],[event],{})),self.assertRaises(CodeSenseiError) as exc:
             self.service.provider_context(output=str(self.root/'changed-context'))
         self.assertEqual(exc.exception.code,'provider_context_changed')
 
@@ -831,14 +831,14 @@ class ExperimentalMuseTests(unittest.TestCase):
         for text in (json.dumps(response),'```json\n'+json.dumps(response)+'\n```'):
             value,_=muse._decode(native_output('session',text),'session');self.assertEqual(value,response)
         for raw in (native_output('foreign',json.dumps(response)),native_output('session',json.dumps(response),terminal='failed'),b'not-json'):
-            with self.assertRaises(TaskAlongError):muse._decode(raw,'session')
+            with self.assertRaises(CodeSenseiError):muse._decode(raw,'session')
 
     def test_explicit_owner_failure_blocks_preflight_and_proposal(self):
         self.configure();config=muse._configuration(self.service._store)
         root=self.root/'probe';root.mkdir(mode=0o700);(root/'workspace').mkdir();(root/'tmp').mkdir()
         def broken(argv,**options):
             value=self.process(argv,**options);value.failure_code='process_cleanup_failed';return value
-        with patch.object(muse,'run_foreground_experiment',side_effect=broken),self.assertRaises(TaskAlongError) as exc:
+        with patch.object(muse,'run_foreground_experiment',side_effect=broken),self.assertRaises(CodeSenseiError) as exc:
             muse._preflight(config,root)
         self.assertEqual(exc.exception.code,'provider_context_check_failed')
         self.calls=[]
@@ -857,17 +857,17 @@ class ExperimentalMuseTests(unittest.TestCase):
         self.configure(public_context_hashes={'security_mode':'a'*64});config=muse._configuration(self.service._store)
         root=self.root/'probe';root.mkdir(mode=0o700);(root/'workspace').mkdir();(root/'tmp').mkdir()
         event={'toolset':{'active_tools':[]},'reminder_roster':{'agents':[]},'run_context_messages':[]}
-        with patch.object(muse,'run_foreground_experiment',side_effect=self.process),patch.object(muse,'_journal',return_value=([],[event],{})),self.assertRaises(TaskAlongError) as exc:
+        with patch.object(muse,'run_foreground_experiment',side_effect=self.process),patch.object(muse,'_journal',return_value=([],[event],{})),self.assertRaises(CodeSenseiError) as exc:
             muse._preflight(config,root)
         self.assertEqual(exc.exception.code,'provider_context_changed')
 
     def test_updater_wrappers_refuse_without_executing(self):
         self.binary.write_text('#!/bin/sh\nexit 0\n')
-        with patch.object(muse,'run_foreground_experiment') as owner,self.assertRaises(TaskAlongError) as exc:self.configure()
+        with patch.object(muse,'run_foreground_experiment') as owner,self.assertRaises(CodeSenseiError) as exc:self.configure()
         self.assertEqual(exc.exception.code,'provider_native_binary_required');owner.assert_not_called()
 
     def test_cli_configure_and_run_use_same_normal_service(self):
-        from taskalong.cli import main
+        from code_sensei.cli import main
         config=self.root/'config.json';config.write_bytes(canonical_bytes({'executable':str(self.binary),'account_home':str(self.home),'muse_home':str(self.data)}))
         def cli(args):
             output=io.StringIO()
@@ -893,7 +893,7 @@ class ExperimentalMuseTests(unittest.TestCase):
             report=self.service.provider_budget(request=value)
             self.assertFalse(report['input_echoes_fit']);self.assertGreater(report['minimum_input_echo_bytes'],265740)
             self.assertEqual(report['controller_submissions'],0);self.assertFalse(report['response_fit_guaranteed'])
-            with patch.object(muse.sys,'platform','darwin'),self.assertRaises(TaskAlongError) as exc:
+            with patch.object(muse.sys,'platform','darwin'),self.assertRaises(CodeSenseiError) as exc:
                 self.service.run_provider(request=value,output=str(self.root/'large-output'))
         self.assertEqual(exc.exception.code,'provider_capture_budget_insufficient');self.assertEqual(exc.exception.effect_outcome,'not_sent')
         owner.assert_not_called();preflight.assert_not_called();self.assertFalse((self.root/'large-output').exists())
@@ -924,7 +924,7 @@ class ExperimentalMuseTests(unittest.TestCase):
                              ('max_proposal_bytes',(1024,262144),(True,1023,262145))]:
             for value in good:self.assertTrue(self.configure(**{key:value})['configured'])
             for value in bad:
-                with self.subTest(key=key,value=value),self.assertRaises(TaskAlongError) as exc:self.configure(**{key:value})
+                with self.subTest(key=key,value=value),self.assertRaises(CodeSenseiError) as exc:self.configure(**{key:value})
                 self.assertEqual(exc.exception.code,'provider_config_invalid')
         self.configure();self.assertTrue(self.service.provider_budget(request=request())['input_echoes_fit'])
 
@@ -933,7 +933,7 @@ class ExperimentalMuseTests(unittest.TestCase):
         raw=native_output('session',json.dumps(response,ensure_ascii=True,indent=2))
         size=len(canonical_bytes(response))
         self.assertEqual(muse._decode(raw,'session',max_proposal_bytes=size)[0],response)
-        with self.assertRaises(TaskAlongError) as exc:muse._decode(raw,'session',max_proposal_bytes=size-1)
+        with self.assertRaises(CodeSenseiError) as exc:muse._decode(raw,'session',max_proposal_bytes=size-1)
         self.assertEqual(exc.exception.code,'provider_proposal_too_large')
 
     def test_oversized_proposal_preserves_capture_and_claim_without_staging(self):
@@ -943,7 +943,7 @@ class ExperimentalMuseTests(unittest.TestCase):
             value=original(argv,**options);session=argv[argv.index('--session-id')+1]
             value.stdout=native_output(session,json.dumps({'bundle_digest':self.manifest['digest'],'changes':{'greeting.txt':'x'*2048+'\n'}}))
             return value
-        with patch.object(muse.sys,'platform','darwin'),patch.object(muse,'_preflight',return_value={}),patch.object(muse,'run_foreground_experiment',side_effect=oversized),self.assertRaises(TaskAlongError) as exc:
+        with patch.object(muse.sys,'platform','darwin'),patch.object(muse,'_preflight',return_value={}),patch.object(muse,'run_foreground_experiment',side_effect=oversized),self.assertRaises(CodeSenseiError) as exc:
             self.service.run_provider(bundle=str(self.bundle),output=str(self.root/'oversized'))
         self.assertEqual(exc.exception.code,'provider_proposal_too_large');self.assertEqual(exc.exception.effect_outcome,'uncertain')
         self.assertTrue((self.root/'oversized/stdout.bin').exists());self.assertFalse((self.root/'oversized/proposal').exists())
@@ -969,12 +969,12 @@ class ExperimentalMuseTests(unittest.TestCase):
             self.assertEqual(result['process']['retained_output_bytes'],17)
             self.assertEqual(result['process']['retained_stdout_bytes'],12);self.assertEqual(result['process']['retained_stderr_bytes'],5)
             self.assertEqual((root/'stdout.bin').read_bytes(),b'partial JSON');self.assertFalse((root/'proposal').exists())
-            with patch.object(muse.sys,'platform','darwin'),self.assertRaises(TaskAlongError) as exc:
+            with patch.object(muse.sys,'platform','darwin'),self.assertRaises(CodeSenseiError) as exc:
                 self.service.run_provider(bundle=result['bundle'],output=str(self.root/f'retry-{index}'))
             self.assertEqual(exc.exception.code,'provider_already_submitted')
 
     def test_cli_budget_is_local_and_run_cannot_dispatch_an_insufficient_request(self):
-        from taskalong.cli import main
+        from code_sensei.cli import main
         self.configure();path=self.root/'large.json';path.write_bytes(canonical_bytes(self.large_request()))
         def cli(arguments):
             output=io.StringIO()
@@ -988,7 +988,7 @@ class ExperimentalMuseTests(unittest.TestCase):
         owner.assert_not_called();self.assertFalse((self.root/'cli-output').exists())
 
     def test_existing_configuration_without_proposal_field_remains_readable(self):
-        from taskalong.validation import digest
+        from code_sensei.validation import digest
         self.configure();old=self.service._store.setting('provider:muse');old.pop('max_proposal_bytes');old['format']='local-muse-provider/1';old['digest']=digest(old)
         self.service._store.set_setting('provider:muse',old)
         self.assertEqual(self.service.provider_budget(request=request())['max_proposal_bytes'],65536)
@@ -996,7 +996,7 @@ class ExperimentalMuseTests(unittest.TestCase):
         self.assertEqual(self.run_fixture()['state'],'proposal_ready')
 
     def test_new_format_fences_rollback_and_requires_explicit_valid_proposal_limit(self):
-        from taskalong.validation import digest
+        from code_sensei.validation import digest
         self.configure();value=self.service._store.setting('provider:muse')
         self.assertEqual(value['format'],'local-muse-provider/3')
         for field in (None,True,0,262145):
@@ -1004,10 +1004,10 @@ class ExperimentalMuseTests(unittest.TestCase):
             if field is None:bad.pop('max_proposal_bytes')
             else:bad['max_proposal_bytes']=field
             bad['digest']=digest(bad);self.service._store.set_setting('provider:muse',bad)
-            with patch.object(muse,'run_foreground_experiment') as owner,self.assertRaises(TaskAlongError) as exc:
+            with patch.object(muse,'run_foreground_experiment') as owner,self.assertRaises(CodeSenseiError) as exc:
                 self.service.provider_budget(request=request())
             self.assertEqual(exc.exception.code,'provider_configuration_changed');owner.assert_not_called()
         bad={**value,'format':'local-muse-provider/999'};bad['digest']=digest(bad)
         self.service._store.set_setting('provider:muse',bad)
-        with self.assertRaises(TaskAlongError) as exc:self.service.provider_budget(request=request())
+        with self.assertRaises(CodeSenseiError) as exc:self.service.provider_budget(request=request())
         self.assertEqual(exc.exception.code,'provider_configuration_changed')

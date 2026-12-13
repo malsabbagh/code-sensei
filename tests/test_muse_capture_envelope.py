@@ -13,10 +13,10 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from taskalong.api import RunService
-from taskalong import muse_experimental as muse, muse_successor as successor
-from taskalong.errors import TaskAlongError
-from taskalong.validation import canonical_bytes, digest
+from code_sensei.api import RunService
+from code_sensei import muse_experimental as muse, muse_successor as successor
+from code_sensei.errors import CodeSenseiError
+from code_sensei.validation import canonical_bytes, digest
 import test_muse_successor as fixtures
 
 
@@ -49,11 +49,11 @@ class EnvelopeTests(unittest.TestCase):
         for override in ({'attempt_seconds':360},{'max_output_bytes':1048576},{'max_output_bytes':4194305},
                          {'max_proposal_bytes':65535},{'capture_profile':True},{'capture_profile':'anything'},
                          {'attempt_seconds':True},{'max_protocol_records':8192}):
-            with self.subTest(override=override),self.assertRaises(TaskAlongError):
+            with self.subTest(override=override),self.assertRaises(CodeSenseiError):
                 self.service.configure_provider('muse',{**self.input,'capture_profile':'implementation',**override})
         for field,value in (('max_protocol_records',8192.0),('attempt_seconds',720.0),('max_output_bytes',True),('max_proposal_bytes',65536.0)):
             altered={**config,field:value}
-            with self.subTest(field=field),self.assertRaises(TaskAlongError):
+            with self.subTest(field=field),self.assertRaises(CodeSenseiError):
                 altered['digest']=digest(altered);muse._checked_configuration(altered)
 
     def test_legacy_config_bytes_and_previous_reader_refusal(self):
@@ -73,7 +73,7 @@ class EnvelopeTests(unittest.TestCase):
         self.assertNotIn(muse._configuration(self.service._store)['format'],('local-muse-provider/1','local-muse-provider/2','local-muse-provider/3'))
         self.service.configure_provider('muse',{**self.input,'attempt_seconds':720,'max_output_bytes':1048576})
         self.assertEqual(muse._max_records(muse._configuration(self.service._store)),2048)
-        with self.assertRaises(TaskAlongError):self.service.configure_provider('muse',{**self.input,'max_output_bytes':4194304})
+        with self.assertRaises(CodeSenseiError):self.service.configure_provider('muse',{**self.input,'max_output_bytes':4194304})
 
     def test_completed_larger_stream_uses_explicit_record_bound(self):
         response={'bundle_digest':'a'*64,'changes':{'s.py':'x\n'}}
@@ -82,9 +82,9 @@ class EnvelopeTests(unittest.TestCase):
             self.assertLess(len(raw),4194304)
             self.assertEqual(muse._decode(raw,session,max_records=8192)[0],response)
             if count>2048:
-                with self.assertRaises(TaskAlongError):muse._decode(raw,session)
+                with self.assertRaises(CodeSenseiError):muse._decode(raw,session)
         session,raw=transcript(response,8193)
-        with self.assertRaises(TaskAlongError):muse._decode(raw,session,max_records=8192)
+        with self.assertRaises(CodeSenseiError):muse._decode(raw,session,max_records=8192)
 
     def test_proposal_utf8_canonical_bound_and_bad_streams(self):
         response={'bundle_digest':'a'*64,'changes':{'s.py':'\n'}}
@@ -93,23 +93,23 @@ class EnvelopeTests(unittest.TestCase):
         session,raw=transcript(response)
         self.assertEqual(muse._decode(raw,session,max_records=8192)[0],response)
         response['changes']['s.py']+='x';session,oversized=transcript(response)
-        with self.assertRaises(TaskAlongError) as exc:muse._decode(oversized,session,max_records=8192)
+        with self.assertRaises(CodeSenseiError) as exc:muse._decode(oversized,session,max_records=8192)
         self.assertEqual(exc.exception.code,'provider_proposal_too_large')
         for bad in (raw[:-8],raw[:-1],b'not-json\n'+raw,raw+raw.splitlines(keepends=True)[-1],
                     raw.replace(b'"terminal":"completed"',b'"terminal":"cancelled"'),
                     raw.replace(b'"schema_version":1',b'"schema_version":1,"schema_version":1',1)):
-            with self.subTest(prefix=bad[:20]),self.assertRaises(TaskAlongError):muse._decode(bad,session,max_records=8192)
+            with self.subTest(prefix=bad[:20]),self.assertRaises(CodeSenseiError):muse._decode(bad,session,max_records=8192)
 
     def test_record_observer_does_not_filter_and_stops_at_limit(self):
         watcher=muse._RecordBudget()
         for _ in range(8192):watcher.observe(b'{}')
         self.assertEqual(watcher.observed,8192);self.assertFalse(watcher.limited)
-        with self.assertRaises(TaskAlongError) as exc:watcher.observe(b'{}')
+        with self.assertRaises(CodeSenseiError) as exc:watcher.observe(b'{}')
         self.assertEqual(exc.exception.code,'provider_protocol_record_limit');self.assertTrue(watcher.limited)
 
     @unittest.skipUnless(sys.platform=='darwin','Real foreground owner is Darwin-only')
     def test_real_python_callback_cancellation_without_provider(self):
-        from taskalong.experimental_process import run_foreground_experiment, FOREGROUND_EXPERIMENT
+        from code_sensei.experimental_process import run_foreground_experiment, FOREGROUND_EXPERIMENT
         watcher=muse._RecordBudget()
         result=run_foreground_experiment([sys.executable,'-I','-c','import time\nfor i in range(8193): print("{}",flush=True)\ntime.sleep(5)'],
             mode=FOREGROUND_EXPERIMENT,cwd=self.root,timeout_seconds=10,max_output_bytes=4194304,on_stdout_line=watcher.observe)
@@ -119,7 +119,7 @@ class EnvelopeTests(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform=='darwin','Real foreground owner is Darwin-only')
     def test_four_mib_combined_bound_and_large_protocol_line(self):
-        from taskalong.experimental_process import run_foreground_experiment, FOREGROUND_EXPERIMENT
+        from code_sensei.experimental_process import run_foreground_experiment, FOREGROUND_EXPERIMENT
         cap=4194304
         for extra in (0,1):
             lines=[]
@@ -175,10 +175,10 @@ class CaptureSuccessorTests(unittest.TestCase):
             output=str(output or self.root/key),reason=reason)
 
     def test_original_overflow_stays_failed_and_explicit_link_is_one_shot(self):
-        with self.assertRaises(TaskAlongError):self.plan(reason='timeout')
+        with self.assertRaises(CodeSenseiError):self.plan(reason='timeout')
         original_stdout=(Path(self.original['output'])/'stdout.bin').read_bytes()
         session=json.loads((Path(self.original['output'])/'invocation.json').read_bytes())['session_id']
-        with self.assertRaises(TaskAlongError):muse._decode(original_stdout,session)
+        with self.assertRaises(CodeSenseiError):muse._decode(original_stdout,session)
         before=len(self.c.calls);proof=self.plan();self.assertEqual(len(self.c.calls),before)
         self.assertEqual(proof['remaining_controller_slots_including_this'],1)
         self.assertEqual(proof['max_protocol_records'],8192);self.assertEqual(proof['max_output_bytes'],4194304)
@@ -187,16 +187,16 @@ class CaptureSuccessorTests(unittest.TestCase):
         self.assertEqual(child['bundle_digest'],self.original['bundle_digest']);self.assertEqual(child['manual_successor']['reason'],'capture')
         self.assertEqual(self.execute(proof=proof),child)
         for reason in ('timeout','capture'):
-            with self.assertRaises(TaskAlongError):self.plan(child,reason)
-        with self.assertRaises(TaskAlongError):self.execute(proof=proof,key='different')
-        with self.assertRaises(TaskAlongError):self.execute(proof=proof,reason='timeout')
+            with self.assertRaises(CodeSenseiError):self.plan(child,reason)
+        with self.assertRaises(CodeSenseiError):self.execute(proof=proof,key='different')
+        with self.assertRaises(CodeSenseiError):self.execute(proof=proof,reason='timeout')
         self.assertEqual(len(self.c.calls),before+1);self.c.assert_original()
 
     def test_child_timeout_cannot_open_either_schedule(self):
         child=self.execute()
         self.assertTrue(child['process']['timed_out'])
         for reason in ('capture','timeout'):
-            with self.assertRaises(TaskAlongError):self.plan(child,reason)
+            with self.assertRaises(CodeSenseiError):self.plan(child,reason)
         self.c.assert_original()
 
     def test_capture_scope_and_plan_are_bound_at_gate(self):
@@ -208,7 +208,7 @@ class CaptureSuccessorTests(unittest.TestCase):
                     'muse_home':str(self.c.data),'capture_profile':'implementation','context':'native-only'})
                 callback(receipt)
             options['on_spawn']=gate;return owner(argv,**options)
-        with patch.object(muse,'run_foreground_experiment',side_effect=changed),self.assertRaises(TaskAlongError) as exc:self.execute(proof=proof)
+        with patch.object(muse,'run_foreground_experiment',side_effect=changed),self.assertRaises(CodeSenseiError) as exc:self.execute(proof=proof)
         self.assertEqual(exc.exception.code,'provider_successor_plan_changed');self.c.assert_original()
 
     def test_unknown_cleanup_cancel_or_timeout_never_qualifies(self):
@@ -216,15 +216,15 @@ class CaptureSuccessorTests(unittest.TestCase):
                         {'timed_out':True},{'output_limited':False},{'observed_output_bytes':1048576},
                         {'tracking_errors':['lost']},{'protocol_error':'bad'},{'failure_code':'cleanup_failed'}):
             altered=self.c.replace_record(self.original,process={**self.original['process'],**changes})
-            with self.subTest(changes=changes),self.assertRaises(TaskAlongError):self.plan(altered)
+            with self.subTest(changes=changes),self.assertRaises(CodeSenseiError):self.plan(altered)
         self.assertEqual(len(self.c.calls),2)
 
     def test_capture_preflight_denial_consumes_slot_without_submission(self):
         proof=self.plan()
-        with patch.object(muse,'_preflight',side_effect=TaskAlongError('permission_denied','Synthetic denial.')):
-            with self.assertRaises(TaskAlongError):self.execute(proof=proof)
+        with patch.object(muse,'_preflight',side_effect=CodeSenseiError('permission_denied','Synthetic denial.')):
+            with self.assertRaises(CodeSenseiError):self.execute(proof=proof)
         record=self.execute(proof=proof);self.assertEqual(record['state'],'blocked');self.assertEqual(record['controller_submissions'],0)
-        with self.assertRaises(TaskAlongError):self.execute(proof=proof,key='another')
+        with self.assertRaises(CodeSenseiError):self.execute(proof=proof,key='another')
         self.assertEqual(len(self.c.calls),2);self.c.assert_original()
 
     def test_crash_reservation_and_restored_database_do_not_refund(self):
@@ -234,9 +234,9 @@ class CaptureSuccessorTests(unittest.TestCase):
             with patch.object(muse,'run',side_effect=OSError('synthetic crash')):
                 with self.assertRaises(OSError):self.execute(proof=proof)
             record=self.execute(proof=proof);self.assertEqual(record['state'],'reserved_incomplete')
-            with self.assertRaises(TaskAlongError):self.plan(record)
+            with self.assertRaises(CodeSenseiError):self.plan(record)
             snapshot._store.db.backup(self.service._store.db)
-            with self.assertRaises(TaskAlongError):self.plan()
+            with self.assertRaises(CodeSenseiError):self.plan()
         self.assertEqual(len(self.c.calls),2);self.c.assert_original()
 
     def test_partial_tail_is_metadata_only_and_prefix_syntax_is_strict(self):
@@ -276,7 +276,7 @@ class CaptureSuccessorTests(unittest.TestCase):
             self.assertEqual(proof['digest'],digest(proof));self.assertNotIn('reason',proof)
 
     def test_cli_uses_explicit_capture_reason_and_only_observes_repetition(self):
-        from taskalong.cli import main
+        from code_sensei.cli import main
         def cli(args):
             stream=io.StringIO()
             with contextlib.redirect_stdout(stream):code=main(['--json','--state-dir',str(self.root/'state'),*args])
@@ -292,11 +292,11 @@ class CaptureSuccessorTests(unittest.TestCase):
         root=Path(self.original['output']);proof=self.plan()
         for name in ('prompt.txt','invocation.json','stdout.bin','process.json'):
             path=root/name;old=path.read_bytes();path.chmod(0o600);path.write_bytes(old+b'!');path.chmod(0o400)
-            with self.subTest(name=name),self.assertRaises(TaskAlongError):self.execute(proof=proof)
+            with self.subTest(name=name),self.assertRaises(CodeSenseiError):self.execute(proof=proof)
             path.chmod(0o600);path.write_bytes(old);path.chmod(0o400)
         marker=Path(self.original['bundle'])/'provider-submission.json';old=marker.read_bytes()
         marker.chmod(0o600);marker.write_bytes(canonical_bytes({'provider':'muse','run_id':'wrong','bundle_digest':self.original['bundle_digest']}));marker.chmod(0o400)
-        with self.assertRaises(TaskAlongError):self.plan()
+        with self.assertRaises(CodeSenseiError):self.plan()
         marker.chmod(0o600);marker.write_bytes(old);marker.chmod(0o400)
         self.assertEqual(self.plan(),proof);self.assertEqual(len(self.c.calls),2)
 
@@ -306,7 +306,7 @@ class CaptureSuccessorTests(unittest.TestCase):
             proof=self.plan()
             # The same evidence in another State cannot consume a slot after enrollment.
             self.execute(proof=proof)
-            with self.assertRaises(TaskAlongError):copied.provider_successor_plan(predecessor=self.original['run_id'],reason='capture')
+            with self.assertRaises(CodeSenseiError):copied.provider_successor_plan(predecessor=self.original['run_id'],reason='capture')
         self.assertEqual(len(self.c.calls),3)
 
     def test_competing_keys_create_only_one_capture_child(self):
@@ -322,12 +322,12 @@ class CaptureSuccessorTests(unittest.TestCase):
             done,_=concurrent.futures.wait(futures,timeout=5,return_when=concurrent.futures.FIRST_COMPLETED)
             try:
                 self.assertEqual(len(done),1)
-                with self.assertRaises(TaskAlongError):next(iter(done)).result()
+                with self.assertRaises(CodeSenseiError):next(iter(done)).result()
             finally:release.set()
             successes=[]
             for future in futures:
                 try:successes.append(future.result(timeout=5))
-                except TaskAlongError:pass
+                except CodeSenseiError:pass
         self.assertEqual(len(successes),1);self.assertEqual(len(self.c.calls),3);self.c.assert_original()
 
 

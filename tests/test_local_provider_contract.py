@@ -3,9 +3,9 @@ from dataclasses import FrozenInstanceError
 from pathlib import Path
 import unittest
 
-from taskalong.errors import TaskAlongError
-from taskalong.local_provider_contract import PreparedProviderTask, ProviderLimits
-from taskalong.validation import canonical_bytes
+from code_sensei.errors import CodeSenseiError
+from code_sensei.local_provider_contract import PreparedProviderTask, ProviderLimits
+from code_sensei.validation import canonical_bytes
 
 
 class LocalProviderContractTests(unittest.TestCase):
@@ -35,12 +35,12 @@ class LocalProviderContractTests(unittest.TestCase):
             "max_controller_submissions": (0, 2, True),
         }.items():
             for value in values:
-                with self.subTest(field=field, value=value), self.assertRaises(TaskAlongError):
+                with self.subTest(field=field, value=value), self.assertRaises(CodeSenseiError):
                     ProviderLimits.from_dict(defaults.to_dict() | {field: value})
         for value in ({}, defaults.to_dict() | {"hard_cost_usd": 1}, []):
-            with self.subTest(value=value), self.assertRaises(TaskAlongError):
+            with self.subTest(value=value), self.assertRaises(CodeSenseiError):
                 ProviderLimits.from_dict(value)
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             ProviderLimits(max_output_bytes=16, max_record_bytes=17)
 
     def test_prepared_value_is_a_deep_immutable_copy(self):
@@ -64,11 +64,11 @@ class LocalProviderContractTests(unittest.TestCase):
             {"prompt_file": str(Path.cwd() / "a/../prompt")}, {"requested_model": "x\nflag"},
             {"remaining_budget": {}},
         ):
-            with self.subTest(patch=patch), self.assertRaises(TaskAlongError):
+            with self.subTest(patch=patch), self.assertRaises(CodeSenseiError):
                 PreparedProviderTask.from_dict(self.task() | patch)
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             PreparedProviderTask(canonical_bytes(self.task()) + b"\n")
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             PreparedProviderTask(bytearray(canonical_bytes(self.task())))
 
 

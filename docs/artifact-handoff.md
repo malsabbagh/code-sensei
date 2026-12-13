@@ -69,16 +69,16 @@ For an unchanged declared output, the immutable base tree supplies the identity.
 Use the same public CLI flow as the [ordered fixture](ordered-tasks.md):
 
 ```sh
-taskalong --state-dir STATE validate --spec handoff.json --json
-taskalong --state-dir STATE submit --spec handoff.json --key submit-handoff --json
-taskalong --state-dir STATE authorize RUN_ID --decision-digest SPEC_DIGEST \
+code-sensei --state-dir STATE validate --spec handoff.json --json
+code-sensei --state-dir STATE submit --spec handoff.json --key submit-handoff --json
+code-sensei --state-dir STATE authorize RUN_ID --decision-digest SPEC_DIGEST \
   --scope execute verify commit_candidate --json
-taskalong --state-dir STATE start RUN_ID --key start-handoff --expected-revision REVISION --json
-taskalong --state-dir STATE status RUN_ID --json
-taskalong --state-dir STATE advance RUN_ID --step-id B \
+code-sensei --state-dir STATE start RUN_ID --key start-handoff --expected-revision REVISION --json
+code-sensei --state-dir STATE status RUN_ID --json
+code-sensei --state-dir STATE advance RUN_ID --step-id B \
   --predecessor-digest A_RECEIPT_BLOB_SHA256 --key advance-handoff \
   --expected-revision CURRENT_REVISION --json
-taskalong --state-dir STATE result RUN_ID --json
+code-sensei --state-dir STATE result RUN_ID --json
 ```
 
 Status/result reads never launch or reconcile work. New result views include
@@ -111,7 +111,7 @@ PYTHONPATH=src:tests python -B -m unittest \
 `test_steps` forwards explicit milestone commands to `test_ordered_tasks`;
 ordinary test discovery includes that suite once. Reviewer-required cases need
 the checksum-verified released 0.8.8 reviewer selected through
-`TASKALONG_REVIEW_EXECUTABLE`; core-only runs explicitly withhold acceptance.
+`CODE_SENSEI_REVIEW_EXECUTABLE`; core-only runs explicitly withhold acceptance.
 The [ADR](adr/0015-immutable-artifact-handoff.md) records ownership, compatibility,
 limits, no-follow behavior and the exact qualification boundary. See also
 [installed qualification](qualification.md).

@@ -55,7 +55,7 @@ def main():
     args = parser.parse_args()
     root = Path.cwd()
     value = identity(root, args.os_profile, args.python_profile)
-    if set(value['artifacts']) != {'dist/taskalong-0.1.0a1-py3-none-any.whl', 'dist/taskalong-0.1.0a1.tar.gz'}:
+    if set(value['artifacts']) != {'dist/code_sensei-0.1.0a1-py3-none-any.whl', 'dist/code_sensei-0.1.0a1.tar.gz'}:
         raise ValueError('expected exactly the matching producer wheel and sdist')
     path = root / 'producer-identity.json'
     if args.operation == 'write':

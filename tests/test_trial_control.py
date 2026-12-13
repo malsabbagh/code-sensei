@@ -6,8 +6,8 @@ import unittest
 from unittest.mock import patch
 import uuid
 
-from taskalong.errors import TaskAlongError
-from taskalong.validation import digest, seal_versioned
+from code_sensei.errors import CodeSenseiError
+from code_sensei.validation import digest, seal_versioned
 from test_trial_contracts import example_trial_config, example_trial_spec
 
 
@@ -35,7 +35,7 @@ def example_publish_intent():
     target = {"host": "github.com", "repository_id": 123, "repository_full_name": "example/trial",
               "base_branch": "main", "title": "Fix the agreed example bug", "body_template_digest": "0" * 64}
     target.update(expected_visibility="public", base_commit="a" * 40,
-                  trial_branch="taskalong/example-e1", draft_only=True, final_merge_gate="user",
+                  trial_branch="code_sensei/example-e1", draft_only=True, final_merge_gate="user",
                   disclosure_digest="1" * 64, authorization_ref="2" * 64)
     return {"run_id": str(uuid.uuid4()), "spec_digest": "3" * 64,
             "candidate_commit": "b" * 40, "candidate_tree": "c" * 40, "diff_sha256": "4" * 64,
@@ -46,9 +46,9 @@ def example_publish_intent():
 
 class TrialControlContractTests(unittest.TestCase):
     def test_historical_registration_is_fenced_and_inspection_never_installs_a_route(self):
-        from taskalong.store import Store
-        from taskalong.trial import TrialActivation, TrialDriverConfig, TrialTaskSpec
-        from taskalong.trial_control import inspect_trial_route, register_trial_document
+        from code_sensei.store import Store
+        from code_sensei.trial import TrialActivation, TrialDriverConfig, TrialTaskSpec
+        from code_sensei.trial_control import inspect_trial_route, register_trial_document
         from test_antigravity_store import upgrade_through
         config = TrialDriverConfig.from_dict(seal_versioned("driver-config", example_trial_config(), version="2.8"))
         task = TrialTaskSpec.from_dict(seal_versioned("task-spec", example_trial_spec(), version="2.8"))
@@ -57,7 +57,7 @@ class TrialControlContractTests(unittest.TestCase):
             root = Path(directory).resolve()
             with Store(root / "state") as store:
                 before = list(store.db.iterdump())
-                with self.assertRaises(TaskAlongError) as old:
+                with self.assertRaises(CodeSenseiError) as old:
                     register_trial_document(store, config, operation_key="unfenced")
                 self.assertEqual(old.exception.code, "store_upgrade_required")
                 self.assertEqual(list(store.db.iterdump()), before)
@@ -84,7 +84,7 @@ class TrialControlContractTests(unittest.TestCase):
                 self.assertEqual(list(store.db.iterdump()), before)
 
     def test_activation_is_exact_bounded_intent_not_registration_or_runtime_authority(self):
-        from taskalong.trial import TrialActivation
+        from code_sensei.trial import TrialActivation
         with patch("subprocess.Popen", side_effect=AssertionError("must not launch")), \
                 patch("socket.socket", side_effect=AssertionError("must not connect")):
             value = example_activation()
@@ -95,12 +95,12 @@ class TrialControlContractTests(unittest.TestCase):
                                      ("allowed_effects", ["remote_cancel"]),
                                      ("raw_evidence_digests", []), ("issuer_id", "*"),
                                      ("production_dispatch_allowed", True)):
-                with self.subTest(key=key), self.assertRaises(TaskAlongError):
+                with self.subTest(key=key), self.assertRaises(CodeSenseiError):
                     seal_versioned("trial-activation", value | {key: replacement}, version="2.8")
 
     def test_publish_intent_binds_exact_body_and_target_without_any_publication(self):
         import hashlib
-        from taskalong.trial import TrialPublishIntent
+        from code_sensei.trial import TrialPublishIntent
         value = example_publish_intent()
         value["body_sha256"] = hashlib.sha256(value["body"].encode()).hexdigest()
         record = TrialPublishIntent.from_dict(seal_versioned("publish-intent", value, version="2.8"))
@@ -108,12 +108,12 @@ class TrialControlContractTests(unittest.TestCase):
         for key, replacement in (("body", "Changed without renewed binding"),
                                  ("title", "Changed title"), ("draft_only", False),
                                  ("final_merge_gate", "agent"), ("authorization_ref", "f" * 64)):
-            with self.subTest(key=key), self.assertRaises(TaskAlongError):
+            with self.subTest(key=key), self.assertRaises(CodeSenseiError):
                 TrialPublishIntent.from_dict(seal_versioned("publish-intent", value | {key: replacement}, version="2.8"))
 
     def test_public_private_target_drift_and_conflicts_refuse_without_transport(self):
         import hashlib
-        from taskalong.trial import TrialPublishIntent, TrialTaskSpec, validate_publish_target
+        from code_sensei.trial import TrialPublishIntent, TrialTaskSpec, validate_publish_target
         value = example_publish_intent()
         task = TrialTaskSpec.from_dict(seal_versioned("task-spec", example_trial_spec() | {"publication": value["target"]}, version="2.8"))
         value["spec_digest"] = task.digest
@@ -127,14 +127,14 @@ class TrialControlContractTests(unittest.TestCase):
             for key, replacement in (("visibility", "private"), ("repository_id", 124), ("base_commit", "f" * 40),
                                      ("archived", True), ("disabled", True), ("can_push", False),
                                      ("branch_conflict", True), ("pr_conflict", True)):
-                with self.subTest(key=key), self.assertRaises(TaskAlongError):
+                with self.subTest(key=key), self.assertRaises(CodeSenseiError):
                     validate_publish_target(intent, task, observed_target=observed | {key: replacement})
 
 
 class TrialTargetIdentityTests(unittest.TestCase):
     def linked_targets(self, visibility="public"):
         import hashlib
-        from taskalong.validation import digest
+        from code_sensei.validation import digest
         intent = example_publish_intent()
         intent["target"].update(expected_visibility=visibility, base_branch="release/1.2",
                                 trial_branch="feature/task-1")
@@ -155,7 +155,7 @@ class TrialTargetIdentityTests(unittest.TestCase):
         return result
 
     def valid_target_controls(self):
-        from taskalong.trial import TrialTaskSpec, TrialPublishIntent, validate_publish_target
+        from code_sensei.trial import TrialTaskSpec, TrialPublishIntent, validate_publish_target
         for visibility in ("public", "private"):
             task, intent = self.linked_targets(visibility)
             immutable_task = TrialTaskSpec.from_dict(task)
@@ -166,8 +166,8 @@ class TrialTargetIdentityTests(unittest.TestCase):
         self.assertIsNone(TrialTaskSpec.from_dict(no_publication).to_dict()["publication"])
 
     def assert_invalid_target(self, task, intent, *, case):
-        from taskalong.trial import TrialTaskSpec, TrialPublishIntent, validate_publish_target
-        from taskalong.validation import digest
+        from code_sensei.trial import TrialTaskSpec, TrialPublishIntent, validate_publish_target
+        from code_sensei.validation import digest
         task["digest"] = digest(task)
         intent["spec_digest"] = task["digest"]
         intent["digest"] = digest(intent)
@@ -175,15 +175,15 @@ class TrialTargetIdentityTests(unittest.TestCase):
                                        ("publish-intent", TrialPublishIntent, intent)):
             with self.subTest(case=case, reader=name):
                 before = copy.deepcopy(document)
-                with self.assertRaises(TaskAlongError) as refused:
+                with self.assertRaises(CodeSenseiError) as refused:
                     reader.from_dict(document)
                 self.assertEqual(refused.exception.code, "trial_target_invalid")
                 self.assertEqual(document, before)
-                with self.assertRaises(TaskAlongError) as sealing:
+                with self.assertRaises(CodeSenseiError) as sealing:
                     seal_versioned(name, document, version="2.8")
                 self.assertEqual(sealing.exception.code, "trial_target_invalid")
         with self.subTest(case=case, boundary="linked-target"):
-            with self.assertRaises(TaskAlongError) as refused:
+            with self.assertRaises(CodeSenseiError) as refused:
                 validate_publish_target(TrialPublishIntent.from_dict(intent), TrialTaskSpec.from_dict(task),
                                         observed_target=self.observed_target(intent["target"]))
             self.assertEqual(refused.exception.code, "trial_target_invalid")
@@ -212,12 +212,12 @@ class TrialTargetIdentityTests(unittest.TestCase):
 
 class TrialTimeConsumerTests(unittest.TestCase):
     def assert_typed(self, call, code):
-        with self.assertRaises(TaskAlongError) as refused:
+        with self.assertRaises(CodeSenseiError) as refused:
             call()
         self.assertEqual(refused.exception.code, code)
 
     def test_inspection_uses_the_checked_suffix_and_preserves_original_time(self):
-        from taskalong.trial_control import inspect_trial_route
+        from code_sensei.trial_control import inspect_trial_route
         with patch("subprocess.Popen", side_effect=AssertionError("No process")) as spawn, \
                 patch("socket.socket", side_effect=AssertionError("No network")) as sockets:
             for stamp in ("2026-10-24T12:00:00Z", "2026-10-24Z12:00:00Z"):
@@ -235,8 +235,8 @@ class TrialTimeConsumerTests(unittest.TestCase):
             self.assertEqual((spawn.call_count, sockets.call_count), (0, 0))
 
     def test_activation_readers_and_sealing_share_checked_time_and_window_order(self):
-        from taskalong.trial import TrialActivation
-        from taskalong.trial_control import inspect_trial_route
+        from code_sensei.trial import TrialActivation
+        from code_sensei.trial_control import inspect_trial_route
         value = example_activation()
         value.update(valid_from="2026-10-24T12:00:00Z", valid_until="2026-10-24T13:00:00Z")
         original = seal_versioned("trial-activation", value, version="2.8")

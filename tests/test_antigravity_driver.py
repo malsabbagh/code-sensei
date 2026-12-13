@@ -8,8 +8,8 @@ import unittest
 from copy import deepcopy
 from unittest.mock import patch
 
-from taskalong.errors import TaskAlongError
-from taskalong.validation import canonical_bytes, loads, seal_versioned
+from code_sensei.errors import CodeSenseiError
+from code_sensei.validation import canonical_bytes, loads, seal_versioned
 from test_antigravity_protocol import agy_packet, example_agy_config
 
 
@@ -27,7 +27,7 @@ def agy_context(executable=None):
     provider = seal_versioned("provider-profile", {
         "profile_id": "fixture-agy-route", "revision": 1, "harness": "antigravity", "provider": "google-account",
         "model": {"requested": "fixture-agy-model", "resolved_digest":
-            hashlib.sha256(b"taskalong-agy-fixture-model-v1").hexdigest()},
+            hashlib.sha256(b"code-sensei-agy-fixture-model-v1").hexdigest()},
         "endpoint": "https://fixture.invalid", "auth": {"mode": "account", "credential_ref": "fixture-google-account"},
         "effort": None, "service_tier": None, "auxiliary_routes": [], "unlisted_auxiliary_routes": "deny",
         "allowed_disclosure": "provider-only", "fallback": "forbidden"}, version="2.0")
@@ -54,12 +54,12 @@ def agy_compiler_inputs(config):
 
 class AntigravityDriverProjectionTests(unittest.TestCase):
     def test_explicit_stream_envelope_and_launch_never_select_continuation_or_bypass(self):
-        from taskalong.executors.antigravity_cli import AntigravityCLI, compile_packet, encode_input
+        from code_sensei.executors.antigravity_cli import AntigravityCLI, compile_packet, encode_input
         config, provider = agy_context()
         packet, wire, mapping = compile_packet(*agy_compiler_inputs(config))
         self.assertEqual(packet, wire)
         self.assertEqual(mapping["input_framing"], "agy-user-ndjson/1")
-        self.assertEqual(packet["result_schema_id"], "urn:taskalong:schema:v2.5:worker-result")
+        self.assertEqual(packet["result_schema_id"], "urn:code-sensei:schema:v2.5:worker-result")
         raw = encode_input(packet)
         self.assertTrue(raw.endswith(b"\n"))
         self.assertEqual(len(raw.splitlines()), 1)
@@ -76,12 +76,12 @@ class AntigravityDriverProjectionTests(unittest.TestCase):
             self.assertNotIn(forbidden, argv)
         self.assertEqual(driver.capabilities().native_resume, False)
         self.assertEqual(driver.capabilities().provider_start_lookup, False)
-        with self.assertRaises(TaskAlongError) as production:
+        with self.assertRaises(CodeSenseiError) as production:
             driver.preflight(qualification="production", budget={})
         self.assertEqual(production.exception.code, "runtime_policy_unsupported")
 
     def test_direct_factory_refuses_changed_provider_and_never_falls_back(self):
-        from taskalong.executors.registry import executor_for
+        from code_sensei.executors.registry import executor_for
         config, provider = agy_context()
         for change in ({"model": provider["model"] | {"requested": "fallback"}},
                        {"endpoint": "https://other.invalid"}, {"effort": "high"},
@@ -89,21 +89,21 @@ class AntigravityDriverProjectionTests(unittest.TestCase):
                        {"harness": "cursor", "provider": "cursor-account"}):
             changed = seal_versioned("provider-profile", provider | change, version="2.0")
             rebound = seal_versioned("driver-config", config | {"provider_profile_digest": changed["digest"]}, version="2.6")
-            with self.subTest(change=change), self.assertRaises(TaskAlongError):
+            with self.subTest(change=change), self.assertRaises(CodeSenseiError):
                 executor_for(rebound, provider=changed, task_version="2.6", projection="antigravity-headless-fixture/1")
         for version, projection in (("2.5", "antigravity-headless-fixture/1"), ("2.6", "cursor-print-fixture/1")):
-            with self.assertRaises(TaskAlongError) as mismatch:
+            with self.assertRaises(CodeSenseiError) as mismatch:
                 executor_for(config, provider=provider, task_version=version, projection=projection)
             self.assertEqual(mismatch.exception.code, "adapter_unavailable")
 
     def test_compilation_refuses_native_identity_substitution_and_timeout_fits_remaining_budget(self):
-        from taskalong.executors.antigravity_cli import AntigravityCLI, compile_packet
+        from code_sensei.executors.antigravity_cli import AntigravityCLI, compile_packet
         config, provider = agy_context()
         fields, admission = agy_compiler_inputs(config)
         for change in ({"session_policy": "continue"}, {"session_id": fields["attempt_id"]},
                        {"bindings": fields["bindings"] | {"driver_config_digest": "f" * 64}},
-                       {"result_schema_id": "urn:taskalong:schema:v1:worker-result"}):
-            with self.subTest(change=change), self.assertRaises(TaskAlongError):
+                       {"result_schema_id": "urn:code-sensei:schema:v1:worker-result"}):
+            with self.subTest(change=change), self.assertRaises(CodeSenseiError):
                 compile_packet(fields | change, admission)
         fields["remaining_budget"]["attempt_seconds"] = 1
         packet, _, _ = compile_packet(fields, admission)
@@ -113,7 +113,7 @@ class AntigravityDriverProjectionTests(unittest.TestCase):
 
 class AntigravityOwnedProcessTests(unittest.TestCase):
     def test_original_fixture_uses_exact_stdin_and_observes_conversation_after_owned_cessation(self):
-        from taskalong.executors.antigravity_cli import AntigravityCLI, compile_packet, encode_input
+        from code_sensei.executors.antigravity_cli import AntigravityCLI, compile_packet, encode_input
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             executable = root / "fake-agy"
@@ -153,7 +153,7 @@ class AntigravityOwnedProcessTests(unittest.TestCase):
                         self.assertIsNone(result["result"])
 
     def test_workspace_resolution_fault_after_owned_completion_never_returns_success(self):
-        from taskalong.executors import antigravity_cli as agy
+        from code_sensei.executors import antigravity_cli as agy
         for error_type in (OSError, RuntimeError):
             with self.subTest(fault=error_type.__name__), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory).resolve()
@@ -199,13 +199,13 @@ class AntigravityOwnedProcessTests(unittest.TestCase):
 
 
 from test_execution_bindings import BindingFixture
-from taskalong.validation import digest
+from code_sensei.validation import digest
 class AntigravityBindingFixture(BindingFixture):
     """Neutral M4 fixture with a separate original Antigravity worker and v1 verifier."""
     def setUp(self):
         super().setUp()
-        from taskalong.api import RunService
-        from taskalong.store import Store
+        from code_sensei.api import RunService
+        from code_sensei.store import Store
         from test_antigravity_store import upgrade_through
         self.service.close()
         with Store.maintenance(self.state) as store:
@@ -305,7 +305,7 @@ class AntigravityPublicLifecycleTests(AntigravityBindingFixture, unittest.TestCa
             self.assertNotIn(canary, canonical_bytes(public).decode())
 
     def test_finished_failure_cannot_block_a_newly_prepared_restart(self):
-            import taskalong.workflow as workflow
+            import code_sensei.workflow as workflow
             self.mode_file.write_text('{"mode":"scope_claim_mismatch"}')
             self.service.configure_execution(**self.configuration)
             run, _ = self.submit(self.task)
@@ -397,7 +397,7 @@ class AntigravityPublicLifecycleTests(AntigravityBindingFixture, unittest.TestCa
             self.assertIsNone(stopped["acceptance_id"])
 
     def test_corrupt_completed_capture_is_refused_by_every_consuming_public_read(self):
-            from taskalong.store import encode
+            from code_sensei.store import encode
             self.service.configure_execution(**self.configuration)
             run, _ = self.submit(self.task)
             self.start(run)
@@ -434,7 +434,7 @@ class AntigravityPublicLifecycleTests(AntigravityBindingFixture, unittest.TestCa
                         db.execute("UPDATE attempts SET document=? WHERE attempt_id=?", (encode(changed), attempt_id))
                     before = self.service._store.db.total_changes
                     for label, action in actions.items():
-                        with self.subTest(index=index, action=label), self.assertRaises(TaskAlongError) as failure:
+                        with self.subTest(index=index, action=label), self.assertRaises(CodeSenseiError) as failure:
                             action()
                         self.assertEqual(failure.exception.code, "agy_capture_invalid")
                     self.assertEqual(self.service._store.db.total_changes, before)
@@ -485,7 +485,7 @@ class AntigravityAdmissionTests(AntigravityBindingFixture, unittest.TestCase):
                     return resolve(path, *args, **kwargs)
                 with self.subTest(fault=error_type.__name__, strict=strict):
                     with patch.object(Path, "resolve", fail_selected):
-                        with self.assertRaises(TaskAlongError) as failure:
+                        with self.assertRaises(CodeSenseiError) as failure:
                             self.start(run)
                     self.assertEqual(calls, [strict])
                     self.assertEqual(failure.exception.code, "runtime_unavailable")
@@ -500,18 +500,18 @@ class AntigravityAdmissionTests(AntigravityBindingFixture, unittest.TestCase):
                     self.assert_no_attempt(run)
 
     def test_executable_preflight_preserves_positive_policy_and_changed_byte_outcomes(self):
-        from taskalong.executors.antigravity_cli import AntigravityCLI
+        from code_sensei.executors.antigravity_cli import AntigravityCLI
         driver = AntigravityCLI(self.driver_config, provider=self.provider)
         self.assertIsNone(driver.preflight(qualification="synthetic", budget={}))
         alias = self.root / "unapproved-alias"
         alias.symlink_to(self.executable)
         fields = self.driver_config | {"executable": self.driver_config["executable"] | {"path": str(alias)}}
         aliased = AntigravityCLI(seal_versioned("driver-config", fields, version="2.6"), provider=self.provider)
-        with self.assertRaises(TaskAlongError) as policy:
+        with self.assertRaises(CodeSenseiError) as policy:
             aliased.preflight(qualification="synthetic", budget={})
         self.assertEqual(policy.exception.code, "runtime_policy_invalid")
         self.executable.write_text(self.executable.read_text() + "\n# changed pinned fixture bytes\n")
-        with self.assertRaises(TaskAlongError) as changed:
+        with self.assertRaises(CodeSenseiError) as changed:
             driver.preflight(qualification="synthetic", budget={})
         self.assertEqual(changed.exception.code, "runtime_changed")
         self.assertEqual(self.invocations(), [])
@@ -519,8 +519,8 @@ class AntigravityAdmissionTests(AntigravityBindingFixture, unittest.TestCase):
 
 class AntigravityCaptureFaultTests(AntigravityBindingFixture, unittest.TestCase):
     def stopped_fault(self, change):
-        from taskalong.executors.antigravity_cli import AntigravityCLI
-        from taskalong.workflow import drive_run
+        from code_sensei.executors.antigravity_cli import AntigravityCLI
+        from code_sensei.workflow import drive_run
         self.service.configure_execution(**self.configuration)
         run, _ = self.submit(self.task)
         with patch.object(self.service._workflow, "_launch_supervisor"):
@@ -593,13 +593,13 @@ class AntigravityCaptureFaultTests(AntigravityBindingFixture, unittest.TestCase)
 
 class AntigravityPredecessorTests(AntigravityBindingFixture, unittest.TestCase):
     def completed_before_freeze(self):
-        from taskalong.workflow import Workflow, drive_run
+        from code_sensei.workflow import Workflow, drive_run
         self.service.configure_execution(**self.configuration)
         run, _ = self.submit(self.task)
         with patch.object(self.service._workflow, "_launch_supervisor"):
             prepared = self.start(run)
         # A controlled refusal, not a fake successful verifier or new authority.
-        with patch.object(Workflow, "verify", side_effect=TaskAlongError("authority_missing", "Synthetic expired verifier boundary.", exit_code=3)):
+        with patch.object(Workflow, "verify", side_effect=CodeSenseiError("authority_missing", "Synthetic expired verifier boundary.", exit_code=3)):
             drive_run(self.state, run["run_id"], prepared["active_attempt_id"])
         stopped = self.service.inspect(run["run_id"])
         attempt = self.service._store.detail("attempts", prepared["active_attempt_id"])
@@ -612,7 +612,7 @@ class AntigravityPredecessorTests(AntigravityBindingFixture, unittest.TestCase):
         return stopped, attempt
 
     def corrupt_previous(self, attempt):
-        from taskalong.store import encode
+        from code_sensei.store import encode
         attempt = deepcopy(attempt)
         attempt["antigravity_capture"]["observation"]["frame_count"] += 1
         attempt["antigravity_capture"]["digest"] = digest(attempt["antigravity_capture"])
@@ -636,7 +636,7 @@ class AntigravityPredecessorTests(AntigravityBindingFixture, unittest.TestCase):
         for error_type in (OSError, RuntimeError):
             for label, action in actions.items():
                 with self.subTest(fault=error_type.__name__, action=label):
-                    with workspace_resolution_fault(workspace, error_type), self.assertRaises(TaskAlongError) as failure:
+                    with workspace_resolution_fault(workspace, error_type), self.assertRaises(CodeSenseiError) as failure:
                         action()
                     self.assertEqual(failure.exception.code, "agy_capture_invalid")
                     self.assertEqual(failure.exception.exit_code, 70)
@@ -655,7 +655,7 @@ class AntigravityPredecessorTests(AntigravityBindingFixture, unittest.TestCase):
         self.corrupt_previous(previous)
         lease = self.service._store.lease(stopped)
         before = self.service._store.db.total_changes
-        with self.assertRaises(TaskAlongError) as failure:
+        with self.assertRaises(CodeSenseiError) as failure:
             self.service.resume(stopped["run_id"], mode="restart", operation_key="corrupt-predecessor", expected_revision=stopped["revision"])
         self.assertEqual(failure.exception.code, "agy_capture_invalid")
         self.assertEqual(self.service._store.db.total_changes, before)
@@ -664,7 +664,7 @@ class AntigravityPredecessorTests(AntigravityBindingFixture, unittest.TestCase):
         self.assertEqual(len(self.invocations()), 1)
 
     def test_intact_completed_predecessor_allows_explicit_fresh_restart(self):
-        from taskalong.workflow import drive_run
+        from code_sensei.workflow import drive_run
         stopped, previous = self.completed_before_freeze()
         with patch.object(self.service._workflow, "_launch_supervisor"):
             prepared = self.service.resume(stopped["run_id"], mode="restart", operation_key="intact-predecessor", expected_revision=stopped["revision"])
@@ -674,7 +674,7 @@ class AntigravityPredecessorTests(AntigravityBindingFixture, unittest.TestCase):
         self.assertNotEqual(self.invocations()[0]["session_id"], self.invocations()[1]["session_id"])
 
     def test_corruption_after_restart_prepare_prevents_target_dispatch(self):
-        from taskalong.workflow import drive_run
+        from code_sensei.workflow import drive_run
         stopped, previous = self.completed_before_freeze()
         with patch.object(self.service._workflow, "_launch_supervisor"):
             prepared = self.service.resume(stopped["run_id"], mode="restart", operation_key="prepared-predecessor", expected_revision=stopped["revision"])
@@ -692,14 +692,14 @@ class AntigravityPredecessorTests(AntigravityBindingFixture, unittest.TestCase):
 
     def test_interrupted_reacquisition_validates_completed_predecessor(self):
         stopped, previous = self.completed_before_freeze()
-        with patch.object(self.service._workflow, "_workspace_ready", side_effect=TaskAlongError("synthetic_reacquire_interruption", "Synthetic interruption after generation advance.", effect_outcome="uncertain")):
-            with self.assertRaises(TaskAlongError):
+        with patch.object(self.service._workflow, "_workspace_ready", side_effect=CodeSenseiError("synthetic_reacquire_interruption", "Synthetic interruption after generation advance.", effect_outcome="uncertain")):
+            with self.assertRaises(CodeSenseiError):
                 self.service.resume(stopped["run_id"], mode="restart", operation_key="interrupted-predecessor", expected_revision=stopped["revision"])
         self.corrupt_previous(previous)
         interrupted = self.service.inspect(stopped["run_id"])
         before = self.service._store.db.total_changes
         with patch.object(self.service._workflow, "_launch_supervisor") as launch:
-            with self.assertRaises(TaskAlongError) as failure:
+            with self.assertRaises(CodeSenseiError) as failure:
                 self.service.reconcile(stopped["run_id"], operation_key="recover-predecessor", expected_revision=interrupted["revision"])
         self.assertEqual(failure.exception.code, "agy_capture_invalid")
         launch.assert_not_called()
@@ -735,9 +735,9 @@ class AntigravityRecoveryTests(AntigravityBindingFixture, unittest.TestCase):
 
 class AntigravityRemoteRefusalTests(AntigravityBindingFixture, unittest.TestCase):
     def test_remote_cancellation_refuses_even_when_approved_start_evidence_satisfies_binding(self):
-            from taskalong.bindings import ExecutionBinding, HarnessInstallation, ProviderProfile
-            from taskalong.qualification import EvidenceStore, QualificationReceipt, TrustPolicy, evaluate
-            from taskalong.store import now
+            from code_sensei.bindings import ExecutionBinding, HarnessInstallation, ProviderProfile
+            from code_sensei.qualification import EvidenceStore, QualificationReceipt, TrustPolicy, evaluate
+            from code_sensei.store import now
             from test_qualification import policy_for, reference
             self.binding = seal_versioned("execution-binding", self.binding | {
                 "required_capabilities": ["remote_cancellation", "start"]}, version="2.0")
@@ -759,7 +759,7 @@ class AntigravityRemoteRefusalTests(AntigravityBindingFixture, unittest.TestCase
                 trust=TrustPolicy.from_dict(self.trust), evidence=EvidenceStore.from_blobs(blobs), now=now(), minimum_level="offline_fixture")
             self.assertTrue(decision.decision.to_dict()["requirements_satisfied"])
             before = self.service._store.db.total_changes
-            with self.assertRaises(TaskAlongError) as failure:
+            with self.assertRaises(CodeSenseiError) as failure:
                 self.service.configure_execution(**self.configuration)
             self.assertEqual(failure.exception.code, "remote_cancellation_unsupported")
             self.assertEqual(self.service._store.db.total_changes, before)

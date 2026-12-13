@@ -1,6 +1,6 @@
 # Security guidance
 
-TaskAlong is an experimental local Python task engine. Its strict contracts,
+Code Sensei is an experimental local Python task engine. Its strict contracts,
 SQLite transactions, owned worktrees, independent evidence and explicit effect
 authority are exercised with synthetic fixtures. Production executor dispatch
 remains blocked until the complete runtime isolation contract is qualified.

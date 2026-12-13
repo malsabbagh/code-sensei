@@ -9,8 +9,8 @@ import unittest
 from unittest.mock import patch
 
 from helpers import ServiceFixture
-from taskalong.errors import TaskAlongError
-from taskalong.store import Store
+from code_sensei.errors import CodeSenseiError
+from code_sensei.store import Store
 
 
 class TrialPreReviewCheckpointTests(ServiceFixture, unittest.TestCase):
@@ -30,7 +30,7 @@ class TrialPreReviewCheckpointTests(ServiceFixture, unittest.TestCase):
 
         def verify(expected_revision, *, environment=None):
             return subprocess.run(
-                [sys.executable, "-m", "taskalong", "--state-dir", str(self.state),
+                [sys.executable, "-m", "code_sensei", "--state-dir", str(self.state),
                  "verify", checkpoint["run_id"], "--key", "offline-checkpoint",
                  "--expected-revision", str(expected_revision), "--json"],
                 cwd=self.root, env=environment, capture_output=True, text=True, timeout=15,
@@ -104,8 +104,8 @@ class TrialPreReviewCheckpointTests(ServiceFixture, unittest.TestCase):
 
     def test_same_key_holds_when_authority_expired(self):
         stopped, _, _ = self._interrupt_first_verification("diff_bytes")
-        with patch("taskalong.store.now", return_value="2100-01-01T00:00:00Z"):
-            with self.assertRaises(TaskAlongError) as refused:
+        with patch("code_sensei.store.now", return_value="2100-01-01T00:00:00Z"):
+            with self.assertRaises(CodeSenseiError) as refused:
                 self.service.verify(stopped["run_id"], operation_key="offline-checkpoint",
                                     expected_revision=stopped["revision"])
         self.assertEqual(refused.exception.code, "authority_missing")

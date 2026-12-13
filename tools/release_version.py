@@ -40,7 +40,7 @@ def _init_version(data):
   try:
     tree = ast.parse(data)
   except (SyntaxError, ValueError, RecursionError) as e:
-    raise ValueError(f'invalid src/taskalong/__init__.py: {e}') from None
+    raise ValueError(f'invalid src/code_sensei/__init__.py: {e}') from None
   found = []
   for n in ast.walk(tree):
     ts = n.targets if isinstance(n, ast.Assign) else [n.target] if isinstance(n, (ast.AnnAssign, ast.AugAssign, ast.NamedExpr)) else []
@@ -86,7 +86,7 @@ def check_tree(root, tag):
   py, npm, want = v['python'], v['npm'], v['tag']
   if tag != want:
     raise ValueError(f'tag: expected {want}, got {tag!r}')
-  init = _init_version(_read(root, 'src/taskalong/__init__.py'))
+  init = _init_version(_read(root, 'src/code_sensei/__init__.py'))
   if init != py:
     raise ValueError(f'__version__: expected {py}, got {init!r}')
   try:
@@ -96,14 +96,14 @@ def check_tree(root, tag):
   if not isinstance(pkg, dict):
     raise ValueError('package.json must be an object')
   name, pver = pkg.get('name'), pkg.get('version')
-  if name != '@taskalong/cli':
-    raise ValueError(f'package.json name: expected @taskalong/cli, got {name!r}')
+  if name != '@code-sensei/cli':
+    raise ValueError(f'package.json name: expected @code-sensei/cli, got {name!r}')
   if pver != npm:
     raise ValueError(f'package.json version: expected {npm}, got {pver!r}')
-  meta = pkg.get('taskalong')
+  meta = pkg.get('codeSensei')
   got = meta.get('pythonVersion') if isinstance(meta, dict) else None
   if got != py:
-    raise ValueError(f'package.json taskalong.pythonVersion: expected {py}, got {got!r}')
+    raise ValueError(f'package.json codeSensei.pythonVersion: expected {py}, got {got!r}')
   return v
 
 def main(argv=None):

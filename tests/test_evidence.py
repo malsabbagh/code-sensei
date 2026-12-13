@@ -5,7 +5,7 @@ from pathlib import Path
 import sys
 import unittest
 
-from taskalong.errors import TaskAlongError
+from code_sensei.errors import CodeSenseiError
 from helpers import ServiceFixture, git
 
 

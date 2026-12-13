@@ -3,9 +3,9 @@ import json
 import unittest
 from unittest.mock import patch
 
-from taskalong.errors import TaskAlongError
-from taskalong.executors.claude_local import create_adapter
-from taskalong.executors.claude_local_config import validate_config
+from code_sensei.errors import CodeSenseiError
+from code_sensei.executors.claude_local import create_adapter
+from code_sensei.executors.claude_local_config import validate_config
 
 
 def config(backend="anthropic", **changes):
@@ -38,7 +38,7 @@ class ClaudeLocalConfigTests(unittest.TestCase):
         self.adapter = create_adapter()
 
     def assert_refused(self, value, code=None):
-        with self.assertRaises(TaskAlongError) as error:
+        with self.assertRaises(CodeSenseiError) as error:
             validate_config(value)
         if code:
             self.assertEqual(error.exception.code, code)
@@ -110,7 +110,7 @@ class ClaudeLocalConfigTests(unittest.TestCase):
             raw = config(backend, effort="xhigh")
             invocation = self.adapter.build_invocation(raw, binding(raw), LOCATIONS)
             self.assertEqual(invocation["native_effort_argument"], "xhigh")
-            with self.assertRaises(TaskAlongError) as error:
+            with self.assertRaises(CodeSenseiError) as error:
                 self.adapter.build_invocation(raw, binding(raw, required_guarantees=["hard_cost_cap"]), LOCATIONS)
             self.assertEqual(error.exception.code, "claude_local_guarantee_unsupported")
 
@@ -157,12 +157,12 @@ class ClaudeLocalConfigTests(unittest.TestCase):
         for change in ({"backend": "ollama"}, {"requested_model": "other"},
                        {"expected_reported_model": "other"}, {"requested_effort": "high"},
                        {"context": "native-only"}):
-            with self.subTest(change=change), self.assertRaises(TaskAlongError) as error:
+            with self.subTest(change=change), self.assertRaises(CodeSenseiError) as error:
                 self.adapter.build_invocation(config(), binding(**change), LOCATIONS)
             self.assertEqual(error.exception.code, "claude_local_configuration_mismatch")
         for change in ({"prompt_file": "/elsewhere/prompt"}, {"workspace": "/private/task/control/work"},
                        {"control_root": "/private/task/work/control"}, {"workspace": "relative"}):
-            with self.subTest(change=change), self.assertRaises(TaskAlongError):
+            with self.subTest(change=change), self.assertRaises(CodeSenseiError):
                 self.adapter.build_invocation(config(), binding(), LOCATIONS | change)
 
     def test_pure_seams_do_not_open_files_run_processes_or_read_auth(self):

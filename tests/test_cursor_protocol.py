@@ -9,8 +9,8 @@ import uuid
 
 from jsonschema import Draft202012Validator
 
-from taskalong.errors import TaskAlongError
-from taskalong.validation import loads, schema, schema_names, seal_versioned
+from code_sensei.errors import CodeSenseiError
+from code_sensei.validation import loads, schema, schema_names, seal_versioned
 
 
 def example_cursor_config():
@@ -19,9 +19,9 @@ def example_cursor_config():
         "projection": "cursor-print-fixture/1", "wire_version": "2.5",
         "installation_digest": "a" * 64, "provider_profile_digest": "b" * 64,
         "qualification": "synthetic", "registration": "operator_registered_fixture",
-        "executable": {"path": "/opt/taskalong/fixture-cursor", "sha256": "c" * 64},
+        "executable": {"path": "/opt/code_sensei/fixture-cursor", "sha256": "c" * 64},
         "credential_ref": "fixture-cursor-account",
-        "expected_reported_model": "taskalong-fixture-cursor-model",
+        "expected_reported_model": "code-sensei-fixture-cursor-model",
         "policy_digests": {"instructions": "d" * 64, "tools": "e" * 64,
                            "worker_sandbox": "f" * 64, "check_binding": "1" * 64},
         "launch": {"mode": "print", "input_format": "text", "output_format": "stream-json",
@@ -40,7 +40,7 @@ def cursor_packet():
             "workspace_id": str(uuid.uuid4()), "lease_generation": 1,
             "driver_config_digest": "a" * 64, "provider_profile_digest": "b" * 64},
         "remaining_budget": task["budget"], "qualification": "synthetic", "extensions": {},
-        "result_schema_id": "urn:taskalong:schema:v2.5:worker-result",
+        "result_schema_id": "urn:code-sensei:schema:v2.5:worker-result",
         "binding_digest": "4" * 64, "admission_digest": "3" * 64,
         "projection": "cursor-print-fixture/1", "session_policy": "fresh", "allowed_tools": ["Edit"],
     }, version="2.5")
@@ -63,9 +63,9 @@ class CursorContractTests(unittest.TestCase):
         for name in schema_names(version="2.5"):
             with self.subTest(resource=name):
                 value = schema(name, version="2.5")
-                self.assertEqual(value["$id"], "urn:taskalong:schema:v2.5:" + name)
+                self.assertEqual(value["$id"], "urn:code-sensei:schema:v2.5:" + name)
                 Draft202012Validator.check_schema(value)
-        from taskalong.executors.config import CursorDriverConfig, DriverConfig, read_driver_config
+        from code_sensei.executors.config import CursorDriverConfig, DriverConfig, read_driver_config
         value = seal_versioned("driver-config", example_cursor_config(), version="2.5")
         document = read_driver_config(value)
         self.assertIsInstance(document, CursorDriverConfig)
@@ -74,17 +74,17 @@ class CursorContractTests(unittest.TestCase):
         self.assertEqual(document.to_bytes(), before)
         with self.assertRaises(FrozenInstanceError):
             document._canonical = b"{}"
-        with self.assertRaises(TaskAlongError):
+        with self.assertRaises(CodeSenseiError):
             DriverConfig.from_dict(document.to_dict())
-        with self.assertRaises(TaskAlongError) as failure:
+        with self.assertRaises(CodeSenseiError) as failure:
             seal_versioned("driver-config", example_cursor_config() | {
                 "launch": example_cursor_config()["launch"] | {"extra_args": ["--force"]}}, version="2.5")
         self.assertEqual(failure.exception.code, "schema_validation")
         prior = json.loads((Path(__file__).parent / "fixtures/m6-contract-hashes.json").read_text())
         self.assertEqual(len(prior), 42)
         for path, expected in prior.items():
-            resource = path.removeprefix("src/taskalong/resources/")
-            self.assertEqual(hashlib.sha256(resources.files("taskalong.resources").joinpath(resource).read_bytes()).hexdigest(), expected)
+            resource = path.removeprefix("src/code_sensei/resources/")
+            self.assertEqual(hashlib.sha256(resources.files("code_sensei.resources").joinpath(resource).read_bytes()).hexdigest(), expected)
 
 
 class CursorProtocolTests(unittest.TestCase):
@@ -92,7 +92,7 @@ class CursorProtocolTests(unittest.TestCase):
         self.packet = cursor_packet()
         self.worker = cursor_worker(self.packet)
         self.session = str(uuid.uuid4())
-        self.model = "taskalong-fixture-cursor-model"
+        self.model = "code-sensei-fixture-cursor-model"
         self.init = {"type": "system", "subtype": "init", "session_id": self.session, "model": self.model}
         self.terminal = {"type": "result", "subtype": "success", "is_error": False,
                          "session_id": self.session, "result": " \n" + json.dumps(self.worker) + "\t"}
@@ -101,12 +101,12 @@ class CursorProtocolTests(unittest.TestCase):
         return b"".join((json.dumps(event, ensure_ascii=False) + "\n").encode() for event in events)
 
     def decoder(self, **limits):
-        from taskalong.executors.cursor_protocol import CursorStreamDecoder
+        from code_sensei.executors.cursor_protocol import CursorStreamDecoder
         return CursorStreamDecoder(self.packet, expected_model=self.model, **limits)
 
     def expect_wire_failure(self, events, code=None, *, exit_code=0, **limits):
         decoder = self.decoder(**limits)
-        with self.assertRaises(TaskAlongError) as failure:
+        with self.assertRaises(CodeSenseiError) as failure:
             decoder.feed(self.wire(*events))
             decoder.finish(exit_code=exit_code)
         if code is not None:
@@ -114,7 +114,7 @@ class CursorProtocolTests(unittest.TestCase):
         self.assertEqual(failure.exception.effect_outcome, "uncertain")
 
     def test_fresh_session_is_observed_separately_from_untouched_worker_result(self):
-        from taskalong.executors.cursor_protocol import CursorStreamDecoder
+        from code_sensei.executors.cursor_protocol import CursorStreamDecoder
         decoder = CursorStreamDecoder(self.packet, expected_model=self.model)
         raw = self.wire(self.init, self.terminal)
         self.packet["digest"] = "f" * 64
@@ -146,7 +146,7 @@ class CursorProtocolTests(unittest.TestCase):
         self.assertEqual(turn.frames, 5)
         incomplete = self.decoder()
         incomplete.feed(self.wire(self.init, assistant))
-        with self.assertRaises(TaskAlongError) as failure:
+        with self.assertRaises(CodeSenseiError) as failure:
             incomplete.finish(exit_code=0)
         self.assertEqual(failure.exception.code, "cursor_stream_incomplete")
         self.assertEqual(failure.exception.effect_outcome, "uncertain")
@@ -241,13 +241,13 @@ class CursorProtocolTests(unittest.TestCase):
         for content in malformed:
             with self.subTest(raw=content[:40]):
                 decoder = self.decoder()
-                with self.assertRaises(TaskAlongError) as failure:
+                with self.assertRaises(CodeSenseiError) as failure:
                     decoder.feed(content)
                 self.assertEqual(failure.exception.code, "cursor_frame_invalid")
                 self.assertEqual(failure.exception.effect_outcome, "uncertain")
         decoder = self.decoder()
         decoder.feed(raw[:-1])
-        with self.assertRaises(TaskAlongError) as failure:
+        with self.assertRaises(CodeSenseiError) as failure:
             decoder.finish(exit_code=0)
         self.assertEqual(failure.exception.code, "cursor_truncated_frame")
         self.expect_wire_failure([self.init, self.terminal], "cursor_output_limit", max_output_bytes=len(raw) - 1)
@@ -258,16 +258,16 @@ class CursorProtocolTests(unittest.TestCase):
         for limits in ({"max_output_bytes": True}, {"max_output_bytes": 0},
                        {"max_line_bytes": 0}, {"max_line_bytes": 2 * 1024 * 1024},
                        {"max_frames": False}, {"max_frames": 4097}):
-            with self.subTest(limits=limits), self.assertRaises(TaskAlongError) as failure:
+            with self.subTest(limits=limits), self.assertRaises(CodeSenseiError) as failure:
                 self.decoder(**limits)
             self.assertEqual(failure.exception.code, "cursor_decoder_limits_invalid")
         decoder = self.decoder()
-        with self.assertRaises(TaskAlongError) as original:
+        with self.assertRaises(CodeSenseiError) as original:
             decoder.feed(self.wire(self.init, self.terminal | {"is_error": True}))
-        with self.assertRaises(TaskAlongError) as subsequent:
+        with self.assertRaises(CodeSenseiError) as subsequent:
             decoder.feed(self.wire(self.terminal))
         self.assertIs(original.exception, subsequent.exception)
-        with self.assertRaises(TaskAlongError) as eof:
+        with self.assertRaises(CodeSenseiError) as eof:
             decoder.finish(exit_code=0)
         self.assertIs(original.exception, eof.exception)
 

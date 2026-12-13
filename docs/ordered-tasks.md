@@ -31,17 +31,17 @@ selection as the setup; these environment values do not edit Git configuration.
 
 ```sh
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
-taskalong --state-dir /absolute/new-ordered-example/state validate \
+code-sensei --state-dir /absolute/new-ordered-example/state validate \
   --spec /absolute/new-ordered-example/task.json --json
-taskalong --state-dir /absolute/new-ordered-example/state submit \
+code-sensei --state-dir /absolute/new-ordered-example/state submit \
   --spec /absolute/new-ordered-example/task.json --key submit-example --json
 # Use the returned run_id, spec_digest and revision.
-taskalong --state-dir /absolute/new-ordered-example/state authorize RUN_ID \
+code-sensei --state-dir /absolute/new-ordered-example/state authorize RUN_ID \
   --decision-digest SPEC_DIGEST --scope execute verify commit_candidate --json
-taskalong --state-dir /absolute/new-ordered-example/state start RUN_ID \
+code-sensei --state-dir /absolute/new-ordered-example/state start RUN_ID \
   --key start-example --expected-revision REVISION --json
-taskalong --state-dir /absolute/new-ordered-example/state status RUN_ID --json
-taskalong --state-dir /absolute/new-ordered-example/state result RUN_ID --json
+code-sensei --state-dir /absolute/new-ordered-example/state status RUN_ID --json
+code-sensei --state-dir /absolute/new-ordered-example/state result RUN_ID --json
 ```
 
 After A stops, `steps` shows A `completed` and B `pending`, `state` is `ready`,
@@ -49,10 +49,10 @@ After A stops, `steps` shows A `completed` and B `pending`, `state` is `ready`,
 Copy A's `receipt_digest` and the current `revision` from status. Advance once:
 
 ```sh
-taskalong --state-dir /absolute/new-ordered-example/state advance RUN_ID \
+code-sensei --state-dir /absolute/new-ordered-example/state advance RUN_ID \
   --step-id B --predecessor-digest A_RECEIPT_DIGEST \
   --key advance-example --expected-revision CURRENT_REVISION --json
-taskalong --state-dir /absolute/new-ordered-example/state result RUN_ID --json
+code-sensei --state-dir /absolute/new-ordered-example/state result RUN_ID --json
 ```
 
 B edits only its own file in the retained workspace. After B completes, the

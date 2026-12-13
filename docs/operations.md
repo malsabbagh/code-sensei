@@ -1,6 +1,6 @@
 # Local operations
 
-Use the installed console script or `python -m taskalong`. The CLI's `--help` is
+Use the installed console script or `python -m code_sensei`. The CLI's `--help` is
 the authoritative command syntax for this experimental foundation. Start with version
 and model-free doctor output; missing credentials, authorization, compatible
 profile, containment or reviewer remain typed blockers. Doctor never logs in,
@@ -32,19 +32,19 @@ forbidden. Retirement does not add a historical result API or restore execution
 authority.
 
 State belongs outside repositories and site-packages. Linux defaults to
-`$XDG_STATE_HOME/taskalong` (absolute paths only) or `~/.local/state/taskalong`;
-macOS defaults to `~/Library/Application Support/TaskAlong`. An explicit operator
+`$XDG_STATE_HOME/code-sensei` (absolute paths only) or `~/.local/state/code-sensei`;
+macOS defaults to `~/Library/Application Support/CodeSensei`. An explicit operator
 state directory must be private, owned by the current OS user and have no
 symlinked control paths. On macOS, resolve an operating-system temporary-root
 alias before selecting a scratch state directory. Never chmod an existing shared
 directory to make it pass. Local filesystems and one trusted OS operator are the
 supported model; multi-user stores and network shares are unsupported.
 
-New stores carry the `application=taskalong` metadata tag. Untagged or foreign
+New stores carry the `application=code-sensei` metadata tag. Untagged or foreign
 application stores are rejected with `unsupported_store_application`; do not
 relabel them to bypass this check. This candidate does not import or migrate
 another installation's stores, worktrees or sessions. Preserve those records
-and use their owning application. TaskAlong uses its own state/control paths.
+and use their owning application. Code Sensei uses its own state/control paths.
 
 The state store uses SQLite WAL, foreign keys, full synchronous transactions and
 bounded busy waits. A transaction advances one run revision and appends its
@@ -56,7 +56,7 @@ copying only a live database file without its WAL.
 
 Repository registration binds its canonical Git common directory to one state
 store. A common-directory OS lock serializes admission and a lease fences mutable
-work. Keep the primary checkout clean and unchanged. TaskAlong retains owned marked
+work. Keep the primary checkout clean and unchanged. Code Sensei retains owned marked
 worktrees and branches after completion and never stashes, resets, adopts foreign
 work or performs automatic cleanup. Do not remove its live lock file. Dirty or
 foreign workspaces and unknown processes require operator reconciliation.
@@ -65,7 +65,7 @@ After a cancelled, failed, accepted or draft-published run is quiescent, the
 operator can release repository exclusivity explicitly:
 
 ```sh
-taskalong --state-dir /absolute/private/state retire-workspace RUN_ID \
+code-sensei --state-dir /absolute/private/state retire-workspace RUN_ID \
   --expected-revision REVISION --key unique-retirement-key --json
 ```
 
@@ -85,7 +85,7 @@ must not read private control state or credential paths, change Git metadata,
 write outside the exact workspace, or access network. A missing sandbox capability
 blocks execution. Inference source disclosure remains a separate operator grant
 from disabling tool network access. Runtime session retention is owned by Codex;
-TaskAlong does not delete or migrate those sessions.
+Code Sensei does not delete or migrate those sessions.
 
 Submit creates immutable task state without launching work. Start requires
 separately admitted local-effect/inference authority. Status is read-only. Cancel
@@ -126,7 +126,7 @@ their own semantics. Interrupting a client of a detached worker still does not
 cancel that worker; use the explicit cancellation operation.
 
 The [installed fixture walkthrough](fixture-walkthrough.md) is also available as
-`taskalong guide`. Synthetic command launchers require explicit `configure-sandbox`
+`code-sensei guide`. Synthetic command launchers require explicit `configure-sandbox`
 admission and make no containment claim. Reviewer setup should select both the
 reviewer executable and its Python interpreter from the intended installed venv.
 A missing executable returns `review_executable_missing` with an actionable
@@ -207,7 +207,7 @@ constructor timeout is unresolved and its latency is not qualified by this proof
 The trusted Python operator API performs the complete sequence:
 
 ```python
-from taskalong.store import Store
+from code_sensei.store import Store
 
 # All paths are operator-selected private local locations. Backup and restore
 # must be new, separate directories outside the original control directory.
@@ -254,12 +254,12 @@ complete=True)` inside the same maintenance context. The original
 `Store.backup(new_sqlite_path)` API remains a SQLite-only snapshot and is not a
 complete control backup or redacted export.
 
-`taskalong.maintenance.verify_backup(path, expected_digest=trusted_digest)` checks
+`code_sensei.maintenance.verify_backup(path, expected_digest=trusted_digest)` checks
 the complete manifest and payload. `restore_backup(path, new_directory,
 expected_digest=trusted_digest)` restores only to a fresh directory. The expected
 digest must come from the trusted operator's retained receipt, not a worker claim.
 Hashes establish identity, not authenticity. Restores are deliberately tagged
-`taskalong.restore-quarantine`; current and predecessor clients both refuse them.
+`code-sensei.restore-quarantine`; current and predecessor clients both refuse them.
 The restore is built and verified in a private sibling staging directory with a
 canonical quarantine database committed before any payload is copied. Atomic
 no-replace directory publication exposes only the complete quarantine at the
@@ -289,7 +289,7 @@ use the same complete-backup and quarantined-restore boundary for each numbered
 migration. From a format-2 store:
 
 ```python
-from taskalong.store import Store
+from code_sensei.store import Store
 
 with Store.maintenance(state_dir) as store:
     receipt = store.upgrade(
@@ -452,7 +452,7 @@ in the store, and repeating the interrupted verification key refuses with
 safe hold, not a supported E1 continuation from GREEN to review. That trial
 still needs an independently qualified continuation that recognizes the exact
 existing check evidence, or a different eligible interruption boundary reviewed
-against [E1 v2](https://github.com/malsabbagh/taskalong/issues/12#e1-v2-real-bug-to-reviewed-draft-pr-and-durable-recovery).
+against [E1 v2](https://github.com/malsabbagh/code-sensei/issues/12#e1-v2-real-bug-to-reviewed-draft-pr-and-durable-recovery).
 
 ## Production Muse intent (v2.11, execution blocked)
 
@@ -476,7 +476,7 @@ three are SHA-256 identities for reviewed local policy/instruction/tool inputs;
 registration does not discover or load skills, plugins or tools, expose source,
 or establish effective containment. Set `permission_policy_digest` to the
 canonical JSON digest of that object. Other v1 profile fields remain required.
-Use `taskalong.validation.seal_versioned(..., version="2.11")` to normalize and
+Use `code_sensei.validation.seal_versioned(..., version="2.11")` to normalize and
 seal documents; use the installed schemas for the complete required vocabulary.
 
 Register a `driver_config` with `configure-muse --config configuration.json`.
@@ -488,11 +488,11 @@ needs a new profile ID; changed configuration needs its newly sealed digest.
 Never put credentials in these documents.
 
 ```sh
-taskalong --state-dir "$STATE" --json register-profile --profile profile.json
-taskalong --state-dir "$STATE" --json configure-muse --config configuration.json
-taskalong --state-dir "$STATE" --json muse-readiness --profile-id muse-wonder-high --configuration-digest "$CONFIG_DIGEST"
-taskalong --state-dir "$STATE" --json validate --spec task.json
-taskalong --state-dir "$STATE" --json submit --spec task.json --key muse-intent-1
+code-sensei --state-dir "$STATE" --json register-profile --profile profile.json
+code-sensei --state-dir "$STATE" --json configure-muse --config configuration.json
+code-sensei --state-dir "$STATE" --json muse-readiness --profile-id muse-wonder-high --configuration-digest "$CONFIG_DIGEST"
+code-sensei --state-dir "$STATE" --json validate --spec task.json
+code-sensei --state-dir "$STATE" --json submit --spec task.json --key muse-intent-1
 ```
 
 A v2.11 task retains the v1 goal, scope, criteria, independent checks, registered
@@ -528,7 +528,7 @@ model/effort evidence, bounded inference, owned process/descendant cessation,
 durable worker output and interrupted-run recovery, and real independent review.
 On macOS the existing native-fork limitation and experimental foreground unknown
 cessation remain blockers. Local control tests are not Muse qualification. A
-separately authorized TaskAlong-owned real canary must precede the protected
+separately authorized Code Sensei-owned real canary must precede the protected
 RED-to-GREEN defect journey. Track these under existing issues 12 and 30.
 
 
@@ -550,8 +550,8 @@ must match the profile; preparation never discovers effective Muse inputs.
 Do not put credentials or credential paths in this document.
 
 ```sh
-taskalong --state-dir "$STATE" --json prepare-muse --spec task.json --inputs inputs.json
-taskalong --state-dir "$STATE" --json muse-preparation "$PREPARATION_DIGEST"
+code-sensei --state-dir "$STATE" --json prepare-muse --spec task.json --inputs inputs.json
+code-sensei --state-dir "$STATE" --json muse-preparation "$PREPARATION_DIGEST"
 ```
 
 The first command returns `preparation_digest`; use that exact digest for the
@@ -611,9 +611,9 @@ qualification limits and the Linux host/security action awaiting approval.
 
 ## Mac model-free Muse connection probe
 
-`taskalong --json muse-mac-probe --executable /absolute/pinned/Muse --evidence-dir /new/private/directory`
+`code-sensei --json muse-mac-probe --executable /absolute/pinned/Muse --evidence-dir /new/private/directory`
 performs one fixed native echo-host initialize request with zero capabilities.
-It creates no agent session or turn, opens no TaskAlong Store, changes no saved
+It creates no agent session or turn, opens no Code Sensei Store, changes no saved
 settings, and never retries or escalates. Only the exact measured1.4.10 Mac binary
 is supported. Evidence is retained even on protocol or lifecycle failure.
 The returned sandbox availability is a host report; file/shell/network enforcement
@@ -639,7 +639,7 @@ content appropriate for the intended provider; preparation sends nothing.
 Use direct absolute paths and new output directories:
 
 ```text
-taskalong --json supervised-pilot-prepare --request /private/request.json --output /private/new-bundle
+code-sensei --json supervised-pilot-prepare --request /private/request.json --output /private/new-bundle
 ```
 
 The private bundle contains `bundle.json` and a digest-bound `prompt.txt`. For local
@@ -652,8 +652,8 @@ development/testing, supply a synthetic response with the returned bundle digest
 A change value is complete new file text, or `null` for deletion. Then stage it:
 
 ```text
-taskalong --json supervised-pilot-stage --bundle /private/new-bundle --response /private/response.json --output /private/new-review
-taskalong --json supervised-pilot-run --bundle /private/new-bundle
+code-sensei --json supervised-pilot-stage --bundle /private/new-bundle --response /private/response.json --output /private/new-review
+code-sensei --json supervised-pilot-run --bundle /private/new-bundle
 ```
 
 Staging emits `proposed.patch`, the unverified `response.json`, and a final
@@ -760,12 +760,12 @@ Experimental runs record these uncertainties instead of claiming production guar
 Local provider configuration enables ordinary experimental execution immediately:
 
 ```text
-taskalong configure-provider muse --config /absolute/provider.json
-taskalong provider-budget muse --request /absolute/task.json
-taskalong provider-context muse --output /absolute/private-context-review
-taskalong run --provider muse --request /absolute/task.json --output /absolute/new-run
-taskalong status RUN_ID
-taskalong result RUN_ID
+code-sensei configure-provider muse --config /absolute/provider.json
+code-sensei provider-budget muse --request /absolute/task.json
+code-sensei provider-context muse --output /absolute/private-context-review
+code-sensei run --provider muse --request /absolute/task.json --output /absolute/new-run
+code-sensei status RUN_ID
+code-sensei result RUN_ID
 ```
 
 The provider config requires `executable` (direct native binary). Optional fields
@@ -775,7 +775,7 @@ are `account_home`, `muse_home`, `model`, `reasoning_effort`, `context`,
 XDG_CONFIG_HOME, XDG_DATA_HOME, XDG_STATE_HOME and XDG_CACHE_HOME directories;
 the data root agrees with muse_home. These are paths, never credential values. Default account HOME is the current user; default Muse
 data directory is its native local-data directory. No credential is copied or
-stored by TaskAlong. Existing Muse login/configuration remains native-owned.
+stored by Code Sensei. Existing Muse login/configuration remains native-owned.
 
 `context: include` is the default: no foreign-context exclusion flag is added.
 `context: native-only` explicitly excludes foreign personal context while retaining
@@ -805,7 +805,7 @@ failed, interrupted or uncertain runs cannot automatically redispatch. Native
 HTTP retries, remote usage and all descendants may remain unknown. Root/group
 observations never stamp remote settlement. No model/provider fallback occurs.
 
-On a completed bound response, TaskAlong emits a validated proposed.patch and
+On a completed bound response, Code Sensei emits a validated proposed.patch and
 review record. It does not apply the patch, run its contents, claim independent
 acceptance or automatically publish it. Review manually and verify a disposable
 candidate. status/result read existing records without invoking the provider.
@@ -878,11 +878,11 @@ The same commands below apply to the original-360 case using a 720-second config
 the plan reports that single slot rather than manufacturing an earlier stage.
 
 ```text
-taskalong --state-dir /private/original-state configure-provider muse --config /private/provider-360.json
-taskalong --state-dir /private/original-state provider-successor-plan muse --predecessor ORIGINAL_RUN_ID
-taskalong --state-dir /private/original-state provider-successor muse --predecessor ORIGINAL_RUN_ID --key chosen-next-key --plan-digest EXACT_PLAN_DIGEST --output /private/new-next-output
-taskalong --state-dir /private/original-state status NEXT_RUN_ID
-taskalong --state-dir /private/original-state result NEXT_RUN_ID
+code-sensei --state-dir /private/original-state configure-provider muse --config /private/provider-360.json
+code-sensei --state-dir /private/original-state provider-successor-plan muse --predecessor ORIGINAL_RUN_ID
+code-sensei --state-dir /private/original-state provider-successor muse --predecessor ORIGINAL_RUN_ID --key chosen-next-key --plan-digest EXACT_PLAN_DIGEST --output /private/new-next-output
+code-sensei --state-dir /private/original-state status NEXT_RUN_ID
+code-sensei --state-dir /private/original-state result NEXT_RUN_ID
 ```
 
 The plan starts no process and reserves nothing. It derives the unchanged task
@@ -909,7 +909,7 @@ reservation appears as `reserved_incomplete` with unknown outcome, never as free
 capacity. Keep all old claims and effects. No automatic provider retry or fallback
 is scheduled.
 
-The private sibling `.taskalong-muse-successors-ROOT_RUN_ID` directory contains
+The private sibling `.code-sensei-muse-successors-ROOT_RUN_ID` directory contains
 an immutable enrollment and at most two slot files. It must remain alongside the
 original output, separate from the database backup: restoring an old database
 cannot reopen its consumed slots. Do not delete, copy/reset or automatically
@@ -977,9 +977,9 @@ model, effort, context, bundle, deadline and proposal limit unchanged. Inspect
 the model-free plan, then explicitly invoke its digest with a new output/key:
 
 ```sh
-taskalong --state-dir /private/original-state configure-provider muse --config /private/implementation-provider.json
-taskalong --state-dir /private/original-state provider-successor-plan muse --reason capture --predecessor ORIGINAL_RUN_ID
-taskalong --state-dir /private/original-state provider-successor muse --reason capture --predecessor ORIGINAL_RUN_ID --key chosen-capture-key --plan-digest EXACT_PLAN_DIGEST --output /private/new-capture-output
+code-sensei --state-dir /private/original-state configure-provider muse --config /private/implementation-provider.json
+code-sensei --state-dir /private/original-state provider-successor-plan muse --reason capture --predecessor ORIGINAL_RUN_ID
+code-sensei --state-dir /private/original-state provider-successor muse --reason capture --predecessor ORIGINAL_RUN_ID --key chosen-capture-key --plan-digest EXACT_PLAN_DIGEST --output /private/new-capture-output
 ```
 
 The new plan/enrollment/reservation use format `/2` and bind the capture reason.

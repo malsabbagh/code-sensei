@@ -7,8 +7,8 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
-from taskalong import muse_experimental as muse
-from taskalong.errors import TaskAlongError
+from code_sensei import muse_experimental as muse
+from code_sensei.errors import CodeSenseiError
 
 class ConnectivityTests(unittest.TestCase):
     def setUp(self):
@@ -33,7 +33,7 @@ class ConnectivityTests(unittest.TestCase):
     def test_transport_errors_redirects_and_server_failures_refuse(self):
         for code, status in [(5,b'000'), (60,b'000'), (0,b'302'), (0,b'503'), (0,b'garbage')]:
             with self.subTest(code=code,status=status), patch.object(muse.subprocess,'run',return_value=SimpleNamespace(returncode=code,stdout=status)):
-                with self.assertRaises(TaskAlongError) as error:
+                with self.assertRaises(CodeSenseiError) as error:
                     muse._connectivity_preflight(self.config, self.root)
                 self.assertEqual(error.exception.code, 'provider_transport_unreachable' if code else 'provider_transport_http_rejected')
                 receipt = json.loads((self.root/'connectivity.json').read_text())
@@ -43,7 +43,7 @@ class ConnectivityTests(unittest.TestCase):
     def test_timeout_and_missing_probe_refuse(self):
         for error in [OSError(), subprocess.TimeoutExpired('curl', 6)]:
             with patch.object(muse.subprocess,'run',side_effect=error):
-                with self.assertRaises(TaskAlongError) as caught:
+                with self.assertRaises(CodeSenseiError) as caught:
                     muse._connectivity_preflight(self.config, self.root)
                 self.assertEqual(caught.exception.code, "provider_transport_timeout" if isinstance(error, subprocess.TimeoutExpired) else "provider_transport_probe_unavailable")
                 (self.root/"connectivity.json").unlink()
@@ -51,7 +51,7 @@ class ConnectivityTests(unittest.TestCase):
     def test_http_rejections_preserve_status_without_admission(self):
         for status in [403, 429]:
             with patch.object(muse.subprocess, 'run', return_value=SimpleNamespace(returncode=0, stdout=str(status).encode())):
-                with self.assertRaises(TaskAlongError) as error:
+                with self.assertRaises(CodeSenseiError) as error:
                     muse._connectivity_preflight(self.config, self.root)
             self.assertEqual(error.exception.observation['http_status'], status)
             self.assertIn(str(status), error.exception.message)
@@ -60,14 +60,14 @@ class ConnectivityTests(unittest.TestCase):
 
     def test_curl_deadline_is_timeout_not_connection_failure(self):
         with patch.object(muse.subprocess, 'run', return_value=SimpleNamespace(returncode=28, stdout=b'000')):
-            with self.assertRaises(TaskAlongError) as error:
+            with self.assertRaises(CodeSenseiError) as error:
                 muse._connectivity_preflight(self.config, self.root)
         self.assertEqual(error.exception.code, 'provider_transport_timeout')
         self.assertIsNone(error.exception.observation['http_status'])
 
     def test_receipt_failure_retains_sanitized_probe_observation(self):
         for status in (b'401', b'429'):
-            for failure in (OSError('private storage detail'), TaskAlongError('artifact_io', 'private storage detail')):
+            for failure in (OSError('private storage detail'), CodeSenseiError('artifact_io', 'private storage detail')):
                 with self.subTest(status=status, failure=type(failure).__name__), patch.object(muse.subprocess, 'run', return_value=SimpleNamespace(returncode=0, stdout=status)), patch.object(muse.pilot, '_write', side_effect=failure):
                     with self.assertRaises(muse._ConnectivityFailure) as error:
                         muse._connectivity_preflight(self.config, self.root)
