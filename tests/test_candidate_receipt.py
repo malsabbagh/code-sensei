@@ -273,3 +273,61 @@ class CandidateReceiptTests(unittest.TestCase):
             self.assertEqual(bound["local_review"]["assessment"]["installation_qualification"], "unknown")
             self.assertEqual(bound["native_app_approval"], "not_observed")
             self.assertFalse(bound["independently_accepted"])
+
+
+@unittest.skipUnless(os.name == "posix", "POSIX Muse receipt fixture")
+class MuseCandidateReceiptTests(unittest.TestCase):
+    def test_saved_muse_proposal_is_bound_without_redispatch_and_tampering_refuses(self):
+        import test_muse_experimental as muse_controls
+        from code_sensei import supervised_pilot
+
+        fixture = muse_controls.ExperimentalMuseTests()
+        fixture.setUp()
+        self.addCleanup(fixture.tearDown)
+        repo = fixture.root / "product"
+        repo.mkdir()
+        def g(*args):
+            return git(repo, *args)
+        g("init")
+        g("config", "user.name", "Receipt Fixture")
+        g("config", "user.email", "fixture@example.invalid")
+        g("config", "commit.gpgsign", "false")
+        (repo / "greeting.txt").write_text("hello\n")
+        g("add", "greeting.txt")
+        g("commit", "-m", "Base")
+        base = g("rev-parse", "HEAD")
+        fixture.bundle = fixture.root / "bound-bundle"
+        supervised_pilot.prepare(muse_controls.request() | {"base_commit": base}, output=str(fixture.bundle))
+        _, fixture.manifest = supervised_pilot._bundle(str(fixture.bundle))
+        fixture.configure()
+        run = fixture.run_fixture()
+        g("apply", "--index", run["proposal_path"])
+        g("commit", "-m", "Apply exact proposal")
+        def shared():
+            head = g("rev-parse", "HEAD")
+            diff = git(repo, "diff", "--no-ext-diff", "--no-textconv", "--binary", base, head, "--", binary=True)
+            return {"schema": "sensei.candidate/1.0", "repository": str(repo), "base_commit": base,
+                    "commit": head, "tree": g("rev-parse", "HEAD^{tree}"), "diff_sha256": hashlib.sha256(diff).hexdigest(),
+                    "dirty": False, "untracked_sha256": hashlib.sha256(b"[]").hexdigest(),
+                    "fixture_sha256": "a" * 64, "environment_sha256": "b" * 64}
+        def receipt():
+            return fixture.service.candidate_receipt(repository=repo, candidate=shared(), run_id=run["run_id"])
+        result = receipt()
+        self.assertEqual(receipt(), result)
+        self.assertEqual(len(fixture.calls), 1)
+        self.assertEqual(result["implementation"]["qualification"], "experimental_proposal")
+        self.assertFalse(result["independently_accepted"])
+        g("update-index", "--chmod=+x", "greeting.txt")
+        (repo / "greeting.txt").chmod(0o755)
+        g("commit", "-m", "Unapproved mode change")
+        with self.assertRaisesRegex(CodeSenseiError, "retained evidence") as caught:
+            receipt()
+        self.assertEqual(caught.exception.code, "candidate_proposal_mismatch")
+        g("reset", "--hard", "HEAD^")
+        patch_file = Path(run["proposal_path"])
+        patch_file.chmod(0o600)
+        patch_file.write_bytes(patch_file.read_bytes() + b"\n")
+        patch_file.chmod(0o400)
+        with self.assertRaises(CodeSenseiError) as caught:
+            receipt()
+        self.assertEqual(caught.exception.code, "muse_candidate_proposal_mismatch")
