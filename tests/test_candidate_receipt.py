@@ -292,6 +292,8 @@ class MuseCandidateReceiptTests(unittest.TestCase):
         g("config", "user.name", "Receipt Fixture")
         g("config", "user.email", "fixture@example.invalid")
         g("config", "commit.gpgsign", "false")
+        g("commit", "--allow-empty", "-m", "Earlier unrelated base")
+        earlier_base = g("rev-parse", "HEAD")
         (repo / "greeting.txt").write_text("hello\n")
         g("add", "greeting.txt")
         g("commit", "-m", "Base")
@@ -303,15 +305,15 @@ class MuseCandidateReceiptTests(unittest.TestCase):
         run = fixture.run_fixture()
         g("apply", "--index", run["proposal_path"])
         g("commit", "-m", "Apply exact proposal")
-        def shared():
+        def shared(selected_base=base):
             head = g("rev-parse", "HEAD")
-            diff = git(repo, "diff", "--no-ext-diff", "--no-textconv", "--binary", base, head, "--", binary=True)
-            return {"schema": "sensei.candidate/1.0", "repository": str(repo), "base_commit": base,
+            diff = git(repo, "diff", "--no-ext-diff", "--no-textconv", "--binary", selected_base, head, "--", binary=True)
+            return {"schema": "sensei.candidate/1.0", "repository": str(repo), "base_commit": selected_base,
                     "commit": head, "tree": g("rev-parse", "HEAD^{tree}"), "diff_sha256": hashlib.sha256(diff).hexdigest(),
                     "dirty": False, "untracked_sha256": hashlib.sha256(b"[]").hexdigest(),
                     "fixture_sha256": "a" * 64, "environment_sha256": "b" * 64}
-        def receipt():
-            return fixture.service.candidate_receipt(repository=repo, candidate=shared(), run_id=run["run_id"])
+        def receipt(selected_base=base):
+            return fixture.service.candidate_receipt(repository=repo, candidate=shared(selected_base), run_id=run["run_id"])
         result = receipt()
         self.assertEqual(receipt(), result)
         self.assertEqual(len(fixture.calls), 1)
@@ -328,6 +330,38 @@ class MuseCandidateReceiptTests(unittest.TestCase):
             self.assertEqual(caught.exception.code, "muse_candidate_claim_mismatch")
         finally:
             fixture.service._store.set_setting(key, run)
+        with self.assertRaises(CodeSenseiError) as caught:
+            receipt(earlier_base)
+        self.assertEqual(caught.exception.code, "candidate_proposal_mismatch")
+
+        (repo / "extra.txt").write_text("out of scope\n")
+        g("add", "extra.txt")
+        g("commit", "-m", "Broaden candidate")
+        try:
+            with self.assertRaises(CodeSenseiError) as caught:
+                receipt()
+            self.assertEqual(caught.exception.code, "candidate_proposal_mismatch")
+        finally:
+            g("reset", "--hard", "HEAD^")
+
+        changed = run | {"proposal_digest": "0" * 64}
+        changed["digest"] = digest({k: v for k, v in changed.items() if k != "digest"})
+        terminal = Path(run["output"]) / "events" / f"{run['revision']:04d}.json"
+        original = terminal.read_bytes()
+        terminal.chmod(0o600)
+        terminal.write_bytes(canonical_bytes(changed))
+        terminal.chmod(0o400)
+        fixture.service._store.set_setting(key, changed)
+        try:
+            with self.assertRaises(CodeSenseiError) as caught:
+                receipt()
+            self.assertEqual(caught.exception.code, "muse_candidate_proposal_mismatch")
+        finally:
+            fixture.service._store.set_setting(key, run)
+            terminal.chmod(0o600)
+            terminal.write_bytes(original)
+            terminal.chmod(0o400)
+
         g("update-index", "--chmod=+x", "greeting.txt")
         (repo / "greeting.txt").chmod(0o755)
         g("commit", "-m", "Unapproved mode change")
