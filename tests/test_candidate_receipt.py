@@ -424,7 +424,10 @@ class MuseCandidateReceiptTests(unittest.TestCase):
         g("reset", "--hard", "HEAD^")
         patch_file = Path(run["proposal_path"])
         patch_file.chmod(0o600)
-        patch_file.write_bytes(patch_file.read_bytes() + b"\n")
+        original_patch = patch_file.read_bytes()
+        different_proposal = original_patch.replace(b"+hello world\n", b"+hello from another proposal\n")
+        self.assertNotEqual(different_proposal, original_patch)
+        patch_file.write_bytes(different_proposal)
         patch_file.chmod(0o400)
         with self.assertRaises(CodeSenseiError) as caught:
             receipt()
@@ -455,7 +458,8 @@ class MuseCandidateReceiptTests(unittest.TestCase):
         g("commit", "-m", "Tracked base")
         base = g("rev-parse", "HEAD")
         fixture.bundle = fixture.root / "delete-bundle"
-        supervised_pilot.prepare(muse_controls.request() | {"base_commit": base, "task": "Delete greeting."},
+        supervised_pilot.prepare(muse_controls.request() | {"base_commit": base, "task": "Replace the greeting file.",
+                                 "files": {"greeting.txt": "hello\n", "created.txt": None}},
                                  output=str(fixture.bundle))
         _, fixture.manifest = supervised_pilot._bundle(str(fixture.bundle))
         fixture.configure()
@@ -464,7 +468,7 @@ class MuseCandidateReceiptTests(unittest.TestCase):
             result = process(argv, **options)
             session = argv[argv.index("--session-id") + 1]
             result.stdout = muse_controls.native_output(session, json.dumps({
-                "bundle_digest": fixture.manifest["digest"], "changes": {"greeting.txt": None}}))
+                "bundle_digest": fixture.manifest["digest"], "changes": {"greeting.txt": None, "created.txt": "replacement\n"}}))
             return result
         with patch.object(fixture, "process", side_effect=deletion):
             run = fixture.run_fixture()
@@ -482,3 +486,15 @@ class MuseCandidateReceiptTests(unittest.TestCase):
         original.write_text("ignored physical leftover\n")
         with self.assertRaises(CodeSenseiError):
             fixture.service.candidate_receipt(repository=repo, candidate=candidate, run_id=run["run_id"])
+        original.unlink()
+        created = repo / "created.txt"
+        created.chmod(0o755)
+        g("update-index", "--chmod=+x", "created.txt")
+        g("commit", "-m", "Unapproved executable addition")
+        head = g("rev-parse", "HEAD")
+        diff = g("diff", "--no-ext-diff", "--no-textconv", "--binary", base, head, "--", binary=True)
+        executable_candidate = candidate | {"commit": head, "tree": g("rev-parse", "HEAD^{tree}"),
+                                             "diff_sha256": hashlib.sha256(diff).hexdigest()}
+        with self.assertRaises(CodeSenseiError) as caught:
+            fixture.service.candidate_receipt(repository=repo, candidate=executable_candidate, run_id=run["run_id"])
+        self.assertEqual(caught.exception.code, "muse_executable_add_unsupported")

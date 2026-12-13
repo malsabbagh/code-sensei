@@ -203,6 +203,8 @@ def _muse_proposal(store, record, root, candidate, changes, run_id):
         if text is None:
             if tree:
                 refuse("candidate_base_mismatch")
+            # The Muse proposal protocol has no mode field. A new text
+            # output is a regular non-executable file, not an implicit chmod.
             modes[path] = "100644"
             continue
         data = text.encode()
@@ -219,6 +221,8 @@ def _muse_proposal(store, record, root, candidate, changes, run_id):
             require_absent(root, path)
         else:
             data = text.encode()
+            if request["files"][path] is None and after is not None and after[1]["mode"] == "100755":
+                refuse("muse_executable_add_unsupported")
             if after is None or after[1] != {"bytes": len(data), "mode": modes[path],
                                               "sha256": hashlib.sha256(data).hexdigest()}:
                 refuse("candidate_proposal_mismatch")
