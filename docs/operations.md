@@ -177,6 +177,68 @@ version; use the exact hashed qualification lock when replaying evidence.
 See [contracts](contracts.md), [provenance](provenance.json) and
 [qualification](qualification.md) for exact boundaries and evidence.
 
+## Archive work from before the direct cutover
+
+The last TaskAlong source before the rename was
+[42290432](https://github.com/malsabbagh/code-sensei/commit/42290432ee5dd230f218330980b5d9589518243c).
+The [cutover](https://github.com/malsabbagh/code-sensei/commit/184be3c5570a197015482951bee1c5c954fd3080)
+changed the application tag and default state root. Both packages can report
+the same version string. Keep the original build identity, schema URNs and
+bytes. A familiar task shape or matching digest conveys no new authority.
+
+1. Stop new starts for the same work. Identify the original owner, plan,
+   approvals, operation key and run. Preserve the private store, blobs, event
+   history, worktree, output and any Manager journal and run directory together.
+   Obtain a consistent snapshot with the owning tools. Copying a live SQLite
+   file alone can lose committed data. Keep the original untouched.
+2. On a private disposable copy, use the exact originating build to inspect
+   `taskalong --state-dir COPY --json events RUN_ID` and the saved artifacts.
+   Compare original blob sizes and SHA-256 values against independently
+   retained references. Check the database and receipt bytes before and after.
+   For a retired Manager journal use its
+   [events and export-artifact procedure](https://github.com/malsabbagh/manager-sensei/blob/386edfeb46b2a9ef1df0119061b173e30df3c22a/docs/native-pilot.md#retired-native-journals).
+   Keep private evidence out of shared reports.
+3. A completed step establishes only that step. A consumed claim, missing
+   acknowledgement or `provider_operation_unresolved` keeps matching work
+   on hold for the original owner. Reconcile with retained evidence and the
+   owner's read-only status surface. If the exact build is unavailable, the
+   snapshot is inconsistent or any proof is missing, retain the hold. Never
+   clear a claim, change the application tag or replay the request to test it.
+4. Code Sensei returns `unsupported_store_application` (exit 70) for that
+   store. Its `not_sent` applies to the refused command only. The prior
+   effect can still be unknown. Code cannot discover matching intent in an
+   independent archive. Check for overlap before admission. After reconciliation
+   archive the original records and use a separate state directory, new plan
+   and fresh authorization for distinct work. There is no migration or alias.
+
+### Reproduce the synthetic archive check
+
+The [fixed archive](../tests/fixtures/cutover-history.json) records full
+SHA-256 values over compact sorted UTF-8 JSON without a trailing newline.
+It contains a v1 submission and original event, a separate v2.7 step receipt,
+and a configured-provider claim interrupted before a result was retained.
+The [test producer](../tests/fixtures/cutover_origin.py) uses synthetic inputs,
+a fixed clock and the original reservation and claim writers. It substitutes
+the dispatch boundary, then checks that another lookup stays blocked. Its
+reader verifies blobs and events under SQLite query-only mode and compares
+all retained file hashes after close. No live worker or provider is required.
+
+From a source checkout with the verified original commit available, use an
+isolated Python environment with the locked test dependencies. Run the old
+reader only for this synthetic comparison. The current tests use the checked-in
+archive and require neither repository history nor the old package.
+
+```sh
+set -eu
+origin=42290432ee5dd230f218330980b5d9589518243c
+scratch=$(mktemp -d)
+git archive "$origin" src/taskalong > "$scratch/origin.tar"
+tar -xf "$scratch/origin.tar" -C "$scratch"
+PYTHONPATH="$scratch/src" python -Bs tests/fixtures/cutover_origin.py > "$scratch/observed.json"
+cmp tests/fixtures/cutover-history.json "$scratch/observed.json"
+PYTHONPATH=src python -Bs -m unittest discover -s tests -p test_cutover_history.py -v
+```
+
 ## Quiescent store maintenance
 
 Database format 2 adds immutable installation/provider/binding/decision history.
