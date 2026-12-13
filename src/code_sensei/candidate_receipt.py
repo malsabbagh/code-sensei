@@ -140,11 +140,17 @@ def _muse_proposal(store, record, root, candidate, changes, run_id):
             or type(record.get("controller_submissions")) is not int or record["controller_submissions"] != 1
             or record.get("automatic_retry_allowed") is not False
             or record.get("patch_applied") is not False or record.get("acceptance_allowed") is not False
+            or any(type(record.get(k)) is not str or not record[k]
+                   for k in ("output", "bundle", "bundle_digest", "proposal_digest"))
+            or type(record.get("execution")) is not dict
             or record.get("digest") != digest({k: v for k, v in record.items() if k != "digest"})):
         refuse("muse_candidate_run_incomplete", uncertain=True)
 
-    output = pilot._root(record["output"])
-    bundle, manifest = pilot._bundle(record["bundle"])
+    try:
+        output = pilot._root(record["output"])
+        bundle, manifest = pilot._bundle(record["bundle"])
+    except (CodeSenseiError, OSError):
+        refuse("muse_candidate_claim_mismatch", uncertain=True)
     request = manifest["request"]
     claim = {"run_id": run_id, "bundle_digest": manifest["digest"], "output": str(output)}
     execution = record.get("execution")
@@ -158,9 +164,13 @@ def _muse_proposal(store, record, root, candidate, changes, run_id):
     def private(folder, name, limit=1048576):
         return read_regular(folder, name, max_bytes=limit, private=True, expected_mode=0o400)
 
-    if (private(output / "events", f"{record['revision']:04d}.json") != canonical_bytes(record)
-            or loads(private(bundle, "provider-submission.json")) != {
-                "provider": "muse", "run_id": run_id, "bundle_digest": manifest["digest"]}):
+    try:
+        terminal = private(output / "events", f"{record['revision']:04d}.json")
+        submission = loads(private(bundle, "provider-submission.json"))
+    except (CodeSenseiError, OSError, ValueError):
+        refuse("muse_candidate_claim_mismatch", uncertain=True)
+    if (terminal != canonical_bytes(record) or submission != {
+            "provider": "muse", "run_id": run_id, "bundle_digest": manifest["digest"]}):
         refuse("muse_candidate_claim_mismatch", uncertain=True)
     target = pilot._root(str(output / "proposal"))
     if record.get("proposal_path") != str(target / "proposed.patch") or record.get("review_path") != str(target / "review.json"):

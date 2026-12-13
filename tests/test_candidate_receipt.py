@@ -368,6 +368,53 @@ class MuseCandidateReceiptTests(unittest.TestCase):
             terminal.write_bytes(original)
             terminal.chmod(0o400)
 
+        for field in ("output", "bundle", "execution", "revision"):
+            defective = {k: v for k, v in run.items() if k not in {field, "digest"}}
+            defective["digest"] = digest(defective)
+            fixture.service._store.set_setting(key, defective)
+            try:
+                with self.subTest(malformed=field), self.assertRaises(CodeSenseiError) as caught:
+                    receipt()
+                self.assertEqual((caught.exception.code, caught.exception.effect_outcome),
+                                 ("muse_candidate_run_incomplete", "uncertain"))
+            finally:
+                fixture.service._store.set_setting(key, run)
+
+        for replacement in (None, canonical_bytes(changed)):
+            backup = terminal.with_suffix(".backup")
+            terminal.rename(backup)
+            try:
+                if replacement is not None:
+                    terminal.write_bytes(replacement)
+                    terminal.chmod(0o400)
+                with self.subTest(terminal_exists=replacement is not None), self.assertRaises(CodeSenseiError) as caught:
+                    receipt()
+                self.assertEqual((caught.exception.code, caught.exception.effect_outcome),
+                                 ("muse_candidate_claim_mismatch", "uncertain"))
+            finally:
+                if terminal.exists():
+                    terminal.unlink()
+                backup.rename(terminal)
+
+        claim_key = "provider-claim:muse:" + run["bundle_digest"]
+        claim = fixture.service._store.setting(claim_key)
+        fixture.service._store.set_setting(claim_key, claim | {"run_id": "other"})
+        try:
+            with self.assertRaises(CodeSenseiError) as caught:
+                receipt()
+            self.assertEqual(caught.exception.code, "muse_candidate_claim_mismatch")
+        finally:
+            fixture.service._store.set_setting(claim_key, claim)
+
+        (repo / "greeting.txt").write_text("different length and content\n")
+        g("commit", "-am", "Unapproved postimage")
+        try:
+            with self.assertRaises(CodeSenseiError) as caught:
+                receipt()
+            self.assertEqual(caught.exception.code, "candidate_proposal_mismatch")
+        finally:
+            g("reset", "--hard", "HEAD^")
+
         g("update-index", "--chmod=+x", "greeting.txt")
         (repo / "greeting.txt").chmod(0o755)
         g("commit", "-m", "Unapproved mode change")
