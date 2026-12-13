@@ -1,14 +1,18 @@
 # Code Sensei
 
-Experimental local CLI for durable development tasks and configured provider
-coding runs. Provider output is staged for manual patch review. This candidate
-is not a package-registry release.
+Code Sensei is an experimental local coding harness. It lets you choose the
+language model that fits each task without switching interfaces. You describe
+the work, choose a configured provider, and review the proposed patch before
+applying it yourself.
 
-Code Sensei exposes `code_sensei.api.RunService` and the `code-sensei` console command.
-It records immutable tasks, attempts, ordered events, effects and independent
-evidence in SQLite, with fenced Git worktrees, bounded process supervision and
-exact-intent publication contracts. Independent checks and separately installed
-ReviewSensei results govern acceptance; worker output cannot grant authority.
+Use the `code-sensei` command or call `code_sensei.api.RunService` from Python.
+This candidate is not a package-registry release.
+
+Code Sensei records immutable tasks, attempts, ordered events, effects and
+independent evidence in SQLite. It uses fenced Git worktrees, bounded process
+supervision and exact-intent publication contracts. Independent checks and
+separately installed ReviewSensei results govern acceptance. A worker cannot
+approve its own output.
 
 ## What is available
 
@@ -64,7 +68,7 @@ receipt that Manager can retain after a manually reviewed proposal.
 ## Run a configured Muse provider
 
 Create a local JSON config containing the direct native executable path. Muse keeps
-its existing login; Code Sensei does not take an API key or start a login flow.
+its existing login. Code Sensei does not take an API key or start a login flow.
 `context` defaults to `include`, preserving preconfigured local context.
 
 ```json
@@ -122,7 +126,7 @@ code-sensei --version
 code-sensei guide fixture
 ```
 
-This does not assume a Code Sensei registry upload exists. The complete synthetic
+The example uses a local `code-sensei` wheel. The complete synthetic
 [walkthrough](docs/fixture-walkthrough.md) uses external fixtures from the matching
 sdist and the separately installed released ReviewSensei 0.8.8 fixture backend.
 A core-only installation correctly blocks required review and acceptance.
