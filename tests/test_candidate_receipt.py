@@ -9,7 +9,7 @@ import test_local_provider_runtime as runtime_controls
 from code_sensei import local_provider_runtime as owner
 from code_sensei.errors import CodeSenseiError
 from code_sensei.provider_evidence import retained_proposal
-from code_sensei.validation import canonical_bytes
+from code_sensei.validation import canonical_bytes, digest
 from code_sensei.workspace import git
 
 
@@ -273,3 +273,228 @@ class CandidateReceiptTests(unittest.TestCase):
             self.assertEqual(bound["local_review"]["assessment"]["installation_qualification"], "unknown")
             self.assertEqual(bound["native_app_approval"], "not_observed")
             self.assertFalse(bound["independently_accepted"])
+
+
+@unittest.skipUnless(os.name == "posix", "POSIX Muse receipt fixture")
+class MuseCandidateReceiptTests(unittest.TestCase):
+    def test_saved_muse_proposal_is_bound_without_redispatch_and_tampering_refuses(self):
+        import test_muse_experimental as muse_controls
+        from code_sensei import supervised_pilot
+
+        fixture = muse_controls.ExperimentalMuseTests()
+        fixture.setUp()
+        self.addCleanup(fixture.tearDown)
+        repo = fixture.root / "product"
+        repo.mkdir()
+        def g(*args):
+            return git(repo, *args)
+        g("init")
+        g("config", "user.name", "Receipt Fixture")
+        g("config", "user.email", "fixture@example.invalid")
+        g("config", "commit.gpgsign", "false")
+        g("commit", "--allow-empty", "-m", "Earlier unrelated base")
+        earlier_base = g("rev-parse", "HEAD")
+        (repo / "greeting.txt").write_text("hello\n")
+        g("add", "greeting.txt")
+        g("commit", "-m", "Base")
+        base = g("rev-parse", "HEAD")
+        fixture.bundle = fixture.root / "bound-bundle"
+        supervised_pilot.prepare(muse_controls.request() | {"base_commit": base}, output=str(fixture.bundle))
+        _, fixture.manifest = supervised_pilot._bundle(str(fixture.bundle))
+        fixture.configure()
+        run = fixture.run_fixture()
+        g("apply", "--index", run["proposal_path"])
+        g("commit", "-m", "Apply exact proposal")
+        def shared(selected_base=base):
+            head = g("rev-parse", "HEAD")
+            diff = git(repo, "diff", "--no-ext-diff", "--no-textconv", "--binary", selected_base, head, "--", binary=True)
+            return {"schema": "sensei.candidate/1.0", "repository": str(repo), "base_commit": selected_base,
+                    "commit": head, "tree": g("rev-parse", "HEAD^{tree}"), "diff_sha256": hashlib.sha256(diff).hexdigest(),
+                    "dirty": False, "untracked_sha256": hashlib.sha256(b"[]").hexdigest(),
+                    "fixture_sha256": "a" * 64, "environment_sha256": "b" * 64}
+        def receipt(selected_base=base):
+            return fixture.service.candidate_receipt(repository=repo, candidate=shared(selected_base), run_id=run["run_id"])
+        result = receipt()
+        self.assertEqual(receipt(), result)
+        self.assertEqual(len(fixture.calls), 1)
+        self.assertEqual(result["implementation"]["qualification"], "experimental_proposal")
+        self.assertFalse(result["independently_accepted"])
+        for field, wrong in (("tree", "0" * 40), ("diff_sha256", "0" * 64),
+                             ("commit", earlier_base), ("repository", str(fixture.root))):
+            with self.subTest(candidate_field=field), self.assertRaises(CodeSenseiError) as caught:
+                fixture.service.candidate_receipt(repository=repo, candidate=shared() | {field: wrong},
+                                                  run_id=run["run_id"])
+            self.assertEqual(caught.exception.code, "candidate_source_mismatch")
+        key = "provider-run:" + run["run_id"]
+        changed = run | {"execution": run["execution"] | {"reported_effort": "changed"}}
+        changed["digest"] = digest({k: v for k, v in changed.items() if k != "digest"})
+        # Even a resealed setting must equal the original full terminal event.
+        fixture.service._store.set_setting(key, changed)
+        try:
+            with self.assertRaises(CodeSenseiError) as caught:
+                receipt()
+            self.assertEqual(caught.exception.code, "muse_candidate_claim_mismatch")
+        finally:
+            fixture.service._store.set_setting(key, run)
+        with self.assertRaises(CodeSenseiError) as caught:
+            receipt(earlier_base)
+        self.assertEqual(caught.exception.code, "candidate_proposal_mismatch")
+
+        (repo / "extra.txt").write_text("out of scope\n")
+        g("add", "extra.txt")
+        g("commit", "-m", "Broaden candidate")
+        try:
+            with self.assertRaises(CodeSenseiError) as caught:
+                receipt()
+            self.assertEqual(caught.exception.code, "candidate_proposal_mismatch")
+        finally:
+            g("reset", "--hard", "HEAD^")
+
+        changed = run | {"proposal_digest": "0" * 64}
+        changed["digest"] = digest({k: v for k, v in changed.items() if k != "digest"})
+        terminal = Path(run["output"]) / "events" / f"{run['revision']:04d}.json"
+        original = terminal.read_bytes()
+        terminal.chmod(0o600)
+        terminal.write_bytes(canonical_bytes(changed))
+        terminal.chmod(0o400)
+        fixture.service._store.set_setting(key, changed)
+        try:
+            with self.assertRaises(CodeSenseiError) as caught:
+                receipt()
+            self.assertEqual(caught.exception.code, "muse_candidate_proposal_mismatch")
+        finally:
+            fixture.service._store.set_setting(key, run)
+            terminal.chmod(0o600)
+            terminal.write_bytes(original)
+            terminal.chmod(0o400)
+
+        for field in ("output", "bundle", "execution", "revision"):
+            defective = {k: v for k, v in run.items() if k not in {field, "digest"}}
+            defective["digest"] = digest(defective)
+            fixture.service._store.set_setting(key, defective)
+            try:
+                with self.subTest(malformed=field), self.assertRaises(CodeSenseiError) as caught:
+                    receipt()
+                self.assertEqual((caught.exception.code, caught.exception.effect_outcome),
+                                 ("muse_candidate_run_incomplete", "uncertain"))
+            finally:
+                fixture.service._store.set_setting(key, run)
+
+        for replacement in (None, canonical_bytes(changed)):
+            backup = terminal.with_suffix(".backup")
+            terminal.rename(backup)
+            try:
+                if replacement is not None:
+                    terminal.write_bytes(replacement)
+                    terminal.chmod(0o400)
+                with self.subTest(terminal_exists=replacement is not None), self.assertRaises(CodeSenseiError) as caught:
+                    receipt()
+                self.assertEqual((caught.exception.code, caught.exception.effect_outcome),
+                                 ("muse_candidate_claim_mismatch", "uncertain"))
+            finally:
+                if terminal.exists():
+                    terminal.unlink()
+                backup.rename(terminal)
+
+        claim_key = "provider-claim:muse:" + run["bundle_digest"]
+        claim = fixture.service._store.setting(claim_key)
+        fixture.service._store.set_setting(claim_key, claim | {"run_id": "other"})
+        try:
+            with self.assertRaises(CodeSenseiError) as caught:
+                receipt()
+            self.assertEqual(caught.exception.code, "muse_candidate_claim_mismatch")
+        finally:
+            fixture.service._store.set_setting(claim_key, claim)
+
+        (repo / "greeting.txt").write_text("different length and content\n")
+        g("commit", "-am", "Unapproved postimage")
+        try:
+            with self.assertRaises(CodeSenseiError) as caught:
+                receipt()
+            self.assertEqual(caught.exception.code, "candidate_proposal_mismatch")
+        finally:
+            g("reset", "--hard", "HEAD^")
+
+        g("update-index", "--chmod=+x", "greeting.txt")
+        (repo / "greeting.txt").chmod(0o755)
+        g("commit", "-m", "Unapproved mode change")
+        with self.assertRaisesRegex(CodeSenseiError, "retained evidence") as caught:
+            receipt()
+        self.assertEqual(caught.exception.code, "candidate_proposal_mismatch")
+        g("reset", "--hard", "HEAD^")
+        patch_file = Path(run["proposal_path"])
+        patch_file.chmod(0o600)
+        original_patch = patch_file.read_bytes()
+        different_proposal = original_patch.replace(b"+hello world\n", b"+hello from another proposal\n")
+        self.assertNotEqual(different_proposal, original_patch)
+        patch_file.write_bytes(different_proposal)
+        patch_file.chmod(0o400)
+        with self.assertRaises(CodeSenseiError) as caught:
+            receipt()
+        self.assertEqual(caught.exception.code, "muse_candidate_proposal_mismatch")
+
+
+    def test_retained_muse_deletion_requires_the_file_to_be_absent(self):
+        import json
+        import test_muse_experimental as muse_controls
+        from code_sensei import supervised_pilot
+
+        fixture = muse_controls.ExperimentalMuseTests()
+        fixture.setUp()
+        self.addCleanup(fixture.tearDown)
+        repo = fixture.root / "delete-product"
+        repo.mkdir()
+        def g(*args, **kwargs):
+            return git(repo, *args, **kwargs)
+        g("init")
+        g("config", "user.name", "Receipt Fixture")
+        g("config", "user.email", "fixture@example.invalid")
+        g("config", "commit.gpgsign", "false")
+        original = repo / "greeting.txt"
+        original.write_text("hello\n")
+        (repo / ".gitignore").write_text("greeting.txt\n")
+        g("add", ".gitignore")
+        g("add", "-f", "greeting.txt")
+        g("commit", "-m", "Tracked base")
+        base = g("rev-parse", "HEAD")
+        fixture.bundle = fixture.root / "delete-bundle"
+        supervised_pilot.prepare(muse_controls.request() | {"base_commit": base, "task": "Replace the greeting file.",
+                                 "files": {"greeting.txt": "hello\n", "created.txt": None}},
+                                 output=str(fixture.bundle))
+        _, fixture.manifest = supervised_pilot._bundle(str(fixture.bundle))
+        fixture.configure()
+        process = fixture.process
+        def deletion(argv, **options):
+            result = process(argv, **options)
+            session = argv[argv.index("--session-id") + 1]
+            result.stdout = muse_controls.native_output(session, json.dumps({
+                "bundle_digest": fixture.manifest["digest"], "changes": {"greeting.txt": None, "created.txt": "replacement\n"}}))
+            return result
+        with patch.object(fixture, "process", side_effect=deletion):
+            run = fixture.run_fixture()
+        g("apply", "--index", run["proposal_path"])
+        g("commit", "-m", "Apply deletion")
+        head = g("rev-parse", "HEAD")
+        diff = g("diff", "--no-ext-diff", "--no-textconv", "--binary", base, head, "--", binary=True)
+        candidate = {"schema": "sensei.candidate/1.0", "repository": str(repo), "base_commit": base,
+                     "commit": head, "tree": g("rev-parse", "HEAD^{tree}"), "diff_sha256": hashlib.sha256(diff).hexdigest(),
+                     "dirty": False, "untracked_sha256": hashlib.sha256(b"[]").hexdigest(),
+                     "fixture_sha256": "a" * 64, "environment_sha256": "b" * 64}
+        self.assertFalse(original.exists())
+        self.assertEqual(fixture.service.candidate_receipt(repository=repo, candidate=candidate,
+                         run_id=run["run_id"])["state"], "candidate_observed")
+        original.write_text("ignored physical leftover\n")
+        with self.assertRaises(CodeSenseiError):
+            fixture.service.candidate_receipt(repository=repo, candidate=candidate, run_id=run["run_id"])
+        original.unlink()
+        created = repo / "created.txt"
+        created.chmod(0o755)
+        g("update-index", "--chmod=+x", "created.txt")
+        g("commit", "-m", "Unapproved executable addition")
+        head = g("rev-parse", "HEAD")
+        diff = g("diff", "--no-ext-diff", "--no-textconv", "--binary", base, head, "--", binary=True)
+        executable_candidate = candidate | {"commit": head, "tree": g("rev-parse", "HEAD^{tree}"),
+                                             "diff_sha256": hashlib.sha256(diff).hexdigest()}
+        with self.assertRaises(CodeSenseiError) as caught:
+            fixture.service.candidate_receipt(repository=repo, candidate=executable_candidate, run_id=run["run_id"])
+        self.assertEqual(caught.exception.code, "muse_executable_add_unsupported")
