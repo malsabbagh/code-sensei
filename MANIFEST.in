@@ -439,6 +439,7 @@ include src/code_sensei/muse_retained_frames.py
 include src/code_sensei/provider_wire.py
 include tests/fixtures/claude_local/README.txt
 include tests/fixtures/claude_local/proposal.jsonl
+include tests/fixtures/code-handoff/frozen.json
 include tests/test_antigravity_native.py
 include tests/test_antigravity_native_protocol.py
 include tests/test_claude_local_config.py
@@ -446,6 +447,7 @@ include tests/test_claude_local_protocol.py
 include tests/test_codex_protocol.py
 include tests/test_codex_route.py
 include tests/test_codex_route_profile.py
+include tests/test_frozen_handoff.py
 include tests/test_local_provider_adapters.py
 include tests/test_local_provider_artifacts.py
 include tests/test_local_provider_capture.py
