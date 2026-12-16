@@ -929,7 +929,8 @@ def acquire_review(path: Path | None, target: Path, *, timeout: float = 30) -> P
     if len(data) > 8 * 1024 * 1024 or hashlib.sha256(data).hexdigest() != REVIEW_SHA256:
         raise RuntimeError("released ReviewSensei wheel checksum mismatch")
     # Independently bind Code's installed payload lock to the checked
-    # archive. pip rewrites RECORD when generating the launcher.
+    # archive. pip rewrites RECORD for installation. Pin every other
+    # archive member; new metadata or signatures require explicit requalification.
     with zipfile.ZipFile(io.BytesIO(data)) as wheel:
         digests = {name: hashlib.sha256(wheel.read(name)).hexdigest()
                    for name in wheel.namelist() if not name.endswith("/RECORD")}

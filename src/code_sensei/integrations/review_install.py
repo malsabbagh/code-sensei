@@ -60,6 +60,8 @@ def _verify_launcher(site: Path, launcher: Path, python: Path, expected: str) ->
     if (not script.startswith(b"#!") or not interpreter.is_absolute()
             or interpreter.parent.resolve() != python.parent.resolve() or not interpreter.samefile(python)):
         raise ValueError("reviewer interpreter changed")
+    # RECORD checks local consistency only. The pip-generated script is not
+    # in the wheel. A rewritten row cannot authorize a new body above.
     rows = csv.reader(_read(site / _DIST / "RECORD").decode("utf-8").splitlines(), strict=True)
     signature = base64.urlsafe_b64encode(hashlib.sha256(script).digest()).rstrip(b"=").decode()
     entries = [row[1:] for row in rows if row and row[0] == "../../../bin/review-sensei"]
@@ -71,6 +73,7 @@ def _verify_launcher(site: Path, launcher: Path, python: Path, expected: str) ->
 class Installation:
     package: Path
     schemas: dict[str, dict]
+    wheel_sha256: str
 
 
 def _verify_payload(site: Path) -> Installation:
@@ -106,7 +109,7 @@ def _verify_payload(site: Path) -> Installation:
     names = ("diff-inventory", "review-result", "run-outcome", "review-transaction",
              "review-verdict", "publication-selection", "coverage-manifest")
     schemas = {name: json.loads(payload[f"review_sensei/schemas/{name}.schema.json"]) for name in names}
-    return Installation(package, schemas)
+    return Installation(package, schemas, archive["hashes"]["sha256"])
 
 
 def installed_review(executable: str, python_executable: str, executable_sha256: str) -> Installation:

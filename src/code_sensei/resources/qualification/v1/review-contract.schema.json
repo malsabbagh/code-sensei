@@ -15,7 +15,7 @@
     },
     "config_digest": {
       "type": "string",
-      "pattern": "^[a-f0-9]{64}(?![\\s\\S])",
+      "pattern": "^[a-f0-9]{64}$",
       "minLength": 64,
       "maxLength": 64
     },

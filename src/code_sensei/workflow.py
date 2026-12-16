@@ -178,6 +178,8 @@ class Workflow:
             preflight(self, spec)
         elif spec.get("schema_version") not in ("2.2", "2.3", "2.4", "2.5", "2.6", "2.9", "2.12"):
             spec = seal("task-spec", spec)
+            # A local, exact key + request replay reads the original receipt
+            # only. It neither admits new work nor bypasses dispatch preflight.
             if not _validate_only:
                 prior = self.store.operation("submit", "", operation_key, spec)
                 if prior is not None:
@@ -852,10 +854,7 @@ class Workflow:
                 if interruption.requested:
                     self._verification_interrupted(run_id, confirmed=True)
                 manager.assert_candidate(workspace, candidate, spec["scope"])
-                record = self._review_evidence(run, spec, attempt, candidate, profile, receipt.to_dict())
-                # The receipt references original CLI bytes, not a JSON reserialization.
-                record["artifacts"].extend(self.store.put_blob(raw, redaction_version="private-v1")
-                                           for raw in receipt.originals)
+                record = self._review_evidence(run, spec, attempt, candidate, profile, receipt)
                 evidence_records.append(record)
                 self._record_evidence(run_id, record)
             except CodeSenseiError as exc:
@@ -1150,7 +1149,8 @@ class Workflow:
         record["producer"]["executable_sha256"] = outcome.receipt.executable_sha256
         return record
 
-    def _review_evidence(self, run, spec, attempt, candidate, profile, receipt):
+    def _review_evidence(self, run, spec, attempt, candidate, profile, observation):
+        receipt = observation.to_dict()
         record = self._evidence_base(run, spec, attempt, candidate, profile, "review", "passed")
         record["inputs"]["review_config_digest"] = spec["review"]["config_digest"]
         record["producer"]["tool"] = "review-sensei"
@@ -1158,7 +1158,12 @@ class Workflow:
         record["producer"]["invocation_id"] = receipt["invocation_id"]
         record["producer"]["executable_sha256"] = receipt["executable_sha256"]
         record["duration_ms"] = receipt["duration_ms"]
-        record["artifacts"] = [self.store.put_blob(canonical_bytes(receipt))]
+        # The sealed receipt comes first; its three references identify the
+        # original CLI bytes in result, outcome, inventory order.
+        record["artifacts"] = [
+            self.store.put_blob(canonical_bytes(receipt)),
+            *(self.store.put_blob(raw, redaction_version="private-v1") for raw in observation.originals),
+        ]
         record["extensions"]["code-sensei:review"] = receipt
         return record
 

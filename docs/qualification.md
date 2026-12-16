@@ -57,14 +57,27 @@ environment. The two qualified POSIX pip entry points (current
 supply that proof. The environment and operator remain trusted; these checks
 do not isolate a hostile host. New tasks use `0.9.4/v1`. Historical 0.8.8
 task documents remain readable but cannot dispatch under a different policy.
+Reading the same submission key and request in its original store only
+returns the saved receipt. A new key or a new dispatch of that old task
+is refused. The shipped schemas and public registry stay byte-compatible;
+the validator separately admits the current contract for new work.
 The offline 2.8 trial keeps its own reviewer contract.
+
+With **no reviewer configured**, core-only work can still reach verification
+and wait there with `required_review_missing`. A configured reviewer whose
+installation no longer matches the pin instead fails before reservation.
 
 Each standalone invocation obtains the canonical inventory with
 `review-sensei plan --diff INPUT --json --diff-inventory-only`, without
-inference. One review must cover the same original diff, every ordered path
-and hunk, and the exact file set. Code retains the original result, outcome
-and inventory bytes privately. A missing verdict on the legacy clean synthetic
-fixture is not an approval. An inventory by itself never satisfies Review.
+inference. It requires a zero exit, one matching stdout capture and no
+stderr. Code cross-checks the declared file paths and hunk counts against
+the original Git headers and LF boundaries. One review must cover every
+ordered path and hunk, and the exact file set. Code rechecks the installation
+and schemas before recording the measured wheel identity. Private evidence
+stores the sealed receipt **first**, then the original result, outcome and
+inventory bytes in that order. Only the clean synthetic `fixture-v1`
+legacy-policy exercise can omit its verdict; this is not an approval.
+An inventory by itself never satisfies Review.
 
 The [producer correspondence vector](https://github.com/malsabbagh/review-sensei/tree/3c6564b7e008ed9c5cf51a563a20f67ce8d2d549/tests/fixtures/review-correspondence/v1)
 is a synthetic interoperability test only. It cannot issue Code evidence,

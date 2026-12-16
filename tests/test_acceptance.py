@@ -105,14 +105,27 @@ class AcceptanceTests(unittest.TestCase):
         self.assertIn("review_receipt_mismatch",self.codes())
 
     def test_release_bytes_and_original_inventory_are_required_for_acceptance(self):
-        receipt = self.records[2]["extensions"]["code-sensei:review"]
-        receipt["wheel_sha256"] = "0" * 64
-        self.assertIn("review_receipt_mismatch", self.codes())
-        receipt["wheel_sha256"] = "83f64f830198ebb7f708762f9f2c8500353d978ea6f011d202c4056c16f21264"
-        receipt["artifacts"].pop()
-        self.assertIn("review_receipt_mismatch", self.codes())
-        self.records[2]["artifacts"].pop()
-        self.assertIn("review_receipt_mismatch", self.codes())
+        baseline = self.records
+        for label, alter in (
+            ("wrong-wheel", lambda payload, refs: payload.update(wheel_sha256="0" * 64)),
+            ("missing-receipt-inventory", lambda payload, refs: payload["artifacts"].pop()),
+            ("missing-evidence-inventory", lambda payload, refs: refs.pop()),
+            ("reordered-originals", lambda payload, refs: payload["artifacts"].reverse()),
+            ("wrong-receipt-digest", None),
+        ):
+            with self.subTest(label=label):
+                self.records = copy.deepcopy(baseline)
+                self.assertEqual(self.codes(), set())
+                record = self.records[2]
+                payload = record["extensions"]["code-sensei:review"]
+                refs = record["artifacts"]
+                if alter:
+                    alter(payload, refs)
+                    # Isolate association failures, not a stale receipt hash.
+                    refs[0]["sha256"] = digest(payload, exclude_digest=False)
+                else:
+                    refs[0]["sha256"] = "0" * 64
+                self.assertIn("review_receipt_mismatch", self.codes())
 
     def test_production_rejects_fixture_evidence(self):
         self.run["qualification"]=self.spec["qualification"]="production"

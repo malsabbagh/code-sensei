@@ -14,8 +14,8 @@ from unittest.mock import patch
 
 from code_sensei.contracts import TaskSpec
 from code_sensei.errors import CodeSenseiError
-from code_sensei.integrations.review_install import installed_review
-from code_sensei.validation import seal
+from code_sensei.integrations.review_install import WHEEL_SHA256, installed_review
+from code_sensei.validation import canonical_bytes, resource_path, schema, schema_registry, seal
 from helpers import ServiceFixture
 
 
@@ -29,6 +29,63 @@ class ReviewPreflightTests(ServiceFixture, unittest.TestCase):
             self.service.submit(archived, operation_key="old-policy")
         self.assertEqual(error.exception.code, "review_contract_unsupported")
         self.assertEqual(self.invocations(), [])
+
+    def test_widened_validation_does_not_change_the_historical_schema(self):
+        with resource_path("schemas/v1/task-spec.schema.json") as path:
+            frozen = json.loads(path.read_bytes())
+        current = self.spec()
+        archived = self.spec()
+        archived["review"]["contract"] = "0.8.8/v1"
+        for spec in (current, seal("task-spec", archived), current):
+            self.assertEqual(TaskSpec.from_dict(spec).to_dict(), spec)
+            self.assertEqual(schema("task-spec"), frozen)
+            self.assertEqual(schema_registry().contents(frozen["$id"]), frozen)
+
+    def test_prior_submission_is_read_only_not_a_new_policy_admission(self):
+        spec = self.spec()
+        spec["review"]["contract"] = "0.8.8/v1"
+        archived = seal("task-spec", spec)
+        # Seed the exact historical operation directly, before the new gate.
+        prior = self.service._store.create_run(archived, "historical")
+        self.run_ids.append(prior["run_id"])
+        self.service.authorize(prior["run_id"], decision_digest=archived["digest"],
+                               scope=["execute", "verify", "commit_candidate"], qualification="synthetic")
+        before = self.service.inspect(prior["run_id"])
+        self.assertEqual(self.service.submit(archived, operation_key="historical"), prior)
+        with self.assertRaises(CodeSenseiError) as conflict:
+            self.service.submit(self.spec(), operation_key="historical")
+        self.assertEqual(conflict.exception.code, "operation_key_conflict")
+        for action in (lambda: self.service.submit(archived, operation_key="new"), lambda: self.start(before)):
+            with self.assertRaises(CodeSenseiError) as error:
+                action()
+            self.assertEqual(error.exception.code, "review_contract_unsupported")
+        self.assertEqual(self.service.inspect(prior["run_id"]), before)
+        self.assertEqual(self.invocations(), [])
+
+    def test_configured_review_persists_sealed_receipt_then_all_originals(self):
+        executable = os.environ.get("CODE_SENSEI_REVIEW_EXECUTABLE") or shutil.which("review-sensei")
+        if not executable:
+            self.skipTest("released reviewer is required in full qualification")
+        fixtures = Path(__file__).parent / "fixtures/reviewsensei"
+        config = self.service.configure_review(fixtures / "approved.yml", fixture_response=fixtures / "clean.json",
+                                               executable=executable)
+        spec = self.spec()
+        spec["review"]["config_digest"] = config["config_digest"]
+        run, _ = self.submit(seal("task-spec", spec))
+        self.start(run)
+        accepted = self.wait(run["run_id"])
+        self.assertEqual(accepted["state"], "accepted", accepted["blockers"])
+        store = self.service._store
+        records = [store.detail("evidence", key) for key in accepted["evidence_ids"]]
+        review, = (record for record in records if record["type"] == "review")
+        payload = review["extensions"]["code-sensei:review"]
+        self.assertEqual(payload["wheel_sha256"], WHEEL_SHA256)
+        self.assertEqual(review["artifacts"][1:], payload["artifacts"])
+        receipt, result, outcome, inventory = (store.get_blob(ref["sha256"]) for ref in review["artifacts"])
+        self.assertEqual(receipt, canonical_bytes(payload))
+        self.assertEqual(json.loads(result)["review_status"], "complete")
+        self.assertEqual(json.loads(outcome)["head_sha"], accepted["candidate"]["commit"])
+        self.assertEqual(json.loads(inventory)["diff_sha256"], accepted["candidate"]["diff_sha256"])
 
     def _copy_review(self, *, suffix=b""):
         # Use a disposable copy of actual installed bytes, not a fake reviewer.

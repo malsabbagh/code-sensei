@@ -1,5 +1,6 @@
 """Actual released CLI + offline schema admission; no live inference."""
 import copy
+from dataclasses import replace
 import hashlib
 import importlib.metadata
 import json
@@ -14,6 +15,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from code_sensei.errors import CodeSenseiError
+from code_sensei.integrations.review_install import Installation, WHEEL_SHA256, installed_review
 from code_sensei.process import ProcessBoundaryError, run_bounded as actual_run_bounded
 from code_sensei.integrations.reviewsensei import ReviewSenseiAdapter, diff_inventory, validate_review_documents
 
@@ -88,7 +90,7 @@ class ReviewProcessOutcomeTests(unittest.TestCase):
         # Exercise process lifecycle independently, never use this double
         # to accept a result. Release tests require the real installation.
         self.enterContext(patch("code_sensei.integrations.reviewsensei.installed_review",
-                                return_value=SimpleNamespace(package=self.root, schemas={"diff-inventory": {}})))
+                                return_value=Installation(self.root, {"diff-inventory": {}}, WHEEL_SHA256)))
 
     def invocation(self, name, *, detached_stage=None, slow_stage=None):
         root = self.root / name
@@ -133,6 +135,33 @@ class ReviewProcessOutcomeTests(unittest.TestCase):
         if Path(argv[0]).name == "observe-schemas":
             return "schemas"
         return "version" if "--version" in argv else ("inventory" if "plan" in argv else "review")
+
+    def test_inventory_requires_exactly_one_consistent_capture_and_no_diagnostics(self):
+        for label in ("missing", "duplicate", "different-stdout", "stderr", "post-plan-diff"):
+            root, _, invoke = self.invocation(label)
+
+            def intercept(argv, **kwargs):
+                if self.stage(argv) != "inventory":
+                    return actual_run_bounded(argv, **kwargs)
+                capture = kwargs.pop("_capture_private_output")
+                process = actual_run_bounded(argv, **kwargs)
+                if label != "missing":
+                    capture(process.stdout, b"diagnostic" if label == "stderr" else process.stderr)
+                if label == "duplicate":
+                    capture(process.stdout, process.stderr)
+                if label == "different-stdout":
+                    # Same length, legal JSON whitespace, different bytes.
+                    process = replace(process, stdout=process.stdout[:-1] + b" ")
+                if label == "post-plan-diff":
+                    Path(argv[argv.index("--diff") + 1]).write_bytes(b"changed")
+                return process
+
+            with (self.subTest(label=label),
+                  patch("code_sensei.integrations.reviewsensei.run_bounded", side_effect=intercept)):
+                with self.assertRaises(CodeSenseiError) as error:
+                    invoke()
+                self.assertEqual(error.exception.effect_outcome, "known")
+                self.assert_stopped_before_later_stages(root, "inventory")
 
     def assert_stopped_before_later_stages(self, root, stage):
         for later in self.STAGES[self.STAGES.index(stage) + 1:]:
@@ -305,6 +334,8 @@ class ReleasedReviewTests(unittest.TestCase):
     def test_actual_released_fixture_contract(self):
         receipt = self.review()
         self.assertEqual(receipt.version, "0.9.4")
+        measured = self.adapter._installation(self.root)
+        self.assertEqual(receipt.to_dict()["wheel_sha256"], measured.wheel_sha256)
         self.assertEqual(receipt.outcome["provider_calls"], 1)
         self.assertEqual(receipt.result["evidence_policy"], "legacy")
         self.assertEqual(receipt.to_dict()["assurance"], "full-reviewed-diff-v1")
@@ -329,7 +360,7 @@ class ReleasedReviewTests(unittest.TestCase):
         git("add", ".")
         git("commit", "-m", "Synthetic baseline")
         (repo / "retired.txt").unlink()
-        (repo / "with space.txt").write_bytes(b"added\n")
+        (repo / "with space.txt").write_bytes(b"@@ -0,0 +1 @@\ndiff --git a/f b/f\n--- literal\n+++ markers\n")
         (repo / "café.txt").write_bytes("Value\u2028separator\n".encode())
         (repo / "zeta.py").write_bytes(b"after\n" + b"middle\n" * 12 + b"new\n")
         git("add", "-A")
@@ -361,13 +392,28 @@ class ReleasedReviewTests(unittest.TestCase):
                                      "paths": paths, "hunks": [{"index": n, "path": p}
                                                                 for n, p in enumerate(hunk_paths, 1)]})
         self.assertEqual(receipt.result["coverage"]["enumerated_paths"], paths)
-        schemas = self.adapter._schemas(self.root)
+        schemas = self.adapter._installation(self.root).schemas
         # Native file outcomes are a set, unlike path and hunk enumeration.
         reordered = copy.deepcopy(receipt.result)
         reordered["coverage"]["files"].reverse()
         validate_review_documents(reordered, receipt.outcome, schemas=schemas, diff=diff, inventory=inventory,
             subject=subject, exit_code=0, qualification="synthetic", expected_provider="fixture")
+        def drop_tail_file(inventory, coverage):
+            removed = inventory["paths"].pop()
+            coverage["enumerated_paths"].pop()
+            coverage["files"] = [f for f in coverage["files"] if f["path"] != removed]
+            for document in (inventory, coverage):
+                document["hunks"] = [h for h in document["hunks"] if h["path"] != removed]
+
+        def relabel_first_file(inventory, coverage):
+            inventory["paths"][0] = coverage["enumerated_paths"][0] = "another.txt"
+            inventory["hunks"][0]["path"] = coverage["hunks"][0]["path"] = "another.txt"
+            next(f for f in coverage["files"] if f["path"] == paths[0])["path"] = "another.txt"
+
         for label, mutate in (
+            ("both-omit-last-hunk", lambda i, c: (i["hunks"].pop(), c["hunks"].pop())),
+            ("both-omit-file", drop_tail_file),
+            ("both-relabel-file", relabel_first_file),
             ("diff", lambda i, c: i.update(diff_sha256="0" * 64)),
             ("unknown-inventory-field", lambda i, c: i.update(extra=True)),
             ("skipped-index", lambda i, c: i["hunks"][0].update(index=2)),
@@ -412,7 +458,7 @@ class ReleasedReviewTests(unittest.TestCase):
                                 '"body":"Consider a clarifying comment.","blocking":false}]}')
         advisory = self.review("advisory")
         self.assertEqual(advisory.result["review_verdict"]["selected_admission"], "A")
-        schemas = self.adapter._schemas(self.root)
+        schemas = self.adapter._installation(self.root).schemas
         for label, receipt, mutate in (
             ("omitted-blocker", empty, lambda r: r["review_verdict"].update(unselected_blocking_defect=True)),
             ("omitted-human", empty, lambda r: r["review_verdict"].update(unselected_human_decision=True)),
@@ -433,7 +479,6 @@ class ReleasedReviewTests(unittest.TestCase):
     def test_producer_owned_correspondence_vector_is_observation_only(self):
         # This is a fixed, private interoperability vector, not production
         # authority. Neither importing it nor reading it again can run a review.
-        from code_sensei.integrations.review_install import WHEEL_SHA256, installed_review
         directory = Path(__file__).parent / "fixtures/review-correspondence/v1"
         blobs = {p.name: p.read_bytes() for p in directory.iterdir() if p.is_file()}
         trusted = "a8fcf300b4bb25fac0de9d72caf95778f2bf40b8a8280aa5f11c0fe4473841da"
@@ -476,6 +521,19 @@ class ReleasedReviewTests(unittest.TestCase):
 
         with patch("subprocess.Popen", side_effect=AssertionError("no fallback review permitted")):
             self.assertEqual(observe(blobs), observe(blobs.copy()))
+            # Keep each document parseable while changing an identity field
+            # under its original, independently supplied parent digest.
+            for name, field in (
+                ("receipt.json", "request_sha256"), ("request.json", "candidate_sha256"),
+                ("candidate.json", "commit"), ("inventory.json", "diff_sha256"),
+                ("result.json", "model"), ("outcome.json", "head_sha"),
+            ):
+                document = json.loads(blobs[name])
+                value = document[field].encode()
+                altered = blobs[name].replace(value, b"0" * len(value), 1)
+                self.assertNotEqual(json.loads(altered)[field], document[field])
+                with self.subTest(changed=name), self.assertRaisesRegex(ValueError, "substituted evidence: " + name):
+                    observe({**blobs, name: altered})
             for name in blobs:
                 for mismatch in (None, blobs[name] + b"\n"):
                     with self.subTest(name=name, missing=mismatch is None), self.assertRaises(ValueError):
@@ -530,7 +588,6 @@ class ReleasedReviewTests(unittest.TestCase):
         self.assertTrue((self.root / "withheld").is_file())
 
     def test_installation_drift_after_review_refuses_the_completed_result(self):
-        from code_sensei.integrations.review_install import installed_review
         completed = []
 
         def observe(argv, **kwargs):
@@ -552,6 +609,20 @@ class ReleasedReviewTests(unittest.TestCase):
         self.assertEqual(error.exception.code, "review_artifact_mismatch")
         self.assertEqual(error.exception.effect_outcome, "known")
 
+    def test_same_version_schema_drift_refuses_the_completed_result(self):
+
+        def measured(*args):
+            current = installed_review(*args)
+            if (self.root / "invocation/result.json").exists():
+                return replace(current, schemas={**current.schemas, "diff-inventory": {}})
+            return current
+
+        with (patch("code_sensei.integrations.reviewsensei.installed_review", side_effect=measured),
+              self.assertRaises(CodeSenseiError) as error):
+            self.review()
+        self.assertEqual(error.exception.code, "review_artifact_mismatch")
+        self.assertEqual(error.exception.effect_outcome, "known")
+
     def test_fixture_never_enters_production(self):
         with self.assertRaises(CodeSenseiError) as exc:
             self.adapter.review(DIFF, self.subject, config_path=self.config, qualification="production",
@@ -569,8 +640,10 @@ class ReleasedReviewTests(unittest.TestCase):
 
     def test_exact_output_gate_rejects_each_mandatory_failure(self):
         receipt = self.review()
-        schemas = self.adapter._schemas(self.root)
+        schemas = self.adapter._installation(self.root).schemas
         mutations = [
+            ("missing-confirmed-verdict", lambda r, o: r.update(evidence_policy="confirmed")),
+            ("missing-other-model-verdict", lambda r, o: r.update(model="other-fixture")),
             ("wrong-head", lambda r, o: o.update(head_sha="4" * 40)),
             ("summary-only", lambda r, o: r.update(review_status="summary-only")),
             ("partial", lambda r, o: r.update(coverage_only_partial=True)),
