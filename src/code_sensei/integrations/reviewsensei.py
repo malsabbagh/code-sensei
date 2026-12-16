@@ -451,6 +451,9 @@ class ReviewSenseiAdapter:
                 raise _blocked(exc.code, exc.message, effect_outcome="known") from None
         result_doc, outcome_doc = docs
         try:
+            # Never attribute a result to an installation that changed while
+            # the independent process was running, even at the same version.
+            installed_review(self.executable, self.python_executable, self.executable_sha256)
             validate_review_documents(result_doc, outcome_doc, schemas=schemas, diff=diff, inventory=inventory,
                                       subject=subject, exit_code=process.exit_code,
                                       qualification=qualification, expected_provider=self.expected_provider)

@@ -362,6 +362,11 @@ class ReleasedReviewTests(unittest.TestCase):
                                                                 for n, p in enumerate(hunk_paths, 1)]})
         self.assertEqual(receipt.result["coverage"]["enumerated_paths"], paths)
         schemas = self.adapter._schemas(self.root)
+        # Native file outcomes are a set, unlike path and hunk enumeration.
+        reordered = copy.deepcopy(receipt.result)
+        reordered["coverage"]["files"].reverse()
+        validate_review_documents(reordered, receipt.outcome, schemas=schemas, diff=diff, inventory=inventory,
+            subject=subject, exit_code=0, qualification="synthetic", expected_provider="fixture")
         for label, mutate in (
             ("diff", lambda i, c: i.update(diff_sha256="0" * 64)),
             ("unknown-inventory-field", lambda i, c: i.update(extra=True)),
@@ -523,6 +528,29 @@ class ReleasedReviewTests(unittest.TestCase):
         self.assertEqual(exc.exception.code, "review_output_missing")
         self.assertEqual(exc.exception.effect_outcome, "known")
         self.assertTrue((self.root / "withheld").is_file())
+
+    def test_installation_drift_after_review_refuses_the_completed_result(self):
+        from code_sensei.integrations.review_install import installed_review
+        completed = []
+
+        def observe(argv, **kwargs):
+            process = actual_run_bounded(argv, **kwargs)
+            if "--exit-semantics" in argv:
+                completed.append(process.exit_code)
+            return process
+
+        def installation(*args):
+            if completed:
+                raise CodeSenseiError("review_artifact_mismatch", "The installation changed.", exit_code=3)
+            return installed_review(*args)
+
+        with (patch("code_sensei.integrations.reviewsensei.installed_review", side_effect=installation),
+              patch("code_sensei.integrations.reviewsensei.run_bounded", side_effect=observe),
+              self.assertRaises(CodeSenseiError) as error):
+            self.review()
+        self.assertEqual(completed, [0])
+        self.assertEqual(error.exception.code, "review_artifact_mismatch")
+        self.assertEqual(error.exception.effect_outcome, "known")
 
     def test_fixture_never_enters_production(self):
         with self.assertRaises(CodeSenseiError) as exc:

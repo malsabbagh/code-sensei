@@ -43,7 +43,7 @@ review blocks acceptance. These checks produce no runtime authority.
 
 ## Standalone reviewer boundary
 
-The [published consumer lock](https://github.com/malsabbagh/review-sensei/blob/e42684bf0a1bcd3c23cc8010ec4213c67ab4d0a0/docs/validation/review-0.9.4.lock.json)
+The [published consumer lock](https://github.com/malsabbagh/review-sensei/blob/1dd6fb80fe80f581e7719abb09ef64bf299e9421/docs/validation/review-0.9.4.lock.json)
 selects **ReviewSensei 0.9.4**,
 `83f64f830198ebb7f708762f9f2c8500353d978ea6f011d202c4056c16f21264`.
 Use the direct wheel install in the [walkthrough](fixture-walkthrough.md).
@@ -325,7 +325,7 @@ observation separate; differing identities do not promote or relabel the proof.
 The 2.8 contracts, format 8 fence, offline observation/assessment readers and
 completed-handoff recovery regression are preparation only. Generated complete
 ReviewSensei 0.8.12-shaped captures prove parser consistency, not an actual
-installed-provider review. The durable recovery regression uses the unchanged
+installed-provider review. The durable recovery regression uses the current
 0.9.4 fixture reviewer and an original synthetic worker; it does not qualify
 Codex, Ollama, another vendor, instruction/tool isolation or real E1 readiness.
 

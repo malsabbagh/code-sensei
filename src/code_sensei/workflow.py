@@ -191,8 +191,10 @@ class Workflow:
                     return prior
             from .admission import resolve
             resolve(self.store, spec)
-        require_current_review(spec)
+        # An archived task cannot carry its old registration to another
+        # owner. Keep that refusal ahead of reviewer-policy migration.
         repository = self.store.repository(spec["repository"]["registration_id"])
+        require_current_review(spec)
         info = inspect_repository(repository["path"])
         if info["identity"] != repository["identity"]:
             raise CodeSenseiError("repository_identity_changed", "Registered Git identity has changed.", exit_code=3)

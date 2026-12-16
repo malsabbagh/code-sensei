@@ -19,9 +19,11 @@ from helpers import ServiceFixture, git
 
 class CancelResumeTests(ServiceFixture, unittest.TestCase):
     def _select_review(self, config):
+        executable = os.environ.get("CODE_SENSEI_REVIEW_EXECUTABLE") or shutil.which("review-sensei")
+        if not executable:
+            self.skipTest("released reviewer is required in full qualification")
         self.service.configure_review(
-            config, fixture_response=config,
-            executable=os.environ.get("CODE_SENSEI_REVIEW_EXECUTABLE") or shutil.which("review-sensei"),
+            config, fixture_response=config, executable=executable,
             python_executable=os.environ.get("CODE_SENSEI_REVIEW_PYTHON", sys.executable))
 
     def _closed_gate_verifier_cleanup_failure(self, stage, *, interrupted=False, receipt_missing=False):
