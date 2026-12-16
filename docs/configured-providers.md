@@ -272,6 +272,49 @@ A completed native stream is validated independently before `proposed.patch` and
 independently accepted, or production qualified. Before manual application, verify
 the actual repository/base again and review and test the proposed change.
 
+### Configured proposal to frozen candidate (offline example)
+
+The [addition checkpoint](../tests/fixtures/code-handoff/frozen.json) is a **proposed
+projection** shared with [Manager](https://github.com/malsabbagh/manager-sensei/issues/9),
+not a native CLI response, an accepted result or a dispatch grant. The
+[producer test](../tests/test_frozen_handoff.py) exercises a local synthetic
+Codex-compatible executable through the real configured owner in a disposable
+Git repository. Run it with the installed wheel:
+
+```sh
+python -m unittest discover -s tests -p test_frozen_handoff.py -v
+```
+
+| Boundary | Native evidence | What Manager can infer |
+| --- | --- | --- |
+| Keyed submission | `run --provider codex --request REQ --key KEY --json` returns `data.state: proposal_ready`. Retain the original key, run ID, configuration digest, request (plan) digest and proposal digest. | Await manual inspection, application and developer checks (`awaiting_candidate_freeze`), **not** acceptance. |
+| Missing response | Repeat the identical command in the **original State**. The same key and parsed request, provider and output selection read back the existing reservation. A different payload conflicts. | `provider_operation_unresolved` with uncertain effects is a hold, not a normal freeze wait. Do not change the key, reset State or infer completion. |
+| Inspected application | After committing the exact change and passing developer checks, obtain the complete `sensei.candidate/1.0` from `qa-sensei candidate`. Run `candidate-receipt --repository REPO --candidate FILE --run-id ORIGINAL_RUN --json`. | `candidate_observed` with `independently_accepted: false` identifies the subject for independent inspection only. |
+| Independent decisions | The proposed route has one Manager-owned Review obligation. | Failed, partial or missing Review cannot pass Code. A verified import and native Code gate would still require independent QA, continuity and current-source checks. Hosted approval is separate. |
+
+The producer verifies the original proposal against the Git base, changed
+paths, modes and postimages. `implementation.patch_sha256` hashes the retained
+provider patch (full blob IDs and whole-file replacement here).
+`candidate.diff_sha256` hashes the separate Git diff (abbreviated IDs and
+context here). Do **not** compare these hashes to each other. A different
+implementation passes the same sum test but fails the native receipt check.
+
+The proposed `proposal_sha256` names the first hash. The draft task and ordered
+developer checks use compact, sorted UTF-8 JSON without a trailing newline.
+A later decision references the exact original `frozen.json` bytes, final LF
+included. The native `data.receipt.sha256` instead covers canonical `data`
+without the `receipt` member. Keep these originals separate.
+
+The example IDs, path and check inputs are illustrative, not substitutions
+for live evidence. Its `effects: confirmed` concerns the synthetic local
+observation only. Native usage and retries may remain unknown. The test
+supplies a candidate locally, not a QA verdict. Neither these files nor the
+CLI currently implement Manager's task-revision binding, trusted check
+admission, [Review import](https://github.com/malsabbagh/code-sensei/issues/74)
+or [final settlement](https://github.com/malsabbagh/code-sensei/issues/83).
+No second review, automatic application, publication or provider qualification
+is implied. Ordinary standalone review and Muse's separate history are unchanged.
+
 ## Bounds and retained evidence
 
 The default shared profile uses a 720-second local attempt,
