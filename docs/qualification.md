@@ -84,6 +84,36 @@ is a synthetic interoperability test only. It cannot issue Code evidence,
 accept a run, trigger a fallback review or replace the mandatory standalone
 check. Manager receipt import and settlement require separate qualification.
 
+### Offline receipt comparison
+
+The private `review_import.inspect_qualification` reader checks the producer's
+[`sensei.review.request/1.0` and `sensei.review/1.0` projections](https://github.com/malsabbagh/review-sensei/tree/86cc3295595fbba37d18b9fd8a12204860c15f36/docs/protocol/review/v1).
+Its caller must already hold the admitted request and the digests of the
+candidate, native inventory and verified snapshot from before dispatch.
+It must also hold a separate immutable capture of
+the same operation, invocation, raw outputs and effect. A packet cannot
+supply its own authority. The reader rechecks the installed wheel and the
+original bytes. It requires the ten retained files (nine without an optional
+snapshot), up to 1 MiB per file, a base equal to the merge base, and no
+supplemental context. If a snapshot is present it must contain exactly the
+surviving changed text files with their Git post-image IDs. These abbreviated
+IDs check consistency, not trust; the full hashes remain required. It never
+starts a process, writes state or retries a review. A held capture preserves
+the observed effects, recovery and obligation IDs for private reconciliation.
+
+Only an internally consistent, confirmed, empty **qualification fixture** can
+produce that comparison. Missing bytes, outstanding obligations, a changed
+candidate or policy, legacy evidence, any finding, interrupted effects or an
+unrecognized route hold. The actual 0.9.4 high-signal fixture can have a clean
+verdict and still report legacy evidence; the reader does not promote it.
+The 0.9.4 CLI cannot prove the complete set of independently verified
+findings, so even a purportedly confirmed live result with usage is held.
+
+Run `python -m unittest discover -s tests -p test_review_import.py -v` in the
+installed review test environment. This is not a public CLI, a live authority
+verifier, Code acceptance, QA clearance or hosted App approval. The Manager
+operation bridge and final Code settlement remain separate work.
+
 ## Installed qualification
 
 Each wheel or rebuilt-sdist journey uses one frozen artifact, harness and lock

@@ -84,6 +84,7 @@ include src/code_sensei/handoff_preparation.py
 include src/code_sensei/history.py
 include src/code_sensei/integrations/__init__.py
 include src/code_sensei/integrations/github.py
+include src/code_sensei/integrations/review_import.py
 include src/code_sensei/integrations/review_install.py
 include src/code_sensei/integrations/reviewsensei.py
 include src/code_sensei/maintenance.py
@@ -107,6 +108,8 @@ include src/code_sensei/resources/examples/v2/harness-installation.json
 include src/code_sensei/resources/examples/v2/provider-profile.json
 include src/code_sensei/resources/qualification/v1/proof-manifest.schema.json
 include src/code_sensei/resources/qualification/v1/review-contract.schema.json
+include src/code_sensei/resources/qualification/v1/review-protocol/request.schema.json
+include src/code_sensei/resources/qualification/v1/review-protocol/review.schema.json
 include src/code_sensei/resources/schemas/v1/acceptance.schema.json
 include src/code_sensei/resources/schemas/v1/authority.schema.json
 include src/code_sensei/resources/schemas/v1/command-result.schema.json
@@ -249,6 +252,17 @@ include tests/fixtures/review-correspondence/v1/outcome.json
 include tests/fixtures/review-correspondence/v1/receipt.json
 include tests/fixtures/review-correspondence/v1/request.json
 include tests/fixtures/review-correspondence/v1/result.json
+include tests/fixtures/review-protocol/v1/cases.json
+include tests/fixtures/review-protocol/v1/catalog.json
+include tests/fixtures/review-protocol/v1/config.yml
+include tests/fixtures/review-protocol/v1/context.json
+include tests/fixtures/review-protocol/v1/finding/finding-1.json
+include tests/fixtures/review-protocol/v1/finding/result.json
+include tests/fixtures/review-protocol/v1/finding/review.json
+include tests/fixtures/review-protocol/v1/finding/verification-1.json
+include tests/fixtures/review-protocol/v1/request.json
+include tests/fixtures/review-protocol/v1/review.json
+include tests/fixtures/review-protocol/v1/snapshot.json
 include tests/fixtures/reviewsensei-0.8.12/LICENSE
 include tests/fixtures/reviewsensei-0.8.12/PROVENANCE.json
 include tests/fixtures/reviewsensei-0.8.12/coverage-manifest.schema.json
@@ -318,6 +332,7 @@ include tests/test_publish_recovery.py
 include tests/test_qualification.py
 include tests/test_recovery_regressions.py
 include tests/test_resources.py
+include tests/test_review_import.py
 include tests/test_review_preflight.py
 include tests/test_reviewsensei_contract.py
 include tests/test_runs.py
