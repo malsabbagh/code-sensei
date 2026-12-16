@@ -401,6 +401,7 @@ include tools/tests/test_release_version.py
 include docs/adr/0026-configured-provider-owner.md
 include docs/adr/0027-execution-modes-and-session-sharing.md
 include docs/configured-providers.md
+include docs/examples/code-handoff/frozen.json
 include docs/examples/handoff-campaign/artifacts/plan.txt
 include docs/examples/handoff-campaign/campaign.json
 include docs/examples/handoff-campaign/evidence/a-cancel.json
@@ -446,6 +447,7 @@ include tests/test_claude_local_protocol.py
 include tests/test_codex_protocol.py
 include tests/test_codex_route.py
 include tests/test_codex_route_profile.py
+include tests/test_frozen_handoff.py
 include tests/test_local_provider_adapters.py
 include tests/test_local_provider_artifacts.py
 include tests/test_local_provider_capture.py

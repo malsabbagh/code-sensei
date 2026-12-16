@@ -1,0 +1,214 @@
+"""An offline configured proposal meets Manager's addition example at the public CLI."""
+import hashlib
+import os
+from pathlib import Path
+import shlex
+import subprocess
+import sys
+import tempfile
+import unittest
+
+from code_sensei.validation import canonical_bytes, digest, loads
+from test_local_provider_adapters import configuration
+
+
+FROZEN = Path(__file__).resolve().parents[1] / "docs/examples/code-handoff/frozen.json"
+BEFORE = "def add(a, b):\n    return a - b\n"
+AFTER = "def add(a, b):\n    return a + b\n"
+
+# The only provider executable used here is this local, fixed-response process.
+# The successful path uses the actual owner, claim, workspace, decoder and CLI.
+PROVIDER = r"""
+import json
+from pathlib import Path
+import sys
+
+packet = json.loads(sys.stdin.buffer.read().splitlines()[-1])
+with Path(sys.argv[1]).open("a") as marker:
+    marker.write(packet["bundle_digest"] + "\n")
+result = Path(sys.argv[sys.argv.index("--output-last-message") + 1])
+result.write_text(json.dumps({"bundle_digest": packet["bundle_digest"],
+                              "changes": {"arithmetic.py": "def add(a, b):\n    return a + b\n"}}))
+result.chmod(0o600)
+print('{"type":"thread.started","thread_id":"addition-fixture"}')
+print('{"type":"turn.completed","usage":{"input_tokens":3}}')
+"""
+
+
+def sha(raw):
+    return hashlib.sha256(raw).hexdigest()
+
+
+@unittest.skipUnless(sys.platform in {"linux", "darwin"}, "configured owner requires Linux or macOS")
+class FrozenHandoffTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.repo = self.root / "product"
+        self.repo.mkdir()
+        self.env = {k: os.environ[k] for k in ("PATH", "PYTHONPATH", "LANG", "LC_ALL", "TMPDIR") if k in os.environ}
+        self.env.update(HOME=str(self.root), GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+        self.git("init", "-b", "main", "--object-format=sha1")
+        self.git("config", "core.abbrev", "7")
+        self.target = self.repo / "arithmetic.py"
+        self.target.write_text(BEFORE)
+        self.target.chmod(0o644)
+        self.git("add", "arithmetic.py")
+        self.git("commit", "-m", "Addition baseline")
+        self.base = self.git("rev-parse", "HEAD")
+        self.calls = self.root / "submissions"
+        exe = self.root / "synthetic-provider"
+        invocation = shlex.join([sys.executable, "-I", "-S", "-c", PROVIDER, str(self.calls)])
+        exe.write_text(f'#!/bin/sh\nexec {invocation} "$@"\n')
+        exe.chmod(0o700)
+        profile = configuration("codex")
+        profile["adapter_configuration"]["executable"] = {
+            "path": str(exe), "version": "synthetic", "sha256": sha(exe.read_bytes())}
+        self.profile = self.cli("configure-provider", "codex", "--config", self.save("profile", profile))["data"]
+        self.request = {"repository": str(self.repo), "base_commit": self.base, "writable_paths": ["arithmetic.py"],
+                        "artifact_format": "file-replacements/1", "task": "Implement addition."}
+        self.req = self.save("request", self.request)
+        self.run_args = ["run", "--provider", "codex", "--request", self.req, "--key", "proposal-1"]
+
+    def save(self, name, value):
+        path = self.root / (name + ".json")
+        path.write_bytes(canonical_bytes(value))
+        return path
+
+    def git(self, *args, raw=False):
+        out = subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "-c", "user.name=Fixture",
+                              "-c", "user.email=fixture@example.invalid", "-C", self.repo, *args],
+                             capture_output=True, check=True, env=self.env, timeout=15).stdout
+        return out if raw else out.decode().strip()
+
+    def cli(self, *args, expected=0, lose=False):
+        command = [sys.executable, "-m", "code_sensei", "--state-dir", self.root / "state", *args, "--json"]
+        p = subprocess.run(command, stdout=subprocess.DEVNULL if lose else subprocess.PIPE,
+                           stderr=subprocess.PIPE, env=self.env, timeout=45)
+        self.assertEqual(p.returncode, expected, (p.stderr, p.stdout))
+        if not lose:
+            result = loads(p.stdout)
+            self.assertEqual(p.stdout, canonical_bytes(result) + b"\n")
+            return result
+
+    def check_sum(self):
+        probe = "from runpy import run_path; print(run_path('arithmetic.py')['add'](2, 3))"
+        out = subprocess.run([sys.executable, "-I", "-B", "-S", "-c", probe],
+                             capture_output=True, check=True, cwd=self.repo, env=self.env, timeout=10).stdout
+        return int(out)
+
+    def candidate(self):
+        head = self.git("rev-parse", "HEAD")
+        diff = self.git("diff", "--no-ext-diff", "--no-textconv", "--binary", self.base, head, "--", raw=True)
+        return {"schema": "sensei.candidate/1.0", "repository": str(self.repo), "base_commit": self.base,
+                "commit": head, "tree": self.git("rev-parse", "HEAD^{tree}"), "diff_sha256": sha(diff),
+                "dirty": False, "untracked_sha256": digest([]),
+                "fixture_sha256": digest({"criterion": "sum"}), "environment_sha256": digest({"os": sys.platform})}
+
+    def observe(self, run, candidate, *, expected=0):
+        return self.cli("candidate-receipt", "--repository", self.repo, "--candidate", self.save("candidate", candidate),
+                        "--run-id", run["run_id"], expected=expected)
+
+    def test_interrupted_reservation_is_not_a_proposal_wait(self):
+        # Terminate the child at the reserved-run boundary, before registration.
+        crash = ("import os; from code_sensei import cli, local_provider_runtime as owner; "
+                 "owner.run = lambda *a, **kw: os._exit(73); raise SystemExit(cli.main())")
+        process = subprocess.run([sys.executable, "-c", crash, "--state-dir", self.root / "state",
+                                  *self.run_args, "--json"], env=self.env, capture_output=True, timeout=20)
+        self.assertEqual(process.returncode, 73, process.stderr)
+        held = self.cli(*self.run_args, expected=5)["data"]
+        self.assertEqual(held["state"], "blocked")
+        self.assertEqual(held["native_state"], "unknown")
+        self.assertIs(held["automatic_retry_allowed"], False)
+        self.assertEqual(held["blockers"], [{"code": "provider_operation_unresolved", "effect_outcome": "uncertain"}])
+        self.assertEqual(self.cli(*self.run_args, expected=5)["data"], held)
+        self.assertFalse(self.calls.exists())
+
+    def test_lost_proposal_response_then_frozen_readback(self):
+        sample = loads(FROZEN.read_bytes())
+        plan = self.cli("prepare-provider-task", "codex", "--request", self.req)["data"]
+        self.assertFalse(self.calls.exists())
+        self.cli(*self.run_args, lose=True)
+        self.assertEqual(self.calls.read_text().splitlines(), [plan["digest"]])
+        command = self.cli(*self.run_args)
+        self.assertEqual(command["operation_key"], sample["command_id"])
+        run = command["data"]
+        self.assertEqual(run["state"], "proposal_ready")
+        self.assertEqual(run["request_digest"], plan["digest"])
+        self.assertEqual(run["configuration_digest"], self.profile["configuration_digest"])
+        self.assertEqual(run["controller_submissions"], 1)
+        self.assertIs(run["automatic_retry_allowed"], False)
+        self.assertIs(run["patch_applied"], False)
+        self.assertIs(run["acceptance_allowed"], False)
+        self.assertEqual(self.target.read_text(), BEFORE)
+        proposal = Path(run["proposal_path"])
+        self.assertEqual(sha(proposal.read_bytes()), sample["proposal_sha256"])
+        self.assertEqual(run["proposal"]["patch_sha256"], sample["proposal_sha256"])
+        self.assertEqual(self.check_sum(), -1)
+        unapplied = self.observe(run, self.candidate(), expected=3)
+        self.assertEqual(unapplied["errors"][0]["code"], "candidate_proposal_mismatch")
+
+        # Only apply the independently pinned addition fixture, outside the CLI.
+        self.git("apply", "--index", str(proposal))
+        self.assertEqual(self.target.read_text(), AFTER)
+        self.target.chmod(0o644)
+        self.git("commit", "-m", "Apply inspected addition fixture")
+        self.assertEqual(self.check_sum(), 5)
+        candidate = self.candidate()
+        self.assertEqual(candidate["diff_sha256"], sample["candidate"]["diff_sha256"])
+        self.assertNotEqual(candidate["diff_sha256"], sample["proposal_sha256"])
+        observed = self.observe(run, candidate)["data"]
+        self.assertEqual(observed["run_id"], run["run_id"])
+        self.assertEqual(observed["candidate"], candidate)
+        self.assertEqual(observed["state"], "candidate_observed")
+        self.assertIs(observed["independently_accepted"], False)
+        self.assertEqual(observed["local_review"], {"status": "not_observed"})
+        self.assertEqual(observed["native_app_approval"], "not_observed")
+        implementation = observed["implementation"]
+        self.assertEqual(implementation["native_event"]["sha256"], sha(canonical_bytes(run)))
+        self.assertEqual(implementation["proposal_digest"], run["proposal"]["digest"])
+        self.assertEqual(implementation["patch_sha256"], sample["proposal_sha256"])
+        for name in ("run_id", "provider", "configuration_digest", "request_digest", "controller_submissions"):
+            self.assertEqual(implementation[name], run[name])
+        self.assertEqual(implementation["remote_usage"], "unknown")
+        self.assertEqual(implementation["native_internal_retries"], "unknown")
+        body = {k: v for k, v in observed.items() if k != "receipt"}
+        self.assertEqual(observed["receipt"]["sha256"], sha(canonical_bytes(body)))
+
+        # Reopening the same State from fresh processes must not start a second run.
+        self.assertEqual(self.cli(*self.run_args), command)
+        self.assertEqual(self.observe(run, candidate)["data"], observed)
+        self.save("request", self.request | {"task": "A different task."})
+        conflict = self.cli(*self.run_args, expected=3)
+        self.assertEqual(conflict["errors"][0]["code"], "operation_key_conflict")
+
+        # A different implementation can pass the same check. Neither its
+        # recomputed Git identity nor the earlier snapshot can authorize it.
+        self.target.write_text("def add(a, b):\n    return b + a\n")
+        self.git("commit", "-am", "Different addition implementation")
+        self.assertEqual(self.check_sum(), 5)
+        for changed, code in ((candidate, "candidate_source_mismatch"), (self.candidate(), "candidate_proposal_mismatch")):
+            with self.subTest(code=code):
+                self.assertEqual(self.observe(run, changed, expected=3)["errors"][0]["code"], code)
+        self.assertEqual(self.calls.read_text().splitlines(), [plan["digest"]])
+
+
+class ProjectionTests(unittest.TestCase):
+    def test_shared_example_binds_exact_proposed_projection_not_native_acceptance(self):
+        raw = FROZEN.read_bytes()
+        example = loads(raw)
+        candidate = example["candidate"]
+        task = {"role": "code", "native_capability": "propose_patch", "intent": "implement", "criterion": "sum",
+                "publication": None, "source": {"repository": "/fixture/addition", "base_commit": candidate["base_commit"]},
+                "write_paths": ["arithmetic.py"], "check_ids": ["unit-sum"]}
+        checks = [{"id": "unit-sum", "candidate_sha256": digest(candidate), "exit_code": 0, "outcome": "passed"}]
+        self.assertEqual(example["task_sha256"], digest(task))
+        self.assertEqual(example["developer_checks_sha256"], digest(checks))
+        self.assertEqual(example["state"], "candidate_observed")
+        self.assertIs(example["independently_accepted"], False)
+        self.assertIsNone(example["publication"])
+        self.assertEqual(example["native_app_approval"], "not_observed")
+        # Manager's proposed acceptance references the original bytes, including LF.
+        self.assertEqual(sha(raw), "6020e63dd7a115152d46f7d39738274542d48cea7221ff77a43175edcdaffe77")
+        self.assertNotEqual(sha(raw), digest(example))

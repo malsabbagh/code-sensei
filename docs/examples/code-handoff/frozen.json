@@ -1,0 +1,28 @@
+{
+  "candidate": {
+    "base_commit": "be961e42eabbae2202ef244d94e976e9d3408938",
+    "commit": "f63716d8e7910d22de2a52708522723c8dfda401",
+    "diff_sha256": "41ffedc056da67fff6bf8c18e19278d2bfb18c672056e1d0d36d547f4a4d3c63",
+    "dirty": false,
+    "environment_sha256": "75cb7bbe5d80dc3452336746b5df7fbaeb932b1303354e6d035e2b30d15b0d6d",
+    "fixture_sha256": "8d1df19c282507229ee0d00366b91d1d12f739b684d02263b03c18b2a512b996",
+    "repository": "/fixture/addition",
+    "schema": "sensei.candidate/1.0",
+    "tree": "266f51796eefe8c928ca220308a96f60489e87a3",
+    "untracked_sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  },
+  "command_id": "proposal-1",
+  "component_run_ref": "2af97bd9-2852-42cc-bc8b-ae68191f0efa",
+  "developer_checks_sha256": "e36c6ce9d473f7fe03141bdb444a1109d3213cb572a60e9e4f456ff76a2ed650",
+  "effects": "confirmed",
+  "handoff_operation_id": "op-implement",
+  "independently_accepted": false,
+  "native_app_approval": "not_observed",
+  "proposal_sha256": "66fef5cb76f2e5716f987a40c43216d2960d115d3be6635faa72b701f89ba0e8",
+  "publication": null,
+  "state": "candidate_observed",
+  "task_id": "implement",
+  "task_revision": 1,
+  "task_sha256": "a1c672f54b57e8f9263d029a3daa80c30d8788050e5a810e653953a46c821725",
+  "workflow_id": "addition-pilot"
+}
