@@ -176,7 +176,24 @@ def schema_names(*, version: str = "1.0") -> tuple[str, ...]:
 @functools.lru_cache(maxsize=None)
 def _cached_schema(name: str, version: str) -> dict[str, Any]:
     directory = {"2.12": "v2.12", "2.11": "v2.11", "1.0": "v1", "2.0": "v2", "2.1": "v2.1", "2.2": "v2.2", "2.3": "v2.3", "2.4": "v2.4", "2.5": "v2.5", "2.6": "v2.6", "2.7": "v2.7", "2.10": "v2.10", "2.8": "v2.8", "2.9": "v2.9"}[version]
-    return loads(resources.files("code_sensei.resources").joinpath("schemas", directory, name + ".schema.json").read_bytes())
+    root = resources.files("code_sensei.resources")
+    return loads(root.joinpath("schemas", directory, name + ".schema.json").read_bytes())
+
+
+def _validation_schema(name: str, version: str) -> dict[str, Any]:
+    """Apply reader compatibility without altering a published schema or its registry entry."""
+    document = _cached_schema(name, version)
+    if name == "task-spec" and version != "2.8":
+        # The historical resources and submitted digests are byte-frozen. An
+        # explicit new policy is additive for reading, mandatory for dispatch.
+        # The separate 2.8 trial has its own reviewer profile; never widen it.
+        legacy = document["properties"]["review"]
+        if legacy["properties"]["contract"] == {"const": "0.8.8/v1"}:
+            root = resources.files("code_sensei.resources")
+            current = loads(root.joinpath("qualification", "v1", "review-contract.schema.json").read_bytes())
+            properties = {**document["properties"], "review": {"oneOf": [legacy, current]}}
+            return {**document, "properties": properties}
+    return document
 
 
 def _schema_ref(name: str, *, version: str = "1.0") -> dict[str, Any]:
@@ -210,7 +227,7 @@ def schema_registry(*, version: str = "1.0") -> Registry[Any]:
 
 @functools.lru_cache(maxsize=None)
 def _cached_validator(name: str, version: str) -> Draft202012Validator:
-    return Draft202012Validator(_cached_schema(name, version), registry=_cached_registry(version), format_checker=_FORMAT_CHECKER)
+    return Draft202012Validator(_validation_schema(name, version), registry=_cached_registry(version), format_checker=_FORMAT_CHECKER)
 
 
 def _validator_for(name: str, *, version: str = "1.0") -> Draft202012Validator:

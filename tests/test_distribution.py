@@ -30,6 +30,22 @@ qualifier = importlib.util.module_from_spec(_QUALIFIER_SPEC)
 _QUALIFIER_SPEC.loader.exec_module(qualifier)
 
 
+class ReviewArchiveTests(unittest.TestCase):
+    def test_archive_lock_matches_the_installed_consumer_and_rejects_repacking(self):
+        from code_sensei.integrations.review_install import PAYLOAD_SHA256, RELEASE, WHEEL_SHA256
+        self.assertEqual(qualifier.REVIEW_PAYLOAD_SHA256, PAYLOAD_SHA256)
+        self.assertEqual(qualifier.REVIEW_SHA256, WHEEL_SHA256)
+        self.assertTrue(qualifier.REVIEW_URL.endswith(f"/v{RELEASE}/review_sensei-{RELEASE}-py3-none-any.whl"))
+        with tempfile.TemporaryDirectory() as directory:
+            candidate = Path(directory) / Path(qualifier.REVIEW_URL).name
+            with zipfile.ZipFile(candidate, "w") as archive:
+                archive.writestr(f"review_sensei-{RELEASE}.dist-info/METADATA", f"Version: {RELEASE}\n")
+            target = Path(directory) / "staged.whl"
+            with self.assertRaisesRegex(RuntimeError, "checksum mismatch"):
+                qualifier.acquire_review(candidate, target)
+            self.assertFalse(target.exists())
+
+
 class QualificationShardTests(unittest.TestCase):
     """The final gate must fail closed when a shard result is incomplete."""
 
@@ -604,7 +620,7 @@ dependencies = ["jsonschema>=4.26,<5"]
 license = "MIT"
 license-files = ["LICENSE"]
 [project.optional-dependencies]
-review = ["review-sensei==0.8.8"]
+review = ["review-sensei==0.9.4"]
 [project.scripts]
 code-sensei = "code_sensei.cli:main"
 [tool.setuptools]
@@ -1196,7 +1212,7 @@ packages = ["code_sensei"]
     def test_metadata_rejects_unapproved_contact_and_source_urls(self):
         metadata = (b"Name: code-sensei\nVersion: 0.1.0a1\nRequires-Python: >=3.11,<3.15\n"
                     b"Requires-Dist: jsonschema<5,>=4.26\n"
-                    b'Requires-Dist: review-sensei==0.8.8; extra == "review"\n'
+                    b'Requires-Dist: review-sensei==0.9.4; extra == "review"\n'
                     b"Provides-Extra: review\nLicense-Expression: MIT\nLicense-File: LICENSE\n")
         auditor._metadata(metadata)
         for field in ("Author", "Author-email", "Maintainer", "Maintainer-email", "Home-page", "Project-URL", "Download-URL"):
@@ -1206,7 +1222,7 @@ packages = ["code_sensei"]
     def test_metadata_rejects_missing_substituted_and_duplicate_license_fields(self):
         metadata = (b"Name: code-sensei\nVersion: 0.1.0a1\nRequires-Python: >=3.11,<3.15\n"
                     b"Requires-Dist: jsonschema<5,>=4.26\n"
-                    b'Requires-Dist: review-sensei==0.8.8; extra == "review"\n'
+                    b'Requires-Dist: review-sensei==0.9.4; extra == "review"\n'
                     b"Provides-Extra: review\nLicense-Expression: MIT\nLicense-File: LICENSE\n")
         auditor._metadata(metadata)
         cases = (metadata.replace(b"License-Expression: MIT\n", b""),

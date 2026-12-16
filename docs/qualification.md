@@ -36,10 +36,55 @@ python tools/qualify_installed.py --dist-dir dist --artifact wheel --core-only
 
 The qualifier creates fresh ordinary environments outside the checkout. Source
 reads/import fallback are denied. External synthetic CLI/GitHub fixtures remain
-outside the installed wheel. ReviewSensei 0.8.8 is checksum-pinned and uses its
+outside the installed wheel. ReviewSensei 0.9.4 is checksum-pinned and uses its
 actual released fixture backend; this is not live model review. Synthetic
 lost-response publication must reconcile one fixture create. Missing required
 review blocks acceptance. These checks produce no runtime authority.
+
+## Standalone reviewer boundary
+
+The [published consumer lock](https://github.com/malsabbagh/review-sensei/blob/1dd6fb80fe80f581e7719abb09ef64bf299e9421/docs/validation/review-0.9.4.lock.json)
+selects **ReviewSensei 0.9.4**,
+`83f64f830198ebb7f708762f9f2c8500353d978ea6f011d202c4056c16f21264`.
+Use the direct wheel install in the [walkthrough](fixture-walkthrough.md).
+The optional extra alone pins the version, not the archive. Before reserving
+a worker or verification pass with a configured reviewer, Code checks the
+direct archive hash, the installed wheel payload (including the inventory
+operation and schemas), and the pip launcher and interpreter in one POSIX
+environment. The two qualified POSIX pip entry points (current
+`removesuffix` and older `re.sub`) must match independently of the generated
+`RECORD`. An index-only, editable, missing or changed installation cannot
+supply that proof. The environment and operator remain trusted; these checks
+do not isolate a hostile host. New tasks use `0.9.4/v1`. Historical 0.8.8
+task documents remain readable but cannot dispatch under a different policy.
+Reading the same submission key and request in its original store only
+returns the saved receipt. A new key or a new dispatch of that old task
+is refused. The shipped schemas and public registry stay byte-compatible;
+the validator separately admits the current contract for new work.
+The offline 2.8 trial keeps its own reviewer contract.
+
+With **no reviewer configured**, core-only work can still reach verification
+and wait there with `required_review_missing`. A configured reviewer whose
+installation no longer matches the pin instead fails before reservation.
+
+Each standalone invocation obtains the canonical inventory with
+`review-sensei plan --diff INPUT --json --diff-inventory-only`, without
+inference. It requires a zero exit, one matching stdout capture and no
+stderr. Code cross-checks the declared file paths and hunk counts against
+the original Git headers and LF boundaries. One review must cover every
+ordered path and hunk, and the exact file set. Code rechecks the installation
+and schemas before recording the measured wheel identity. Private evidence
+stores the sealed receipt **first**, then the original result, outcome and
+inventory bytes in that order. Only the clean synthetic `fixture-v1`
+legacy-policy exercise can omit its verdict; this is not an approval.
+An inventory by itself never satisfies Review.
+
+The [producer correspondence vector](https://github.com/malsabbagh/review-sensei/tree/3c6564b7e008ed9c5cf51a563a20f67ce8d2d549/tests/fixtures/review-correspondence/v1)
+is a synthetic interoperability test only. It cannot issue Code evidence,
+accept a run, trigger a fallback review or replace the mandatory standalone
+check. Manager receipt import and settlement require separate qualification.
+
+## Installed qualification
 
 Each wheel or rebuilt-sdist journey uses one frozen artifact, harness and lock
 snapshot in one fresh environment. A separate inventory child discovers the
@@ -295,8 +340,8 @@ observation separate; differing identities do not promote or relabel the proof.
 The 2.8 contracts, format 8 fence, offline observation/assessment readers and
 completed-handoff recovery regression are preparation only. Generated complete
 ReviewSensei 0.8.12-shaped captures prove parser consistency, not an actual
-installed-provider review. The durable recovery regression uses the unchanged
-0.8.8 fixture reviewer and an original synthetic worker; it does not qualify
+installed-provider review. The durable recovery regression uses the current
+0.9.4 fixture reviewer and an original synthetic worker; it does not qualify
 Codex, Ollama, another vendor, instruction/tool isolation or real E1 readiness.
 
 Before the first real task, select and independently qualify one concrete

@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import signal
+import shutil
 import subprocess
 import sys
 import time
@@ -17,6 +18,14 @@ from helpers import ServiceFixture, git
 
 
 class CancelResumeTests(ServiceFixture, unittest.TestCase):
+    def _select_review(self, config):
+        executable = os.environ.get("CODE_SENSEI_REVIEW_EXECUTABLE") or shutil.which("review-sensei")
+        if not executable:
+            self.skipTest("released reviewer is required in full qualification")
+        self.service.configure_review(
+            config, fixture_response=config, executable=executable,
+            python_executable=os.environ.get("CODE_SENSEI_REVIEW_PYTHON", sys.executable))
+
     def _closed_gate_verifier_cleanup_failure(self, stage, *, interrupted=False, receipt_missing=False):
         from code_sensei import process as boundary
         from code_sensei.validation import seal
@@ -32,8 +41,7 @@ class CancelResumeTests(ServiceFixture, unittest.TestCase):
         self.assertIn("required_review_missing", {b["code"] for b in stopped["blockers"]})
         target.unlink()
         if stage == "review":
-            self.service.configure_review(config, fixture_response=config, executable=self.executable,
-                                          python_executable=sys.executable)
+            self._select_review(config)
         real_run = boundary.run_bounded
         tracker_type = boundary._LinuxTracker if sys.platform == "linux" else boundary._DescendantTracker
         real_close = tracker_type.close
@@ -307,7 +315,7 @@ class CancelResumeTests(ServiceFixture, unittest.TestCase):
         self.assertIn("required_review_missing", {b["code"] for b in stopped["blockers"]})
         config = self.root / "uncertain-review.yml"
         config.write_text("synthetic review configuration\n")
-        self.service.configure_review(config, fixture_response=config, executable=self.executable)
+        self._select_review(config)
 
         def uncertain_review(*args, **kwargs):
             current = self.service.inspect(run["run_id"])

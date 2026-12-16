@@ -21,7 +21,7 @@ class AcceptanceTests(unittest.TestCase):
         self.spec={"revision":1,"digest":"5"*64,"qualification":"synthetic",
                    "repository":{"base_commit":"3"*40},"execution":{"profile_digest":"6"*64},
                    "checks":[self.check],"criteria":[{"id":"behavior","check_ids":["unit"]}],
-                   "review":{"required":True,"contract":"0.8.8/v1","config_digest":"7"*64}}
+                   "review":{"required":True,"contract":"0.9.4/v1","config_digest":"7"*64}}
         self.run={"run_id":self.run_id,"spec_digest":"5"*64,"task_revision":1,"qualification":"synthetic",
                   "candidate":self.candidate,"active_attempt_id":None,"attempts":[{"attempt_id":self.attempt}],
                   "pending_effect_ids":[],"state":"verifying","blockers":[]}
@@ -33,12 +33,17 @@ class AcceptanceTests(unittest.TestCase):
         command["inputs"]["check_digest"]=digest(self.check)
         command["command"]={"argv_digest":digest(self.check["argv"]),"cwd_relative":".","exit_code":0,"timed_out":False}
         review=self.records[2]
-        review["producer"].update(tool="review-sensei",version="0.8.8")
+        review["producer"].update(tool="review-sensei",version="0.9.4")
+        review["artifacts"] = [dict(review["artifacts"][0], sha256=char*64) for char in "abc"]
         review["inputs"]["review_config_digest"]="7"*64
         review["extensions"]["code-sensei:review"]={"invocation_id":review["producer"]["invocation_id"],
-              "executable_sha256":review["producer"]["executable_sha256"],"version":"0.8.8","provider":"fixture",
+              "executable_sha256":review["producer"]["executable_sha256"],"version":"0.9.4","provider":"fixture",
               "config_digest":"7"*64,"subject":self.subject,"qualification":"synthetic",
-              "assurance":"full-reviewed-diff-v1","producer_role":"verifier","result":"passed"}
+              "wheel_sha256":"83f64f830198ebb7f708762f9f2c8500353d978ea6f011d202c4056c16f21264",
+              "artifacts":copy.deepcopy(review["artifacts"]), "assurance":"full-reviewed-diff-v1","producer_role":"verifier","result":"passed"}
+
+        receipt = review["extensions"]["code-sensei:review"]
+        review["artifacts"].insert(0, dict(review["artifacts"][0], sha256=digest(receipt, exclude_digest=False)))
 
     def record(self,kind):
         invocation=identity();self.owned.add(invocation)
@@ -95,9 +100,32 @@ class AcceptanceTests(unittest.TestCase):
         self.records.append(review)
         review["producer"]["version"]="0.9.0"
         self.assertIn("review_receipt_mismatch",self.codes())
-        review["producer"]["version"]="0.8.8"
+        review["producer"]["version"]="0.9.4"
         review["extensions"]["code-sensei:review"]["invocation_id"]=identity()
         self.assertIn("review_receipt_mismatch",self.codes())
+
+    def test_release_bytes_and_original_inventory_are_required_for_acceptance(self):
+        baseline = self.records
+        for label, alter in (
+            ("wrong-wheel", lambda payload, refs: payload.update(wheel_sha256="0" * 64)),
+            ("missing-receipt-inventory", lambda payload, refs: payload["artifacts"].pop()),
+            ("missing-evidence-inventory", lambda payload, refs: refs.pop()),
+            ("reordered-originals", lambda payload, refs: payload["artifacts"].reverse()),
+            ("wrong-receipt-digest", None),
+        ):
+            with self.subTest(label=label):
+                self.records = copy.deepcopy(baseline)
+                self.assertEqual(self.codes(), set())
+                record = self.records[2]
+                payload = record["extensions"]["code-sensei:review"]
+                refs = record["artifacts"]
+                if alter:
+                    alter(payload, refs)
+                    # Isolate association failures, not a stale receipt hash.
+                    refs[0]["sha256"] = digest(payload, exclude_digest=False)
+                else:
+                    refs[0]["sha256"] = "0" * 64
+                self.assertIn("review_receipt_mismatch", self.codes())
 
     def test_production_rejects_fixture_evidence(self):
         self.run["qualification"]=self.spec["qualification"]="production"
