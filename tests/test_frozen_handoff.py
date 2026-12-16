@@ -12,7 +12,7 @@ from code_sensei.validation import canonical_bytes, digest, loads
 from test_local_provider_adapters import configuration
 
 
-FROZEN = Path(__file__).resolve().parents[1] / "docs/examples/code-handoff/frozen.json"
+FROZEN = Path(__file__).resolve().parent / "fixtures/code-handoff/frozen.json"
 BEFORE = "def add(a, b):\n    return a - b\n"
 AFTER = "def add(a, b):\n    return a + b\n"
 
@@ -48,7 +48,8 @@ class FrozenHandoffTests(unittest.TestCase):
         self.repo = self.root / "product"
         self.repo.mkdir()
         self.env = {k: os.environ[k] for k in ("PATH", "PYTHONPATH", "LANG", "LC_ALL", "TMPDIR") if k in os.environ}
-        self.env.update(HOME=str(self.root), GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+        self.env.update(HOME=str(self.root), GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1",
+                        PYTHONNOUSERSITE="1", PYTHONDONTWRITEBYTECODE="1")
         self.git("init", "-b", "main", "--object-format=sha1")
         self.git("config", "core.abbrev", "7")
         self.target = self.repo / "arithmetic.py"

@@ -274,7 +274,7 @@ the actual repository/base again and review and test the proposed change.
 
 ### Configured proposal to frozen candidate (offline example)
 
-The [addition checkpoint](examples/code-handoff/frozen.json) is a **proposed
+The [addition checkpoint](../tests/fixtures/code-handoff/frozen.json) is a **proposed
 projection** shared with [Manager](https://github.com/malsabbagh/manager-sensei/issues/9),
 not a native CLI response, an accepted result or a dispatch grant. The
 [producer test](../tests/test_frozen_handoff.py) exercises a local synthetic
