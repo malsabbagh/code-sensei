@@ -1,4 +1,4 @@
-"""Released ReviewSensei 0.8.8 CLI contract; no review-engine imports.
+"""Released ReviewSensei 0.9.4 CLI contract; no review-engine imports.
 
 The ordinary full reviewed diff is ``full-reviewed-diff-v1`` assurance. It is
 never represented as a confirmed-evidence transaction or live-model evidence.
@@ -20,10 +20,10 @@ from referencing import Registry, Resource
 
 from ..errors import CodeSenseiError
 from ..process import ProcessBoundaryError, fingerprint, run_bounded
-from ..validation import canonical_bytes, loads
+from ..paths import safe_relative
+from ..validation import loads
+from .review_install import RELEASE, WHEEL_SHA256, installed_review
 
-RELEASE = "0.8.8"
-WHEEL_SHA256 = "34337c4da835f794914915aeb2a0b4521f05d4ab13120452ee6ee4e43dbbf1b0"
 MAX_DOCUMENT_BYTES = 1024 * 1024
 PROVIDERS = {"fixture", "local-ollama", "cloud-ollama", "openrouter", "openai-compatible"}
 
@@ -34,7 +34,7 @@ def _blocked(code: str, message: str, *, effect_outcome: str = "not_sent") -> Co
 
 
 def diff_inventory(diff: bytes) -> tuple[list[str], list[tuple[int, str]]]:
-    """Enumerate exact regular-text diff paths and ordered hunk identities.
+    """Legacy 2.8 offline capture reader only. Never admit current coverage here.
 
     The core already restricts candidate changes to UTF-8 additions/modifications.
     This independent parser refuses ambiguous headers, binary, rename and delete
@@ -105,13 +105,56 @@ def diff_inventory(diff: bytes) -> tuple[list[str], list[tuple[int, str]]]:
     return paths, hunks
 
 
+def validate_inventory(inventory: dict, *, diff: bytes, schemas: dict) -> None:
+    """Check a *pinned* producer's inventory, not arbitrary caller-supplied coverage."""
+    schema = schemas["diff-inventory"]
+    if not Draft202012Validator(schema).is_valid(inventory):
+        raise _blocked("review_inventory_invalid", "The installed inventory failed its closed schema.")
+    paths = inventory["paths"]
+    hunks = inventory["hunks"]
+    for path in paths:
+        safe_relative(path)
+    if (inventory["diff_sha256"] != hashlib.sha256(diff).hexdigest()
+            or list(dict.fromkeys(h["path"] for h in hunks)) != paths
+            or [h["index"] for h in hunks] != list(range(1, len(hunks) + 1))):
+        raise _blocked("review_inventory_invalid", "The inventory differs from the retained original text diff.")
+    # Repeated hunks on one file form one contiguous block in patch order.
+    order = {path: index for index, path in enumerate(paths)}
+    if any(order[a["path"]] > order[b["path"]] for a, b in zip(hunks, hunks[1:])):
+        raise _blocked("review_inventory_invalid", "Review hunks are out of patch order.")
+
+
+def _require_clear_disposition(result: dict, *, allow_legacy_fixture: bool) -> None:
+    # Native legacy fixture runs may omit a verdict. Empty comments alone
+    # never turn such output into a verified external approval.
+    comments = result["comments"]
+    verdict = result.get("review_verdict")
+    if verdict is not None:
+        selected = json.dumps(comments, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()
+        if (verdict["selected_admission"] != "A" * len(comments)
+                or verdict["selected_comments_sha256"] != hashlib.sha256(selected).hexdigest()
+                or verdict["unselected_blocking_defect"] or verdict["unselected_human_decision"]):
+            raise _blocked("review_required_fixes", "The review has an unresolved or conflicting verdict.")
+    lifecycles = result.get("finding_lifecycles", [])
+    current = [f for f in lifecycles if f["state"] in {"new", "still-present"}]
+    if (any(c.get("blocking") is True for c in comments)
+            or (verdict is None and (comments or not allow_legacy_fixture))
+            or any(f["state"] == "uncertain" for f in lifecycles)
+            or len(current) != len(comments)
+            or len({f["fingerprint"] for f in lifecycles}) != len(lifecycles)):
+        raise _blocked("review_required_fixes", "Independent review findings are blocking or unverified.")
+    # This route cannot settle another publication, decision, or bounded run.
+    if any(field in result for field in ("decision_pass", "publication_selection", "bounded_work_receipt", "transaction")):
+        raise _blocked("review_not_complete", "The review has an unsupported disposition or continuation.")
+
+
 def validate_review_documents(
     result: dict[str, Any], outcome: dict[str, Any], *, schemas: dict[str, dict[str, Any]],
-    diff: bytes, subject: dict[str, Any], exit_code: int | None,
+    diff: bytes, inventory: dict, subject: dict[str, Any], exit_code: int | None,
     qualification: str, expected_provider: str,
 ) -> None:
     """Fail closed over schema, exact subject, complete coverage and exit semantics."""
-    if exit_code != 0:
+    if type(exit_code) is not int or exit_code != 0:
         code = "review_cancelled" if exit_code == 130 else "review_not_complete"
         raise _blocked(code, "The independent review did not complete without required fixes.")
     if qualification not in {"synthetic", "production"}:
@@ -126,7 +169,7 @@ def validate_review_documents(
         if isinstance(exc, CodeSenseiError):
             raise
         raise _blocked("review_schema_invalid", "The released review output failed its installed v1 schema.") from None
-    if outcome.get("schema_version") != "1.0" or outcome.get("status") != "reviewed":
+    if outcome.get("schema_version") != "1.0" or outcome.get("status") != "reviewed" or outcome["diagnostic"] is not None:
         raise _blocked("review_not_complete", "The review outcome is not a reviewed v1 result.")
     if outcome.get("base_sha") != subject["base_commit"] or outcome.get("head_sha") != subject["candidate_commit"]:
         raise _blocked("review_subject_mismatch", "The review subject differs from the candidate.")
@@ -140,22 +183,24 @@ def validate_review_documents(
         raise _blocked("review_not_complete", "Required review coverage is incomplete.")
     if result.get("evidence_policy") not in {"legacy", "confirmed"}:
         raise _blocked("review_assurance_unsupported", "The review evidence policy is unsupported.")
-    if any(comment.get("blocking") is True for comment in result.get("comments", [])):
-        raise _blocked("review_required_fixes", "The review contains contradictory blocking findings.")
+    _require_clear_disposition(result, allow_legacy_fixture=qualification == "synthetic" and expected_provider == "fixture")
+    if result.get("coverage_mode", "full") != "full":
+        raise _blocked("review_not_complete", "The review did not assess the full original diff.")
     if not outcome.get("stage_summary") or any(value != "complete" for value in outcome["stage_summary"].values()):
         raise _blocked("review_not_complete", "Every required review stage must be complete.")
     coverage = result["coverage"]
-    expected_paths, expected_hunks = diff_inventory(diff)
+    validate_inventory(inventory, diff=diff, schemas=schemas)
+    expected_paths, expected_hunks = inventory["paths"], inventory["hunks"]
     actual_paths = coverage["enumerated_paths"]
     actual_files = coverage["files"]
     actual_hunks = coverage["hunks"]
     if (coverage.get("enumeration_complete") is not True or coverage.get("fully_reviewed") is not True
-        or len(actual_paths) != len(set(actual_paths)) or set(actual_paths) != set(expected_paths)
+        or actual_paths != expected_paths
         or len(actual_files) != len(expected_paths)
         or {item["path"] for item in actual_files} != set(expected_paths)
         or any(item["outcome"] != "reviewed" or "reason" in item for item in actual_files)
         or len(actual_hunks) != len(expected_hunks)
-        or {(item["index"], item["path"]) for item in actual_hunks} != set(expected_hunks)
+        or [{"index": item["index"], "path": item["path"]} for item in actual_hunks] != expected_hunks
         or any(item["outcome"] != "reviewed" or "reason" in item for item in actual_hunks)):
         raise _blocked("review_coverage_incomplete", "The review does not cover every exact candidate path and hunk.")
 
@@ -175,12 +220,13 @@ class ReviewReceipt:
     duration_ms: int
     output_bytes: int
     artifacts: tuple[dict[str, Any], ...]
+    originals: tuple[bytes, bytes, bytes]
     assurance: str = "full-reviewed-diff-v1"
 
     def to_dict(self) -> dict[str, Any]:
         # Raw review text is private and is deliberately absent from this receipt.
         return {"invocation_id": self.invocation_id, "executable_sha256": self.executable_sha256,
-                "version": self.version, "provider": self.provider, "config_digest": self.config_digest,
+                "version": self.version, "wheel_sha256": WHEEL_SHA256, "provider": self.provider, "config_digest": self.config_digest,
                 "subject": self.subject, "qualification": self.qualification,
                 "duration_ms": self.duration_ms, "output_bytes": self.output_bytes, "artifacts": list(self.artifacts),
                 "assurance": self.assurance, "result": "passed", "producer_role": "verifier"}
@@ -204,7 +250,7 @@ class ReviewSenseiAdapter:
         self._observed_process_output_bytes = 0
 
     def _invoke(self, argv: list[str], *, cwd: Path, timeout_seconds: int,
-                max_output_bytes: int, cancel_requested=None, heartbeat=None):
+                max_output_bytes: int, cancel_requested=None, heartbeat=None, capture=None):
         """Every observed subprocess needs a cessation receipt before its output.
 
         A failed pre-dispatch gate may prove ``not_sent``. A lost callback or
@@ -224,6 +270,8 @@ class ReviewSenseiAdapter:
                         code="review_callback_failed", effect_outcome="uncertain") from exc
             return observed
         def before_dispatch(receipt):
+            if argv[0] == self.executable and receipt.executable_sha256 != self.executable_sha256:
+                raise ProcessBoundaryError("Review executable changed.", effect_outcome="not_sent")
             if self._interrupt_requested and self._interrupt_requested():
                 raise ProcessBoundaryError("Foreground review stopped before dispatch.", code="verification_interrupted", effect_outcome="not_sent")
             if self._pre_dispatch is not None:
@@ -232,7 +280,7 @@ class ReviewSenseiAdapter:
             process = run_bounded(argv, cwd=cwd, timeout_seconds=timeout_seconds,
                                   max_output_bytes=max_output_bytes, on_spawn=before_dispatch,
                                   cancel_requested=callback(cancel_requested),
-                                  heartbeat=callback(heartbeat))
+                                  heartbeat=callback(heartbeat), _capture_private_output=capture)
         except ProcessBoundaryError as exc:
             outcome = exc.effect_outcome if exc.effect_outcome in {"not_sent", "known", "uncertain"} else "uncertain"
             # Target non-dispatch cannot settle an owned wrapper without its
@@ -248,7 +296,9 @@ class ReviewSenseiAdapter:
             # Do not infer no-dispatch from the exception's concrete OS subtype.
             raise _blocked("review_process_unreconciled", "The independent review process has no complete cessation receipt.",
                            effect_outcome="uncertain") from None
-        if getattr(process, "termination_confirmed", False) is not True:
+        if (getattr(process, "termination_confirmed", None) is not True
+                or getattr(process, "group_termination_confirmed", None) is not True
+                or getattr(process, "unaccounted_descendants", None) is not False):
             raise _blocked("review_process_unreconciled", "The independent review process cessation is unconfirmed.",
                            effect_outcome="uncertain")
         self._observed_process_output_bytes += process.output_bytes
@@ -264,12 +314,14 @@ class ReviewSenseiAdapter:
 
     def _schemas(self, cwd: Path, *, max_output_bytes: int = 4 * MAX_DOCUMENT_BYTES,
                  cancel_requested=None, heartbeat=None) -> dict[str, dict[str, Any]]:
-        # Only importlib public metadata/resources APIs; never ReviewSensei services.
-        script = ("import importlib.metadata as m,importlib.resources as r,json;"
-                  "assert m.version('review-sensei')=='0.8.8';"
-                  "p=r.files('review_sensei').joinpath('schemas');"
-                  "print(json.dumps({x.name.removesuffix('.schema.json'):json.loads(x.read_text()) "
-                  "for x in p.iterdir() if x.name.endswith('.schema.json')}))")
+        # Schemas come from the same measured bytes as the rest of the
+        # wheel. Probe the selected interpreter without importing the engine.
+        installation = installed_review(self.executable, self.python_executable, self.executable_sha256)
+        script = ("import importlib.metadata as m, importlib.util as u, sys; from pathlib import Path;"
+                  f"expected=Path({str(installation.package)!r});"
+                  f"ok=m.version('review-sensei')=={RELEASE!r} and "
+                  "Path(u.find_spec('review_sensei').origin).resolve()==expected/'__init__.py';"
+                  "sys.exit(0 if ok else 1)")
         result = self._invoke([self.python_executable, "-I", "-c", script], cwd=cwd,
                               timeout_seconds=15, max_output_bytes=max_output_bytes,
                               cancel_requested=cancel_requested, heartbeat=heartbeat)
@@ -278,10 +330,27 @@ class ReviewSenseiAdapter:
             raise _blocked("review_output_budget_exhausted", "The review schema observation exceeded the remaining output budget.", effect_outcome="known")
         if result.exit_code != 0:
             raise _blocked("review_release_unsupported", "The selected Python environment lacks the pinned ReviewSensei schemas.", effect_outcome="known")
+        return installation.schemas
+
+    def _inventory(self, directory: Path, diff_path: Path, diff: bytes, schemas: dict,
+                   max_output_bytes: int, cancel_requested, heartbeat) -> tuple[bytes, dict]:
+        originals = []
+        installed_review(self.executable, self.python_executable, self.executable_sha256)
+        process = self._invoke(
+            [self.executable, "plan", "--diff", str(diff_path), "--json", "--diff-inventory-only"],
+            cwd=directory, timeout_seconds=15, max_output_bytes=min(MAX_DOCUMENT_BYTES, max_output_bytes),
+            cancel_requested=cancel_requested, heartbeat=heartbeat,
+            capture=lambda stdout, stderr: originals.append(stdout))
+        if process.output_limited or process.output_bytes >= max_output_bytes:
+            raise _blocked("review_output_budget_exhausted", "The inventory exceeded the output budget.", effect_outcome="known")
+        if process.exit_code != 0 or process.receipt.executable_sha256 != self.executable_sha256 or not originals:
+            raise _blocked("review_inventory_unavailable", "The installed reviewer could not inventory this diff.", effect_outcome="known")
         try:
-            return json.loads(result.stdout, object_pairs_hook=_unique_pairs)
-        except (ValueError, UnicodeError):
-            raise _blocked("review_release_unsupported", "The installed ReviewSensei schema registry is invalid.", effect_outcome="known") from None
+            inventory = loads(originals[0])
+            validate_inventory(inventory, diff=diff, schemas=schemas)
+        except CodeSenseiError:
+            raise _blocked("review_inventory_invalid", "The independent review inventory is invalid.", effect_outcome="known") from None
+        return originals[0], inventory
 
     def review(self, diff: bytes, subject: dict[str, Any], *, config_path: str | Path,
                qualification: str, invocation_dir: str | Path,
@@ -301,7 +370,8 @@ class ReviewSenseiAdapter:
         config_bytes = config.read_bytes()
         if hashlib.sha256(config_bytes).hexdigest() != expected_config_digest:
             raise _blocked("review_config_changed", "The approved review configuration changed.")
-        diff_inventory(diff)
+        if not diff or len(diff) > 8 * MAX_DOCUMENT_BYTES or hashlib.sha256(diff).hexdigest() != subject["diff_sha256"]:
+            raise _blocked("review_subject_mismatch", "A bounded original candidate diff is required.")
         directory = Path(invocation_dir)
         if directory.exists() or directory.is_symlink():
             raise _blocked("review_stale_output", "Review requires a new private invocation directory.")
@@ -311,21 +381,28 @@ class ReviewSenseiAdapter:
         consumed = self._schema_output_bytes
         if consumed >= max_output_bytes:
             raise _blocked("review_output_budget_exhausted", "The review has exhausted its aggregate output budget.", effect_outcome="known")
+        installed_review(self.executable, self.python_executable, self.executable_sha256)
         version = self._invoke([self.executable, "--version"], cwd=directory, timeout_seconds=15,
                                max_output_bytes=min(65536, max_output_bytes - consumed),
                                cancel_requested=cancel_requested, heartbeat=heartbeat)
         consumed += version.output_bytes
         if version.output_limited or consumed >= max_output_bytes:
             raise _blocked("review_output_budget_exhausted", "The review has exhausted its aggregate output budget.", effect_outcome="known")
-        if version.exit_code != 0 or not re.search(rb"(?<![\d.])0\.8\.8(?![\d.])", version.stdout):
-            raise _blocked("review_release_unsupported", "Only the qualified ReviewSensei 0.8.8 release is supported.", effect_outcome="known")
+        if (version.exit_code != 0 or version.receipt.executable_sha256 != self.executable_sha256
+                or version.stdout.strip() not in {RELEASE.encode(), f"review-sensei {RELEASE}".encode()}):
+            raise _blocked("review_release_unsupported", "Only the qualified ReviewSensei 0.9.4 release is supported.", effect_outcome="known")
         diff_path = directory / "input.diff"
         diff_path.write_bytes(diff)
         config_copy = directory / "approved.yml"
         config_copy.write_bytes(config_bytes)
         config_copy.chmod(0o600)
         diff_path.chmod(0o600)
+        inventory_raw, inventory = self._inventory(directory, diff_path, diff, schemas,
+                                                   max_output_bytes - consumed, cancel_requested, heartbeat)
+        consumed = self._observed_process_output_bytes
         result_path, outcome_path = directory / "result.json", directory / "outcome.json"
+        if any(path.exists() or path.is_symlink() for path in (result_path, outcome_path)):
+            raise _blocked("review_stale_output", "Review evidence must start empty.", effect_outcome="known")
         argv = [self.executable, "--diff", str(diff_path), "--config", str(config_copy),
                 "--base-sha", subject["base_commit"], "--head-sha", subject["candidate_commit"],
                 "--format", "json", "--exit-semantics", "review", "--no-learning-proposals",
@@ -337,7 +414,18 @@ class ReviewSenseiAdapter:
             response_path = directory / "synthetic-response.json"
             response_path.write_bytes(fixture.read_bytes())
             response_path.chmod(0o600)
-            argv += ["--fixture-response", str(response_path)]
+            argv += ["--fixture-response", str(response_path), "--model", "fixture-v1"]
+        def require_original_inputs():
+            try:
+                if all(not path.is_symlink() and path.is_file() and path.stat().st_size == len(original)
+                       and path.read_bytes() == original for path, original in ((diff_path, diff), (config_copy, config_bytes))):
+                    return
+            except OSError:
+                pass
+            raise _blocked("review_subject_mismatch", "Review inputs changed during the invocation.", effect_outcome="known")
+
+        installed_review(self.executable, self.python_executable, self.executable_sha256)
+        require_original_inputs()
         process = self._invoke(argv, cwd=directory, timeout_seconds=timeout_seconds,
                                max_output_bytes=min(2 * MAX_DOCUMENT_BYTES, max_output_bytes - consumed),
                                cancel_requested=cancel_requested, heartbeat=heartbeat)
@@ -346,37 +434,34 @@ class ReviewSenseiAdapter:
             raise _blocked("review_executable_changed", "The approved review executable changed during invocation.", effect_outcome="known")
         if process.output_limited or consumed >= max_output_bytes:
             raise _blocked("review_output_budget_exhausted", "The review exceeded its aggregate output budget.", effect_outcome="known")
+        require_original_inputs()
+        originals = []
         docs = []
         for path in (result_path, outcome_path):
             if path.is_symlink() or not path.is_file() or path.stat().st_size > MAX_DOCUMENT_BYTES:
                 raise _blocked("review_output_missing", "The independent review output is missing or oversized.", effect_outcome="known")
-            consumed += path.stat().st_size
+            originals.append(path.read_bytes())
+            consumed += len(originals[-1])
             if consumed > max_output_bytes:
                 raise _blocked("review_output_budget_exhausted", "The review files exceed its aggregate output budget.", effect_outcome="known")
             path.chmod(0o600)
             try:
-                docs.append(loads(path.read_bytes(), max_bytes=MAX_DOCUMENT_BYTES))
+                docs.append(loads(originals[-1], max_bytes=MAX_DOCUMENT_BYTES))
             except CodeSenseiError as exc:
                 raise _blocked(exc.code, exc.message, effect_outcome="known") from None
         result_doc, outcome_doc = docs
         try:
-            validate_review_documents(result_doc, outcome_doc, schemas=schemas, diff=diff,
+            validate_review_documents(result_doc, outcome_doc, schemas=schemas, diff=diff, inventory=inventory,
                                       subject=subject, exit_code=process.exit_code,
                                       qualification=qualification, expected_provider=self.expected_provider)
         except CodeSenseiError as exc:
             raise _blocked(exc.code, exc.message, effect_outcome="known") from None
-        artifacts = tuple({"sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
-                           "bytes": path.stat().st_size, "media_type": "application/json", "redaction_version": "private-v1"}
-                          for path in (result_path, outcome_path))
+        if self.expected_provider == "fixture" and result_doc.get("model") != "fixture-v1":
+            raise _blocked("review_provider_mismatch", "The selected fixture model differs.", effect_outcome="known")
+        originals.append(inventory_raw)
+        artifacts = tuple({"sha256": hashlib.sha256(raw).hexdigest(), "bytes": len(raw),
+                           "media_type": "application/json", "redaction_version": "private-v1"}
+                          for raw in originals)
         return ReviewReceipt(process.receipt.invocation_id, process.receipt.executable_sha256, RELEASE,
                              self.expected_provider, expected_config_digest, dict(subject), qualification,
-                             result_doc, outcome_doc, process.duration_ms, consumed, artifacts)
-
-
-def _unique_pairs(items):
-    result = {}
-    for key, value in items:
-        if key in result:
-            raise ValueError("duplicate schema key")
-        result[key] = value
-    return result
+                             result_doc, outcome_doc, process.duration_ms, consumed, artifacts, tuple(originals))

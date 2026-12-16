@@ -8,6 +8,7 @@ from __future__ import annotations
 from typing import Any, Iterable
 
 from .errors import CodeSenseiError
+from .integrations.review_install import CONTRACT, RELEASE, WHEEL_SHA256
 from .validation import digest, validate
 
 
@@ -121,20 +122,23 @@ def acceptance_reasons(
             or check["expected_exit_code"] != 0 or command["timed_out"] is not False
             or set(receipt["criterion_ids"]) != set(check["criterion_ids"])):
             block("required_check_mismatch", "The required command, outcome or criterion bindings do not match.")
-    if spec["review"].get("required") is not True or spec["review"].get("contract") != "0.8.8/v1":
+    if spec["review"].get("required") is not True or spec["review"].get("contract") != CONTRACT:
         block("required_review_policy_invalid", "The first verified workflow requires the pinned independent review contract.")
     if len(review_records) != 1:
         block("required_review_missing", "Exactly one current complete independent review is required.")
     else:
         review = review_records[0]
         receipt = review["extensions"].get("code-sensei:review", {})
-        if (review["producer"]["tool"] != "review-sensei" or review["producer"]["version"] != "0.8.8"
+        if (review["producer"]["tool"] != "review-sensei" or review["producer"]["version"] != RELEASE
             or review["inputs"]["review_config_digest"] != spec["review"]["config_digest"]
             or receipt.get("config_digest") != spec["review"]["config_digest"]
             or receipt.get("subject") != subject or receipt.get("qualification") != run["qualification"]
             or receipt.get("invocation_id") != review["producer"]["invocation_id"]
             or receipt.get("executable_sha256") != review["producer"]["executable_sha256"]
-            or receipt.get("version") != "0.8.8" or receipt.get("result") != "passed"
+            or receipt.get("wheel_sha256") != WHEEL_SHA256
+            or len(review["artifacts"]) != 4 or receipt.get("artifacts") != review["artifacts"][1:]
+            or review["artifacts"][0]["sha256"] != digest(receipt, exclude_digest=False)
+            or receipt.get("version") != RELEASE or receipt.get("result") != "passed"
             or receipt.get("producer_role") != "verifier" or receipt.get("assurance") != "full-reviewed-diff-v1"):
             block("review_receipt_mismatch", "The pinned review receipt does not match its actual producer, subject and policy.")
         if run["qualification"] == "production" and receipt.get("provider") == "fixture":

@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 from contextlib import contextmanager, redirect_stdout
 import hashlib
+import io
 import json
 import math
 import os
@@ -27,10 +28,12 @@ import tempfile
 import time
 import urllib.request
 import unittest
+import zipfile
 from pathlib import Path
 
-REVIEW_SHA256 = "34337c4da835f794914915aeb2a0b4521f05d4ab13120452ee6ee4e43dbbf1b0"
-REVIEW_URL = "https://github.com/malsabbagh/review-sensei/releases/download/v0.8.8/review_sensei-0.8.8-py3-none-any.whl"
+REVIEW_SHA256 = "83f64f830198ebb7f708762f9f2c8500353d978ea6f011d202c4056c16f21264"
+REVIEW_PAYLOAD_SHA256 = "196fbda5b9de0dab180be8c9065c632511e337b272579902e5f5670ecc866126"
+REVIEW_URL = "https://github.com/malsabbagh/review-sensei/releases/download/v0.9.4/review_sensei-0.9.4-py3-none-any.whl"
 FIXTURES = ("tests/fixtures/fake_codex.py", "tests/fixtures/fake_gh.py")
 MAX_ARTIFACT_BYTES = 32 * 1024 * 1024
 PHASE_SECONDS = 600
@@ -745,7 +748,7 @@ def child_journey(args: argparse.Namespace, progress: Progress) -> dict:
     config_sha = hashlib.sha256(config.read_bytes()).hexdigest()
     review_executable = Path(py).parent / "review-sensei"
     if not args.core_only:
-        assert importlib.metadata.version("review-sensei") == "0.8.8"
+        assert importlib.metadata.version("review-sensei") == "0.9.4"
         service.configure_review(config, fixture_response=response, executable=review_executable, python_executable=py)
     spec = seal("task-spec", {
         "task_id": "installed-synthetic-addition", "revision": 1, "goal": "Correct the addition function.",
@@ -760,7 +763,7 @@ def child_journey(args: argparse.Namespace, progress: Progress) -> dict:
                         "allowed_effects": ["execute", "verify", "commit_candidate", "push_branch", "create_draft_pr"]},
         "budget": {"max_attempts": 2, "attempt_seconds": 30, "total_active_seconds": 60, "max_output_bytes": 1048576,
                    "hard_cost_usd": None, "hard_tokens": None},
-        "review": {"required": True, "integration": "reviewsensei", "contract": "0.8.8/v1", "config_digest": config_sha, "require_full_coverage": True},
+        "review": {"required": True, "integration": "reviewsensei", "contract": "0.9.4/v1", "config_digest": config_sha, "require_full_coverage": True},
         "publication": {"host": "github.com", "repository_id": 4242, "repository_full_name": "fixture/repository",
                         "base_branch": "main", "title": "Correct synthetic addition",
                         "body_template_digest": hashlib.sha256(b"Code Sensei independently accepted this bounded candidate.").hexdigest()},
@@ -925,6 +928,13 @@ def acquire_review(path: Path | None, target: Path, *, timeout: float = 30) -> P
             data = response.read(8 * 1024 * 1024 + 1)
     if len(data) > 8 * 1024 * 1024 or hashlib.sha256(data).hexdigest() != REVIEW_SHA256:
         raise RuntimeError("released ReviewSensei wheel checksum mismatch")
+    # Independently bind Code's installed payload lock to the checked
+    # archive. pip rewrites RECORD when generating the launcher.
+    with zipfile.ZipFile(io.BytesIO(data)) as wheel:
+        digests = {name: hashlib.sha256(wheel.read(name)).hexdigest()
+                   for name in wheel.namelist() if not name.endswith("/RECORD")}
+    if json_digest(digests) != REVIEW_PAYLOAD_SHA256:
+        raise RuntimeError("released ReviewSensei payload mismatch")
     target.write_bytes(data)
     return target
 
@@ -989,7 +999,7 @@ def qualify(args: argparse.Namespace) -> dict:
         runtime_inventory_sha = freeze_runtime_inventory(install_artifact, work,
             source_digest=artifact_sha256, source_kind=args.artifact)
         if not args.core_only:
-            review = acquire_review(args.review_wheel, base / "review_sensei-0.8.8-py3-none-any.whl", timeout=budget(30))
+            review = acquire_review(args.review_wheel, base / "review_sensei-0.9.4-py3-none-any.whl", timeout=budget(30))
             command(install + ["--no-deps", str(review)], cwd=work, env=env, timeout=budget())
         copied = work / "qualify_installed.py"
         child_args = [python, str(copied), "--child", "--source-root", str(root),

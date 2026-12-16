@@ -10,6 +10,7 @@ import sys
 import time
 
 from .errors import CodeSenseiError
+from .integrations.review_install import RELEASE, installed_review, require_current_review
 from .executors.registry import capture_for_version
 from .store import Store, encode, identifier, now
 from .validation import canonical_bytes, digest, load_json, seal, validate, validate_versioned, screen_sensitive
@@ -104,11 +105,21 @@ class Workflow:
             raise CodeSenseiError("review_config_missing", "Review config must be an existing operator-selected file.", exit_code=3)
         if not selected or not Path(selected).is_file() or not os.access(selected, os.X_OK):
             raise CodeSenseiError("review_executable_missing", "The independent reviewer executable is unavailable; activate its environment or select its executable explicitly.",
-                               exit_code=3, recovery=[{"action": "select_installed_reviewer", "option": "--executable", "expected_version": "0.8.8"}])
+                               exit_code=3, recovery=[{"action": "select_installed_reviewer", "option": "--executable", "expected_version": RELEASE}])
         executable = str(Path(selected).absolute())
         setting = {"config_path": str(config_path), "config_digest": hashlib.sha256(config_path.read_bytes()).hexdigest(), "fixture_response": str(Path(fixture_response).absolute()) if fixture_response else None, "executable": executable, "executable_sha256": hashlib.sha256(Path(executable).read_bytes()).hexdigest(), "python_executable": python_executable or str(Path(executable).parent / "python")}
+        installed_review(executable, setting["python_executable"], setting["executable_sha256"])
         self.store.set_setting("review", setting)
         return {"config_digest": setting["config_digest"], "fixture": bool(fixture_response)}
+
+    def _preflight_review(self, spec):
+        require_current_review(spec)
+        review = self.store.setting("review")
+        if review is not None:
+            # Preserve the core-only workflow: no configured reviewer blocks
+            # at verification. A configured but substituted one cannot reserve
+            # attempts, verification passes, or spend another review capture.
+            installed_review(review["executable"], review["python_executable"], review["executable_sha256"])
 
     def configure_command_sandbox(self, executable_path):
         path = Path(executable_path).absolute()
@@ -167,6 +178,10 @@ class Workflow:
             preflight(self, spec)
         elif spec.get("schema_version") not in ("2.2", "2.3", "2.4", "2.5", "2.6", "2.9", "2.12"):
             spec = seal("task-spec", spec)
+            if not _validate_only:
+                prior = self.store.operation("submit", "", operation_key, spec)
+                if prior is not None:
+                    return prior
         else:
             from .execution import read_task_spec
             spec = read_task_spec(spec).to_dict()
@@ -176,6 +191,7 @@ class Workflow:
                     return prior
             from .admission import resolve
             resolve(self.store, spec)
+        require_current_review(spec)
         repository = self.store.repository(spec["repository"]["registration_id"])
         info = inspect_repository(repository["path"])
         if info["identity"] != repository["identity"]:
@@ -338,6 +354,7 @@ class Workflow:
             admission, _, _ = admit(self.store, spec, route_index, authority_id=authority["authority_id"])
         executor = self._executor(spec, profile)
         executor.preflight(qualification=run["qualification"], budget=spec["budget"])
+        self._preflight_review(spec)
         if mode == "start" and run["state"] != "created":
             raise CodeSenseiError("invalid_run_state", "Start requires a newly created run; reconcile interrupted work explicitly.", exit_code=3)
         ordered = spec["schema_version"] in {"2.7", "2.10"}
@@ -631,6 +648,7 @@ class Workflow:
         attempt = self.store.detail("attempts", run["attempts"][-1]["attempt_id"])
         if not attempt.get("termination_confirmed") or attempt["status"] != "completed":
             raise CodeSenseiError("worker_handoff_missing", "Verification requires the exact completed worker handoff.", exit_code=3)
+        self._preflight_review(spec)
         if spec["schema_version"] in {"2.7", "2.10"}:
             from .steps import validate_chain, reserve
             validate_chain(self.store, run, live=True, complete=True)
@@ -796,6 +814,10 @@ class Workflow:
             else:
                 resolve(self.store, spec)
         from .integrations.reviewsensei import ReviewSenseiAdapter
+        try:
+            installed_review(review["executable"], review["python_executable"], review["executable_sha256"])
+        except CodeSenseiError as exc:
+            return _block(self.store, run_id, exc.code, phase="verifying", effect_outcome=exc.effect_outcome)
         snapshot = manager.snapshot(workspace, spec["scope"], expected_head=candidate["commit"])
         # Diff is base..candidate, not the now-clean index/worktree.
         diff_bytes = manager.diff_bytes(workspace, candidate)
@@ -829,7 +851,9 @@ class Workflow:
                     self._verification_interrupted(run_id, confirmed=True)
                 manager.assert_candidate(workspace, candidate, spec["scope"])
                 record = self._review_evidence(run, spec, attempt, candidate, profile, receipt.to_dict())
-                record["artifacts"].extend([self.store.put_blob(canonical_bytes(receipt.result)), self.store.put_blob(canonical_bytes(receipt.outcome))])
+                # The receipt references original CLI bytes, not a JSON reserialization.
+                record["artifacts"].extend(self.store.put_blob(raw, redaction_version="private-v1")
+                                           for raw in receipt.originals)
                 evidence_records.append(record)
                 self._record_evidence(run_id, record)
             except CodeSenseiError as exc:
@@ -1128,7 +1152,7 @@ class Workflow:
         record = self._evidence_base(run, spec, attempt, candidate, profile, "review", "passed")
         record["inputs"]["review_config_digest"] = spec["review"]["config_digest"]
         record["producer"]["tool"] = "review-sensei"
-        record["producer"]["version"] = "0.8.8"
+        record["producer"]["version"] = receipt["version"]
         record["producer"]["invocation_id"] = receipt["invocation_id"]
         record["producer"]["executable_sha256"] = receipt["executable_sha256"]
         record["duration_ms"] = receipt["duration_ms"]

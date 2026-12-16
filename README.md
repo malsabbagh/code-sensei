@@ -128,7 +128,7 @@ code-sensei guide fixture
 
 The example uses a local `code-sensei` wheel. The complete synthetic
 [walkthrough](docs/fixture-walkthrough.md) uses external fixtures from the matching
-sdist and the separately installed released ReviewSensei 0.8.8 fixture backend.
+sdist and the separately installed released ReviewSensei 0.9.4 fixture backend.
 A core-only installation correctly blocks required review and acceptance.
 
 For development, use the exact hash-locked `requirements-dev.lock`, build with

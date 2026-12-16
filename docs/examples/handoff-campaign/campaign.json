@@ -726,7 +726,7 @@
         "id": "arithmetic"
       }
     ],
-    "digest": "824aee86ae6ff832070a738f93140d2b4d7bbcff8c443f624fb472fa691fa033",
+    "digest": "fa8a650e586f38d205e277eb66104bcf3e6677745e79c32a7bbd7e19ba8385e1",
     "execution": {
       "check_route_id": "a",
       "routes": [
@@ -775,7 +775,7 @@
     },
     "review": {
       "config_digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
-      "contract": "0.8.8/v1",
+      "contract": "0.9.4/v1",
       "integration": "reviewsensei",
       "require_full_coverage": true,
       "required": true

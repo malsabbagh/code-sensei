@@ -75,7 +75,7 @@ def main():
         'permissions':{'local_edit':True,'local_commit':True,'inference_destination_id':'synthetic-local-fixture','allowed_effects':['execute','verify','commit_candidate']},
         'budget':{'max_attempts':4,'attempt_seconds':10,'total_active_seconds':240,'max_output_bytes':3145728,'attempt_output_bytes':65536,'hard_tokens':None,'hard_cost_usd':None},
         'final_verification':{'max_passes':2,'total_active_seconds':100,'max_output_bytes':1048576},
-        'review':{'required':True,'integration':'reviewsensei','contract':'0.8.8/v1','config_digest':hashlib.sha256(config.read_bytes()).hexdigest(),'require_full_coverage':True},
+        'review':{'required':True,'integration':'reviewsensei','contract':'0.9.4/v1','config_digest':hashlib.sha256(config.read_bytes()).hexdigest(),'require_full_coverage':True},
         'publication':None,'qualification':'synthetic'},version='2.7')
     (root/'task.json').write_text(json.dumps(spec,indent=2)+'\n')
     print(json.dumps({'state_dir':str(state),'spec':str(root/'task.json'),'review_configured':bool(args.review_executable)}))

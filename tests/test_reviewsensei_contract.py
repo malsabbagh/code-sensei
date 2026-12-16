@@ -2,6 +2,7 @@
 import copy
 import hashlib
 import importlib.metadata
+import json
 import os
 from pathlib import Path
 import shutil
@@ -75,7 +76,7 @@ class ReviewProcessOutcomeTests(unittest.TestCase):
     result is accepted by these fixtures; released-schema behavior is exercised
     separately by ReleasedReviewTests.
     """
-    STAGES = ("schemas", "version", "review")
+    STAGES = ("schemas", "version", "inventory", "review")
 
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
@@ -83,6 +84,11 @@ class ReviewProcessOutcomeTests(unittest.TestCase):
         self.root = Path(self.temporary.name).resolve()
         self.subject = {"base_commit": "1" * 40, "candidate_commit": "2" * 40,
                         "candidate_tree": "3" * 40, "diff_sha256": hashlib.sha256(DIFF).hexdigest()}
+
+        # Exercise process lifecycle independently, never use this double
+        # to accept a result. Release tests require the real installation.
+        self.enterContext(patch("code_sensei.integrations.reviewsensei.installed_review",
+                                return_value=SimpleNamespace(package=self.root, schemas={"diff-inventory": {}})))
 
     def invocation(self, name, *, detached_stage=None, slow_stage=None):
         root = self.root / name
@@ -92,11 +98,13 @@ class ReviewProcessOutcomeTests(unittest.TestCase):
         fixture = root / "fixture.json"
         fixture.write_text('{"summary":"Synthetic unadmitted boundary output.","comments":[]}')
         schema_executable, executable = root / "observe-schemas", root / "observe-review"
+        inventory = json.dumps({"schema_version": "1.0", "diff_sha256": self.subject["diff_sha256"],
+                                "paths": ["answer.py"], "hunks": [{"index": 1, "path": "answer.py"}]})
         program = (
             f"#!{sys.executable}\n"
             "import os,sys,time\nfrom pathlib import Path\n"
             f"root=Path({str(root)!r})\n"
-            "stage='schemas' if Path(sys.argv[0]).name=='observe-schemas' else ('version' if '--version' in sys.argv else 'review')\n"
+            "stage='schemas' if Path(sys.argv[0]).name=='observe-schemas' else ('version' if '--version' in sys.argv else ('inventory' if 'plan' in sys.argv else 'review'))\n"
             "(root/(stage+'.dispatched')).write_text('synthetic target entered')\n"
             f"if stage=={detached_stage!r}:\n"
             "    child=os.fork()\n"
@@ -107,7 +115,7 @@ class ReviewProcessOutcomeTests(unittest.TestCase):
             "        if null>2: os.close(null)\n"
             "        time.sleep(0.4)\n"
             "        os._exit(0)\n"
-            "print('review-sensei 0.8.8' if stage=='version' else '{}',flush=True)\n"
+            f"print('review-sensei 0.9.4' if stage=='version' else ({inventory!r} if stage=='inventory' else '{{}}'),flush=True)\n"
             f"if stage=={slow_stage!r}: time.sleep(3)\n"
         )
         for path in (schema_executable, executable):
@@ -124,14 +132,14 @@ class ReviewProcessOutcomeTests(unittest.TestCase):
     def stage(argv):
         if Path(argv[0]).name == "observe-schemas":
             return "schemas"
-        return "version" if "--version" in argv else "review"
+        return "version" if "--version" in argv else ("inventory" if "plan" in argv else "review")
 
     def assert_stopped_before_later_stages(self, root, stage):
         for later in self.STAGES[self.STAGES.index(stage) + 1:]:
             self.assertFalse((root / (later + ".dispatched")).exists(), later + " must not dispatch after an unresolved process")
 
     @unittest.skipUnless(hasattr(os, "fork"), "Requires the supported POSIX process boundary")
-    def test_real_escaped_child_keeps_all_three_process_stages_uncertain(self):
+    def test_real_escaped_child_keeps_all_four_process_stages_uncertain(self):
         for stage in self.STAGES:
             with self.subTest(stage=stage):
                 root, adapter, invoke = self.invocation("escaped-" + stage, detached_stage=stage)
@@ -250,7 +258,7 @@ class ReviewProcessOutcomeTests(unittest.TestCase):
     def test_confirmed_postdispatch_release_failure_is_known(self):
         root, adapter, invoke = self.invocation("unsupported-version")
         source = Path(adapter.executable)
-        source.write_text(source.read_text().replace("review-sensei 0.8.8", "review-sensei 99.0.0"))
+        source.write_text(source.read_text().replace("review-sensei 0.9.4", "review-sensei 99.0.0"))
         adapter = ReviewSenseiAdapter(source, python_executable=adapter.python_executable)
         with self.assertRaises(CodeSenseiError) as failure:
             adapter.review(DIFF, self.subject, config_path=root / "config.yml", qualification="synthetic",
@@ -269,12 +277,12 @@ class ReleasedReviewTests(unittest.TestCase):
         cls.executable = os.environ.get("CODE_SENSEI_REVIEW_EXECUTABLE")
         if not cls.executable:
             try:
-                if importlib.metadata.version("review-sensei") == "0.8.8":
+                if importlib.metadata.version("review-sensei") == "0.9.4":
                     cls.executable = shutil.which("review-sensei")
             except importlib.metadata.PackageNotFoundError:
                 pass
         if not cls.executable:
-            raise unittest.SkipTest("optional released 0.8.8 integration environment unavailable; installed harness requires it")
+            raise unittest.SkipTest("optional released 0.9.4 integration environment unavailable; installed harness requires it")
 
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
@@ -296,12 +304,182 @@ class ReleasedReviewTests(unittest.TestCase):
 
     def test_actual_released_fixture_contract(self):
         receipt = self.review()
-        self.assertEqual(receipt.version, "0.8.8")
+        self.assertEqual(receipt.version, "0.9.4")
         self.assertEqual(receipt.outcome["provider_calls"], 1)
         self.assertEqual(receipt.result["evidence_policy"], "legacy")
         self.assertEqual(receipt.to_dict()["assurance"], "full-reviewed-diff-v1")
         self.assertNotIn("summary", receipt.to_dict())
         self.assertNotIn("schema_version", receipt.result)  # v1 review-result deliberately has no root version
+
+    def test_frozen_git_text_changes_match_the_installed_inventory_and_retain_bytes(self):
+        repo = self.root / "frozen"
+        repo.mkdir()
+
+        def git(*args):
+            env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+            env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", GIT_ATTR_NOSYSTEM="1")
+            return subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "-c", "core.autocrlf=false",
+                                   "-c", "core.precomposeunicode=true", "-c", "core.quotePath=true",
+                                   "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                                   *args], cwd=repo, env=env, capture_output=True, check=True, timeout=15).stdout
+
+        git("init", "-b", "main")
+        (repo / "retired.txt").write_bytes(b"removed\n")
+        (repo / "zeta.py").write_bytes(b"before\n" + b"middle\n" * 12 + b"old\n")
+        git("add", ".")
+        git("commit", "-m", "Synthetic baseline")
+        (repo / "retired.txt").unlink()
+        (repo / "with space.txt").write_bytes(b"added\n")
+        (repo / "café.txt").write_bytes("Value\u2028separator\n".encode())
+        (repo / "zeta.py").write_bytes(b"after\n" + b"middle\n" * 12 + b"new\n")
+        git("add", "-A")
+        git("commit", "-m", "Freeze fixture only")
+        diff = git("diff", "--binary", "--no-renames", "--no-ext-diff", "--no-textconv", "HEAD^", "HEAD")
+        self.assertIn(b"+++ b/with space.txt\t\n", diff)
+        self.assertIn("Value\u2028separator".encode(), diff)
+        self.assertIn(b"deleted file mode", diff)
+        subject = {"base_commit": git("rev-parse", "HEAD^").decode().strip(),
+                   "candidate_commit": git("rev-parse", "HEAD").decode().strip(),
+                   "candidate_tree": git("rev-parse", "HEAD^{tree}").decode().strip(),
+                   "diff_sha256": hashlib.sha256(diff).hexdigest()}
+        with patch("code_sensei.integrations.reviewsensei.run_bounded", wraps=actual_run_bounded) as runs:
+            receipt = self.adapter.review(diff, subject, config_path=self.config, qualification="synthetic",
+                invocation_dir=self.root / "frozen-call", expected_config_digest=self.config_digest,
+                fixture_response=self.fixture)
+        commands = [call.args[0] for call in runs.call_args_list]
+        self.assertEqual(sum("--diff-inventory-only" in cmd for cmd in commands), 1)
+        self.assertEqual(sum("--exit-semantics" in cmd for cmd in commands), 1)
+        original_result, original_outcome, inventory_bytes = receipt.originals
+        self.assertEqual(original_result, (self.root / "frozen-call" / "result.json").read_bytes())
+        self.assertEqual(original_outcome, (self.root / "frozen-call" / "outcome.json").read_bytes())
+        for raw, artifact in zip(receipt.originals, receipt.artifacts, strict=True):
+            self.assertEqual((hashlib.sha256(raw).hexdigest(), len(raw)), (artifact["sha256"], artifact["bytes"]))
+        inventory = json.loads(inventory_bytes)
+        paths = ["café.txt", "retired.txt", "with space.txt", "zeta.py"]
+        hunk_paths = paths + ["zeta.py"]
+        self.assertEqual(inventory, {"schema_version": "1.0", "diff_sha256": subject["diff_sha256"],
+                                     "paths": paths, "hunks": [{"index": n, "path": p}
+                                                                for n, p in enumerate(hunk_paths, 1)]})
+        self.assertEqual(receipt.result["coverage"]["enumerated_paths"], paths)
+        schemas = self.adapter._schemas(self.root)
+        for label, mutate in (
+            ("diff", lambda i, c: i.update(diff_sha256="0" * 64)),
+            ("unknown-inventory-field", lambda i, c: i.update(extra=True)),
+            ("skipped-index", lambda i, c: i["hunks"][0].update(index=2)),
+            ("path-order", lambda i, c: c["enumerated_paths"].reverse()),
+            ("duplicate-file", lambda i, c: c["files"].__setitem__(1, c["files"][0])),
+            ("hunk-order", lambda i, c: c["hunks"].reverse()),
+            ("missing-hunk", lambda i, c: c["hunks"].pop()),
+            ("deleted-skip", lambda i, c: c["files"][1].update(outcome="unsupported", reason="deleted")),
+        ):
+            changed = copy.deepcopy(inventory)
+            result = copy.deepcopy(receipt.result)
+            mutate(changed, result["coverage"])
+            with self.subTest(label=label), self.assertRaises(CodeSenseiError):
+                validate_review_documents(result, receipt.outcome, schemas=schemas, diff=diff, inventory=changed,
+                    subject=subject, exit_code=0, qualification="synthetic", expected_provider="fixture")
+
+    def test_unsupported_text_inventory_never_dispatches_a_review(self):
+        for name, diff in (
+            ("binary", b"diff --git a/a b/a\nindex 1111111..2222222 100644\nBinary files a/a and b/a differ\n"),
+            ("mode", b"diff --git a/a b/a\nold mode 100644\nnew mode 100755\n"),
+            ("rename", b"diff --git a/a b/b\nsimilarity index 100%\nrename from a\nrename to b\n"),
+            ("duplicate", DIFF + DIFF),
+            ("malformed", DIFF.replace(b"@@ -1 +1 @@", b"@@ -1 +2,2 @@")),
+        ):
+            subject = dict(self.subject, diff_sha256=hashlib.sha256(diff).hexdigest())
+            with self.subTest(name=name), patch("code_sensei.integrations.reviewsensei.run_bounded",
+                                                wraps=actual_run_bounded) as runs:
+                with self.assertRaises(CodeSenseiError) as error:
+                    self.adapter.review(diff, subject, config_path=self.config, qualification="synthetic",
+                        invocation_dir=self.root / name, expected_config_digest=self.config_digest,
+                        fixture_response=self.fixture)
+                self.assertEqual(error.exception.code, "review_inventory_unavailable")
+                self.assertFalse(any("--exit-semantics" in call.args[0] for call in runs.call_args_list))
+
+    def test_native_verdict_and_advisories_cannot_clear_a_hold(self):
+        self.config.write_text("schema: 1\nreview:\n  quality: high-signal\n")
+        self.config_digest = hashlib.sha256(self.config.read_bytes()).hexdigest()
+        empty = self.review("empty")
+        self.assertEqual(empty.result["review_verdict"]["selected_admission"], "")
+        self.assertEqual(empty.result["evidence_policy"], "legacy")
+        self.fixture.write_text('{"summary":"Optional","comments":[{"path":"answer.py","line":1,'
+                                '"body":"Consider a clarifying comment.","blocking":false}]}')
+        advisory = self.review("advisory")
+        self.assertEqual(advisory.result["review_verdict"]["selected_admission"], "A")
+        schemas = self.adapter._schemas(self.root)
+        for label, receipt, mutate in (
+            ("omitted-blocker", empty, lambda r: r["review_verdict"].update(unselected_blocking_defect=True)),
+            ("omitted-human", empty, lambda r: r["review_verdict"].update(unselected_human_decision=True)),
+            ("no-record", empty, lambda r: r.update(finding_lifecycles=advisory.result["finding_lifecycles"])),
+            ("missing-verdict", advisory, lambda r: r.pop("review_verdict")),
+            ("uncertain", advisory, lambda r: r["finding_lifecycles"][0].update(state="uncertain")),
+            ("unbound", advisory, lambda r: r["comments"][0].update(body="Substitution")),
+            ("blocked", advisory, lambda r: r["review_verdict"].update(selected_admission="B")),
+            ("human", advisory, lambda r: r["review_verdict"].update(selected_admission="H")),
+        ):
+            result = copy.deepcopy(receipt.result)
+            mutate(result)
+            with self.subTest(label=label), self.assertRaises(CodeSenseiError):
+                validate_review_documents(result, receipt.outcome, schemas=schemas, diff=DIFF,
+                    inventory=json.loads(receipt.originals[2]), subject=self.subject, exit_code=0,
+                    qualification="synthetic", expected_provider="fixture")
+
+    def test_producer_owned_correspondence_vector_is_observation_only(self):
+        # This is a fixed, private interoperability vector, not production
+        # authority. Neither importing it nor reading it again can run a review.
+        from code_sensei.integrations.review_install import WHEEL_SHA256, installed_review
+        directory = Path(__file__).parent / "fixtures/review-correspondence/v1"
+        blobs = {p.name: p.read_bytes() for p in directory.iterdir() if p.is_file()}
+        trusted = "a8fcf300b4bb25fac0de9d72caf95778f2bf40b8a8280aa5f11c0fe4473841da"
+
+        def observe(evidence):
+            def checked(name, expected):
+                if name not in evidence or hashlib.sha256(evidence[name]).hexdigest() != expected:
+                    raise ValueError("missing or substituted evidence: " + name)
+                return evidence[name]
+
+            receipt = json.loads(checked("receipt.json", trusted))
+            request = json.loads(checked("request.json", receipt["request_sha256"]))
+            candidate = json.loads(checked("candidate.json", request["candidate_sha256"]))
+            diff = checked("candidate.patch", request["diff_sha256"])
+            inventory = json.loads(checked("inventory.json", request["inventory_sha256"]))
+            result = json.loads(checked("result.json", receipt["result_sha256"]))
+            outcome = json.loads(checked("outcome.json", receipt["outcome_sha256"]))
+            self.assertEqual(receipt["schema"], "review-sensei.qualification.receipt/1")
+            self.assertEqual(request["schema"], "review-sensei.qualification.request/1")
+            self.assertEqual(request["wheel_sha256"], WHEEL_SHA256)
+            self.assertEqual(request["generation_profile"], "git-diff-binary-v1")
+            self.assertEqual(request["profile"], "fixture")
+            self.assertEqual((request["provider"], request["model"]), ("fixture", "fixture-v1"))
+            self.assertEqual(request["model"], result["model"])
+            self.assertEqual(result["review_verdict"]["policy_digest"], request["policy_sha256"])
+            self.assertEqual((request["base_sha"], request["merge_base_sha"], request["head_sha"],
+                              request["tree_sha"], request["diff_sha256"]),
+                             (candidate["base_commit"], candidate["base_commit"], candidate["commit"],
+                              candidate["tree"], candidate["diff_sha256"]))
+            self.assertEqual((receipt["obligations"], receipt["recovery"], receipt["publication"], receipt["effect"]),
+                             ([], "none", None, "not_requested"))
+            self.assertEqual(outcome["provider_calls"], 0)
+            installation = installed_review(self.adapter.executable, self.adapter.python_executable,
+                                            self.adapter.executable_sha256)
+            validate_review_documents(result, outcome, schemas=installation.schemas, diff=diff, inventory=inventory,
+                subject={"base_commit": candidate["base_commit"], "candidate_commit": candidate["commit"],
+                         "candidate_tree": candidate["tree"], "diff_sha256": candidate["diff_sha256"]},
+                exit_code=receipt["exit_code"], qualification="synthetic", expected_provider=request["provider"])
+            return receipt
+
+        with patch("subprocess.Popen", side_effect=AssertionError("no fallback review permitted")):
+            self.assertEqual(observe(blobs), observe(blobs.copy()))
+            for name in blobs:
+                for mismatch in (None, blobs[name] + b"\n"):
+                    with self.subTest(name=name, missing=mismatch is None), self.assertRaises(ValueError):
+                        substituted = blobs.copy()
+                        if mismatch is None:
+                            del substituted[name]
+                        else:
+                            substituted[name] = mismatch
+                        observe(substituted)
 
     def test_existing_output_directory_and_changed_config_block(self):
         (self.root / "stale").mkdir()
@@ -323,7 +501,7 @@ class ReleasedReviewTests(unittest.TestCase):
         self.assertFalse((self.root / "invocation" / "result.json").exists())
 
     def test_unsupported_release_and_missing_fresh_output_block(self):
-        for version,expected in (("99.0.0","review_release_unsupported"),("0.8.8","review_output_missing")):
+        for version in ("99.0.0", "0.9.4"):
             fake=self.root / ("fake-review-"+version)
             fake.write_text(f"#!{sys.executable}\nimport sys\nif '--version' in sys.argv: print('review-sensei {version}')\n")
             fake.chmod(0o700)
@@ -331,7 +509,20 @@ class ReleasedReviewTests(unittest.TestCase):
             with self.subTest(version=version),self.assertRaises(CodeSenseiError) as exc:
                 adapter.review(DIFF,self.subject,config_path=self.config,qualification="synthetic",
                                invocation_dir=self.root / version,expected_config_digest=self.config_digest,fixture_response=self.fixture)
-            self.assertEqual(exc.exception.code,expected)
+            self.assertEqual(exc.exception.code, "review_artifact_mismatch")
+            self.assertEqual(exc.exception.effect_outcome, "not_sent")
+
+        def withhold(argv, **kwargs):
+            result = actual_run_bounded(argv, **kwargs)
+            if "--output" in argv:
+                Path(argv[argv.index("--output") + 1]).rename(self.root / "withheld")
+            return result
+        with patch("code_sensei.integrations.reviewsensei.run_bounded", side_effect=withhold):
+            with self.assertRaises(CodeSenseiError) as exc:
+                self.review()
+        self.assertEqual(exc.exception.code, "review_output_missing")
+        self.assertEqual(exc.exception.effect_outcome, "known")
+        self.assertTrue((self.root / "withheld").is_file())
 
     def test_fixture_never_enters_production(self):
         with self.assertRaises(CodeSenseiError) as exc:
@@ -367,11 +558,11 @@ class ReleasedReviewTests(unittest.TestCase):
             result, outcome = copy.deepcopy(receipt.result), copy.deepcopy(receipt.outcome)
             mutate(result, outcome)
             with self.subTest(label=label), self.assertRaises(CodeSenseiError):
-                validate_review_documents(result, outcome, schemas=schemas, diff=DIFF, subject=self.subject,
+                validate_review_documents(result, outcome, schemas=schemas, diff=DIFF, inventory=json.loads(receipt.originals[2]), subject=self.subject,
                                           exit_code=0, qualification="synthetic", expected_provider="fixture")
         for code in (1, 2, 130, None):
             with self.subTest(exit=code), self.assertRaises(CodeSenseiError):
-                validate_review_documents(receipt.result, receipt.outcome, schemas=schemas, diff=DIFF,
+                validate_review_documents(receipt.result, receipt.outcome, schemas=schemas, diff=DIFF, inventory=json.loads(receipt.originals[2]),
                                           subject=self.subject, exit_code=code,
                                           qualification="synthetic", expected_provider="fixture")
 

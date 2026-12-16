@@ -54,6 +54,10 @@ class RecoveryRegressions(ServiceFixture, unittest.TestCase):
             f"    if event != {event_kind!r} or frame.f_code.co_name != {function_name!r}: return observe\n"
             "    if '/code_sensei/' not in frame.f_code.co_filename.replace('\\\\','/'): return observe\n"
         )
+        if function_name == "observed":
+            # Pause only the real owner's post-dispatch cancellation poll.
+            # The installed review entry point itself must not be wrapped.
+            program += "    if '--fixture-response' not in frame.f_back.f_locals.get('argv', ()): return observe\n"
         if command is not None:
             program += f"    if frame.f_locals.get('command') != {command!r}: return observe\n"
         program += ("    sys.settrace(None)\n"
@@ -345,12 +349,12 @@ class RecoveryRegressions(ServiceFixture, unittest.TestCase):
         self.assertEqual([item["mode"] for item in self.invocations()], ["start", "native_resume"])
         self.assertEqual(finished["budget_consumed"]["attempts"], 2)
 
-    def configure_released_review(self, *, hold_invocation=False):
+    def configure_released_review(self):
         executable = os.environ.get("CODE_SENSEI_REVIEW_EXECUTABLE")
         python = os.environ.get("CODE_SENSEI_REVIEW_PYTHON", sys.executable)
         if not executable:
             try:
-                if importlib.metadata.version("review-sensei") == "0.8.8":
+                if importlib.metadata.version("review-sensei") == "0.9.4":
                     executable = shutil.which("review-sensei")
             except importlib.metadata.PackageNotFoundError:
                 pass
@@ -360,34 +364,24 @@ class RecoveryRegressions(ServiceFixture, unittest.TestCase):
         response = self.root / "review-response.json"
         config.write_text("schema: 1\n")
         response.write_text('{"summary":"Independent synthetic fixture review.","comments":[]}\n')
-        if hold_invocation:
-            marker = self.root / "review-entered"
-            release = self.root / "review-release"
-            wrapper = self.root / "review-barrier"
-            wrapper.write_text("#!" + sys.executable + "\nimport os,sys,time\n"
-                "if '--diff' in sys.argv:\n"
-                f"    open({str(marker)!r},'w').close()\n"
-                "    end=time.monotonic()+30\n"
-                f"    while not os.path.exists({str(release)!r}) and time.monotonic()<end: time.sleep(0.02)\n"
-                f"os.execv({str(executable)!r},[{str(executable)!r},*sys.argv[1:]])\n")
-            wrapper.chmod(0o700)
-            executable = str(wrapper)
-            self.addCleanup(lambda: release.touch(exist_ok=True) if release.parent.exists() else None)
         self.service.configure_review(config, fixture_response=response, executable=executable, python_executable=python)
         specification = self.spec()
         specification["review"]["config_digest"] = hashlib.sha256(config.read_bytes()).hexdigest()
         return seal("task-spec", specification)
 
     def test_cancel_during_real_review_cannot_become_acceptance(self):
-        spec = self.configure_released_review(hold_invocation=True)
+        spec = self.configure_released_review()
         run, _ = self.submit(spec)
-        self.start(run)
-        self.wait_file(self.root / "review-entered")
+        environment, marker, release = self.trace_environment("observed", mode="pause")
+        client = self.cli_start(run, "real-review", environment=environment)
+        self.assertEqual(client.returncode, 0, client.stderr)
+        self.addCleanup(lambda: release.touch(exist_ok=True) if release.parent.exists() else None)
+        self.wait_file(marker)
         before = self.service.inspect(run["run_id"])
         self.assertEqual(before["state"], "verifying")
         requested = self.service.cancel(run["run_id"], operation_key="cancel-review", expected_revision=before["revision"])
         self.assertEqual(requested["state"], "cancel_pending")
-        (self.root / "review-release").touch()
+        release.touch()
         finished = self.wait(run["run_id"])
         self.assertEqual(finished["state"], "cancelled")
         self.assertIsNone(finished["acceptance_id"])
@@ -496,10 +490,9 @@ class RecoveryRegressions(ServiceFixture, unittest.TestCase):
         self.start(run)
         accepted = self.wait(run["run_id"])
         self.assertEqual(accepted["state"], "accepted")
+        environment = dict(os.environ)
         if stage == "review":
-            self.configure_released_review(hold_invocation=True)
-            marker = self.root / "review-entered"
-            release = self.root / "review-release"
+            environment, marker, release = self.trace_environment("observed", mode="pause")
         else:
             marker = self.root / "check-entered"
             release = self.root / "check-release"
@@ -530,7 +523,7 @@ class RecoveryRegressions(ServiceFixture, unittest.TestCase):
             current = self.service.inspect(run["run_id"])
             command = [sys.executable, "-m", "code_sensei", "--state-dir", str(self.state), "verify", run["run_id"],
                        "--key", "foreground-interrupt-" + stage, "--expected-revision", str(current["revision"]), "--json"]
-            process = subprocess.Popen(command, cwd=self.root, env=dict(os.environ), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            process = subprocess.Popen(command, cwd=self.root, env=environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
             until = time.monotonic() + 20
             while not marker.exists() and process.poll() is None and time.monotonic() < until:
                 time.sleep(.02)
@@ -545,6 +538,8 @@ class RecoveryRegressions(ServiceFixture, unittest.TestCase):
         try:
             self.assertIsNone(process.poll())
             process.send_signal(signal.SIGINT)  # Only this exact Popen-owned client.
+            if stage == "review":
+                release.touch()
             stdout, stderr = process.communicate(timeout=10)
         finally:
             release.touch()

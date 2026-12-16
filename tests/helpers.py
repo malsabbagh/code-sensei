@@ -135,7 +135,7 @@ class ServiceFixture:
             "permissions": {"local_edit": True, "local_commit": True, "inference_destination_id": "synthetic-local-fixture", "allowed_effects": ["execute", "verify", "commit_candidate"]},
             "budget": {"max_attempts": 2, "attempt_seconds": attempt_seconds, "total_active_seconds": total_seconds,
                        "max_output_bytes": 1048576, "hard_cost_usd": None, "hard_tokens": None},
-            "review": {"required": True, "integration": "reviewsensei", "contract": "0.8.8/v1", "config_digest": "c" * 64, "require_full_coverage": True},
+            "review": {"required": True, "integration": "reviewsensei", "contract": "0.9.4/v1", "config_digest": "c" * 64, "require_full_coverage": True},
             "publication": None, "qualification": "synthetic"})
 
     def submit(self, spec=None, *, key="submit", authorize=True):

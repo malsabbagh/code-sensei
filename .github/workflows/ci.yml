@@ -55,9 +55,9 @@ jobs:
           import sys
           sys.path.insert(0, 'tools')
           from qualify_installed import acquire_review
-          acquire_review(None, Path(os.environ['RUNNER_TEMP']) / 'review_sensei-0.8.8-py3-none-any.whl')
+          acquire_review(None, Path(os.environ['RUNNER_TEMP']) / 'review_sensei-0.9.4-py3-none-any.whl')
           PY
-          python -m pip --isolated install --no-deps "$RUNNER_TEMP/review_sensei-0.8.8-py3-none-any.whl"
+          python -m pip --isolated install --no-deps "$RUNNER_TEMP/review_sensei-0.9.4-py3-none-any.whl"
       - name: Run behavior, process, store, and boundary tests
         run: python -m unittest discover -s tests -v
       - name: Check documentation and whitespace
@@ -140,16 +140,16 @@ jobs:
           import sys
           sys.path.insert(0, 'tools')
           from qualify_installed import acquire_review
-          acquire_review(None, Path(os.environ['RUNNER_TEMP']) / 'review_sensei-0.8.8-py3-none-any.whl')
+          acquire_review(None, Path(os.environ['RUNNER_TEMP']) / 'review_sensei-0.9.4-py3-none-any.whl')
           PY
       - name: Qualify ordinary wheel and core-only sample
         if: matrix.lane == 'wheel-core'
         run: |
-          python tools/qualify_installed.py --format-version 3 --dist-dir dist --artifact wheel --mode fixture --review-wheel "$RUNNER_TEMP/review_sensei-0.8.8-py3-none-any.whl" --evidence-dir qualification-progress/wheel > installed-wheel.json
+          python tools/qualify_installed.py --format-version 3 --dist-dir dist --artifact wheel --mode fixture --review-wheel "$RUNNER_TEMP/review_sensei-0.9.4-py3-none-any.whl" --evidence-dir qualification-progress/wheel > installed-wheel.json
           python tools/qualify_installed.py --format-version 3 --dist-dir dist --artifact wheel --mode fixture --core-only --evidence-dir qualification-progress/core-only > installed-core-only.json
       - name: Qualify rebuilt sdist
         if: matrix.lane == 'sdist'
-        run: python tools/qualify_installed.py --format-version 3 --dist-dir dist --artifact sdist --mode fixture --review-wheel "$RUNNER_TEMP/review_sensei-0.8.8-py3-none-any.whl" --evidence-dir qualification-progress/sdist > installed-sdist.json
+        run: python tools/qualify_installed.py --format-version 3 --dist-dir dist --artifact sdist --mode fixture --review-wheel "$RUNNER_TEMP/review_sensei-0.9.4-py3-none-any.whl" --evidence-dir qualification-progress/sdist > installed-sdist.json
       - name: Seal complete lane receipts against this producer and attempt
         run: |
           mkdir shard-result

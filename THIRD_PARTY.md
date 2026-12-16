@@ -12,8 +12,9 @@ The current lock/qualification inventory records:
 | referencing | 0.37.0 | MIT |
 | rpds-py | 2026.6.3 | MIT |
 | typing_extensions | 4.16.0 | PSF-2.0 |
-| ReviewSensei (optional, separately installed) | 0.8.8 | MIT |
+| ReviewSensei (optional, separately installed) | 0.9.4 | MIT |
 | ReviewSensei raw-schema test fixtures (four unmodified JSON files, source distribution only) | 0.8.12 | MIT; included upstream notice |
+| ReviewSensei correspondence test vector (seven unmodified files, source distribution only) | 0.9.4 | MIT; included upstream notice |
 | build | 1.6.1 | MIT |
 | pyproject_hooks | 1.2.0 | MIT (included license file) |
 | packaging | 26.3 | Apache-2.0 OR BSD-2-Clause |
@@ -30,6 +31,12 @@ The four released 0.8.12 schemas in `tests/fixtures/reviewsensei-0.8.12/` are
 offline validation inputs, not an embedded reviewer. Their `PROVENANCE.json`
 pins each original wheel member, raw bytes and published wheel hash. The
 adjacent upstream `LICENSE` retains the required MIT notice. They are included
-in the source distribution for tests, not in the runtime wheel. The old 0.8.8
-review extra and fixture acceptance contract remain unchanged. No 0.8.12 engine
+in the source distribution for tests, not in the runtime wheel. The pinned 0.9.4
+review extra is independent of this historical observation contract. No 0.8.12 engine
 source is copied or imported by the new observation reader.
+
+The seven files under `tests/fixtures/review-correspondence/v1` are an unmodified
+[synthetic native correspondence vector](https://github.com/malsabbagh/review-sensei/tree/3c6564b7e008ed9c5cf51a563a20f67ce8d2d549/tests/fixtures/review-correspondence/v1)
+from ReviewSensei. The adjacent `LICENSE` retains its MIT notice. The vector's
+receipt recursively binds the original request, candidate, patch, inventory,
+result and outcome. No runtime import or approval capability is conferred.
