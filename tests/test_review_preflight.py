@@ -30,7 +30,7 @@ class ReviewPreflightTests(ServiceFixture, unittest.TestCase):
         self.assertEqual(error.exception.code, "review_contract_unsupported")
         self.assertEqual(self.invocations(), [])
 
-    def _copy_review(self):
+    def _copy_review(self, *, suffix=b""):
         # Use a disposable copy of actual installed bytes, not a fake reviewer.
         executable = os.environ.get("CODE_SENSEI_REVIEW_EXECUTABLE") or shutil.which("review-sensei")
         if not executable:
@@ -48,7 +48,7 @@ class ReviewPreflightTests(ServiceFixture, unittest.TestCase):
         binary_dir.mkdir()
         (binary_dir / "python").symlink_to(python)
         script = binary_dir / "review-sensei"
-        raw = b"#!" + os.fsencode(binary_dir / "python") + b"\n" + source.read_bytes().split(b"\n", 1)[1]
+        raw = b"#!" + os.fsencode(binary_dir / "python") + b"\n" + source.read_bytes().split(b"\n", 1)[1] + suffix
         script.write_bytes(raw)
         script.chmod(0o700)
         record = site / dist / "RECORD"
@@ -61,6 +61,20 @@ class ReviewPreflightTests(ServiceFixture, unittest.TestCase):
         with record.open("w", newline="", encoding="utf-8") as file:
             csv.writer(file).writerows(rows)
         return site, script
+
+    def test_regenerating_record_cannot_authorize_a_different_entry_point(self):
+        # The launcher is installed by pip rather than stored in the wheel.
+        # Its local RECORD can agree with an unrelated script: check both.
+        _, script = self._copy_review(suffix=b"# altered launcher\n")
+        fixtures = Path(__file__).parent / "fixtures/reviewsensei"
+        with patch("code_sensei.integrations.reviewsensei.run_bounded") as reviewer:
+            with self.assertRaises(CodeSenseiError) as error:
+                self.service.configure_review(fixtures / "approved.yml",
+                    fixture_response=fixtures / "clean.json", executable=script)
+            self.assertEqual(error.exception.code, "review_artifact_mismatch")
+            self.assertEqual(error.exception.effect_outcome, "not_sent")
+            reviewer.assert_not_called()
+        self.assertEqual(self.invocations(), [])
 
     def test_review_changes_leave_no_attempt_or_review_reservation(self):
         site, script = self._copy_review()

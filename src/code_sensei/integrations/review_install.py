@@ -18,6 +18,13 @@ WHEEL_SHA256 = "83f64f830198ebb7f708762f9f2c8500353d978ea6f011d202c4056c16f21264
 # SHA-256 of compact sorted JSON {wheel_path: sha256(member)}, excluding
 # RECORD (rewritten at installation). See the independent archive test.
 PAYLOAD_SHA256 = "196fbda5b9de0dab180be8c9065c632511e337b272579902e5f5670ecc866126"
+# pip generates the launcher locally; neither the wheel payload nor the
+# rewritten RECORD independently pins it. Hash the POSIX entry point after
+# separating its environment-specific shebang and optional UTF-8 declaration.
+_LAUNCHER_BODIES = {
+    "0faa30fe79a11bb067cfdf7a42fe2ac44d73d6a3eefd6ac9e2e58f154933c635",  # removesuffix
+    "c2a79642d9d2601cb50ed7514261a65a64cc1f4e14c87f0d989ca10ec753af0d",  # legacy re.sub
+}
 _DIST = f"review_sensei-{RELEASE}.dist-info"
 _METADATA = ("METADATA", "WHEEL", "entry_points.txt", "licenses/LICENSE", "top_level.txt")
 
@@ -45,7 +52,11 @@ def _verify_launcher(site: Path, launcher: Path, python: Path, expected: str) ->
         raise ValueError("reviewer launcher changed")
     # Keep the environment path. Two venv interpreters may resolve to the
     # same system binary but use entirely different site-packages.
-    interpreter = Path(os.fsdecode(script.split(b"\n", 1)[0].removeprefix(b"#!")))
+    shebang, _, body = script.partition(b"\n")
+    body = body.removeprefix(b"# -*- coding: utf-8 -*-\n")
+    if hashlib.sha256(body).hexdigest() not in _LAUNCHER_BODIES:
+        raise ValueError("unsupported reviewer launcher")
+    interpreter = Path(os.fsdecode(shebang.removeprefix(b"#!")))
     if (not script.startswith(b"#!") or not interpreter.is_absolute()
             or interpreter.parent.resolve() != python.parent.resolve() or not interpreter.samefile(python)):
         raise ValueError("reviewer interpreter changed")

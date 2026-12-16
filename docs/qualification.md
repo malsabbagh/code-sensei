@@ -51,7 +51,9 @@ The optional extra alone pins the version, not the archive. Before reserving
 a worker or verification pass with a configured reviewer, Code checks the
 direct archive hash, the installed wheel payload (including the inventory
 operation and schemas), and the pip launcher and interpreter in one POSIX
-environment. An index-only, editable, missing or changed installation cannot
+environment. The two qualified POSIX pip entry points (current
+`removesuffix` and older `re.sub`) must match independently of the generated
+`RECORD`. An index-only, editable, missing or changed installation cannot
 supply that proof. The environment and operator remain trusted; these checks
 do not isolate a hostile host. New tasks use `0.9.4/v1`. Historical 0.8.8
 task documents remain readable but cannot dispatch under a different policy.
