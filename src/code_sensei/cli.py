@@ -73,6 +73,11 @@ def parser():
     p = command("handoff-proof"); p.add_argument("run_id")
     p.add_argument("--spec-digest", required=True)
     p.add_argument("--artifact-sha256")
+    p = command("manager-handoff")
+    p.add_argument("phase", choices=("freeze", "settle", "read"))
+    p.add_argument("--run-id", required=True)
+    p.add_argument("--journal")
+    p.add_argument("--operation-id")
     p = command("candidate-receipt")
     p.add_argument("--repository", required=True)
     p.add_argument("--candidate", required=True)
@@ -219,6 +224,9 @@ def main(argv=None):
                                                   authority_id=args.authority_id, artifact_sha256=args.artifact_sha256,
                                                   **mutation)
             elif cmd == "result": result = service.result(args.run_id)
+            elif cmd == "manager-handoff":
+                result = service.manager_handoff(args.phase, run_id=args.run_id, journal=args.journal,
+                                                 operation_id=args.operation_id)
             elif cmd == "candidate-receipt":
                 result = service.candidate_receipt(repository=args.repository, candidate=load_json(args.candidate),
                                                    run_id=args.run_id, local_review_digest=args.local_review_digest)

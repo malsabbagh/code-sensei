@@ -18,6 +18,10 @@ WHEEL_SHA256 = "83f64f830198ebb7f708762f9f2c8500353d978ea6f011d202c4056c16f21264
 # SHA-256 of compact sorted JSON {wheel_path: sha256(member)}, excluding
 # RECORD (rewritten at installation). See the independent archive test.
 PAYLOAD_SHA256 = "196fbda5b9de0dab180be8c9065c632511e337b272579902e5f5670ecc866126"
+# Separate unreleased fixture build (ReviewSensei #765). Never admitted
+# by the published route or selected via an operator-supplied digest.
+TYPED_WHEEL = "22cdce4c28e4ba2a0b8bf092cd08908b5a39a935cda9b68972005a254df9d377"
+TYPED_PAYLOAD = "bf93beffd39c7885beee6f26236c4802716c9c0e33952f9f0f7709ab89249252"
 # pip generates the launcher locally; neither the wheel payload nor the
 # rewritten RECORD independently pins it. Hash the POSIX entry point after
 # separating its environment-specific shebang and optional UTF-8 declaration.
@@ -76,7 +80,7 @@ class Installation:
     wheel_sha256: str
 
 
-def _verify_payload(site: Path) -> Installation:
+def _verify_payload(site: Path, *, typed=False) -> Installation:
     metadata = site / _DIST
     package = site / "review_sensei"
     if any(p.is_symlink() for p in (site, metadata, package, metadata / "licenses")):
@@ -86,9 +90,10 @@ def _verify_payload(site: Path) -> Installation:
     # do not preserve archive identity and must be reinstalled explicitly.
     origin = loads(_read(metadata / "direct_url.json", 16384))
     archive = origin.get("archive_info")
+    wheel = TYPED_WHEEL if typed else WHEEL_SHA256
     if (type(archive) is not dict or type(archive.get("hashes")) is not dict
-            or archive["hashes"].get("sha256") != WHEEL_SHA256
-            or archive.get("hash", "sha256=" + WHEEL_SHA256) != "sha256=" + WHEEL_SHA256):
+            or archive["hashes"].get("sha256") != wheel
+            or archive.get("hash", "sha256=" + wheel) != "sha256=" + wheel):
         raise ValueError("wrong reviewer wheel")
     files = [metadata / name for name in _METADATA]
     for path in package.rglob("*"):
@@ -104,7 +109,7 @@ def _verify_payload(site: Path) -> Installation:
     if not {"review_sensei/diff_inventory.py", "review_sensei/schemas/diff-inventory.schema.json"} <= digests.keys():
         raise CodeSenseiError("review_inventory_unavailable", "The required review inventory operation is missing.", exit_code=3)
     raw = json.dumps(digests, sort_keys=True, separators=(",", ":")).encode()
-    if hashlib.sha256(raw).hexdigest() != PAYLOAD_SHA256:
+    if hashlib.sha256(raw).hexdigest() != (TYPED_PAYLOAD if typed else PAYLOAD_SHA256):
         raise ValueError("reviewer payload changed")
     names = ("diff-inventory", "review-result", "run-outcome", "review-transaction",
              "review-verdict", "publication-selection", "coverage-manifest")
@@ -113,6 +118,16 @@ def _verify_payload(site: Path) -> Installation:
 
 
 def installed_review(executable: str, python_executable: str, executable_sha256: str) -> Installation:
+    return _installed(executable, python_executable, executable_sha256, typed=False)
+
+
+def installed_typed_review(python_executable: str, executable_sha256: str) -> Installation:
+    """Only the isolated, offline Manager fixture uses the typed build."""
+    launcher = Path(python_executable).with_name("review-sensei")
+    return _installed(str(launcher), python_executable, executable_sha256, typed=True)
+
+
+def _installed(executable: str, python_executable: str, executable_sha256: str, *, typed: bool) -> Installation:
     """Read only files. No subprocess, reservation, import, or model request."""
     try:
         launcher = Path(executable)
@@ -125,7 +140,7 @@ def installed_review(executable: str, python_executable: str, executable_sha256:
         if metadata.name != _DIST:
             raise ValueError("unsupported review release")
         site = metadata.parent
-        verified = _verify_payload(site)
+        verified = _verify_payload(site, typed=typed)
         _verify_launcher(site, launcher, python, executable_sha256)
         return verified
     except CodeSenseiError as exc:
@@ -134,5 +149,6 @@ def installed_review(executable: str, python_executable: str, executable_sha256:
     except (OSError, ValueError, RuntimeError, csv.Error):
         pass
     raise CodeSenseiError("review_artifact_mismatch",
-                          "Install the exact published ReviewSensei wheel and select its matching Python and launcher.",
+                          ("Install the qualified offline typed ReviewSensei fixture wheel." if typed else
+                           "Install the exact published ReviewSensei wheel and select its matching Python and launcher."),
                           exit_code=3)

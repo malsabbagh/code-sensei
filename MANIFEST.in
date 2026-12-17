@@ -439,6 +439,7 @@ include src/code_sensei/local_provider_controls.py
 include src/code_sensei/local_provider_runtime.py
 include src/code_sensei/local_provider_tasks.py
 include src/code_sensei/local_provider_workspace.py
+include src/code_sensei/manager_handoff.py
 include src/code_sensei/muse_capture_recovery.py
 include src/code_sensei/muse_high_result_recovery.py
 include src/code_sensei/muse_interrupted_recovery.py
@@ -459,6 +460,7 @@ include tests/test_codex_protocol.py
 include tests/test_codex_route.py
 include tests/test_codex_route_profile.py
 include tests/test_frozen_handoff.py
+include tests/test_manager_handoff.py
 include tests/test_local_provider_adapters.py
 include tests/test_local_provider_artifacts.py
 include tests/test_local_provider_capture.py
