@@ -352,6 +352,11 @@ class RunService:
         from .configured_handoff import status
         return status(self._store, campaign_id)
 
+    def manager_handoff(self, phase, *, run_id, journal=None, operation_id=None):
+        """Freeze, settle or read an offline keyed Manager handoff, never dispatch."""
+        from .manager_handoff import handoff
+        return handoff(self._store, phase, run_id=run_id, journal=journal, operation_id=operation_id)
+
     def candidate_receipt(self, *, repository, candidate, run_id=None, local_review_digest=None):
         from .candidate_receipt import receipt
         return receipt(self._store, repository=repository, candidate=candidate, run_id=run_id,

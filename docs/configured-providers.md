@@ -308,12 +308,60 @@ without the `receipt` member. Keep these originals separate.
 The example IDs, path and check inputs are illustrative, not substitutions
 for live evidence. Its `effects: confirmed` concerns the synthetic local
 observation only. Native usage and retries may remain unknown. The test
-supplies a candidate locally, not a QA verdict. Neither these files nor the
-CLI currently implement Manager's task-revision binding, trusted check
-admission, [Review import](https://github.com/malsabbagh/code-sensei/issues/74)
-or [final settlement](https://github.com/malsabbagh/code-sensei/issues/83).
-No second review, automatic application, publication or provider qualification
-is implied. Ordinary standalone review and Muse's separate history are unchanged.
+supplies a candidate locally, not a QA verdict. These files do not grant
+[Review import](https://github.com/malsabbagh/code-sensei/issues/74) or
+[final settlement](https://github.com/malsabbagh/code-sensei/issues/83).
+Ordinary standalone review and Muse's separate history are unchanged.
+
+### Installed Manager handoff: synthetic only
+
+A separate, opt-in route tests the transition on an actual configured
+Codex **fixture** (`synthetic-model`). It does not enable real providers.
+Use a private disposable environment, not production State. Install Code,
+Manager with its public `manager_sensei.review_exchange.read_handoff_v1`,
+QA and the independent typed Review build in **one** POSIX virtual environment.
+No editable installs. Manager checks the same Review archive and payload as
+Code. The unreleased archive from Review commit
+`40916777ed718767f8afc06a51efb42d455f888a` has SHA-256
+`22cdce4c28e4ba2a0b8bf092cd08908b5a39a935cda9b68972005a254df9d377`.
+Install wheels by path so pip retains origin. The published 0.9.4 release
+cannot qualify this route, or vice versa.
+
+Before executing the fixture, approve a Manager plan with Code profile
+`cli:code-sensei:keyed-typed:fixture` and Review profile
+`cli:review-sensei:typed-v1:fixture`. Pin the command ID, planned request,
+configuration, expected file hashes per criterion and Review fixture in the
+approved task. Run the baseline QA control. Submit the keyed fixture once,
+inspect and manually apply the exact patch, run the developer checks, commit
+and obtain the candidate manifest. Manager drives this protocol:
+
+1. `code-sensei --state-dir STATE --json manager-handoff freeze --run-id RUN --journal DB --operation-id OP`
+   reopens the native proposal and committed files for this original Code
+   operation. Code verifies the preapproved regular-file postimages, not a
+   caller-provided pass flag. These checks establish content, not behavior.
+   The result is `candidate_observed` with `independently_accepted: false`.
+2. Manager runs the independent Review once on that frozen subject. With an
+   eligible capture, `manager-handoff settle` with the same handles reads
+   the original Review admission, three original terminal documents and
+   **observed** exit through Manager's installed API. No arbitrary receipt
+   paths, exit flags or imports from an unauthenticated report. A missing,
+   partial or substituted result, finding, uncertain decision, changed
+   checkout or different operation stays held. No fallback reviewer.
+3. `code-sensei --state-dir STATE --json manager-handoff read --run-id RUN`
+   returns the last durable state for reconciliation without any peer,
+   checkout or model invocation. The synthetic `accepted` receipt links to
+   the immutable freeze via `frozen_sha256`. A lost response can be recovered
+   under the same operation. Preserve both private stores; do not allocate
+   a new key. Conflicting identities cannot overwrite a committed receipt.
+
+This is a local, trusted-operator protocol. It detects inconsistent evidence,
+not wholesale replacement of both installations and databases by their
+owner. It adds only private content-addressed blobs and per-run immutable
+links in existing State. The raw provider event stays `proposal_ready` with
+`acceptance_allowed: false`; the separate linked receipt is not a standalone
+TaskRun, authority to publish or evidence of live provider behavior. All
+receipts retain `publication: null` and hosted approval is not observed.
+Manager still requires separate QA, continuity and current-source validation.
 
 ## Bounds and retained evidence
 
