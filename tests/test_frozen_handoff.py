@@ -324,11 +324,52 @@ class FrozenHandoffTests(unittest.TestCase):
         self.assertEqual(record["payload_digest"],
                          digest({"provider": "codex", "request": self.request, "output": None}))
         self.assertEqual(self.lookup(*args, "--include-reservation"), result)
-        for control in (args[:-1] + ["f" * 64], args[:-2], self.run_args[1:] + flags[-2:]):
-            refused = self.lookup(*control, "--include-reservation", expected=4)
-            self.assertFalse(refused["ok"])
-            self.assertEqual(refused["extensions"], {})
+        for control, code in ((args[:-1] + ["f" * 64], "provider_handoff_mismatch"),
+                              (args[:-2], "provider_handoff_mismatch"),
+                              (self.run_args[1:] + flags[-2:], "provider_handoff_mismatch"),
+                              (args[:-5] + ["e" * 64] + args[-4:], "provider_approval_mismatch"),
+                              (args[:-3] + ["c" * 64] + args[-2:], "provider_approval_mismatch")):
+            with self.subTest(code=code):
+                refused = self.lookup(*control, "--include-reservation", expected=4)
+                self.assertFalse(refused["ok"])
+                self.assertEqual(refused["errors"][0]["code"], code)
+                self.assertEqual(refused["errors"][0]["effect_outcome"], "uncertain")
+                self.assertEqual(refused["extensions"], {})
+                self.assertEqual(refused["data"], {})
+        self.assertEqual(self.lookup(*args, "--include-reservation"), result)
         self.assertEqual(self.evidence(), before)
+        self.assertEqual(self.calls.read_text().splitlines(), [flags[1]])
+
+    def test_reservation_extension_rejects_stale_digest_and_resealed_wrong_origin(self):
+        flags = self.bound_flags()
+        self.cli(*self.run_args, *flags)
+        args = [*self.run_args[1:], *flags, "--include-reservation"]
+        native = self.lookup(*args)
+        record = native["extensions"]["code-sensei:reservation-v1"]
+        name = "configured-provider-operation:proposal-1"
+        with closing(sqlite3.connect(self.root / "state/state.sqlite3")) as db:
+            def replace(value):
+                db.execute("UPDATE settings SET document=? WHERE name=?", (canonical_bytes(value).decode(), name))
+                db.commit()
+
+            for field, value in (("deadline_ms", record["deadline_ms"] + 1),
+                                 ("operation_key", "another"), ("payload_digest", "b" * 64)):
+                with self.subTest(field=field):
+                    changed = record | {field: value}
+                    if field != "deadline_ms":
+                        changed["digest"] = digest(changed)
+                    replace(changed)
+                    before = self.evidence()
+                    conflict = field == "payload_digest"
+                    refused = self.lookup(*args, expected=3 if conflict else 4)
+                    error = refused["errors"][0]
+                    self.assertEqual(error["code"], "operation_key_conflict" if conflict else "provider_history_conflict")
+                    self.assertEqual(error["effect_outcome"], "not_sent" if conflict else "uncertain")
+                    self.assertEqual(refused["data"], {})
+                    self.assertEqual(refused["extensions"], {})
+                    self.assertEqual(self.evidence(), before)
+            replace(record)
+        self.assertEqual(self.lookup(*args), native)
         self.assertEqual(self.calls.read_text().splitlines(), [flags[1]])
 
     def test_receipt_option_requires_a_json_lookup_and_does_not_reserve_a_missing_key(self):
