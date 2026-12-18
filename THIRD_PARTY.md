@@ -15,6 +15,7 @@ The current lock/qualification inventory records:
 | ReviewSensei (optional, separately installed) | 0.9.4 | MIT |
 | ReviewSensei raw-schema test fixtures (four unmodified JSON files, source distribution only) | 0.8.12 | MIT; included upstream notice |
 | ReviewSensei correspondence test vector (seven unmodified files, source distribution only) | 0.9.4 | MIT; included upstream notice |
+| ReviewSensei v1 protocol (two structural schemas in the wheel; eleven qualification files only in the sdist) | 1.0 | MIT; identical included notice |
 | build | 1.6.1 | MIT |
 | pyproject_hooks | 1.2.0 | MIT (included license file) |
 | packaging | 26.3 | Apache-2.0 OR BSD-2-Clause |
@@ -40,3 +41,11 @@ The seven files under `tests/fixtures/review-correspondence/v1` are an unmodifie
 from ReviewSensei. The adjacent `LICENSE` retains its MIT notice. The vector's
 receipt recursively binds the original request, candidate, patch, inventory,
 result and outcome. No runtime import or approval capability is conferred.
+
+The two schema files under `src/code_sensei/resources/qualification/v1/review-protocol/`
+and the examples under `tests/fixtures/review-protocol/v1/` are unmodified
+[Review protocol examples](https://github.com/malsabbagh/review-sensei/tree/86cc3295595fbba37d18b9fd8a12204860c15f36/tests/fixtures/review-protocol/v1)
+and [structural schemas](https://github.com/malsabbagh/review-sensei/tree/86cc3295595fbba37d18b9fd8a12204860c15f36/docs/protocol/review/v1).
+The upstream MIT notice is byte-identical to Code Sensei's included `LICENSE`.
+Only the structural schemas ship at runtime. No sample receipt or authority
+is installed, and no producer implementation is copied.
