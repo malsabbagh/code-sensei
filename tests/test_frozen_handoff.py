@@ -297,6 +297,87 @@ class FrozenHandoffTests(unittest.TestCase):
             self.assertEqual(self.cli(*args, *pins, *handoff)["data"], original)
         self.assertEqual(self.calls.read_text().splitlines(), [plan])
 
+    def bound_flags(self):
+        plan = self.cli("prepare-provider-task", "codex", "--request", self.req)["data"]["digest"]
+        return ["--expected-plan-digest", plan, "--expected-configuration-digest",
+                self.profile["configuration_digest"], "--handoff-digest", "d" * 64]
+
+    def test_read_original_manager_reservation_without_rewriting_the_event(self):
+        flags = self.bound_flags()
+        args = self.run_args[1:] + flags
+        self.cli(*self.run_args, *flags, lose=True)
+        before = self.evidence()
+        original = self.lookup(*args)
+        self.assertEqual(original["extensions"], {})
+        result = self.lookup(*args, "--include-reservation")
+        with closing(sqlite3.connect((self.root / "state/state.sqlite3").as_uri() + "?mode=ro", uri=True)) as db:
+            value, = db.execute("SELECT document FROM settings WHERE name=?",
+                                ("configured-provider-operation:proposal-1",)).fetchone()
+        record = loads(value)
+        self.assertEqual(result, original | {"extensions": {"code-sensei:reservation-v1": record}})
+        self.assertEqual(record["digest"], digest(record))
+        self.assertEqual(record["run_id"], original["data"]["run_id"])
+        self.assertEqual(record["handoff_digest"], flags[-1])
+        self.assertEqual(record["plan_digest"], flags[1])
+        self.assertEqual(record["configuration_digest"], flags[3])
+        self.assertEqual(record["operation_key"], original["operation_key"])
+        self.assertEqual(record["payload_digest"],
+                         digest({"provider": "codex", "request": self.request, "output": None}))
+        self.assertEqual(self.lookup(*args, "--include-reservation"), result)
+        for control in (args[:-1] + ["f" * 64], args[:-2], self.run_args[1:] + flags[-2:]):
+            refused = self.lookup(*control, "--include-reservation", expected=4)
+            self.assertFalse(refused["ok"])
+            self.assertEqual(refused["extensions"], {})
+        self.assertEqual(self.evidence(), before)
+        self.assertEqual(self.calls.read_text().splitlines(), [flags[1]])
+
+    def test_receipt_option_requires_a_json_lookup_and_does_not_reserve_a_missing_key(self):
+        flags = self.bound_flags()
+        before = self.evidence()
+        args = self.run_args[1:] + flags + ["--include-reservation"]
+        missing = self.lookup(*args, expected=4)
+        self.assertEqual(missing["errors"][0]["code"], "provider_operation_unobserved")
+        self.assertEqual(missing["extensions"], {})
+        command = [sys.executable, "-m", "code_sensei", "--state-dir", self.root / "state"]
+        rejected = subprocess.run([*command, "run", *args, "--json"], env=self.env, capture_output=True, timeout=20)
+        self.assertEqual(rejected.returncode, 2)
+        self.assertEqual(loads(rejected.stdout)["errors"][0]["code"], "invalid_cli")
+        plain = subprocess.run([*command, "provider-operation", *args], env=self.env, capture_output=True, timeout=20)
+        self.assertEqual(plain.returncode, 2)
+        self.assertIn(b"--json", plain.stderr)
+        self.assertEqual(self.evidence(), before)
+        self.assertFalse(self.calls.exists())
+
+    def test_unbound_key_never_exports_a_manager_reservation(self):
+        flags = self.bound_flags()
+        original = self.cli(*self.run_args)
+        before = self.evidence()
+        for extra in ([], flags):
+            refused = self.lookup(*self.run_args[1:], *extra, "--include-reservation", expected=4)
+            self.assertFalse(refused["ok"])
+            self.assertEqual(refused["extensions"], {})
+        self.assertEqual(self.lookup()["data"], original["data"])
+        self.assertEqual(self.evidence(), before)
+        self.assertEqual(self.calls.read_text().splitlines(), [flags[1]])
+
+    def test_manager_reservation_is_visible_while_execution_is_unresolved(self):
+        flags = self.bound_flags()
+        crash = ("import os; from code_sensei import cli, local_provider_runtime as owner; "
+                 "owner.run = lambda *a, **kw: os._exit(73); raise SystemExit(cli.main())")
+        command = [sys.executable, "-c", crash, "--state-dir", self.root / "state", *self.run_args, *flags, "--json"]
+        process = subprocess.run(command, env=self.env, capture_output=True, timeout=20)
+        self.assertEqual(process.returncode, 73, process.stderr)
+        before = self.evidence()
+        original = self.lookup(*self.run_args[1:], *flags, expected=5)
+        held = self.lookup(*self.run_args[1:], *flags, "--include-reservation", expected=5)
+        self.assertEqual(held["data"], original["data"])
+        record = held["extensions"]["code-sensei:reservation-v1"]
+        self.assertEqual(record["run_id"], held["run_id"])
+        self.assertEqual(record["handoff_digest"], flags[-1])
+        self.assertEqual(held["data"]["native_state"], "unknown")
+        self.assertEqual(self.evidence(), before)
+        self.assertFalse(self.calls.exists())
+
     def test_invalid_stored_handoff_does_not_become_an_unbound_key(self):
         plan = self.cli("prepare-provider-task", "codex", "--request", self.req)["data"]["digest"]
         pins = ["--expected-plan-digest", plan, "--expected-configuration-digest",

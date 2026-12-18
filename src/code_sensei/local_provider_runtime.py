@@ -602,8 +602,11 @@ def _reserved_result(store, reservation, key, payload, provider, *, retain, expe
 
 
 def read_operation(store, provider, *, request, output, key,
-                   expected_plan_digest=None, expected_configuration_digest=None, handoff_digest=None):
-    """Look up a configured key. Never reserve, prepare or start an operation."""
+                   expected_plan_digest=None, expected_configuration_digest=None, handoff_digest=None,
+                   include_reservation=False):
+    """Read the native result and optionally its verified Manager reservation."""
+    if type(include_reservation) is not bool:
+        _fail("invalid_request", "Select a boolean reservation preference.")
     if type(provider) is not str or provider not in PROVIDERS:
         _fail("provider_unavailable", "Select an implemented configured provider.")
     name, payload = _operation_identity(provider, request, output, key)
@@ -612,9 +615,17 @@ def read_operation(store, provider, *, request, output, key,
         if previous is None:
             _fail("provider_operation_unobserved", "No matching reservation. Confirm the original State and key.",
                   uncertain=True)
-        return _reserved_result(store, previous, key, payload, provider, retain=False,
-                                expected=(expected_plan_digest, expected_configuration_digest),
-                                handoff_digest=handoff_digest)
+        result = _reserved_result(store, previous, key, payload, provider, retain=False,
+                                  expected=(expected_plan_digest, expected_configuration_digest),
+                                  handoff_digest=handoff_digest)
+        if not include_reservation:
+            return result
+        # Export the same checked record, never a reconstruction from caller flags.
+        if "handoff_digest" not in previous:
+            _fail("provider_handoff_mismatch", "This reservation has no Manager handoff.", uncertain=True)
+        if result.get("run_id") != previous["run_id"]:
+            _fail("provider_history_conflict", "The reserved operation and run disagree.", uncertain=True)
+        return result, previous
     except CodeSenseiError as exc:
         if exc.code == "operation_key_conflict" or exc.effect_outcome == "uncertain":
             raise
