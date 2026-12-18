@@ -146,16 +146,27 @@ class FrozenHandoffTests(unittest.TestCase):
 
     def test_existing_state_requires_an_explicit_owner_and_leaves_missing_locks_alone(self):
         state = self.root / "state"
+        # Even a usable profile in the disposable HOME cannot fill a missing owner.
+        cli = [sys.executable, "-m", "code_sensei"]
+        seeded = subprocess.run([*cli, "configure-provider", "codex", "--config",
+                                 self.root / "profile.json", "--json"], cwd=self.root,
+                                capture_output=True, env=self.env, timeout=15, check=True)
+        self.assertEqual(loads(seeded.stdout)["data"], self.profile)
         lock = state / "maintenance.lock"
         lock.rename(self.root / "saved.lock")
+        original = self.evidence()
         for query in [("providers",), ("prepare-provider-task", "codex", "--request", self.req)]:
-            with self.subTest(command=query[0]):
-                p = subprocess.run([sys.executable, "-m", "code_sensei", *map(str, query),
-                                    "--existing-state", "--json"], capture_output=True, env=self.env, timeout=15)
-                self.assertEqual(p.returncode, 2)
-                self.assertEqual(loads(p.stdout)["errors"][0]["code"], "state_dir_required")
-                self.cli(*query, "--existing-state", expected=5)
+            for selector in ([], ["--state-dir", ""], ["--state-dir", "  "]):
+                with self.subTest(command=query[0], selector=selector):
+                    p = subprocess.run([*cli, *selector, *query, "--existing-state", "--json"], cwd=self.root,
+                                       capture_output=True, env=self.env, timeout=15)
+                    self.assertEqual(p.returncode, 2)
+                    self.assertEqual(loads(p.stdout)["errors"][0]["code"], "state_dir_required")
+            with self.subTest(command=query[0], missing_lock=True):
+                result = self.cli(*query, "--existing-state", expected=5)
+                self.assertEqual(result["errors"][0]["code"], "store_unavailable")
                 self.assertFalse(lock.exists())
+                self.assertEqual(self.evidence(), original)
         self.assertFalse(self.calls.exists())
 
     def test_missing_state_is_not_created_by_lookup(self):

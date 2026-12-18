@@ -429,12 +429,15 @@ Ordinary standalone review and Muse's separate history are unchanged.
 ### Check the settlement reader before any provider call
 
 Run `code-sensei manager-handoff-policy --json` in the intended installation.
-This reports the requirements enforced by the keyed reader, including the
+This reports the declared identities and limits of the keyed reader, including the
 Code provider and requested model, Review wheel and payload digests, policy,
 configuration, stage, receipt schemas and interaction counts. It opens no
 State, journal or checkout, starts no provider and works without either peer.
-A successful read grants no authority. It cannot prove the installed peer
-identities, actual routing, remaining budget or acceptance of any candidate.
+It does not inspect a handoff, journal binding, original operation or frozen
+candidate. Those checks still run on the specific evidence during freeze and
+settlement. Reading the policy cannot establish the installed peer identities,
+actual routing, remaining budget or acceptance of any candidate. It grants
+no dispatch authority.
 
 For a real implementation, run
 `code-sensei manager-handoff-policy --require-live --json` first.
