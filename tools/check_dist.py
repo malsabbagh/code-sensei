@@ -161,7 +161,7 @@ def _metadata(data: bytes) -> None:
     if any("Operating System" in c or "License ::" in c for c in metadata.get_all("Classifier", [])):
         raise AuditError("unqualified platform/license classifier")
     requirements = metadata.get_all("Requires-Dist", [])
-    if set(requirements) != {"jsonschema<5,>=4.26", 'review-sensei==0.9.4; extra == "review"'} or len(requirements) != 2:
+    if set(requirements) != {"jsonschema<5,>=4.26", 'review-sensei==0.9.5; extra == "review"'} or len(requirements) != 2:
         raise AuditError("runtime dependency contract differs from the qualified inventory")
     if metadata.get_all("Provides-Extra", []) != ["review"]:
         raise AuditError("unexpected package extras")

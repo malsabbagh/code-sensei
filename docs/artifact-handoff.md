@@ -110,7 +110,7 @@ PYTHONPATH=src:tests python -B -m unittest \
 
 `test_steps` forwards explicit milestone commands to `test_ordered_tasks`;
 ordinary test discovery includes that suite once. Reviewer-required cases need
-the checksum-verified released 0.9.4 reviewer selected through
+the checksum-verified released 0.9.5 reviewer selected through
 `CODE_SENSEI_REVIEW_EXECUTABLE`; core-only runs explicitly withhold acceptance.
 The [ADR](adr/0015-immutable-artifact-handoff.md) records ownership, compatibility,
 limits, no-follow behavior and the exact qualification boundary. See also

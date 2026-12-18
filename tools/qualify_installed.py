@@ -31,9 +31,9 @@ import unittest
 import zipfile
 from pathlib import Path
 
-REVIEW_SHA256 = "83f64f830198ebb7f708762f9f2c8500353d978ea6f011d202c4056c16f21264"
-REVIEW_PAYLOAD_SHA256 = "196fbda5b9de0dab180be8c9065c632511e337b272579902e5f5670ecc866126"
-REVIEW_URL = "https://github.com/malsabbagh/review-sensei/releases/download/v0.9.4/review_sensei-0.9.4-py3-none-any.whl"
+REVIEW_SHA256 = "c3c32333d2b601dc58c45f4123a0400b887cf2e407b8ddca1fa9447bad907e62"
+REVIEW_PAYLOAD_SHA256 = "9d38f3157929d7d3f9d7c6cd582a8d1333d157ee09c3913dd0b4d1f6b1b927d0"
+REVIEW_URL = "https://github.com/malsabbagh/review-sensei/releases/download/v0.9.5/review_sensei-0.9.5-py3-none-any.whl"
 FIXTURES = ("tests/fixtures/fake_codex.py", "tests/fixtures/fake_gh.py")
 MAX_ARTIFACT_BYTES = 32 * 1024 * 1024
 PHASE_SECONDS = 600
@@ -748,7 +748,7 @@ def child_journey(args: argparse.Namespace, progress: Progress) -> dict:
     config_sha = hashlib.sha256(config.read_bytes()).hexdigest()
     review_executable = Path(py).parent / "review-sensei"
     if not args.core_only:
-        assert importlib.metadata.version("review-sensei") == "0.9.4"
+        assert importlib.metadata.version("review-sensei") == "0.9.5"
         service.configure_review(config, fixture_response=response, executable=review_executable, python_executable=py)
     spec = seal("task-spec", {
         "task_id": "installed-synthetic-addition", "revision": 1, "goal": "Correct the addition function.",
@@ -763,7 +763,7 @@ def child_journey(args: argparse.Namespace, progress: Progress) -> dict:
                         "allowed_effects": ["execute", "verify", "commit_candidate", "push_branch", "create_draft_pr"]},
         "budget": {"max_attempts": 2, "attempt_seconds": 30, "total_active_seconds": 60, "max_output_bytes": 1048576,
                    "hard_cost_usd": None, "hard_tokens": None},
-        "review": {"required": True, "integration": "reviewsensei", "contract": "0.9.4/v1", "config_digest": config_sha, "require_full_coverage": True},
+        "review": {"required": True, "integration": "reviewsensei", "contract": "0.9.5/v1", "config_digest": config_sha, "require_full_coverage": True},
         "publication": {"host": "github.com", "repository_id": 4242, "repository_full_name": "fixture/repository",
                         "base_branch": "main", "title": "Correct synthetic addition",
                         "body_template_digest": hashlib.sha256(b"Code Sensei independently accepted this bounded candidate.").hexdigest()},
@@ -1000,7 +1000,7 @@ def qualify(args: argparse.Namespace) -> dict:
         runtime_inventory_sha = freeze_runtime_inventory(install_artifact, work,
             source_digest=artifact_sha256, source_kind=args.artifact)
         if not args.core_only:
-            review = acquire_review(args.review_wheel, base / "review_sensei-0.9.4-py3-none-any.whl", timeout=budget(30))
+            review = acquire_review(args.review_wheel, base / "review_sensei-0.9.5-py3-none-any.whl", timeout=budget(30))
             command(install + ["--no-deps", str(review)], cwd=work, env=env, timeout=budget())
         copied = work / "qualify_installed.py"
         child_args = [python, str(copied), "--child", "--source-root", str(root),

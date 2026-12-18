@@ -21,7 +21,7 @@ class AcceptanceTests(unittest.TestCase):
         self.spec={"revision":1,"digest":"5"*64,"qualification":"synthetic",
                    "repository":{"base_commit":"3"*40},"execution":{"profile_digest":"6"*64},
                    "checks":[self.check],"criteria":[{"id":"behavior","check_ids":["unit"]}],
-                   "review":{"required":True,"contract":"0.9.4/v1","config_digest":"7"*64}}
+                   "review":{"required":True,"contract":"0.9.5/v1","config_digest":"7"*64}}
         self.run={"run_id":self.run_id,"spec_digest":"5"*64,"task_revision":1,"qualification":"synthetic",
                   "candidate":self.candidate,"active_attempt_id":None,"attempts":[{"attempt_id":self.attempt}],
                   "pending_effect_ids":[],"state":"verifying","blockers":[]}
@@ -33,13 +33,13 @@ class AcceptanceTests(unittest.TestCase):
         command["inputs"]["check_digest"]=digest(self.check)
         command["command"]={"argv_digest":digest(self.check["argv"]),"cwd_relative":".","exit_code":0,"timed_out":False}
         review=self.records[2]
-        review["producer"].update(tool="review-sensei",version="0.9.4")
+        review["producer"].update(tool="review-sensei",version="0.9.5")
         review["artifacts"] = [dict(review["artifacts"][0], sha256=char*64) for char in "abc"]
         review["inputs"]["review_config_digest"]="7"*64
         review["extensions"]["code-sensei:review"]={"invocation_id":review["producer"]["invocation_id"],
-              "executable_sha256":review["producer"]["executable_sha256"],"version":"0.9.4","provider":"fixture",
+              "executable_sha256":review["producer"]["executable_sha256"],"version":"0.9.5","provider":"fixture",
               "config_digest":"7"*64,"subject":self.subject,"qualification":"synthetic",
-              "wheel_sha256":"83f64f830198ebb7f708762f9f2c8500353d978ea6f011d202c4056c16f21264",
+              "wheel_sha256":"c3c32333d2b601dc58c45f4123a0400b887cf2e407b8ddca1fa9447bad907e62",
               "artifacts":copy.deepcopy(review["artifacts"]), "assurance":"full-reviewed-diff-v1","producer_role":"verifier","result":"passed"}
 
         receipt = review["extensions"]["code-sensei:review"]
@@ -100,7 +100,7 @@ class AcceptanceTests(unittest.TestCase):
         self.records.append(review)
         review["producer"]["version"]="0.9.0"
         self.assertIn("review_receipt_mismatch",self.codes())
-        review["producer"]["version"]="0.9.4"
+        review["producer"]["version"]="0.9.5"
         review["extensions"]["code-sensei:review"]["invocation_id"]=identity()
         self.assertIn("review_receipt_mismatch",self.codes())
 

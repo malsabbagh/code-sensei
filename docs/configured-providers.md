@@ -319,13 +319,12 @@ A separate, opt-in route tests the transition on an actual configured
 Codex **fixture** (`synthetic-model`). It does not enable real providers.
 Use a private disposable environment, not production State. Install Code,
 Manager with its public `manager_sensei.review_exchange.read_handoff_v1`,
-QA and the independent typed Review build in **one** POSIX virtual environment.
-No editable installs. Manager checks the same Review archive and payload as
-Code. The unreleased archive from Review commit
-`40916777ed718767f8afc06a51efb42d455f888a` has SHA-256
-`22cdce4c28e4ba2a0b8bf092cd08908b5a39a935cda9b68972005a254df9d377`.
-Install wheels by path so pip retains origin. The published 0.9.4 release
-cannot qualify this route, or vice versa.
+QA and the [published ReviewSensei 0.9.5 core](qualification.md#standalone-reviewer-boundary)
+in **one** POSIX virtual environment. No editable installs. Use the same
+wheel by path for standalone review and Manager's typed fixture so pip
+retains its origin. The prior 0.9.4 release and the separately built
+development wheel are ineligible. The shared archive does not authorize
+a real provider or let ordinary review output replace the typed capture.
 
 Before executing the fixture, approve a Manager plan with Code profile
 `cli:code-sensei:keyed-typed:fixture` and Review profile

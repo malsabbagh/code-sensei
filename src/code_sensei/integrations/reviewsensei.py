@@ -1,4 +1,4 @@
-"""Released ReviewSensei 0.9.4 CLI contract; no review-engine imports.
+"""Released ReviewSensei 0.9.5 CLI contract; no review-engine imports.
 
 The ordinary full reviewed diff is ``full-reviewed-diff-v1`` assurance. It is
 never represented as a confirmed-evidence transaction or live-model evidence.
@@ -449,7 +449,7 @@ class ReviewSenseiAdapter:
             raise _blocked("review_output_budget_exhausted", "The review has exhausted its aggregate output budget.", effect_outcome="known")
         if (version.exit_code != 0 or version.receipt.executable_sha256 != self.executable_sha256
                 or version.stdout.strip() not in {RELEASE.encode(), f"review-sensei {RELEASE}".encode()}):
-            raise _blocked("review_release_unsupported", "Only the qualified ReviewSensei 0.9.4 release is supported.", effect_outcome="known")
+            raise _blocked("review_release_unsupported", "Only the qualified ReviewSensei 0.9.5 release is supported.", effect_outcome="known")
         diff_path = directory / "input.diff"
         diff_path.write_bytes(diff)
         config_copy = directory / "approved.yml"
