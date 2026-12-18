@@ -20,9 +20,9 @@ class RunService:
     not authenticate a human from a name or claim. Injected synthetic transports
     are operator configuration, never portable task permissions.
     """
-    def __init__(self, state_dir=None, *, _lookup_only=False):
+    def __init__(self, state_dir=None, *, _lookup_only=False, _inspect_only=False):
         try:
-            self._store = Store(state_dir or default_state_dir(), _lookup_only=_lookup_only)
+            self._store = Store(state_dir or default_state_dir(), _lookup_only=_lookup_only or _inspect_only)
         except CodeSenseiError as exc:
             if not _lookup_only:
                 raise
@@ -31,6 +31,9 @@ class RunService:
                                       exit_code=4, effect_outcome="uncertain") from exc
             raise CodeSenseiError(exc.code, exc.message, exit_code=exc.exit_code, effect_outcome="uncertain") from exc
         except (OSError, sqlite3.Error) as exc:
+            if _inspect_only:
+                raise CodeSenseiError("store_unavailable", "The selected State could not be inspected.",
+                                      exit_code=5) from exc
             if not _lookup_only:
                 raise
             raise CodeSenseiError("provider_operation_unresolved", "The original State could not be read.",

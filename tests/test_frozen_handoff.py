@@ -123,6 +123,41 @@ class FrozenHandoffTests(unittest.TestCase):
         blobs = {p.name: sha(p.read_bytes()) for p in (state / "blobs").iterdir()}
         return rows, blobs
 
+    def test_inspection_of_existing_state_never_allocates_or_repairs_a_store(self):
+        state = self.root / "state"
+        queries = [("providers",), ("prepare-provider-task", "codex", "--request", self.req)]
+        original = self.evidence()
+        for query in queries:
+            with self.subTest(command=query[0]):
+                self.assertEqual(self.cli(*query, "--existing-state"), self.cli(*query))
+                self.assertEqual(self.evidence(), original)
+        state.rename(self.root / "saved")
+        for query in queries:
+            with self.subTest(command=query[0], missing=True):
+                result = self.cli(*query, "--existing-state", expected=4)
+                self.assertEqual(result["errors"][0]["code"], "store_missing")
+                self.assertFalse(state.exists())
+        state.mkdir(mode=0o700)
+        for query in queries:
+            with self.subTest(command=query[0], empty=True):
+                self.cli(*query, "--existing-state", expected=4)
+                self.assertEqual(list(state.iterdir()), [])
+        self.assertFalse(self.calls.exists())
+
+    def test_existing_state_requires_an_explicit_owner_and_leaves_missing_locks_alone(self):
+        state = self.root / "state"
+        lock = state / "maintenance.lock"
+        lock.rename(self.root / "saved.lock")
+        for query in [("providers",), ("prepare-provider-task", "codex", "--request", self.req)]:
+            with self.subTest(command=query[0]):
+                p = subprocess.run([sys.executable, "-m", "code_sensei", *map(str, query),
+                                    "--existing-state", "--json"], capture_output=True, env=self.env, timeout=15)
+                self.assertEqual(p.returncode, 2)
+                self.assertEqual(loads(p.stdout)["errors"][0]["code"], "state_dir_required")
+                self.cli(*query, "--existing-state", expected=5)
+                self.assertFalse(lock.exists())
+        self.assertFalse(self.calls.exists())
+
     def test_missing_state_is_not_created_by_lookup(self):
         state = self.root / "state"
         state.rename(self.root / "original")

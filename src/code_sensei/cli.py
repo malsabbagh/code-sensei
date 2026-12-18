@@ -24,10 +24,12 @@ def parser():
         return p
     p = command("guide"); p.add_argument("name", nargs="?", default="fixture", choices=("fixture", "operations", "contracts", "qualification", "ordered"))
     p = command("configure-provider"); p.add_argument("provider"); p.add_argument("--config", required=True)
-    command("providers")
+    inspect_help = "Open the explicitly selected existing State read-only, without initialization."
+    command("providers").add_argument("--existing-state", action="store_true", help=inspect_help)
     p = command("provider-context"); p.add_argument("provider", nargs="?", default="muse"); p.add_argument("--output", required=True)
     p = command("provider-budget"); p.add_argument("provider", nargs="?", default="muse"); p.add_argument("--request", required=True)
     p = command("prepare-provider-task"); p.add_argument("provider"); p.add_argument("--request", required=True)
+    p.add_argument("--existing-state", action="store_true", help=inspect_help)
     p = command("provider-successor-plan"); p.add_argument("provider", nargs="?", default="muse"); p.add_argument("--predecessor", required=True)
     p.add_argument("--reason", choices=("timeout","capture","interrupted","interrupted-high","malformed-response","proposal-limit"), default="timeout")
     p = command("provider-successor"); p.add_argument("provider", nargs="?", default="muse"); p.add_argument("--predecessor", required=True); p.add_argument("--key", required=True); p.add_argument("--plan-digest", required=True); p.add_argument("--output", required=True)
@@ -84,6 +86,8 @@ def parser():
     p = command("handoff-proof"); p.add_argument("run_id")
     p.add_argument("--spec-digest", required=True)
     p.add_argument("--artifact-sha256")
+    p = command("manager-handoff-policy")
+    p.add_argument("--require-live", action="store_true", help="Refuse unless this reader supports live settlement.")
     p = command("manager-handoff")
     p.add_argument("phase", choices=("freeze", "settle", "read"))
     p.add_argument("--run-id", required=True)
@@ -146,6 +150,11 @@ def main(argv=None):
                 error = CodeSenseiError("invalid_cli", "The command syntax is invalid; use --help.")
                 print(json.dumps(envelope("unknown", error=error), ensure_ascii=False))
             return exc.code
+        if args.command == "manager-handoff-policy":
+            from .manager_handoff import reader_policy
+            result = reader_policy(require_live=args.require_live)
+            print(canonical_bytes(envelope(args.command, data=result)).decode() if json_output else json.dumps(result, indent=2))
+            return 0
         if args.command == "guide":
             from importlib import resources
             guides = json.loads(resources.files("code_sensei.resources").joinpath("docs/guides.json").read_text(encoding="utf-8"))
@@ -180,7 +189,11 @@ def main(argv=None):
             print(canonical_bytes(envelope(args.command, data=result)).decode() if json_output else json.dumps(result, indent=2))
             return 0
         from .api import RunService
-        with RunService(args.state_dir, _lookup_only=args.command == "provider-operation") as service:
+        inspect = getattr(args, "existing_state", False)
+        if inspect and not (args.state_dir or "").strip():
+            raise CodeSenseiError("state_dir_required", "Supply --state-dir for existing State inspection.", exit_code=2)
+        with RunService(args.state_dir, _lookup_only=args.command == "provider-operation",
+                        _inspect_only=inspect) as service:
             cmd = args.command
             mutation = {"operation_key": getattr(args, "key", None), "expected_revision": getattr(args, "expected_revision", None)}
             if cmd == "configure-provider": result = service.configure_provider(args.provider, load_json(args.config))
