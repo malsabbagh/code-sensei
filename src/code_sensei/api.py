@@ -110,13 +110,14 @@ class RunService:
         return run(self._store, bundle=bundle, request=request, output=output)
 
     def provider_operation(self, provider, *, request, operation_key, output=None,
-                           expected_plan_digest=None, expected_configuration_digest=None, handoff_digest=None):
-        """Recover an existing configured operation without submission authority."""
+                           expected_plan_digest=None, expected_configuration_digest=None, handoff_digest=None,
+                           include_reservation=False):
+        """Read the existing result, or (result, reservation) for a bound Manager operation."""
         from .local_provider_runtime import read_operation
         return read_operation(self._store, provider, request=request, output=output, key=operation_key,
                               expected_plan_digest=expected_plan_digest,
                               expected_configuration_digest=expected_configuration_digest,
-                              handoff_digest=handoff_digest)
+                              handoff_digest=handoff_digest, include_reservation=include_reservation)
 
     def provider_successor_plan(self, provider="muse", *, predecessor, reason="timeout"):
         if provider != "muse":

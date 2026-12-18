@@ -388,6 +388,26 @@ The configured Codex, Claude Code and Antigravity routes support this lookup.
 Muse uses separate history. The result uses the normal command envelope.
 Treat its native proposal and output paths as private.
 
+For a Manager-bound submission, ask the owner to return the original
+reservation alongside the unchanged event. Supply the same approval and
+handoff digests used by `run`. For example, with no output selection
+
+```sh
+code-sensei --state-dir STATE provider-operation --provider codex --request REQ --key KEY \
+  --expected-plan-digest PLAN --expected-configuration-digest CONFIG \
+  --handoff-digest SUBJECT --include-reservation --json
+```
+
+`extensions["code-sensei:reservation-v1"]` is the verified State record.
+It binds `operation_key`, `payload_digest`, `run_id`, `configuration_digest`,
+`plan_digest`, `deadline_ms` and `handoff_digest` under its `digest`.
+Compare that digest with `reservation_sha256` on the frozen implementation.
+The Python lookup with `include_reservation=True` returns the same pair
+as `(result, reservation)`. Omitting the option preserves the normal result.
+An unresolved run can have a reservation even when no event is available.
+Keep that hold. A missing, mismatched or unbound reservation returns an
+error without this extension. The record confers no retry or approval authority.
+
 - `proposal_ready` returns the verified original event. Preserve the run ID.
   Continue to manual review and application. Independent acceptance is pending.
 - A missing State or absent key returns `provider_operation_unobserved`

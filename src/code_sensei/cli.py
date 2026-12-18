@@ -42,6 +42,8 @@ def parser():
         parser.add_argument("--expected-configuration-digest", help="Approved configuration SHA-256. Requires both digests.")
     p = command("provider-operation")
     approval_flags(p)
+    p.add_argument("--include-reservation", action="store_true",
+                   help="Include the verified Manager reservation. Requires --json and all three digests.")
     p.add_argument("--provider", required=True)
     p.add_argument("--request", required=True)
     p.add_argument("--key", required=True)
@@ -150,6 +152,8 @@ def main(argv=None):
                 error = CodeSenseiError("invalid_cli", "The command syntax is invalid; use --help.")
                 print(json.dumps(envelope("unknown", error=error), ensure_ascii=False))
             return exc.code
+        if args.command == "provider-operation" and args.include_reservation and not json_output:
+            raise CodeSenseiError("invalid_cli", "Use --json with --include-reservation.")
         if args.command == "manager-handoff-policy":
             from .manager_handoff import reader_policy
             result = reader_policy(require_live=args.require_live)
@@ -210,7 +214,10 @@ def main(argv=None):
                                                     operation_key=args.key, output=args.output,
                                                     expected_plan_digest=args.expected_plan_digest,
                                                     expected_configuration_digest=args.expected_configuration_digest,
-                                                    handoff_digest=args.handoff_digest)
+                                                    handoff_digest=args.handoff_digest,
+                                                    include_reservation=args.include_reservation)
+                if args.include_reservation:
+                    result, reservation = result
             elif cmd in {"run", "supervised-pilot-run"}:
                 result = service.run_provider(getattr(args, "provider", "muse"), bundle=getattr(args, "bundle", None),
                     request=load_json(args.request) if getattr(args, "request", None) else None, output=args.output,
@@ -285,6 +292,8 @@ def main(argv=None):
                 result = {"run_id": args.run_id, "events": result}
             else: raise CodeSenseiError("invalid_command", "Unsupported command.")
         output = envelope(cmd, data=result, operation_key=getattr(args, "key", None))
+        if cmd == "provider-operation" and args.include_reservation:
+            output["extensions"]["code-sensei:reservation-v1"] = reservation
         if cmd == "doctor":
             output["next_actions"] = result.get("next_actions", [])
         if json_output: print(canonical_bytes(output).decode())
