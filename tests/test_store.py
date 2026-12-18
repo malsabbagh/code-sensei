@@ -34,6 +34,20 @@ class StoreFixture(unittest.TestCase):
 
 
 class StoreTests(StoreFixture):
+    def test_lookup_sees_committed_wal_without_acquiring_write_access(self):
+        self.store.db.execute("PRAGMA wal_autocheckpoint=0")
+        self.store.db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        self.store.set_setting("lookup-fixture", {"revision": 1})
+        self.assertGreater((self.state / "state.sqlite3-wal").stat().st_size, 0)
+        with Store(self.state, _lookup_only=True) as reader:
+            self.assertEqual(reader.setting("lookup-fixture"), {"revision": 1})
+            with self.assertRaises(sqlite3.OperationalError) as refused:
+                reader.set_setting("lookup-fixture", {"revision": 2})
+            self.assertEqual(refused.exception.sqlite_errorcode, sqlite3.SQLITE_READONLY)
+            self.assertEqual(self.store.setting("lookup-fixture"), {"revision": 1})
+            self.store.set_setting("lookup-fixture", {"revision": 3})
+            self.assertEqual(reader.setting("lookup-fixture"), {"revision": 3})
+
     def test_new_store_has_explicit_code_sensei_application_marker(self):
         row = self.store.db.execute("SELECT value FROM metadata WHERE key='application'").fetchone()
         self.assertIsNotNone(row)

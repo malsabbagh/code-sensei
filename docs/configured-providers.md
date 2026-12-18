@@ -272,6 +272,37 @@ A completed native stream is validated independently before `proposed.patch` and
 independently accepted, or production qualified. Before manual application, verify
 the actual repository/base again and review and test the proposed change.
 
+### Look up an existing configured operation
+
+If the response to a keyed `run` was lost, use the original private State,
+provider, request and key. Include `--output` only if the submission did,
+with the same absolute selection. The lookup never prepares, reserves or
+starts provider work. A new `run` can submit when no reservation exists.
+
+```sh
+code-sensei --state-dir STATE provider-operation --provider codex --request REQ --key KEY --json
+```
+
+`RunService.provider_operation(provider, request=request, operation_key=key,
+output=output)` checks the same parsed request and output identity. The CLI
+opens the existing database with SQLite read-only mode, including committed
+WAL data. It cannot initialize an empty database or replace missing locks.
+The configured Codex, Claude Code and Antigravity routes support this lookup.
+Muse uses separate history. The result uses the normal command envelope.
+Treat its native proposal and output paths as private.
+
+- `proposal_ready` returns the verified original event. Preserve the run ID.
+  Continue to manual review and application. Independent acceptance is pending.
+- A missing State or absent key returns `provider_operation_unobserved`
+  (exit 4). No run ID can be inferred. An interrupted reservation can
+  instead name its run with `provider_operation_unresolved` (exit 5).
+  Preserve both cases as uncertain. Neither authorizes another submission.
+- A different provider, request or output for that key conflicts (exit 3).
+  Unreadable or conflicting evidence cannot stand in for a proposal.
+  Keep the original State and staged files together for investigation.
+  For example, a changed proposal can return `artifact_file_invalid` with
+  uncertain effects. This says nothing about whether the provider ran.
+
 ### Configured proposal to frozen candidate (offline example)
 
 The [addition checkpoint](../tests/fixtures/code-handoff/frozen.json) is a **proposed
@@ -288,7 +319,7 @@ python -m unittest discover -s tests -p test_frozen_handoff.py -v
 | Boundary | Native evidence | What Manager can infer |
 | --- | --- | --- |
 | Keyed submission | `run --provider codex --request REQ --key KEY --json` returns `data.state: proposal_ready`. Retain the original key, run ID, configuration digest, request (plan) digest and proposal digest. | Await manual inspection, application and developer checks (`awaiting_candidate_freeze`), **not** acceptance. |
-| Missing response | Repeat the identical command in the **original State**. The same key and parsed request, provider and output selection read back the existing reservation. A different payload conflicts. | `provider_operation_unresolved` with uncertain effects is a hold, not a normal freeze wait. Do not change the key, reset State or infer completion. |
+| Missing response | Use [`provider-operation`](#look-up-an-existing-configured-operation) with the original inputs. A different payload conflicts. | `provider_operation_unresolved` with uncertain effects is a hold, not a normal freeze wait. Do not change the key, reset State or infer completion. |
 | Inspected application | After committing the exact change and passing developer checks, obtain the complete `sensei.candidate/1.0` from `qa-sensei candidate`. Run `candidate-receipt --repository REPO --candidate FILE --run-id ORIGINAL_RUN --json`. | `candidate_observed` with `independently_accepted: false` identifies the subject for independent inspection only. |
 | Independent decisions | The proposed route has one Manager-owned Review obligation. | Failed, partial or missing Review cannot pass Code. A verified import and native Code gate would still require independent QA, continuity and current-source checks. Hosted approval is separate. |
 

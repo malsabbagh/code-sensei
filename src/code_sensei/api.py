@@ -4,6 +4,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 import shutil
+import sqlite3
 
 from .errors import CodeSenseiError
 from .paths import default_state_dir
@@ -19,8 +20,21 @@ class RunService:
     not authenticate a human from a name or claim. Injected synthetic transports
     are operator configuration, never portable task permissions.
     """
-    def __init__(self, state_dir=None):
-        self._store = Store(state_dir or default_state_dir())
+    def __init__(self, state_dir=None, *, _lookup_only=False):
+        try:
+            self._store = Store(state_dir or default_state_dir(), _lookup_only=_lookup_only)
+        except CodeSenseiError as exc:
+            if not _lookup_only:
+                raise
+            if exc.code == "store_missing":
+                raise CodeSenseiError("provider_operation_unobserved", "Select the original configured State.",
+                                      exit_code=4, effect_outcome="uncertain") from exc
+            raise CodeSenseiError(exc.code, exc.message, exit_code=exc.exit_code, effect_outcome="uncertain") from exc
+        except (OSError, sqlite3.Error) as exc:
+            if not _lookup_only:
+                raise
+            raise CodeSenseiError("provider_operation_unresolved", "The original State could not be read.",
+                                  exit_code=5, effect_outcome="uncertain") from exc
         self._workflow = Workflow(self._store)
 
     def close(self):
@@ -83,6 +97,11 @@ class RunService:
             raise CodeSenseiError("provider_keyed_run_unsupported", "Muse retains its separate one-use run history.", exit_code=3)
         from .muse_experimental import run
         return run(self._store, bundle=bundle, request=request, output=output)
+
+    def provider_operation(self, provider, *, request, operation_key, output=None):
+        """Recover an existing configured operation without submission authority."""
+        from .local_provider_runtime import read_operation
+        return read_operation(self._store, provider, request=request, output=output, key=operation_key)
 
     def provider_successor_plan(self, provider="muse", *, predecessor, reason="timeout"):
         if provider != "muse":

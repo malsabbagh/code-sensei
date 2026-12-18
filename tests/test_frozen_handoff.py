@@ -1,8 +1,10 @@
 """An offline configured proposal meets Manager's addition example at the public CLI."""
+from contextlib import closing
 import hashlib
 import os
 from pathlib import Path
 import shlex
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -111,6 +113,95 @@ class FrozenHandoffTests(unittest.TestCase):
         return self.cli("candidate-receipt", "--repository", self.repo, "--candidate", self.save("candidate", candidate),
                         "--run-id", run["run_id"], expected=expected)
 
+    def lookup(self, *args, expected=0):
+        return self.cli("provider-operation", *(args or self.run_args[1:]), expected=expected)
+
+    def evidence(self):
+        state = self.root / "state"
+        with closing(sqlite3.connect((state / "state.sqlite3").as_uri() + "?mode=ro", uri=True)) as db:
+            rows = tuple(db.iterdump())
+        blobs = {p.name: sha(p.read_bytes()) for p in (state / "blobs").iterdir()}
+        return rows, blobs
+
+    def test_missing_state_is_not_created_by_lookup(self):
+        state = self.root / "state"
+        state.rename(self.root / "original")
+        result = self.lookup(expected=4)
+        self.assertEqual(result["errors"][0]["code"], "provider_operation_unobserved")
+        self.assertFalse(state.exists())
+        self.assertFalse(self.calls.exists())
+
+    def test_lookup_must_not_initialize_an_empty_database(self):
+        state = self.root / "state"
+        state.rename(self.root / "original")
+        state.mkdir(mode=0o700)
+        database = state / "state.sqlite3"
+        database.touch(mode=0o600)
+        result = self.lookup(expected=4)
+        self.assertEqual(database.read_bytes(), b"")
+        self.assertEqual(list(state.iterdir()), [database])
+        self.assertEqual(result["errors"][0]["code"], "provider_operation_unobserved")
+        self.assertEqual(result["errors"][0]["effect_outcome"], "uncertain")
+        self.assertFalse(self.calls.exists())
+
+    def test_lookup_never_repairs_missing_store_locks(self):
+        for name in ("initialize.lock", "maintenance.lock"):
+            lock = self.root / "state" / name
+            backup = self.root / name
+            with self.subTest(name=name):
+                lock.rename(backup)
+                try:
+                    result = self.lookup(expected=5)
+                    self.assertEqual(result["errors"][0]["code"], "provider_operation_unresolved")
+                    self.assertFalse(lock.exists())
+                finally:
+                    backup.rename(lock)
+        self.assertFalse(self.calls.exists())
+
+    def test_unobserved_key_cannot_allocate_or_authorize_a_retry(self):
+        before = self.evidence()
+        for _ in range(2):
+            missing = self.lookup(expected=4)
+            self.assertEqual(missing["command"], "provider-operation")
+            self.assertIsNone(missing["run_id"])
+            self.assertEqual(missing["operation_key"], "proposal-1")
+            error, = missing["errors"]
+            self.assertEqual(error["code"], "provider_operation_unobserved")
+            self.assertEqual(error["effect_outcome"], "uncertain")
+            self.assertIs(error["retryable"], False)
+        self.assertEqual(self.evidence(), before)
+        self.assertFalse(self.calls.exists())
+        self.assertEqual(self.target.read_text(), BEFORE)
+        # Only the separately chosen original submission can create this key.
+        proposal = self.cli(*self.run_args)["data"]
+        self.assertEqual(proposal["state"], "proposal_ready")
+        self.assertEqual(self.lookup()["data"], proposal)
+        self.assertEqual(len(self.calls.read_text().splitlines()), 1)
+
+    def test_lookup_matches_the_original_inputs_and_reopens_the_proposal(self):
+        outcome = self.cli(*self.run_args)["data"]
+        before = self.evidence()
+        other = self.save("changed", self.request | {"task": "Another request."})
+        output = self.root / "new-output"
+        for provider, req, extra in (("codex", other, []), ("codex", self.req, ["--output", output]),
+                                     ("antigravity", self.req, [])):
+            with self.subTest(provider=provider, request=req.name, output=bool(extra)):
+                result = self.lookup("--provider", provider, "--request", req, "--key", "proposal-1",
+                                     *extra, expected=3)
+                self.assertEqual(result["errors"][0]["code"], "operation_key_conflict")
+                self.assertFalse(output.exists())
+        self.assertEqual(self.lookup()["data"], outcome)
+        proposal = Path(outcome["proposal_path"])
+        proposal.chmod(0o600)
+        proposal.write_bytes(b"changed")
+        proposal.chmod(0o400)
+        rejected = self.lookup(expected=5)
+        self.assertEqual(rejected["errors"][0]["effect_outcome"], "uncertain")
+        self.assertEqual(rejected["errors"][0]["code"], "artifact_file_invalid")
+        self.assertFalse(rejected["ok"])
+        self.assertEqual(self.evidence(), before)
+        self.assertEqual(len(self.calls.read_text().splitlines()), 1)
+
     def test_interrupted_reservation_is_not_a_proposal_wait(self):
         # Terminate the child at the reserved-run boundary, before registration.
         crash = ("import os; from code_sensei import cli, local_provider_runtime as owner; "
@@ -118,7 +209,7 @@ class FrozenHandoffTests(unittest.TestCase):
         process = subprocess.run([sys.executable, "-c", crash, "--state-dir", self.root / "state",
                                   *self.run_args, "--json"], env=self.env, capture_output=True, timeout=20)
         self.assertEqual(process.returncode, 73, process.stderr)
-        held = self.cli(*self.run_args, expected=5)["data"]
+        held = self.lookup(expected=5)["data"]
         self.assertEqual(held["state"], "blocked")
         self.assertEqual(held["native_state"], "unknown")
         self.assertIs(held["automatic_retry_allowed"], False)
@@ -132,7 +223,12 @@ class FrozenHandoffTests(unittest.TestCase):
         self.assertFalse(self.calls.exists())
         self.cli(*self.run_args, lose=True)
         self.assertEqual(self.calls.read_text().splitlines(), [plan["digest"]])
+        before = self.evidence()
+        observed_key = self.lookup()
+        self.assertEqual(self.lookup(), observed_key)
+        self.assertEqual(self.evidence(), before)
         command = self.cli(*self.run_args)
+        self.assertEqual(observed_key, command | {"command": "provider-operation"})
         self.assertEqual(command["operation_key"], sample["command_id"])
         run = command["data"]
         self.assertEqual(run["state"], "proposal_ready")

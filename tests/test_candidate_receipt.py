@@ -210,11 +210,33 @@ class CandidateReceiptTests(unittest.TestCase):
         with patch.object(owner, "run") as called:
             recovered = self.service.run_provider("antigravity", request=self.base.request(), operation_key="inventory-fix")
             self.assertEqual(recovered, self.native_run)
+            self.assertEqual(self.service.provider_operation("antigravity", request=self.base.request(),
+                                                             operation_key="inventory-fix"), recovered)
             with self.assertRaises(CodeSenseiError) as conflict:
                 self.service.run_provider("antigravity", request=self.base.request(task="Different request."),
                                           operation_key="inventory-fix")
             self.assertEqual(conflict.exception.code, "operation_key_conflict")
         called.assert_not_called()
+        self.assertEqual(self.base.claims(), 1)
+
+    def test_lookup_refuses_resealed_conflicts_without_submitting_or_recording(self):
+        store = self.service._store
+        name = "configured-provider-operation:inventory-fix"
+        original = store.setting(name)
+        for delta in ({"operation_key": "different"}, {"deadline_ms": True}, {"run_id": "other"},
+                      {"configuration_digest": "a" * 64}, {"plan_digest": "b" * 64}, {"extra": 0}):
+            with self.subTest(field=next(iter(delta))):
+                row = original | delta
+                row["digest"] = digest(row)
+                store.set_setting(name, row)
+                with (patch.object(owner, "run", side_effect=AssertionError("new provider work")),
+                      patch.object(store, "put_blob", side_effect=AssertionError("new evidence")),
+                      self.assertRaises(CodeSenseiError) as conflict):
+                    self.service.provider_operation("antigravity", request=self.base.request(),
+                                                    operation_key="inventory-fix")
+                self.assertEqual(conflict.exception.code, "provider_history_conflict")
+                self.assertEqual(conflict.exception.effect_outcome, "uncertain")
+                self.assertEqual(store.setting(name), row)
         self.assertEqual(self.base.claims(), 1)
 
     def test_key_reserved_before_registration_remains_held(self):
