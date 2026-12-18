@@ -178,6 +178,42 @@ class FrozenHandoffTests(unittest.TestCase):
         self.assertEqual(self.lookup()["data"], proposal)
         self.assertEqual(len(self.calls.read_text().splitlines()), 1)
 
+    def test_pinned_key_checks_both_approvals_before_reservation_and_on_replay(self):
+        plan = self.cli("prepare-provider-task", "codex", "--request", self.req)["data"]
+        config = self.profile["configuration_digest"]
+        pins = ["--expected-plan-digest", plan["digest"], "--expected-configuration-digest", config]
+        wrong = [pins[:1] + ["0" * 64] + pins[2:], pins[:-1] + ["1" * 64]]
+        before = self.evidence()
+        for args in (pins[:2], pins[2:], pins[:-1] + ["not-a-digest"], *wrong):
+            with self.subTest(flags=args):
+                refused = self.cli(*self.run_args, *args, expected=3)["errors"][0]
+                self.assertEqual(refused["code"], "provider_approval_mismatch")
+                self.assertEqual(refused["effect_outcome"], "not_sent")
+                self.assertFalse(self.calls.exists())
+                self.assertEqual(self.evidence(), before)
+        # An unkeyed request cannot ignore a supplied approval.
+        refused = self.cli(*self.run_args[:-2], *pins, expected=3)["errors"][0]
+        self.assertEqual(refused["code"], "provider_approval_mismatch")
+        self.assertEqual(self.evidence(), before)
+        self.assertFalse(self.calls.exists())
+
+        original = self.cli(*self.run_args, *pins)["data"]
+        self.assertEqual(original["state"], "proposal_ready")
+        self.assertEqual(original["configuration_digest"], config)
+        self.assertEqual(original["request_digest"], plan["digest"])
+        for command in ("run", "provider-operation"):
+            with self.subTest(command=command):
+                self.assertEqual(self.cli(command, *self.run_args[1:], *pins)["data"], original)
+                # Omitting the new flags keeps the original native readback behavior.
+                self.assertEqual(self.cli(command, *self.run_args[1:])["data"], original)
+                recorded = self.evidence()
+                for flags in wrong:
+                    refusal = self.cli(command, *self.run_args[1:], *flags, expected=4)["errors"][0]
+                    self.assertEqual(refusal["code"], "provider_approval_mismatch")
+                    self.assertEqual(refusal["effect_outcome"], "uncertain")
+                    self.assertEqual(self.evidence(), recorded)
+        self.assertEqual(self.calls.read_text().splitlines(), [plan["digest"]])
+
     def test_lookup_matches_the_original_inputs_and_reopens_the_proposal(self):
         outcome = self.cli(*self.run_args)["data"]
         before = self.evidence()

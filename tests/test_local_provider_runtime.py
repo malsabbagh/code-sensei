@@ -326,6 +326,38 @@ class ProviderOwnerTests(unittest.TestCase):
         self.assertNotEqual(second["native_root_binding"]["digest"], old_binding["digest"])
         self.assertEqual(self.claims(), 2)
 
+    def test_approved_key_preserves_an_interrupted_reservation_across_route_drift(self):
+        request = self.request()
+        route = self.configure()
+        plan = self.service.prepare_provider_task("codex", request=request)
+        pins = {"expected_plan_digest": plan["digest"],
+                "expected_configuration_digest": route["configuration_digest"]}
+        args = dict(request=request, operation_key="approved", **pins)
+        # The plan can change between the initial reservation and the owner's
+        # fresh preparation. Leave the original operation visible without retry.
+        changed = plan | {"digest": "a" * 64}
+        with (patch.object(owner, "prepare", side_effect=[plan, changed]),
+              patch.object(owner, "_process") as process, self.assertRaises(CodeSenseiError) as exc):
+            self.service.run_provider("codex", **args)
+        self.assertEqual(exc.exception.code, "provider_operation_mismatch")
+        process.assert_not_called()
+        self.assertEqual(self.claims(), 0)
+        original = self.service._store.setting("configured-provider-operation:approved")
+        self.assertEqual(original["configuration_digest"], pins["expected_configuration_digest"])
+        self.assertEqual(original["plan_digest"], pins["expected_plan_digest"])
+        with patch.object(owner, "run") as run:
+            held = self.service.provider_operation("codex", **args)
+            self.assertEqual(held["run_id"], original["run_id"])
+            self.assertEqual(held["native_state"], "unknown")
+            self.assertFalse(held["automatic_retry_allowed"])
+            self.assertEqual(self.service.run_provider("codex", **args), held)
+            with self.assertRaises(CodeSenseiError) as uncertain:
+                self.service.run_provider("codex", **(args | {"expected_plan_digest": changed["digest"]}))
+            self.assertEqual(uncertain.exception.effect_outcome, "uncertain")
+        run.assert_not_called()
+        self.assertEqual(self.service._store.setting("configured-provider-operation:approved"), original)
+        self.assertEqual(self.claims(), 0)
+
     def test_root_version_and_selection_changes_cannot_reset_consumed_claim(self):
         self.configure()
         with patch.object(owner, "_process", side_effect=self.process):
