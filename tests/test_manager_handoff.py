@@ -20,6 +20,14 @@ sha = fixture.sha
 POLICY = "2020dafacc81c79e02f134fc66d5b0f2c64a5e9c53cff1e5e66d364d3d7b3e9f"
 
 
+def managed_proposal():
+    return {"schema": "sensei.manager.proposal-owner/1.0", "destination": "trusted_local_synthetic",
+            "command_id": "propose-addition", "handoff_operation_id": "proposal",
+            "identity_sha256": "c" * 64, "launcher_sha256": "d" * 64,
+            "installation": {"version": "0.1.0a1", "wheel_sha256": "e" * 64, "payload_sha256": "f" * 64},
+            "reader_policy_sha256": "a" * 64, "max_controller_submissions": 1}
+
+
 def packet(candidate, raw, run_id, admission, state):
     """Synthetic peer boundary only. No supplied packet is a public API."""
     checks = [{"criterion": "sum", "path": "arithmetic.py", "sha256": sha(fixture.AFTER.encode())}]
@@ -136,7 +144,8 @@ class ManagerTransfer(unittest.TestCase):
               patch("code_sensei.integrations.reviewsensei.run_bounded", side_effect=AssertionError("new review")),
               patch("code_sensei.local_provider_runtime.run", side_effect=AssertionError("new proposal"))):
             for changed in ({"command_id": "other"}, {"configuration_digest": "0" * 64},
-                            {"request_digest": "1" * 64}, {"expectations": []}):
+                            {"request_digest": "1" * 64}, {"expectations": []},
+                            {"proposal_owner": managed_proposal()}, {"proposal_owner": None}):
                 invalid = deepcopy(p)
                 invalid["settings"]["admission"].update(changed)
                 invalid["binding"]["admission_sha256"] = digest(invalid["settings"]["admission"])
@@ -186,12 +195,20 @@ class ManagerTransfer(unittest.TestCase):
         self.assertEqual(f.calls.read_text().splitlines(), [run["request_digest"]])
 
     def test_bound_operation_checks_the_manager_subject_before_freeze(self):
+        self.check_bound_operation(managed=False)
+
+    def test_managed_proposal_uses_the_same_binding_for_freeze_and_settlement(self):
+        self.check_bound_operation(managed=True)
+
+    def check_bound_operation(self, *, managed):
         f = fixture.FrozenHandoffTests()
         self.addCleanup(f.doCleanups)
         f.setUp()
         config = f.profile["configuration_digest"]
         plan = f.cli("prepare-provider-task", "codex", "--request", f.req)["data"]["digest"]
         approval = {"command_id": "proposal-1", "request_digest": plan, "configuration_digest": config}
+        if managed:
+            approval["proposal_owner"] = managed_proposal()
         # This is the exact approved subset available before Code has a run ID
         # or a candidate. No post-application observation enters the key.
         pin = approval | {"expectations": [{"criterion": "sum", "path": "arithmetic.py",
@@ -221,6 +238,16 @@ class ManagerTransfer(unittest.TestCase):
                 manager.return_value = changed
                 with self.subTest(field=field), self.assertRaises(CodeSenseiError):
                     service.manager_handoff("freeze", **opts)
+            if managed:
+                # A change to the owner also changes the approved admission.
+                # Updating the peer digest cannot rebind Code's reservation.
+                changed = deepcopy(p)
+                changed["settings"]["admission"]["proposal_owner"]["command_id"] = "different"
+                changed["binding"]["admission_sha256"] = digest(changed["settings"]["admission"])
+                manager.return_value = changed
+                with self.assertRaises(CodeSenseiError) as conflict:
+                    service.manager_handoff("freeze", **opts)
+                self.assertEqual(conflict.exception.code, "manager_handoff_mismatch")
             manager.return_value = p
             frozen = service.manager_handoff("freeze", **opts)
             self.assertFalse(frozen["independently_accepted"])

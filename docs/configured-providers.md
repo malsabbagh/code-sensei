@@ -332,6 +332,13 @@ digests separate. For a bound reservation the configured owner seals
 importer recomputes the subject from the installed Manager exchange before
 accepting the binding. The digest grants no authorization or acceptance.
 
+If the approved admission contains `proposal_owner`, Code requires the
+original reservation to carry this digest at freeze and settlement. The
+installed Manager reader verifies the owner record. Code checks its own
+reservation against the complete subject, including the admission digest.
+A previously unbound operator key cannot acquire a Manager owner later.
+Do not resubmit or change the key when the binding is missing.
+
 Existing reservations without this field keep their original read and
 replay behavior. Older clients can refuse the extended reservation shape.
 Keep the initiating version available. Do not edit State or manufacture

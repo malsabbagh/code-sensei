@@ -125,7 +125,11 @@ def _verify_owner(store, run_id, packet):
     reserved = store.setting("configured-provider-operation:" + key)
     fields = {"operation_key", "payload_digest", "run_id", "configuration_digest",
               "plan_digest", "deadline_ms", "digest"}
+    # The installed Manager reader authenticates the owner record. Code
+    # independently requires its own original reservation for that subject.
+    # An unbound operator key cannot acquire managed ownership at freeze.
     _check(type(reserved) is dict and set(reserved) in (fields, fields | {"handoff_digest"})
+           and ("proposal_owner" not in pin or "handoff_digest" in reserved)
            and ("handoff_digest" not in reserved or reserved["handoff_digest"] == _subject_digest(binding))
            and type(reserved["deadline_ms"]) is int and reserved["deadline_ms"] > 0
            and re.fullmatch(r"[0-9a-f]{64}", reserved["payload_digest"])
