@@ -553,11 +553,22 @@ def _check_approval(expected, plan_digest, configuration_digest, *, reserved):
               uncertain=reserved)
 
 
-def _reserved_result(store, reservation, key, payload, provider, *, retain, expected):
+def _check_handoff(handoff, expected, reservation):
+    from .local_provider_controls import _sha
+    if handoff is None and (reservation is None or "handoff_digest" not in reservation):
+        return
+    if (not _sha(handoff) or not all(_sha(item) for item in expected)
+            or reservation is not None and reservation.get("handoff_digest") != handoff):
+        _fail("provider_handoff_mismatch", "Use the original handoff and both approval digests.",
+              uncertain=reservation is not None)
+
+
+def _reserved_result(store, reservation, key, payload, provider, *, retain, expected, handoff_digest):
     from .local_provider_controls import _sha
     fields = {"operation_key", "payload_digest", "run_id", "configuration_digest",
               "plan_digest", "deadline_ms", "digest"}
-    if (type(reservation) is not dict or set(reservation) != fields
+    if (type(reservation) is not dict or set(reservation) not in (fields, fields | {"handoff_digest"})
+            or "handoff_digest" in reservation and not _sha(reservation["handoff_digest"])
             or reservation["operation_key"] != key or reservation["digest"] != digest(reservation)
             or type(reservation["deadline_ms"]) is not int or reservation["deadline_ms"] <= 0
             or not all(_sha(reservation[k]) for k in ("payload_digest", "plan_digest", "configuration_digest"))
@@ -565,6 +576,7 @@ def _reserved_result(store, reservation, key, payload, provider, *, retain, expe
         _fail("provider_history_conflict", "The reserved operation record changed.", uncertain=True)
     if reservation["payload_digest"] != payload:
         _fail("operation_key_conflict", "This operation key already belongs to different inputs.")
+    _check_handoff(handoff_digest, expected, reservation)
     _check_approval(expected, reservation["plan_digest"], reservation["configuration_digest"], reserved=True)
     result = inspect(store, reservation["run_id"])
     if result is not None:
@@ -585,7 +597,7 @@ def _reserved_result(store, reservation, key, payload, provider, *, retain, expe
 
 
 def read_operation(store, provider, *, request, output, key,
-                   expected_plan_digest=None, expected_configuration_digest=None):
+                   expected_plan_digest=None, expected_configuration_digest=None, handoff_digest=None):
     """Look up a configured key. Never reserve, prepare or start an operation."""
     if type(provider) is not str or provider not in PROVIDERS:
         _fail("provider_unavailable", "Select an implemented configured provider.")
@@ -596,7 +608,8 @@ def read_operation(store, provider, *, request, output, key,
             _fail("provider_operation_unobserved", "No matching reservation. Confirm the original State and key.",
                   uncertain=True)
         return _reserved_result(store, previous, key, payload, provider, retain=False,
-                                expected=(expected_plan_digest, expected_configuration_digest))
+                                expected=(expected_plan_digest, expected_configuration_digest),
+                                handoff_digest=handoff_digest)
     except CodeSenseiError as exc:
         if exc.code == "operation_key_conflict" or exc.effect_outcome == "uncertain":
             raise
@@ -609,26 +622,31 @@ def read_operation(store, provider, *, request, output, key,
 
 
 def run_once(store, provider, *, request, output, key,
-             expected_plan_digest=None, expected_configuration_digest=None):
+             expected_plan_digest=None, expected_configuration_digest=None, handoff_digest=None):
     """Reserve an ordinary implementation handle before the first external effect."""
     expected = (expected_plan_digest, expected_configuration_digest)
     name, payload = _operation_identity(provider, request, output, key)
     previous = store.setting(name)
     if previous is not None:
-        return _reserved_result(store, previous, key, payload, provider, retain=True, expected=expected)
+        return _reserved_result(store, previous, key, payload, provider, retain=True,
+                                expected=expected, handoff_digest=handoff_digest)
     config = _configuration(store, provider)
     plan = prepare(store, provider, request=request)
     with store.transaction() as db:
         previous = store.setting(name)
         if previous is None:
+            _check_handoff(handoff_digest, expected, None)
             _check_approval(expected, plan["digest"], config["digest"], reserved=False)
             reservation = {"operation_key": key, "payload_digest": payload, "run_id": identifier(),
                            "configuration_digest": config["digest"], "plan_digest": plan["digest"],
                            "deadline_ms": int(time.time() * 1000) + 1000 * config["limits"]["attempt_seconds"]}
+            if handoff_digest is not None:
+                reservation["handoff_digest"] = handoff_digest
             reservation["digest"] = digest(reservation)
             db.execute("INSERT INTO settings VALUES (?,?)", (name, canonical_bytes(reservation).decode()))
     if previous is not None:
-        return _reserved_result(store, previous, key, payload, provider, retain=True, expected=expected)
+        return _reserved_result(store, previous, key, payload, provider, retain=True,
+                                expected=expected, handoff_digest=handoff_digest)
 
     def admit(current, current_plan):
         if (current["digest"] != config["digest"] or _configuration(store, provider)["digest"] != config["digest"]
