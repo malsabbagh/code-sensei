@@ -150,8 +150,10 @@ class ManagerTransfer(unittest.TestCase):
                 invalid["settings"]["admission"].update(changed)
                 invalid["binding"]["admission_sha256"] = digest(invalid["settings"]["admission"])
                 manager.return_value = invalid
-                with self.subTest(changed=changed), self.assertRaises(CodeSenseiError):
-                    service.manager_handoff("freeze", **opts)
+                with self.subTest(changed=changed):
+                    with self.assertRaises(CodeSenseiError) as refusal:
+                        service.manager_handoff("freeze", **opts)
+                    self.assertEqual(refusal.exception.code, "manager_handoff_mismatch")
             with self.assertRaises(CodeSenseiError):
                 service.manager_handoff("read", run_id=run_id)
             manager.return_value = p
@@ -200,7 +202,25 @@ class ManagerTransfer(unittest.TestCase):
     def test_managed_proposal_uses_the_same_binding_for_freeze_and_settlement(self):
         self.check_bound_operation(managed=True)
 
-    def check_bound_operation(self, *, managed):
+    def test_managed_declaration_must_match_the_supported_operation(self):
+        valid = managed_proposal()
+        importer._check_proposal_owner(valid, "proposal")
+        for edit in ({"schema": "other"}, {"destination": "other"}, {"future": True},
+                     {"handoff_operation_id": "another"}, {"command_id": "proposal"}, {"command_id": ""},
+                     {"command_id": "Receipt.other"}, {"identity_sha256": None}, {"launcher_sha256": "abc"},
+                     {"reader_policy_sha256": 1}, {"max_controller_submissions": True},
+                     {"installation": valid["installation"] | {"version": "other"}},
+                     {"installation": valid["installation"] | {"wheel_sha256": "g" * 64}},
+                     {"installation": {}}, {"installation": None}):
+            with self.subTest(edit=edit):
+                with self.assertRaises(CodeSenseiError) as invalid:
+                    importer._check_proposal_owner(valid | edit, "proposal")
+                self.assertEqual(invalid.exception.code, "manager_handoff_mismatch")
+
+    def test_binding_a_null_owner_before_dispatch_cannot_authorize_a_managed_freeze(self):
+        self.check_bound_operation(managed=True, invalid_owner=True)
+
+    def check_bound_operation(self, *, managed, invalid_owner=False):
         f = fixture.FrozenHandoffTests()
         self.addCleanup(f.doCleanups)
         f.setUp()
@@ -208,7 +228,7 @@ class ManagerTransfer(unittest.TestCase):
         plan = f.cli("prepare-provider-task", "codex", "--request", f.req)["data"]["digest"]
         approval = {"command_id": "proposal-1", "request_digest": plan, "configuration_digest": config}
         if managed:
-            approval["proposal_owner"] = managed_proposal()
+            approval["proposal_owner"] = None if invalid_owner else managed_proposal()
         # This is the exact approved subset available before Code has a run ID
         # or a candidate. No post-application observation enters the key.
         pin = approval | {"expectations": [{"criterion": "sum", "path": "arithmetic.py",
@@ -231,6 +251,16 @@ class ManagerTransfer(unittest.TestCase):
         p["launcher_sha256"] = self.launcher
         opts = {"run_id": run["run_id"], "journal": "operator.db", "operation_id": "proposal"}
         with RunService(state) as service, patch.object(importer, "_manager", return_value=p) as manager:
+            if invalid_owner:
+                # Even a correctly sealed reservation cannot turn a null
+                # declaration into a supported owner or a legacy operator.
+                with self.assertRaises(CodeSenseiError) as refusal:
+                    service.manager_handoff("freeze", **opts)
+                self.assertEqual(refusal.exception.code, "manager_handoff_mismatch")
+                with self.assertRaises(CodeSenseiError):
+                    service.manager_handoff("read", run_id=run["run_id"])
+                self.assertEqual(f.calls.read_text().splitlines(), [plan])
+                return
             for field in ("workflow_id", "operation_id", "behavior_digest", "approval_sha256",
                           "journal_sha256", "baseline_sha256"):
                 changed = deepcopy(p)
@@ -238,16 +268,23 @@ class ManagerTransfer(unittest.TestCase):
                 manager.return_value = changed
                 with self.subTest(field=field), self.assertRaises(CodeSenseiError):
                     service.manager_handoff("freeze", **opts)
-            if managed:
-                # A change to the owner also changes the approved admission.
-                # Updating the peer digest cannot rebind Code's reservation.
+            owner = managed_proposal()
+            variants = [owner] if not managed else [
+                owner | {"command_id": "different"},
+                owner | {"identity_sha256": "0" * 64},
+                owner | {"installation": owner["installation"] | {"version": "changed"}},
+            ]
+            for variant in variants:
+                # Both operator and managed reservations here carry a digest.
+                # Rehashing a new owner on the peer cannot change that digest.
                 changed = deepcopy(p)
-                changed["settings"]["admission"]["proposal_owner"]["command_id"] = "different"
+                changed["settings"]["admission"]["proposal_owner"] = variant
                 changed["binding"]["admission_sha256"] = digest(changed["settings"]["admission"])
                 manager.return_value = changed
-                with self.assertRaises(CodeSenseiError) as conflict:
-                    service.manager_handoff("freeze", **opts)
-                self.assertEqual(conflict.exception.code, "manager_handoff_mismatch")
+                with self.subTest(managed=managed, owner=variant):
+                    with self.assertRaises(CodeSenseiError) as conflict:
+                        service.manager_handoff("freeze", **opts)
+                    self.assertEqual(conflict.exception.code, "manager_handoff_mismatch")
             manager.return_value = p
             frozen = service.manager_handoff("freeze", **opts)
             self.assertFalse(frozen["independently_accepted"])

@@ -332,15 +332,23 @@ digests separate. For a bound reservation the configured owner seals
 importer recomputes the subject from the installed Manager exchange before
 accepting the binding. The digest grants no authorization or acceptance.
 
-If the approved admission contains `proposal_owner`, Code requires the
-original reservation to carry this digest at freeze and settlement. The
-installed Manager reader verifies the owner record. Code checks its own
-reservation against the complete subject, including the admission digest.
-A previously unbound operator key cannot acquire a Manager owner later.
-Do not resubmit or change the key when the binding is missing.
+Omit `proposal_owner` for the legacy operator path. Only absence selects
+that path. Any presence requires a `sensei.manager.proposal-owner/1.0`
+object, including a distinct command ID, the same handoff ID, the
+`trusted_local_synthetic` destination, one allowed submission and the
+installation, launcher, policy and identity digests. Null, partial and
+unknown declarations fail with `manager_handoff_mismatch`.
 
-Existing reservations without this field keep their original read and
-replay behavior. Older clients can refuse the extended reservation shape.
+At freeze and settlement Code checks the declaration and requires its
+original reservation to contain the exact `handoff_digest` for this
+subject. The installed Manager reader authenticates the owner and its
+installation. The original subject seals `admission_sha256`, including
+the complete owner record. Neither an unbound key nor a bound operator
+key for an admission without an owner can acquire one later. Preserve
+the original key and evidence on mismatch. Do not resubmit.
+
+Existing reservations without `handoff_digest` keep their original
+operator read and replay behavior. Older clients can refuse the extended reservation shape.
 Keep the initiating version available. Do not edit State or manufacture
 a replacement key to recover a pending operation.
 

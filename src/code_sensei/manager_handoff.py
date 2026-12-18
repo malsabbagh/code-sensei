@@ -111,6 +111,27 @@ def _subject_digest(binding):
     return digest({"schema": "sensei.manager.proposal/1.0", "task_revision": 1, **subject})
 
 
+def _check_proposal_owner(owner, operation_id):
+    """Check the v1 declaration. Manager authenticates its installed identities."""
+    fields = {"schema", "destination", "command_id", "handoff_operation_id", "identity_sha256",
+              "launcher_sha256", "installation", "reader_policy_sha256", "max_controller_submissions"}
+    _check(type(owner) is dict and set(owner) == fields
+           and owner["schema"] == "sensei.manager.proposal-owner/1.0"
+           and owner["destination"] == "trusted_local_synthetic"
+           and owner["handoff_operation_id"] == operation_id and owner["command_id"] != operation_id
+           and type(owner["max_controller_submissions"]) is int
+           and owner["max_controller_submissions"] == _SUBMISSIONS)
+    for handle in (owner["command_id"], operation_id):
+        _check(type(handle) is str and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", handle)
+               and not handle.lower().startswith(("capture.", "receipt.")))
+    install = owner["installation"]
+    _check(type(install) is dict and set(install) == {"version", "wheel_sha256", "payload_sha256"}
+           and install["version"] == __version__)
+    for value in (owner["identity_sha256"], owner["launcher_sha256"], owner["reader_policy_sha256"],
+                  install["wheel_sha256"], install["payload_sha256"]):
+        _check(type(value) is str and re.fullmatch(r"[0-9a-f]{64}", value))
+
+
 def _verify_owner(store, run_id, packet):
     settings, binding = packet["settings"], packet["binding"]
     pin, c = settings["admission"], settings["candidate"]
@@ -125,12 +146,13 @@ def _verify_owner(store, run_id, packet):
     reserved = store.setting("configured-provider-operation:" + key)
     fields = {"operation_key", "payload_digest", "run_id", "configuration_digest",
               "plan_digest", "deadline_ms", "digest"}
-    # The installed Manager reader authenticates the owner record. Code
-    # independently requires its own original reservation for that subject.
-    # An unbound operator key cannot acquire managed ownership at freeze.
-    _check(type(reserved) is dict and set(reserved) in (fields, fields | {"handoff_digest"})
-           and ("proposal_owner" not in pin or "handoff_digest" in reserved)
-           and ("handoff_digest" not in reserved or reserved["handoff_digest"] == _subject_digest(binding))
+    _check(type(reserved) is dict and set(reserved) in (fields, fields | {"handoff_digest"}))
+    if "proposal_owner" in pin:
+        _check_proposal_owner(pin["proposal_owner"], binding["operation_id"])
+        _check("handoff_digest" in reserved)
+    # The original subject seals the full admission, including owner presence
+    # and value. An operator digest for a different admission cannot match.
+    _check(("handoff_digest" not in reserved or reserved["handoff_digest"] == _subject_digest(binding))
            and type(reserved["deadline_ms"]) is int and reserved["deadline_ms"] > 0
            and re.fullmatch(r"[0-9a-f]{64}", reserved["payload_digest"])
            and reserved["digest"] == digest(reserved) and reserved["operation_key"] == key
