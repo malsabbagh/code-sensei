@@ -272,6 +272,34 @@ A completed native stream is validated independently before `proposed.patch` and
 independently accepted, or production qualified. Before manual application, verify
 the actual repository/base again and review and test the proposed change.
 
+### Require a prepared task and configuration
+
+A keyed configured run can require both previously approved SHA-256
+digests. Use the prepared task's `data.digest` from `prepare-provider-task`
+and the profile's `data.configuration_digest` from `configure-provider`.
+Keep the exact original request, output selection and key.
+
+```sh
+code-sensei run --provider codex --request "$request" --key "$key" \
+  --expected-plan-digest "$plan_digest" \
+  --expected-configuration-digest "$profile_digest" --json
+```
+
+This is an optional precondition for the existing configured owner. The
+pair grants no authority by itself. Supplying only one value, a malformed
+digest or a mismatch on a fresh key refuses before reservation. The owner
+rechecks configuration and plan at its normal admission boundaries. Drift
+after reservation preserves the original record. Inspect it with
+`provider-operation`, the original request, key and approved pair. A
+different or incomplete pair refuses that read without changing the
+reservation. The reported `uncertain` applies to the earlier operation.
+A failed lookup alone cannot establish that no work was sent.
+
+The preconditions are separate from the key's request identity. Without
+the flags, an existing key still refers to its original run. Keep normal
+approval, accounting, manual patch inspection and candidate checks in place.
+Muse and unkeyed calls cannot use these flags.
+
 ### Look up an existing configured operation
 
 If the response to a keyed `run` was lost, use the original private State,

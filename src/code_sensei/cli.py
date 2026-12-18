@@ -34,12 +34,17 @@ def parser():
     p.add_argument("--reason", choices=("timeout","capture","interrupted","interrupted-high","malformed-response","proposal-limit"), default="timeout")
     p = command("provider-result-recovery-plan"); p.add_argument("provider", nargs="?", default="muse"); p.add_argument("--run-id", required=True)
     p = command("provider-result-recover"); p.add_argument("provider", nargs="?", default="muse"); p.add_argument("--run-id", required=True); p.add_argument("--key", required=True); p.add_argument("--plan-digest", required=True); p.add_argument("--output", required=True)
+    def approval_flags(parser):
+        parser.add_argument("--expected-plan-digest", help="Prepared plan SHA-256. Requires a key and expected configuration.")
+        parser.add_argument("--expected-configuration-digest", help="Approved configuration SHA-256. Requires both digests.")
     p = command("provider-operation")
+    approval_flags(p)
     p.add_argument("--provider", required=True)
     p.add_argument("--request", required=True)
     p.add_argument("--key", required=True)
     p.add_argument("--output", help="Original output selection, for identity only")
     p = command("run"); p.add_argument("--provider", default="muse"); p.add_argument("--output")
+    approval_flags(p)
     p.add_argument("--key", help="Reserve a stable handle for a configured Codex, Claude Code or Antigravity request")
     task = p.add_mutually_exclusive_group(required=True); task.add_argument("--bundle"); task.add_argument("--request")
     p = command("register-repository"); p.add_argument("path"); p.add_argument("--workspace-root")
@@ -188,11 +193,15 @@ def main(argv=None):
             elif cmd == "provider-result-recover": result = service.recover_provider_result(args.provider, run_id=args.run_id, key=args.key, plan_digest=args.plan_digest, output=args.output)
             elif cmd == "provider-operation":
                 result = service.provider_operation(args.provider, request=load_json(args.request),
-                                                    operation_key=args.key, output=args.output)
+                                                    operation_key=args.key, output=args.output,
+                                                    expected_plan_digest=args.expected_plan_digest,
+                                                    expected_configuration_digest=args.expected_configuration_digest)
             elif cmd in {"run", "supervised-pilot-run"}:
                 result = service.run_provider(getattr(args, "provider", "muse"), bundle=getattr(args, "bundle", None),
                     request=load_json(args.request) if getattr(args, "request", None) else None, output=args.output,
-                    operation_key=getattr(args, "key", None))
+                    operation_key=getattr(args, "key", None),
+                    expected_plan_digest=getattr(args, "expected_plan_digest", None),
+                    expected_configuration_digest=getattr(args, "expected_configuration_digest", None))
             elif cmd == "register-repository": result = service.register_repository(args.path, args.workspace_root)
             elif cmd == "register-profile": result = service.register_profile(load_json(args.profile))
             elif cmd == "configure-muse-driver": result = service.configure_muse_driver(load_json(args.config))

@@ -84,13 +84,20 @@ class RunService:
         from .muse_experimental import budget
         return budget(self._store, request=request)
 
-    def run_provider(self, provider="muse", *, bundle=None, request=None, output=None, operation_key=None):
+    def run_provider(self, provider="muse", *, bundle=None, request=None, output=None, operation_key=None,
+                     expected_plan_digest=None, expected_configuration_digest=None):
+        if ((expected_plan_digest is not None or expected_configuration_digest is not None)
+                and (provider == "muse" or operation_key is None)):
+            raise CodeSenseiError("provider_approval_mismatch", "Approval digests require a keyed configured run.",
+                                  exit_code=3)
         if provider != "muse":
             if bundle is not None or request is None:
                 raise CodeSenseiError("provider_task_invalid", "Use a scoped repository request for this provider.", exit_code=3)
             if operation_key is not None:
                 from .local_provider_runtime import run_once
-                return run_once(self._store, provider, request=request, output=output, key=operation_key)
+                return run_once(self._store, provider, request=request, output=output, key=operation_key,
+                                expected_plan_digest=expected_plan_digest,
+                                expected_configuration_digest=expected_configuration_digest)
             from .local_provider_runtime import run
             return run(self._store, provider, request=request, output=output)
         if operation_key is not None:
@@ -98,10 +105,13 @@ class RunService:
         from .muse_experimental import run
         return run(self._store, bundle=bundle, request=request, output=output)
 
-    def provider_operation(self, provider, *, request, operation_key, output=None):
+    def provider_operation(self, provider, *, request, operation_key, output=None,
+                           expected_plan_digest=None, expected_configuration_digest=None):
         """Recover an existing configured operation without submission authority."""
         from .local_provider_runtime import read_operation
-        return read_operation(self._store, provider, request=request, output=output, key=operation_key)
+        return read_operation(self._store, provider, request=request, output=output, key=operation_key,
+                              expected_plan_digest=expected_plan_digest,
+                              expected_configuration_digest=expected_configuration_digest)
 
     def provider_successor_plan(self, provider="muse", *, predecessor, reason="timeout"):
         if provider != "muse":
