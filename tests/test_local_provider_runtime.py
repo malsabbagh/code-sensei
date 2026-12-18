@@ -359,6 +359,22 @@ class ProviderOwnerTests(unittest.TestCase):
             result = self.service.run_provider("codex", **args)
             self.assertEqual(result["state"], "proposal_ready")
             self.assertEqual(self.service.provider_operation("codex", **args), result)
+            reserved = self.service._store.setting("configured-provider-operation:prepared")
+            self.assertEqual(reserved["plan_digest"], plan["digest"])
+            self.assertEqual(reserved["configuration_digest"], approved)
+            # Use both real digests from the alternate preparations, one at a
+            # time. The request and key continue to identify the original run.
+            for lookup in (self.service.run_provider, self.service.provider_operation):
+                for change in ({"expected_plan_digest": other["digest"]},
+                               {"expected_configuration_digest": changed["configuration_digest"]}):
+                    with self.subTest(replay=lookup.__name__, changed=next(iter(change))):
+                        with self.assertRaises(CodeSenseiError) as exc:
+                            lookup("codex", **(args | change))
+                        self.assertEqual((exc.exception.code, exc.exception.effect_outcome),
+                                         ("provider_approval_mismatch", "uncertain"))
+                        self.assertEqual(self.service._store.setting("configured-provider-operation:prepared"),
+                                         reserved)
+                self.assertEqual(lookup("codex", **args), result)
             process.assert_called_once()
         self.assertEqual(self.claims(), 1)
 
