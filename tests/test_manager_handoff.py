@@ -81,6 +81,22 @@ def review(p, *, required=False, partial=False, omitted=False, exit_code=0, othe
     return {**p, "review": info, "documents": raw}
 
 
+class ProposalSubject(unittest.TestCase):
+    def test_documented_utf8_digest_excludes_later_observations(self):
+        # A serialization vector, independent of admission. The literal SHA
+        # covers compact sorted UTF-8 bytes with no trailing newline.
+        binding = {"workflow_id": "café", "task_id": "task", "operation_id": "proposal",
+                   "attempt_id": "task.1", "behavior_digest": "1" * 64, "approval_sha256": "7" * 64,
+                   "baseline_sha256": "8" * 64, "journal_sha256": "5" * 64, "admission_sha256": "a" * 64}
+        expected = "9f40e8bbacbc8117e30ae8ff66977f7629642eb5a33890e3b50e50a4b902befa"
+        self.assertEqual(importer._subject_digest(binding), expected)
+        frozen = binding | {"dispatch_sha256": "d" * 64, "candidate_sha256": "c" * 64}
+        self.assertEqual(importer._subject_digest(frozen), expected)
+        for key in binding:
+            with self.subTest(field=key):
+                self.assertNotEqual(importer._subject_digest(frozen | {key: "0" * 64}), expected)
+
+
 @unittest.skipUnless(sys.platform in {"linux", "darwin"}, "configured owner requires Linux or macOS")
 class ManagerTransfer(unittest.TestCase):
     @classmethod
@@ -168,3 +184,49 @@ class ManagerTransfer(unittest.TestCase):
         self.assertEqual(f.cli("manager-handoff", "read", "--run-id", run_id)["data"], accepted)
         self.assertEqual(f.cli(*f.run_args)["data"], run)
         self.assertEqual(f.calls.read_text().splitlines(), [run["request_digest"]])
+
+    def test_bound_operation_checks_the_manager_subject_before_freeze(self):
+        f = fixture.FrozenHandoffTests()
+        self.addCleanup(f.doCleanups)
+        f.setUp()
+        config = f.profile["configuration_digest"]
+        plan = f.cli("prepare-provider-task", "codex", "--request", f.req)["data"]["digest"]
+        approval = {"command_id": "proposal-1", "request_digest": plan, "configuration_digest": config}
+        # This is the exact approved subset available before Code has a run ID
+        # or a candidate. No post-application observation enters the key.
+        pin = approval | {"expectations": [{"criterion": "sum", "path": "arithmetic.py",
+                                           "sha256": sha(fixture.AFTER.encode())}],
+                          "fixture_sha256": sha(canonical_bytes({"summary": "Checked.", "candidates": []}))}
+        subject = {"schema": "sensei.manager.proposal/1.0", "workflow_id": "wf", "task_id": "task",
+                   "task_revision": 1, "operation_id": "proposal", "attempt_id": "task.1",
+                   "behavior_digest": "1" * 64, "approval_sha256": "7" * 64,
+                   "baseline_sha256": "8" * 64, "journal_sha256": "5" * 64, "admission_sha256": digest(pin)}
+        pins = ["--expected-plan-digest", plan, "--expected-configuration-digest", config,
+                "--handoff-digest", digest(subject)]
+        run = f.cli(*f.run_args, *pins)["data"]
+        self.assertEqual(run, f.lookup(*f.run_args[1:], *pins)["data"])
+        f.git("apply", "--index", run["proposal_path"])
+        f.target.chmod(0o644)
+        f.git("commit", "-m", "Application in fixture")
+        state = f.root / "state"
+        p = packet(f.candidate(), f.git("diff", "--binary", f.base, "HEAD", "--", raw=True),
+                   run["run_id"], approval, state)
+        p["launcher_sha256"] = self.launcher
+        opts = {"run_id": run["run_id"], "journal": "operator.db", "operation_id": "proposal"}
+        with RunService(state) as service, patch.object(importer, "_manager", return_value=p) as manager:
+            for field in ("workflow_id", "operation_id", "behavior_digest", "approval_sha256",
+                          "journal_sha256", "baseline_sha256"):
+                changed = deepcopy(p)
+                changed["binding"][field] = "f" * 64
+                manager.return_value = changed
+                with self.subTest(field=field), self.assertRaises(CodeSenseiError):
+                    service.manager_handoff("freeze", **opts)
+            manager.return_value = p
+            frozen = service.manager_handoff("freeze", **opts)
+            self.assertFalse(frozen["independently_accepted"])
+            p["frozen_sha256"] = digest(frozen)
+            manager.return_value = review(p)
+            accepted = service.manager_handoff("settle", **opts)
+            self.assertEqual(accepted["state"], "accepted")
+            self.assertIsNone(accepted["publication"])
+        self.assertEqual(f.calls.read_text().splitlines(), [plan])

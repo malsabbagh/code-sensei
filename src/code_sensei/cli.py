@@ -35,6 +35,7 @@ def parser():
     p = command("provider-result-recovery-plan"); p.add_argument("provider", nargs="?", default="muse"); p.add_argument("--run-id", required=True)
     p = command("provider-result-recover"); p.add_argument("provider", nargs="?", default="muse"); p.add_argument("--run-id", required=True); p.add_argument("--key", required=True); p.add_argument("--plan-digest", required=True); p.add_argument("--output", required=True)
     def approval_flags(parser):
+        parser.add_argument("--handoff-digest", help="Pre-dispatch Manager subject SHA-256. Requires both approvals.")
         parser.add_argument("--expected-plan-digest", help="Prepared plan SHA-256. Requires a key and expected configuration.")
         parser.add_argument("--expected-configuration-digest", help="Approved configuration SHA-256. Requires both digests.")
     p = command("provider-operation")
@@ -195,13 +196,15 @@ def main(argv=None):
                 result = service.provider_operation(args.provider, request=load_json(args.request),
                                                     operation_key=args.key, output=args.output,
                                                     expected_plan_digest=args.expected_plan_digest,
-                                                    expected_configuration_digest=args.expected_configuration_digest)
+                                                    expected_configuration_digest=args.expected_configuration_digest,
+                                                    handoff_digest=args.handoff_digest)
             elif cmd in {"run", "supervised-pilot-run"}:
                 result = service.run_provider(getattr(args, "provider", "muse"), bundle=getattr(args, "bundle", None),
                     request=load_json(args.request) if getattr(args, "request", None) else None, output=args.output,
                     operation_key=getattr(args, "key", None),
                     expected_plan_digest=getattr(args, "expected_plan_digest", None),
-                    expected_configuration_digest=getattr(args, "expected_configuration_digest", None))
+                    expected_configuration_digest=getattr(args, "expected_configuration_digest", None),
+                    handoff_digest=getattr(args, "handoff_digest", None))
             elif cmd == "register-repository": result = service.register_repository(args.path, args.workspace_root)
             elif cmd == "register-profile": result = service.register_profile(load_json(args.profile))
             elif cmd == "configure-muse-driver": result = service.configure_muse_driver(load_json(args.config))

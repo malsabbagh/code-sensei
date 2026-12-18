@@ -295,10 +295,47 @@ different or incomplete pair refuses that read without changing the
 reservation. The reported `uncertain` applies to the earlier operation.
 A failed lookup alone cannot establish that no work was sent.
 
-The preconditions are separate from the key's request identity. Without
-the flags, an existing key still refers to its original run. Keep normal
+The preconditions are separate from the key's request identity. For an
+unbound key these flags remain optional on lookup and replay. Keep normal
 approval, accounting, manual patch inspection and candidate checks in place.
 Muse and unkeyed calls cannot use these flags.
+
+### Bind a key to one Manager handoff
+
+For the [synthetic Manager transfer](#installed-manager-handoff-synthetic-only)
+a caller can also set `--handoff-digest` on the very first keyed `run`.
+Use it with both approved digests above. Supply the identical three digests
+on subsequent `run` and `provider-operation` commands. A new handoff
+cannot adopt a previously unbound operation. A changed or missing binding
+returns `provider_handoff_mismatch`. An `uncertain` response describes the
+caller's knowledge of the original effect. It does not change the stored
+operation. Restore the three original digests from the approved Manager
+handoff and repeat `provider-operation` with the same State, key and inputs.
+If the approved subject is unavailable, hold for reconciliation. Never
+infer the caller's approval from the reservation being checked.
+
+Manager can compute this value once the baseline QA receipt exists.
+The subject uses `_PROPOSAL_FIELDS` from `manager_handoff.py` plus the fixed schema and task revision.
+
+| Field | Required value |
+| --- | --- |
+| `schema`, `task_revision` | `sensei.manager.proposal/1.0` and integer `1` |
+| `workflow_id`, `task_id`, `attempt_id`, `operation_id` | Original workflow, Code task, first attempt and reserved Manager handoff |
+| `behavior_digest`, `approval_sha256` | Approved behavior digest and hash of the plan approvals |
+| `baseline_sha256`, `admission_sha256` | Hashes of the passed baseline receipt and approved Code admission |
+| `journal_sha256` | Original Manager journal identity from its public binding |
+
+Hash the UTF-8 JSON object using SHA-256 with sorted keys, compact
+separators and unescaped Unicode. Keep the later candidate and dispatch
+digests separate. For a bound reservation the configured owner seals
+`handoff_digest` with the key and request. At freeze and settlement the
+importer recomputes the subject from the installed Manager exchange before
+accepting the binding. The digest grants no authorization or acceptance.
+
+Existing reservations without this field keep their original read and
+replay behavior. Older clients can refuse the extended reservation shape.
+Keep the initiating version available. Do not edit State or manufacture
+a replacement key to recover a pending operation.
 
 ### Look up an existing configured operation
 

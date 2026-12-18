@@ -26,6 +26,10 @@ from .validation import canonical_bytes, digest, loads
 from .workspace import git
 
 
+_PROPOSAL_FIELDS = frozenset({
+    "workflow_id", "task_id", "attempt_id", "operation_id", "behavior_digest",
+    "approval_sha256", "baseline_sha256", "admission_sha256", "journal_sha256",
+})
 _SCHEMA = "code-sensei.manager-handoff/1"
 _POLICY = "2020dafacc81c79e02f134fc66d5b0f2c64a5e9c53cff1e5e66d364d3d7b3e9f"
 _DOCS = ("result", "outcome", "typed")
@@ -68,22 +72,29 @@ def _common(run_id, binding):
             "native_app_approval": "not_observed", "publication": None}
 
 
+def _subject_digest(binding):
+    # These fields are fixed before launching Code. The later Git candidate
+    # and dispatch digest are authenticated by the separate freeze checks.
+    subject = {name: binding[name] for name in _PROPOSAL_FIELDS}
+    return digest({"schema": "sensei.manager.proposal/1.0", "task_revision": 1, **subject})
+
+
 def _verify_owner(store, run_id, packet):
     settings, binding = packet["settings"], packet["binding"]
     pin, c = settings["admission"], settings["candidate"]
     _check(binding["candidate_sha256"] == digest(c) and binding["admission_sha256"] == digest(pin)
            and _sha(packet["patch"]) == c["diff_sha256"])
-    _check(set(binding) == {"workflow_id", "task_id", "attempt_id", "operation_id", "behavior_digest",
-                            "approval_sha256", "baseline_sha256", "dispatch_sha256", "admission_sha256",
-                            "candidate_sha256", "journal_sha256"}
+    _check(set(binding) == _PROPOSAL_FIELDS | {"dispatch_sha256", "candidate_sha256"}
            and binding["workflow_id"] and binding["task_id"]
            and binding["attempt_id"] == binding["task_id"] + ".1"
            and all(re.fullmatch(r"[0-9a-f]{64}", binding[k]) for k in (
                "behavior_digest", "approval_sha256", "baseline_sha256", "dispatch_sha256", "journal_sha256")))
     key = pin["command_id"]
     reserved = store.setting("configured-provider-operation:" + key)
-    _check(reserved and set(reserved) == {"operation_key", "payload_digest", "run_id", "configuration_digest",
-                                         "plan_digest", "deadline_ms", "digest"}
+    fields = {"operation_key", "payload_digest", "run_id", "configuration_digest",
+              "plan_digest", "deadline_ms", "digest"}
+    _check(type(reserved) is dict and set(reserved) in (fields, fields | {"handoff_digest"})
+           and ("handoff_digest" not in reserved or reserved["handoff_digest"] == _subject_digest(binding))
            and type(reserved["deadline_ms"]) is int and reserved["deadline_ms"] > 0
            and re.fullmatch(r"[0-9a-f]{64}", reserved["payload_digest"])
            and reserved["digest"] == digest(reserved) and reserved["operation_key"] == key

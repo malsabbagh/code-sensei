@@ -224,6 +224,68 @@ class FrozenHandoffTests(unittest.TestCase):
                     self.assertEqual(self.evidence(), recorded)
         self.assertEqual(self.calls.read_text().splitlines(), [plan["digest"]])
 
+    def test_handoff_binding_is_optional_for_old_operations_and_immutable_for_new_ones(self):
+        plan = self.cli("prepare-provider-task", "codex", "--request", self.req)["data"]["digest"]
+        pins = ["--expected-plan-digest", plan, "--expected-configuration-digest", self.profile["configuration_digest"]]
+        handoff = ["--handoff-digest", "e" * 64]
+        before = self.evidence()
+        for extra in (handoff, pins[:2] + handoff, pins + ["--handoff-digest", "bad"]):
+            refused = self.cli(*self.run_args, *extra, expected=3)["errors"][0]
+            self.assertEqual(refused["effect_outcome"], "not_sent")
+            self.assertEqual(self.evidence(), before)
+            self.assertFalse(self.calls.exists())
+        original = self.cli(*self.run_args, *pins, *handoff)["data"]
+        for command in ("provider-operation", "run"):
+            args = (command, *self.run_args[1:])
+            saved = self.evidence()
+            for flags in ([], pins, [*pins, "--handoff-digest", "d" * 64], handoff):
+                with self.subTest(command=command, flags=flags):
+                    refused = self.cli(*args, *flags, expected=4)["errors"][0]
+                    self.assertEqual(refused["code"], "provider_handoff_mismatch")
+                    self.assertEqual(refused["effect_outcome"], "uncertain")
+                    self.assertEqual(self.evidence(), saved)
+                    # Uncertainty is local to this caller. The next process
+                    # can immediately recover the original bound operation.
+                    self.assertEqual(self.cli("provider-operation", *args[1:], *pins, *handoff)["data"], original)
+                    self.assertEqual(self.evidence(), saved)
+            self.assertEqual(self.cli(*args, *pins, *handoff)["data"], original)
+        self.assertEqual(self.calls.read_text().splitlines(), [plan])
+
+    def test_invalid_stored_handoff_does_not_become_an_unbound_key(self):
+        plan = self.cli("prepare-provider-task", "codex", "--request", self.req)["data"]["digest"]
+        pins = ["--expected-plan-digest", plan, "--expected-configuration-digest",
+                self.profile["configuration_digest"], "--handoff-digest", "a" * 64]
+        self.cli(*self.run_args, *pins)
+        with closing(sqlite3.connect(self.root / "state/state.sqlite3")) as db:
+            name = "configured-provider-operation:proposal-1"
+            original = loads(db.execute("SELECT document FROM settings WHERE name=?", (name,)).fetchone()[0])
+            for malformed in (None, False, "short"):
+                with self.subTest(value=malformed):
+                    changed = original | {"handoff_digest": malformed}
+                    changed["digest"] = digest(changed)
+                    db.execute("UPDATE settings SET document=? WHERE name=?", (canonical_bytes(changed).decode(), name))
+                    db.commit()
+                    before = self.evidence()
+                    for command in ("run", "provider-operation"):
+                        result = self.cli(command, *self.run_args[1:], expected=4)
+                        self.assertEqual(result["errors"][0]["code"], "provider_history_conflict")
+                        self.assertEqual(result["errors"][0]["effect_outcome"], "uncertain")
+                        self.assertEqual(self.evidence(), before)
+        self.assertEqual(self.calls.read_text().splitlines(), [plan])
+
+    def test_cannot_attach_a_new_handoff_to_an_older_key(self):
+        original = self.cli(*self.run_args)["data"]
+        pinned = ["--expected-plan-digest", original["request_digest"],
+                  "--expected-configuration-digest", original["configuration_digest"],
+                  "--handoff-digest", "d" * 64]
+        original_evidence = self.evidence()
+        for command in ("provider-operation", "run"):
+            refusal = self.cli(command, *self.run_args[1:], *pinned, expected=4)["errors"][0]
+            self.assertEqual(refusal["code"], "provider_handoff_mismatch")
+            self.assertEqual(self.evidence(), original_evidence)
+        self.assertEqual(self.lookup()["data"], original)
+        self.assertEqual(self.calls.read_text().splitlines(), [original["request_digest"]])
+
     def test_lookup_matches_the_original_inputs_and_reopens_the_proposal(self):
         outcome = self.cli(*self.run_args)["data"]
         before = self.evidence()
