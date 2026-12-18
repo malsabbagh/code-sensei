@@ -244,6 +244,10 @@ class FrozenHandoffTests(unittest.TestCase):
                     self.assertEqual(refused["code"], "provider_handoff_mismatch")
                     self.assertEqual(refused["effect_outcome"], "uncertain")
                     self.assertEqual(self.evidence(), saved)
+                    # Uncertainty is local to this caller. The next process
+                    # can immediately recover the original bound operation.
+                    self.assertEqual(self.cli("provider-operation", *args[1:], *pins, *handoff)["data"], original)
+                    self.assertEqual(self.evidence(), saved)
             self.assertEqual(self.cli(*args, *pins, *handoff)["data"], original)
         self.assertEqual(self.calls.read_text().splitlines(), [plan])
 

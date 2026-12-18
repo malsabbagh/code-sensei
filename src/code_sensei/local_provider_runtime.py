@@ -554,6 +554,11 @@ def _check_approval(expected, plan_digest, configuration_digest, *, reserved):
 
 
 def _check_handoff(handoff, expected, reservation):
+    """A bound key always needs the caller's independently approved subject.
+
+    Missing pins refuse this lookup only. No change to the native operation
+    or its recovery with the original three digests is permitted here.
+    """
     from .local_provider_controls import _sha
     if handoff is None and (reservation is None or "handoff_digest" not in reservation):
         return

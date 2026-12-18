@@ -81,6 +81,22 @@ def review(p, *, required=False, partial=False, omitted=False, exit_code=0, othe
     return {**p, "review": info, "documents": raw}
 
 
+class ProposalSubject(unittest.TestCase):
+    def test_documented_utf8_digest_excludes_later_observations(self):
+        # A serialization vector, independent of admission. The literal SHA
+        # covers compact sorted UTF-8 bytes with no trailing newline.
+        binding = {"workflow_id": "café", "task_id": "task", "operation_id": "proposal",
+                   "attempt_id": "task.1", "behavior_digest": "1" * 64, "approval_sha256": "7" * 64,
+                   "baseline_sha256": "8" * 64, "journal_sha256": "5" * 64, "admission_sha256": "a" * 64}
+        expected = "9f40e8bbacbc8117e30ae8ff66977f7629642eb5a33890e3b50e50a4b902befa"
+        self.assertEqual(importer._subject_digest(binding), expected)
+        frozen = binding | {"dispatch_sha256": "d" * 64, "candidate_sha256": "c" * 64}
+        self.assertEqual(importer._subject_digest(frozen), expected)
+        for key in binding:
+            with self.subTest(field=key):
+                self.assertNotEqual(importer._subject_digest(frozen | {key: "0" * 64}), expected)
+
+
 @unittest.skipUnless(sys.platform in {"linux", "darwin"}, "configured owner requires Linux or macOS")
 class ManagerTransfer(unittest.TestCase):
     @classmethod

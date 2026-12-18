@@ -295,8 +295,8 @@ different or incomplete pair refuses that read without changing the
 reservation. The reported `uncertain` applies to the earlier operation.
 A failed lookup alone cannot establish that no work was sent.
 
-The preconditions are separate from the key's request identity. Without
-the flags, an existing key still refers to its original run. Keep normal
+The preconditions are separate from the key's request identity. For an
+unbound key these flags remain optional on lookup and replay. Keep normal
 approval, accounting, manual patch inspection and candidate checks in place.
 Muse and unkeyed calls cannot use these flags.
 
@@ -307,11 +307,15 @@ a caller can also set `--handoff-digest` on the very first keyed `run`.
 Use it with both approved digests above. Supply the identical three digests
 on subsequent `run` and `provider-operation` commands. A new handoff
 cannot adopt a previously unbound operation. A changed or missing binding
-on a reserved operation leaves that operation held. Preserve the original
-State, key and digests.
+returns `provider_handoff_mismatch`. An `uncertain` response describes the
+caller's knowledge of the original effect. It does not change the stored
+operation. Restore the three original digests from the approved Manager
+handoff and repeat `provider-operation` with the same State, key and inputs.
+If the approved subject is unavailable, hold for reconciliation. Never
+infer the caller's approval from the reservation being checked.
 
 Manager can compute this value once the baseline QA receipt exists.
-The subject has the following fields.
+The subject uses `_PROPOSAL_FIELDS` from `manager_handoff.py` plus the fixed schema and task revision.
 
 | Field | Required value |
 | --- | --- |
