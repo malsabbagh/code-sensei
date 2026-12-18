@@ -178,11 +178,15 @@ class FrozenHandoffTests(unittest.TestCase):
         self.assertEqual(self.lookup()["data"], proposal)
         self.assertEqual(len(self.calls.read_text().splitlines()), 1)
 
-    def test_pinned_key_checks_both_approvals_before_reservation_and_on_replay(self):
+    def approvals(self):
         plan = self.cli("prepare-provider-task", "codex", "--request", self.req)["data"]
         config = self.profile["configuration_digest"]
         pins = ["--expected-plan-digest", plan["digest"], "--expected-configuration-digest", config]
         wrong = [pins[:1] + ["0" * 64] + pins[2:], pins[:-1] + ["1" * 64]]
+        return plan, config, pins, wrong
+
+    def test_pinned_key_checks_both_approvals_before_reservation(self):
+        _, _, pins, wrong = self.approvals()
         before = self.evidence()
         for args in (pins[:2], pins[2:], pins[:-1] + ["not-a-digest"], *wrong):
             with self.subTest(flags=args):
@@ -197,6 +201,12 @@ class FrozenHandoffTests(unittest.TestCase):
         self.assertEqual(self.evidence(), before)
         self.assertFalse(self.calls.exists())
 
+        missing = self.cli("provider-operation", *self.run_args[1:], *pins, expected=4)["errors"][0]
+        self.assertEqual(missing["code"], "provider_operation_unobserved")
+        self.assertEqual(self.evidence(), before)
+
+    def test_pinned_key_checks_original_approvals_on_replay(self):
+        plan, config, pins, wrong = self.approvals()
         original = self.cli(*self.run_args, *pins)["data"]
         self.assertEqual(original["state"], "proposal_ready")
         self.assertEqual(original["configuration_digest"], config)
@@ -207,7 +217,7 @@ class FrozenHandoffTests(unittest.TestCase):
                 # Omitting the new flags keeps the original native readback behavior.
                 self.assertEqual(self.cli(command, *self.run_args[1:])["data"], original)
                 recorded = self.evidence()
-                for flags in wrong:
+                for flags in (*wrong, pins[:2], pins[2:]):
                     refusal = self.cli(command, *self.run_args[1:], *flags, expected=4)["errors"][0]
                     self.assertEqual(refusal["code"], "provider_approval_mismatch")
                     self.assertEqual(refusal["effect_outcome"], "uncertain")

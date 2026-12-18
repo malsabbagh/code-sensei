@@ -326,6 +326,30 @@ class ProviderOwnerTests(unittest.TestCase):
         self.assertNotEqual(second["native_root_binding"]["digest"], old_binding["digest"])
         self.assertEqual(self.claims(), 2)
 
+    def test_approved_key_rejects_a_real_profile_change_before_first_claim(self):
+        request = self.request()
+        approved = self.configure()["configuration_digest"]
+        plan = self.service.prepare_provider_task("codex", request=request)
+        changed = self.configure(format="configured-provider-profile/3", native_roots={})
+        self.assertNotEqual(changed["configuration_digest"], approved)
+        self.assertEqual(self.service.prepare_provider_task("codex", request=request)["digest"], plan["digest"])
+        args = dict(request=request, operation_key="prepared", expected_plan_digest=plan["digest"],
+                    expected_configuration_digest=approved)
+        with patch.object(owner, "_process") as process, self.assertRaises(CodeSenseiError) as exc:
+            self.service.run_provider("codex", **args)
+        self.assertEqual((exc.exception.code, exc.exception.effect_outcome),
+                         ("provider_approval_mismatch", "not_sent"))
+        process.assert_not_called()
+        self.assertIsNone(self.service._store.setting("configured-provider-operation:prepared"))
+        self.assertEqual(self.claims(), 0)
+        self.assertEqual(self.configure()["configuration_digest"], approved)
+        with patch.object(owner, "_process", side_effect=self.process) as process:
+            result = self.service.run_provider("codex", **args)
+            self.assertEqual(result["state"], "proposal_ready")
+            self.assertEqual(self.service.provider_operation("codex", **args), result)
+            process.assert_called_once()
+        self.assertEqual(self.claims(), 1)
+
     def test_approved_key_preserves_an_interrupted_reservation_across_route_drift(self):
         request = self.request()
         route = self.configure()
