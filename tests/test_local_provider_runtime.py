@@ -326,22 +326,34 @@ class ProviderOwnerTests(unittest.TestCase):
         self.assertNotEqual(second["native_root_binding"]["digest"], old_binding["digest"])
         self.assertEqual(self.claims(), 2)
 
-    def test_approved_key_rejects_a_real_profile_change_before_first_claim(self):
+    def test_approved_key_rejects_real_plan_and_profile_changes_before_first_claim(self):
         request = self.request()
         approved = self.configure()["configuration_digest"]
         plan = self.service.prepare_provider_task("codex", request=request)
-        changed = self.configure(format="configured-provider-profile/3", native_roots={})
-        self.assertNotEqual(changed["configuration_digest"], approved)
-        self.assertEqual(self.service.prepare_provider_task("codex", request=request)["digest"], plan["digest"])
         args = dict(request=request, operation_key="prepared", expected_plan_digest=plan["digest"],
                     expected_configuration_digest=approved)
-        with patch.object(owner, "_process") as process, self.assertRaises(CodeSenseiError) as exc:
-            self.service.run_provider("codex", **args)
-        self.assertEqual((exc.exception.code, exc.exception.effect_outcome),
-                         ("provider_approval_mismatch", "not_sent"))
-        process.assert_not_called()
-        self.assertIsNone(self.service._store.setting("configured-provider-operation:prepared"))
-        self.assertEqual(self.claims(), 0)
+
+        def assert_unreserved(current_request):
+            with patch.object(owner, "_process") as process, self.assertRaises(CodeSenseiError) as exc:
+                self.service.run_provider("codex", **(args | {"request": current_request}))
+            self.assertEqual((exc.exception.code, exc.exception.effect_outcome),
+                             ("provider_approval_mismatch", "not_sent"))
+            process.assert_not_called()
+            self.assertIsNone(self.service._store.setting("configured-provider-operation:prepared"))
+            self.assertEqual(self.claims(), 0)
+
+        with self.subTest(changed="task", fixed="configuration"):
+            revised = self.request(task="Create a different declared public module.")
+            other = self.service.prepare_provider_task("codex", request=revised)
+            self.assertNotEqual(other["digest"], plan["digest"])
+            assert_unreserved(revised)
+
+        with self.subTest(changed="configuration", fixed="task"):
+            changed = self.configure(format="configured-provider-profile/3", native_roots={})
+            self.assertNotEqual(changed["configuration_digest"], approved)
+            self.assertEqual(self.service.prepare_provider_task("codex", request=request)["digest"], plan["digest"])
+            assert_unreserved(request)
+
         self.assertEqual(self.configure()["configuration_digest"], approved)
         with patch.object(owner, "_process", side_effect=self.process) as process:
             result = self.service.run_provider("codex", **args)

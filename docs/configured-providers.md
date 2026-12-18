@@ -289,9 +289,11 @@ This is an optional precondition for the existing configured owner. The
 pair grants no authority by itself. Supplying only one value, a malformed
 digest or a mismatch on a fresh key refuses before reservation. The owner
 rechecks configuration and plan at its normal admission boundaries. Drift
-after reservation leaves the same operation available for inspection.
-Use the same pair on `provider-operation` for readback. A mismatch on a
-previously reserved key leaves the outcome uncertain and cannot start work.
+after reservation preserves the original record. Inspect it with
+`provider-operation`, the original request, key and approved pair. A
+different or incomplete pair refuses that read without changing the
+reservation. The reported `uncertain` applies to the earlier operation.
+A failed lookup alone cannot establish that no work was sent.
 
 The preconditions are separate from the key's request identity. Without
 the flags, an existing key still refers to its original run. Keep normal
