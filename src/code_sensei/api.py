@@ -84,6 +84,11 @@ class RunService:
         from .muse_experimental import run
         return run(self._store, bundle=bundle, request=request, output=output)
 
+    def provider_operation(self, provider, *, request, operation_key, output=None):
+        """Recover an existing configured operation without submission authority."""
+        from .local_provider_runtime import read_operation
+        return read_operation(self._store, provider, request=request, output=output, key=operation_key)
+
     def provider_successor_plan(self, provider="muse", *, predecessor, reason="timeout"):
         if provider != "muse":
             raise CodeSenseiError("provider_unavailable", "This provider has no implemented local task adapter.", exit_code=3)

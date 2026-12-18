@@ -15,8 +15,8 @@ def refuse(code, *, uncertain=False):
                          effect_outcome="uncertain" if uncertain else "not_sent")
 
 
-def retained_proposal(store, run_id, *, native_event=None):
-    """Return the native event, plan, response and a small disclosure-safe reference."""
+def validated_proposal(store, run_id):
+    """Read and validate the original proposal without retaining a new blob."""
     selected = local_provider_controls._observed_run(store, run_id, required_format="configured-provider-run/1")
     if selected is None:
         refuse("configured_run_unavailable")
@@ -71,6 +71,13 @@ def retained_proposal(store, run_id, *, native_event=None):
         refuse("provider_proposal_mismatch", uncertain=True)
     read_regular(root, "proposed.patch", max_bytes=len(proposal.patch_bytes), expected_bytes=patch["patch_bytes"],
                  expected_sha256=patch["patch_sha256"], private=True, expected_mode=0o400)
+    return record, plan, response
+
+
+def retained_proposal(store, run_id, *, native_event=None):
+    """Return the native event, plan, response and a small disclosure-safe reference."""
+    record, plan, response = validated_proposal(store, run_id)
+    observation, patch = record["observation"], record["proposal"]
     # A root exit, a process group alone, or the Darwin foreground experiment
     # cannot supply this positive Linux kernel lifetime observation.
     proc = record["process"]

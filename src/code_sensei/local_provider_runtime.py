@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import sqlite3
 from pathlib import Path
 import sys
 import time
@@ -527,36 +528,78 @@ def inspect(store, run_id):
     return {**record, "runtime_observation": observation}
 
 
-def run_once(store, provider, *, request, output, key):
-    """Reserve an ordinary implementation handle before the first external effect."""
+def _reserved_id(value):
+    try:
+        return type(value) is str and str(uuid.UUID(value, version=4)) == value
+    except ValueError:
+        return False
+
+
+def _operation_identity(provider, request, output, key):
     key_check(key)
     name = "configured-provider-operation:" + key
     payload = digest({"provider": provider, "request": request,
                       "output": str(Path(output).absolute()) if output is not None else None})
+    return name, payload
 
-    def existing(reservation):
-        if not isinstance(reservation, dict) or reservation.get("digest") != digest(reservation):
-            _fail("provider_history_conflict", "The reserved operation record changed.", uncertain=True)
-        if reservation["payload_digest"] != payload:
-            _fail("operation_key_conflict", "This operation key already belongs to different inputs.")
-        result = inspect(store, reservation["run_id"])
-        if result is not None:
-            if (result["configuration_digest"] != reservation["configuration_digest"]
-                    or result["request_digest"] != reservation["plan_digest"]):
-                _fail("provider_history_conflict", "The reserved run and native event disagree.", uncertain=True)
-            if result["state"] in {"proposal_ready", "failed", "blocked"}:
-                if result["state"] == "proposal_ready":
-                    from .provider_evidence import retained_proposal
-                    retained_proposal(store, reservation["run_id"])
-                result.pop("runtime_observation")
-                return result
-        return {"state": "blocked", "run_id": reservation["run_id"], "automatic_retry_allowed": False,
-                "native_state": result["state"] if result else "unknown",
-                "blockers": [{"code": "provider_operation_unresolved", "effect_outcome": "uncertain"}]}
 
+def _reserved_result(store, reservation, key, payload, provider, *, retain):
+    from .local_provider_controls import _sha
+    fields = {"operation_key", "payload_digest", "run_id", "configuration_digest",
+              "plan_digest", "deadline_ms", "digest"}
+    if (type(reservation) is not dict or set(reservation) != fields
+            or reservation["operation_key"] != key or reservation["digest"] != digest(reservation)
+            or type(reservation["deadline_ms"]) is not int or reservation["deadline_ms"] <= 0
+            or not all(_sha(reservation[k]) for k in ("payload_digest", "plan_digest", "configuration_digest"))
+            or not _reserved_id(reservation["run_id"])):
+        _fail("provider_history_conflict", "The reserved operation record changed.", uncertain=True)
+    if reservation["payload_digest"] != payload:
+        _fail("operation_key_conflict", "This operation key already belongs to different inputs.")
+    result = inspect(store, reservation["run_id"])
+    if result is not None:
+        if (result.get("provider") != provider or result["configuration_digest"] != reservation["configuration_digest"]
+                or result.get("request_digest") != reservation["plan_digest"]):
+            _fail("provider_history_conflict", "The reserved run and native event disagree.", uncertain=True)
+        if result["state"] in {"proposal_ready", "failed", "blocked"}:
+            result.pop("runtime_observation")
+            if result["state"] == "proposal_ready":
+                from .provider_evidence import retained_proposal, validated_proposal
+                read = retained_proposal if retain else validated_proposal
+                if read(store, reservation["run_id"])[0] != result:
+                    _fail("provider_history_conflict", "The observed proposal changed.", uncertain=True)
+            return result
+    return {"state": "blocked", "run_id": reservation["run_id"], "automatic_retry_allowed": False,
+            "native_state": result["state"] if result else "unknown",
+            "blockers": [{"code": "provider_operation_unresolved", "effect_outcome": "uncertain"}]}
+
+
+def read_operation(store, provider, *, request, output, key):
+    """Look up a configured key. Never reserve, prepare or start an operation."""
+    if type(provider) is not str or provider not in PROVIDERS:
+        _fail("provider_unavailable", "Select an implemented configured provider.")
+    name, payload = _operation_identity(provider, request, output, key)
+    try:
+        previous = store.setting(name)
+        if previous is None:
+            _fail("provider_operation_unobserved", "No matching reservation. Confirm the original State and key.",
+                  uncertain=True)
+        return _reserved_result(store, previous, key, payload, provider, retain=False)
+    except CodeSenseiError as exc:
+        if exc.code == "operation_key_conflict" or exc.effect_outcome == "uncertain":
+            raise
+    except (OSError, sqlite3.Error, ValueError, TypeError, KeyError, AttributeError):
+        pass
+    # A failed read is not a negative acknowledgement of the original dispatch.
+    raise CodeSenseiError("provider_operation_unresolved", "Preserve the original operation and evidence.",
+                          exit_code=5, effect_outcome="uncertain")
+
+
+def run_once(store, provider, *, request, output, key):
+    """Reserve an ordinary implementation handle before the first external effect."""
+    name, payload = _operation_identity(provider, request, output, key)
     previous = store.setting(name)
     if previous is not None:
-        return existing(previous)
+        return _reserved_result(store, previous, key, payload, provider, retain=True)
     config = _configuration(store, provider)
     plan = prepare(store, provider, request=request)
     with store.transaction() as db:
@@ -568,7 +611,7 @@ def run_once(store, provider, *, request, output, key):
             reservation["digest"] = digest(reservation)
             db.execute("INSERT INTO settings VALUES (?,?)", (name, canonical_bytes(reservation).decode()))
     if previous is not None:
-        return existing(previous)
+        return _reserved_result(store, previous, key, payload, provider, retain=True)
 
     def admit(current, current_plan):
         if (current["digest"] != config["digest"] or _configuration(store, provider)["digest"] != config["digest"]

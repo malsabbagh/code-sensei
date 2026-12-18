@@ -34,6 +34,11 @@ def parser():
     p.add_argument("--reason", choices=("timeout","capture","interrupted","interrupted-high","malformed-response","proposal-limit"), default="timeout")
     p = command("provider-result-recovery-plan"); p.add_argument("provider", nargs="?", default="muse"); p.add_argument("--run-id", required=True)
     p = command("provider-result-recover"); p.add_argument("provider", nargs="?", default="muse"); p.add_argument("--run-id", required=True); p.add_argument("--key", required=True); p.add_argument("--plan-digest", required=True); p.add_argument("--output", required=True)
+    p = command("provider-operation")
+    p.add_argument("--provider", required=True)
+    p.add_argument("--request", required=True)
+    p.add_argument("--key", required=True)
+    p.add_argument("--output", help="Original output selection, for identity only")
     p = command("run"); p.add_argument("--provider", default="muse"); p.add_argument("--output")
     p.add_argument("--key", help="Reserve a stable handle for a configured Codex, Claude Code or Antigravity request")
     task = p.add_mutually_exclusive_group(required=True); task.add_argument("--bundle"); task.add_argument("--request")
@@ -169,6 +174,12 @@ def main(argv=None):
             print(canonical_bytes(envelope(args.command, data=result)).decode() if json_output else json.dumps(result, indent=2))
             return 0
         from .api import RunService
+        if args.command == "provider-operation":
+            from pathlib import Path
+            from .paths import default_state_dir
+            if not (Path(args.state_dir or default_state_dir()) / "state.sqlite3").is_file():
+                raise CodeSenseiError("provider_operation_unobserved", "Select the original configured State.",
+                                      exit_code=4, effect_outcome="uncertain")
         with RunService(args.state_dir) as service:
             cmd = args.command
             mutation = {"operation_key": getattr(args, "key", None), "expected_revision": getattr(args, "expected_revision", None)}
@@ -181,6 +192,9 @@ def main(argv=None):
             elif cmd == "provider-successor": result = service.provider_successor(args.provider, predecessor=args.predecessor, key=args.key, plan_digest=args.plan_digest, output=args.output, reason=args.reason)
             elif cmd == "provider-result-recovery-plan": result = service.provider_result_recovery_plan(args.provider, run_id=args.run_id)
             elif cmd == "provider-result-recover": result = service.recover_provider_result(args.provider, run_id=args.run_id, key=args.key, plan_digest=args.plan_digest, output=args.output)
+            elif cmd == "provider-operation":
+                result = service.provider_operation(args.provider, request=load_json(args.request),
+                                                    operation_key=args.key, output=args.output)
             elif cmd in {"run", "supervised-pilot-run"}:
                 result = service.run_provider(getattr(args, "provider", "muse"), bundle=getattr(args, "bundle", None),
                     request=load_json(args.request) if getattr(args, "request", None) else None, output=args.output,
@@ -265,7 +279,7 @@ def main(argv=None):
             for requirement in result.get("blocker_details", []):
                 print(requirement["code"] + ": " + requirement.get("requirement", requirement.get("limitation", "")))
         else: print(f"{cmd}: {result.get('state', 'completed')}" + (f" ({result['run_id']})" if "run_id" in result else ""))
-        if cmd in {"run", "supervised-pilot-run", "start", "advance", "retry", "resume", "cancel", "reconcile",
+        if cmd in {"run", "provider-operation", "supervised-pilot-run", "start", "advance", "retry", "resume", "cancel", "reconcile",
                    "verify", "publish", "handoff-rehearse", "candidate-receipt", "handoff-run"}:
             if result.get("state") == "cancel_pending": return 6
             if result.get("state") == "blocked":
