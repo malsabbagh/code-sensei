@@ -1,8 +1,8 @@
 """An offline configured proposal meets Manager's addition example at the public CLI."""
+from contextlib import closing
 import hashlib
 import os
 from pathlib import Path
-from contextlib import closing
 import shlex
 import sqlite3
 import subprocess
@@ -131,6 +131,33 @@ class FrozenHandoffTests(unittest.TestCase):
         self.assertFalse(state.exists())
         self.assertFalse(self.calls.exists())
 
+    def test_lookup_must_not_initialize_an_empty_database(self):
+        state = self.root / "state"
+        state.rename(self.root / "original")
+        state.mkdir(mode=0o700)
+        database = state / "state.sqlite3"
+        database.touch(mode=0o600)
+        result = self.lookup(expected=4)
+        self.assertEqual(database.read_bytes(), b"")
+        self.assertEqual(list(state.iterdir()), [database])
+        self.assertEqual(result["errors"][0]["code"], "provider_operation_unobserved")
+        self.assertEqual(result["errors"][0]["effect_outcome"], "uncertain")
+        self.assertFalse(self.calls.exists())
+
+    def test_lookup_never_repairs_missing_store_locks(self):
+        for name in ("initialize.lock", "maintenance.lock"):
+            lock = self.root / "state" / name
+            backup = self.root / name
+            with self.subTest(name=name):
+                lock.rename(backup)
+                try:
+                    result = self.lookup(expected=5)
+                    self.assertEqual(result["errors"][0]["code"], "provider_operation_unresolved")
+                    self.assertFalse(lock.exists())
+                finally:
+                    backup.rename(lock)
+        self.assertFalse(self.calls.exists())
+
     def test_unobserved_key_cannot_allocate_or_authorize_a_retry(self):
         before = self.evidence()
         for _ in range(2):
@@ -170,6 +197,7 @@ class FrozenHandoffTests(unittest.TestCase):
         proposal.chmod(0o400)
         rejected = self.lookup(expected=5)
         self.assertEqual(rejected["errors"][0]["effect_outcome"], "uncertain")
+        self.assertEqual(rejected["errors"][0]["code"], "artifact_file_invalid")
         self.assertFalse(rejected["ok"])
         self.assertEqual(self.evidence(), before)
         self.assertEqual(len(self.calls.read_text().splitlines()), 1)

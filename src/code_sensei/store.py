@@ -54,12 +54,13 @@ def _private(path: Path, *, directory: bool, optional_ephemeral: bool = False) -
 
 
 @contextlib.contextmanager
-def initialization_guard(root: Path):
+def initialization_guard(root: Path, *, existing=False):
     import fcntl
     path = root / "initialize.lock"
     if path.exists() or path.is_symlink():
         _private(path, directory=False)
-    fd = os.open(path, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    flags = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags if existing else flags | os.O_CREAT, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
         yield
@@ -70,11 +71,13 @@ def initialization_guard(root: Path):
 class Store:
     """One store UUID, immutable records, expected-revision mutations and receipts."""
 
-    def __init__(self, root: str | Path, *, _maintenance: bool = False):
+    def __init__(self, root: str | Path, *, _maintenance: bool = False, _lookup_only: bool = False):
         self.root = Path(root).absolute()
         self._gate_fd = None
         self._maintenance_mode = _maintenance
-        if _maintenance and not (self.root / "state.sqlite3").is_file():
+        self.db_path = self.root / "state.sqlite3"
+        self._lookup_only = _lookup_only
+        if _maintenance and not self.db_path.is_file():
             raise CodeSenseiError("store_missing", "Maintenance requires an existing tagged store.", exit_code=3)
         # Validate every existing selected path component; never resolve an attacker link.
         for part in [self.root, *self.root.parents]:
@@ -82,22 +85,35 @@ class Store:
                 # macOS aliases /var and /tmp are OS-controlled aliases, never selected leaves.
                 if part not in (Path("/var"), Path("/tmp")):
                     raise CodeSenseiError("unsafe_state_path", "A control path traverses a symbolic link.", exit_code=3)
-        if not self.root.exists():
+        if _lookup_only:
+            # A lookup must never initialize or repair the selected State.
+            # Keep other I/O errors distinct from a missing reservation.
+            _private(self.db_path, directory=False)
+            try:
+                size = self.db_path.lstat().st_size
+            except FileNotFoundError:
+                size = 0
+            if not size:
+                raise CodeSenseiError("store_missing", "Select an existing initialized State.", exit_code=4,
+                                      effect_outcome="uncertain")
+        elif not self.root.exists():
             self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
         _private(self.root, directory=True)
         self.blob_root = self.root / "blobs"
-        self.blob_root.mkdir(mode=0o700, exist_ok=True)
+        if not _lookup_only:
+            self.blob_root.mkdir(mode=0o700, exist_ok=True)
         _private(self.blob_root, directory=True)
         import fcntl
         gate = self.root / "maintenance.lock"
         _private(gate, directory=False)
-        self._gate_fd = os.open(gate, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        flags = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+        self._gate_fd = os.open(gate, flags if _lookup_only else flags | os.O_CREAT, 0o600)
         try:
             try:
                 fcntl.flock(self._gate_fd, (fcntl.LOCK_EX if _maintenance else fcntl.LOCK_SH) | fcntl.LOCK_NB)
             except BlockingIOError as exc:
                 raise CodeSenseiError("maintenance_busy", "A trusted client or maintenance operation still owns this store.", exit_code=4) from exc
-            with initialization_guard(self.root):
+            with initialization_guard(self.root, existing=_lookup_only):
                 self._open_database()
             if _maintenance:
                 self._exclusive_database()
@@ -126,14 +142,17 @@ class Store:
             raise CodeSenseiError("maintenance_exclusivity_unproven", "Exclusive SQLite ownership is unproven; close all older clients and preserve the store.", exit_code=3) from exc
 
     def _open_database(self):
-        self.db_path = self.root / "state.sqlite3"
-        if not self.db_path.exists():
+        if not self._lookup_only and not self.db_path.exists():
             fd = os.open(self.db_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
             os.close(fd)
         _private(self.db_path, directory=False)
         for suffix in ("-wal", "-shm"):
             _private(Path(str(self.db_path) + suffix), directory=False, optional_ephemeral=True)
-        self.db = sqlite3.connect(self.db_path, timeout=5, isolation_level=None)
+        if self._lookup_only:
+            # SQLite must observe committed WAL transactions. Do not use immutable mode.
+            self.db = sqlite3.connect(self.db_path.as_uri() + "?mode=ro", uri=True, timeout=5, isolation_level=None)
+        else:
+            self.db = sqlite3.connect(self.db_path, timeout=5, isolation_level=None)
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA foreign_keys=ON")
         self.db.execute("PRAGMA busy_timeout=5000")
@@ -158,8 +177,13 @@ class Store:
                 self.store_uuid = str(uuid.UUID(current_metadata["store_uuid"]))
                 from .maintenance import validate_history_schema
                 validate_history_schema(self)
-        self.db.execute("PRAGMA journal_mode=WAL")
-        self.db.execute("PRAGMA synchronous=FULL")
+        if self._lookup_only:
+            if not version:
+                raise CodeSenseiError("store_missing", "Select an existing initialized State.", exit_code=4,
+                                      effect_outcome="uncertain")
+        else:
+            self.db.execute("PRAGMA journal_mode=WAL")
+            self.db.execute("PRAGMA synchronous=FULL")
         if version == 0:
             # Executescript otherwise commits a prior BEGIN; place BEGIN in the script itself.
             sql = files("code_sensei.resources").joinpath("sql/001-initial.sql").read_text()

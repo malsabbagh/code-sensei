@@ -174,13 +174,7 @@ def main(argv=None):
             print(canonical_bytes(envelope(args.command, data=result)).decode() if json_output else json.dumps(result, indent=2))
             return 0
         from .api import RunService
-        if args.command == "provider-operation":
-            from pathlib import Path
-            from .paths import default_state_dir
-            if not (Path(args.state_dir or default_state_dir()) / "state.sqlite3").is_file():
-                raise CodeSenseiError("provider_operation_unobserved", "Select the original configured State.",
-                                      exit_code=4, effect_outcome="uncertain")
-        with RunService(args.state_dir) as service:
+        with RunService(args.state_dir, _lookup_only=args.command == "provider-operation") as service:
             cmd = args.command
             mutation = {"operation_key": getattr(args, "key", None), "expected_revision": getattr(args, "expected_revision", None)}
             if cmd == "configure-provider": result = service.configure_provider(args.provider, load_json(args.config))

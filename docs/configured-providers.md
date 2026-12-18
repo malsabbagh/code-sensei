@@ -284,8 +284,10 @@ code-sensei --state-dir STATE provider-operation --provider codex --request REQ 
 ```
 
 `RunService.provider_operation(provider, request=request, operation_key=key,
-output=output)` checks the same parsed request and output identity. The
-configured Codex, Claude Code and Antigravity routes support this lookup.
+output=output)` checks the same parsed request and output identity. The CLI
+opens the existing database with SQLite read-only mode, including committed
+WAL data. It cannot initialize an empty database or replace missing locks.
+The configured Codex, Claude Code and Antigravity routes support this lookup.
 Muse uses separate history. The result uses the normal command envelope.
 Treat its native proposal and output paths as private.
 
@@ -297,7 +299,9 @@ Treat its native proposal and output paths as private.
   Preserve both cases as uncertain. Neither authorizes another submission.
 - A different provider, request or output for that key conflicts (exit 3).
   Unreadable or conflicting evidence cannot stand in for a proposal.
-  Keep original State and staged files together for investigation.
+  Keep the original State and staged files together for investigation.
+  For example, a changed proposal can return `artifact_file_invalid` with
+  uncertain effects. This says nothing about whether the provider ran.
 
 ### Configured proposal to frozen candidate (offline example)
 

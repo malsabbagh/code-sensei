@@ -587,11 +587,12 @@ def read_operation(store, provider, *, request, output, key):
     except CodeSenseiError as exc:
         if exc.code == "operation_key_conflict" or exc.effect_outcome == "uncertain":
             raise
-    except (OSError, sqlite3.Error, ValueError, TypeError, KeyError, AttributeError):
-        pass
-    # A failed read is not a negative acknowledgement of the original dispatch.
-    raise CodeSenseiError("provider_operation_unresolved", "Preserve the original operation and evidence.",
-                          exit_code=5, effect_outcome="uncertain")
+        # Preserve the safe diagnostic. A read failure says nothing about
+        # whether the original submission reached the configured owner.
+        raise CodeSenseiError(exc.code, exc.message, exit_code=5, effect_outcome="uncertain") from exc
+    except (OSError, sqlite3.Error, ValueError, TypeError, KeyError, AttributeError) as exc:
+        raise CodeSenseiError("provider_operation_unresolved", "Preserve the original operation and evidence.",
+                              exit_code=5, effect_outcome="uncertain") from exc
 
 
 def run_once(store, provider, *, request, output, key):
