@@ -354,7 +354,7 @@ class RecoveryRegressions(ServiceFixture, unittest.TestCase):
         python = os.environ.get("CODE_SENSEI_REVIEW_PYTHON", sys.executable)
         if not executable:
             try:
-                if importlib.metadata.version("review-sensei") == "0.9.4":
+                if importlib.metadata.version("review-sensei") == "0.9.5":
                     executable = shutil.which("review-sensei")
             except importlib.metadata.PackageNotFoundError:
                 pass

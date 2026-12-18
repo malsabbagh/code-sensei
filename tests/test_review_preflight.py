@@ -21,14 +21,15 @@ from helpers import ServiceFixture
 
 class ReviewPreflightTests(ServiceFixture, unittest.TestCase):
     def test_historical_contract_can_be_read_but_never_submitted_for_new_work(self):
-        spec = self.spec()
-        spec["review"]["contract"] = "0.8.8/v1"
-        archived = seal("task-spec", spec)
-        self.assertEqual(TaskSpec.from_dict(archived).to_dict(), archived)
-        with self.assertRaises(CodeSenseiError) as error:
-            self.service.submit(archived, operation_key="old-policy")
-        self.assertEqual(error.exception.code, "review_contract_unsupported")
-        self.assertEqual(self.invocations(), [])
+        for contract in ("0.8.8/v1", "0.9.4/v1"):
+            spec = self.spec()
+            spec["review"]["contract"] = contract
+            archived = seal("task-spec", spec)
+            self.assertEqual(TaskSpec.from_dict(archived).to_dict(), archived)
+            with self.subTest(contract=contract), self.assertRaises(CodeSenseiError) as error:
+                self.service.submit(archived, operation_key="old-policy")
+            self.assertEqual(error.exception.code, "review_contract_unsupported")
+            self.assertEqual(self.invocations(), [])
 
     def test_widened_validation_does_not_change_the_historical_schema(self):
         with resource_path("schemas/v1/task-spec.schema.json") as path:
@@ -42,8 +43,14 @@ class ReviewPreflightTests(ServiceFixture, unittest.TestCase):
             self.assertEqual(schema_registry().contents(frozen["$id"]), frozen)
 
     def test_prior_submission_is_read_only_not_a_new_policy_admission(self):
+        self._check_prior_submission("0.8.8/v1")
+
+    def test_previous_published_contract_is_read_only_on_replay(self):
+        self._check_prior_submission("0.9.4/v1")
+
+    def _check_prior_submission(self, contract):
         spec = self.spec()
-        spec["review"]["contract"] = "0.8.8/v1"
+        spec["review"]["contract"] = contract
         archived = seal("task-spec", spec)
         # Seed the exact historical operation directly, before the new gate.
         prior = self.service._store.create_run(archived, "historical")
@@ -98,7 +105,7 @@ class ReviewPreflightTests(ServiceFixture, unittest.TestCase):
         old_site = installation.package.parent
         site = self.root / "copy" / "lib" / old_site.parent.name / "site-packages"
         site.mkdir(parents=True)
-        dist = "review_sensei-0.9.4.dist-info"
+        dist = "review_sensei-0.9.5.dist-info"
         for name in ("review_sensei", dist):
             shutil.copytree(old_site / name, site / name, ignore=shutil.ignore_patterns("__pycache__"))
         binary_dir = self.root / "copy" / "bin"
@@ -145,14 +152,15 @@ class ReviewPreflightTests(ServiceFixture, unittest.TestCase):
         spec["review"]["config_digest"] = configure()["config_digest"]
         before, _ = self.submit(seal("task-spec", spec))
         package = site / "review_sensei"
-        origin = site / "review_sensei-0.9.4.dist-info" / "direct_url.json"
+        origin = site / "review_sensei-0.9.5.dist-info" / "direct_url.json"
         wrong_archive = json.loads(origin.read_bytes())
         wrong_archive["archive_info"] = {"hashes": {"sha256": "0" * 64}, "hash": "sha256=" + "0" * 64}
         for name, path, replacement, expected in (
             ("archive", origin, json.dumps(wrong_archive).encode(), "review_artifact_mismatch"),
             ("operation", package / "diff_inventory.py", None, "review_inventory_unavailable"),
             ("schema", package / "schemas/diff-inventory.schema.json", None, "review_inventory_unavailable"),
-            ("same-version", package / "cli.py", b"# Different bytes\n", "review_artifact_mismatch"),
+            ("typed", package / "cli/review_evidence.py", None, "review_artifact_mismatch"),
+            ("same-version", package / "cli/__init__.py", b"# Different bytes\n", "review_artifact_mismatch"),
             ("launcher", script, script.read_bytes() + b"# changed\n", "review_artifact_mismatch"),
         ):
             with self.subTest(name=name), patch("code_sensei.integrations.reviewsensei.run_bounded") as reviewer:

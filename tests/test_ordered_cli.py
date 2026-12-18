@@ -111,7 +111,7 @@ class OrderedCLITests(unittest.TestCase):
             "budget": {"max_attempts": 4, "attempt_seconds": 10, "total_active_seconds": 160,
                 "max_output_bytes": 8_388_608, "attempt_output_bytes": 524_288, "hard_cost_usd": None, "hard_tokens": None},
             "final_verification": {"max_passes": 1, "total_active_seconds": 100, "max_output_bytes": 2_097_152},
-            "review": {"required": True, "integration": "reviewsensei", "contract": "0.9.4/v1",
+            "review": {"required": True, "integration": "reviewsensei", "contract": "0.9.5/v1",
                 "config_digest": sha(self.review_config.read_bytes()), "require_full_coverage": True},
             "publication": None, "qualification": "synthetic",
             "steps": [{"step_id": name, "goal": "Change " + name.lower() + ".py from one to two.",

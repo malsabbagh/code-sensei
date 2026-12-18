@@ -11,7 +11,7 @@ import test_frozen_handoff as fixture
 from code_sensei.api import RunService
 from code_sensei.errors import CodeSenseiError
 from code_sensei.integrations.review_install import (
-    Installation, TYPED_WHEEL, installed_review, installed_typed_review,
+    WHEEL_SHA256, installed_review, installed_typed_review,
 )
 from code_sensei import manager_handoff as importer
 from code_sensei.validation import canonical_bytes, digest
@@ -77,7 +77,7 @@ def review(p, *, required=False, partial=False, omitted=False, exit_code=0, othe
     capture = {"revision": 7, "exit_code": exit_code, **{k: sha(v) for k, v in raw.items()}}
     info = {"task_id": "review", "attempt_id": "review.1", "operation_id": "independent", "admission": request,
             "launcher_sha256": p["launcher_sha256"], "receipt_sha256": "8" * 64,
-            "wheel_sha256": TYPED_WHEEL, "capture": capture}
+            "wheel_sha256": WHEEL_SHA256, "capture": capture}
     return {**p, "review": info, "documents": raw}
 
 
@@ -91,14 +91,13 @@ class ManagerTransfer(unittest.TestCase):
             raise unittest.SkipTest("requires the installed Review schema controls")
         cls.launcher = sha(Path(exe).read_bytes())
         cls.python = python
-        installed = installed_review(exe, python, cls.launcher)
-        # Use real v1 schemas with a *unit-test double* for the typed install.
-        # The exact, separate wheel pair is tested by Manager's installed lane.
-        cls.schemas = Installation(Path("test-only"), installed.schemas, TYPED_WHEEL)
+        cls.installed = installed_review(exe, python, cls.launcher)
 
-    def test_default_release_cannot_qualify_the_typed_peer(self):
+    def test_both_routes_require_the_same_published_wheel(self):
+        self.assertEqual(self.installed.wheel_sha256, WHEEL_SHA256)
+        self.assertEqual(installed_typed_review(self.python, self.launcher), self.installed)
         with self.assertRaises(CodeSenseiError) as refusal:
-            installed_typed_review(self.python, self.launcher)
+            installed_typed_review(self.python, "0" * 64)
         self.assertEqual(refusal.exception.code, "review_artifact_mismatch")
 
     def test_revalidated_transfer_holds_bad_captures_and_never_dispatches_again(self):
@@ -114,10 +113,10 @@ class ManagerTransfer(unittest.TestCase):
         state = f.root / "state"
         p = packet(f.candidate(), raw, run_id, {"command_id": "proposal-1", "request_digest": run["request_digest"],
                                               "configuration_digest": run["configuration_digest"]}, state)
+        p["launcher_sha256"] = self.launcher
         opts = {"run_id": run_id, "journal": "operator.db", "operation_id": "proposal"}
         with (RunService(state) as service,
               patch.object(importer, "_manager", return_value=p) as manager,
-              patch.object(importer, "installed_typed_review", return_value=self.schemas),
               patch("code_sensei.integrations.reviewsensei.run_bounded", side_effect=AssertionError("new review")),
               patch("code_sensei.local_provider_runtime.run", side_effect=AssertionError("new proposal"))):
             for changed in ({"command_id": "other"}, {"configuration_digest": "0" * 64},
@@ -141,6 +140,12 @@ class ManagerTransfer(unittest.TestCase):
                 manager.return_value = review(p, **mutation)
                 with self.subTest(mutation=mutation), self.assertRaises(CodeSenseiError):
                     service.manager_handoff("settle", **opts)
+            manager.return_value = review(p)
+            # A valid capture from the retired development wheel is ineligible.
+            manager.return_value["review"]["wheel_sha256"] = "22cdce4c28e4ba2a0b8bf092cd08908b5a39a935cda9b68972005a254df9d377"
+            with self.assertRaises(CodeSenseiError):
+                service.manager_handoff("settle", **opts)
+            self.assertEqual(service.manager_handoff("read", run_id=run_id), frozen)
             manager.return_value = review(p)
             manager.return_value["documents"]["typed"] += b"\n"
             with self.assertRaises(CodeSenseiError):

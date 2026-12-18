@@ -106,6 +106,7 @@ include src/code_sensei/resources/examples/v2/execution-binding.json
 include src/code_sensei/resources/examples/v2/harness-installation.json
 include src/code_sensei/resources/examples/v2/provider-profile.json
 include src/code_sensei/resources/qualification/v1/proof-manifest.schema.json
+include src/code_sensei/resources/qualification/v1/review-contract-0.9.4.schema.json
 include src/code_sensei/resources/qualification/v1/review-contract.schema.json
 include src/code_sensei/resources/schemas/v1/acceptance.schema.json
 include src/code_sensei/resources/schemas/v1/authority.schema.json

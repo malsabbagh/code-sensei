@@ -19,7 +19,7 @@ import uuid
 
 from .candidate_receipt import receipt
 from .errors import CodeSenseiError
-from .integrations.review_install import TYPED_WHEEL, installed_typed_review
+from .integrations.review_install import WHEEL_SHA256, installed_typed_review
 from .integrations.reviewsensei import validate_inventory, validate_review_documents
 from .provider_evidence import refuse
 from .validation import canonical_bytes, digest, loads
@@ -133,7 +133,7 @@ def _review(packet, installed):
            and type(capture["exit_code"]) is int and capture["exit_code"] == 0
            and type(capture["revision"]) is int and capture["revision"] > 0
            and all(_sha(docs[name]) == capture[name] for name in _DOCS)
-           and info["wheel_sha256"] == TYPED_WHEEL)
+           and info["wheel_sha256"] == WHEEL_SHA256)
     _check(info["launcher_sha256"] == packet["launcher_sha256"]
            and request["snapshot_sha256"] == packet["snapshot_sha256"])
     result, outcome, typed = (loads(docs[name]) for name in _DOCS)
@@ -143,7 +143,7 @@ def _review(packet, installed):
                              "receipt_sha256", "wheel_sha256", "launcher_sha256"}
            and all(type(info[k]) is str and info[k] for k in ("operation_id", "task_id", "attempt_id"))
            and re.fullmatch(r"[0-9a-f]{64}", info["receipt_sha256"])
-           and installed.wheel_sha256 == TYPED_WHEEL and request == typed["admission"]
+           and installed.wheel_sha256 == WHEEL_SHA256 and request == typed["admission"]
            and canonical_bytes(typed["inventory"]) == canonical_bytes(packet["inventory"])
            and request["schema"] == "review-sensei.evidence-request/1"
            and re.fullmatch(r"[0-9a-f]{64}", request["invocation_id"])

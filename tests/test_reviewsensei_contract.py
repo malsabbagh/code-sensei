@@ -117,7 +117,7 @@ class ReviewProcessOutcomeTests(unittest.TestCase):
             "        if null>2: os.close(null)\n"
             "        time.sleep(0.4)\n"
             "        os._exit(0)\n"
-            f"print('review-sensei 0.9.4' if stage=='version' else ({inventory!r} if stage=='inventory' else '{{}}'),flush=True)\n"
+            f"print('review-sensei 0.9.5' if stage=='version' else ({inventory!r} if stage=='inventory' else '{{}}'),flush=True)\n"
             f"if stage=={slow_stage!r}: time.sleep(3)\n"
         )
         for path in (schema_executable, executable):
@@ -287,7 +287,7 @@ class ReviewProcessOutcomeTests(unittest.TestCase):
     def test_confirmed_postdispatch_release_failure_is_known(self):
         root, adapter, invoke = self.invocation("unsupported-version")
         source = Path(adapter.executable)
-        source.write_text(source.read_text().replace("review-sensei 0.9.4", "review-sensei 99.0.0"))
+        source.write_text(source.read_text().replace("review-sensei 0.9.5", "review-sensei 99.0.0"))
         adapter = ReviewSenseiAdapter(source, python_executable=adapter.python_executable)
         with self.assertRaises(CodeSenseiError) as failure:
             adapter.review(DIFF, self.subject, config_path=root / "config.yml", qualification="synthetic",
@@ -306,12 +306,12 @@ class ReleasedReviewTests(unittest.TestCase):
         cls.executable = os.environ.get("CODE_SENSEI_REVIEW_EXECUTABLE")
         if not cls.executable:
             try:
-                if importlib.metadata.version("review-sensei") == "0.9.4":
+                if importlib.metadata.version("review-sensei") == "0.9.5":
                     cls.executable = shutil.which("review-sensei")
             except importlib.metadata.PackageNotFoundError:
                 pass
         if not cls.executable:
-            raise unittest.SkipTest("optional released 0.9.4 integration environment unavailable; installed harness requires it")
+            raise unittest.SkipTest("optional released 0.9.5 integration environment unavailable; installed harness requires it")
 
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
@@ -333,7 +333,7 @@ class ReleasedReviewTests(unittest.TestCase):
 
     def test_actual_released_fixture_contract(self):
         receipt = self.review()
-        self.assertEqual(receipt.version, "0.9.4")
+        self.assertEqual(receipt.version, "0.9.5")
         measured = self.adapter._installation(self.root)
         self.assertEqual(receipt.to_dict()["wheel_sha256"], measured.wheel_sha256)
         self.assertEqual(receipt.outcome["provider_calls"], 1)
@@ -498,7 +498,10 @@ class ReleasedReviewTests(unittest.TestCase):
             outcome = json.loads(checked("outcome.json", receipt["outcome_sha256"]))
             self.assertEqual(receipt["schema"], "review-sensei.qualification.receipt/1")
             self.assertEqual(request["schema"], "review-sensei.qualification.request/1")
-            self.assertEqual(request["wheel_sha256"], WHEEL_SHA256)
+            # Preserve the historical producer bytes. This offline vector cannot
+            # authenticate a new dispatch or a current Manager settlement.
+            self.assertEqual(request["wheel_sha256"], "83f64f830198ebb7f708762f9f2c8500353d978ea6f011d202c4056c16f21264")
+            self.assertNotEqual(request["wheel_sha256"], WHEEL_SHA256)
             self.assertEqual(request["generation_profile"], "git-diff-binary-v1")
             self.assertEqual(request["profile"], "fixture")
             self.assertEqual((request["provider"], request["model"]), ("fixture", "fixture-v1"))
@@ -564,7 +567,7 @@ class ReleasedReviewTests(unittest.TestCase):
         self.assertFalse((self.root / "invocation" / "result.json").exists())
 
     def test_unsupported_release_and_missing_fresh_output_block(self):
-        for version in ("99.0.0", "0.9.4"):
+        for version in ("99.0.0", "0.9.5"):
             fake=self.root / ("fake-review-"+version)
             fake.write_text(f"#!{sys.executable}\nimport sys\nif '--version' in sys.argv: print('review-sensei {version}')\n")
             fake.chmod(0o700)

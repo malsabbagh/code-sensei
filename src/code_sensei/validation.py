@@ -190,8 +190,10 @@ def _validation_schema(name: str, version: str) -> dict[str, Any]:
         legacy = document["properties"]["review"]
         if legacy["properties"]["contract"] == {"const": "0.8.8/v1"}:
             root = resources.files("code_sensei.resources")
-            current = loads(root.joinpath("qualification", "v1", "review-contract.schema.json").read_bytes())
-            properties = {**document["properties"], "review": {"oneOf": [legacy, current]}}
+            qualification = root.joinpath("qualification", "v1")
+            previous = loads(qualification.joinpath("review-contract-0.9.4.schema.json").read_bytes())
+            current = loads(qualification.joinpath("review-contract.schema.json").read_bytes())
+            properties = {**document["properties"], "review": {"oneOf": [legacy, previous, current]}}
             return {**document, "properties": properties}
     return document
 

@@ -14,7 +14,7 @@ registry release is implied by these commands.
 
 ```sh
 python3 -m venv .venv
-.venv/bin/python -m pip install 'https://github.com/malsabbagh/review-sensei/releases/download/v0.9.4/review_sensei-0.9.4-py3-none-any.whl#sha256=83f64f830198ebb7f708762f9f2c8500353d978ea6f011d202c4056c16f21264'
+.venv/bin/python -m pip install 'https://github.com/malsabbagh/review-sensei/releases/download/v0.9.5/review_sensei-0.9.5-py3-none-any.whl#sha256=c3c32333d2b601dc58c45f4123a0400b887cf2e407b8ddca1fa9447bad907e62'
 .venv/bin/python -m pip install '/absolute/path/code_sensei-0.1.0a1-py3-none-any.whl[review]'
 .venv/bin/code-sensei --version
 .venv/bin/code-sensei guide fixture
@@ -24,8 +24,8 @@ python3 -m venv .venv
 
 The guides are installed package resources and work from an empty directory.
 Reading a guide does not create a state store. The optional extra pins
-ReviewSensei 0.9.4; its published wheel has SHA-256
-`83f64f830198ebb7f708762f9f2c8500353d978ea6f011d202c4056c16f21264`.
+ReviewSensei 0.9.5; its published wheel has SHA-256
+`c3c32333d2b601dc58c45f4123a0400b887cf2e407b8ddca1fa9447bad907e62`.
 Use the wheel URL above or that exact wheel by local path. A version-only index
 install does not preserve the archive hash in pip's direct URL receipt. If the
 extra is already installed from an index, reinstall the pinned wheel with
@@ -132,7 +132,7 @@ def submit(name):
                         "allowed_effects": ["execute", "verify", "commit_candidate"]},
         "budget": {"max_attempts": 2, "attempt_seconds": 5 if name == "recovery-example" else 15, "total_active_seconds": 60,
                    "max_output_bytes": 1048576, "hard_cost_usd": None, "hard_tokens": None},
-        "review": {"required": True, "integration": "reviewsensei", "contract": "0.9.4/v1",
+        "review": {"required": True, "integration": "reviewsensei", "contract": "0.9.5/v1",
                    "config_digest": hashlib.sha256(config.read_bytes()).hexdigest(), "require_full_coverage": True},
         "publication": None, "qualification": "synthetic"}
     run = service.submit(task, operation_key="submit-" + name)

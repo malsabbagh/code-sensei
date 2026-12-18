@@ -12,7 +12,7 @@ The current lock/qualification inventory records:
 | referencing | 0.37.0 | MIT |
 | rpds-py | 2026.6.3 | MIT |
 | typing_extensions | 4.16.0 | PSF-2.0 |
-| ReviewSensei (optional, separately installed) | 0.9.4 | MIT |
+| ReviewSensei (optional, separately installed) | 0.9.5 | MIT |
 | ReviewSensei raw-schema test fixtures (four unmodified JSON files, source distribution only) | 0.8.12 | MIT; included upstream notice |
 | ReviewSensei correspondence test vector (seven unmodified files, source distribution only) | 0.9.4 | MIT; included upstream notice |
 | build | 1.6.1 | MIT |
@@ -31,7 +31,7 @@ The four released 0.8.12 schemas in `tests/fixtures/reviewsensei-0.8.12/` are
 offline validation inputs, not an embedded reviewer. Their `PROVENANCE.json`
 pins each original wheel member, raw bytes and published wheel hash. The
 adjacent upstream `LICENSE` retains the required MIT notice. They are included
-in the source distribution for tests, not in the runtime wheel. The pinned 0.9.4
+in the source distribution for tests, not in the runtime wheel. The pinned 0.9.5
 review extra is independent of this historical observation contract. No 0.8.12 engine
 source is copied or imported by the new observation reader.
 
