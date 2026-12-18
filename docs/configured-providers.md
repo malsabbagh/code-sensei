@@ -337,6 +337,23 @@ replay behavior. Older clients can refuse the extended reservation shape.
 Keep the initiating version available. Do not edit State or manufacture
 a replacement key to recover a pending operation.
 
+### Inspect an existing configuration before reserving work
+
+Use `--existing-state` to require a specific, already initialized store.
+
+```sh
+code-sensei --state-dir STATE providers --existing-state --json
+code-sensei --state-dir STATE prepare-provider-task codex --request REQ --existing-state --json
+```
+
+Both commands use the existing read-only SQLite connection policy. They refuse
+a missing explicit State path, an empty store or missing coordination locks.
+SQLite can create transient shared-memory and write-ahead log files while
+reading. The commands do not initialize a store, create a reservation, invoke
+a provider or repair missing evidence. Treat a failed inspection as a hold.
+Pin the observed configuration and plan digests at submission. A successful
+inspection grants no authority and cannot prevent a later configuration change.
+
 ### Look up an existing configured operation
 
 If the response to a keyed `run` was lost, use the original private State,
@@ -408,6 +425,26 @@ supplies a candidate locally, not a QA verdict. These files do not grant
 [Review import](https://github.com/malsabbagh/code-sensei/issues/74) or
 [final settlement](https://github.com/malsabbagh/code-sensei/issues/83).
 Ordinary standalone review and Muse's separate history are unchanged.
+
+### Check the settlement reader before any provider call
+
+Run `code-sensei manager-handoff-policy --json` in the intended installation.
+This reports the declared identities and limits of the keyed reader, including the
+Code provider and requested model, Review wheel and payload digests, policy,
+configuration, stage, receipt schemas and interaction counts. It opens no
+State, journal or checkout, starts no provider and works without either peer.
+It does not inspect a handoff, journal binding, original operation or frozen
+candidate. Those checks still run on the specific evidence during freeze and
+settlement. Reading the policy cannot establish the installed peer identities,
+actual routing, remaining budget or acceptance of any candidate. It grants
+no dispatch authority.
+
+For a real implementation, run
+`code-sensei manager-handoff-policy --require-live --json` first.
+This release refuses with exit 3, `manager_live_handoff_unsupported`
+and `not_sent`. Stop before dispatch. A local model, a configuration
+digest or an ordinary Review result cannot qualify this transfer.
+An older CLI that lacks the command provides no evidence of eligibility.
 
 ### Installed Manager handoff: synthetic only
 

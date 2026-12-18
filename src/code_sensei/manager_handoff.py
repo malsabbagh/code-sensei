@@ -17,9 +17,10 @@ import sys
 import sysconfig
 import uuid
 
+from . import __version__
 from .candidate_receipt import receipt
 from .errors import CodeSenseiError
-from .integrations.review_install import WHEEL_SHA256, installed_typed_review
+from .integrations.review_install import PAYLOAD_SHA256, RELEASE, WHEEL_SHA256, installed_typed_review
 from .integrations.reviewsensei import validate_inventory, validate_review_documents
 from .provider_evidence import refuse
 from .validation import canonical_bytes, digest, loads
@@ -33,6 +34,37 @@ _PROPOSAL_FIELDS = frozenset({
 _SCHEMA = "code-sensei.manager-handoff/1"
 _POLICY = "2020dafacc81c79e02f134fc66d5b0f2c64a5e9c53cff1e5e66d364d3d7b3e9f"
 _DOCS = ("result", "outcome", "typed")
+_MANAGER = "sensei.manager.keyed-review/1"
+_QUALIFICATION = "synthetic"
+_CODE_PROVIDER, _CODE_MODEL, _SUBMISSIONS = "codex", "synthetic-model", 1
+_REVIEW_PROVIDER, _REVIEW_MODEL = "fixture", "fixture-v1"
+_INTERACTIONS = (1, 0, 0)
+_REQUEST = "review-sensei.evidence-request/1"
+_EVIDENCE = "review-sensei.evidence/1"
+_STAGE = "typed-correctness-v1"
+_CONFIG = hashlib.sha256(b"schema: 1\n").hexdigest()
+
+
+def reader_policy(*, require_live=False):
+    """Describe this reader without opening State, Manager, a checkout or a provider."""
+    if require_live:
+        raise CodeSenseiError("manager_live_handoff_unsupported",
+                              "The keyed reader accepts only synthetic Code and typed fixture Review.",
+                              exit_code=3)
+    responses, retries, structural = _INTERACTIONS
+    return {
+        "schema": "code-sensei.manager-handoff-policy/1", "version": __version__,
+        "scope": "reader_requirements", "qualification": _QUALIFICATION,
+        "live_supported": False, "dispatch_authorized": False,
+        "manager_schema": _MANAGER, "receipt_schema": _SCHEMA,
+        "code": {"provider": _CODE_PROVIDER, "requested_model": _CODE_MODEL,
+                 "controller_submissions": _SUBMISSIONS},
+        "review": {"version": RELEASE, "wheel_sha256": WHEEL_SHA256, "payload_sha256": PAYLOAD_SHA256,
+                   "provider": _REVIEW_PROVIDER, "model": _REVIEW_MODEL, "stage": _STAGE,
+                   "policy_sha256": _POLICY, "config_sha256": _CONFIG, "request_schema": _REQUEST,
+                   "evidence_schema": _EVIDENCE, "fixture_responses": responses,
+                   "retries": retries, "structural_retries": structural},
+    }
 
 
 def _check(condition):
@@ -68,7 +100,7 @@ def _manager(path, operation_id, *, settle):
 
 
 def _common(run_id, binding):
-    return {"schema": _SCHEMA, "run_id": run_id, "binding": binding, "qualification": "synthetic",
+    return {"schema": _SCHEMA, "run_id": run_id, "binding": binding, "qualification": _QUALIFICATION,
             "native_app_approval": "not_observed", "publication": None}
 
 
@@ -105,9 +137,9 @@ def _verify_owner(store, run_id, packet):
     observed = receipt(store, repository=c["repository"], candidate=c, run_id=run_id)
     native = observed["implementation"]
     _check(observed["state"] == "candidate_observed" and observed["independently_accepted"] is False
-           and native["run_id"] == run_id and native["provider"] == "codex"
-           and native["requested_model"] == "synthetic-model"
-           and type(native["controller_submissions"]) is int and native["controller_submissions"] == 1
+           and native["run_id"] == run_id and native["provider"] == _CODE_PROVIDER
+           and native["requested_model"] == _CODE_MODEL
+           and type(native["controller_submissions"]) is int and native["controller_submissions"] == _SUBMISSIONS
            and native["configuration_digest"] == pin["configuration_digest"]
            and native["request_digest"] == pin["request_digest"])
     event_sha = native["native_event"]["sha256"]
@@ -156,33 +188,34 @@ def _review(packet, installed):
            and re.fullmatch(r"[0-9a-f]{64}", info["receipt_sha256"])
            and installed.wheel_sha256 == WHEEL_SHA256 and request == typed["admission"]
            and canonical_bytes(typed["inventory"]) == canonical_bytes(packet["inventory"])
-           and request["schema"] == "review-sensei.evidence-request/1"
+           and request["schema"] == _REQUEST
            and re.fullmatch(r"[0-9a-f]{64}", request["invocation_id"])
            and request["base_sha"] == candidate["base_commit"] and request["head_sha"] == candidate["commit"]
            and request["diff_sha256"] == candidate["diff_sha256"]
-           and request["config_sha256"] == _sha(b"schema: 1\n")
-           and request["provider"] == result["provider"] == "fixture"
-           and request["model"] == result["model"] == "fixture-v1"
+           and request["config_sha256"] == _CONFIG
+           and request["provider"] == result["provider"] == _REVIEW_PROVIDER
+           and request["model"] == result["model"] == _REVIEW_MODEL
            and request["fixture_sha256"] == fixture and result["comments"] == [])
     subject = {"base_commit": candidate["base_commit"], "candidate_commit": candidate["commit"],
                "diff_sha256": candidate["diff_sha256"]}
     validate_review_documents(result, outcome, schemas=installed.schemas, diff=packet["patch"],
                               inventory=typed["inventory"], subject=subject, exit_code=capture["exit_code"],
-                              qualification="synthetic", expected_provider="fixture")
+                              qualification=_QUALIFICATION, expected_provider=_REVIEW_PROVIDER)
     stage = typed["stage_output"]
     _check(set(stage) == {"summary", "candidates"} and stage["candidates"] == []
            and type(stage["summary"]) is str and stage["summary"].strip() == result["summary"]
            and result["summary"] and result["learning_proposals"] == []
-           and result["evidence_policy"] == "legacy" and outcome["stage_summary"] == {"typed-correctness-v1": "complete"}
-           and (outcome["provider_calls"], outcome["retry_attempts"], outcome["structural_retries"]) == (1, 0, 0))
-    verified = {"summary": result["summary"], "comments": [], "provider": "fixture", "model": "fixture-v1",
+           and result["evidence_policy"] == "legacy" and outcome["stage_summary"] == {_STAGE: "complete"}
+           and canonical_bytes([outcome["provider_calls"], outcome["retry_attempts"], outcome["structural_retries"]])
+           == canonical_bytes(list(_INTERACTIONS)))
+    verified = {"summary": result["summary"], "comments": [], "provider": _REVIEW_PROVIDER, "model": _REVIEW_MODEL,
                 "review_status": "complete", "learning_proposals": [], "evidence_policy": "confirmed",
                 "review_verdict": {"schema_version": "1.0", "policy_digest": _POLICY, "selected_admission": "",
                                    "selected_comments_sha256": _sha(b"[]"), "unselected_blocking_defect": False,
                                    "unselected_human_decision": False}}
     stage_sha = _wire_sha(stage)
-    expected = {"schema": "review-sensei.evidence/1", "admission": request, "inventory": typed["inventory"],
-                "coverage": result["coverage"], "stage": "typed-correctness-v1", "stage_output": stage,
+    expected = {"schema": _EVIDENCE, "admission": request, "inventory": typed["inventory"],
+                "coverage": result["coverage"], "stage": _STAGE, "stage_output": stage,
                 "response_sha256": fixture, "stage_output_sha256": stage_sha,
                 "result_sha256": capture["result"], "outcome_sha256": capture["outcome"],
                 "exit_code": capture["exit_code"],
@@ -200,7 +233,7 @@ def _load(store, run_id, kind):
         return None
     data = loads(store.get_blob(ref["sha256"]))
     _check(ref == {"sha256": digest(data)} and data["schema"] == _SCHEMA and data["run_id"] == run_id
-           and data["qualification"] == "synthetic" and data["publication"] is None
+           and data["qualification"] == _QUALIFICATION and data["publication"] is None
            and data["native_app_approval"] == "not_observed")
     if kind == "freeze":
         _check(data["state"] == "candidate_observed" and data["independently_accepted"] is False
@@ -257,7 +290,7 @@ def handoff(store, phase, *, run_id, journal, operation_id):
         settle = phase == "settle"
         packet = _manager(journal, operation_id, settle=settle)
         settings = packet["settings"]
-        _check(packet["schema"] == "sensei.manager.keyed-review/1" and settings["run_id"] == run_id
+        _check(packet["schema"] == _MANAGER and settings["run_id"] == run_id
                and packet["binding"]["operation_id"] == operation_id and str(store.root) == settings["state_dir"])
         _check_location(store.root, packet["state_identity"])
         repo = Path(settings["candidate"]["repository"])

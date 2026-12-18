@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -66,6 +67,59 @@ class CLITests(StoreFixture):
             result = self.cli("--state-dir", str(new), flag, with_state=False)
             self.assertIn("code-sensei", result.stdout.lower())
             self.assertFalse(new.exists())
+
+    def test_manager_handoff_policy_needs_no_state_or_installed_peers(self):
+        from code_sensei import __version__
+        from code_sensei.integrations.review_install import PAYLOAD_SHA256, RELEASE, WHEEL_SHA256
+
+        missing = self.root / "absent" / "unused-state"
+        args = ("--state-dir", str(missing), "--json", "manager-handoff-policy")
+        result = self.cli(*args, with_state=False)
+        self.assertFalse(missing.parent.exists())
+        self.assertEqual(result.stderr, "")
+        env = json.loads(result.stdout)
+        self.assertEqual(validate("command-result", env), env)
+        self.assertTrue(env["ok"])
+        self.assertIsNone(env["run_id"])
+        policy = env["data"]
+        self.assertEqual(policy["schema"], "code-sensei.manager-handoff-policy/1")
+        self.assertEqual(policy["version"], __version__)
+        self.assertEqual(policy["scope"], "reader_requirements")
+        self.assertEqual(policy["qualification"], "synthetic")
+        self.assertIs(policy["live_supported"], False)
+        self.assertIs(policy["dispatch_authorized"], False)
+        self.assertEqual(policy["manager_schema"], "sensei.manager.keyed-review/1")
+        self.assertEqual(policy["receipt_schema"], "code-sensei.manager-handoff/1")
+        self.assertEqual(policy["code"], {"provider": "codex", "requested_model": "synthetic-model",
+                                          "controller_submissions": 1})
+        review = policy["review"]
+        self.assertEqual((review["version"], review["wheel_sha256"], review["payload_sha256"]),
+                         (RELEASE, WHEEL_SHA256, PAYLOAD_SHA256))
+        self.assertEqual((review["provider"], review["model"]), ("fixture", "fixture-v1"))
+        self.assertEqual((review["fixture_responses"], review["retries"], review["structural_retries"]),
+                         (1, 0, 0))
+        self.assertEqual(review["policy_sha256"], "2020dafacc81c79e02f134fc66d5b0f2c64a5e9c53cff1e5e66d364d3d7b3e9f")
+        self.assertEqual(review["stage"], "typed-correctness-v1")
+        self.assertEqual(review["config_sha256"], hashlib.sha256(b"schema: 1\n").hexdigest())
+        self.assertEqual(review["evidence_schema"], "review-sensei.evidence/1")
+        self.assertEqual(review["request_schema"], "review-sensei.evidence-request/1")
+        self.assertNotIn(str(self.root), result.stdout)
+        self.assertEqual(self.envelope("manager-handoff-policy"), env)
+
+    def test_live_handoff_preflight_refuses_before_store_or_provider_access(self):
+        missing = self.root / "absent" / "unused-state"
+        result = self.cli("--state-dir", str(missing), "manager-handoff-policy", "--require-live",
+                          "--json", expected=3, with_state=False)
+        self.assertFalse(missing.parent.exists())
+        error = json.loads(result.stdout)
+        self.assertEqual(validate("command-result", error), error)
+        self.assertFalse(error["ok"])
+        self.assertIsNone(error["run_id"])
+        self.assertEqual(error["errors"][0]["code"], "manager_live_handoff_unsupported")
+        self.assertEqual(error["errors"][0]["effect_outcome"], "not_sent")
+        self.assertFalse(error["errors"][0]["retryable"])
+        self.assertNotIn(str(self.root), result.stdout + result.stderr)
+        self.assertEqual(self.cli("manager-handoff-policy", "--require-live", expected=3).returncode, 3)
 
     def test_status_and_events_do_not_change_revision_or_launch_work(self):
         before = self.store.run(self.run["run_id"])
