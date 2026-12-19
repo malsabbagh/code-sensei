@@ -3,7 +3,10 @@ from copy import deepcopy
 from pathlib import Path
 import os
 import shutil
+import subprocess
 import sys
+import sysconfig
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -14,7 +17,7 @@ from code_sensei.integrations.review_install import (
     WHEEL_SHA256, installed_review, installed_typed_review,
 )
 from code_sensei import manager_handoff as importer
-from code_sensei.validation import canonical_bytes, digest
+from code_sensei.validation import canonical_bytes, digest, loads
 
 sha = fixture.sha
 POLICY = "2020dafacc81c79e02f134fc66d5b0f2c64a5e9c53cff1e5e66d364d3d7b3e9f"
@@ -124,7 +127,7 @@ class ManagerTransfer(unittest.TestCase):
             installed_typed_review(self.python, "0" * 64)
         self.assertEqual(refusal.exception.code, "review_artifact_mismatch")
 
-    def test_revalidated_transfer_holds_bad_captures_and_never_dispatches_again(self):
+    def applied_proposal(self):
         f = fixture.FrozenHandoffTests()
         self.addCleanup(f.doCleanups)
         f.setUp()
@@ -138,6 +141,11 @@ class ManagerTransfer(unittest.TestCase):
         p = packet(f.candidate(), raw, run_id, {"command_id": "proposal-1", "request_digest": run["request_digest"],
                                               "configuration_digest": run["configuration_digest"]}, state)
         p["launcher_sha256"] = self.launcher
+        return f, run, p
+
+    def test_revalidated_transfer_holds_bad_captures_and_never_dispatches_again(self):
+        f, run, p = self.applied_proposal()
+        run_id, state = run["run_id"], f.root / "state"
         opts = {"run_id": run_id, "journal": "operator.db", "operation_id": "proposal"}
         with (RunService(state) as service,
               patch.object(importer, "_manager", return_value=p) as manager,
@@ -195,6 +203,77 @@ class ManagerTransfer(unittest.TestCase):
         self.assertEqual(f.cli("manager-handoff", "read", "--run-id", run_id)["data"], accepted)
         self.assertEqual(f.cli(*f.run_args)["data"], run)
         self.assertEqual(f.calls.read_text().splitlines(), [run["request_digest"]])
+
+    def test_standalone_cli_reads_retained_handoffs_and_refuses_changes_without_manager(self):
+        work = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        f, run, p = self.applied_proposal()
+        state, journal = f.root / "state", work / "operator.db"
+        opts = {"run_id": run["run_id"], "journal": str(journal), "operation_id": "proposal"}
+
+        # Only the producer uses the synthetic exchange. Copy quiescent State
+        # after closing each service, preserving both stages of the same run.
+        with RunService(state) as service, patch.object(importer, "_manager", return_value=p):
+            frozen = service.manager_handoff("freeze", **opts)
+        shutil.copytree(state, work / "frozen")
+        p["frozen_sha256"] = digest(frozen)
+        with RunService(state) as service, patch.object(importer, "_manager", return_value=review(p)):
+            accepted = service.manager_handoff("settle", **opts)
+        shutil.copytree(state, work / "accepted")
+        self.assertEqual((frozen["state"], accepted["state"]), ("candidate_observed", "accepted"))
+        self.assertEqual(accepted["frozen_sha256"], digest(frozen))
+        self.assertEqual(accepted["binding"], frozen["binding"])
+        self.assertEqual(f.calls.read_text().splitlines(), [run["request_digest"]])
+        self.assertTrue(f.doCleanups())
+        self.assertFalse(f.root.exists())
+
+        # The producer job supplies a second, Code-only wheel installation.
+        # Installed wheel and sdist suites also exercise their own console.
+        scripts = Path(os.environ.get("CODE_SENSEI_STANDALONE_BIN", sysconfig.get_path("scripts")))
+        env = {"PATH": str(scripts) + os.pathsep + os.defpath, "HOME": str(work), "TMPDIR": str(work),
+               "PYTHONNOUSERSITE": "1", "PYTHONDONTWRITEBYTECODE": "1",
+               # Give unexpected warnings a traceback in the installed console.
+               "PYTHONWARNINGS": "error"}
+
+        def snapshot():
+            entries = {}
+            for path in (work, *work.rglob("*")):
+                info = path.stat()
+                content = "directory" if path.is_dir() else sha(path.read_bytes())
+                # Same-name replacements can preserve both mode and contents.
+                entries[path.relative_to(work)] = (info.st_mode, content, info.st_dev, info.st_ino)
+            return entries
+
+        retained = snapshot()
+        self.assertFalse(journal.exists())
+
+        def invoke(name, phase, *extra, code=0):
+            command = [scripts / "code-sensei", "--state-dir", work / name, "--json", "manager-handoff",
+                       phase, "--run-id", run["run_id"], *extra]
+            result = subprocess.run(command, cwd=work, env=env, capture_output=True, timeout=30)
+            self.assertEqual(result.returncode, code, result.stderr)
+            self.assertEqual(result.stderr, b"")
+            self.assertEqual(snapshot(), retained)
+            self.assertFalse(f.root.exists())
+            value = loads(result.stdout)
+            self.assertEqual(result.stdout, canonical_bytes(value) + b"\n")
+            return value
+
+        for name, receipt in (("frozen", frozen), ("accepted", accepted)):
+            with self.subTest(stage=name):
+                observed = invoke(name, "read")
+                self.assertTrue(observed["ok"])
+                self.assertEqual(observed["data"], receipt)
+                self.assertIs(receipt["independently_accepted"], name == "accepted")
+                self.assertEqual(receipt["qualification"], "synthetic")
+                self.assertIsNone(receipt["publication"])
+                self.assertEqual(receipt["native_app_approval"], "not_observed")
+                for phase in ("freeze", "settle"):
+                    refused = invoke(name, phase, "--journal", journal, "--operation-id", opts["operation_id"], code=3)
+                    self.assertFalse(refused["ok"])
+                    error, = refused["errors"]
+                    self.assertEqual((error["code"], error["effect_outcome"]),
+                                     ("manager_exchange_unavailable", "not_sent"))
+                self.assertEqual(invoke(name, "read"), observed)
 
     def test_bound_operation_checks_the_manager_subject_before_freeze(self):
         self.check_bound_operation(managed=False)
