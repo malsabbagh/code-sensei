@@ -235,8 +235,11 @@ class ManagerTransfer(unittest.TestCase):
                "PYTHONWARNINGS": "error"}
 
         def snapshot():
-            return {path.relative_to(work): sha(path.read_bytes()) if path.is_file() else None
-                    for path in work.rglob("*")}
+            entries = {}
+            for path in work.rglob("*"):
+                content = "directory" if path.is_dir() else sha(path.read_bytes())
+                entries[path.relative_to(work)] = (path.stat().st_mode, content)
+            return entries
 
         retained = snapshot()
         self.assertFalse(journal.exists())
