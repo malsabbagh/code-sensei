@@ -230,7 +230,9 @@ class ManagerTransfer(unittest.TestCase):
         # Installed wheel and sdist suites also exercise their own console.
         scripts = Path(os.environ.get("CODE_SENSEI_STANDALONE_BIN", sysconfig.get_path("scripts")))
         env = {"PATH": str(scripts) + os.pathsep + os.defpath, "HOME": str(work), "TMPDIR": str(work),
-               "PYTHONNOUSERSITE": "1", "PYTHONDONTWRITEBYTECODE": "1"}
+               "PYTHONNOUSERSITE": "1", "PYTHONDONTWRITEBYTECODE": "1",
+               # Give unexpected warnings a traceback in the installed console.
+               "PYTHONWARNINGS": "error"}
 
         def snapshot():
             return {path.relative_to(work): sha(path.read_bytes()) if path.is_file() else None
@@ -243,7 +245,8 @@ class ManagerTransfer(unittest.TestCase):
             command = [scripts / "code-sensei", "--state-dir", work / name, "--json", "manager-handoff",
                        phase, "--run-id", run["run_id"], *extra]
             result = subprocess.run(command, cwd=work, env=env, capture_output=True, timeout=30)
-            self.assertEqual((result.returncode, result.stderr), (code, b""))
+            self.assertEqual(result.returncode, code, result.stderr)
+            self.assertEqual(result.stderr, b"")
             self.assertEqual(snapshot(), retained)
             self.assertFalse(f.root.exists())
             value = loads(result.stdout)
