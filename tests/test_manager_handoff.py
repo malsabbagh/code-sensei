@@ -236,9 +236,11 @@ class ManagerTransfer(unittest.TestCase):
 
         def snapshot():
             entries = {}
-            for path in work.rglob("*"):
+            for path in (work, *work.rglob("*")):
+                info = path.stat()
                 content = "directory" if path.is_dir() else sha(path.read_bytes())
-                entries[path.relative_to(work)] = (path.stat().st_mode, content)
+                # Same-name replacements can preserve both mode and contents.
+                entries[path.relative_to(work)] = (info.st_mode, content, info.st_dev, info.st_ino)
             return entries
 
         retained = snapshot()
