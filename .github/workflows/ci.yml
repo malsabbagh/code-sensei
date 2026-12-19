@@ -58,7 +58,24 @@ jobs:
           acquire_review(None, Path(os.environ['RUNNER_TEMP']) / 'review_sensei-0.9.5-py3-none-any.whl')
           PY
           python -m pip --isolated install --no-deps "$RUNNER_TEMP/review_sensei-0.9.5-py3-none-any.whl"
+      - name: Prepare a standalone Code reader for retained handoffs
+        run: |
+          python -m venv "$RUNNER_TEMP/code-only"
+          reader="$RUNNER_TEMP/code-only/bin/python"
+          "$reader" -m pip --isolated install --require-hashes -r requirements-dev.lock
+          "$reader" -m pip --isolated install --no-deps dist/*.whl
+          "$reader" -m pip check
+          "$reader" -I - <<'PY'
+          from importlib import metadata, util
+          for module, name in (("manager_sensei", "manager-sensei"), ("qasensei", "qa-sensei"),
+                               ("review_sensei", "review-sensei")):
+              if util.find_spec(module) is not None or any(metadata.distributions(name=name)):
+                  raise SystemExit(f"Unexpected peer in standalone reader: {name}")
+          print("Standalone Code reader confirmed without Manager, Review or QA")
+          PY
       - name: Run behavior, process, store, and boundary tests
+        env:
+          CODE_SENSEI_STANDALONE_BIN: ${{ runner.temp }}/code-only/bin
         run: python -m unittest discover -s tests -v
       - name: Check documentation and whitespace
         run: |
