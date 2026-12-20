@@ -1,0 +1,94 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:code-sensei:schema:v2.12:build-verification",
+  "$comment": "Closed build-lineage verification output usable without State or private product imports.",
+  "type": "object",
+  "properties": {
+    "schema": {
+      "const": "sensei.code.build-verification/1.0"
+    },
+    "receipt_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "operation_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "stage": {
+      "enum": [
+        "baseline",
+        "pre_merge",
+        "landed"
+      ]
+    },
+    "scope": {
+      "enum": [
+        "story",
+        "integrated_feature",
+        "release"
+      ]
+    },
+    "commit": {
+      "type": "string",
+      "maxLength": 40,
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "tree": {
+      "type": "string",
+      "maxLength": 40,
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "output_sha256": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "observed_artifact_sha256": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "artifact_match": {
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
+    "lineage_status": {
+      "enum": [
+        "verified",
+        "unverified",
+        "mismatch"
+      ]
+    },
+    "source_qualified": {
+      "type": "boolean"
+    },
+    "reasons": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    }
+  },
+  "required": [
+    "schema",
+    "receipt_id",
+    "operation_id",
+    "stage",
+    "scope",
+    "commit",
+    "tree",
+    "output_sha256",
+    "observed_artifact_sha256",
+    "artifact_match",
+    "lineage_status",
+    "source_qualified",
+    "reasons"
+  ],
+  "additionalProperties": false
+}

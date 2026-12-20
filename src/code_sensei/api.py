@@ -397,6 +397,21 @@ class RunService:
         return receipt(self._store, repository=repository, candidate=candidate, run_id=run_id,
                        local_review_digest=local_review_digest)
 
+    def record_build_receipt(self, request):
+        """Verify source and persist an immutable sensei.code.build-receipt/1.0 record."""
+        from .build_receipt import record_build_receipt as _record
+        return _record(self._store, request)
+
+    def read_build_receipt(self, *, operation_id=None, receipt_id=None):
+        """Recover a persisted build receipt and attestation without rebuilding."""
+        from .build_receipt import read_build_receipt as _read
+        return _read(self._store, operation_id=operation_id, receipt_id=receipt_id)
+
+    def verify_build_receipt(self, receipt, observation, *, expected=None, attestation=None):
+        """Verify a build receipt against an observed artifact without mutating State."""
+        from .build_receipt import verify_build_receipt as _verify
+        return _verify(receipt, observation, expected=expected, attestation=attestation)
+
     def handoff_proof(self, run_id, *, spec_digest, artifact_sha256=None):
         """Read back a stopped handoff with the expected task and artifact identities."""
         from .artifact_handoff import handoff_proof
