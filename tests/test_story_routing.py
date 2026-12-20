@@ -6,17 +6,22 @@ import json
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
+from unittest import mock
 import uuid
 from pathlib import Path
+
+from jsonschema import Draft202012Validator
 
 from code_sensei.errors import CodeSenseiError
 from code_sensei.store import Store
 from code_sensei.story_routing import (
     POLICY_SCHEMA,
     ROUTING_SCHEMA,
+    _schema,
+    _verify_and_extract_changes,
     begin_attempt,
-    dispatch_attempt,
     freeze_candidate,
     read_story_routing,
     reconcile_dispatch,
@@ -25,6 +30,34 @@ from code_sensei.story_routing import (
     story_routing_policy,
 )
 from code_sensei.validation import canonical_bytes
+
+
+class _UncertainDispatchError(RuntimeError):
+    def __init__(self, message: str, *, dispatch_sha256: str | None = None) -> None:
+        super().__init__(message)
+        self.dispatch_sha256 = dispatch_sha256
+
+
+def _run_offline_double(store: Store, begin_request: dict, runner) -> dict:
+    """Test-only offline provider double helper driving begin_attempt + record_outcome."""
+    begun = begin_attempt(store, begin_request)
+    if begun.get("replayed"):
+        return begun
+    attempt_id = begun["attempt_id"]
+    attempt = next(a for a in begun["attempts"] if a["attempt_id"] == attempt_id)
+    try:
+        response = runner(attempt)
+    except Exception as exc:
+        outcome_req: dict = {"run_id": begun["run_id"], "attempt_id": attempt_id, "outcome": "unknown", "hold_reason": "Provider raised an uncertain failure."}
+        dispatch_sha = getattr(exc, "dispatch_sha256", None)
+        if dispatch_sha:
+            outcome_req["dispatch_sha256"] = dispatch_sha
+        return record_outcome(store, outcome_req)
+    req = {"run_id": begun["run_id"], "attempt_id": attempt_id, "outcome": response["outcome"]}
+    for key in ("actual_cost_units", "cessation_evidence_sha256", "dispatch_sha256", "result_sha256", "hold_reason"):
+        if response.get(key) is not None:
+            req[key] = response[key]
+    return record_outcome(store, req)
 
 
 def _sha(data: bytes) -> str:
@@ -171,7 +204,7 @@ class StoryRoutingTests(unittest.TestCase):
                     calls.append(packet)
                     return {"outcome": "ceased_failed", "actual_cost_units": 100, "dispatch_sha256": _sha(b"d1"), "cessation_evidence_sha256": _sha(b"c1")}
 
-                after_1 = dispatch_attempt(store, _begin_req(run_id, "att-1", "fast-local", auth_ref="auth-1"), runner=failing_double)
+                after_1 = _run_offline_double(store, _begin_req(run_id, "att-1", "fast-local", auth_ref="auth-1"), failing_double)
                 self.assertEqual((after_1["state"], after_1["budget"]["spent_cost_units"]), ("ceased", 100))
                 a1_id = after_1["attempts"][0]["attempt_id"]
 
@@ -188,12 +221,17 @@ class StoryRoutingTests(unittest.TestCase):
                     calls.append(packet)
                     return {"outcome": "completed", "actual_cost_units": 480, "dispatch_sha256": _sha(b"d2"), "result_sha256": _sha(b"r2"), "cessation_evidence_sha256": _sha(b"c2")}
 
-                after_2 = dispatch_attempt(store, _begin_req(run_id, "att-2", "deep-local", auth_ref="auth-2", reserved_cost_units=500, permitted_write_scope=["src/app.py"], is_escalation=True, escalation_reason="fast route failed"), runner=succeeding_double)
+                after_2 = _run_offline_double(store, _begin_req(run_id, "att-2", "deep-local", auth_ref="auth-2", reserved_cost_units=500, permitted_write_scope=["src/app.py"], is_escalation=True, escalation_reason="fast route failed"), succeeding_double)
                 a2_id = after_2["attempts"][1]["attempt_id"]
                 self.assertEqual((after_2["state"], after_2["budget"]["spent_cost_units"], len(calls)), ("attempt_completed", 580, 2))
                 self.assertEqual(after_2["attempts"][1]["parent_attempt_id"], a1_id)
 
-                freeze_req = {"run_id": run_id, "operation_key": "freeze-esc", "attempt_id": a2_id, "commit": commit, "proposal_sha256": _sha(b"p-esc"), "developer_check_results": [{"check_id": "CHK-unit", "passed": True, "evidence_sha256": _sha(b"chk-esc"), "run_id": run_id, "commit": commit, "tree": tree}]}
+                bad_freeze_req = {"run_id": run_id, "operation_key": "freeze-bad-p", "attempt_id": a2_id, "commit": commit, "proposal_sha256": _sha(b"wrong-proposal"), "developer_check_results": [{"check_id": "CHK-unit", "passed": True, "evidence_sha256": _sha(b"chk-esc"), "run_id": run_id, "commit": commit, "tree": tree}]}
+                with self.assertRaises(CodeSenseiError) as e_pm:
+                    freeze_candidate(store, bad_freeze_req)
+                self.assertEqual(e_pm.exception.code, "proposal_digest_mismatch")
+
+                freeze_req = {"run_id": run_id, "operation_key": "freeze-esc", "attempt_id": a2_id, "commit": commit, "proposal_sha256": _sha(b"r2"), "developer_check_results": [{"check_id": "CHK-unit", "passed": True, "evidence_sha256": _sha(b"chk-esc"), "run_id": run_id, "commit": commit, "tree": tree}]}
                 frozen = freeze_candidate(store, freeze_req)
                 cand = frozen["candidate"]
                 self.assertEqual((frozen["state"], frozen["publication"], frozen["independently_verified"]), ("candidate_frozen", None, False))
@@ -242,10 +280,10 @@ class StoryRoutingTests(unittest.TestCase):
             try:
                 sel = select_route(store, _select_req(repo, base, run_id=run_id, op_key="sel-unk", max_cost_units=800))
                 def boom(_packet: dict) -> dict:
-                    raise RuntimeError("simulated drop")
-                held = dispatch_attempt(store, _begin_req(run_id, "att-u1", "fast-local", auth_ref="auth-u1"), runner=boom)
+                    raise _UncertainDispatchError("simulated drop", dispatch_sha256=_sha(b"disp-u1"))
+                held = _run_offline_double(store, _begin_req(run_id, "att-u1", "fast-local", auth_ref="auth-u1"), boom)
                 a1_id = held["attempts"][0]["attempt_id"]
-                self.assertEqual((held["state"], held["hold"]["reconciled"]), ("held_unknown", False))
+                self.assertEqual((held["state"], held["hold"]["reconciled"], held["hold"]["dispatch_sha256"]), ("held_unknown", False, _sha(b"disp-u1")))
                 with self.assertRaises(CodeSenseiError) as err:
                     begin_attempt(store, _begin_req(run_id, "att-u2", "deep-local", auth_ref="auth-u2", reserved_cost_units=500, is_escalation=True, escalation_reason="held"))
                 self.assertEqual(err.exception.code, "unknown_dispatch_held")
@@ -261,7 +299,7 @@ class StoryRoutingTests(unittest.TestCase):
                     nonlocal reinvoke
                     reinvoke += 1
                     return {"outcome": "unknown"}
-                replayed = dispatch_attempt(reopened, _begin_req(run_id, "att-u1", "fast-local", auth_ref="auth-u1"), runner=never_called)
+                replayed = _run_offline_double(reopened, _begin_req(run_id, "att-u1", "fast-local", auth_ref="auth-u1"), never_called)
                 self.assertTrue(replayed["replayed"])
                 self.assertEqual((reinvoke, len(replayed["attempts"])), (0, 1))
                 reconciled = reconcile_dispatch(reopened, {"run_id": run_id, "operation_key": "rec-u1", "attempt_id": a1_id, "resolution": "confirmed_ceased_failed", "cessation_evidence_sha256": _sha(b"proof"), "actual_cost_units": 80})
@@ -296,9 +334,69 @@ class StoryRoutingTests(unittest.TestCase):
             att_id = run_cli("begin-attempt", "--request", str(beg_p))["data"]["attempt_id"]
             out_p.write_bytes(canonical_bytes({"run_id": run_id, "attempt_id": att_id, "outcome": "completed", "actual_cost_units": 90, "dispatch_sha256": _sha(b"d"), "result_sha256": _sha(b"r"), "cessation_evidence_sha256": _sha(b"c")}))
             run_cli("record-outcome", "--request", str(out_p))
-            frz_p.write_bytes(canonical_bytes({"run_id": run_id, "operation_key": "cli-f", "attempt_id": att_id, "commit": bad_commit, "proposal_sha256": _sha(b"p"), "developer_check_results": [{"check_id": "CHK-unit", "passed": True, "evidence_sha256": _sha(b"chk"), "run_id": run_id, "commit": bad_commit, "tree": bad_tree}]}))
+            frz_p.write_bytes(canonical_bytes({"run_id": run_id, "operation_key": "cli-f", "attempt_id": att_id, "commit": bad_commit, "proposal_sha256": _sha(b"r"), "developer_check_results": [{"check_id": "CHK-unit", "passed": True, "evidence_sha256": _sha(b"chk"), "run_id": run_id, "commit": bad_commit, "tree": bad_tree}]}))
             self.assertEqual(run_cli("freeze", "--request", str(frz_p), expect=3)["errors"][0]["code"], "unauthorized_edit")
             self.assertEqual(run_cli("read", "--run-id", run_id)["data"]["state"], "attempt_completed")
+
+    def test_reconcile_then_freeze_malformed_diff_schema_and_concurrent_begin(self) -> None:
+        # Verify tightened permitted_write_scope pattern rejects traversal/dot paths in schema.
+        scope_item = _schema()["properties"]["permitted_write_scope"]["items"]
+        validator = Draft202012Validator(scope_item)
+        for good in ("src/app.py", "src/a.b.py", "src/foo..bar.py"):
+            self.assertTrue(validator.is_valid(good), good)
+        for bad in (".", "./", "./a.py", "a/../b", "../x", "/abs", "a/./b", "a\\b"):
+            self.assertFalse(validator.is_valid(bad), bad)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo, base = _init_repo(root)
+            commit, tree = _commit_file(repo, "src/app.py", "VALUE = 3\n")
+            # Malformed git diff --name-status output must fail with typed candidate_diff_failed.
+            with mock.patch("code_sensei.story_routing.git") as m_git:
+                m_git.side_effect = [commit, base, tree, b"diff", b"M\x00src/app.py\x00M\x00"]
+                with self.assertRaises(CodeSenseiError) as e_mal:
+                    _verify_and_extract_changes(str(repo), base, commit, ["src/app.py"])
+                self.assertEqual(e_mal.exception.code, "candidate_diff_failed")
+
+            # Reconcile confirmed_completed -> freeze must match result_sha256 == proposal_sha256.
+            store = Store(root / "state")
+            try:
+                run_id = str(uuid.uuid4())
+                select_route(store, _select_req(repo, base, run_id=run_id, op_key="rec-frz-sel"))
+                held = _run_offline_double(store, _begin_req(run_id, "rec-frz-a1", "fast-local"), lambda _p: {"outcome": "unknown", "dispatch_sha256": _sha(b"d-rf")})
+                a1_id = held["attempts"][0]["attempt_id"]
+                reconcile_dispatch(store, {"run_id": run_id, "operation_key": "rec-frz-r", "attempt_id": a1_id, "resolution": "confirmed_completed", "cessation_evidence_sha256": _sha(b"c-rf"), "result_sha256": _sha(b"r-rf")})
+                chk = [{"check_id": "CHK-unit", "passed": True, "evidence_sha256": _sha(b"chk-rf"), "run_id": run_id, "commit": commit, "tree": tree}]
+                with self.assertRaises(CodeSenseiError) as e_mis:
+                    freeze_candidate(store, {"run_id": run_id, "operation_key": "frz-bad", "attempt_id": a1_id, "commit": commit, "proposal_sha256": _sha(b"other"), "developer_check_results": chk})
+                self.assertEqual(e_mis.exception.code, "proposal_digest_mismatch")
+                frozen = freeze_candidate(store, {"run_id": run_id, "operation_key": "frz-ok", "attempt_id": a1_id, "commit": commit, "proposal_sha256": _sha(b"r-rf"), "developer_check_results": chk})
+                self.assertEqual((frozen["state"], frozen["candidate"]["provenance"]["result_sha256"]), ("candidate_frozen", _sha(b"r-rf")))
+
+                # Concurrent begin_attempt race with distinct operation keys: strictly one wins.
+                r_race = str(uuid.uuid4())
+                select_route(store, _select_req(repo, base, run_id=r_race, op_key="race-sel"))
+                barrier = threading.Barrier(2)
+                outcomes: list[str] = []
+                lock = threading.Lock()
+                def worker(idx: int) -> None:
+                    local = Store(root / "state")
+                    try:
+                        barrier.wait()
+                        begin_attempt(local, _begin_req(r_race, f"race-op-{idx}", "fast-local", auth_ref=f"race-auth-{idx}"))
+                        with lock:
+                            outcomes.append("ok")
+                    except CodeSenseiError as exc:
+                        with lock:
+                            outcomes.append(exc.code)
+                    finally:
+                        local.close()
+                t1, t2 = threading.Thread(target=worker, args=(1,)), threading.Thread(target=worker, args=(2,))
+                t1.start(); t2.start(); t1.join(); t2.join()
+                self.assertEqual(outcomes.count("ok"), 1, outcomes)
+                self.assertEqual(len(read_story_routing(store, run_id=r_race)["attempts"]), 1)
+            finally:
+                store.close()
 
 
 if __name__ == "__main__":

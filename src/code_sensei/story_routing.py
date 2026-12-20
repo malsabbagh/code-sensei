@@ -14,7 +14,7 @@ import re
 import uuid
 from importlib import resources
 from pathlib import Path, PurePosixPath
-from typing import Any, Callable
+from typing import Any
 
 from jsonschema import Draft202012Validator
 
@@ -202,18 +202,23 @@ def _verify_and_extract_changes(repository: str, base_commit: str, commit: str, 
     tree_sha = git(repo, "rev-parse", f"{commit}^{{tree}}", failure_code="stale_base")
     diff_bytes = git(repo, "diff", "--no-ext-diff", "--no-textconv", "--binary", base_commit, commit, "--", binary=True, failure_code="candidate_diff_failed")
     status_raw = git(repo, "diff", "--name-status", "--no-renames", "-z", base_commit, commit, "--", binary=True, failure_code="candidate_diff_failed")
-    tokens, changed_paths, idx = status_raw.split(b"\x00"), [], 0
-    while idx < len(tokens) and tokens[idx]:
-        code = tokens[idx].decode("ascii", errors="replace")
+    raw_tokens = status_raw[:-1].split(b"\x00") if status_raw.endswith(b"\x00") else status_raw.split(b"\x00")
+    if not status_raw:
+        _refuse("empty_candidate", "Candidate commit introduces no file changes relative to base_commit.")
+    if not status_raw.endswith(b"\x00") or len(raw_tokens) % 2 != 0:
+        _refuse("candidate_diff_failed", "Malformed git diff --name-status output.")
+    changed_paths: list[str] = []
+    for idx in range(0, len(raw_tokens), 2):
+        code = raw_tokens[idx].decode("ascii", errors="replace")
         if code not in ("A", "M"):
             _refuse("unsupported_file_operation", f"Unsupported file change status {code!r}; only add/modify regular files allowed.")
-        if idx + 1 >= len(tokens):
-            _refuse("candidate_diff_failed", "Malformed git diff --name-status output.")
-        rel = _norm_rel(tokens[idx + 1].decode("utf-8"))
+        try:
+            rel = _norm_rel(raw_tokens[idx + 1].decode("utf-8"))
+        except UnicodeDecodeError:
+            _refuse("unsupported_file_operation", "Candidate contains a non-UTF-8 path.")
         if not _path_allowed(rel, allowed_paths):
             _refuse("unauthorized_edit", f"Changed path {rel!r} is outside permitted_write_scope.")
         changed_paths.append(rel)
-        idx += 2
     if not changed_paths:
         _refuse("empty_candidate", "Candidate commit introduces no file changes relative to base_commit.")
     unique_changed = sorted(set(changed_paths))
@@ -545,6 +550,15 @@ def begin_attempt(store: Any, request: dict[str, Any]) -> dict[str, Any]:
         cur_row = _load_state_row(db, store, run_id)
         if cur_row is None or cur_row[0]["sha256"] != prior_sha:
             _refuse("story_routing_conflict", "Story routing state changed concurrently during begin-attempt.")
+        current = cur_row[1]
+        if (
+            current["state"] in ("refused", "held_unknown", "candidate_frozen")
+            or current["active_attempt_id"] is not None
+            or (current["hold"] is not None and not current["hold"]["reconciled"])
+            or current["budget"]["used_attempts"] + 1 > current["budget"]["max_attempts"]
+            or current["budget"]["spent_cost_units"] + reserved_cost > current["budget"]["max_cost_units"]
+        ):
+            _refuse("story_routing_conflict", "Story routing invariants changed before begin-attempt commit.")
         db.execute("INSERT INTO settings VALUES (?,?)", (_SETTING_ATTEMPT_OP_PREFIX + op_key, canonical_bytes({"run_id": run_id, "attempt_id": attempt_id, "request_digest": req_digest}).decode("utf-8")))
         _write_record_cas(db, run_id, new_sha)
     return updated | {"replayed": False, "attempt_id": attempt_id}
@@ -653,6 +667,8 @@ def reconcile_dispatch(store: Any, request: dict[str, Any]) -> dict[str, Any]:
         budget["spent_cost_units"] = max(0, budget["spent_cost_units"] - target["reserved_cost_units"] + actual_cost)
         target["actual_cost_units"] = actual_cost
     if result_sha is not None:
+        if target["result_sha256"] is not None and target["result_sha256"] != result_sha:
+            _refuse("story_routing_conflict", "Reconciliation result_sha256 conflicts with the attempt's previously recorded result_sha256.")
         target["result_sha256"] = result_sha
     status_map = {"confirmed_completed": ("completed", "attempt_completed"), "confirmed_ceased_cancelled": ("ceased_cancelled", "ceased"), "confirmed_ceased_failed": ("ceased_failed", "ceased")}
     target_status, next_state = status_map[resolution]
@@ -674,34 +690,6 @@ def reconcile_dispatch(store: Any, request: dict[str, Any]) -> dict[str, Any]:
         db.execute("INSERT INTO settings VALUES (?,?)", (_SETTING_RECONCILE_OP_PREFIX + op_key, canonical_bytes({"run_id": run_id, "request_digest": req_digest}).decode("utf-8")))
         _write_record_cas(db, run_id, new_sha)
     return updated | {"replayed": False}
-
-
-def dispatch_attempt(store: Any, begin_request: dict[str, Any], *, runner: Callable[[dict[str, Any]], dict[str, Any]]) -> dict[str, Any]:
-    """Execute one bounded attempt via an offline provider double without duplicate dispatches."""
-    begun = begin_attempt(store, begin_request)
-    if begun.get("replayed"):
-        return begun
-    attempt_id = begun["attempt_id"]
-    attempt = next(a for a in begun["attempts"] if a["attempt_id"] == attempt_id)
-    packet = {
-        "run_id": begun["run_id"], "attempt_id": attempt_id, "attempt_number": attempt["attempt_number"],
-        "route_id": attempt["route_id"], "provider": attempt["provider"], "effective_model": attempt["effective_model"],
-        "effective_profile": attempt["effective_profile"], "harness": attempt["harness"],
-        "permitted_write_scope": list(attempt["permitted_write_scope"]), "permitted_effects": list(attempt["permitted_effects"]),
-        "data_restrictions": list(attempt["data_restrictions"]), "reserved_cost_units": attempt["reserved_cost_units"],
-        "criteria": list(begun["criteria"]), "repository": begun["repository"], "base_commit": begun["base_commit"],
-    }
-    try:
-        response = runner(packet)
-    except Exception:
-        return record_outcome(store, {"run_id": begun["run_id"], "attempt_id": attempt_id, "outcome": "unknown", "hold_reason": "Provider raised an uncertain failure; hold and reconcile before retry or escalation."})
-    if type(response) is not dict or "outcome" not in response:
-        return record_outcome(store, {"run_id": begun["run_id"], "attempt_id": attempt_id, "outcome": "unknown", "hold_reason": "Provider returned a malformed response; hold and reconcile before retry or escalation."})
-    outcome_req: dict[str, Any] = {"run_id": begun["run_id"], "attempt_id": attempt_id, "outcome": response["outcome"]}
-    for key in ("actual_cost_units", "cessation_evidence_sha256", "dispatch_sha256", "result_sha256", "hold_reason"):
-        if response.get(key) is not None:
-            outcome_req[key] = response[key]
-    return record_outcome(store, outcome_req)
 
 
 def freeze_candidate(store: Any, request: dict[str, Any]) -> dict[str, Any]:
@@ -732,6 +720,8 @@ def freeze_candidate(store: Any, request: dict[str, Any]) -> dict[str, Any]:
     attempt = next((a for a in doc["attempts"] if a["attempt_id"] == attempt_id), None)
     if attempt is None or attempt["status"] != "completed" or not attempt["cessation_known"]:
         _refuse("story_routing_not_ready", "Freeze attempt_id must refer to a completed attempt with known cessation.")
+    if not attempt["result_sha256"] or attempt["result_sha256"] != proposal_sha256:
+        _refuse("proposal_digest_mismatch", "Freeze proposal_sha256 must match the completed attempt's recorded result_sha256.")
 
     tree_sha, diff_sha256, changed_paths, postimages = _verify_and_extract_changes(doc["repository"], doc["base_commit"], commit, attempt["permitted_write_scope"])
     if proposal_sha256 == diff_sha256:
@@ -764,7 +754,8 @@ def freeze_candidate(store: Any, request: dict[str, Any]) -> dict[str, Any]:
         "changed_paths": changed_paths, "observed_postimages": postimages,
         "developer_check_results": sorted(normalized_checks, key=lambda c: c["check_id"]),
         "provenance": {
-            "attempt_id": attempt_id, "route_id": attempt["route_id"], "provider": attempt["provider"],
+            "attempt_id": attempt_id, "result_sha256": attempt["result_sha256"],
+            "route_id": attempt["route_id"], "provider": attempt["provider"],
             "effective_model": attempt["effective_model"], "effective_profile": attempt["effective_profile"],
             "harness": attempt["harness"], "eligibility_inputs_sha256": doc["eligibility_inputs_sha256"],
             "selection_reason": doc["selection_reason"], "escalation_chain": chain,
