@@ -78,7 +78,8 @@
       "minItems": 1,
       "items": {
         "type": "string",
-        "minLength": 1
+        "minLength": 1,
+        "not": { "const": "." }
       }
     },
     "criteria": {
@@ -181,7 +182,7 @@
         "coverage_complete": { "const": true },
         "unresolved_blocking_findings": { "const": 0 },
         "verdict": { "const": "approved" },
-        "covered_paths": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+        "covered_paths": { "type": "array", "uniqueItems": true, "items": { "type": "string", "minLength": 1 } },
         "covered_hunks": { "type": "integer", "minimum": 1 }
       },
       "required": [

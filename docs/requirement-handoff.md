@@ -23,8 +23,8 @@ code-sensei --state-dir "$STATE" requirement-handoff read --run-id "$RUN_ID" --j
 
 ## Guardrails
 
-- Rejects `expectations`, `expected_hashes`, `expected_postimages`, `answer_patch`, and `expected_files` at admission (`preselected_hashes_forbidden`, zero dispatches).
+- Rejects `expectations`, `expected_hashes`, `expected_postimages`, `answer_patch`, and `expected_files` at admission (`preselected_hashes_forbidden`, zero dispatches). Rejects overbroad `.` entries in `allowed_paths` and unknown keys in `limits`.
 - Restricts initial profile operations to regular-file `add` and `modify` inside `allowed_paths`; refuses deletions, renames, copies, symlinks, and mode changes (`unsupported_file_operation`, `unauthorized_edit`).
-- Enforces distinct `proposal_sha256` and `diff_sha256`, matching `model_profile`, single submission per approved attempt (`submission_limit_exceeded`), and bound passing `developer_check_results`.
-- Story settlement requires `settlement_target == "journal:<story_id>:review_candidate"`, `coverage_complete == true`, exact `covered_paths`, zero unresolved blocking findings, and `verdict == "approved"`. Feature Reviews (`settlement_target: null`) are rejected.
+- Durably consumes one submission attempt at freeze entry before inspecting Git or checks, enforcing distinct `proposal_sha256` and `diff_sha256`, matching `model_profile`, single submission per approved attempt even after a failed freeze (`submission_limit_exceeded`), and bound passing `developer_check_results`.
+- Story settlement resolves `review_receipt_sha256`, `result_sha256`, and `outcome_sha256` to retained content-addressed blobs in State and verifies the retained `sensei.review/1.0` receipt matches the frozen candidate (`base_sha`, `head_sha`, `diff_sha256`), `exit_code == 0`, `verification.status == "verified"`, zero unresolved blocking findings, settled `recovery_state`/`effect_certainty`/`publication_status`, unique exact `covered_paths`, positive `covered_hunks`, and `settlement_target == "journal:<story_id>:review_candidate"`. Feature Reviews (`settlement_target: null`) and unbound review dicts are rejected.
 - Grants no provider, spending, publication, or delivery authority. Synthetic protocol fixtures and live provider routes remain explicitly separated via `evidence_mode` (`"fixture"` vs `"actual"`).

@@ -54,6 +54,18 @@ _ADMIT_REQUIRED = frozenset({
     "limits",
 })
 _ADMIT_OPTIONAL = frozenset({"evidence_mode"})
+_ALLOWED_LIMIT_KEYS = frozenset({"max_submissions"})
+_REVIEW_KEYS = frozenset({
+    "review_receipt_sha256",
+    "result_sha256",
+    "outcome_sha256",
+    "settlement_target",
+    "coverage_complete",
+    "unresolved_blocking_findings",
+    "verdict",
+    "covered_paths",
+    "covered_hunks",
+})
 _FREEZE_REQUIRED = frozenset({
     "run_id",
     "operation_key",
@@ -101,18 +113,21 @@ def _str_list(value: Any, field: str, *, allow_empty: bool = False) -> list[str]
     return list(value)
 
 
-def _norm_rel(path: str) -> str:
+def _norm_rel(path: str, *, reject_root: bool = False) -> str:
     if not path or path.startswith("/") or "\\" in path or "\x00" in path:
         _refuse("requirement_handoff_invalid", f"Unsafe relative path: {path!r}.", exit_code=2)
     posix = PurePosixPath(path)
     if posix.is_absolute() or ".." in posix.parts:
         _refuse("requirement_handoff_invalid", f"Path escapes repository root: {path!r}.", exit_code=2)
-    return posix.as_posix().rstrip("/")
+    normalized = posix.as_posix().rstrip("/")
+    if not normalized or (reject_root and normalized == "."):
+        _refuse("requirement_handoff_invalid", f"Overbroad or empty path is not allowed: {path!r}.", exit_code=2)
+    return normalized
 
 
 def _path_allowed(rel_path: str, allowed_prefixes: list[str]) -> bool:
     for prefix in allowed_prefixes:
-        if prefix == "." or rel_path == prefix or rel_path.startswith(prefix + "/"):
+        if prefix and prefix != "." and (rel_path == prefix or rel_path.startswith(prefix + "/")):
             return True
     return False
 
@@ -174,15 +189,182 @@ def _save_phase(store: Any, run_id: str, phase: str, record: dict[str, Any], *, 
                 _refuse("requirement_handoff_conflict", f"Phase {phase!r} for run {run_id!r} already bound to different bytes.")
             return _validate_record(prior_doc)
         if op_key is not None:
-            op_row = db.execute("SELECT document FROM settings WHERE name=?", (_SETTING_OP_PREFIX + op_key,)).fetchone()
-            if op_row is not None:
+            op_cur = db.execute(
+                "INSERT OR IGNORE INTO settings VALUES (?,?)",
+                (_SETTING_OP_PREFIX + op_key, canonical_bytes({"run_id": run_id}).decode()),
+            )
+            if op_cur.rowcount == 0:
+                op_row = db.execute("SELECT document FROM settings WHERE name=?", (_SETTING_OP_PREFIX + op_key,)).fetchone()
                 op_doc = loads(op_row[0])
                 if op_doc.get("run_id") != run_id:
                     _refuse("requirement_handoff_conflict", f"operation_key {op_key!r} is already bound to another run.")
-            else:
-                db.execute("INSERT INTO settings VALUES (?,?)", (_SETTING_OP_PREFIX + op_key, canonical_bytes({"run_id": run_id}).decode()))
-        db.execute("INSERT INTO settings VALUES (?,?)", (_phase_key(run_id, phase), ref_json))
+        ins = db.execute("INSERT OR IGNORE INTO settings VALUES (?,?)", (_phase_key(run_id, phase), ref_json))
+        if ins.rowcount == 0:
+            existing = db.execute("SELECT document FROM settings WHERE name=?", (_phase_key(run_id, phase),)).fetchone()
+            prior_ref = loads(existing[0])
+            prior_doc = loads(store.get_blob(prior_ref["sha256"]))
+            if req_digest is not None and prior_ref.get("request_digest") != req_digest:
+                _refuse("requirement_handoff_conflict", f"Phase {phase!r} for run {run_id!r} already bound to different inputs.")
+            if req_digest is None and canonical_bytes(prior_doc) != canonical_bytes(record):
+                _refuse("requirement_handoff_conflict", f"Phase {phase!r} for run {run_id!r} already bound to different bytes.")
+            return _validate_record(prior_doc)
     return record
+
+
+def _attempts_key(run_id: str) -> str:
+    return f"{_SETTING_PREFIX}{run_id}:freeze-attempts"
+
+
+def _read_attempts(store: Any, run_id: str) -> int:
+    row = store.setting(_attempts_key(run_id))
+    if row is None:
+        return 0
+    count = row.get("count")
+    if type(count) is not int or count < 0:
+        _refuse("requirement_handoff_corrupt", "Persisted freeze-attempt counter is invalid.")
+    return count
+
+
+def _reserve_freeze_attempt(
+    store: Any,
+    run_id: str,
+    op_key: str,
+    req_digest: str,
+    model_profile: dict[str, Any],
+    commit: str,
+) -> tuple[dict[str, Any] | None, dict[str, Any], int]:
+    """Atomically check replay/limits and durably consume one submission before inspecting Git."""
+    with store.transaction() as db:
+        freeze_row = db.execute("SELECT document FROM settings WHERE name=?", (_phase_key(run_id, "freeze"),)).fetchone()
+        if freeze_row is not None:
+            prior_ref = loads(freeze_row[0])
+            prior_doc = _validate_record(loads(store.get_blob(prior_ref["sha256"])))
+            if prior_ref.get("request_digest") != req_digest:
+                _refuse("requirement_handoff_conflict", f"Phase 'freeze' for run {run_id!r} already bound to different inputs.")
+            return prior_doc, prior_doc, int(prior_doc["submissions"])
+
+        admit_row = db.execute("SELECT document FROM settings WHERE name=?", (_phase_key(run_id, "admit"),)).fetchone()
+        if admit_row is None:
+            _refuse("requirement_handoff_not_found", f"No admitted requirement handoff for run {run_id!r}.")
+        admitted_ref = loads(admit_row[0])
+        admitted = _validate_record(loads(store.get_blob(admitted_ref["sha256"])))
+        if admitted["operation_key"] != op_key:
+            _refuse("requirement_handoff_conflict", "Freeze operation_key does not match admitted run.")
+        if model_profile != admitted["model_profile"]:
+            _refuse("model_profile_changed", "Freeze model_profile does not match admitted model_profile.")
+
+        attempt_row = db.execute("SELECT document FROM settings WHERE name=?", (_attempts_key(run_id),)).fetchone()
+        prior_count = loads(attempt_row[0]).get("count", 0) if attempt_row is not None else 0
+        if type(prior_count) is not int or prior_count < 0:
+            _refuse("requirement_handoff_corrupt", "Persisted freeze-attempt counter is invalid.")
+        if prior_count >= admitted["max_submissions"]:
+            _refuse("submission_limit_exceeded", "Approved submission limit already exhausted.")
+        next_count = prior_count + 1
+        payload = canonical_bytes({"count": next_count, "last_commit": commit, "last_request_digest": req_digest}).decode()
+        db.execute(
+            "INSERT INTO settings VALUES (?,?) ON CONFLICT(name) DO UPDATE SET document=excluded.document",
+            (_attempts_key(run_id), payload),
+        )
+        return None, admitted, next_count
+
+
+def _require_review_blob(store: Any, sha256: str, field: str) -> bytes:
+    try:
+        return store.get_blob(sha256)
+    except CodeSenseiError as exc:
+        _refuse("review_evidence_missing", f"Retained review artifact {field} ({sha256}) is missing or failed integrity checks.")
+        raise exc  # pragma: no cover
+
+
+def _verify_retained_review(store: Any, frozen: dict[str, Any], rev: dict[str, Any], expected_target: str) -> None:
+    """Bind settlement review hashes to retained ReviewSensei artifacts and the frozen candidate."""
+    if set(rev) != _REVIEW_KEYS:
+        extra = sorted(set(rev) - _REVIEW_KEYS)
+        missing = sorted(_REVIEW_KEYS - set(rev))
+        _refuse("requirement_handoff_invalid", f"Invalid review keys (missing={missing}, unexpected={extra}).", exit_code=2)
+    receipt_sha = _hex(rev["review_receipt_sha256"], _HEX64, "review.review_receipt_sha256")
+    result_sha = _hex(rev["result_sha256"], _HEX64, "review.result_sha256")
+    outcome_sha = _hex(rev["outcome_sha256"], _HEX64, "review.outcome_sha256")
+    if rev["settlement_target"] != expected_target:
+        _refuse("review_scope_mismatch", f"Story settlement requires settlement_target={expected_target!r}, got {rev.get('settlement_target')!r}.")
+    if rev["coverage_complete"] is not True or rev["unresolved_blocking_findings"] != 0 or rev["verdict"] != "approved":
+        _refuse("review_not_approved", "Independent story Review requires complete coverage, zero blocking findings, and approved verdict.")
+    covered_paths = rev["covered_paths"]
+    if type(covered_paths) is not list or any(type(p) is not str or not p.strip() for p in covered_paths):
+        _refuse("requirement_handoff_invalid", "review.covered_paths must be a list of non-empty strings.", exit_code=2)
+    if len(set(covered_paths)) != len(covered_paths):
+        _refuse("review_coverage_mismatch", "review.covered_paths contains duplicate entries.")
+    covered_hunks = rev["covered_hunks"]
+    if type(covered_hunks) is not int or covered_hunks < 1:
+        _refuse("requirement_handoff_invalid", "review.covered_hunks must be an integer >= 1.", exit_code=2)
+    if sorted(covered_paths) != sorted(frozen["changed_paths"] or []):
+        _refuse("review_coverage_mismatch", "Review covered_paths do not match the frozen candidate paths.")
+
+    receipt_raw = _require_review_blob(store, receipt_sha, "review_receipt_sha256")
+    _require_review_blob(store, result_sha, "result_sha256")
+    outcome_raw = _require_review_blob(store, outcome_sha, "outcome_sha256")
+
+    try:
+        receipt_doc = loads(receipt_raw)
+    except Exception:
+        _refuse("review_evidence_invalid", "Retained review receipt is not valid canonical JSON.")
+    if type(receipt_doc) is not dict or receipt_doc.get("schema") != "sensei.review/1.0":
+        _refuse("review_evidence_invalid", "Retained review receipt must be a sensei.review/1.0 envelope.")
+    if receipt_doc.get("result_sha256") != result_sha or receipt_doc.get("outcome_sha256") != outcome_sha:
+        _refuse("review_evidence_mismatch", "Retained review receipt result/outcome digests do not match settlement request.")
+
+    cand = receipt_doc.get("candidate")
+    if (
+        type(cand) is not dict
+        or cand.get("base_sha") != frozen["base_commit"]
+        or cand.get("merge_base_sha") != frozen["base_commit"]
+        or cand.get("head_sha") != frozen["commit"]
+        or cand.get("diff_sha256") != frozen["diff_sha256"]
+        or receipt_doc.get("policy_sha256") != frozen["policy_sha256"]
+    ):
+        _refuse("review_subject_mismatch", "Retained review receipt candidate does not match the frozen commit/base/diff/policy.")
+    repo_path = Path(frozen["repository"])
+    if not repo_path.is_dir():
+        _refuse("review_subject_mismatch", "Frozen repository directory is missing; cannot verify reviewed tree.")
+    resolved_tree = git(repo_path, "rev-parse", f"{cand['head_sha']}^{{tree}}", failure_code="review_subject_mismatch")
+    if resolved_tree != frozen["tree"]:
+        _refuse("review_subject_mismatch", "Reviewed commit tree does not match the frozen candidate tree.")
+
+    ver = receipt_doc.get("verification")
+    if (
+        receipt_doc.get("exit_code") != 0
+        or receipt_doc.get("verdict") != "approved"
+        or receipt_doc.get("coverage_complete") is not True
+        or receipt_doc.get("recovery_state") != "none"
+        or receipt_doc.get("effect_certainty") not in ("confirmed", "none")
+        or receipt_doc.get("publication_status") == "unknown"
+        or (receipt_doc.get("effect_certainty") == "none" and receipt_doc.get("publication_status") == "published")
+        or type(ver) is not dict
+        or ver.get("status") != "verified"
+        or ver.get("unresolved_blocking") != 0
+    ):
+        _refuse("review_not_approved", "Retained review receipt is not a verified, settled approval.")
+
+    rc_paths = receipt_doc.get("covered_paths")
+    rc_hunks = receipt_doc.get("covered_hunks")
+    if (
+        type(rc_paths) is not list
+        or len(set(rc_paths)) != len(rc_paths)
+        or sorted(rc_paths) != sorted(frozen["changed_paths"] or [])
+        or type(rc_hunks) is not int
+        or rc_hunks != covered_hunks
+    ):
+        _refuse("review_coverage_mismatch", "Retained review receipt coverage does not match settlement request or frozen paths.")
+
+    try:
+        outcome_doc = loads(outcome_raw)
+    except Exception:
+        _refuse("review_evidence_invalid", "Retained review outcome is not valid canonical JSON.")
+    if type(outcome_doc) is not dict:
+        _refuse("review_evidence_invalid", "Retained review outcome must be a JSON object.")
+    for exit_key in ("exit_code", "exit"):
+        if exit_key in outcome_doc and outcome_doc[exit_key] != 0:
+            _refuse("review_not_approved", f"Retained review outcome recorded non-zero {exit_key}.")
 
 
 def _validate_model_profile(value: Any) -> dict[str, Any]:
@@ -242,24 +424,29 @@ def _verify_and_extract_changes(repository: str, base_commit: str, commit: str, 
         _refuse("empty_candidate", "Candidate commit introduces no file changes relative to base_commit.")
 
     # Verify committed modes and compute observed postimage hashes from Git blobs.
-    tree_raw = git(repo, "ls-tree", "-rz", commit, binary=True, failure_code="candidate_diff_failed")
+    unique_changed = sorted(set(changed_paths))
+    tree_raw = git(repo, "ls-tree", "-rz", commit, "--", *unique_changed, binary=True, failure_code="candidate_diff_failed")
     mode_by_path: dict[str, tuple[str, str]] = {}
     for entry in tree_raw.split(b"\x00"):
         if not entry:
             continue
         header, name_b = entry.split(b"\t", 1)
         mode_b, kind_b, _oid_b = header.split(b" ")
-        mode_by_path[_norm_rel(name_b.decode("utf-8"))] = (mode_b.decode("ascii"), kind_b.decode("ascii"))
+        try:
+            decoded_name = name_b.decode("utf-8")
+        except UnicodeDecodeError:
+            _refuse("unsupported_file_operation", "Candidate contains a non-UTF-8 path.")
+        mode_by_path[_norm_rel(decoded_name)] = (mode_b.decode("ascii"), kind_b.decode("ascii"))
 
     postimages: dict[str, str] = {}
-    for rel in sorted(set(changed_paths)):
+    for rel in unique_changed:
         info = mode_by_path.get(rel)
         if info is None or info[1] != "blob" or info[0] not in _REGULAR_MODES:
             _refuse("unsupported_file_operation", f"Changed path {rel!r} is not a regular file (mode/kind={info}).")
         blob = git(repo, "cat-file", "blob", f"{commit}:{rel}", binary=True, failure_code="candidate_diff_failed")
         postimages[rel] = _sha256_bytes(blob)
 
-    return tree_sha, _sha256_bytes(diff_bytes), sorted(set(changed_paths)), postimages
+    return tree_sha, _sha256_bytes(diff_bytes), unique_changed, postimages
 
 
 def admit_requirement_handoff(store: Any, request: dict[str, Any]) -> dict[str, Any]:
@@ -281,8 +468,13 @@ def admit_requirement_handoff(store: Any, request: dict[str, Any]) -> dict[str, 
     if type(request["story_revision"]) is not int or request["story_revision"] < 1:
         _refuse("requirement_handoff_invalid", "story_revision must be an integer >= 1.", exit_code=2)
     limits = request["limits"]
-    if type(limits) is not dict or type(limits.get("max_submissions", 1)) is not int or limits.get("max_submissions", 1) < 1:
-        _refuse("requirement_handoff_invalid", "limits.max_submissions must be an integer >= 1.", exit_code=2)
+    if (
+        type(limits) is not dict
+        or set(limits) - _ALLOWED_LIMIT_KEYS
+        or type(limits.get("max_submissions", 1)) is not int
+        or limits.get("max_submissions", 1) < 1
+    ):
+        _refuse("requirement_handoff_invalid", "limits must only contain integer max_submissions >= 1.", exit_code=2)
     evidence_mode = request.get("evidence_mode", "fixture")
     if evidence_mode not in ("fixture", "actual"):
         _refuse("requirement_handoff_invalid", "evidence_mode must be 'fixture' or 'actual'.", exit_code=2)
@@ -294,7 +486,7 @@ def admit_requirement_handoff(store: Any, request: dict[str, Any]) -> dict[str, 
 
     base_commit = _hex(request["base_commit"], _HEX40, "base_commit")
     resolved_repo = _verify_git_base(_nonempty_str(request["repository"], "repository"), base_commit)
-    allowed_paths = [_norm_rel(p) for p in _str_list(request["allowed_paths"], "allowed_paths")]
+    allowed_paths = [_norm_rel(p, reject_root=True) for p in _str_list(request["allowed_paths"], "allowed_paths")]
     record: dict[str, Any] = {
         "schema": PROFILE_SCHEMA,
         "run_id": run_id,
@@ -345,24 +537,16 @@ def freeze_requirement_handoff(store: Any, request: dict[str, Any]) -> dict[str,
 
     run_id = _nonempty_str(request["run_id"], "run_id")
     op_key = _nonempty_str(request["operation_key"], "operation_key")
-    req_digest = digest(request)
-    prior_freeze = _load_phase(store, run_id, "freeze")
-    if prior_freeze is not None:
-        return _save_phase(store, run_id, "freeze", prior_freeze, op_key=op_key, req_digest=req_digest) | {"replayed": True}
-
-    admitted = _load_phase(store, run_id, "admit")
-    if admitted is None:
-        _refuse("requirement_handoff_not_found", f"No admitted requirement handoff for run {run_id!r}.")
-    if admitted["operation_key"] != op_key:
-        _refuse("requirement_handoff_conflict", "Freeze operation_key does not match admitted run.")
-    if admitted["submissions"] >= admitted["max_submissions"]:
-        _refuse("submission_limit_exceeded", "Approved submission limit already exhausted.")
     model_profile = _validate_model_profile(request["model_profile"])
-    if model_profile != admitted["model_profile"]:
-        _refuse("model_profile_changed", "Freeze model_profile does not match admitted model_profile.")
-
     commit = _hex(request["commit"], _HEX40, "commit")
     proposal_sha256 = _hex(request["proposal_sha256"], _HEX64, "proposal_sha256")
+    req_digest = digest(request)
+    replayed_doc, admitted, attempt_no = _reserve_freeze_attempt(
+        store, run_id, op_key, req_digest, model_profile, commit,
+    )
+    if replayed_doc is not None:
+        return replayed_doc | {"replayed": True}
+
     tree_sha, diff_sha256, changed_paths, postimages = _verify_and_extract_changes(
         admitted["repository"], admitted["base_commit"], commit, admitted["allowed_paths"],
     )
@@ -402,7 +586,7 @@ def freeze_requirement_handoff(store: Any, request: dict[str, Any]) -> dict[str,
         state="candidate_observed",
         independently_accepted=False,
         publication=None,
-        submissions=admitted["submissions"] + 1,
+        submissions=attempt_no,
         commit=commit,
         tree=tree_sha,
         proposal_sha256=proposal_sha256,
@@ -446,12 +630,7 @@ def settle_requirement_handoff(store: Any, request: dict[str, Any]) -> dict[str,
     expected_target = f"journal:{frozen['story_id']}:review_candidate"
     if type(rev) is not dict:
         _refuse("requirement_handoff_invalid", "review must be a JSON object.", exit_code=2)
-    if rev.get("settlement_target") != expected_target:
-        _refuse("review_scope_mismatch", f"Story settlement requires settlement_target={expected_target!r}, got {rev.get('settlement_target')!r}.")
-    if rev.get("coverage_complete") is not True or rev.get("unresolved_blocking_findings") != 0 or rev.get("verdict") != "approved":
-        _refuse("review_not_approved", "Independent story Review requires complete coverage, zero blocking findings, and approved verdict.")
-    if sorted(rev.get("covered_paths") or []) != sorted(frozen["changed_paths"] or []):
-        _refuse("review_coverage_mismatch", "Review covered_paths do not match the frozen candidate paths.")
+    _verify_retained_review(store, frozen, rev, expected_target)
 
     settled = dict(frozen)
     settled.update(
@@ -470,6 +649,8 @@ def read_requirement_handoff(store: Any, *, run_id: str) -> dict[str, Any]:
     for phase in ("settle", "freeze", "admit"):
         doc = _load_phase(store, run_id, phase)
         if doc is not None:
+            if phase == "admit":
+                doc["submissions"] = max(int(doc["submissions"]), _read_attempts(store, run_id))
             return doc
     _refuse("requirement_handoff_not_found", f"No requirement handoff found for run {run_id!r}.")
 

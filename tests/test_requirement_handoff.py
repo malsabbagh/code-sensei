@@ -117,7 +117,70 @@ def _freeze_req(run_id: str, op_key: str, commit: str, tree: str, proposal_seed:
     }
 
 
-def _settle_req(frozen: dict, *, target: str | None = None, coverage_complete: bool = True, blocking: int = 0, paths: list[str] | None = None) -> dict:
+def _retain_review_evidence(
+    store: Store,
+    frozen: dict,
+    *,
+    head_sha: str | None = None,
+    diff_sha256: str | None = None,
+    verdict: str = "approved",
+    verification_status: str = "verified",
+    effect_certainty: str = "confirmed",
+    publication_status: str = "not_requested",
+    covered_paths: list[str] | None = None,
+    covered_hunks: int = 1,
+    outcome_exit: int = 0,
+    result_sha_override: str | None = None,
+) -> tuple[str, str, str]:
+    result_bytes = canonical_bytes({"summary": "ok", "commit": frozen["commit"]})
+    outcome_bytes = canonical_bytes({"exit_code": outcome_exit})
+    result_sha = store.put_blob(result_bytes, media_type="application/json")["sha256"]
+    outcome_sha = store.put_blob(outcome_bytes, media_type="application/json")["sha256"]
+    receipt = {
+        "schema": "sensei.review/1.0",
+        "request_sha256": "a" * 64,
+        "candidate": {
+            "base_sha": frozen["base_commit"],
+            "merge_base_sha": frozen["base_commit"],
+            "head_sha": head_sha if head_sha is not None else frozen["commit"],
+            "diff_sha256": diff_sha256 if diff_sha256 is not None else frozen["diff_sha256"],
+        },
+        "policy_sha256": frozen["policy_sha256"],
+        "inventory_sha256": "b" * 64,
+        "result_sha256": result_sha_override if result_sha_override is not None else result_sha,
+        "outcome_sha256": outcome_sha,
+        "exit_code": outcome_exit,
+        "coverage_complete": True,
+        "covered_paths": covered_paths if covered_paths is not None else list(frozen["changed_paths"]),
+        "covered_hunks": covered_hunks,
+        "findings": [],
+        "verification": {
+            "status": verification_status,
+            "decisions_sha256": "c" * 64,
+            "unresolved_blocking": 0,
+        },
+        "verdict": verdict,
+        "obligations": [],
+        "publication_status": publication_status,
+        "effect_certainty": effect_certainty,
+        "recovery_state": "none",
+    }
+    receipt_sha = store.put_blob(canonical_bytes(receipt), media_type="application/json")["sha256"]
+    return receipt_sha, result_sha, outcome_sha
+
+
+def _settle_req(
+    frozen: dict,
+    *,
+    receipt_sha: str = "1" * 64,
+    result_sha: str = "2" * 64,
+    outcome_sha: str = "3" * 64,
+    target: str | None = None,
+    coverage_complete: bool = True,
+    blocking: int = 0,
+    paths: list[str] | None = None,
+    covered_hunks: int = 1,
+) -> dict:
     return {
         "run_id": frozen["run_id"],
         "operation_key": frozen["operation_key"],
@@ -127,15 +190,15 @@ def _settle_req(frozen: dict, *, target: str | None = None, coverage_complete: b
         "diff_sha256": frozen["diff_sha256"],
         "story_id": frozen["story_id"],
         "review": {
-            "review_receipt_sha256": "1" * 64,
-            "result_sha256": "2" * 64,
-            "outcome_sha256": "3" * 64,
+            "review_receipt_sha256": receipt_sha,
+            "result_sha256": result_sha,
+            "outcome_sha256": outcome_sha,
             "settlement_target": target if target is not None else f"journal:{frozen['story_id']}:review_candidate",
             "coverage_complete": coverage_complete,
             "unresolved_blocking_findings": blocking,
             "verdict": "approved",
             "covered_paths": paths if paths is not None else list(frozen["changed_paths"]),
-            "covered_hunks": 1,
+            "covered_hunks": covered_hunks,
         },
     }
 
@@ -172,15 +235,42 @@ class RequirementHandoffTests(unittest.TestCase):
                     settle_requirement_handoff(s1, bad_target)
                 self.assertEqual(scope_err.exception.code, "review_scope_mismatch")
 
-                # Partial Review refused.
+                # Partial Review and unbound review dicts refused.
                 with self.assertRaises(CodeSenseiError):
                     settle_requirement_handoff(s1, _settle_req(f1, coverage_complete=False))
+                with self.assertRaises(CodeSenseiError) as unbound_err:
+                    settle_requirement_handoff(s1, _settle_req(f1))
+                self.assertEqual(unbound_err.exception.code, "review_evidence_missing")
 
-                # Both settle independently; exact replay returns original decision with zero inference.
-                st1 = settle_requirement_handoff(s1, _settle_req(f1))
-                st2 = settle_requirement_handoff(s2, _settle_req(f2))
+                # Duplicate covered_paths refused.
+                dup_paths = list(f1["changed_paths"]) + list(f1["changed_paths"])
+                with self.assertRaises(CodeSenseiError) as dup_err:
+                    settle_requirement_handoff(s1, _settle_req(f1, paths=dup_paths))
+                self.assertEqual(dup_err.exception.code, "review_coverage_mismatch")
+
+                # Mismatched retained review subject/result/approval status refused.
+                bad_subj = _retain_review_evidence(s1, f1, head_sha=f2["commit"])
+                with self.assertRaises(CodeSenseiError) as subj_err:
+                    settle_requirement_handoff(s1, _settle_req(f1, receipt_sha=bad_subj[0], result_sha=bad_subj[1], outcome_sha=bad_subj[2]))
+                self.assertEqual(subj_err.exception.code, "review_subject_mismatch")
+
+                bad_res = _retain_review_evidence(s1, f1, result_sha_override="9" * 64)
+                with self.assertRaises(CodeSenseiError) as res_err:
+                    settle_requirement_handoff(s1, _settle_req(f1, receipt_sha=bad_res[0], result_sha=bad_res[1], outcome_sha=bad_res[2]))
+                self.assertEqual(res_err.exception.code, "review_evidence_mismatch")
+
+                bad_eff = _retain_review_evidence(s1, f1, effect_certainty="unknown")
+                with self.assertRaises(CodeSenseiError) as eff_err:
+                    settle_requirement_handoff(s1, _settle_req(f1, receipt_sha=bad_eff[0], result_sha=bad_eff[1], outcome_sha=bad_eff[2]))
+                self.assertEqual(eff_err.exception.code, "review_not_approved")
+
+                # Both settle independently against real retained review blobs; exact replay returns original decision.
+                ev1 = _retain_review_evidence(s1, f1)
+                ev2 = _retain_review_evidence(s2, f2)
+                st1 = settle_requirement_handoff(s1, _settle_req(f1, receipt_sha=ev1[0], result_sha=ev1[1], outcome_sha=ev1[2]))
+                st2 = settle_requirement_handoff(s2, _settle_req(f2, receipt_sha=ev2[0], result_sha=ev2[1], outcome_sha=ev2[2]))
                 self.assertTrue(st1["independently_accepted"] and st2["independently_accepted"])
-                rep = settle_requirement_handoff(s1, _settle_req(f1))
+                rep = settle_requirement_handoff(s1, _settle_req(f1, receipt_sha=ev1[0], result_sha=ev1[1], outcome_sha=ev1[2]))
                 self.assertTrue(rep["replayed"])
                 self.assertEqual(rep["frozen_sha256"], f1["frozen_sha256"])
                 self.assertEqual(a2["submissions"], 0)
@@ -223,7 +313,20 @@ class RequirementHandoffTests(unittest.TestCase):
                     freeze_requirement_handoff(store, _freeze_req(r_unauth, "op-unauth", c_unauth, t_unauth, "p-unauth"))
                 self.assertEqual(err.exception.code, "unauthorized_edit")
 
-                # Reset to base and test failing developer check + changed model profile + deletion.
+                # Overbroad '.' in allowed_paths and unknown limits keys refused at admission.
+                dot_req = _admit_req(repo, base, run_id=str(uuid.uuid4()), op_key="op-dot")
+                dot_req["allowed_paths"] = ["."]
+                with self.assertRaises(CodeSenseiError) as err:
+                    admit_requirement_handoff(store, dot_req)
+                self.assertEqual(err.exception.code, "requirement_handoff_invalid")
+
+                extra_lim = _admit_req(repo, base, run_id=str(uuid.uuid4()), op_key="op-lim")
+                extra_lim["limits"] = {"max_submissions": 1, "timeout_seconds": 999}
+                with self.assertRaises(CodeSenseiError) as err:
+                    admit_requirement_handoff(store, extra_lim)
+                self.assertEqual(err.exception.code, "requirement_handoff_invalid")
+
+                # Reset to base and test failing developer check consumes the attempt budget durably.
                 _git(repo, "reset", "--hard", base)
                 c_ok, t_ok, _ = _commit_file(repo, "src/store.py", "class Store:\n    v = 2\n")
                 r_chk = str(uuid.uuid4())
@@ -231,8 +334,19 @@ class RequirementHandoffTests(unittest.TestCase):
                 with self.assertRaises(CodeSenseiError) as err:
                     freeze_requirement_handoff(store, _freeze_req(r_chk, "op-chk", c_ok, t_ok, "p-chk", passed=False))
                 self.assertEqual(err.exception.code, "developer_check_failed")
+                self.assertEqual(read_requirement_handoff(store, run_id=r_chk)["submissions"], 1)
+
+                # Retrying freeze against a different commit under the same attempt budget must be refused.
+                c_alt, t_alt, _ = _commit_file(repo, "src/store.py", "class Store:\n    v = 3\n", msg="retry alt")
                 with self.assertRaises(CodeSenseiError) as err:
-                    freeze_requirement_handoff(store, _freeze_req(r_chk, "op-chk", c_ok, t_ok, "p-chk", profile=_model_profile(model="other")))
+                    freeze_requirement_handoff(store, _freeze_req(r_chk, "op-chk", c_alt, t_alt, "p-alt", passed=True))
+                self.assertEqual(err.exception.code, "submission_limit_exceeded")
+
+                # Changed model_profile refused cleanly on its own run.
+                r_prof = str(uuid.uuid4())
+                admit_requirement_handoff(store, _admit_req(repo, base, run_id=r_prof, op_key="op-prof"))
+                with self.assertRaises(CodeSenseiError) as err:
+                    freeze_requirement_handoff(store, _freeze_req(r_prof, "op-prof", c_ok, t_ok, "p-prof", profile=_model_profile(model="other")))
                 self.assertEqual(err.exception.code, "model_profile_changed")
 
                 _git(repo, "reset", "--hard", base)
