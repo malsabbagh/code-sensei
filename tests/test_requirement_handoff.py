@@ -125,14 +125,19 @@ def _retain_review_evidence(
     diff_sha256: str | None = None,
     verdict: str = "approved",
     verification_status: str = "verified",
-    effect_certainty: str = "confirmed",
+    effect_certainty: str = "none",
     publication_status: str = "not_requested",
     covered_paths: list[str] | None = None,
     covered_hunks: int = 1,
     outcome_exit: int = 0,
     result_sha_override: str | None = None,
+    result_commit_override: str | None = None,
 ) -> tuple[str, str, str]:
-    result_bytes = canonical_bytes({"summary": "ok", "commit": frozen["commit"]})
+    result_bytes = canonical_bytes({
+        "summary": "ok",
+        "commit": result_commit_override if result_commit_override is not None else frozen["commit"],
+        "diff_sha256": frozen["diff_sha256"],
+    })
     outcome_bytes = canonical_bytes({"exit_code": outcome_exit})
     result_sha = store.put_blob(result_bytes, media_type="application/json")["sha256"]
     outcome_sha = store.put_blob(outcome_bytes, media_type="application/json")["sha256"]
@@ -263,6 +268,18 @@ class RequirementHandoffTests(unittest.TestCase):
                 with self.assertRaises(CodeSenseiError) as eff_err:
                     settle_requirement_handoff(s1, _settle_req(f1, receipt_sha=bad_eff[0], result_sha=bad_eff[1], outcome_sha=bad_eff[2]))
                 self.assertEqual(eff_err.exception.code, "review_not_approved")
+
+                # Unrelated non-sensei.review/1.0 receipt blob refused (RS-0CBCC6).
+                wrong_schema_sha = s1.put_blob(canonical_bytes({"schema": "other/1", "ok": True}), media_type="application/json")["sha256"]
+                with self.assertRaises(CodeSenseiError) as inv_err:
+                    settle_requirement_handoff(s1, _settle_req(f1, receipt_sha=wrong_schema_sha, result_sha=bad_eff[1], outcome_sha=bad_eff[2]))
+                self.assertEqual(inv_err.exception.code, "review_evidence_invalid")
+
+                # Result blob bound to a different commit refused (RS-F5A787).
+                bad_res_commit = _retain_review_evidence(s1, f1, result_commit_override=f2["commit"])
+                with self.assertRaises(CodeSenseiError) as rc_err:
+                    settle_requirement_handoff(s1, _settle_req(f1, receipt_sha=bad_res_commit[0], result_sha=bad_res_commit[1], outcome_sha=bad_res_commit[2]))
+                self.assertEqual(rc_err.exception.code, "review_subject_mismatch")
 
                 # Both settle independently against real retained review blobs; exact replay returns original decision.
                 ev1 = _retain_review_evidence(s1, f1)

@@ -301,7 +301,7 @@ def _verify_retained_review(store: Any, frozen: dict[str, Any], rev: dict[str, A
         _refuse("review_coverage_mismatch", "Review covered_paths do not match the frozen candidate paths.")
 
     receipt_raw = _require_review_blob(store, receipt_sha, "review_receipt_sha256")
-    _require_review_blob(store, result_sha, "result_sha256")
+    result_raw = _require_review_blob(store, result_sha, "result_sha256")
     outcome_raw = _require_review_blob(store, outcome_sha, "outcome_sha256")
 
     try:
@@ -339,6 +339,7 @@ def _verify_retained_review(store: Any, frozen: dict[str, Any], rev: dict[str, A
         or receipt_doc.get("effect_certainty") not in ("confirmed", "none")
         or receipt_doc.get("publication_status") == "unknown"
         or (receipt_doc.get("effect_certainty") == "none" and receipt_doc.get("publication_status") == "published")
+        or (receipt_doc.get("effect_certainty") == "confirmed" and receipt_doc.get("publication_status") == "not_requested")
         or type(ver) is not dict
         or ver.get("status") != "verified"
         or ver.get("unresolved_blocking") != 0
@@ -357,11 +358,22 @@ def _verify_retained_review(store: Any, frozen: dict[str, Any], rev: dict[str, A
         _refuse("review_coverage_mismatch", "Retained review receipt coverage does not match settlement request or frozen paths.")
 
     try:
+        result_doc = loads(result_raw)
+    except Exception:
+        _refuse("review_evidence_invalid", "Retained review result is not valid canonical JSON.")
+    if type(result_doc) is not dict or result_doc.get("commit") != frozen["commit"]:
+        _refuse("review_subject_mismatch", "Retained review result does not bind the frozen commit.")
+    if "diff_sha256" in result_doc and result_doc["diff_sha256"] != frozen["diff_sha256"]:
+        _refuse("review_subject_mismatch", "Retained review result diff_sha256 does not match the frozen candidate.")
+
+    try:
         outcome_doc = loads(outcome_raw)
     except Exception:
         _refuse("review_evidence_invalid", "Retained review outcome is not valid canonical JSON.")
     if type(outcome_doc) is not dict:
         _refuse("review_evidence_invalid", "Retained review outcome must be a JSON object.")
+    if "commit" in outcome_doc and outcome_doc["commit"] != frozen["commit"]:
+        _refuse("review_subject_mismatch", "Retained review outcome commit does not match the frozen candidate.")
     for exit_key in ("exit_code", "exit"):
         if exit_key in outcome_doc and outcome_doc[exit_key] != 0:
             _refuse("review_not_approved", f"Retained review outcome recorded non-zero {exit_key}.")
@@ -649,9 +661,10 @@ def read_requirement_handoff(store: Any, *, run_id: str) -> dict[str, Any]:
     for phase in ("settle", "freeze", "admit"):
         doc = _load_phase(store, run_id, phase)
         if doc is not None:
+            out = dict(doc)
             if phase == "admit":
-                doc["submissions"] = max(int(doc["submissions"]), _read_attempts(store, run_id))
-            return doc
+                out["submissions"] = max(int(out["submissions"]), _read_attempts(store, run_id))
+            return out
     _refuse("requirement_handoff_not_found", f"No requirement handoff found for run {run_id!r}.")
 
 
