@@ -65,6 +65,7 @@ include docs/proposals/code-sensei-muse-model-free.service
 include docs/provenance.json
 include docs/qualification.md
 include docs/requirement-handoff.md
+include docs/story-routing.md
 include packages/npm/cli/LICENSE
 include packages/npm/cli/README.md
 include packages/npm/cli/bin/code-sensei.js
@@ -218,6 +219,7 @@ include src/code_sensei/resources/schemas/v2.12/requirement-handoff.schema.json
 include src/code_sensei/resources/schemas/v2.12/result-view.schema.json
 include src/code_sensei/resources/schemas/v2.12/task-spec.schema.json
 include src/code_sensei/resources/schemas/v2.12/worker-packet.schema.json
+include src/code_sensei/resources/schemas/v2.13/story-routing.schema.json
 include src/code_sensei/resources/schemas/v2.2/capabilities-view.schema.json
 include src/code_sensei/resources/schemas/v2.2/check-binding.schema.json
 include src/code_sensei/resources/schemas/v2.2/evidence.schema.json
@@ -289,6 +291,7 @@ include src/code_sensei/runtime_profiles.py
 include src/code_sensei/runtime_qualification.py
 include src/code_sensei/steps.py
 include src/code_sensei/store.py
+include src/code_sensei/story_routing.py
 include src/code_sensei/supervised_muse_runner.py
 include src/code_sensei/supervised_pilot.py
 include src/code_sensei/trial.py
@@ -465,6 +468,7 @@ include tests/test_scope.py
 include tests/test_steps.py
 include tests/test_store.py
 include tests/test_store_migration.py
+include tests/test_story_routing.py
 include tests/test_supervised_muse_runner.py
 include tests/test_supervised_pilot.py
 include tests/test_supervisor.py
