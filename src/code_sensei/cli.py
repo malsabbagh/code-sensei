@@ -100,6 +100,11 @@ def parser():
     p.add_argument("phase", choices=("admit", "freeze", "settle", "read"))
     p.add_argument("--request")
     p.add_argument("--run-id")
+    command("story-routing-policy")
+    p = command("story-routing")
+    p.add_argument("phase", choices=("select", "begin-attempt", "record-outcome", "reconcile", "freeze", "read"))
+    p.add_argument("--request")
+    p.add_argument("--run-id")
     p = command("candidate-receipt")
     p.add_argument("--repository", required=True)
     p.add_argument("--candidate", required=True)
@@ -176,6 +181,11 @@ def main(argv=None):
         if args.command == "requirement-handoff-policy":
             from .requirement_handoff import requirement_policy
             result = requirement_policy()
+            print(canonical_bytes(envelope(args.command, data=result)).decode() if json_output else json.dumps(result, indent=2))
+            return 0
+        if args.command == "story-routing-policy":
+            from .story_routing import story_routing_policy
+            result = story_routing_policy()
             print(canonical_bytes(envelope(args.command, data=result)).decode() if json_output else json.dumps(result, indent=2))
             return 0
         if args.command == "build-receipt" and args.action == "verify":
@@ -300,6 +310,12 @@ def main(argv=None):
                                                  operation_id=args.operation_id)
             elif cmd == "requirement-handoff":
                 result = service.requirement_handoff(
+                    args.phase,
+                    request=load_json(args.request) if args.request else None,
+                    run_id=args.run_id,
+                )
+            elif cmd == "story-routing":
+                result = service.story_routing(
                     args.phase,
                     request=load_json(args.request) if args.request else None,
                     run_id=args.run_id,

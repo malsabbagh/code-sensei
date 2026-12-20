@@ -397,6 +397,11 @@ class RunService:
         from .requirement_handoff import handoff
         return handoff(self._store, phase, request=request, run_id=run_id)
 
+    def story_routing(self, phase, *, request=None, run_id=None):
+        """Select, execute, reconcile, freeze, or read a bounded story routing run (Code #99)."""
+        from .story_routing import route_story
+        return route_story(self._store, phase, request=request, run_id=run_id)
+
     def candidate_receipt(self, *, repository, candidate, run_id=None, local_review_digest=None):
         from .candidate_receipt import receipt
         return receipt(self._store, repository=repository, candidate=candidate, run_id=run_id,
