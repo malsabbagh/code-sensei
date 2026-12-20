@@ -291,6 +291,11 @@ class BuildReceiptTests(unittest.TestCase):
             self.assertIsNone(wrong_scope["artifact_match"])
             self.assertEqual(wrong_scope["lineage_status"], "unverified")
 
+            # Unknown/typo'd expected keys are refused rather than silently skipped.
+            with self.assertRaises(CodeSenseiError) as unk_exp:
+                verify_build_receipt(saved["receipt"], obs_ok, expected={"committ": head}, attestation=saved["attestation"])
+            self.assertEqual(unk_exp.exception.code, "build_receipt_invalid")
+
             # Caller-supplied bare authenticated flag in record request is refused.
             store2 = Store(root / "state2")
             try:

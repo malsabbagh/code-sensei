@@ -247,7 +247,9 @@ def record_build_receipt(store: Any, request: dict[str, Any]) -> dict[str, Any]:
     if evidence_mode not in ("fixture", "actual"):
         _refuse("build_receipt_invalid", "evidence_mode must be 'fixture' or 'actual'.", exit_code=2)
 
-    # Idempotency check before touching Git or writing blobs.
+    # Idempotency check before touching Git or writing blobs; re-checked atomically
+    # inside the commit transaction. `created_at` is excluded so retries that omit
+    # timestamps recover the original persisted receipt and its original timestamp.
     request_digest = digest({k: v for k, v in request.items() if k != "created_at"})
     op_setting_key = _SETTING_OP_PREFIX + operation_id
     existing = store.setting(op_setting_key)
@@ -400,6 +402,10 @@ def verify_build_receipt(
         _refuse("build_receipt_invalid", "observation must be a JSON object.", exit_code=2)
     if expected is not None and type(expected) is not dict:
         _refuse("build_receipt_invalid", "expected must be a JSON object.", exit_code=2)
+    if expected is not None:
+        unknown_expected = sorted(set(expected) - set(_EXPECTED_FIELDS))
+        if unknown_expected:
+            _refuse("build_receipt_invalid", f"Unknown expected field(s): {unknown_expected}.", exit_code=2)
 
     reasons: list[str] = []
     obs_sha = observation.get("observed_artifact_sha256")
