@@ -1,9 +1,11 @@
 """Approved model and harness selection for a bounded story (Code #99).
 
-Keeps ``manager_handoff.py`` and ``executors/registry.py`` untouched, enables
-no new live providers, does not expand Code #10's fixed-route slice, and keeps
-``publication: null``. Uses ``store.put_blob`` + CAS settings writes (no nested
-SQLite transactions, no SQL migration).
+Trusted local-operator durable state machine matching ``requirement_handoff.py``
+and ``build_receipt.py``. Keeps ``manager_handoff.py`` and
+``executors/registry.py`` untouched, enables no new live providers, does not
+expand Code #10's fixed-route slice, and keeps ``publication: null``. Evidence
+digests recorded on outcomes/reconciliations must resolve to retained blobs in
+``store``; caller identity is bounded by OS access to ``--state-dir``.
 """
 from __future__ import annotations
 
@@ -96,7 +98,7 @@ def _str_list(value: Any, field: str, *, allow_empty: bool = False) -> list[str]
 
 
 def _norm_rel(path: str, *, reject_root: bool = False) -> str:
-    if not path or path.startswith("/") or "\\" in path or "\x00" in path:
+    if not path or path.startswith(("/", "-")) or any(ch in path for ch in ("\\", "\x00", "\n", "\r", ":", "*", "?", "[", "]")):
         _refuse("story_routing_invalid", f"Unsafe relative path: {path!r}.", exit_code=2)
     posix = PurePosixPath(path)
     if posix.is_absolute() or ".." in posix.parts:
@@ -177,11 +179,28 @@ def _write_record_cas(db: Any, run_id: str, blob_sha256: str, *, extra_meta: dic
     )
 
 
+def _require_evidence_blob(store: Any, sha256: str, field: str) -> str:
+    try:
+        store.get_blob(sha256)
+    except CodeSenseiError as exc:
+        _refuse("evidence_blob_missing", f"Referenced evidence artifact {field} ({sha256}) is missing or failed integrity checks.")
+        raise exc  # pragma: no cover
+    return sha256
+
+
 def _load_routes_snapshot(store: Any, routes_sha256: str) -> dict[str, dict[str, Any]]:
     routes = loads(store.get_blob(routes_sha256)).get("routes")
     if type(routes) is not list:
         _refuse("story_routing_corrupt", "Persisted routes snapshot is malformed.", exit_code=70)
-    return {item["route_id"]: item for item in routes}
+    validated: dict[str, dict[str, Any]] = {}
+    for idx, item in enumerate(routes):
+        try:
+            route = _validate_route(item, idx)
+        except CodeSenseiError as exc:
+            _refuse("story_routing_corrupt", f"Persisted routes snapshot entry {idx} is invalid.", exit_code=70)
+            raise exc  # pragma: no cover
+        validated[route["route_id"]] = route
+    return validated
 
 
 def _verify_git_base(repository: str, base_commit: str) -> str:
@@ -208,21 +227,26 @@ def _verify_and_extract_changes(repository: str, base_commit: str, commit: str, 
     if not status_raw.endswith(b"\x00") or len(raw_tokens) % 2 != 0:
         _refuse("candidate_diff_failed", "Malformed git diff --name-status output.")
     changed_paths: list[str] = []
+    raw_paths: dict[str, str] = {}
     for idx in range(0, len(raw_tokens), 2):
         code = raw_tokens[idx].decode("ascii", errors="replace")
         if code not in ("A", "M"):
             _refuse("unsupported_file_operation", f"Unsupported file change status {code!r}; only add/modify regular files allowed.")
         try:
-            rel = _norm_rel(raw_tokens[idx + 1].decode("utf-8"))
+            decoded_rel = raw_tokens[idx + 1].decode("utf-8")
         except UnicodeDecodeError:
             _refuse("unsupported_file_operation", "Candidate contains a non-UTF-8 path.")
+        rel = _norm_rel(decoded_rel)
+        if rel != decoded_rel:
+            _refuse("story_routing_invalid", f"Non-canonical changed path: {decoded_rel!r}.", exit_code=2)
         if not _path_allowed(rel, allowed_paths):
             _refuse("unauthorized_edit", f"Changed path {rel!r} is outside permitted_write_scope.")
         changed_paths.append(rel)
+        raw_paths[rel] = decoded_rel
     if not changed_paths:
         _refuse("empty_candidate", "Candidate commit introduces no file changes relative to base_commit.")
     unique_changed = sorted(set(changed_paths))
-    tree_raw = git(repo, "ls-tree", "-rz", commit, "--", *unique_changed, binary=True, failure_code="candidate_diff_failed")
+    tree_raw = git(repo, "--literal-pathspecs", "ls-tree", "-rz", commit, "--", *unique_changed, binary=True, failure_code="candidate_diff_failed")
     mode_by_path: dict[str, tuple[str, str]] = {}
     for entry in tree_raw.split(b"\x00"):
         if not entry:
@@ -233,10 +257,10 @@ def _verify_and_extract_changes(repository: str, base_commit: str, commit: str, 
             decoded_name = name_b.decode("utf-8")
         except UnicodeDecodeError:
             _refuse("unsupported_file_operation", "Candidate contains a non-UTF-8 path.")
-        mode_by_path[_norm_rel(decoded_name)] = (mode_b.decode("ascii"), kind_b.decode("ascii"))
+        mode_by_path[decoded_name] = (mode_b.decode("ascii"), kind_b.decode("ascii"))
     postimages: dict[str, str] = {}
     for rel in unique_changed:
-        info = mode_by_path.get(rel)
+        info = mode_by_path.get(raw_paths[rel])
         if info is None or info[1] != "blob" or info[0] not in _REGULAR_MODES:
             _refuse("unsupported_file_operation", f"Changed path {rel!r} is not a regular file (mode/kind={info}).")
         postimages[rel] = _sha256_bytes(git(repo, "cat-file", "blob", f"{commit}:{rel}", binary=True, failure_code="candidate_diff_failed"))
@@ -434,6 +458,79 @@ def select_route(store: Any, request: dict[str, Any]) -> dict[str, Any]:
     return record | {"replayed": False}
 
 
+def _check_begin_target(
+    store: Any,
+    doc: dict[str, Any],
+    *,
+    route_id: str,
+    auth_ref: str,
+    req_scope: list[str],
+    req_effects: list[str],
+    req_restrictions: list[str],
+    reserved_cost: int,
+    is_escalation: bool,
+    esc_reason: str | None,
+    explicit_id: str | None,
+) -> tuple[dict[str, Any], str | None]:
+    if doc["state"] == "refused":
+        _refuse("no_qualified_route", "Refused story routing cannot dispatch attempts.")
+    if doc["state"] == "held_unknown" or (doc["hold"] is not None and not doc["hold"]["reconciled"]):
+        _refuse("unknown_dispatch_held", "Unknown dispatch must be reconciled before starting another attempt.")
+    if doc["active_attempt_id"] is not None:
+        _refuse("active_attempt_exists", "An attempt is already active for this run; duplicate active attempts are forbidden.")
+    if doc["state"] == "candidate_frozen":
+        _refuse("story_routing_closed", "Candidate is already frozen for this run.")
+    if not all(_path_allowed(p, doc["permitted_write_scope"]) for p in req_scope):
+        _refuse("scope_broadening_forbidden", "Attempt write scope cannot broaden story permitted_write_scope.")
+    if not set(req_effects).issubset(set(doc["permitted_effects"])):
+        _refuse("permission_broadening_forbidden", "Attempt permitted_effects cannot broaden story permissions.")
+    if not set(doc["data_restrictions"]).issubset(set(req_restrictions)):
+        _refuse("data_access_broadening_forbidden", "Attempt cannot weaken story data_restrictions.")
+    budget = doc["budget"]
+    if budget["used_attempts"] + 1 > budget["max_attempts"]:
+        _refuse("attempt_limit_exceeded", "Story attempt limit has been exhausted.")
+    if budget["spent_cost_units"] + reserved_cost > budget["max_cost_units"]:
+        _refuse("cost_budget_exceeded", "Attempt reserved cost exceeds remaining story budget.")
+    attempts = doc["attempts"]
+    if not attempts:
+        if is_escalation:
+            _refuse("story_routing_invalid", "First attempt cannot be an escalation.", exit_code=2)
+        if route_id != doc["selected_route"]["route_id"]:
+            _refuse("route_selection_mismatch", "First attempt route_id must match the originally selected route.")
+        target_route: dict[str, Any] = doc["selected_route"]
+        parent_attempt_id: str | None = None
+    else:
+        if not is_escalation:
+            _refuse("escalation_required", "Subsequent attempts require an explicit bounded escalation.")
+        policy = doc["escalation_policy"]
+        if not policy["permitted"]:
+            _refuse("escalation_not_permitted", "Story escalation_policy does not permit escalation.")
+        if sum(1 for a in attempts if a["is_escalation"]) >= policy["max_escalations"]:
+            _refuse("escalation_limit_exceeded", "Story escalation limit has been exhausted.")
+        prior = attempts[-1]
+        if not prior["cessation_known"] or prior["status"] not in ("ceased_failed", "ceased_cancelled"):
+            _refuse("prior_attempt_not_ceased", "Escalation requires confirmed cessation of the prior attempt.")
+        if route_id not in policy["allowed_route_ids"]:
+            _refuse("escalation_route_unauthorized", f"Escalation route {route_id!r} is not explicitly permitted.")
+        if auth_ref in {a["authorization_ref"] for a in attempts}:
+            _refuse("fresh_authorization_required", "Escalation requires a fresh authorization_ref.")
+        if not esc_reason:
+            _refuse("story_routing_invalid", "Escalation requires a non-empty escalation_reason.", exit_code=2)
+        loaded_route = _load_routes_snapshot(store, doc["routes_snapshot_sha256"]).get(route_id)
+        if loaded_route is None or not loaded_route["qualified"] or loaded_route["health"] == "unavailable":
+            _refuse("escalation_route_ineligible", f"Escalation route {route_id!r} is not qualified and available.")
+        if loaded_route["route_mode"] == "live_provider" and not doc["allow_live_routes"]:
+            _refuse("escalation_route_ineligible", f"Escalation route {route_id!r} uses live_provider which is not enabled.")
+        required_tags = set(doc["data_restrictions"]) | set(req_restrictions)
+        if not set(doc["required_capabilities"]).issubset(set(loaded_route["capabilities"])) or not required_tags.issubset(set(loaded_route["data_policy_tags"])):
+            _refuse("escalation_route_ineligible", f"Escalation route {route_id!r} violates capability or data restrictions.")
+        target_route = loaded_route
+        parent_attempt_id = prior["attempt_id"]
+    if explicit_id and any(a["attempt_id"] == explicit_id for a in attempts):
+        _refuse("story_routing_conflict", f"attempt_id {explicit_id!r} already exists on this run.")
+    return target_route, parent_attempt_id
+
+
 def begin_attempt(store: Any, request: dict[str, Any]) -> dict[str, Any]:
     """Durably reserve one authorized, budgeted attempt with zero scope broadening."""
     _check_keys(request, _BEGIN_REQUIRED, _BEGIN_OPTIONAL, "begin-attempt request")
@@ -469,63 +566,14 @@ def begin_attempt(store: Any, request: dict[str, Any]) -> dict[str, Any]:
         prior_ref, doc = loaded
         prior_sha = prior_ref["sha256"]
 
-    if doc["state"] == "refused":
-        _refuse("no_qualified_route", "Refused story routing cannot dispatch attempts.")
-    if doc["state"] == "held_unknown" or (doc["hold"] is not None and not doc["hold"]["reconciled"]):
-        _refuse("unknown_dispatch_held", "Unknown dispatch must be reconciled before starting another attempt.")
-    if doc["active_attempt_id"] is not None:
-        _refuse("active_attempt_exists", "An attempt is already active for this run; duplicate active attempts are forbidden.")
-    if doc["state"] == "candidate_frozen":
-        _refuse("story_routing_closed", "Candidate is already frozen for this run.")
-    if not all(_path_allowed(p, doc["permitted_write_scope"]) for p in req_scope):
-        _refuse("scope_broadening_forbidden", "Attempt write scope cannot broaden story permitted_write_scope.")
-    if not set(req_effects).issubset(set(doc["permitted_effects"])):
-        _refuse("permission_broadening_forbidden", "Attempt permitted_effects cannot broaden story permissions.")
-    if not set(doc["data_restrictions"]).issubset(set(req_restrictions)):
-        _refuse("data_access_broadening_forbidden", "Attempt cannot weaken story data_restrictions.")
-    budget = doc["budget"]
-    if budget["used_attempts"] + 1 > budget["max_attempts"]:
-        _refuse("attempt_limit_exceeded", "Story attempt limit has been exhausted.")
-    if budget["spent_cost_units"] + reserved_cost > budget["max_cost_units"]:
-        _refuse("cost_budget_exceeded", "Attempt reserved cost exceeds remaining story budget.")
-
+    target_route, parent_attempt_id = _check_begin_target(
+        store, doc, route_id=route_id, auth_ref=auth_ref, req_scope=req_scope, req_effects=req_effects,
+        req_restrictions=req_restrictions, reserved_cost=reserved_cost, is_escalation=is_escalation,
+        esc_reason=esc_reason, explicit_id=explicit_id,
+    )
     attempts = list(doc["attempts"])
-    parent_attempt_id: str | None = None
-    if not attempts:
-        if is_escalation:
-            _refuse("story_routing_invalid", "First attempt cannot be an escalation.", exit_code=2)
-        if route_id != doc["selected_route"]["route_id"]:
-            _refuse("route_selection_mismatch", "First attempt route_id must match the originally selected route.")
-        target_route = doc["selected_route"]
-    else:
-        if not is_escalation:
-            _refuse("escalation_required", "Subsequent attempts require an explicit bounded escalation.")
-        policy = doc["escalation_policy"]
-        if not policy["permitted"]:
-            _refuse("escalation_not_permitted", "Story escalation_policy does not permit escalation.")
-        if sum(1 for a in attempts if a["is_escalation"]) >= policy["max_escalations"]:
-            _refuse("escalation_limit_exceeded", "Story escalation limit has been exhausted.")
-        prior = attempts[-1]
-        if not prior["cessation_known"] or prior["status"] not in ("ceased_failed", "ceased_cancelled"):
-            _refuse("prior_attempt_not_ceased", "Escalation requires confirmed cessation of the prior attempt.")
-        if route_id not in policy["allowed_route_ids"]:
-            _refuse("escalation_route_unauthorized", f"Escalation route {route_id!r} is not explicitly permitted.")
-        if auth_ref in {a["authorization_ref"] for a in attempts}:
-            _refuse("fresh_authorization_required", "Escalation requires a fresh authorization_ref.")
-        if not esc_reason:
-            _refuse("story_routing_invalid", "Escalation requires a non-empty escalation_reason.", exit_code=2)
-        target_route = _load_routes_snapshot(store, doc["routes_snapshot_sha256"]).get(route_id)  # type: ignore[assignment]
-        if target_route is None or not target_route["qualified"] or target_route["health"] == "unavailable":
-            _refuse("escalation_route_ineligible", f"Escalation route {route_id!r} is not qualified and available.")
-        if target_route["route_mode"] == "live_provider" and not doc["allow_live_routes"]:
-            _refuse("escalation_route_ineligible", f"Escalation route {route_id!r} uses live_provider which is not enabled.")
-        if not set(doc["required_capabilities"]).issubset(set(target_route["capabilities"])) or not set(req_restrictions).issubset(set(target_route["data_policy_tags"])):
-            _refuse("escalation_route_ineligible", f"Escalation route {route_id!r} violates capability or data restrictions.")
-        parent_attempt_id = prior["attempt_id"]
-
+    budget = doc["budget"]
     attempt_id = explicit_id or str(uuid.uuid4())
-    if any(a["attempt_id"] == attempt_id for a in attempts):
-        _refuse("story_routing_conflict", f"attempt_id {attempt_id!r} already exists on this run.")
     attempts.append({
         "attempt_number": len(attempts) + 1, "attempt_id": attempt_id, "operation_key": op_key,
         "route_id": target_route["route_id"], "provider": target_route["provider"],
@@ -550,15 +598,11 @@ def begin_attempt(store: Any, request: dict[str, Any]) -> dict[str, Any]:
         cur_row = _load_state_row(db, store, run_id)
         if cur_row is None or cur_row[0]["sha256"] != prior_sha:
             _refuse("story_routing_conflict", "Story routing state changed concurrently during begin-attempt.")
-        current = cur_row[1]
-        if (
-            current["state"] in ("refused", "held_unknown", "candidate_frozen")
-            or current["active_attempt_id"] is not None
-            or (current["hold"] is not None and not current["hold"]["reconciled"])
-            or current["budget"]["used_attempts"] + 1 > current["budget"]["max_attempts"]
-            or current["budget"]["spent_cost_units"] + reserved_cost > current["budget"]["max_cost_units"]
-        ):
-            _refuse("story_routing_conflict", "Story routing invariants changed before begin-attempt commit.")
+        _check_begin_target(
+            store, cur_row[1], route_id=route_id, auth_ref=auth_ref, req_scope=req_scope, req_effects=req_effects,
+            req_restrictions=req_restrictions, reserved_cost=reserved_cost, is_escalation=is_escalation,
+            esc_reason=esc_reason, explicit_id=attempt_id,
+        )
         db.execute("INSERT INTO settings VALUES (?,?)", (_SETTING_ATTEMPT_OP_PREFIX + op_key, canonical_bytes({"run_id": run_id, "attempt_id": attempt_id, "request_digest": req_digest}).decode("utf-8")))
         _write_record_cas(db, run_id, new_sha)
     return updated | {"replayed": False, "attempt_id": attempt_id}
@@ -583,6 +627,13 @@ def record_outcome(store: Any, request: dict[str, Any]) -> dict[str, Any]:
     if outcome == "completed" and (dispatch_sha is None or result_sha is None or cess_sha is None):
         _refuse("story_routing_invalid", "Completed outcome requires dispatch_sha256, result_sha256, and cessation_evidence_sha256.", exit_code=2)
 
+    if cess_sha is not None:
+        _require_evidence_blob(store, cess_sha, "cessation_evidence_sha256")
+    if dispatch_sha is not None:
+        _require_evidence_blob(store, dispatch_sha, "dispatch_sha256")
+    if result_sha is not None:
+        _require_evidence_blob(store, result_sha, "result_sha256")
+
     with store.transaction() as db:
         loaded = _load_state_row(db, store, run_id)
         if loaded is None:
@@ -595,8 +646,13 @@ def record_outcome(store: Any, request: dict[str, Any]) -> dict[str, Any]:
     if idx is None:
         _refuse("story_routing_not_found", f"Attempt {attempt_id!r} not found on run {run_id!r}.")
     target = attempts[idx]
+    expected_hold_reason = hold_reason or "Dispatch outcome is unknown; hold and reconcile before any further attempt."
     if target["status"] == outcome:
-        if (target["actual_cost_units"], target["cessation_evidence_sha256"], target["dispatch_sha256"], target["result_sha256"]) == (actual_cost, cess_sha, dispatch_sha, result_sha):
+        prior_hold_reason = doc["hold"]["reason"] if outcome == "unknown" and doc["hold"] is not None else None
+        if (
+            (target["actual_cost_units"], target["cessation_evidence_sha256"], target["dispatch_sha256"], target["result_sha256"]) == (actual_cost, cess_sha, dispatch_sha, result_sha)
+            and (outcome != "unknown" or prior_hold_reason == expected_hold_reason)
+        ):
             return doc | {"replayed": True}
         _refuse("story_routing_conflict", f"Attempt {attempt_id!r} already recorded a different outcome.")
     if doc["active_attempt_id"] != attempt_id or target["status"] != "active":
@@ -640,6 +696,9 @@ def reconcile_dispatch(store: Any, request: dict[str, Any]) -> dict[str, Any]:
     result_sha = _hex(request["result_sha256"], _HEX64, "result_sha256") if request.get("result_sha256") is not None else None
     if resolution == "confirmed_completed" and result_sha is None:
         _refuse("story_routing_invalid", "confirmed_completed requires result_sha256.", exit_code=2)
+    _require_evidence_blob(store, cess_sha, "cessation_evidence_sha256")
+    if result_sha is not None:
+        _require_evidence_blob(store, result_sha, "result_sha256")
     req_digest = digest(request)
 
     with store.transaction() as db:
@@ -670,6 +729,8 @@ def reconcile_dispatch(store: Any, request: dict[str, Any]) -> dict[str, Any]:
         if target["result_sha256"] is not None and target["result_sha256"] != result_sha:
             _refuse("story_routing_conflict", "Reconciliation result_sha256 conflicts with the attempt's previously recorded result_sha256.")
         target["result_sha256"] = result_sha
+    if resolution == "confirmed_completed" and not (target["dispatch_sha256"] or hold["dispatch_sha256"]):
+        _refuse("dispatch_evidence_missing", "confirmed_completed requires a recorded dispatch_sha256 on the held attempt.")
     status_map = {"confirmed_completed": ("completed", "attempt_completed"), "confirmed_ceased_cancelled": ("ceased_cancelled", "ceased"), "confirmed_ceased_failed": ("ceased_failed", "ceased")}
     target_status, next_state = status_map[resolution]
     target.update(status=target_status, cessation_known=True, cessation_evidence_sha256=cess_sha)
