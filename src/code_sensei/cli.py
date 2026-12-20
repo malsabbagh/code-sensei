@@ -100,6 +100,15 @@ def parser():
     p.add_argument("--candidate", required=True)
     p.add_argument("--run-id")
     p.add_argument("--local-review-digest")
+    p = command("build-receipt")
+    p.add_argument("--action", choices=("record", "read", "verify"), required=True)
+    p.add_argument("--request")
+    p.add_argument("--operation-id")
+    p.add_argument("--receipt-id")
+    p.add_argument("--receipt")
+    p.add_argument("--observation")
+    p.add_argument("--expected")
+    p.add_argument("--attestation")
     p = command("handoff-run")
     p.add_argument("--phase", choices=("producer", "consumer"), required=True)
     p.add_argument("--key", required=True)
@@ -159,6 +168,18 @@ def main(argv=None):
             result = reader_policy(require_live=args.require_live)
             print(canonical_bytes(envelope(args.command, data=result)).decode() if json_output else json.dumps(result, indent=2))
             return 0
+        if args.command == "build-receipt" and args.action == "verify":
+            from .build_receipt import verify_build_receipt as _verify_build_receipt
+            if not args.receipt or not args.observation:
+                raise CodeSenseiError("invalid_cli", "build-receipt --action verify requires --receipt and --observation.")
+            result = _verify_build_receipt(
+                load_json(args.receipt),
+                load_json(args.observation),
+                expected=load_json(args.expected) if args.expected else None,
+                attestation=load_json(args.attestation) if args.attestation else None,
+            )
+            print(canonical_bytes(envelope(args.command, data=result)).decode() if json_output else json.dumps(result, indent=2))
+            return 0 if result["source_qualified"] else 3
         if args.command == "guide":
             from importlib import resources
             guides = json.loads(resources.files("code_sensei.resources").joinpath("docs/guides.json").read_text(encoding="utf-8"))
@@ -270,6 +291,15 @@ def main(argv=None):
             elif cmd == "candidate-receipt":
                 result = service.candidate_receipt(repository=args.repository, candidate=load_json(args.candidate),
                                                    run_id=args.run_id, local_review_digest=args.local_review_digest)
+            elif cmd == "build-receipt":
+                if args.action == "record":
+                    if not args.request:
+                        raise CodeSenseiError("invalid_cli", "build-receipt --action record requires --request.")
+                    result = service.record_build_receipt(load_json(args.request))
+                elif args.action == "read":
+                    result = service.read_build_receipt(operation_id=args.operation_id, receipt_id=args.receipt_id)
+                else:
+                    raise CodeSenseiError("invalid_cli", "Unsupported build-receipt action.")
             elif cmd == "handoff-run":
                 result = service.configured_handoff(
                     phase=args.phase, key=args.key, artifact_sha256=args.artifact_sha256,
