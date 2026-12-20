@@ -95,6 +95,11 @@ def parser():
     p.add_argument("--run-id", required=True)
     p.add_argument("--journal")
     p.add_argument("--operation-id")
+    command("requirement-handoff-policy")
+    p = command("requirement-handoff")
+    p.add_argument("phase", choices=("admit", "freeze", "settle", "read"))
+    p.add_argument("--request")
+    p.add_argument("--run-id")
     p = command("candidate-receipt")
     p.add_argument("--repository", required=True)
     p.add_argument("--candidate", required=True)
@@ -166,6 +171,11 @@ def main(argv=None):
         if args.command == "manager-handoff-policy":
             from .manager_handoff import reader_policy
             result = reader_policy(require_live=args.require_live)
+            print(canonical_bytes(envelope(args.command, data=result)).decode() if json_output else json.dumps(result, indent=2))
+            return 0
+        if args.command == "requirement-handoff-policy":
+            from .requirement_handoff import requirement_policy
+            result = requirement_policy()
             print(canonical_bytes(envelope(args.command, data=result)).decode() if json_output else json.dumps(result, indent=2))
             return 0
         if args.command == "build-receipt" and args.action == "verify":
@@ -288,6 +298,12 @@ def main(argv=None):
             elif cmd == "manager-handoff":
                 result = service.manager_handoff(args.phase, run_id=args.run_id, journal=args.journal,
                                                  operation_id=args.operation_id)
+            elif cmd == "requirement-handoff":
+                result = service.requirement_handoff(
+                    args.phase,
+                    request=load_json(args.request) if args.request else None,
+                    run_id=args.run_id,
+                )
             elif cmd == "candidate-receipt":
                 result = service.candidate_receipt(repository=args.repository, candidate=load_json(args.candidate),
                                                    run_id=args.run_id, local_review_digest=args.local_review_digest)

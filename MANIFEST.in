@@ -64,6 +64,7 @@ include docs/ordered-tasks.md
 include docs/proposals/code-sensei-muse-model-free.service
 include docs/provenance.json
 include docs/qualification.md
+include docs/requirement-handoff.md
 include packages/npm/cli/LICENSE
 include packages/npm/cli/README.md
 include packages/npm/cli/bin/code-sensei.js
@@ -163,6 +164,7 @@ include src/code_sensei/process.py
 include src/code_sensei/provider_evidence.py
 include src/code_sensei/provider_wire.py
 include src/code_sensei/qualification.py
+include src/code_sensei/requirement_handoff.py
 include src/code_sensei/resources/__init__.py
 include src/code_sensei/resources/docs/guides.json
 include src/code_sensei/resources/examples/v2.1/binding-fixture.json
@@ -212,6 +214,7 @@ include src/code_sensei/resources/schemas/v2.12/capabilities-view.schema.json
 include src/code_sensei/resources/schemas/v2.12/driver-config.schema.json
 include src/code_sensei/resources/schemas/v2.12/execution-handoff.schema.json
 include src/code_sensei/resources/schemas/v2.12/packet-projection.schema.json
+include src/code_sensei/resources/schemas/v2.12/requirement-handoff.schema.json
 include src/code_sensei/resources/schemas/v2.12/result-view.schema.json
 include src/code_sensei/resources/schemas/v2.12/task-spec.schema.json
 include src/code_sensei/resources/schemas/v2.12/worker-packet.schema.json
@@ -451,6 +454,7 @@ include tests/test_publish.py
 include tests/test_publish_recovery.py
 include tests/test_qualification.py
 include tests/test_recovery_regressions.py
+include tests/test_requirement_handoff.py
 include tests/test_resources.py
 include tests/test_review_preflight.py
 include tests/test_reviewsensei_contract.py

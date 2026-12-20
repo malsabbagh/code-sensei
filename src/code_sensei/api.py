@@ -392,6 +392,11 @@ class RunService:
         from .manager_handoff import handoff
         return handoff(self._store, phase, run_id=run_id, journal=journal, operation_id=operation_id)
 
+    def requirement_handoff(self, phase, *, request=None, run_id=None):
+        """Admit, freeze, settle, or read an opt-in requirement-driven story handoff (Code #101)."""
+        from .requirement_handoff import handoff
+        return handoff(self._store, phase, request=request, run_id=run_id)
+
     def candidate_receipt(self, *, repository, candidate, run_id=None, local_review_digest=None):
         from .candidate_receipt import receipt
         return receipt(self._store, repository=repository, candidate=candidate, run_id=run_id,

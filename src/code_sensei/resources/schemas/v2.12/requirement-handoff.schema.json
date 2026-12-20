@@ -1,0 +1,238 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:code-sensei:schema:v2.12:requirement-handoff",
+  "$comment": "Opt-in requirement-driven story handoff record without preselected output hashes (Code #101).",
+  "type": "object",
+  "properties": {
+    "schema": {
+      "const": "code-sensei.requirement-handoff/1"
+    },
+    "run_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "operation_key": {
+      "type": "string",
+      "minLength": 1
+    },
+    "workflow_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "story_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "story_revision": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "task_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "handoff_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "state": {
+      "enum": [
+        "admitted",
+        "candidate_observed",
+        "accepted"
+      ]
+    },
+    "evidence_mode": {
+      "enum": [
+        "fixture",
+        "actual"
+      ]
+    },
+    "preselected_hashes": {
+      "const": false
+    },
+    "independently_accepted": {
+      "type": "boolean"
+    },
+    "publication": {
+      "type": "null"
+    },
+    "submissions": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "max_submissions": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "repository": {
+      "type": "string",
+      "pattern": "^/"
+    },
+    "base_commit": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "allowed_paths": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "not": { "const": "." }
+      }
+    },
+    "criteria": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "permitted_effects": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "developer_checks": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "policy_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "authority_refs": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "model_profile": {
+      "type": "object",
+      "properties": {
+        "provider": { "type": "string", "minLength": 1 },
+        "model": { "type": "string", "minLength": 1 },
+        "tool_profile": { "type": "string", "minLength": 1 },
+        "route_mode": { "enum": ["deterministic_local", "live_provider"] }
+      },
+      "required": ["provider", "model", "tool_profile", "route_mode"],
+      "additionalProperties": false
+    },
+    "commit": {
+      "type": ["string", "null"],
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "tree": {
+      "type": ["string", "null"],
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "proposal_sha256": {
+      "type": ["string", "null"],
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "diff_sha256": {
+      "type": ["string", "null"],
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "changed_paths": {
+      "type": ["array", "null"],
+      "items": { "type": "string", "minLength": 1 }
+    },
+    "observed_postimages": {
+      "type": ["object", "null"],
+      "additionalProperties": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+    },
+    "developer_check_results": {
+      "type": ["array", "null"],
+      "items": {
+        "type": "object",
+        "properties": {
+          "check_id": { "type": "string", "minLength": 1 },
+          "passed": { "type": "boolean" },
+          "evidence_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+          "run_id": { "type": "string", "minLength": 1 },
+          "commit": { "type": "string", "pattern": "^[0-9a-f]{40}$" },
+          "tree": { "type": "string", "pattern": "^[0-9a-f]{40}$" }
+        },
+        "required": ["check_id", "passed", "evidence_sha256", "run_id", "commit", "tree"],
+        "additionalProperties": false
+      }
+    },
+    "frozen_sha256": {
+      "type": ["string", "null"],
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "review": {
+      "type": ["object", "null"],
+      "properties": {
+        "review_receipt_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "result_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "outcome_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "settlement_target": { "type": "string", "minLength": 1 },
+        "coverage_complete": { "const": true },
+        "unresolved_blocking_findings": { "const": 0 },
+        "verdict": { "const": "approved" },
+        "covered_paths": { "type": "array", "uniqueItems": true, "items": { "type": "string", "minLength": 1 } },
+        "covered_hunks": { "type": "integer", "minimum": 1 }
+      },
+      "required": [
+        "review_receipt_sha256",
+        "result_sha256",
+        "outcome_sha256",
+        "settlement_target",
+        "coverage_complete",
+        "unresolved_blocking_findings",
+        "verdict",
+        "covered_paths",
+        "covered_hunks"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "required": [
+    "schema",
+    "run_id",
+    "operation_key",
+    "workflow_id",
+    "story_id",
+    "story_revision",
+    "task_id",
+    "handoff_id",
+    "state",
+    "evidence_mode",
+    "preselected_hashes",
+    "independently_accepted",
+    "publication",
+    "submissions",
+    "max_submissions",
+    "repository",
+    "base_commit",
+    "allowed_paths",
+    "criteria",
+    "permitted_effects",
+    "developer_checks",
+    "policy_sha256",
+    "authority_refs",
+    "model_profile",
+    "commit",
+    "tree",
+    "proposal_sha256",
+    "diff_sha256",
+    "changed_paths",
+    "observed_postimages",
+    "developer_check_results",
+    "frozen_sha256",
+    "review"
+  ],
+  "additionalProperties": false
+}
