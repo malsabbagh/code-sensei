@@ -220,7 +220,28 @@ class SessionSharingTests(unittest.TestCase):
             )
         self.assertEqual(ctx.exception.code, "execution_sharing_unauthorized")
 
-        # Revocation blocks subsequent access and records retraction disclosure
+        # Durable revocation persists across fresh SharingLedger instances.
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ledger_file = Path(tmpdir) / "sharing-ledger.json"
+            ledger1 = SharingLedger(ledger_path=ledger_file)
+            rev = ledger1.revoke(grant, revoked_by="owner-alice", reason="rotated", at="2026-12-21T07:50:00Z")
+            self.assertEqual(rev.retraction_note, RETRACTION_DISCLOSURE)
+
+            # Fresh ledger instance pointing to same durable ledger path refuses!
+            ledger2 = SharingLedger(ledger_path=ledger_file)
+            with self.assertRaises(CodeSenseiError) as ctx:
+                export_selected(
+                    policy=policy, grant=grant, payloads={"art-1": data},
+                    target_cli_name="claude-code", target_cli_version="2.0.0",
+                    requested_destination="dest-alpha", requested_owner="owner-alice",
+                    worker_id="w1", ownership=ownership, ledger=ledger2, now_utc=_NOW,
+                )
+            self.assertEqual(ctx.exception.code, "execution_sharing_unauthorized")
+            self.assertNotIn("artifact body", ledger_file.read_text(encoding="utf-8"))
+
+        # Revocation also blocks subsequent access on an in-memory ledger
         rev = ledger.revoke(grant, revoked_by="owner-alice", reason="rotated", at="2026-12-21T07:50:00Z")
         self.assertEqual(rev.retraction_note, RETRACTION_DISCLOSURE)
         with self.assertRaises(CodeSenseiError) as ctx:

@@ -222,6 +222,72 @@ class RemoteBackendTests(unittest.TestCase):
             self.assertEqual(res_int.lifecycle.remote_provider_settlement, "unsettled")
             self.assertTrue(res_int.lifecycle.lease_held)
 
+    def test_mid_run_cancellation_and_timeout_bound_blocking_workers(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            (root / "ok.txt").write_bytes(b"ok")
+
+            # Mid-run cancellation interrupts wait loop promptly.
+            cancel_ev = threading.Event()
+            started_ev = threading.Event()
+            release_ev = threading.Event()
+
+            def blocking_worker(s, is_cancelled):
+                started_ev.set()
+                release_ev.wait(timeout=5)
+                return b"late"
+
+            spec_cancel = RemoteJobSpec(
+                job_id="job-cancel-live",
+                host_id="host-approved-1",
+                image=_PINNED_DIGEST,
+                cli_name="codex",
+                cli_version="1.0.0",
+                inputs=(StagedInput(path="ok.txt", expected_sha256=_sha(b"ok")),),
+                timeout_seconds=10,
+            )
+            timer = threading.Timer(0.05, cancel_ev.set)
+            timer.start()
+            try:
+                res_c = self.backend.run_job(
+                    spec_cancel, source_root=root, auth_grant=_grant("job-cancel-live"),
+                    worker_fn=blocking_worker, cancel_event=cancel_ev, now_utc=_NOW,
+                )
+            finally:
+                timer.cancel()
+                release_ev.set()
+            self.assertTrue(started_ev.is_set())
+            self.assertEqual(res_c.status, "cancelled")
+            self.assertTrue(res_c.lifecycle.cancelled)
+            self.assertEqual(res_c.lifecycle.remote_provider_settlement, "unsettled")
+            self.assertTrue(res_c.lifecycle.lease_held)
+            self.assertEqual(res_c.cleanup_state, "cleaned")
+
+            # Mid-run timeout bounds a blocking worker promptly.
+            release_ev2 = threading.Event()
+            spec_to = RemoteJobSpec(
+                job_id="job-timeout-live",
+                host_id="host-approved-1",
+                image=_PINNED_DIGEST,
+                cli_name="codex",
+                cli_version="1.0.0",
+                inputs=(StagedInput(path="ok.txt", expected_sha256=_sha(b"ok")),),
+                timeout_seconds=0.1,
+            )
+            try:
+                res_to = self.backend.run_job(
+                    spec_to, source_root=root, auth_grant=_grant("job-timeout-live"),
+                    worker_fn=lambda s, c: (release_ev2.wait(timeout=5), b"too-late")[1],
+                    now_utc=_NOW,
+                )
+            finally:
+                release_ev2.set()
+            self.assertEqual(res_to.status, "timed_out")
+            self.assertTrue(res_to.lifecycle.timed_out)
+            self.assertEqual(res_to.lifecycle.remote_provider_settlement, "unsettled")
+            self.assertTrue(res_to.lifecycle.lease_held)
+            self.assertEqual(res_to.cleanup_state, "cleaned")
+
 
 if __name__ == "__main__":
     unittest.main()

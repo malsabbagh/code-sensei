@@ -122,6 +122,22 @@ class ExecutionModeTests(unittest.TestCase):
             lease.acquire("inv-2")
         self.assertEqual(ctx.exception.code, "execution_cessation_unknown")
 
+    def test_darwin_no_fork_still_reports_unknown_and_holds_lease(self):
+        proc = _synthetic_result(
+            exit_code=0,
+            termination_confirmed=True,
+            group_termination_confirmed=True,
+            unaccounted_descendants=False,
+            lifetime_backend="darwin-kqueue-no-fork",
+        )
+        outcome = build_lifecycle_outcome(proc, fork_observed=False, platform_name="darwin")
+        self.assertEqual(outcome.direct_child_exit, "exited_zero")
+        self.assertEqual(outcome.descendant_cessation, "unknown")
+        self.assertTrue(outcome.lease_held)
+        self.assertFalse(outcome.workspace_reusable)
+        self.assertFalse(outcome.replay_allowed)
+        self.assertEqual(outcome.reason, "darwin_no_fork_unproven")
+
     def test_linux_subreaper_confirmed_releases_lease(self):
         proc = _synthetic_result(
             exit_code=0,
@@ -264,6 +280,25 @@ class ExecutionModeTests(unittest.TestCase):
                 session_sharing_enabled=False,
             )
         self.assertEqual(ctx.exception.code, "execution_sharing_unauthorized")
+
+    def test_process_boundary_error_preserves_code_and_holds_lease(self):
+        from unittest import mock
+        from code_sensei.process import ProcessBoundaryError
+        with tempfile.TemporaryDirectory() as tmpdir:
+            lease = WorkspaceLease(lease_id="lease-pbe", workspace_path=tmpdir)
+            err = ProcessBoundaryError("boom", code="custom_boundary_fault", effect_outcome="uncertain")
+            with mock.patch("code_sensei.execution_modes.run_bounded", side_effect=err):
+                with self.assertRaises(CodeSenseiError) as ctx:
+                    run_direct_local(
+                        [sys.executable, "-c", "print('x')"],
+                        cwd=tmpdir,
+                        cli_name="synthetic-cli",
+                        cli_version="1.0.0",
+                        workspace_lease=lease,
+                    )
+            self.assertEqual(ctx.exception.code, "custom_boundary_fault")
+            self.assertEqual(ctx.exception.effect_outcome, "uncertain")
+            self.assertEqual(lease.state, "held_unknown_cessation")
 
     def test_redact_secrets_and_cli_execution_modes(self):
         redacted = redact_secrets({"msg": "Authorization: Bearer supersecretvalue123"}, secrets=["extra"])

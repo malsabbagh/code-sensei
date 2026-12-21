@@ -8,8 +8,11 @@ creation, or remote credential grants. This module provides:
     proof of privacy).
   - A deterministic multi-job isolation harness proving parallel jobs cannot
     access each other's workspaces, sessions, secrets, or controller state.
-  - Cancellation, bounded output collection, and guaranteed cleanup tracking
-    after success, failure, and interruption.
+  - Bounded runtime enforcement: worker execution runs on a supervised daemon
+    thread with active deadline and cancellation polling; if a worker blocks
+    past deadline or cancellation, settlement is honestly marked ``unsettled``
+    and the lease remains held.
+  - Explicit cleanup verification after success, failure, and interruption.
 """
 from __future__ import annotations
 
@@ -112,7 +115,7 @@ class RemoteJobSpec:
     cli_version: str
     inputs: tuple[StagedInput, ...]
     max_output_bytes: int = 65536
-    timeout_seconds: int = 60
+    timeout_seconds: int | float = 60
     secret_env: Mapping[str, str] = field(default_factory=dict)
     backend: str = "remote-docker"
 
@@ -124,8 +127,8 @@ class RemoteJobSpec:
         validate_image_digest(self.image)
         if type(self.max_output_bytes) is not int or not 1 <= self.max_output_bytes <= 16 * 1024 * 1024:
             refuse("execution_backend_invalid", "max_output_bytes must be a positive bounded integer.")
-        if type(self.timeout_seconds) is not int or not 1 <= self.timeout_seconds <= 1440:
-            refuse("execution_backend_invalid", "timeout_seconds must be an integer between 1 and 1440.")
+        if not isinstance(self.timeout_seconds, (int, float)) or isinstance(self.timeout_seconds, bool) or not 0 < self.timeout_seconds <= 1440:
+            refuse("execution_backend_invalid", "timeout_seconds must be a positive number up to 1440.")
         seen: set[str] = set()
         for item in self.inputs:
             if item.path in seen:
@@ -149,6 +152,13 @@ class RemoteJobSandbox:
     def read_workspace_file(self, relative_path: str) -> bytes:
         target = contained_path(self.workspace_dir, relative_path)
         return target.read_bytes()
+
+    def write_session_marker(self, name: str, data: bytes) -> Path:
+        target = contained_path(self.session_dir, name)
+        target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        target.write_bytes(data)
+        os.chmod(target, 0o600)
+        return target
 
     def probe_cross_access(self, target_path: str | Path) -> None:
         """Guard simulating strict per-job namespace isolation inside the harness."""
@@ -220,10 +230,11 @@ class RemoteDockerBackend:
         dest_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         transmitted: list[str] = []
         for item in inputs:
+            # contained_path rejects symlink components along the relative path.
             src = contained_path(root, item.path)
             info = src.lstat()
-            if not stat.S_ISREG(info.st_mode):
-                refuse("execution_isolation_unavailable", "Only regular files may be transmitted to a remote job.")
+            if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+                refuse("execution_isolation_unavailable", "Only regular non-symlink files may be transmitted to a remote job.")
             if info.st_size > item.max_bytes:
                 refuse("execution_backend_invalid", "Remote job input exceeds declared max_bytes limit.")
             data = src.read_bytes()
@@ -247,7 +258,7 @@ class RemoteDockerBackend:
         cancel_event: threading.Event | None = None,
         now_utc: datetime | None = None,
     ) -> RemoteJobResult:
-        """Validate, isolate, execute, collect bounded output, and clean up one job."""
+        """Validate, isolate, execute with bounded wait/cancel, collect output, and clean up."""
         select_execution_mode(
             cli_name=spec.cli_name,
             cli_version=spec.cli_version,
@@ -293,7 +304,8 @@ class RemoteDockerBackend:
         settlement = "unknown"
         cleanup_state = "cleanup_failed"
         transmitted: tuple[str, ...] = ()
-        start = time.monotonic()
+        worker_still_alive = False
+        deadline = time.monotonic() + spec.timeout_seconds
 
         try:
             transmitted = self._stage_manifest(source_root, spec.inputs, workspace_dir)
@@ -312,31 +324,59 @@ class RemoteDockerBackend:
                 status = "cancelled"
                 settlement = "settled"
             else:
-                try:
-                    result_bytes = worker_fn(sandbox, is_cancelled)
-                except KeyboardInterrupt:
-                    cancelled = True
-                    status = "interrupted"
-                    settlement = "unsettled"
-                except Exception:
-                    status = "failed"
-                    settlement = "settled"
-                else:
-                    if time.monotonic() - start > spec.timeout_seconds:
-                        timed_out = True
-                        status = "timed_out"
-                        settlement = "unsettled"
-                    elif is_cancelled():
+                outcome_box: dict[str, Any] = {}
+                done = threading.Event()
+
+                def _target() -> None:
+                    try:
+                        outcome_box["result"] = worker_fn(sandbox, is_cancelled)
+                    except BaseException as exc:  # noqa: BLE001
+                        outcome_box["exc"] = exc
+                    finally:
+                        done.set()
+
+                worker_thread = threading.Thread(target=_target, name=f"cs-remote-{spec.job_id}", daemon=True)
+                worker_thread.start()
+
+                while not done.is_set():
+                    if is_cancelled():
                         cancelled = True
-                        status = "cancelled"
-                        settlement = "settled"
+                        break
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        timed_out = True
+                        break
+                    done.wait(timeout=min(0.02, remaining))
+
+                if not done.is_set():
+                    # Worker did not finish before deadline or cancellation; give it a
+                    # short grace period only if cancelled so cooperative workers exit.
+                    if cancelled:
+                        done.wait(timeout=0.05)
+                    worker_still_alive = worker_thread.is_alive()
+                    status = "cancelled" if cancelled else "timed_out"
+                    settlement = "unsettled" if worker_still_alive else "settled"
+                elif "exc" in outcome_box:
+                    exc = outcome_box["exc"]
+                    if isinstance(exc, KeyboardInterrupt):
+                        cancelled = True
+                        status = "interrupted"
+                        settlement = "unsettled"
                     else:
-                        raw_output = result_bytes if isinstance(result_bytes, bytes) else bytes(result_bytes)
-                        status = "completed"
+                        status = "failed"
                         settlement = "settled"
+                else:
+                    result_bytes = outcome_box["result"]
+                    raw_output = result_bytes if isinstance(result_bytes, bytes) else bytes(result_bytes)
+                    status = "completed"
+                    settlement = "settled"
         finally:
-            shutil.rmtree(job_root, ignore_errors=True)
-            cleanup_state = "cleaned" if not job_root.exists() else "cleanup_failed"
+            try:
+                if job_root.exists():
+                    shutil.rmtree(job_root)
+                cleanup_state = "cleaned" if (not job_root.exists() and not session_dir.exists()) else "cleanup_failed"
+            except OSError:
+                cleanup_state = "cleanup_failed"
             with self._lock:
                 self._job_roots.pop(spec.job_id, None)
                 self._job_sessions.pop(spec.job_id, None)
@@ -344,13 +384,13 @@ class RemoteDockerBackend:
         truncated = len(raw_output) > spec.max_output_bytes
         bounded = raw_output[:spec.max_output_bytes]
         text = redact_secrets(bounded.decode("utf-8", "replace"), secrets=all_secrets)
-        lease_held = (cleanup_state != "cleaned") or (settlement in {"unsettled", "unknown"})
+        lease_held = worker_still_alive or (cleanup_state != "cleaned") or (settlement in {"unsettled", "unknown"})
 
         lifecycle = LifecycleOutcome(
             direct_child_exit="exited_zero" if status == "completed" else ("not_started" if status == "cancelled" and not transmitted else "unknown"),
             direct_child_exit_code=0 if status == "completed" else None,
-            process_group_cessation="confirmed" if cleanup_state == "cleaned" else "unconfirmed",
-            descendant_cessation="confirmed" if cleanup_state == "cleaned" and not lease_held else "unknown",
+            process_group_cessation="confirmed" if (cleanup_state == "cleaned" and not worker_still_alive) else "unconfirmed",
+            descendant_cessation="confirmed" if (cleanup_state == "cleaned" and not lease_held) else "unknown",
             remote_provider_settlement=settlement,  # type: ignore[arg-type]
             lifetime_backend="remote-docker-harness",
             fork_observed=False,

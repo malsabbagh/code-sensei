@@ -5,10 +5,12 @@ Enforces:
   - Immutable image digest pinning (``@sha256:<64 hex>``).
   - Allowlisted disposable workspace staging (refuses host home mounts, native
     credential stores, controller sockets, symlinks, and digest mismatches).
-  - Separate explicit container auth grant (never copies host credentials;
-    missing, expired, revoked, or mismatched grants refuse pre-launch).
+  - Separate explicit container auth grant passed via an isolated ``0o600``
+    ``--env-file`` outside the mounted workspace (never ``-e KEY`` host env
+    forwarding, never values in argv/logs, never copies host credentials).
   - Bounded wall-clock, memory, CPU, PID, and output limits.
-  - Explicit cancellation, cleanup, and honest lifecycle disclosure.
+  - Explicit cancellation, ``try/finally`` container removal and exact
+    ``docker inspect`` absence verification, and honest lifecycle disclosure.
 """
 from __future__ import annotations
 
@@ -35,7 +37,7 @@ from .execution_modes import (
     select_execution_mode,
 )
 from .paths import contained_path, safe_relative
-from .process import ProcessResult, minimal_environment, run_bounded
+from .process import ProcessBoundaryError, ProcessResult, minimal_environment, run_bounded
 from .validation import digest, screen_sensitive
 
 _IMAGE_DIGEST_RE = re.compile(r"^[a-z0-9][a-z0-9._/:+-]*@sha256:[a-f0-9]{64}$")
@@ -169,11 +171,16 @@ class ContainerAuthGrant:
         current = datetime.now(timezone.utc) if now_utc is None else now_utc
         if current >= expires:
             refuse("execution_auth_missing", "Container auth grant has expired.")
-        for key in self.env_bindings:
+        for key, value in self.env_bindings.items():
             if not _SAFE_ENV_NAME_RE.fullmatch(key) or key in _FORBIDDEN_HOST_ENV:
                 refuse(
                     "execution_secret_detected",
                     "Container auth grant env binding name is invalid or attempts to forward a forbidden host credential.",
+                )
+            if not isinstance(value, str) or any(ch in value for ch in ("\n", "\r", "\0")):
+                refuse(
+                    "execution_secret_detected",
+                    "Container auth grant env binding value must be single-line text without NUL bytes.",
                 )
 
     def redacted_dict(self) -> dict[str, Any]:
@@ -308,12 +315,40 @@ def stage_allowlisted_inputs(
     return tuple(staged)
 
 
+def write_private_env_file(env_bindings: Mapping[str, str], env_dir: str | Path) -> Path:
+    """Write explicit container grant env bindings to a private 0o600 env file.
+
+    Using ``--env-file`` prevents ``docker run -e KEY`` from forwarding a
+    same-named variable from the host docker client environment AND keeps
+    secret values out of argv and process lists.
+    """
+    target_dir = Path(env_dir)
+    target_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(target_dir, 0o700)
+    env_file = target_dir / "container.env"
+    lines: list[str] = []
+    for key in sorted(env_bindings.keys()):
+        if not _SAFE_ENV_NAME_RE.fullmatch(key) or key in _FORBIDDEN_HOST_ENV:
+            refuse("execution_secret_detected", "Refusing to write forbidden host credential env var.")
+        value = env_bindings[key]
+        if not isinstance(value, str) or any(ch in value for ch in ("\n", "\r", "\0")):
+            refuse("execution_secret_detected", "Container env binding value must be single-line text without NUL bytes.")
+        lines.append(f"{key}={value}\n")
+    fd = os.open(env_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, "".join(lines).encode("utf-8"))
+    finally:
+        os.close(fd)
+    return env_file
+
+
 def build_docker_run_argv(
     spec: DockerTaskSpec,
     *,
     staging_dir: str | Path,
     container_name: str,
     auth_grant: ContainerAuthGrant,
+    env_file: str | Path | None = None,
     docker_bin: str = "docker",
 ) -> list[str]:
     """Construct a hardened, digest-pinned ``docker run`` invocation."""
@@ -341,10 +376,13 @@ def build_docker_run_argv(
     ]
     if spec.read_only_rootfs:
         argv.append("--read-only")
-    for env_key in sorted(auth_grant.env_bindings.keys()):
-        if env_key in _FORBIDDEN_HOST_ENV:
-            refuse("execution_secret_detected", "Refusing to forward forbidden host credential env var.")
-        argv.extend(["-e", f"{env_key}"])
+    if auth_grant.env_bindings:
+        if env_file is None:
+            refuse(
+                "execution_auth_missing",
+                "Container env bindings require an explicit private --env-file (host -e forwarding is forbidden).",
+            )
+        argv.extend(["--env-file", str(Path(env_file).resolve(strict=True))])
     argv.append(spec.image)
     argv.extend(spec.command)
     return argv
@@ -430,33 +468,49 @@ class LocalDockerBackend:
         invocation_id = str(uuid.uuid4())
         container_name = f"cs-exec-{invocation_id[:12]}"
         staging_root = Path(tempfile.mkdtemp(prefix="cs-docker-stage-"))
+        env_root: Path | None = None
+        launch_attempted = False
         cleanup_confirmed = False
         all_secrets = tuple(secrets) + tuple(auth_grant.env_bindings.values())
 
         try:
             staged_files = stage_allowlisted_inputs(source_root, spec.inputs, staging_root, writable=spec.workspace_writable)
+            env_file: Path | None = None
+            if auth_grant.env_bindings:
+                env_root = Path(tempfile.mkdtemp(prefix="cs-docker-env-"))
+                env_file = write_private_env_file(auth_grant.env_bindings, env_root)
             argv = build_docker_run_argv(
                 spec,
                 staging_dir=staging_root,
                 container_name=container_name,
                 auth_grant=auth_grant,
+                env_file=env_file,
                 docker_bin=docker_bin,
             )
+            # Clean host environment strictly; grant bindings enter ONLY via --env-file.
             env = dict(minimal_environment())
-            # Pass auth env values only via environment inheritance (never in argv).
-            for key, val in auth_grant.env_bindings.items():
-                env[key] = val
 
             exec_fn = run_bounded if runner is None else runner
-            proc_result = exec_fn(
-                argv,
-                cwd=staging_root,
-                timeout_seconds=spec.timeout_seconds,
-                max_output_bytes=spec.max_output_bytes,
-                env=env,
-                cancel_requested=cancel_requested,
-                secrets=all_secrets,
-            )
+            launch_attempted = True
+            try:
+                proc_result = exec_fn(
+                    argv,
+                    cwd=staging_root,
+                    timeout_seconds=spec.timeout_seconds,
+                    max_output_bytes=spec.max_output_bytes,
+                    env=env,
+                    cancel_requested=cancel_requested,
+                    secrets=all_secrets,
+                )
+            except ProcessBoundaryError as exc:
+                if runner is None:
+                    cleanup_confirmed = self._force_remove_container(docker_bin, container_name)
+                refuse(
+                    exc.code or "execution_cessation_unknown",
+                    "Docker client invocation failed at the process boundary; container cleanup attempted.",
+                    exit_code=5 if (not cleanup_confirmed or exc.effect_outcome == "uncertain") else 3,
+                    effect_outcome="uncertain" if (not cleanup_confirmed or exc.effect_outcome == "uncertain") else exc.effect_outcome,
+                )
 
             if runner is None and (proc_result.timed_out or proc_result.cancelled or not proc_result.termination_confirmed):
                 cleanup_confirmed = self._force_remove_container(docker_bin, container_name)
@@ -512,6 +566,7 @@ class LocalDockerBackend:
                 platform=docker_platform,
                 disclosure=base_disclosure() | {
                     "host_credentials_copied": False,
+                    "host_env_forwarded_by_name": False,
                     "host_home_mounted": False,
                     "controller_socket_mounted": False,
                     "silent_fallback_used": False,
@@ -524,7 +579,11 @@ class LocalDockerBackend:
                 },
             )
         finally:
+            if launch_attempted and not cleanup_confirmed and runner is None:
+                cleanup_confirmed = self._force_remove_container(docker_bin, container_name)
             shutil.rmtree(staging_root, ignore_errors=True)
+            if env_root is not None:
+                shutil.rmtree(env_root, ignore_errors=True)
 
     @staticmethod
     def _force_remove_container(docker_bin: str, container_name: str) -> bool:
@@ -536,14 +595,19 @@ class LocalDockerBackend:
 
     @staticmethod
     def _confirm_container_absent(docker_bin: str, container_name: str) -> bool:
+        """Use exact ``docker inspect`` rather than substring ``docker ps --filter``."""
         try:
             proc = subprocess.run(
-                [docker_bin, "ps", "-a", "--filter", f"name=^{container_name}$", "--format", "{{.Names}}"],
+                [docker_bin, "inspect", "--type", "container", container_name],
                 capture_output=True,
                 text=True,
                 timeout=10,
                 check=False,
             )
-            return proc.returncode == 0 and container_name not in proc.stdout.splitlines()
         except (OSError, subprocess.SubprocessError):
             return False
+        if proc.returncode == 0:
+            # Exact container still exists.
+            return False
+        err = (proc.stderr or "").lower()
+        return ("no such" in err) or ("not found" in err)

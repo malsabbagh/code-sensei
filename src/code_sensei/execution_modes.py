@@ -12,10 +12,11 @@ This module enforces separate typed lifecycle facts:
   - remote_provider_settlement
 
 On Linux, descendant cessation is proven via the existing PR_SET_CHILD_SUBREAPER
-wrapper in ``code_sensei._linux_lifetime``. On Darwin, if a forked descendant
-cannot be proven stopped by ``darwin-kqueue-no-fork``, descendant cessation is
-honestly reported as ``"unknown"`` and any workspace lease remains held against
-unsafe replay or workspace reuse.
+wrapper in ``code_sensei._linux_lifetime``. On Darwin, ``darwin-kqueue-no-fork``
+cannot prove a target did not fork before kqueue attached and cannot report
+child PIDs on ``NOTE_FORK``; therefore descendant cessation is honestly reported
+as ``"unknown"`` on Darwin and any workspace lease remains held against unsafe
+replay or workspace reuse.
 """
 from __future__ import annotations
 
@@ -23,12 +24,12 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 import re
 import sys
-from typing import Any, Callable, Literal, Mapping, Sequence
+from typing import Any, Callable, Literal, Mapping, NoReturn, Sequence
 import uuid
 
 from .errors import CodeSenseiError
 from .process import ProcessBoundaryError, ProcessResult, minimal_environment, run_bounded
-from .validation import _SECRETS, canonical_bytes, digest, screen_sensitive
+from .validation import canonical_bytes, digest, screen_sensitive
 
 DEFAULT_BACKEND = "direct-local"
 BACKEND_KINDS = ("direct-local", "local-docker", "remote-docker")
@@ -39,6 +40,12 @@ SettlementState = Literal["settled", "unsettled", "not_applicable", "unknown"]
 ContinuationMode = Literal["none", "native-continuation", "sanitized-handoff"]
 
 _SEMVER_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)(?:[-+][0-9A-Za-z._-]+)?$")
+_SECRET_PATTERNS = (
+    re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----"),
+    re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,})\b"),
+    re.compile(r"(?i)\b(?:authorization\s*:\s*bearer|(?:password|api[_-]?key|access[_-]?token|client[_-]?secret)\s*[=:])\s*[^\s\"']{8,}"),
+    re.compile(r"https?://[^\s/@:]+:[^\s/@]+@"),
+)
 _DISCLOSURE_BASE: dict[str, Any] = {
     "delivery_authorized": False,
     "publication": None,
@@ -58,7 +65,7 @@ def refuse(
     exit_code: int = 3,
     effect_outcome: str = "not_sent",
     recovery: list[dict[str, Any]] | None = None,
-) -> None:
+) -> NoReturn:
     """Raise a typed pre-effect CodeSenseiError with safe operator text."""
     raise CodeSenseiError(
         code,
@@ -82,7 +89,7 @@ def redact_secrets(value: Any, secrets: Sequence[str | bytes] = ()) -> Any:
         for secret in sorted(set(literals), key=len, reverse=True):
             if secret:
                 text = text.replace(secret, "[REDACTED]")
-        for pattern in _SECRETS:
+        for pattern in _SECRET_PATTERNS:
             text = pattern.sub("[REDACTED]", text)
         return text
     if isinstance(value, bytes):
@@ -205,20 +212,19 @@ def build_lifecycle_outcome(
             desc_state = "unknown"
             reason = result.protocol_error or "subreaper_cessation_unproven"
     elif plat == "darwin" or result.lifetime_backend == "darwin-kqueue-no-fork":
-        if result.termination_confirmed and not result.unaccounted_descendants and not observed_fork:
-            desc_state = "confirmed"
-            reason = None
-        else:
-            # XNU kqueue reports NOTE_FORK without child PIDs and rejects NOTE_TRACK.
-            desc_state = "unknown"
-            reason = "darwin_fork_descendant_cessation_unknown"
+        # XNU kqueue cannot prove a target did not fork before NOTE_FORK attached
+        # and reports NOTE_FORK without child PIDs (NOTE_TRACK is rejected).
+        # Keep descendant cessation strictly "unknown" on Darwin until a stronger
+        # OS-level witness exists.
+        desc_state = "unknown"
+        reason = (
+            "darwin_fork_descendant_cessation_unknown"
+            if (observed_fork or result.unaccounted_descendants or not result.termination_confirmed)
+            else "darwin_no_fork_unproven"
+        )
     else:
-        if result.termination_confirmed and not result.unaccounted_descendants:
-            desc_state = "confirmed"
-            reason = None
-        else:
-            desc_state = "unknown"
-            reason = "descendant_cessation_unproven"
+        desc_state = "unknown"
+        reason = "descendant_cessation_unproven"
 
     settlement_holds = remote_provider_settlement in {"unsettled", "unknown"}
     lease_held = (
@@ -555,12 +561,11 @@ def run_direct_local(
             )
             workspace_lease.finish(unknown)
         refuse(
-            "execution_cessation_unknown" if exc.effect_outcome == "uncertain" else "execution_backend_invalid",
+            exc.code or "execution_cessation_unknown",
             "Direct local invocation failed at the process boundary; lease preserved if uncertain.",
             exit_code=5 if exc.effect_outcome == "uncertain" else 3,
             effect_outcome=exc.effect_outcome,
         )
-        raise  # pragma: no cover
 
     lifecycle = build_lifecycle_outcome(proc_result)
     if workspace_lease is not None:
@@ -641,10 +646,10 @@ def capability_matrix(*, platform_name: str | None = None) -> dict[str, Any]:
                 "requires_new_auth": False,
                 "support_tier": "experimental",
                 "descendant_cessation": (
-                    "unknown_on_fork_lease_held" if darwin_gap else "linux_pr_set_child_subreaper"
+                    "unknown_on_darwin_lease_held" if darwin_gap else "linux_pr_set_child_subreaper"
                 ),
                 "known_limitations": (
-                    ["darwin_kqueue_no_fork: XNU NOTE_FORK does not report child PIDs; forked descendants report descendant_cessation='unknown' and hold the workspace lease."]
+                    ["darwin_kqueue_no_fork: XNU NOTE_FORK cannot prove no pre-attach fork and omits child PIDs; descendant_cessation stays 'unknown' and holds the workspace lease."]
                     if darwin_gap
                     else ["Direct host processes do not provide container filesystem isolation."]
                 ),
@@ -656,9 +661,10 @@ def capability_matrix(*, platform_name: str | None = None) -> dict[str, Any]:
                 "requires_docker": True,
                 "requires_new_auth": True,
                 "support_tier": "experimental_opt_in",
-                "descendant_cessation": "linux_pr_set_child_subreaper_in_container_and_container_removal",
+                "descendant_cessation": "host_docker_client_plus_container_inspect_absence_check",
                 "known_limitations": [
                     "Requires explicit pinned image digest (@sha256:...) and separate container auth grant.",
+                    "Host supervision observes the docker CLI client and verifies container absence via docker inspect; in-container PR_SET_CHILD_SUBREAPER is verified separately via _linux_lifetime.py.",
                     "Never copies host credentials, home directory, or controller sockets.",
                 ],
             },
@@ -684,7 +690,7 @@ def capability_matrix(*, platform_name: str | None = None) -> dict[str, Any]:
             "publication_authority": False,
             "same_cli_native_continuation": "requires_exact_cli_and_version_match_plus_exclusive_ownership",
             "cross_cli_handoff": "sanitized_artifacts_only_fresh_consumer_session",
-            "revocation_semantics": "Revocation prevents subsequent authorized access; it does not retract already-delivered copies.",
+            "revocation_semantics": "Revocation prevents subsequent authorized access when checked against a durable SharingLedger(ledger_path=...); it does not retract already-delivered copies.",
         },
         **base_disclosure(),
     }

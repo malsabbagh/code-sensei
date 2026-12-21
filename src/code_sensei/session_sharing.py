@@ -8,17 +8,22 @@ resumed implicitly. When explicitly enabled:
     must remain ``False``.
   - Same-CLI native continuation is strictly separated from sanitized cross-CLI
     handoff (unsupported cross-CLI native resume returns a typed refusal).
-  - Exclusive session ownership prevents concurrent mutation or continuation.
+  - Exclusive session ownership is claimed before decoding/screening payloads
+    to prevent concurrent mutation or continuation.
   - Revocation prevents subsequent authorized access and explicitly records
     that revocation does not retract copies already delivered.
   - A separate hash/revocation ledger stores identities and digests only — never
-    shared content bytes or credentials.
+    shared content bytes or credentials. Supply ``ledger_path`` to persist
+    revocations durably across ledger instances and processes.
 """
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 import hashlib
+import json
+import os
+from pathlib import Path
 import re
 from typing import Any, Literal, Mapping, Sequence
 import uuid
@@ -172,11 +177,64 @@ class LedgerEntry:
 
 
 class SharingLedger:
-    """Separate append-only hash/revocation ledger (stores zero content bytes)."""
+    """Separate append-only hash/revocation ledger (stores zero content bytes).
 
-    def __init__(self) -> None:
+    When ``ledger_path`` is supplied, revocations and entries are atomically
+    persisted to disk (mode ``0o600``) and reloaded on every revocation check
+    so a fresh ``SharingLedger(ledger_path=...)`` instance or separate process
+    enforces prior revocations durably.
+    """
+
+    def __init__(self, *, ledger_path: str | Path | None = None) -> None:
+        self._ledger_path = Path(ledger_path) if ledger_path is not None else None
         self._entries: list[LedgerEntry] = []
         self._revoked: dict[str, dict[str, str]] = {}
+        if self._ledger_path is not None and self._ledger_path.exists():
+            self._load()
+
+    def _load(self) -> None:
+        assert self._ledger_path is not None
+        raw = json.loads(self._ledger_path.read_text(encoding="utf-8"))
+        self._revoked = dict(raw.get("revoked", {}))
+        self._entries = [
+            LedgerEntry(
+                entry_id=item["entry_id"],
+                event=item["event"],
+                grant_id=item["grant_id"],
+                source_session_id=item["source_session_id"],
+                destination=item["destination"],
+                owner=item["owner"],
+                content_digests=tuple(item["content_digests"]),
+                timestamp=item["timestamp"],
+                reason=item.get("reason"),
+                retraction_note=item.get("retraction_note"),
+                entry_digest=item.get("entry_digest", ""),
+            )
+            for item in raw.get("entries", [])
+        ]
+
+    def _persist(self) -> None:
+        if self._ledger_path is None:
+            return
+        self._ledger_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        payload = {
+            "format_version": 1,
+            "revoked": self._revoked,
+            "entries": [entry.to_dict() for entry in self._entries],
+        }
+        tmp_path = self._ledger_path.with_suffix(self._ledger_path.suffix + f".tmp-{uuid.uuid4().hex[:8]}")
+        data = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.write(fd, data)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp_path, self._ledger_path)
+
+    def _refresh(self) -> None:
+        if self._ledger_path is not None and self._ledger_path.exists():
+            self._load()
 
     def record(
         self,
@@ -191,6 +249,7 @@ class SharingLedger:
         reason: str | None = None,
         retraction_note: str | None = None,
     ) -> LedgerEntry:
+        self._refresh()
         entry_id = str(uuid.uuid4())
         body = {
             "entry_id": entry_id,
@@ -218,12 +277,14 @@ class SharingLedger:
             entry_digest=digest(body),
         )
         self._entries.append(entry)
+        self._persist()
         return entry
 
     def revoke(self, grant: SessionShareGrant, *, revoked_by: str, reason: str, at: str) -> LedgerEntry:
         _parse_utc(at, "revoked_at")
         if not revoked_by.strip() or not reason.strip():
             refuse("execution_sharing_unauthorized", "Revocation requires revoked_by and reason.")
+        self._refresh()
         self._revoked[grant.grant_id] = {"revoked_by": revoked_by, "reason": reason, "at": at}
         return self.record(
             event="revoked",
@@ -238,9 +299,15 @@ class SharingLedger:
         )
 
     def is_revoked(self, grant_id: str) -> bool:
+        self._refresh()
         return grant_id in self._revoked
 
+    @property
+    def durable(self) -> bool:
+        return self._ledger_path is not None
+
     def entries(self) -> tuple[LedgerEntry, ...]:
+        self._refresh()
         return tuple(self._entries)
 
 
@@ -298,7 +365,13 @@ def export_selected(
     now_utc: datetime | None = None,
     secrets: Sequence[str | bytes] = (),
 ) -> dict[str, Any]:
-    """Validate and authorize a scoped export/handoff; zero implicit sharing."""
+    """Validate and authorize a scoped export/handoff; zero implicit sharing.
+
+    Note: Returned ``items[].content`` for ``native-continuation`` contains
+    redacted native session content and MUST NOT be persisted or logged outside
+    the authorized target consumer (``content_sensitive: True``). The separate
+    ``SharingLedger`` never stores content bytes.
+    """
     current = datetime.now(timezone.utc) if now_utc is None else now_utc
     now_iso = current.strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -361,39 +434,47 @@ def export_selected(
                 "Sanitized cross-CLI handoff forbids native_session payloads; select sanitized artifacts/context only.",
             )
 
-    # Exact content allowlist check: reject unrequested extras and verify digests.
-    allowed_ids = {item.artifact_id for item in grant.selected_content}
-    extra_ids = set(payloads.keys()) - allowed_ids
-    if extra_ids:
-        refuse(
-            "execution_sharing_unauthorized",
-            "Export payload contains items outside the grant's explicit content selection.",
-        )
+    # Claim exclusive ownership BEFORE decoding/screening payloads so concurrent
+    # callers cannot stage or redact content while another worker owns the session.
+    already_owned_by_caller = ownership.owner_of(grant.source_identity.session_id) == worker_id
+    if grant.mode == "native-continuation":
+        ownership.claim(grant.source_identity.session_id, worker_id)
 
-    exported_items: list[dict[str, Any]] = []
-    for item in grant.selected_content:
-        if item.artifact_id not in payloads:
-            refuse("execution_sharing_unauthorized", "Selected artifact payload is missing.")
-        raw = payloads[item.artifact_id]
-        if not isinstance(raw, bytes) or len(raw) != item.size_bytes:
-            refuse("execution_sharing_unauthorized", "Selected artifact size does not match the grant.")
-        actual_sha = hashlib.sha256(raw).hexdigest()
-        if actual_sha != item.sha256:
-            refuse("execution_sharing_unauthorized", "Selected artifact SHA-256 digest does not match the grant.")
-        text = raw.decode("utf-8", "strict")
-        screen_sensitive({"artifact_id": item.artifact_id, "text": text})
-        sanitized = redact_secrets(text, secrets=secrets)
-        exported_items.append({
-            "artifact_id": item.artifact_id,
-            "relative_path": item.relative_path,
-            "kind": item.kind,
-            "sha256": actual_sha,
-            "size_bytes": len(raw),
-            "content": sanitized,
-        })
+    try:
+        # Exact content allowlist check: reject unrequested extras and verify digests.
+        allowed_ids = {item.artifact_id for item in grant.selected_content}
+        extra_ids = set(payloads.keys()) - allowed_ids
+        if extra_ids:
+            refuse(
+                "execution_sharing_unauthorized",
+                "Export payload contains items outside the grant's explicit content selection.",
+            )
 
-    # Exclusive ownership check for continuation/mutation.
-    ownership.claim(grant.source_identity.session_id, worker_id)
+        exported_items: list[dict[str, Any]] = []
+        for item in grant.selected_content:
+            if item.artifact_id not in payloads:
+                refuse("execution_sharing_unauthorized", "Selected artifact payload is missing.")
+            raw = payloads[item.artifact_id]
+            if not isinstance(raw, bytes) or len(raw) != item.size_bytes:
+                refuse("execution_sharing_unauthorized", "Selected artifact size does not match the grant.")
+            actual_sha = hashlib.sha256(raw).hexdigest()
+            if actual_sha != item.sha256:
+                refuse("execution_sharing_unauthorized", "Selected artifact SHA-256 digest does not match the grant.")
+            text = raw.decode("utf-8", "strict")
+            screen_sensitive({"artifact_id": item.artifact_id, "text": text})
+            sanitized = redact_secrets(text, secrets=secrets)
+            exported_items.append({
+                "artifact_id": item.artifact_id,
+                "relative_path": item.relative_path,
+                "kind": item.kind,
+                "sha256": actual_sha,
+                "size_bytes": len(raw),
+                "content": sanitized,
+            })
+    except BaseException:
+        if grant.mode == "native-continuation" and not already_owned_by_caller:
+            ownership.release(grant.source_identity.session_id, worker_id)
+        raise
 
     entry = ledger.record(
         event="exported",
@@ -416,6 +497,8 @@ def export_selected(
         "retention_policy": grant.retention_policy,
         "expires_at": grant.expires_at,
         "consumer_starts_fresh_session": grant.mode == "sanitized-handoff",
+        "content_sensitive": grant.mode == "native-continuation",
+        "ledger_durable": ledger.durable,
         "credential_sharing": False,
         "tool_approval": False,
         "publication_authority": False,

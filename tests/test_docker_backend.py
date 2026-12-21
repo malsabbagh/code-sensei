@@ -14,6 +14,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 from code_sensei.docker_backend import (
     ContainerAuthGrant,
@@ -166,9 +167,10 @@ class DockerBackendUnitTests(unittest.TestCase):
                 )
             self.assertEqual(ctx.exception.code, "execution_backend_invalid")
 
-    def test_hardened_argv_and_mock_run_disclosure(self):
+    def test_hardened_argv_env_file_and_mock_run_disclosure(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             src = Path(tmpdir) / "input.txt"
+            env_dir = Path(tmpdir) / "env"
             data = b"bounded task"
             src.write_bytes(data)
             spec = DockerTaskSpec(
@@ -178,29 +180,87 @@ class DockerBackendUnitTests(unittest.TestCase):
                 command=("python3", "-c", "print('hello')"),
                 inputs=(StagedInput(path="input.txt", expected_sha256=_sha256(data)),),
             )
+            from code_sensei.docker_backend import write_private_env_file
             grant = _valid_grant(env_bindings={"CONTAINER_LANE_TOKEN": "synthetic-lane-token-12345"})
-            argv = build_docker_run_argv(spec, staging_dir=tmpdir, container_name="cs-exec-test1", auth_grant=grant)
+            env_file = write_private_env_file(grant.env_bindings, env_dir)
+            argv = build_docker_run_argv(
+                spec,
+                staging_dir=tmpdir,
+                container_name="cs-exec-test1",
+                auth_grant=grant,
+                env_file=env_file,
+            )
             self.assertIn("--read-only", argv)
             self.assertIn("--network", argv)
             self.assertIn("none", argv)
             self.assertIn("--cap-drop", argv)
             self.assertIn("ALL", argv)
             self.assertIn("--init", argv)
+            self.assertIn("--env-file", argv)
+            self.assertNotIn("-e", argv)
             self.assertNotIn("synthetic-lane-token-12345", " ".join(argv))
             self.assertIn(_PINNED_DIGEST, argv)
+            self.assertEqual(env_file.read_text(encoding="utf-8"), "CONTAINER_LANE_TOKEN=synthetic-lane-token-12345\n")
 
             runner, captured = _fake_runner(stdout=b"ok synthetic-lane-token-12345")
             backend = LocalDockerBackend()
-            res = backend.run(spec, source_root=tmpdir, auth_grant=grant, now_utc=_NOW, runner=runner)
+            with unittest.mock.patch.dict(os.environ, {"CONTAINER_LANE_TOKEN": "host-leak-should-not-forward"}):
+                res = backend.run(spec, source_root=tmpdir, auth_grant=grant, now_utc=_NOW, runner=runner)
             self.assertEqual(res.exit_code, 0)
             self.assertTrue(res.cleanup_confirmed)
+            self.assertIn("--env-file", captured["argv"])
+            self.assertNotIn("-e", captured["argv"])
+            self.assertNotIn("CONTAINER_LANE_TOKEN", captured["env"])
             self.assertNotIn("synthetic-lane-token-12345", res.stdout)
             self.assertIn("[REDACTED]", res.stdout)
             self.assertNotIn("HOME", captured["env"])
             self.assertFalse(res.disclosure["host_credentials_copied"])
+            self.assertFalse(res.disclosure["host_env_forwarded_by_name"])
             self.assertFalse(res.disclosure["delivery_authorized"])
             self.assertIsNone(res.disclosure["publication"])
             self.assertEqual(res.disclosure["fabricated_passes"], 0)
+
+    def test_confirm_container_absent_uses_exact_inspect_semantics(self):
+        # Returns False when container still exists (rc=0)
+        present = subprocess.CompletedProcess(["docker", "inspect"], 0, stdout="[{}]", stderr="")
+        with unittest.mock.patch("code_sensei.docker_backend.subprocess.run", return_value=present):
+            self.assertFalse(LocalDockerBackend._confirm_container_absent("docker", "cs-exec-1"))
+        # Returns True only when inspect reports exact missing container
+        missing = subprocess.CompletedProcess(["docker", "inspect"], 1, stdout="", stderr="Error: No such container: cs-exec-1")
+        with unittest.mock.patch("code_sensei.docker_backend.subprocess.run", return_value=missing):
+            self.assertTrue(LocalDockerBackend._confirm_container_absent("docker", "cs-exec-1"))
+        # Returns False on ambiguous daemon errors
+        ambiguous = subprocess.CompletedProcess(["docker", "inspect"], 1, stdout="", stderr="Cannot connect to the Docker daemon")
+        with unittest.mock.patch("code_sensei.docker_backend.subprocess.run", return_value=ambiguous):
+            self.assertFalse(LocalDockerBackend._confirm_container_absent("docker", "cs-exec-1"))
+
+    def test_raising_runner_attempts_cleanup_and_cleans_env_dir(self):
+        from code_sensei.process import ProcessBoundaryError
+        with tempfile.TemporaryDirectory() as tmpdir:
+            src = Path(tmpdir) / "task.txt"
+            data = b"payload"
+            src.write_bytes(data)
+            spec = DockerTaskSpec(
+                image=_PINNED_DIGEST,
+                cli_name="synthetic-cli",
+                cli_version="1.0.0",
+                command=("python3", "-c", "print('hi')"),
+                inputs=(StagedInput(path="task.txt", expected_sha256=_sha256(data)),),
+            )
+            grant = _valid_grant(env_bindings={"CONTAINER_TOKEN": "synthetic-secret-val"})
+            seen_env_file = {}
+
+            def raising_runner(argv, **kwargs):
+                idx = argv.index("--env-file")
+                seen_env_file["path"] = Path(argv[idx + 1])
+                raise ProcessBoundaryError("runner_boom", code="runner_fault", effect_outcome="uncertain")
+
+            backend = LocalDockerBackend()
+            with self.assertRaises(CodeSenseiError) as ctx:
+                backend.run(spec, source_root=tmpdir, auth_grant=grant, now_utc=_NOW, runner=raising_runner)
+            self.assertEqual(ctx.exception.code, "runner_fault")
+            self.assertEqual(ctx.exception.effect_outcome, "uncertain")
+            self.assertFalse(seen_env_file["path"].exists())
 
     def test_unavailable_docker_refuses_without_fallback(self):
         backend = LocalDockerBackend(docker_bin="/nonexistent/docker-binary-for-test")

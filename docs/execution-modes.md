@@ -41,11 +41,25 @@ and `PR_SET_DUMPABLE=0`, reaps exited descendants, and uses `ECHILD` as the
 kernel cessation proof. Surviving adopted descendants honestly return
 `descendants_stopped: false` (exit code `125`) and hold the workspace lease.
 
-On **Darwin**, XNU `kqueue` reports `NOTE_FORK` without child PIDs and rejects
-`NOTE_TRACK`. When a direct local CLI forks, `descendant_cessation` is honestly
-reported as `"unknown"`, `lease_held` is `true`, `workspace_reusable` is
-`false`, and `replay_allowed` is `false`. Subsequent attempts to reuse the
-held `WorkspaceLease` refuse pre-launch with `execution_cessation_unknown`.
+On **Darwin**, XNU `kqueue` cannot prove a target did not fork before
+`NOTE_FORK` attached and reports `NOTE_FORK` without child PIDs (rejecting
+`NOTE_TRACK`). Therefore `descendant_cessation` stays strictly `"unknown"` on
+Darwin, with `lease_held: true`, `workspace_reusable: false`, and
+`replay_allowed: false`. Subsequent attempts to reuse the held `WorkspaceLease`
+refuse pre-launch with `execution_cessation_unknown`.
+
+For **Local Docker**, explicit container env bindings are passed via a private
+`0o600` `--env-file` stored outside the mounted workspace (never `-e KEY` host
+env forwarding and never values in argv). Container absence is confirmed via
+exact `docker inspect --type container <name>` semantics rather than substring
+`docker ps --filter` matching.
+
+For **Session sharing**, pass `ledger_path` to `SharingLedger` for atomic
+durable cross-instance revocation tracking (content bytes are never stored in
+the ledger). For **Remote Docker**, worker execution runs on a supervised
+daemon thread with active deadline and cancellation polling; if a worker blocks
+past cancellation or deadline, settlement stays `"unsettled"` and the lease
+remains held.
 
 ## Typed Pre-Effect Refusals
 
