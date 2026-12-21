@@ -168,6 +168,13 @@ def validate_canonical_diff_inventory(
         _refuse("review_inventory_invalid", "The inventory differs from the retained original text diff.")
 
 
+def _effect_settled(effect_certainty: str, publication_status: str) -> bool:
+    return (
+        (publication_status == "not_requested" and effect_certainty == "none")
+        or (publication_status in {"unpublished", "published"} and effect_certainty == "confirmed")
+    )
+
+
 def _check_expected_candidate(candidate: dict[str, Any], expected_candidate: dict[str, Any]) -> None:
     if type(expected_candidate) is not dict:
         _refuse("review_subject_mismatch", "Expected candidate binding must be an object.")
@@ -357,6 +364,11 @@ def import_review_envelope(
     recovery_state = result_envelope["recovery_state"]
     if effect_certainty == "none" and publication_status == "published":
         _refuse("review_evidence_mismatch", "publication_status contradicts effect_certainty.")
+    if effect_certainty == "confirmed" and publication_status == "not_requested":
+        _refuse(
+            "review_evidence_mismatch",
+            "effect_certainty 'confirmed' contradicts publication_status 'not_requested'.",
+        )
 
     obligations = list(result_envelope["obligations"])
     ver_status = result_envelope["verification"]["status"]
@@ -366,10 +378,15 @@ def import_review_envelope(
     if require_accepted:
         if recovery_state != "none":
             _refuse("review_not_complete", "Review recovery state is not settled (resumable, paused, or held).")
-        if effect_certainty != "confirmed":
-            _refuse("review_effect_unconfirmed", "Mandatory review import requires confirmed effect certainty.")
+        if effect_certainty == "unknown":
+            _refuse("review_effect_unconfirmed", "Unknown effect certainty cannot satisfy mandatory review.")
         if publication_status == "unknown":
             _refuse("review_effect_unconfirmed", "Unknown publication status cannot satisfy mandatory review.")
+        if not _effect_settled(effect_certainty, publication_status):
+            _refuse(
+                "review_effect_unconfirmed",
+                "Mandatory review import requires settled effect certainty matching publication_status.",
+            )
         if not actual_complete:
             _refuse("review_coverage_incomplete", "Review did not cover every ordered path and hunk.")
         if exit_code != 0:
@@ -393,8 +410,7 @@ def import_review_envelope(
         "schema": IMPORT_RECEIPT_SCHEMA,
         "accepted": (
             recovery_state == "none"
-            and effect_certainty == "confirmed"
-            and publication_status != "unknown"
+            and _effect_settled(effect_certainty, publication_status)
             and actual_complete
             and exit_code == 0
             and unresolved_blocking == 0

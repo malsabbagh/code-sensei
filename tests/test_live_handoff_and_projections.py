@@ -137,7 +137,7 @@ def _make_envelope_bundle(
     verdict="approved",
     obligations=None,
     publication_status="not_requested",
-    effect_certainty="confirmed",
+    effect_certainty="none",
     recovery_state="none",
     review_status="complete",
     outcome_status="reviewed",
@@ -317,17 +317,34 @@ class ReviewEnvelopeImportTests(unittest.TestCase):
         inventory = {"schema_version": "1.0", "diff_sha256": _sha(diff), "paths": paths, "hunks": hunks}
         validate_canonical_diff_inventory(diff, inventory)
 
-        # Positive #772 import with zero subprocesses.
+        # Positive #772 import with zero subprocesses (not_requested + none).
         bundle = _make_envelope_bundle(base_sha=base_sha, head_sha=head_sha, raw_diff=diff, inventory=inventory)
         with patch("subprocess.Popen", side_effect=AssertionError("zero review calls allowed")):
             imported = import_review_envelope(**bundle)
             replayed = import_review_envelope(**bundle)
         self.assertTrue(imported["accepted"])
+        self.assertEqual(imported["publication_status"], "not_requested")
+        self.assertEqual(imported["effect_certainty"], "none")
         self.assertTrue(imported["zero_inference"])
         self.assertEqual(imported["reviews_started"], 0)
         self.assertEqual(imported["covered_paths"], paths)
         self.assertEqual(imported["covered_hunks"], 5)
         self.assertEqual(imported, replayed)
+
+        # Positive #772 import with unpublished + confirmed.
+        unpublished_bundle = _make_envelope_bundle(
+            base_sha=base_sha,
+            head_sha=head_sha,
+            raw_diff=diff,
+            inventory=inventory,
+            publication_status="unpublished",
+            effect_certainty="confirmed",
+        )
+        with patch("subprocess.Popen", side_effect=AssertionError("zero review calls allowed")):
+            unpublished_imported = import_review_envelope(**unpublished_bundle)
+        self.assertTrue(unpublished_imported["accepted"])
+        self.assertEqual(unpublished_imported["publication_status"], "unpublished")
+        self.assertEqual(unpublished_imported["effect_certainty"], "confirmed")
 
         # Idempotent storage and conflict refusal.
         with tempfile.TemporaryDirectory() as state_tmp:
@@ -354,7 +371,10 @@ class ReviewEnvelopeImportTests(unittest.TestCase):
             ("resumable", _make_envelope_bundle(base_sha=base_sha, head_sha=head_sha, raw_diff=diff, inventory=inventory, recovery_state="resumable", verdict="incomplete", ver_status="incomplete", obligations=["resume_review"]), "review_not_complete"),
             ("paused", _make_envelope_bundle(base_sha=base_sha, head_sha=head_sha, raw_diff=diff, inventory=inventory, recovery_state="paused", verdict="incomplete", ver_status="incomplete", obligations=["resume_review"]), "review_not_complete"),
             ("unknown-effect", _make_envelope_bundle(base_sha=base_sha, head_sha=head_sha, raw_diff=diff, inventory=inventory, effect_certainty="unknown", verdict="held", ver_status="held", obligations=["reconcile_effect"]), "review_effect_unconfirmed"),
-            ("none-effect", _make_envelope_bundle(base_sha=base_sha, head_sha=head_sha, raw_diff=diff, inventory=inventory, effect_certainty="none"), "review_effect_unconfirmed"),
+            ("unknown-publication", _make_envelope_bundle(base_sha=base_sha, head_sha=head_sha, raw_diff=diff, inventory=inventory, publication_status="unknown", verdict="held", ver_status="held", obligations=["reconcile_effect"]), "review_effect_unconfirmed"),
+            ("confirmed-not-requested", _make_envelope_bundle(base_sha=base_sha, head_sha=head_sha, raw_diff=diff, inventory=inventory, publication_status="not_requested", effect_certainty="confirmed"), "review_evidence_mismatch"),
+            ("none-unpublished", _make_envelope_bundle(base_sha=base_sha, head_sha=head_sha, raw_diff=diff, inventory=inventory, publication_status="unpublished", effect_certainty="none"), "review_effect_unconfirmed"),
+            ("none-published", _make_envelope_bundle(base_sha=base_sha, head_sha=head_sha, raw_diff=diff, inventory=inventory, publication_status="published", effect_certainty="none"), "review_evidence_mismatch"),
             ("nonzero-exit", _make_envelope_bundle(base_sha=base_sha, head_sha=head_sha, raw_diff=diff, inventory=inventory, exit_code=1, verdict="failed", ver_status="failed"), "review_not_complete"),
             ("blocking-finding", _make_envelope_bundle(base_sha=base_sha, head_sha=head_sha, raw_diff=diff, inventory=inventory, findings=[{"fingerprint": "fp-1", "path": "zeta.py", "severity": "P1", "blocking": True, "status": "open"}], verdict="changes_requested"), "review_required_fixes"),
             ("unselected-blocker", _make_envelope_bundle(base_sha=base_sha, head_sha=head_sha, raw_diff=diff, inventory=inventory, unselected_blocking=True), "review_required_fixes"),
@@ -727,6 +747,7 @@ class LiveHandoffLifecycleTests(unittest.TestCase):
                 provider=lp["review_provider"],
                 model=lp["review_model"],
                 publication_status="unpublished",
+                effect_certainty="confirmed",
             )
             with self.assertRaises(CodeSenseiError) as conflict:
                 svc.manager_handoff_live(
