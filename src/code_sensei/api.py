@@ -465,10 +465,13 @@ class RunService:
         settled_receipt=None,
     ):
         """Project a keyed provider operation into closed sensei.task/1.0 and sensei.result/1.0 (#75)."""
+        from .manager_handoff import _load, _load_live
         from .protocol_projections import project_provider_checkpoint, select_qualified_route
+        configured = {row["provider"] for row in self.providers()["providers"]}
         route = select_qualified_route(
             provider,
             mode=route_mode,
+            configured_providers=configured,
             excluded_providers=set(excluded_providers or ()),
         )
         try:
@@ -491,6 +494,21 @@ class RunService:
                 }
             else:
                 raise
+        run_id = operation.get("run_id")
+        store_verified_settled = False
+        if settled_receipt is not None:
+            stored_settled = None
+            if run_id:
+                stored_settled = _load_live(self._store, run_id, "settle") or _load(self._store, run_id, "settle")
+            if stored_settled is None or canonical_bytes(stored_settled) != canonical_bytes(settled_receipt):
+                raise CodeSenseiError(
+                    "projection_receipt_unverified",
+                    "Supplied settled receipt does not match an immutable Store settlement for this run.",
+                    exit_code=3,
+                    effect_outcome="not_sent",
+                )
+            settled_receipt = stored_settled
+            store_verified_settled = True
         return project_provider_checkpoint(
             operation,
             subject=subject,
@@ -502,6 +520,7 @@ class RunService:
             candidate_receipt=candidate_receipt,
             settled_receipt=settled_receipt,
             route_selection=route,
+            store_verified_settled=store_verified_settled,
         )
 
     def requirement_handoff(self, phase, *, request=None, run_id=None):

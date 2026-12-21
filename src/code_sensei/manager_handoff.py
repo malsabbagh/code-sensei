@@ -433,8 +433,13 @@ def _live_common(run_id, binding, profile_sha):
     }
 
 
-def _load_live(store, run_id, kind):
-    ref = store.setting(_live_key(run_id, kind))
+def _read_setting(db, name):
+    row = db.execute("SELECT document FROM settings WHERE name=?", (name,)).fetchone()
+    return loads(row[0]) if row else None
+
+
+def _load_live(store, run_id, kind, *, db=None):
+    ref = _read_setting(db, _live_key(run_id, kind)) if db is not None else store.setting(_live_key(run_id, kind))
     if ref is None:
         return None
     data = loads(store.get_blob(ref["sha256"]))
@@ -470,12 +475,12 @@ def _retain_live(store, run_id, phase, message):
     name = _live_key(run_id, phase)
     with store.transaction() as db:
         if phase == "settle":
-            frozen = _load_live(store, run_id, "freeze")
+            frozen = _load_live(store, run_id, "freeze", db=db)
             _check(frozen and digest(frozen) == message["frozen_sha256"])
-        current = _load_live(store, run_id, phase)
+        current = _load_live(store, run_id, phase, db=db)
         if current is None:
             if phase == "freeze":
-                _check(store.setting(_live_key(run_id, "settle")) is None)
+                _check(_read_setting(db, _live_key(run_id, "settle")) is None)
             db.execute("INSERT INTO settings VALUES(?,?)", (name, canonical_bytes({"sha256": ref["sha256"]}).decode()))
         else:
             if canonical_bytes(message) != canonical_bytes(current):
@@ -485,13 +490,13 @@ def _retain_live(store, run_id, phase, message):
                     exit_code=4,
                     effect_outcome="uncertain",
                 )
-        return _load_live(store, run_id, phase)
+        return _load_live(store, run_id, phase, db=db)
 
 
 def _live_read(store, run_id):
-    with store.transaction():
-        frozen = _load_live(store, run_id, "freeze")
-        settled = _load_live(store, run_id, "settle")
+    with store.transaction() as db:
+        frozen = _load_live(store, run_id, "freeze", db=db)
+        settled = _load_live(store, run_id, "settle", db=db)
     _check(frozen is not None)
     if settled is not None:
         _check(
@@ -531,9 +536,9 @@ def _verify_live_owner(store, run_id, *, binding, admission, candidate, diff_byt
     reserved = store.setting("configured-provider-operation:" + key)
     fields = {"operation_key", "payload_digest", "run_id", "configuration_digest",
               "plan_digest", "deadline_ms", "digest"}
-    _check(type(reserved) is dict and set(reserved) in (fields, fields | {"handoff_digest"}))
+    _check(type(reserved) is dict and set(reserved) == (fields | {"handoff_digest"}))
     _check(
-        ("handoff_digest" not in reserved or reserved["handoff_digest"] == _subject_digest(binding))
+        reserved["handoff_digest"] == _subject_digest(binding)
         and type(reserved["deadline_ms"]) is int and reserved["deadline_ms"] > 0
         and re.fullmatch(r"[0-9a-f]{64}", reserved["payload_digest"])
         and reserved["digest"] == digest(reserved)
@@ -543,11 +548,13 @@ def _verify_live_owner(store, run_id, *, binding, admission, candidate, diff_byt
         and reserved["configuration_digest"] == admission["configuration_digest"]
     )
     validate_canonical_diff_inventory(diff_bytes, inventory)
+    _check(inventory["diff_sha256"] == candidate["diff_sha256"])
     observed = receipt(store, repository=candidate["repository"], candidate=candidate, run_id=run_id)
     native = observed["implementation"]
     _check(
         observed["state"] == "candidate_observed"
         and observed["independently_accepted"] is False
+        and observed["candidate"] == candidate
         and native["run_id"] == run_id
         and native["provider"] == profile["code_provider"]
         and native["requested_model"] == profile["code_model"]
@@ -558,6 +565,7 @@ def _verify_live_owner(store, run_id, *, binding, admission, candidate, diff_byt
     )
     event_sha = native["native_event"]["sha256"]
     event = loads(store.get_blob(event_sha))
+    _check(native["proposal_digest"] == event["proposal"]["digest"])
     files = event["proposal"]["files"]
     _check(files and len(developer_checks) == len(files) == len({item["path"] for item in developer_checks}))
     expected_map = {f["path"]: (None if f["after"] is None else f["after"]["sha256"]) for f in files}
@@ -576,7 +584,12 @@ def _verify_live_owner(store, run_id, *, binding, admission, candidate, diff_byt
             _check(_sha(blob) == file["after"]["sha256"])
     impl = {k: native[k] for k in ("request_digest", "configuration_digest", "provider",
                                    "controller_submissions", "proposal_digest", "patch_sha256")}
-    impl.update(command_id=key, reservation_sha256=reserved["digest"], native_event_sha256=event_sha)
+    impl.update(
+        command_id=key,
+        reservation_sha256=reserved["digest"],
+        native_event_sha256=event_sha,
+        candidate_receipt_sha256=observed["receipt"]["sha256"],
+    )
     return impl
 
 

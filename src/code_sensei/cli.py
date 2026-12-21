@@ -193,6 +193,24 @@ def envelope(command, *, data=None, operation_key=None, error=None):
             "errors": [error.to_dict()] if error else [], "warnings": [], "next_actions": error.recovery if error else [], "extensions": {}}
 
 
+def _load_review_envelope_args(args):
+    from pathlib import Path
+    return {
+        "request_envelope": load_json(args.request),
+        "result_envelope": load_json(args.result),
+        "raw_diff": Path(args.diff).read_bytes(),
+        "result_bytes": Path(args.result_bytes).read_bytes(),
+        "outcome_bytes": Path(args.outcome_bytes).read_bytes(),
+        "wheel_sha256": args.wheel_sha256,
+        "capabilities": load_json(args.capabilities) if args.capabilities else None,
+        "expected_candidate": load_json(args.expected_candidate) if args.expected_candidate else None,
+        "expected_policy_sha256": args.expected_policy_sha256,
+        "expected_route": load_json(args.expected_route) if args.expected_route else None,
+        "allow_legacy_fixture": args.allow_legacy_fixture,
+        "require_accepted": not args.observation_only,
+    }
+
+
 def main(argv=None):
     arguments = list(sys.argv[1:] if argv is None else argv)
     json_output = "--json" in arguments or "--jsonl" in arguments
@@ -214,24 +232,15 @@ def main(argv=None):
             print(canonical_bytes(envelope(args.command, data=result)).decode() if json_output else json.dumps(result, indent=2))
             return 0
         if args.command == "review-envelope-import" and not args.import_key:
-            from pathlib import Path
             from .integrations.review_envelope_import import import_review_envelope as _import_envelope
-            result = _import_envelope(
-                request_envelope=load_json(args.request),
-                result_envelope=load_json(args.result),
-                raw_diff=Path(args.diff).read_bytes(),
-                result_bytes=Path(args.result_bytes).read_bytes(),
-                outcome_bytes=Path(args.outcome_bytes).read_bytes(),
-                wheel_sha256=args.wheel_sha256,
-                capabilities=load_json(args.capabilities) if args.capabilities else None,
-                expected_candidate=load_json(args.expected_candidate) if args.expected_candidate else None,
-                expected_policy_sha256=args.expected_policy_sha256,
-                expected_route=load_json(args.expected_route) if args.expected_route else None,
-                allow_legacy_fixture=args.allow_legacy_fixture,
-                require_accepted=not args.observation_only,
-            )
+            result = _import_envelope(**_load_review_envelope_args(args))
             print(canonical_bytes(envelope(args.command, data=result)).decode() if json_output else json.dumps(result, indent=2))
             return 0
+        if args.command == "manager-handoff-live":
+            if args.phase in {"freeze", "settle"} and not args.live_profile:
+                raise CodeSenseiError("invalid_cli", "manager-handoff-live freeze/settle requires --live-profile.")
+            if args.phase == "read" and (args.diff or args.result_bytes or args.outcome_bytes):
+                raise CodeSenseiError("invalid_cli", "manager-handoff-live read does not accept --diff, --result-bytes, or --outcome-bytes.")
         if args.command == "requirement-handoff-policy":
             from .requirement_handoff import requirement_policy
             result = requirement_policy()
@@ -370,6 +379,9 @@ def main(argv=None):
                     if not args.packet:
                         raise CodeSenseiError("invalid_cli", "manager-handoff-live freeze/settle requires --packet.")
                     raw_packet = load_json(args.packet)
+                    for forbidden in ("diff_bytes", "result_bytes", "outcome_bytes"):
+                        if forbidden in raw_packet:
+                            raise CodeSenseiError("invalid_cli", f"manager-handoff-live packet must not embed {forbidden}; pass file flags instead.")
                     if args.diff:
                         raw_packet["diff_bytes"] = Path(args.diff).read_bytes()
                     if args.phase == "freeze":
@@ -408,22 +420,7 @@ def main(argv=None):
                     settled_receipt=load_json(args.settled_receipt) if args.settled_receipt else None,
                 )
             elif cmd == "review-envelope-import":
-                from pathlib import Path
-                result = service.import_review_envelope(
-                    request_envelope=load_json(args.request),
-                    result_envelope=load_json(args.result),
-                    raw_diff=Path(args.diff).read_bytes(),
-                    result_bytes=Path(args.result_bytes).read_bytes(),
-                    outcome_bytes=Path(args.outcome_bytes).read_bytes(),
-                    wheel_sha256=args.wheel_sha256,
-                    capabilities=load_json(args.capabilities) if args.capabilities else None,
-                    expected_candidate=load_json(args.expected_candidate) if args.expected_candidate else None,
-                    expected_policy_sha256=args.expected_policy_sha256,
-                    expected_route=load_json(args.expected_route) if args.expected_route else None,
-                    allow_legacy_fixture=args.allow_legacy_fixture,
-                    require_accepted=not args.observation_only,
-                    import_key=args.import_key,
-                )
+                result = service.import_review_envelope(**_load_review_envelope_args(args), import_key=args.import_key)
             elif cmd == "requirement-handoff":
                 result = service.requirement_handoff(
                     args.phase,

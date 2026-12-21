@@ -175,6 +175,7 @@ def project_provider_checkpoint(
     candidate_receipt: dict[str, Any] | None = None,
     settled_receipt: dict[str, Any] | None = None,
     route_selection: dict[str, Any] | None = None,
+    store_verified_settled: bool = False,
 ) -> dict[str, Any]:
     """Project a keyed Code operation into ``code-sensei.provider-checkpoint/1``.
 
@@ -207,6 +208,11 @@ def project_provider_checkpoint(
     state = operation_result.get("state")
 
     if settled_receipt is not None and settled_receipt.get("state") == "accepted" and settled_receipt.get("independently_accepted") is True:
+        if not store_verified_settled:
+            _refuse(
+                "projection_receipt_unverified",
+                "An accepted settled receipt must be loaded and verified from Store state.",
+            )
         checkpoint_status = "accepted"
         execution, assessment, effects = "completed", "passed", "confirmed"
         independently_accepted = True

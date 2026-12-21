@@ -211,6 +211,9 @@ def _make_envelope_bundle(
         "provider_calls": 1,
         "retry_attempts": 0,
         "structural_retries": 0,
+        "prompt_bytes": 128,
+        "response_bytes": 64,
+        "elapsed_ms": 10,
     }
     result_bytes = canonical_bytes(result_doc)
     outcome_bytes = canonical_bytes(outcome_doc)
@@ -373,9 +376,45 @@ class ReviewEnvelopeImportTests(unittest.TestCase):
             import_review_envelope(**swapped)
         self.assertEqual(err.exception.code, "review_request_mismatch")
 
-        # Schemas load cleanly with zero network access.
+        # Schemas load cleanly with zero network access (including full native 0.9.5 set).
         schemas, _ = load_review_envelope_schemas()
-        self.assertEqual(set(schemas), {"diff-inventory", "sensei-review-request", "sensei-review"})
+        self.assertEqual(
+            set(schemas),
+            {
+                "diff-inventory",
+                "review-result",
+                "run-outcome",
+                "review-transaction",
+                "review-verdict",
+                "publication-selection",
+                "coverage-manifest",
+                "sensei-review-request",
+                "sensei-review",
+            },
+        )
+
+        # RS-723EED: native 0.9.5 schema rejects unexpected field in result.json.
+        malformed_res = loads(bundle["result_bytes"])
+        malformed_res["unexpected_field"] = True
+        malformed_bytes = canonical_bytes(malformed_res)
+        malformed_case = deepcopy(bundle)
+        malformed_case["result_bytes"] = malformed_bytes
+        malformed_case["result_envelope"]["result_sha256"] = _sha(malformed_bytes)
+        with self.assertRaises(CodeSenseiError) as err:
+            import_review_envelope(**malformed_case)
+        self.assertEqual(err.exception.code, "review_schema_invalid")
+
+        # RS-FFA466: bad inventory paths & hunk indices are refused.
+        for label, bad_inv, expected_code in (
+            ("unknown-hunk-path", {"schema_version": "1.0", "diff_sha256": _sha(diff), "paths": paths, "hunks": [*hunks[:-1], {"index": 5, "path": "other.py"}]}, "review_inventory_invalid"),
+            ("duplicate-path", {"schema_version": "1.0", "diff_sha256": _sha(diff), "paths": [paths[0], paths[0]], "hunks": hunks}, "review_inventory_invalid"),
+            ("traversal-path", {"schema_version": "1.0", "diff_sha256": _sha(diff), "paths": ["../escape.py"], "hunks": [{"index": 1, "path": "../escape.py"}]}, "invalid_path"),
+            ("absolute-path", {"schema_version": "1.0", "diff_sha256": _sha(diff), "paths": ["/abs.py"], "hunks": [{"index": 1, "path": "/abs.py"}]}, "invalid_path"),
+            ("noncontiguous-hunk", {"schema_version": "1.0", "diff_sha256": _sha(diff), "paths": paths, "hunks": [*hunks[:-1], {"index": 9, "path": "zeta.py"}]}, "review_inventory_invalid"),
+        ):
+            with self.subTest(bad_inv=label), self.assertRaises(CodeSenseiError) as err:
+                validate_canonical_diff_inventory(diff, bad_inv)
+            self.assertEqual(err.exception.code, expected_code)
 
 
 class ProtocolProjectionTests(unittest.TestCase):
@@ -443,6 +482,15 @@ class ProtocolProjectionTests(unittest.TestCase):
         self.assertEqual(unknown["result"]["effects"], "unknown")
         self.assertFalse(unknown["independently_accepted"])
 
+        # RS-2E6B3E: direct caller cannot forge accepted without store_verified_settled=True.
+        with self.assertRaises(CodeSenseiError) as err:
+            project_provider_checkpoint(
+                {"state": "proposal_ready", "provider": "codex"},
+                settled_receipt={"state": "accepted", "independently_accepted": True},
+                **common,
+            )
+        self.assertEqual(err.exception.code, "projection_receipt_unverified")
+
 
 @unittest.skipUnless(sys.platform in {"linux", "darwin"}, "configured owner requires Linux or macOS")
 class LiveHandoffLifecycleTests(unittest.TestCase):
@@ -490,12 +538,32 @@ class LiveHandoffLifecycleTests(unittest.TestCase):
         with RunService(self.state) as svc:
             self.configured = svc.configure_provider("codex", profile)
             self.plan = svc.prepare_provider_task("codex", request=self.request)
+            self.admission = {
+                "command_id": "proposal-1",
+                "request_digest": self.plan["digest"],
+                "configuration_digest": self.configured["configuration_digest"],
+                "expectations": [{"criterion": "sum", "path": "arithmetic.py", "sha256": _sha(AFTER.encode())}],
+            }
+            self.pre_binding = {
+                "workflow_id": "wf-live",
+                "task_id": "task-code",
+                "attempt_id": "task-code.1",
+                "operation_id": "op-1",
+                "behavior_digest": "1" * 64,
+                "approval_sha256": "7" * 64,
+                "baseline_sha256": "8" * 64,
+                "journal_sha256": "5" * 64,
+                "admission_sha256": digest(self.admission),
+            }
+            from code_sensei.manager_handoff import _subject_digest
+            self.handoff_digest = _subject_digest(self.pre_binding)
             self.run_record = svc.run_provider(
                 "codex",
                 request=self.request,
                 operation_key="proposal-1",
                 expected_plan_digest=self.plan["digest"],
                 expected_configuration_digest=self.configured["configuration_digest"],
+                handoff_digest=self.handoff_digest,
             )
 
     def _apply_and_commit(self):
@@ -522,23 +590,10 @@ class LiveHandoffLifecycleTests(unittest.TestCase):
             "paths": ["arithmetic.py"],
             "hunks": [{"index": 1, "path": "arithmetic.py"}],
         }
-        admission = {
-            "command_id": "proposal-1",
-            "request_digest": self.run_record["request_digest"],
-            "configuration_digest": self.run_record["configuration_digest"],
-            "expectations": [{"criterion": "sum", "path": "arithmetic.py", "sha256": _sha(AFTER.encode())}],
-        }
+        admission = deepcopy(self.admission)
         binding = {
-            "workflow_id": "wf-live",
-            "task_id": "task-code",
-            "attempt_id": "task-code.1",
-            "operation_id": "op-1",
-            "behavior_digest": "1" * 64,
-            "approval_sha256": "7" * 64,
-            "baseline_sha256": "8" * 64,
+            **self.pre_binding,
             "dispatch_sha256": "4" * 64,
-            "journal_sha256": "5" * 64,
-            "admission_sha256": digest(admission),
             "candidate_sha256": digest(candidate),
         }
         checks = [{"path": "arithmetic.py", "sha256": _sha(AFTER.encode())}]
@@ -631,6 +686,13 @@ class LiveHandoffLifecycleTests(unittest.TestCase):
             self.assertEqual(svc.manager_handoff_live("read", run_id=run_id), frozen)
             self.target.write_text(AFTER)
 
+            # RS-E35847: settle uses diff_bytes, not an attacker-supplied raw_diff.
+            spoofed_diff = {**_sp(good_settle), "diff_bytes": b"diff --git a/x b/x\n", "raw_diff": diff}
+            with self.assertRaises(CodeSenseiError) as err:
+                svc.manager_handoff_live("settle", run_id=run_id, live_profile=lp, settle_packet=spoofed_diff)
+            self.assertEqual(err.exception.code, "review_inventory_invalid")
+            self.assertEqual(svc.manager_handoff_live("read", run_id=run_id), frozen)
+
             # Valid settlement succeeds, links original freeze, keeps publication=null and QA required.
             accepted = svc.manager_handoff_live(
                 "settle",
@@ -689,9 +751,18 @@ class LiveHandoffLifecycleTests(unittest.TestCase):
             route_mode="live",
         )
         with RunService(self.state, _lookup_only=True) as ro:
-            p_await = ro.protocol_projection(**proj_common)
-            p_obs = ro.protocol_projection(**proj_common, candidate_receipt=frozen)
-            p_acc = ro.protocol_projection(**proj_common, candidate_receipt=frozen, settled_receipt=accepted)
+            p_await = ro.protocol_projection(**proj_common, expected_plan_digest=self.plan["digest"], expected_configuration_digest=self.configured["configuration_digest"], handoff_digest=self.handoff_digest)
+            p_obs = ro.protocol_projection(**proj_common, expected_plan_digest=self.plan["digest"], expected_configuration_digest=self.configured["configuration_digest"], handoff_digest=self.handoff_digest, candidate_receipt=frozen)
+            p_acc = ro.protocol_projection(**proj_common, expected_plan_digest=self.plan["digest"], expected_configuration_digest=self.configured["configuration_digest"], handoff_digest=self.handoff_digest, candidate_receipt=frozen, settled_receipt=accepted)
+            # RS-2E6B3E: forged settled_receipt must be refused.
+            forged = {**accepted, "binding": {**accepted["binding"], "behavior_digest": "0" * 64}}
+            with self.assertRaises(CodeSenseiError) as err:
+                ro.protocol_projection(**proj_common, expected_plan_digest=self.plan["digest"], expected_configuration_digest=self.configured["configuration_digest"], handoff_digest=self.handoff_digest, settled_receipt=forged)
+            self.assertEqual(err.exception.code, "projection_receipt_unverified")
+            # RS-EF12E1: unconfigured live provider is refused without substitution.
+            with self.assertRaises(CodeSenseiError) as err:
+                ro.protocol_projection(**{**proj_common, "provider": "claude-code"})
+            self.assertEqual(err.exception.code, "route_unavailable")
         self.assertEqual(p_await["checkpoint_status"], "awaiting_candidate_freeze")
         self.assertEqual(p_obs["checkpoint_status"], "candidate_observed")
         self.assertFalse(p_obs["independently_accepted"])

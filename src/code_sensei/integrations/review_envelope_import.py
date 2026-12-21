@@ -60,6 +60,12 @@ def load_review_envelope_schemas() -> tuple[dict[str, dict[str, Any]], Registry]
     loaded: dict[str, dict[str, Any]] = {}
     for key, filename in (
         ("diff-inventory", "diff-inventory.schema.json"),
+        ("review-result", "review-result.schema.json"),
+        ("run-outcome", "run-outcome.schema.json"),
+        ("review-transaction", "review-transaction.schema.json"),
+        ("review-verdict", "review-verdict.schema.json"),
+        ("publication-selection", "publication-selection.schema.json"),
+        ("coverage-manifest", "coverage-manifest.schema.json"),
         ("sensei-review-request", "sensei-review-request-1.0.schema.json"),
         ("sensei-review", "sensei-review-1.0.schema.json"),
     ):
@@ -192,35 +198,6 @@ def _check_expected_route(route: dict[str, Any], expected_route: dict[str, Any])
             _refuse("review_provider_mismatch", "The review route does not match the approved profile.")
 
 
-def _validate_native_coverage(result_doc: dict[str, Any], inventory: dict[str, Any]) -> None:
-    coverage = result_doc.get("coverage")
-    if type(coverage) is not dict:
-        return
-    expected_paths = inventory["paths"]
-    expected_hunks = inventory["hunks"]
-    actual_paths = coverage.get("enumerated_paths")
-    actual_files = coverage.get("files")
-    actual_hunks = coverage.get("hunks")
-    if (
-        coverage.get("enumeration_complete") is not True
-        or coverage.get("fully_reviewed") is not True
-        or actual_paths != expected_paths
-        or type(actual_files) is not list
-        or len(actual_files) != len(expected_paths)
-        or {item.get("path") for item in actual_files if type(item) is dict} != set(expected_paths)
-        or any(type(item) is not dict or item.get("outcome") != "reviewed" or "reason" in item for item in actual_files)
-        or type(actual_hunks) is not list
-        or len(actual_hunks) != len(expected_hunks)
-        or [
-            {"index": item.get("index"), "path": item.get("path")}
-            for item in actual_hunks
-            if type(item) is dict
-        ] != expected_hunks
-        or any(type(item) is not dict or item.get("outcome") != "reviewed" or "reason" in item for item in actual_hunks)
-    ):
-        _refuse("review_coverage_incomplete", "Native review coverage does not cover every exact path and hunk.")
-
-
 def import_review_envelope(
     *,
     request_envelope: dict[str, Any],
@@ -322,25 +299,35 @@ def import_review_envelope(
     if not outcome_doc.get("stage_summary") or any(v != "complete" for v in outcome_doc["stage_summary"].values()):
         _refuse("review_not_complete", "Every required review stage must be complete.")
 
-    if review_schemas is not None:
-        qualification = "synthetic" if route["mode"] == "fixture" else "production"
-        validate_review_documents(
-            result_doc,
-            outcome_doc,
-            schemas=review_schemas,
-            diff=raw_diff,
-            inventory=inventory,
-            subject={
-                "base_commit": candidate["base_sha"],
-                "candidate_commit": candidate["head_sha"],
-                "diff_sha256": candidate["diff_sha256"],
-            },
-            exit_code=result_envelope["exit_code"],
-            qualification=qualification,
-            expected_provider=route["provider"],
+    native_schemas = review_schemas if review_schemas is not None else {
+        name: schemas[name]
+        for name in (
+            "diff-inventory",
+            "review-result",
+            "run-outcome",
+            "review-transaction",
+            "review-verdict",
+            "publication-selection",
+            "coverage-manifest",
         )
-    else:
-        _validate_native_coverage(result_doc, inventory)
+    }
+    qualification = "synthetic" if route["mode"] == "fixture" else "production"
+    # Always enforce full native 0.9.5 Draft 2020-12 result/outcome/coverage/verdict schemas.
+    validate_review_documents(
+        result_doc,
+        outcome_doc,
+        schemas=native_schemas,
+        diff=raw_diff,
+        inventory=inventory,
+        subject={
+            "base_commit": candidate["base_sha"],
+            "candidate_commit": candidate["head_sha"],
+            "diff_sha256": candidate["diff_sha256"],
+        },
+        exit_code=result_envelope["exit_code"],
+        qualification=qualification,
+        expected_provider=route["provider"],
+    )
 
     # Check exact ordered path coverage and hunk count in the thin envelope.
     expected_paths = inventory["paths"]
@@ -453,15 +440,13 @@ def persist_and_replay_review_import(store, *, import_key: str, receipt: dict[st
     if receipt.get("review_import_sha256") != expected_digest:
         _refuse("review_evidence_invalid", "The review import receipt digest is invalid.")
     name = _IMPORT_SETTING_PREFIX + import_key
-    blob_ref = store.put_blob(canonical_bytes(receipt), redaction_version="private-v1")
+    ref_doc = canonical_bytes({"sha256": store.put_blob(canonical_bytes(receipt), redaction_version="private-v1")["sha256"]}).decode()
     with store.transaction() as db:
-        existing_ref = store.setting(name)
+        db.execute("INSERT OR IGNORE INTO settings VALUES(?,?)", (name, ref_doc))
+        row = db.execute("SELECT document FROM settings WHERE name=?", (name,)).fetchone()
+        existing_ref = loads(row[0]) if row else None
         if existing_ref is None:
-            db.execute(
-                "INSERT INTO settings VALUES(?,?)",
-                (name, canonical_bytes({"sha256": blob_ref["sha256"]}).decode()),
-            )
-            return receipt
+            _refuse("review_evidence_invalid", "Failed to persist review import receipt.", exit_code=4, effect_outcome="uncertain")
         stored = loads(store.get_blob(existing_ref["sha256"]))
         if canonical_bytes(stored) != canonical_bytes(receipt):
             _refuse(
