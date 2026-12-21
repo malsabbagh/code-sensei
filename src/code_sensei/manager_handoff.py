@@ -20,8 +20,14 @@ import uuid
 from . import __version__
 from .candidate_receipt import receipt
 from .errors import CodeSenseiError
+from .integrations.review_envelope_import import (
+    IMPORT_RECEIPT_SCHEMA,
+    import_review_envelope,
+    validate_canonical_diff_inventory,
+)
 from .integrations.review_install import PAYLOAD_SHA256, RELEASE, WHEEL_SHA256, installed_typed_review
-from .integrations.reviewsensei import validate_inventory, validate_review_documents
+from .integrations.reviewsensei import PROVIDERS as REVIEW_PROVIDERS, validate_inventory, validate_review_documents
+from .protocol_projections import select_qualified_route
 from .provider_evidence import refuse
 from .validation import canonical_bytes, digest, loads
 from .workspace import git
@@ -45,8 +51,67 @@ _STAGE = "typed-correctness-v1"
 _CONFIG = hashlib.sha256(b"schema: 1\n").hexdigest()
 
 
-def reader_policy(*, require_live=False):
+_LIVE_SCHEMA = "code-sensei.manager-handoff-live/1"
+_LIVE_PROFILE_SCHEMA = "code-sensei.live-handoff-profile/1"
+_LIVE_QUALIFICATION = "live_configured"
+_LIVE_PROFILE_REQUIRED = frozenset({
+    "schema", "qualification", "code_provider", "code_model",
+    "review_provider", "review_model", "review_wheel_sha256",
+    "review_policy_sha256", "controller_submissions",
+})
+_LIVE_PROFILE_OPTIONAL = frozenset({"excluded_providers"})
+
+
+def validate_live_profile(profile):
+    """Validate an explicit opt-in live handoff profile without enabling providers."""
+    if type(profile) is not dict:
+        raise CodeSenseiError("manager_live_profile_invalid", "Supply a valid live handoff profile object.", exit_code=3)
+    keys = set(profile)
+    if not _LIVE_PROFILE_REQUIRED <= keys or keys - _LIVE_PROFILE_REQUIRED - _LIVE_PROFILE_OPTIONAL:
+        raise CodeSenseiError("manager_live_profile_invalid", "Live handoff profile has missing or unexpected fields.", exit_code=3)
+    if profile["schema"] != _LIVE_PROFILE_SCHEMA or profile["qualification"] != _LIVE_QUALIFICATION:
+        raise CodeSenseiError("manager_live_profile_invalid", "Unsupported live handoff profile schema or qualification.", exit_code=3)
+    if type(profile["controller_submissions"]) is not int or profile["controller_submissions"] != _SUBMISSIONS:
+        raise CodeSenseiError("manager_live_profile_invalid", "Live handoff requires exactly one controller submission.", exit_code=3)
+    excluded = profile.get("excluded_providers", [])
+    if type(excluded) is not list or any(type(item) is not str or not item for item in excluded):
+        raise CodeSenseiError("manager_live_profile_invalid", "excluded_providers must be a list of provider names.", exit_code=3)
+    select_qualified_route(profile["code_provider"], mode="live", excluded_providers=set(excluded))
+    for field in ("code_model", "review_model"):
+        if type(profile[field]) is not str or not profile[field].strip():
+            raise CodeSenseiError("manager_live_profile_invalid", f"Live profile requires a non-empty {field}.", exit_code=3)
+    if (
+        type(profile["review_provider"]) is not str
+        or profile["review_provider"] not in REVIEW_PROVIDERS
+        or profile["review_provider"] == "fixture"
+    ):
+        raise CodeSenseiError("fixture_in_production", "Live handoff requires a non-fixture qualified ReviewSensei provider.", exit_code=3)
+    if profile["review_provider"] in excluded:
+        raise CodeSenseiError("route_excluded", "Selected review provider is excluded.", exit_code=3)
+    if profile["review_wheel_sha256"] != WHEEL_SHA256:
+        raise CodeSenseiError("review_artifact_mismatch", "Live handoff requires the pinned ReviewSensei 0.9.5 wheel.", exit_code=3)
+    if type(profile["review_policy_sha256"]) is not str or not re.fullmatch(r"[0-9a-f]{64}", profile["review_policy_sha256"]):
+        raise CodeSenseiError("manager_live_profile_invalid", "Live profile requires a 64-hex review_policy_sha256.", exit_code=3)
+    return dict(profile)
+
+
+def reader_policy(*, require_live=False, live_profile=None):
     """Describe this reader without opening State, Manager, a checkout or a provider."""
+    if live_profile is not None:
+        checked = validate_live_profile(live_profile)
+        return {
+            "schema": "code-sensei.manager-handoff-policy/1", "version": __version__,
+            "scope": "reader_requirements", "qualification": _LIVE_QUALIFICATION,
+            "live_supported": True, "dispatch_authorized": False, "publication": None,
+            "receipt_schema": _LIVE_SCHEMA, "profile_sha256": digest(checked),
+            "code": {"provider": checked["code_provider"], "requested_model": checked["code_model"],
+                     "controller_submissions": _SUBMISSIONS},
+            "review": {"version": RELEASE, "wheel_sha256": WHEEL_SHA256, "payload_sha256": PAYLOAD_SHA256,
+                       "provider": checked["review_provider"], "model": checked["review_model"],
+                       "policy_sha256": checked["review_policy_sha256"],
+                       "request_schema": "sensei.review.request/1.0",
+                       "evidence_schema": "sensei.review/1.0"},
+        }
     if require_live:
         raise CodeSenseiError("manager_live_handoff_unsupported",
                               "The keyed reader accepts only synthetic Code and typed fixture Review.",
@@ -345,6 +410,319 @@ def handoff(store, phase, *, run_id, journal, operation_id):
                 store.put_blob(raw, redaction_version="private-v1")
             return _retain(store, run_id, phase, {**_common(run_id, packet["binding"]), "state": "accepted",
                            "independently_accepted": True, "frozen_sha256": digest(frozen), "review": packet["review"]})
+    except CodeSenseiError:
+        raise
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, ImportError, sqlite3.Error, RecursionError):
+        refuse("manager_handoff_mismatch")
+
+
+def _live_key(run_id, kind):
+    return "manager-handoff-live-v1:" + run_id + ":" + kind
+
+
+def _live_common(run_id, binding, profile_sha):
+    return {
+        "schema": _LIVE_SCHEMA,
+        "run_id": run_id,
+        "binding": binding,
+        "qualification": _LIVE_QUALIFICATION,
+        "live_profile_sha256": profile_sha,
+        "native_app_approval": "not_observed",
+        "publication": None,
+        "qa_required_for_delivery": True,
+    }
+
+
+def _read_setting(db, name):
+    row = db.execute("SELECT document FROM settings WHERE name=?", (name,)).fetchone()
+    return loads(row[0]) if row else None
+
+
+def _load_live(store, run_id, kind, *, db=None):
+    ref = _read_setting(db, _live_key(run_id, kind)) if db is not None else store.setting(_live_key(run_id, kind))
+    if ref is None:
+        return None
+    data = loads(store.get_blob(ref["sha256"]))
+    _check(
+        ref == {"sha256": digest(data)}
+        and data["schema"] == _LIVE_SCHEMA
+        and data["run_id"] == run_id
+        and data["qualification"] == _LIVE_QUALIFICATION
+        and data["publication"] is None
+        and data["native_app_approval"] == "not_observed"
+        and data["qa_required_for_delivery"] is True
+    )
+    if kind == "freeze":
+        _check(
+            data["state"] == "candidate_observed"
+            and data["independently_accepted"] is False
+            and digest(data["candidate"]) == data["binding"]["candidate_sha256"]
+        )
+        store.get_blob(data["implementation"]["native_event_sha256"])
+        store.get_blob(data["candidate"]["diff_sha256"])
+    else:
+        _check(
+            data["state"] == "accepted"
+            and data["independently_accepted"] is True
+            and data["review_import"]["schema"] == IMPORT_RECEIPT_SCHEMA
+            and data["review_import"]["accepted"] is True
+        )
+    return data
+
+
+def _retain_live(store, run_id, phase, message):
+    ref = store.put_blob(canonical_bytes(message), redaction_version="private-v1")
+    name = _live_key(run_id, phase)
+    with store.transaction() as db:
+        if phase == "settle":
+            frozen = _load_live(store, run_id, "freeze", db=db)
+            _check(frozen and digest(frozen) == message["frozen_sha256"])
+        current = _load_live(store, run_id, phase, db=db)
+        if current is None:
+            if phase == "freeze":
+                _check(_read_setting(db, _live_key(run_id, "settle")) is None)
+            db.execute("INSERT INTO settings VALUES(?,?)", (name, canonical_bytes({"sha256": ref["sha256"]}).decode()))
+        else:
+            if canonical_bytes(message) != canonical_bytes(current):
+                raise CodeSenseiError(
+                    "manager_handoff_conflict",
+                    "This run already holds a different immutable live handoff receipt.",
+                    exit_code=4,
+                    effect_outcome="uncertain",
+                )
+        return _load_live(store, run_id, phase, db=db)
+
+
+def _live_read(store, run_id):
+    with store.transaction() as db:
+        frozen = _load_live(store, run_id, "freeze", db=db)
+        settled = _load_live(store, run_id, "settle", db=db)
+    _check(frozen is not None)
+    if settled is not None:
+        _check(
+            settled["frozen_sha256"] == digest(frozen)
+            and settled["binding"] == frozen["binding"]
+            and settled["live_profile_sha256"] == frozen["live_profile_sha256"]
+        )
+        return settled
+    return frozen
+
+
+def _verify_live_owner(store, run_id, *, binding, admission, candidate, diff_bytes, developer_checks, profile, inventory):
+    _check(
+        type(admission) is dict
+        and type(binding) is dict
+        and type(candidate) is dict
+        and type(diff_bytes) is bytes
+        and type(developer_checks) is list
+        and bool(developer_checks)
+    )
+    _check(
+        binding["candidate_sha256"] == digest(candidate)
+        and binding["admission_sha256"] == digest(admission)
+        and _sha(diff_bytes) == candidate["diff_sha256"]
+    )
+    _check(
+        set(binding) == _PROPOSAL_FIELDS | {"dispatch_sha256", "candidate_sha256"}
+        and bool(binding["workflow_id"])
+        and bool(binding["task_id"])
+        and binding["attempt_id"] == binding["task_id"] + ".1"
+        and all(
+            type(binding[k]) is str and re.fullmatch(r"[0-9a-f]{64}", binding[k])
+            for k in ("behavior_digest", "approval_sha256", "baseline_sha256", "dispatch_sha256", "journal_sha256")
+        )
+    )
+    key = admission["command_id"]
+    reserved = store.setting("configured-provider-operation:" + key)
+    fields = {"operation_key", "payload_digest", "run_id", "configuration_digest",
+              "plan_digest", "deadline_ms", "digest"}
+    _check(type(reserved) is dict and set(reserved) == (fields | {"handoff_digest"}))
+    _check(
+        reserved["handoff_digest"] == _subject_digest(binding)
+        and type(reserved["deadline_ms"]) is int and reserved["deadline_ms"] > 0
+        and re.fullmatch(r"[0-9a-f]{64}", reserved["payload_digest"])
+        and reserved["digest"] == digest(reserved)
+        and reserved["operation_key"] == key
+        and reserved["run_id"] == run_id
+        and reserved["plan_digest"] == admission["request_digest"]
+        and reserved["configuration_digest"] == admission["configuration_digest"]
+    )
+    validate_canonical_diff_inventory(diff_bytes, inventory)
+    _check(inventory["diff_sha256"] == candidate["diff_sha256"])
+    observed = receipt(store, repository=candidate["repository"], candidate=candidate, run_id=run_id)
+    native = observed["implementation"]
+    _check(
+        observed["state"] == "candidate_observed"
+        and observed["independently_accepted"] is False
+        and observed["candidate"] == candidate
+        and native["run_id"] == run_id
+        and native["provider"] == profile["code_provider"]
+        and native["requested_model"] == profile["code_model"]
+        and type(native["controller_submissions"]) is int
+        and native["controller_submissions"] == _SUBMISSIONS
+        and native["configuration_digest"] == admission["configuration_digest"]
+        and native["request_digest"] == admission["request_digest"]
+    )
+    event_sha = native["native_event"]["sha256"]
+    event = loads(store.get_blob(event_sha))
+    _check(native["proposal_digest"] == event["proposal"]["digest"])
+    files = event["proposal"]["files"]
+    _check(files and len(developer_checks) == len(files) == len({item["path"] for item in developer_checks}))
+    expected_map = {f["path"]: (None if f["after"] is None else f["after"]["sha256"]) for f in files}
+    actual_map = {row["path"]: row["sha256"] for row in developer_checks}
+    _check(actual_map == expected_map)
+    for file in files:
+        if file["after"] is not None:
+            blob = git(
+                Path(candidate["repository"]),
+                "cat-file",
+                "blob",
+                candidate["commit"] + ":" + file["path"],
+                binary=True,
+                failure_code="candidate_source_mismatch",
+            )
+            _check(_sha(blob) == file["after"]["sha256"])
+    impl = {k: native[k] for k in ("request_digest", "configuration_digest", "provider",
+                                   "controller_submissions", "proposal_digest", "patch_sha256")}
+    impl.update(
+        command_id=key,
+        reservation_sha256=reserved["digest"],
+        native_event_sha256=event_sha,
+        candidate_receipt_sha256=observed["receipt"]["sha256"],
+    )
+    return impl
+
+
+def live_handoff(
+    store,
+    phase,
+    *,
+    run_id,
+    live_profile=None,
+    freeze_packet=None,
+    settle_packet=None,
+):
+    """Explicit qualified live-profile freeze, settle, and readback (#83).
+
+    Separates candidate freeze (``candidate_observed``, ``independently_accepted=false``)
+    from final acceptance settled strictly by a verified independent Review 0.9.5
+    envelope with zero review reruns and ``publication: null``.
+    """
+    try:
+        _check(str(uuid.UUID(run_id)) == run_id)
+        if phase == "read":
+            return _live_read(store, run_id)
+        _check(phase in ("freeze", "settle"))
+        profile = validate_live_profile(live_profile)
+        profile_sha = digest(profile)
+        with store.guard(run_id, "verify"):
+            if phase == "freeze":
+                _check(type(freeze_packet) is dict)
+                binding = freeze_packet["binding"]
+                admission = freeze_packet["admission"]
+                candidate = freeze_packet["candidate"]
+                raw_diff = freeze_packet["diff_bytes"]
+                if type(raw_diff) is str:
+                    raw_diff = raw_diff.encode("utf-8")
+                developer_checks = freeze_packet["developer_checks"]
+                inventory = freeze_packet["inventory"]
+                impl = _verify_live_owner(
+                    store,
+                    run_id,
+                    binding=binding,
+                    admission=admission,
+                    candidate=candidate,
+                    diff_bytes=raw_diff,
+                    developer_checks=developer_checks,
+                    profile=profile,
+                    inventory=inventory,
+                )
+                store.put_blob(raw_diff, media_type="text/x-diff", redaction_version="private-v1")
+                message = {
+                    **_live_common(run_id, binding, profile_sha),
+                    "state": "candidate_observed",
+                    "independently_accepted": False,
+                    "implementation": impl,
+                    "candidate": candidate,
+                    "inventory_sha256": digest(inventory),
+                    "developer_checks": {
+                        "kind": "approved_postimages",
+                        "passed": developer_checks,
+                        "digest": digest(developer_checks),
+                    },
+                }
+                return _retain_live(store, run_id, "freeze", message)
+
+            # Settle phase: verify immutable freeze, checkout freshness, and independent Review envelope.
+            _check(type(settle_packet) is dict)
+            frozen = _load_live(store, run_id, "freeze")
+            _check(frozen is not None and frozen["live_profile_sha256"] == profile_sha)
+            expected_frozen_sha = settle_packet.get("frozen_sha256")
+            if expected_frozen_sha is not None:
+                _check(expected_frozen_sha == digest(frozen))
+            raw_diff = settle_packet["diff_bytes"]
+            result_bytes = settle_packet["result_bytes"]
+            outcome_bytes = settle_packet["outcome_bytes"]
+            if type(raw_diff) is str:
+                raw_diff = raw_diff.encode("utf-8")
+            if type(result_bytes) is str:
+                result_bytes = result_bytes.encode("utf-8")
+            if type(outcome_bytes) is str:
+                outcome_bytes = outcome_bytes.encode("utf-8")
+
+            # Verify checkout freshness before admitting settlement.
+            receipt(store, repository=frozen["candidate"]["repository"], candidate=frozen["candidate"], run_id=run_id)
+
+            review_import = import_review_envelope(
+                request_envelope=settle_packet["request_envelope"],
+                result_envelope=settle_packet["result_envelope"],
+                raw_diff=raw_diff,
+                result_bytes=result_bytes,
+                outcome_bytes=outcome_bytes,
+                wheel_sha256=settle_packet["wheel_sha256"],
+                capabilities=settle_packet.get("capabilities"),
+                expected_candidate=frozen["candidate"],
+                expected_policy_sha256=profile["review_policy_sha256"],
+                expected_route={
+                    "provider": profile["review_provider"],
+                    "model": profile["review_model"],
+                    "mode": "live",
+                },
+                expected_wheel_sha256=WHEEL_SHA256,
+                expected_payload_sha256=PAYLOAD_SHA256,
+                allow_legacy_fixture=False,
+                require_accepted=True,
+            )
+
+            prior = _load_live(store, run_id, "settle")
+            if prior is not None:
+                if (
+                    prior["frozen_sha256"] != digest(frozen)
+                    or prior["binding"] != frozen["binding"]
+                    or canonical_bytes(prior["review_import"]) != canonical_bytes(review_import)
+                ):
+                    raise CodeSenseiError(
+                        "manager_handoff_conflict",
+                        "Conflicting settlement rejected; original settled receipt preserved.",
+                        exit_code=4,
+                        effect_outcome="uncertain",
+                    )
+                return prior
+
+            store.put_blob(result_bytes, redaction_version="private-v1")
+            store.put_blob(outcome_bytes, redaction_version="private-v1")
+            store.put_blob(canonical_bytes(settle_packet["request_envelope"]), redaction_version="private-v1")
+            store.put_blob(canonical_bytes(settle_packet["result_envelope"]), redaction_version="private-v1")
+            message = {
+                **_live_common(run_id, frozen["binding"], profile_sha),
+                "state": "accepted",
+                "independently_accepted": True,
+                "frozen_sha256": digest(frozen),
+                "candidate": frozen["candidate"],
+                "developer_checks_digest": frozen["developer_checks"]["digest"],
+                "review_import": review_import,
+            }
+            return _retain_live(store, run_id, "settle", message)
     except CodeSenseiError:
         raise
     except (OSError, ValueError, TypeError, KeyError, AttributeError, ImportError, sqlite3.Error, RecursionError):

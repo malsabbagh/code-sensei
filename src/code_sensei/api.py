@@ -392,6 +392,137 @@ class RunService:
         from .manager_handoff import handoff
         return handoff(self._store, phase, run_id=run_id, journal=journal, operation_id=operation_id)
 
+    def manager_handoff_live(self, phase, *, run_id, live_profile=None, freeze_packet=None, settle_packet=None):
+        """Freeze, settle or read an explicit qualified live-profile Manager handoff (#83)."""
+        from .manager_handoff import live_handoff
+        return live_handoff(
+            self._store,
+            phase,
+            run_id=run_id,
+            live_profile=live_profile,
+            freeze_packet=freeze_packet,
+            settle_packet=settle_packet,
+        )
+
+    def import_review_envelope(
+        self,
+        *,
+        request_envelope,
+        result_envelope,
+        raw_diff,
+        result_bytes,
+        outcome_bytes,
+        wheel_sha256,
+        capabilities=None,
+        expected_candidate=None,
+        expected_policy_sha256=None,
+        expected_route=None,
+        allow_legacy_fixture=False,
+        require_accepted=True,
+        import_key=None,
+    ):
+        """Validate and optionally persist a #772 sensei.review/1.0 envelope with zero review reruns."""
+        from .integrations.review_envelope_import import (
+            import_review_envelope as _import_envelope,
+            persist_and_replay_review_import,
+        )
+        receipt = _import_envelope(
+            request_envelope=request_envelope,
+            result_envelope=result_envelope,
+            raw_diff=raw_diff,
+            result_bytes=result_bytes,
+            outcome_bytes=outcome_bytes,
+            wheel_sha256=wheel_sha256,
+            capabilities=capabilities,
+            expected_candidate=expected_candidate,
+            expected_policy_sha256=expected_policy_sha256,
+            expected_route=expected_route,
+            allow_legacy_fixture=allow_legacy_fixture,
+            require_accepted=require_accepted,
+        )
+        if import_key is not None:
+            return persist_and_replay_review_import(self._store, import_key=import_key, receipt=receipt)
+        return receipt
+
+    def protocol_projection(
+        self,
+        provider,
+        *,
+        request,
+        operation_key,
+        subject,
+        criteria_ids,
+        policy_sha256,
+        context_sha256,
+        producer_revision,
+        route_mode="fixture",
+        excluded_providers=None,
+        output=None,
+        expected_plan_digest=None,
+        expected_configuration_digest=None,
+        handoff_digest=None,
+        candidate_receipt=None,
+        settled_receipt=None,
+    ):
+        """Project a keyed provider operation into closed sensei.task/1.0 and sensei.result/1.0 (#75)."""
+        from .manager_handoff import _load, _load_live
+        from .protocol_projections import project_provider_checkpoint, select_qualified_route
+        configured = {row["provider"] for row in self.providers()["providers"]}
+        route = select_qualified_route(
+            provider,
+            mode=route_mode,
+            configured_providers=configured,
+            excluded_providers=set(excluded_providers or ()),
+        )
+        try:
+            operation = self.provider_operation(
+                provider,
+                request=request,
+                operation_key=operation_key,
+                output=output,
+                expected_plan_digest=expected_plan_digest,
+                expected_configuration_digest=expected_configuration_digest,
+                handoff_digest=handoff_digest,
+            )
+        except CodeSenseiError as exc:
+            if exc.code == "provider_operation_unresolved" or exc.effect_outcome == "uncertain":
+                operation = {
+                    "state": "blocked",
+                    "provider": provider,
+                    "native_state": "unknown",
+                    "blockers": [{"code": exc.code, "effect_outcome": exc.effect_outcome}],
+                }
+            else:
+                raise
+        run_id = operation.get("run_id")
+        store_verified_settled = False
+        if settled_receipt is not None:
+            stored_settled = None
+            if run_id:
+                stored_settled = _load_live(self._store, run_id, "settle") or _load(self._store, run_id, "settle")
+            if stored_settled is None or canonical_bytes(stored_settled) != canonical_bytes(settled_receipt):
+                raise CodeSenseiError(
+                    "projection_receipt_unverified",
+                    "Supplied settled receipt does not match an immutable Store settlement for this run.",
+                    exit_code=3,
+                    effect_outcome="not_sent",
+                )
+            settled_receipt = stored_settled
+            store_verified_settled = True
+        return project_provider_checkpoint(
+            operation,
+            subject=subject,
+            base_commit=request["base_commit"],
+            criteria_ids=criteria_ids,
+            policy_sha256=policy_sha256,
+            context_sha256=context_sha256,
+            producer_revision=producer_revision,
+            candidate_receipt=candidate_receipt,
+            settled_receipt=settled_receipt,
+            route_selection=route,
+            store_verified_settled=store_verified_settled,
+        )
+
     def requirement_handoff(self, phase, *, request=None, run_id=None):
         """Admit, freeze, settle, or read an opt-in requirement-driven story handoff (Code #101)."""
         from .requirement_handoff import handoff

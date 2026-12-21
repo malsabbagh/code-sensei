@@ -90,11 +90,45 @@ def parser():
     p.add_argument("--artifact-sha256")
     p = command("manager-handoff-policy")
     p.add_argument("--require-live", action="store_true", help="Refuse unless this reader supports live settlement.")
+    p.add_argument("--live-profile", help="Optional explicit qualified live handoff profile JSON.")
     p = command("manager-handoff")
     p.add_argument("phase", choices=("freeze", "settle", "read"))
     p.add_argument("--run-id", required=True)
     p.add_argument("--journal")
     p.add_argument("--operation-id")
+    p = command("manager-handoff-live")
+    p.add_argument("phase", choices=("freeze", "settle", "read"))
+    p.add_argument("--run-id", required=True)
+    p.add_argument("--live-profile")
+    p.add_argument("--packet", help="JSON packet for freeze or settle.")
+    p.add_argument("--diff", help="Path to raw UTF-8 diff bytes.")
+    p.add_argument("--result-bytes", help="Path to raw Review result.json bytes.")
+    p.add_argument("--outcome-bytes", help="Path to raw Review outcome.json bytes.")
+    p = command("protocol-projection")
+    approval_flags(p)
+    p.add_argument("--provider", required=True)
+    p.add_argument("--request", required=True)
+    p.add_argument("--key", required=True)
+    p.add_argument("--spec", required=True, help="JSON file with subject, criteria_ids, policy_sha256, context_sha256, producer_revision.")
+    p.add_argument("--route-mode", choices=("fixture", "live"), default="fixture")
+    p.add_argument("--exclude-provider", dest="excluded_providers", action="append", default=[])
+    p.add_argument("--output", help="Original output selection, for identity only")
+    p.add_argument("--candidate-receipt", help="Optional frozen candidate-receipt JSON.")
+    p.add_argument("--settled-receipt", help="Optional settled handoff JSON.")
+    p = command("review-envelope-import")
+    p.add_argument("--request", required=True)
+    p.add_argument("--result", required=True)
+    p.add_argument("--diff", required=True)
+    p.add_argument("--result-bytes", required=True)
+    p.add_argument("--outcome-bytes", required=True)
+    p.add_argument("--wheel-sha256", required=True)
+    p.add_argument("--capabilities")
+    p.add_argument("--expected-candidate")
+    p.add_argument("--expected-policy-sha256")
+    p.add_argument("--expected-route")
+    p.add_argument("--allow-legacy-fixture", action="store_true")
+    p.add_argument("--observation-only", action="store_true")
+    p.add_argument("--import-key")
     command("requirement-handoff-policy")
     p = command("requirement-handoff")
     p.add_argument("phase", choices=("admit", "freeze", "settle", "read"))
@@ -159,6 +193,24 @@ def envelope(command, *, data=None, operation_key=None, error=None):
             "errors": [error.to_dict()] if error else [], "warnings": [], "next_actions": error.recovery if error else [], "extensions": {}}
 
 
+def _load_review_envelope_args(args):
+    from pathlib import Path
+    return {
+        "request_envelope": load_json(args.request),
+        "result_envelope": load_json(args.result),
+        "raw_diff": Path(args.diff).read_bytes(),
+        "result_bytes": Path(args.result_bytes).read_bytes(),
+        "outcome_bytes": Path(args.outcome_bytes).read_bytes(),
+        "wheel_sha256": args.wheel_sha256,
+        "capabilities": load_json(args.capabilities) if args.capabilities else None,
+        "expected_candidate": load_json(args.expected_candidate) if args.expected_candidate else None,
+        "expected_policy_sha256": args.expected_policy_sha256,
+        "expected_route": load_json(args.expected_route) if args.expected_route else None,
+        "allow_legacy_fixture": args.allow_legacy_fixture,
+        "require_accepted": not args.observation_only,
+    }
+
+
 def main(argv=None):
     arguments = list(sys.argv[1:] if argv is None else argv)
     json_output = "--json" in arguments or "--jsonl" in arguments
@@ -175,9 +227,20 @@ def main(argv=None):
             raise CodeSenseiError("invalid_cli", "Use --json with --include-reservation.")
         if args.command == "manager-handoff-policy":
             from .manager_handoff import reader_policy
-            result = reader_policy(require_live=args.require_live)
+            live_profile = load_json(args.live_profile) if args.live_profile else None
+            result = reader_policy(require_live=args.require_live, live_profile=live_profile)
             print(canonical_bytes(envelope(args.command, data=result)).decode() if json_output else json.dumps(result, indent=2))
             return 0
+        if args.command == "review-envelope-import" and not args.import_key:
+            from .integrations.review_envelope_import import import_review_envelope as _import_envelope
+            result = _import_envelope(**_load_review_envelope_args(args))
+            print(canonical_bytes(envelope(args.command, data=result)).decode() if json_output else json.dumps(result, indent=2))
+            return 0
+        if args.command == "manager-handoff-live":
+            if args.phase in {"freeze", "settle"} and not args.live_profile:
+                raise CodeSenseiError("invalid_cli", "manager-handoff-live freeze/settle requires --live-profile.")
+            if args.phase == "read" and (args.diff or args.result_bytes or args.outcome_bytes):
+                raise CodeSenseiError("invalid_cli", "manager-handoff-live read does not accept --diff, --result-bytes, or --outcome-bytes.")
         if args.command == "requirement-handoff-policy":
             from .requirement_handoff import requirement_policy
             result = requirement_policy()
@@ -237,7 +300,7 @@ def main(argv=None):
         inspect = getattr(args, "existing_state", False)
         if inspect and not (args.state_dir or "").strip():
             raise CodeSenseiError("state_dir_required", "Supply --state-dir for existing State inspection.", exit_code=2)
-        with RunService(args.state_dir, _lookup_only=args.command == "provider-operation",
+        with RunService(args.state_dir, _lookup_only=args.command in {"provider-operation", "protocol-projection"},
                         _inspect_only=inspect) as service:
             cmd = args.command
             mutation = {"operation_key": getattr(args, "key", None), "expected_revision": getattr(args, "expected_revision", None)}
@@ -308,6 +371,56 @@ def main(argv=None):
             elif cmd == "manager-handoff":
                 result = service.manager_handoff(args.phase, run_id=args.run_id, journal=args.journal,
                                                  operation_id=args.operation_id)
+            elif cmd == "manager-handoff-live":
+                from pathlib import Path
+                live_profile = load_json(args.live_profile) if args.live_profile else None
+                freeze_packet = settle_packet = None
+                if args.phase in {"freeze", "settle"}:
+                    if not args.packet:
+                        raise CodeSenseiError("invalid_cli", "manager-handoff-live freeze/settle requires --packet.")
+                    raw_packet = load_json(args.packet)
+                    for forbidden in ("diff_bytes", "result_bytes", "outcome_bytes"):
+                        if forbidden in raw_packet:
+                            raise CodeSenseiError("invalid_cli", f"manager-handoff-live packet must not embed {forbidden}; pass file flags instead.")
+                    if args.diff:
+                        raw_packet["diff_bytes"] = Path(args.diff).read_bytes()
+                    if args.phase == "freeze":
+                        freeze_packet = raw_packet
+                    else:
+                        if args.result_bytes:
+                            raw_packet["result_bytes"] = Path(args.result_bytes).read_bytes()
+                        if args.outcome_bytes:
+                            raw_packet["outcome_bytes"] = Path(args.outcome_bytes).read_bytes()
+                        settle_packet = raw_packet
+                result = service.manager_handoff_live(
+                    args.phase,
+                    run_id=args.run_id,
+                    live_profile=live_profile,
+                    freeze_packet=freeze_packet,
+                    settle_packet=settle_packet,
+                )
+            elif cmd == "protocol-projection":
+                meta = load_json(args.spec)
+                result = service.protocol_projection(
+                    args.provider,
+                    request=load_json(args.request),
+                    operation_key=args.key,
+                    subject=meta["subject"],
+                    criteria_ids=meta["criteria_ids"],
+                    policy_sha256=meta["policy_sha256"],
+                    context_sha256=meta["context_sha256"],
+                    producer_revision=meta["producer_revision"],
+                    route_mode=args.route_mode,
+                    excluded_providers=args.excluded_providers,
+                    output=args.output,
+                    expected_plan_digest=args.expected_plan_digest,
+                    expected_configuration_digest=args.expected_configuration_digest,
+                    handoff_digest=args.handoff_digest,
+                    candidate_receipt=load_json(args.candidate_receipt) if args.candidate_receipt else None,
+                    settled_receipt=load_json(args.settled_receipt) if args.settled_receipt else None,
+                )
+            elif cmd == "review-envelope-import":
+                result = service.import_review_envelope(**_load_review_envelope_args(args), import_key=args.import_key)
             elif cmd == "requirement-handoff":
                 result = service.requirement_handoff(
                     args.phase,

@@ -1,0 +1,287 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://reviewsensei.dev/schemas/v1/review-result.schema.json",
+  "title": "ReviewSensei review result v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["summary", "comments", "provider"],
+  "$defs": {
+    "exceptionCandidate": {
+      "type": "object", "additionalProperties": false,
+      "required": ["candidate_id", "fingerprint", "action", "status", "assessments", "suspected_duplicate", "verification", "dispatch_state", "dispatch_reason", "attempt_ids", "claim_digest", "settlement", "reason", "settled_at_round", "excerpts", "proof", "optional_by_policy", "open_thread_id"],
+      "properties": {
+        "candidate_id": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,63}$"},
+        "fingerprint": {"type": "string", "minLength": 1, "maxLength": 256},
+        "action": {"enum": ["continue", "optional_suggestion", "human_review", "verify_further"]},
+        "status": {"enum": ["unprocessed", "assessed"]},
+        "assessments": {"type": "object"},
+        "suspected_duplicate": {"type": "boolean"},
+        "verification": {"enum": ["not_requested", "supported", "contradicted", "insufficient_evidence", "unavailable"]},
+        "dispatch_state": {"enum": ["completed", "never_sent", "possibly_accepted"]},
+        "dispatch_reason": {"enum": [null, "transport_timeout", "transport_error", "http_error", "refusal", "invalid_response", "deadline_exceeded", "budget_exhausted", "packet_too_large", "analysis_incomplete", "unclassified"]},
+        "attempt_ids": {"type": "array", "items": {"type": "string", "pattern": "^[a-f0-9]{64}$"}, "maxItems": 4, "uniqueItems": true},
+        "claim_digest": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+        "settlement": {"enum": ["disproven_verified", "needs_human", "same_as_open", "supported_blocker"]},
+        "reason": {"enum": ["ambiguous_dispatch", "budget_exhausted", "confirmed_defect", "deadline_exceeded", "disproven", "duplicate_ambiguity", "incomplete_evidence", "linked_open", "no_new_evidence", "optional_abstention", "optional_supported", "policy_judgment", "unprocessed", "unverified_claim_scope"]},
+        "settled_at_round": {"type": "integer", "minimum": 0, "maximum": 3},
+        "excerpts": {"type": "array", "items": {"$ref": "#/$defs/claimExcerpt"}, "maxItems": 19, "uniqueItems": true},
+        "proof": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/claimWitnessProof"}]},
+        "optional_by_policy": {"type": "boolean"},
+        "open_thread_id": {"type": ["string", "null"], "minLength": 1, "maxLength": 256}
+      }
+    },
+    "claimExcerpt": {
+      "type": "object", "additionalProperties": false,
+      "required": ["path", "head_sha", "start_line", "end_line", "symbol_id", "kind", "sha256"],
+      "properties": {
+        "path": {"type": "string", "minLength": 1},
+        "head_sha": {"type": "string", "pattern": "^[a-f0-9]{40}$"},
+        "start_line": {"type": "integer", "minimum": 1},
+        "end_line": {"type": "integer", "minimum": 1},
+        "symbol_id": {"type": ["string", "null"], "maxLength": 256},
+        "kind": {"enum": ["caller", "enclosing_scope", "related_diff_hunk", "symbol_definition", "test_file"]},
+        "sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"}
+      }
+    },
+    "claimWitnessProof": {
+      "type": "object", "additionalProperties": false,
+      "required": ["version", "head_sha", "claim_digest", "quantifier", "path_check", "scope_check", "witness_ids"],
+      "properties": {
+        "version": {"const": "literal-return-contradiction-v1"},
+        "head_sha": {"type": "string", "pattern": "^[a-f0-9]{40}$"},
+        "claim_digest": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+        "quantifier": {"const": "single_statement"},
+        "path_check": {"const": "contradiction_established"},
+        "scope_check": {"const": "complete"},
+        "witness_ids": {"type": "array", "items": {"type": "string", "pattern": "^[a-f0-9]{64}$"}, "minItems": 1, "maxItems": 1}
+      }
+    }
+  },
+  "properties": {
+    "decision_pass": {
+      "type": "object", "additionalProperties": false,
+      "required": ["schema_version", "policy_digest", "input_sha256", "inventory_sha256", "status", "provider", "model", "models", "candidates", "calls", "input_bytes", "output_bytes", "output_reserved", "elapsed_ms", "verification_called"],
+      "allOf": [
+        {"if": {"properties": {"schema_version": {"const": "1.0"}}},
+         "then": {"not": {"required": ["unprocessed_reasons"]}},
+         "else": {"required": ["unprocessed_reasons"]}},
+        {"if": {"properties": {"schema_version": {"const": "2.0"}}},
+         "then": {"required": ["head_sha", "primary_complete", "evidence_fetch_calls", "evidence_fetch_bytes"],
+                  "properties": {"candidates": {"items": {"$ref": "#/$defs/exceptionCandidate"}}}},
+         "else": {"properties": {"evidence_fetch_calls": false, "evidence_fetch_bytes": false}}},
+        {"if": {"properties": {"schema_version": {"const": "1.2"}}},
+         "then": {"required": ["head_sha", "primary_complete", "candidate_inventory_changed", "partial_reasons"]},
+         "else": {"properties": {"candidate_inventory_changed": false, "partial_reasons": false, "candidate_claims": false}}},
+        {"if": {"properties": {"schema_version": {"enum": ["1.0", "1.1"]}}},
+         "then": {"properties": {"head_sha": false, "primary_complete": false,
+              "unprocessed_reasons": {"minProperties": 1}}}}
+      ],
+      "properties": {
+        "schema_version": {"enum": ["1.0", "1.1", "1.2", "2.0"]},
+        "head_sha": {"type":"string","pattern":"^[0-9a-f]{40}$"},
+        "primary_complete": {"type":"boolean"},
+        "candidate_inventory_changed": {"type": "boolean"},
+        "candidate_claims": {"type": "array", "uniqueItems": true, "maxItems": 250, "items": {"type": "string", "pattern": "^[a-f0-9]{64}$"}},
+        "partial_reasons": {
+          "type": "array", "uniqueItems": true,
+          "items": {"enum": ["primary_analysis_not_proven", "candidate_inventory_changed", "unassessed_candidate", "verification_unavailable", "human_review_required", "verification_not_settled", "unclassified_partial"]}
+        },
+        "evidence_fetch_calls": {"type":"integer","minimum":0,"maximum":32},
+        "evidence_fetch_bytes": {"type":"integer","minimum":0,"maximum":262144},
+        "unprocessed_reasons": {
+          "type": "object",
+          "propertyNames": {"enum": ["transport_timeout", "transport_error", "http_error", "refusal", "invalid_response", "deadline_exceeded", "budget_exhausted", "packet_too_large", "analysis_incomplete", "unclassified"]},
+          "additionalProperties": {"type": "integer", "minimum": 1, "maximum": 250}
+        },
+        "policy_digest": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+        "input_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+        "inventory_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+        "status": {"enum": ["complete", "incomplete"]},
+        "provider": {"type": "string", "minLength": 1, "maxLength": 256},
+        "model": {"type": "string", "minLength": 1, "maxLength": 256},
+        "models": {"type": "array", "maxItems": 8, "items": {"type": "object"}},
+        "candidates": {"type": "array", "maxItems": 250, "items": {"type": "object"}},
+        "calls": {"type": "integer", "minimum": 0, "maximum": 8},
+        "input_bytes": {"type": "integer", "minimum": 0, "maximum": 262144},
+        "output_bytes": {"type": "integer", "minimum": 0},
+        "output_reserved": {"type": "integer", "minimum": 0, "maximum": 65536},
+        "elapsed_ms": {"type": "integer", "minimum": 0},
+        "verification_called": {"type": "boolean"}
+      }
+    },
+    "publication_selection": {"$ref": "https://reviewsensei.dev/schemas/v1/publication-selection.schema.json"},
+    "review_verdict": {"$ref": "https://reviewsensei.dev/schemas/v1/review-verdict.schema.json"},
+    "summary": {"type": "string", "minLength": 1},
+    "comments": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["path", "body"],
+        "properties": {
+          "path": {"type": "string", "minLength": 1},
+          "line": {"type": "integer", "minimum": 1},
+          "body": {"type": "string", "minLength": 1},
+          "side": {"type": "string", "enum": ["LEFT", "RIGHT", "FILE"]},
+          "severity": {"type": "string", "minLength": 1},
+          "fix_effort": {"type": "string", "minLength": 1},
+          "blocking": {"type": "boolean"},
+          "category": {"type": "string", "minLength": 1},
+          "symbol": {"type": "string", "minLength": 1},
+          "defect_kind": {"type": "string", "minLength": 1},
+          "evidence_id": {"type": "string", "minLength": 1}
+        },
+        "allOf": [
+          {
+            "if": {
+              "properties": {"side": {"const": "FILE"}},
+              "required": ["side"]
+            },
+            "then": {
+              "not": {"required": ["line"]}
+            },
+            "else": {
+              "required": ["line"]
+            }
+          }
+        ]
+      }
+    },
+    "provider": {"type": "string", "minLength": 1},
+    "persistence_status": {"const": "capacity-exceeded"},
+    "bounded_work_receipt": {
+      "type": "object", "additionalProperties": false,
+      "required": ["schema_version", "outcome", "execution_identity", "provider_calls", "scope_digest", "inventory_digest", "reviewed_digest"],
+      "properties": {
+        "schema_version": {"const": "1.0"}, "outcome": {"const": "bounded-stop"},
+        "execution_identity": {"type": "string", "pattern": "^[a-f0-9]{32}$"},
+        "provider_calls": {"type": "integer", "minimum": 1, "maximum": 64},
+        "scope_digest": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+        "inventory_digest": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+        "reviewed_digest": {"type": "string", "pattern": "^[a-f0-9]{64}$"}
+      }
+    },
+    "coverage_only_partial": {"type": "boolean"},
+    "work_policy_digest": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "continuation_scope_digest": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "review_status": {
+      "type": "string",
+      "enum": ["complete", "partial", "incomplete", "summary-only"]
+    },
+    "evidence_policy": {
+      "type": "string",
+      "enum": ["legacy", "confirmed"]
+    },
+    "coverage_mode": {
+      "type": "string",
+      "enum": ["full", "incremental", "fallback-full"]
+    },
+    "finding_lifecycles": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["fingerprint", "state"],
+        "properties": {
+          "fingerprint": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{64}$"
+          },
+          "state": {
+            "type": "string",
+            "enum": ["new", "still-present", "fixed", "outdated", "uncertain"]
+          }
+        }
+      }
+    },
+    "coverage": {
+      "$ref": "https://reviewsensei.dev/schemas/v1/coverage-manifest.schema.json"
+    },
+    "transaction": {
+      "$ref": "https://reviewsensei.dev/schemas/v1/review-transaction.schema.json"
+    },
+    "model": {
+      "anyOf": [
+        {"type": "string", "minLength": 1},
+        {"type": "null"}
+      ]
+    },
+    "learning_proposals": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["title", "rule", "scope"],
+        "properties": {
+          "title": {"type": "string", "minLength": 1},
+          "rule": {"type": "string", "minLength": 1},
+          "scope": {
+            "type": "array",
+            "minItems": 1,
+            "items": {"type": "string", "minLength": 1}
+          },
+          "rationale": {"type": "string", "minLength": 1},
+          "category": {"type": "string", "minLength": 1}
+        }
+      }
+    },
+    "source_context": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "enabled",
+        "complete",
+        "snapshot",
+        "languages",
+        "excerpt_count",
+        "outcomes"
+      ],
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "complete": {"type": "boolean"},
+        "snapshot": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["revision", "kind"],
+          "properties": {
+            "revision": {
+              "type": "string",
+              "pattern": "^[a-f0-9]{40}$"
+            },
+            "kind": {"type": "string", "const": "base"}
+          }
+        },
+        "languages": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 1,
+          "items": {"type": "string", "const": "python"}
+        },
+        "excerpt_count": {"type": "integer", "minimum": 0},
+        "outcomes": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["path", "status"],
+            "properties": {
+              "path": {"type": "string", "minLength": 1},
+              "status": {"type": "string", "minLength": 1}
+            }
+          }
+        },
+        "untrusted_head_sha": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{40}$"
+        }
+      }
+    }
+  },
+  "allOf": [{"if": {"required": ["persistence_status"]}, "then": {"properties": {"review_status": {"const": "partial"}}, "required": ["review_status"]}}]
+}
