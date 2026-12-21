@@ -213,6 +213,14 @@ def validate_source_subject(value: Any) -> dict[str, Any]:
         _refuse("candidate_v2_source_subject_invalid", "SourceSubject schema must be sensei.source-subject/2.0.")
     if value["dirty"] is not False:
         _refuse("candidate_v2_source_dirty", "SourceSubject dirty must be literally false.")
+    untracked_sha256 = _require_hex(
+        value["untracked_sha256"], _HEX64, "untracked_sha256", "candidate_v2_source_subject_invalid"
+    )
+    if untracked_sha256 != EMPTY_UNTRACKED_SHA256:
+        _refuse(
+            "candidate_v2_source_dirty",
+            "SourceSubject untracked_sha256 must match the empty untracked manifest digest.",
+        )
     repository_id = validate_repository_id(value["repository_id"])
     return {
         "schema": SOURCE_SUBJECT_SCHEMA,
@@ -225,9 +233,7 @@ def validate_source_subject(value: Any) -> dict[str, Any]:
         "tree": _require_hex(value["tree"], _HEX40, "tree", "candidate_v2_source_subject_invalid"),
         "diff_sha256": _require_hex(value["diff_sha256"], _HEX64, "diff_sha256", "candidate_v2_source_subject_invalid"),
         "dirty": False,
-        "untracked_sha256": _require_hex(
-            value["untracked_sha256"], _HEX64, "untracked_sha256", "candidate_v2_source_subject_invalid"
-        ),
+        "untracked_sha256": untracked_sha256,
     }
 
 

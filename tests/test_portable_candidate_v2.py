@@ -300,7 +300,7 @@ class PortableCandidateV2Tests(unittest.TestCase):
                 verify_portable_candidate_v2(dict(env, delivery_authorized=True))
             self.assertEqual(ctx.exception.code, "candidate_v2_invalid")
 
-            # Reject dirty SourceSubject construction.
+            # Reject dirty SourceSubject construction (dirty flag or non-empty untracked digest).
             with self.assertRaises(CodeSenseiError) as ctx:
                 build_source_subject(
                     repository_id="malsabbagh/code-sensei",
@@ -310,6 +310,19 @@ class PortableCandidateV2Tests(unittest.TestCase):
                     tree=src["tree"],
                     diff_sha256=src["diff_sha256"],
                     dirty=True,
+                )
+            self.assertEqual(ctx.exception.code, "candidate_v2_source_dirty")
+
+            with self.assertRaises(CodeSenseiError) as ctx:
+                build_source_subject(
+                    repository_id="malsabbagh/code-sensei",
+                    base_commit=base,
+                    merge_base_commit=base,
+                    commit=head,
+                    tree=src["tree"],
+                    diff_sha256=src["diff_sha256"],
+                    dirty=False,
+                    untracked_sha256=hashlib.sha256(b'["extra.txt"]').hexdigest(),
                 )
             self.assertEqual(ctx.exception.code, "candidate_v2_source_dirty")
 

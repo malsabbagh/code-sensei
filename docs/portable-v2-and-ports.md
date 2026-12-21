@@ -25,7 +25,7 @@ json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encod
 
 | Schema | Closed keys | Digest |
 | --- | --- | --- |
-| `sensei.source-subject/2.0` | `schema`, `repository_id`, `base_commit`, `merge_base_commit`, `commit`, `tree`, `diff_sha256`, `dirty` (`false`), `untracked_sha256` | `source_subject_sha256` |
+| `sensei.source-subject/2.0` | `schema`, `repository_id`, `base_commit`, `merge_base_commit`, `commit`, `tree`, `diff_sha256`, `dirty` (`false`), `untracked_sha256` (`sha256(b"[]")`) | `source_subject_sha256` |
 | `sensei.verification-contract/2.0` | `schema`, `policy_sha256`, `suite_id`, `oracle_sha256`, `fixture_sha256`, `required_roles` (sorted unique nonempty subset of `["code", "manager", "qa", "review"]`) | `verification_contract_sha256` |
 | `sensei.execution-binding/2.0` | `schema`, `component` (`"manager" \| "code" \| "qa" \| "review"`), `execution_id`, `workspace_digest`, `environment_sha256`, `tool_version`, `generation_profile` | `execution_binding_sha256` |
 | `sensei.candidate/2.0` | `schema`, `source_subject`, `source_subject_sha256`, `verification_contract`, `verification_contract_sha256`, `portable_identity_sha256`, `execution_binding`, `execution_binding_sha256`, `v1_projection_sha256` (`64-hex \| null`) | `portable_identity_sha256 = sha256(canonical_json({"source_subject_sha256": ..., "verification_contract_sha256": ...}))` |
