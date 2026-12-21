@@ -140,7 +140,8 @@ is described in [qualification](docs/qualification.md).
 ## Boundaries and status
 
 See [architecture](docs/architecture.md), [contracts](docs/contracts.md),
-[operations](docs/operations.md), [offline Claude protocol](docs/claude-protocol.md),
+[operations](docs/operations.md), [agent skills](docs/skills.md),
+[offline Claude protocol](docs/claude-protocol.md),
 [Antigravity fixture protocol](docs/antigravity-protocol.md)
 and [security guidance](SECURITY.md). These documents distinguish implemented
 fixture behavior from actual runtime capabilities. No stable API, arbitrary
