@@ -470,6 +470,7 @@ class LocalDockerBackend:
         staging_root = Path(tempfile.mkdtemp(prefix="cs-docker-stage-"))
         env_root: Path | None = None
         launch_attempted = False
+        cleanup_attempted = False
         cleanup_confirmed = False
         all_secrets = tuple(secrets) + tuple(auth_grant.env_bindings.values())
 
@@ -504,6 +505,7 @@ class LocalDockerBackend:
                 )
             except ProcessBoundaryError as exc:
                 if runner is None:
+                    cleanup_attempted = True
                     cleanup_confirmed = self._force_remove_container(docker_bin, container_name)
                 refuse(
                     exc.code or "execution_cessation_unknown",
@@ -513,16 +515,23 @@ class LocalDockerBackend:
                 )
 
             if runner is None and (proc_result.timed_out or proc_result.cancelled or not proc_result.termination_confirmed):
+                cleanup_attempted = True
                 cleanup_confirmed = self._force_remove_container(docker_bin, container_name)
             elif runner is None:
+                cleanup_attempted = True
                 cleanup_confirmed = self._confirm_container_absent(docker_bin, container_name)
             else:
+                cleanup_attempted = True
                 cleanup_confirmed = True
 
+            # Host docker CLI exit + container inspect absence do NOT prove
+            # in-container forked-descendant cessation unless a container-internal
+            # PR_SET_CHILD_SUBREAPER witness is threaded separately.
             lifecycle = build_lifecycle_outcome(
                 proc_result,
                 remote_provider_settlement="not_applicable",
                 platform_name="linux" if (docker_platform or "").startswith("linux") else None,
+                in_container_cessation_proven=False,
             )
             if not cleanup_confirmed:
                 lifecycle = LifecycleOutcome(
@@ -570,6 +579,7 @@ class LocalDockerBackend:
                     "host_home_mounted": False,
                     "controller_socket_mounted": False,
                     "silent_fallback_used": False,
+                    "in_container_cessation_proven": False,
                     "candidate_sha256": digest({
                         "invocation_id": invocation_id,
                         "image_digest": spec.image,
@@ -579,7 +589,7 @@ class LocalDockerBackend:
                 },
             )
         finally:
-            if launch_attempted and not cleanup_confirmed and runner is None:
+            if launch_attempted and not cleanup_attempted and runner is None:
                 cleanup_confirmed = self._force_remove_container(docker_bin, container_name)
             shutil.rmtree(staging_root, ignore_errors=True)
             if env_root is not None:

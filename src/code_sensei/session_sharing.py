@@ -248,8 +248,10 @@ class SharingLedger:
         timestamp: str,
         reason: str | None = None,
         retraction_note: str | None = None,
+        _refresh_first: bool = True,
     ) -> LedgerEntry:
-        self._refresh()
+        if _refresh_first:
+            self._refresh()
         entry_id = str(uuid.uuid4())
         body = {
             "entry_id": entry_id,
@@ -296,6 +298,7 @@ class SharingLedger:
             timestamp=at,
             reason=reason,
             retraction_note=RETRACTION_DISCLOSURE,
+            _refresh_first=False,
         )
 
     def is_revoked(self, grant_id: str) -> bool:
@@ -379,6 +382,12 @@ def export_selected(
         refuse(
             "execution_sharing_unauthorized",
             "Session sharing is disabled by default; an explicit policy opt-in and grant are required.",
+        )
+
+    if not ledger.durable:
+        refuse(
+            "execution_sharing_unauthorized",
+            "Session sharing export requires a durable file-backed SharingLedger(ledger_path=...) so revocations persist across instances and processes.",
         )
 
     if ledger.is_revoked(grant.grant_id):

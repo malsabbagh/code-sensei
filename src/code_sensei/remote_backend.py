@@ -305,7 +305,21 @@ class RemoteDockerBackend:
         cleanup_state = "cleanup_failed"
         transmitted: tuple[str, ...] = ()
         worker_still_alive = False
+        quarantine_state = {"defer_cleanup": False, "thread_exited": False}
         deadline = time.monotonic() + spec.timeout_seconds
+
+        def _cleanup_job_dir() -> str:
+            try:
+                if job_root.exists():
+                    shutil.rmtree(job_root)
+                ok = (not job_root.exists() and not session_dir.exists())
+                return "cleaned" if ok else "cleanup_failed"
+            except OSError:
+                return "cleanup_failed"
+            finally:
+                with self._lock:
+                    self._job_roots.pop(spec.job_id, None)
+                    self._job_sessions.pop(spec.job_id, None)
 
         try:
             transmitted = self._stage_manifest(source_root, spec.inputs, workspace_dir)
@@ -333,7 +347,12 @@ class RemoteDockerBackend:
                     except BaseException as exc:  # noqa: BLE001
                         outcome_box["exc"] = exc
                     finally:
+                        with self._lock:
+                            quarantine_state["thread_exited"] = True
+                            should_clean = quarantine_state["defer_cleanup"]
                         done.set()
+                        if should_clean:
+                            _cleanup_job_dir()
 
                 worker_thread = threading.Thread(target=_target, name=f"cs-remote-{spec.job_id}", daemon=True)
                 worker_thread.start()
@@ -371,15 +390,18 @@ class RemoteDockerBackend:
                     status = "completed"
                     settlement = "settled"
         finally:
-            try:
-                if job_root.exists():
-                    shutil.rmtree(job_root)
-                cleanup_state = "cleaned" if (not job_root.exists() and not session_dir.exists()) else "cleanup_failed"
-            except OSError:
-                cleanup_state = "cleanup_failed"
-            with self._lock:
-                self._job_roots.pop(spec.job_id, None)
-                self._job_sessions.pop(spec.job_id, None)
+            if worker_still_alive:
+                # Never delete a workspace while a daemon worker thread may still
+                # read/write it; quarantine until _target finishes and cleans up.
+                with self._lock:
+                    if quarantine_state["thread_exited"]:
+                        clean_now = True
+                    else:
+                        quarantine_state["defer_cleanup"] = True
+                        clean_now = False
+                cleanup_state = _cleanup_job_dir() if clean_now else "quarantined_worker_alive"
+            else:
+                cleanup_state = _cleanup_job_dir()
 
         truncated = len(raw_output) > spec.max_output_bytes
         bounded = raw_output[:spec.max_output_bytes]

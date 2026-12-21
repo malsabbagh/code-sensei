@@ -63,7 +63,14 @@ def _grant(data: bytes, *, mode: str = "sanitized-handoff", kind: str = "sanitiz
 
 
 class SessionSharingTests(unittest.TestCase):
-    def test_default_off_refuses_without_export_or_ledger_mutation(self):
+    def _durable_ledger(self):
+        import tempfile
+        from pathlib import Path
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        return SharingLedger(ledger_path=Path(tmp.name) / "ledger.json")
+
+    def test_default_off_and_non_durable_ledger_refuse_without_export(self):
         data = b"sanitized summary"
         grant = _grant(data)
         ownership = SessionOwnershipRegistry()
@@ -71,6 +78,24 @@ class SessionSharingTests(unittest.TestCase):
         with self.assertRaises(CodeSenseiError) as ctx:
             export_selected(
                 policy=SharingPolicy(),  # enabled=False by default
+                grant=grant,
+                payloads={"art-1": data},
+                target_cli_name="claude-code",
+                target_cli_version="2.0.0",
+                requested_destination="dest-alpha",
+                requested_owner="owner-alice",
+                worker_id="worker-1",
+                ownership=ownership,
+                ledger=ledger,
+                now_utc=_NOW,
+            )
+        self.assertEqual(ctx.exception.code, "execution_sharing_unauthorized")
+        self.assertEqual(len(ledger.entries()), 0)
+
+        # Enabled policy with non-durable in-memory ledger must also refuse!
+        with self.assertRaises(CodeSenseiError) as ctx:
+            export_selected(
+                policy=SharingPolicy(enabled=True, approved_destinations=frozenset({"dest-alpha"})),
                 grant=grant,
                 payloads={"art-1": data},
                 target_cli_name="claude-code",
@@ -97,7 +122,7 @@ class SessionSharingTests(unittest.TestCase):
         grant = _grant(data, mode="sanitized-handoff", kind="sanitized_context")
         policy = SharingPolicy(enabled=True, approved_destinations=frozenset({"dest-alpha"}))
         ownership = SessionOwnershipRegistry()
-        ledger = SharingLedger()
+        ledger = self._durable_ledger()
 
         exported = export_selected(
             policy=policy,
@@ -113,6 +138,8 @@ class SessionSharingTests(unittest.TestCase):
             now_utc=_NOW,
         )
         self.assertTrue(exported["consumer_starts_fresh_session"])
+        self.assertTrue(exported["ledger_durable"])
+        self.assertFalse(exported["content_sensitive"])
         self.assertFalse(exported["credential_sharing"])
         self.assertFalse(exported["tool_approval"])
         self.assertFalse(exported["publication_authority"])
@@ -141,7 +168,7 @@ class SessionSharingTests(unittest.TestCase):
                 requested_owner="owner-alice",
                 worker_id="worker-1",
                 ownership=SessionOwnershipRegistry(),
-                ledger=SharingLedger(),
+                ledger=self._durable_ledger(),
                 now_utc=_NOW,
             )
         self.assertEqual(ctx.exception.code, "execution_native_continuation_unsupported")
@@ -151,9 +178,9 @@ class SessionSharingTests(unittest.TestCase):
         grant = _grant(data, mode="native-continuation", kind="native_session")
         policy = SharingPolicy(enabled=True, approved_destinations=frozenset({"dest-alpha"}))
         ownership = SessionOwnershipRegistry()
-        ledger = SharingLedger()
+        ledger = self._durable_ledger()
 
-        export_selected(
+        exported = export_selected(
             policy=policy,
             grant=grant,
             payloads={"art-1": data},
@@ -166,6 +193,7 @@ class SessionSharingTests(unittest.TestCase):
             ledger=ledger,
             now_utc=_NOW,
         )
+        self.assertTrue(exported["content_sensitive"])
         with self.assertRaises(CodeSenseiError) as ctx:
             export_selected(
                 policy=policy,
@@ -186,7 +214,7 @@ class SessionSharingTests(unittest.TestCase):
         data = b"artifact body"
         policy = SharingPolicy(enabled=True, approved_destinations=frozenset({"dest-alpha"}))
         ownership = SessionOwnershipRegistry()
-        ledger = SharingLedger()
+        ledger = self._durable_ledger()
 
         # Expired grant
         expired = _grant(data, expires_at=_PAST)

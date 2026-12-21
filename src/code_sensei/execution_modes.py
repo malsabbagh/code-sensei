@@ -194,6 +194,7 @@ def build_lifecycle_outcome(
     remote_provider_settlement: SettlementState = "not_applicable",
     fork_observed: bool | None = None,
     platform_name: str | None = None,
+    in_container_cessation_proven: bool | None = None,
 ) -> LifecycleOutcome:
     """Project a ProcessResult into explicit, honest lifecycle guarantees."""
     plat = sys.platform if platform_name is None else platform_name
@@ -201,9 +202,14 @@ def build_lifecycle_outcome(
     pg_state: CessationState = "confirmed" if result.group_termination_confirmed else "unconfirmed"
     observed_fork = bool(result.unaccounted_descendants) if fork_observed is None else bool(fork_observed)
 
-    if result.lifetime_backend == "linux-child-subreaper":
+    if in_container_cessation_proven is False:
+        # Host docker CLI exit + container removal does not witness whether an
+        # in-container process forked before removal completed.
+        desc_state: CessationState = "unknown"
+        reason: str | None = "container_descendant_cessation_unproven"
+    elif result.lifetime_backend == "linux-child-subreaper":
         if result.termination_confirmed and not result.unaccounted_descendants and result.protocol_error is None:
-            desc_state: CessationState = "confirmed"
+            desc_state = "confirmed"
             reason = None
         elif result.unaccounted_descendants:
             desc_state = "unconfirmed"

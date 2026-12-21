@@ -261,7 +261,7 @@ class RemoteBackendTests(unittest.TestCase):
             self.assertTrue(res_c.lifecycle.cancelled)
             self.assertEqual(res_c.lifecycle.remote_provider_settlement, "unsettled")
             self.assertTrue(res_c.lifecycle.lease_held)
-            self.assertEqual(res_c.cleanup_state, "cleaned")
+            self.assertEqual(res_c.cleanup_state, "quarantined_worker_alive")
 
             # Mid-run timeout bounds a blocking worker promptly.
             release_ev2 = threading.Event()
@@ -286,7 +286,7 @@ class RemoteBackendTests(unittest.TestCase):
             self.assertTrue(res_to.lifecycle.timed_out)
             self.assertEqual(res_to.lifecycle.remote_provider_settlement, "unsettled")
             self.assertTrue(res_to.lifecycle.lease_held)
-            self.assertEqual(res_to.cleanup_state, "cleaned")
+            self.assertEqual(res_to.cleanup_state, "quarantined_worker_alive")
 
 
 if __name__ == "__main__":
