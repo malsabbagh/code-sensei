@@ -207,7 +207,7 @@ def build_lifecycle_outcome(
         # in-container process forked before removal completed.
         desc_state: CessationState = "unknown"
         reason: str | None = "container_descendant_cessation_unproven"
-    elif result.lifetime_backend == "linux-child-subreaper":
+    elif plat == "linux" and result.lifetime_backend == "linux-child-subreaper":
         if result.termination_confirmed and not result.unaccounted_descendants and result.protocol_error is None:
             desc_state = "confirmed"
             reason = None
@@ -527,6 +527,10 @@ def run_direct_local(
     if not argv or not Path(argv[0]).is_absolute():
         refuse("execution_backend_invalid", "Direct local execution requires an absolute executable path.")
     screen_sensitive(list(argv))
+    for secret in secrets:
+        secret_text = secret.decode("utf-8", "ignore") if isinstance(secret, bytes) else secret
+        if secret_text and any(secret_text in str(arg) for arg in argv):
+            refuse("execution_secret_detected", "Known secret literal must not appear in process argv.")
 
     invocation_id = str(uuid.uuid4())
     if workspace_lease is not None:

@@ -18,6 +18,7 @@ resumed implicitly. When explicitly enabled:
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 import hashlib
@@ -25,8 +26,13 @@ import json
 import os
 from pathlib import Path
 import re
-from typing import Any, Literal, Mapping, Sequence
+from typing import Any, Iterator, Literal, Mapping, Sequence
 import uuid
+
+try:
+    import fcntl as _fcntl
+except ImportError:  # pragma: no cover - Windows fallback
+    _fcntl = None
 
 from .execution_modes import base_disclosure, redact_secrets, refuse
 from .paths import safe_relative
@@ -236,6 +242,23 @@ class SharingLedger:
         if self._ledger_path is not None and self._ledger_path.exists():
             self._load()
 
+    @contextmanager
+    def _locked(self) -> Iterator[None]:
+        if self._ledger_path is None or _fcntl is None:
+            yield
+            return
+        self._ledger_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        lock_path = self._ledger_path.with_suffix(self._ledger_path.suffix + ".lock")
+        fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            _fcntl.flock(fd, _fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                _fcntl.flock(fd, _fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
     def record(
         self,
         *,
@@ -250,56 +273,81 @@ class SharingLedger:
         retraction_note: str | None = None,
         _refresh_first: bool = True,
     ) -> LedgerEntry:
-        if _refresh_first:
-            self._refresh()
-        entry_id = str(uuid.uuid4())
-        body = {
-            "entry_id": entry_id,
-            "event": event,
-            "grant_id": grant_id,
-            "source_session_id": source_session_id,
-            "destination": destination,
-            "owner": owner,
-            "content_digests": list(content_digests),
-            "timestamp": timestamp,
-            "reason": reason,
-            "retraction_note": retraction_note,
-        }
-        entry = LedgerEntry(
-            entry_id=entry_id,
-            event=event,
-            grant_id=grant_id,
-            source_session_id=source_session_id,
-            destination=destination,
-            owner=owner,
-            content_digests=tuple(content_digests),
-            timestamp=timestamp,
-            reason=reason,
-            retraction_note=retraction_note,
-            entry_digest=digest(body),
-        )
-        self._entries.append(entry)
-        self._persist()
-        return entry
+        with self._locked():
+            if _refresh_first:
+                self._refresh()
+            entry_id = str(uuid.uuid4())
+            body = {
+                "entry_id": entry_id,
+                "event": event,
+                "grant_id": grant_id,
+                "source_session_id": source_session_id,
+                "destination": destination,
+                "owner": owner,
+                "content_digests": list(content_digests),
+                "timestamp": timestamp,
+                "reason": reason,
+                "retraction_note": retraction_note,
+            }
+            entry = LedgerEntry(
+                entry_id=entry_id,
+                event=event,
+                grant_id=grant_id,
+                source_session_id=source_session_id,
+                destination=destination,
+                owner=owner,
+                content_digests=tuple(content_digests),
+                timestamp=timestamp,
+                reason=reason,
+                retraction_note=retraction_note,
+                entry_digest=digest(body),
+            )
+            self._entries.append(entry)
+            self._persist()
+            return entry
 
     def revoke(self, grant: SessionShareGrant, *, revoked_by: str, reason: str, at: str) -> LedgerEntry:
+        if not self.durable:
+            refuse(
+                "execution_sharing_unauthorized",
+                "Revocation requires a durable SharingLedger(ledger_path=...) so revocations persist across instances and processes.",
+            )
         _parse_utc(at, "revoked_at")
         if not revoked_by.strip() or not reason.strip():
             refuse("execution_sharing_unauthorized", "Revocation requires revoked_by and reason.")
-        self._refresh()
-        self._revoked[grant.grant_id] = {"revoked_by": revoked_by, "reason": reason, "at": at}
-        return self.record(
-            event="revoked",
-            grant_id=grant.grant_id,
-            source_session_id=grant.source_identity.session_id,
-            destination=grant.destination,
-            owner=grant.owner,
-            content_digests=[item.sha256 for item in grant.selected_content],
-            timestamp=at,
-            reason=reason,
-            retraction_note=RETRACTION_DISCLOSURE,
-            _refresh_first=False,
-        )
+        with self._locked():
+            self._refresh()
+            self._revoked[grant.grant_id] = {"revoked_by": revoked_by, "reason": reason, "at": at}
+            entry_id = str(uuid.uuid4())
+            content_digests = tuple(item.sha256 for item in grant.selected_content)
+            body = {
+                "entry_id": entry_id,
+                "event": "revoked",
+                "grant_id": grant.grant_id,
+                "source_session_id": grant.source_identity.session_id,
+                "destination": grant.destination,
+                "owner": grant.owner,
+                "content_digests": list(content_digests),
+                "timestamp": at,
+                "reason": reason,
+                "retraction_note": RETRACTION_DISCLOSURE,
+            }
+            entry = LedgerEntry(
+                entry_id=entry_id,
+                event="revoked",
+                grant_id=grant.grant_id,
+                source_session_id=grant.source_identity.session_id,
+                destination=grant.destination,
+                owner=grant.owner,
+                content_digests=content_digests,
+                timestamp=at,
+                reason=reason,
+                retraction_note=RETRACTION_DISCLOSURE,
+                entry_digest=digest(body),
+            )
+            self._entries.append(entry)
+            self._persist()
+            return entry
 
     def is_revoked(self, grant_id: str) -> bool:
         self._refresh()
@@ -506,6 +554,7 @@ def export_selected(
         "retention_policy": grant.retention_policy,
         "expires_at": grant.expires_at,
         "consumer_starts_fresh_session": grant.mode == "sanitized-handoff",
+        "ownership_release_required": grant.mode == "native-continuation",
         "content_sensitive": grant.mode == "native-continuation",
         "ledger_durable": ledger.durable,
         "credential_sharing": False,

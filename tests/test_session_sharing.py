@@ -269,7 +269,13 @@ class SessionSharingTests(unittest.TestCase):
             self.assertEqual(ctx.exception.code, "execution_sharing_unauthorized")
             self.assertNotIn("artifact body", ledger_file.read_text(encoding="utf-8"))
 
-        # Revocation also blocks subsequent access on an in-memory ledger
+        # Non-durable in-memory revoke() refuses rather than silently losing revocation.
+        in_mem = SharingLedger()
+        with self.assertRaises(CodeSenseiError) as ctx:
+            in_mem.revoke(grant, revoked_by="owner-alice", reason="rotated", at="2026-12-21T07:50:00Z")
+        self.assertEqual(ctx.exception.code, "execution_sharing_unauthorized")
+
+        # Durable revocation also blocks subsequent access on the same durable ledger.
         rev = ledger.revoke(grant, revoked_by="owner-alice", reason="rotated", at="2026-12-21T07:50:00Z")
         self.assertEqual(rev.retraction_note, RETRACTION_DISCLOSURE)
         with self.assertRaises(CodeSenseiError) as ctx:

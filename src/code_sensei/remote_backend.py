@@ -21,6 +21,7 @@ from datetime import datetime, timezone
 import hashlib
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 import tempfile
@@ -39,6 +40,10 @@ from .execution_modes import (
 )
 from .paths import contained_path
 from .validation import digest, screen_sensitive
+
+
+_SAFE_JOB_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
+_SAFE_ENV_NAME_RE = re.compile(r"^[A-Z_][A-Z0-9_]{0,63}$")
 
 
 def _parse_utc(value: str, field_name: str) -> datetime:
@@ -122,9 +127,12 @@ class RemoteJobSpec:
     def __post_init__(self) -> None:
         if self.backend != "remote-docker":
             refuse("execution_backend_invalid", "RemoteJobSpec requires backend='remote-docker'.")
-        if not isinstance(self.job_id, str) or not self.job_id.strip():
-            refuse("execution_backend_invalid", "Remote job requires a non-empty job_id.")
+        if not isinstance(self.job_id, str) or not _SAFE_JOB_ID_RE.fullmatch(self.job_id):
+            refuse("execution_backend_invalid", "Remote job_id must match ^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$ (path separators forbidden).")
         validate_image_digest(self.image)
+        for key, value in self.secret_env.items():
+            if not isinstance(key, str) or not _SAFE_ENV_NAME_RE.fullmatch(key) or not isinstance(value, str):
+                refuse("execution_secret_detected", "Remote secret_env requires valid env var names and string values.")
         if type(self.max_output_bytes) is not int or not 1 <= self.max_output_bytes <= 16 * 1024 * 1024:
             refuse("execution_backend_invalid", "max_output_bytes must be a positive bounded integer.")
         if not isinstance(self.timeout_seconds, (int, float)) or isinstance(self.timeout_seconds, bool) or not 0 < self.timeout_seconds <= 1440:
@@ -283,6 +291,8 @@ class RemoteDockerBackend:
         )
 
         job_root = self._harness_root / f"job-{spec.job_id}-{uuid.uuid4().hex[:8]}"
+        if not job_root.resolve(strict=False).is_relative_to(self._harness_root.resolve(strict=False)):
+            refuse("execution_isolation_unavailable", "Remote job root escaped harness root.")
         workspace_dir = job_root / "workspace"
         session_dir = job_root / "session"
         job_root.mkdir(mode=0o700, parents=True, exist_ok=False)
@@ -412,7 +422,7 @@ class RemoteDockerBackend:
             direct_child_exit="exited_zero" if status == "completed" else ("not_started" if status == "cancelled" and not transmitted else "unknown"),
             direct_child_exit_code=0 if status == "completed" else None,
             process_group_cessation="confirmed" if (cleanup_state == "cleaned" and not worker_still_alive) else "unconfirmed",
-            descendant_cessation="confirmed" if (cleanup_state == "cleaned" and not lease_held) else "unknown",
+            descendant_cessation="unknown",
             remote_provider_settlement=settlement,  # type: ignore[arg-type]
             lifetime_backend="remote-docker-harness",
             fork_observed=False,

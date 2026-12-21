@@ -75,12 +75,26 @@ class ExecutionModeTests(unittest.TestCase):
         secret = "synthetic-local-secret-value-9988"
         with tempfile.TemporaryDirectory() as tmpdir:
             lease = WorkspaceLease(lease_id="lease-1", workspace_path=tmpdir)
+            # Known secret literals in argv must refuse pre-launch.
+            with self.assertRaises(CodeSenseiError) as ctx:
+                run_direct_local(
+                    [sys.executable, "-c", f"print('{secret}')"],
+                    cwd=tmpdir,
+                    cli_name="synthetic-cli",
+                    cli_version="1.0.0",
+                    secrets=[secret],
+                    workspace_lease=lease,
+                )
+            self.assertEqual(ctx.exception.code, "execution_secret_detected")
+
+            # Passing via stdin succeeds and output is redacted.
             result = run_direct_local(
-                [sys.executable, "-c", f"print('hello {secret}')"],
+                [sys.executable, "-c", "import sys; print('hello ' + sys.stdin.read())"],
                 cwd=tmpdir,
                 cli_name="synthetic-cli",
                 cli_version="1.0.0",
                 min_cli_version="1.0.0",
+                stdin=secret.encode("utf-8"),
                 secrets=[secret],
                 workspace_lease=lease,
             )

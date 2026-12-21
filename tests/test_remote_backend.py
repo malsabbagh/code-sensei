@@ -124,6 +124,17 @@ class RemoteBackendTests(unittest.TestCase):
             self.assertIn("not proof of privacy", res.operator_visibility_disclosure)
 
     def test_unapproved_host_and_bad_auth_refuse_pre_dispatch(self):
+        with self.assertRaises(CodeSenseiError) as ctx:
+            RemoteJobSpec(
+                job_id="../../escape",
+                host_id="host-approved-1",
+                image=_PINNED_DIGEST,
+                cli_name="codex",
+                cli_version="1.0.0",
+                inputs=(),
+            )
+        self.assertEqual(ctx.exception.code, "execution_backend_invalid")
+
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
             (root / "ok.txt").write_bytes(b"ok")

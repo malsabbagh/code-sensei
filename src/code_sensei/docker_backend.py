@@ -512,6 +512,11 @@ class LocalDockerBackend:
                     "Docker client invocation failed at the process boundary; container cleanup attempted.",
                     exit_code=5 if (not cleanup_confirmed or exc.effect_outcome == "uncertain") else 3,
                     effect_outcome="uncertain" if (not cleanup_confirmed or exc.effect_outcome == "uncertain") else exc.effect_outcome,
+                    recovery=[{
+                        "action": "verify_container_absent",
+                        "container_name": container_name,
+                        "cleanup_confirmed": cleanup_confirmed,
+                    }],
                 )
 
             if runner is None and (proc_result.timed_out or proc_result.cancelled or not proc_result.termination_confirmed):
@@ -597,6 +602,8 @@ class LocalDockerBackend:
 
     @staticmethod
     def _force_remove_container(docker_bin: str, container_name: str) -> bool:
+        if not isinstance(container_name, str) or not _SAFE_NAME_RE.fullmatch(container_name):
+            return False
         try:
             subprocess.run([docker_bin, "rm", "-f", container_name], capture_output=True, timeout=10, check=False)
         except (OSError, subprocess.SubprocessError):
@@ -606,6 +613,8 @@ class LocalDockerBackend:
     @staticmethod
     def _confirm_container_absent(docker_bin: str, container_name: str) -> bool:
         """Use exact ``docker inspect`` rather than substring ``docker ps --filter``."""
+        if not isinstance(container_name, str) or not _SAFE_NAME_RE.fullmatch(container_name):
+            return False
         try:
             proc = subprocess.run(
                 [docker_bin, "inspect", "--type", "container", container_name],
