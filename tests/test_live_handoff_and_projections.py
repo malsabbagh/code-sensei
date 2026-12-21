@@ -46,6 +46,7 @@ from code_sensei.integrations.review_envelope_import import (
     verify_review_artifact_and_capability,
 )
 from code_sensei.integrations.review_install import PAYLOAD_SHA256, RELEASE, WHEEL_SHA256
+from code_sensei.integrations.reviewsensei import validate_review_documents
 from code_sensei.manager_handoff import live_handoff, reader_policy, validate_live_profile
 from code_sensei.protocol_projections import (
     CHECKPOINT_SCHEMA,
@@ -435,6 +436,119 @@ class ReviewEnvelopeImportTests(unittest.TestCase):
             with self.subTest(bad_inv=label), self.assertRaises(CodeSenseiError) as err:
                 validate_canonical_diff_inventory(diff, bad_inv)
             self.assertEqual(err.exception.code, expected_code)
+
+    def test_ollama_provider_aliases_accept_native_ollama_result_and_reject_mismatches(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp).resolve()
+            env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+            env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", GIT_ATTR_NOSYSTEM="1")
+            _git_run(repo, env, "init", "-b", "main", "--object-format=sha1")
+            (repo / "arithmetic.py").write_text(BEFORE)
+            _git_run(repo, env, "add", "arithmetic.py")
+            _git_run(repo, env, "commit", "-m", "baseline")
+            (repo / "arithmetic.py").write_text(AFTER)
+            _git_run(repo, env, "add", "arithmetic.py")
+            _git_run(repo, env, "commit", "-m", "fix")
+            diff = _git_run(repo, env, "diff", "--binary", "--no-renames", "--no-ext-diff", "--no-textconv", "HEAD^", "HEAD", raw=True)
+            base_sha = _git_run(repo, env, "rev-parse", "HEAD^")
+            head_sha = _git_run(repo, env, "rev-parse", "HEAD")
+
+        inventory = {
+            "schema_version": "1.0",
+            "diff_sha256": _sha(diff),
+            "paths": ["arithmetic.py"],
+            "hunks": [{"index": 1, "path": "arithmetic.py"}],
+        }
+        schemas, _ = load_review_envelope_schemas()
+        native_schemas = {
+            name: schemas[name]
+            for name in (
+                "diff-inventory",
+                "review-result",
+                "run-outcome",
+                "review-transaction",
+                "review-verdict",
+                "publication-selection",
+                "coverage-manifest",
+            )
+        }
+        subject = {
+            "base_commit": base_sha,
+            "candidate_commit": head_sha,
+            "diff_sha256": _sha(diff),
+        }
+
+        def _bundle_with_result_provider(route_provider: str, result_provider: object):
+            bundle = _make_envelope_bundle(
+                base_sha=base_sha,
+                head_sha=head_sha,
+                raw_diff=diff,
+                inventory=inventory,
+                provider=route_provider,
+                model="deepseek-r1:latest",
+            )
+            result_doc = loads(bundle["result_bytes"])
+            result_doc["provider"] = result_provider
+            result_bytes = canonical_bytes(result_doc)
+            bundle["result_bytes"] = result_bytes
+            bundle["result_envelope"]["result_sha256"] = _sha(result_bytes)
+            return bundle, result_doc, loads(bundle["outcome_bytes"])
+
+        # Both local-ollama and cloud-ollama routes accept native "ollama" (and exact route spelling).
+        for route_provider in ("local-ollama", "cloud-ollama"):
+            for result_provider in ("ollama", route_provider):
+                with self.subTest(route=route_provider, result=result_provider):
+                    bundle, result_doc, outcome_doc = _bundle_with_result_provider(route_provider, result_provider)
+                    imported = import_review_envelope(**bundle)
+                    self.assertTrue(imported["accepted"])
+                    self.assertEqual(imported["qualified_route"]["provider"], route_provider)
+                    validate_review_documents(
+                        result_doc,
+                        outcome_doc,
+                        schemas=native_schemas,
+                        diff=diff,
+                        inventory=inventory,
+                        subject=subject,
+                        exit_code=0,
+                        qualification="production",
+                        expected_provider=route_provider,
+                    )
+
+        # Mismatched providers (and non-Ollama routes emitting "ollama", plus None) stay rejected.
+        rejected = [
+            ("local-ollama", "openai-compatible"),
+            ("local-ollama", "fixture"),
+            ("local-ollama", "openrouter"),
+            ("local-ollama", "cloud-ollama"),
+            ("local-ollama", None),
+            ("cloud-ollama", "openai-compatible"),
+            ("cloud-ollama", "fixture"),
+            ("cloud-ollama", "openrouter"),
+            ("cloud-ollama", "local-ollama"),
+            ("openrouter", "ollama"),
+            ("openrouter", None),
+            ("openai-compatible", "ollama"),
+        ]
+        for route_provider, result_provider in rejected:
+            with self.subTest(rejected_route=route_provider, rejected_result=result_provider):
+                bundle, result_doc, outcome_doc = _bundle_with_result_provider(route_provider, result_provider)
+                with self.assertRaises(CodeSenseiError) as err:
+                    import_review_envelope(**bundle)
+                self.assertEqual(err.exception.code, "review_provider_mismatch")
+                if result_provider is not None:
+                    with self.assertRaises(CodeSenseiError) as err2:
+                        validate_review_documents(
+                            result_doc,
+                            outcome_doc,
+                            schemas=native_schemas,
+                            diff=diff,
+                            inventory=inventory,
+                            subject=subject,
+                            exit_code=0,
+                            qualification="production",
+                            expected_provider=route_provider,
+                        )
+                    self.assertEqual(err2.exception.code, "review_provider_mismatch")
 
 
 class ProtocolProjectionTests(unittest.TestCase):

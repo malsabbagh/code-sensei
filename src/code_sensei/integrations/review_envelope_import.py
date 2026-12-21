@@ -21,7 +21,12 @@ from ..errors import CodeSenseiError
 from ..paths import safe_relative
 from ..validation import canonical_bytes, digest, loads
 from .review_install import PAYLOAD_SHA256, RELEASE, WHEEL_SHA256
-from .reviewsensei import PROVIDERS as REVIEW_PROVIDERS, _covers_physical_diff, validate_review_documents
+from .reviewsensei import (
+    PROVIDERS as REVIEW_PROVIDERS,
+    _covers_physical_diff,
+    _result_provider_matches,
+    validate_review_documents,
+)
 
 REQUEST_ENVELOPE_SCHEMA = "sensei.review.request/1.0"
 RESULT_ENVELOPE_SCHEMA = "sensei.review/1.0"
@@ -295,7 +300,7 @@ def import_review_envelope(
         or outcome_doc.get("head_sha") != candidate["head_sha"]
     ):
         _refuse("review_subject_mismatch", "Native outcome commit subject differs from the candidate.")
-    if result_doc.get("provider") != route["provider"] or result_doc.get("model") != route["model"]:
+    if not _result_provider_matches(result_doc.get("provider"), route["provider"]) or result_doc.get("model") != route["model"]:
         _refuse("review_provider_mismatch", "Native result provider or model differs from the request route.")
     if result_doc.get("review_status") != "complete" or result_doc.get("coverage_only_partial", False):
         _refuse("review_not_complete", "Native review status is not complete.")
