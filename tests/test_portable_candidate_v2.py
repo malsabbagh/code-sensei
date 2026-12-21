@@ -353,6 +353,39 @@ class PortableCandidateV2Tests(unittest.TestCase):
                 verify_portable_candidate_v2(env, repository=ws)
             self.assertEqual(ctx.exception.code, "candidate_v2_source_mismatch")
 
+    def test_rejects_self_consistent_envelope_with_mismatched_diff_sha256(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            ws = root / "workspace"
+            base, head = _init_repo(ws)
+            src = project_source_subject_from_git(
+                repository=ws,
+                repository_id="malsabbagh/code-sensei",
+                base_commit=base,
+                commit=head,
+            )
+            bad_src = dict(src, diff_sha256="9" * 64)
+            vc = _sample_verification_contract()
+            eb = build_execution_binding(
+                component="code",
+                execution_id="exec-bad-diff",
+                workspace_digest=workspace_path_digest(ws),
+                environment_sha256="a" * 64,
+                tool_version="0.1.0a1",
+                generation_profile="codex-local/1",
+            )
+            env = build_portable_candidate_v2(
+                source_subject=bad_src,
+                verification_contract=vc,
+                execution_binding=eb,
+            )
+            # Self-consistent envelope passes offline digest checks...
+            verify_portable_candidate_v2(env)
+            # ...but fails closed when checked against the live Git diff.
+            with self.assertRaises(CodeSenseiError) as ctx:
+                verify_portable_candidate_v2(env, repository=ws)
+            self.assertEqual(ctx.exception.code, "candidate_v2_source_mismatch")
+
     def test_rejects_local_filesystem_paths_in_repository_id(self):
         for bad in (
             "",

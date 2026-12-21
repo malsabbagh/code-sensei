@@ -213,6 +213,79 @@ class SenseiPortsEvaluationTests(unittest.TestCase):
         for forbidden in ("run", "launch", "retry", "acquire_lease", "discover_credentials", "accept"):
             self.assertFalse(hasattr(adapter, forbidden), forbidden)
 
+    def test_build_invocation_requires_explicit_prompt_bytes(self):
+        fixture = _consumer_fixture("codex")
+        adapter = ConfiguredLocalProviderAdapter("codex")
+        cfg = adapter.validate_configuration(fixture.configuration)
+        with self.assertRaises(CodeSenseiError) as ctx:
+            adapter.build_invocation(cfg, fixture.binding)
+        self.assertEqual(ctx.exception.code, "port_eval_prepared_invalid")
+        self.assertEqual(ctx.exception.effect_outcome, "not_sent")
+
+    def test_classify_outcome_holds_on_protocol_errors_even_with_structured_result(self):
+        from code_sensei.sensei_ports import PassiveLocalExecutionBackend
+
+        fixture = _consumer_fixture("codex")
+        adapter = ConfiguredLocalProviderAdapter("codex")
+        cfg = adapter.validate_configuration(fixture.configuration)
+        backend = PassiveLocalExecutionBackend("codex", adapter, cfg)
+        classified = backend.classify_outcome(
+            exit_code=0,
+            observation={
+                "terminal_status": "completed",
+                "structured_result": {"bundle_digest": "c" * 64, "changes": {}},
+                "protocol_errors": ["runtime_protocol_invalid"],
+            },
+        )
+        self.assertEqual(classified["classification"], "held_incomplete")
+        self.assertEqual(classified["effect_outcome"], "uncertain")
+        self.assertEqual(classified["recovery"], "hold_and_reconcile")
+        self.assertIs(classified["automatic_retry_allowed"], False)
+
+    def test_provider_adapter_eligible_only_when_all_four_dimensions_match(self):
+        codex = _consumer_fixture("codex")
+        other = PortConsumerFixture(
+            provider_id="codex-copy",
+            configuration=codex.configuration,
+            binding=codex.binding,
+            supported_stream=codex.supported_stream,
+            interrupted_stream=codex.interrupted_stream,
+        )
+        # Re-point provider_id cleanly using a valid codex configuration/binding pair
+        # by evaluating the real codex adapter under two distinct consumer IDs via patch.
+        from unittest.mock import patch
+        from code_sensei import sensei_ports
+
+        real_eval = sensei_ports._evaluate_consumer_case
+
+        def matching_eval(fixture, case):
+            result = real_eval(codex, case)
+            return sensei_ports.PortCaseOutcome(
+                provider_id=fixture.provider_id,
+                case=result.case,
+                admission=result.admission,
+                evidence=result.evidence,
+                usage_shape=result.usage_shape,
+                recovery=result.recovery,
+                error_code=result.error_code,
+                effect_outcome=result.effect_outcome,
+                automatic_retry_allowed=result.automatic_retry_allowed,
+            )
+
+        with patch.object(sensei_ports, "_evaluate_consumer_case", side_effect=matching_eval):
+            with patch.object(
+                sensei_ports,
+                "ConfiguredLocalProviderAdapter",
+                side_effect=lambda _pid: ConfiguredLocalProviderAdapter("codex"),
+            ):
+                report = evaluate_ports([codex, other])
+        self.assertEqual(report["provider_adapter_decision"], "eligible_for_passive_helper")
+        self.assertIs(report["provider_adapter_shared_helper_authorized"], True)
+        self.assertEqual(report["execution_backend_decision"], "deferred")
+        self.assertIs(report["delivery_authorized"], False)
+        self.assertIsNone(report["publication"])
+        self.assertEqual(report["fabricated_passes"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

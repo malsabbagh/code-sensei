@@ -76,7 +76,14 @@ class ConfiguredLocalProviderAdapter:
         return adapter_capabilities(configuration)
 
     def build_invocation(self, configuration: dict[str, Any], prepared: Mapping[str, Any]) -> dict[str, Any]:
-        prompt = prepared.get("prompt_bytes", b"passive port evaluation prompt\n")
+        if "prompt_bytes" not in prepared:
+            raise CodeSenseiError(
+                "port_eval_prepared_invalid",
+                "prepared must explicitly supply prompt_bytes.",
+                exit_code=3,
+                effect_outcome="not_sent",
+            )
+        prompt = prepared["prompt_bytes"]
         return adapter_invocation(configuration, dict(prepared), prompt)
 
     def new_decoder(self, binding: Mapping[str, Any], limits: ProviderLimits) -> ProviderDecoder:
@@ -117,7 +124,9 @@ class PassiveLocalExecutionBackend:
     def classify_outcome(self, *, exit_code: int | None, observation: Mapping[str, Any]) -> dict[str, Any]:
         terminal = observation.get("terminal_status")
         has_result = type(observation.get("structured_result")) is dict
-        if terminal == "completed" and exit_code == 0 and has_result:
+        protocol_errors = observation.get("protocol_errors")
+        no_errors = type(protocol_errors) is list and not protocol_errors
+        if terminal == "completed" and exit_code == 0 and has_result and no_errors:
             return {
                 "classification": "proposal_observed",
                 "recovery": "await_independent_verification",
@@ -175,7 +184,8 @@ def _evaluate_consumer_case(fixture: PortConsumerFixture, case: str) -> PortCase
     backend = PassiveLocalExecutionBackend(fixture.provider_id, adapter, normalized)
 
     if case == "supported":
-        invocation = adapter.build_invocation(normalized, fixture.binding)
+        invocation_input = dict(fixture.binding) | {"prompt_bytes": b"passive port evaluation prompt\n"}
+        invocation = adapter.build_invocation(normalized, invocation_input)
         if type(invocation.get("argv")) is not list or not invocation["argv"]:
             raise CodeSenseiError("port_eval_invocation_invalid", "Adapter returned empty argv.")
         dec = adapter.new_decoder(fixture.binding | {"configuration": normalized}, limits)
@@ -196,7 +206,10 @@ def _evaluate_consumer_case(fixture: PortConsumerFixture, case: str) -> PortCase
         )
 
     if case == "unsupported":
-        unsupported_binding = fixture.binding | {"required_guarantees": ["hard_cost_cap"]}
+        unsupported_binding = fixture.binding | {
+            "prompt_bytes": b"passive port evaluation prompt\n",
+            "required_guarantees": ["hard_cost_cap"],
+        }
         try:
             adapter.build_invocation(normalized, unsupported_binding)
         except CodeSenseiError as exc:
