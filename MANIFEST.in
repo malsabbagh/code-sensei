@@ -61,6 +61,7 @@ include docs/handoff-campaign.md
 include docs/muse-shutdown.md
 include docs/operations.md
 include docs/ordered-tasks.md
+include docs/portable-v2-and-ports.md
 include docs/proposals/code-sensei-muse-model-free.service
 include docs/provenance.json
 include docs/qualification.md
@@ -162,6 +163,7 @@ include src/code_sensei/muse_runtime.py
 include src/code_sensei/muse_successor.py
 include src/code_sensei/opaque_handoff.py
 include src/code_sensei/paths.py
+include src/code_sensei/portable_candidate_v2.py
 include src/code_sensei/process.py
 include src/code_sensei/protocol_projections.py
 include src/code_sensei/provider_evidence.py
@@ -303,6 +305,7 @@ include src/code_sensei/resources/templates/draft-pr.md
 include src/code_sensei/resources/templates/worker.txt
 include src/code_sensei/runtime_profiles.py
 include src/code_sensei/runtime_qualification.py
+include src/code_sensei/sensei_ports.py
 include src/code_sensei/steps.py
 include src/code_sensei/store.py
 include src/code_sensei/story_routing.py
@@ -466,6 +469,7 @@ include tests/test_ordered_cli.py
 include tests/test_ordered_operations.py
 include tests/test_ordered_store.py
 include tests/test_ordered_tasks.py
+include tests/test_portable_candidate_v2.py
 include tests/test_privacy.py
 include tests/test_provider_wire.py
 include tests/test_publish.py
@@ -480,6 +484,7 @@ include tests/test_runs.py
 include tests/test_runtime_policy.py
 include tests/test_runtime_qualification.py
 include tests/test_scope.py
+include tests/test_sensei_ports.py
 include tests/test_steps.py
 include tests/test_store.py
 include tests/test_store_migration.py
