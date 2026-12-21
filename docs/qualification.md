@@ -439,3 +439,15 @@ not an account-wide spending cap. No absolute vendor cessation promise is
 required; actual whole-process containment and account/checker observations are
 still missing here. See the [execution plan](muse-shutdown.md) for exact controls,
 qualification limits and the Linux host/security action awaiting approval.
+
+## Installed core check
+
+A core-only wheel installation (without the optional `review` extra and without
+a source checkout) supports read-only capability inspection (`--version`,
+`guide operations`, `execution-modes --json`, `story-routing-policy --json`,
+`requirement-handoff-policy --json`, `providers --existing-state --json`),
+bounded local provider proposal runs, `story-routing`, `requirement-handoff`,
+and `build-receipt` verification. Standalone agent skills under
+`.agents/skills/` (`code-sensei-prepare`, `code-sensei-run`,
+`code-sensei-handoff`) verify against this installed core surface while
+keeping required review and acceptance blocked when no reviewer is configured.

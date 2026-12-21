@@ -1,0 +1,8 @@
+{
+  "repository": "__REPOSITORY_PATH__",
+  "base_commit": "__BASE_COMMIT__",
+  "task": "Update add(a, b) so it returns a + b.",
+  "read_paths": ["check.py"],
+  "writable_paths": ["arithmetic.py"],
+  "artifact_format": "file-replacements/1"
+}
