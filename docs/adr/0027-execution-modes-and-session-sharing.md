@@ -1,6 +1,6 @@
 # ADR 0027: Execution backends and session sharing
 
-Status: proposed. Tracks [issue #30](https://github.com/malsabbagh/code-sensei/issues/30).
+Status: implemented (experimental opt-in slices; Darwin native-fork gap and live remote deployment remain explicitly disclosed). Tracks [issue #30](https://github.com/malsabbagh/code-sensei/issues/30). See [execution modes reference](../execution-modes.md).
 
 ## Decision
 
