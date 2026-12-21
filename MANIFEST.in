@@ -56,6 +56,7 @@ include docs/examples/handoff-campaign/evidence/b-observe.json
 include docs/examples/handoff-campaign/evidence/b-result.json
 include docs/examples/handoff-campaign/evidence/b-start.json
 include docs/examples/handoff-campaign/fixture.json
+include docs/execution-modes.md
 include docs/fixture-walkthrough.md
 include docs/handoff-campaign.md
 include docs/muse-shutdown.md
@@ -96,9 +97,11 @@ include src/code_sensei/cli.py
 include src/code_sensei/command_sandbox.py
 include src/code_sensei/configured_handoff.py
 include src/code_sensei/contracts.py
+include src/code_sensei/docker_backend.py
 include src/code_sensei/errors.py
 include src/code_sensei/evidence.py
 include src/code_sensei/execution.py
+include src/code_sensei/execution_modes.py
 include src/code_sensei/executors/__init__.py
 include src/code_sensei/executors/antigravity_cli.py
 include src/code_sensei/executors/antigravity_native.py
@@ -169,6 +172,7 @@ include src/code_sensei/protocol_projections.py
 include src/code_sensei/provider_evidence.py
 include src/code_sensei/provider_wire.py
 include src/code_sensei/qualification.py
+include src/code_sensei/remote_backend.py
 include src/code_sensei/requirement_handoff.py
 include src/code_sensei/resources/__init__.py
 include src/code_sensei/resources/docs/guides.json
@@ -306,6 +310,7 @@ include src/code_sensei/resources/templates/worker.txt
 include src/code_sensei/runtime_profiles.py
 include src/code_sensei/runtime_qualification.py
 include src/code_sensei/sensei_ports.py
+include src/code_sensei/session_sharing.py
 include src/code_sensei/steps.py
 include src/code_sensei/store.py
 include src/code_sensei/story_routing.py
@@ -413,8 +418,10 @@ include tests/test_cursor_protocol.py
 include tests/test_cursor_store.py
 include tests/test_cutover_history.py
 include tests/test_distribution.py
+include tests/test_docker_backend.py
 include tests/test_evidence.py
 include tests/test_execution_bindings.py
+include tests/test_execution_modes.py
 include tests/test_executor_contract.py
 include tests/test_executor_registry.py
 include tests/test_foreground_experiment.py
@@ -476,6 +483,7 @@ include tests/test_publish.py
 include tests/test_publish_recovery.py
 include tests/test_qualification.py
 include tests/test_recovery_regressions.py
+include tests/test_remote_backend.py
 include tests/test_requirement_handoff.py
 include tests/test_resources.py
 include tests/test_review_preflight.py
@@ -485,6 +493,7 @@ include tests/test_runtime_policy.py
 include tests/test_runtime_qualification.py
 include tests/test_scope.py
 include tests/test_sensei_ports.py
+include tests/test_session_sharing.py
 include tests/test_steps.py
 include tests/test_store.py
 include tests/test_store_migration.py

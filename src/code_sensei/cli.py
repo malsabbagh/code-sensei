@@ -135,6 +135,7 @@ def parser():
     p.add_argument("--request")
     p.add_argument("--run-id")
     command("story-routing-policy")
+    command("execution-modes")
     p = command("story-routing")
     p.add_argument("phase", choices=("select", "begin-attempt", "record-outcome", "reconcile", "freeze", "read"))
     p.add_argument("--request")
@@ -249,6 +250,11 @@ def main(argv=None):
         if args.command == "story-routing-policy":
             from .story_routing import story_routing_policy
             result = story_routing_policy()
+            print(canonical_bytes(envelope(args.command, data=result)).decode() if json_output else json.dumps(result, indent=2))
+            return 0
+        if args.command == "execution-modes":
+            from .execution_modes import capability_matrix
+            result = capability_matrix()
             print(canonical_bytes(envelope(args.command, data=result)).decode() if json_output else json.dumps(result, indent=2))
             return 0
         if args.command == "build-receipt" and args.action == "verify":
