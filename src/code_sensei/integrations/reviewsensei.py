@@ -26,6 +26,13 @@ from .review_install import RELEASE, Installation, installed_review
 
 MAX_DOCUMENT_BYTES = 1024 * 1024
 PROVIDERS = {"fixture", "local-ollama", "cloud-ollama", "openrouter", "openai-compatible"}
+# review-sensei 0.9.5 emits "ollama" in result.json for both Ollama backends
+# (matching _LIVE_PROVIDER_ADAPTERS in review-sensei PR #775).
+_RESULT_PROVIDER_ALIASES = {"local-ollama": "ollama", "cloud-ollama": "ollama"}
+
+
+def _result_provider_matches(actual: object, expected: str) -> bool:
+    return type(actual) is str and (actual == expected or actual == _RESULT_PROVIDER_ALIASES.get(expected))
 
 
 def _blocked(code: str, message: str, *, effect_outcome: str = "not_sent") -> CodeSenseiError:
@@ -216,7 +223,7 @@ def validate_review_documents(
         raise _blocked("review_subject_mismatch", "The review subject differs from the candidate.")
     if hashlib.sha256(diff).hexdigest() != subject["diff_sha256"]:
         raise _blocked("review_subject_mismatch", "The immutable diff differs from the candidate binding.")
-    if result.get("provider") != expected_provider or expected_provider not in PROVIDERS:
+    if expected_provider not in PROVIDERS or not _result_provider_matches(result.get("provider"), expected_provider):
         raise _blocked("review_provider_mismatch", "The review producer differs from the approved provider.")
     if qualification == "production" and expected_provider == "fixture":
         raise _blocked("fixture_in_production", "Fixture review cannot qualify a production run.")
