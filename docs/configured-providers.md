@@ -530,6 +530,43 @@ TaskRun, authority to publish or evidence of live provider behavior. All
 receipts retain `publication: null` and hosted approval is not observed.
 Manager still requires separate QA, continuity and current-source validation.
 
+### Qualified `#772` Review import, Protocol v1 projections, and live-profile handoff
+
+The default `manager-handoff-policy` and `manager-handoff` commands keep the
+synthetic fixture contract unchanged. Three additive, opt-in surfaces expose
+offline-verifiable contracts for Code `#74`, `#75`, and `#83`:
+
+- **Review envelope import (`#74`):** `code-sensei review-envelope-import`
+  validates `#772` `sensei.review.request/1.0` and `sensei.review/1.0` envelopes
+  against the pinned ReviewSensei `0.9.5` wheel/payload digests,
+  `diff_inventory_v1` capability, canonical physical Git diff inventory
+  (additions, modifications, whole-file text deletion, U+2028, spaces, and
+  Unicode filenames), exact raw `result.json`/`outcome.json` byte digests,
+  ordered path and hunk coverage, findings/verdict/obligations, effect
+  certainty, and recovery state. Import and replay run zero inference and zero
+  review subprocesses; `--import-key` stores the immutable receipt in State and
+  refuses conflicting replays.
+- **Protocol v1 projections (`#75`):** `code-sensei protocol-projection`
+  projects a keyed provider operation into closed Draft 2020-12
+  `sensei.task/1.0` and `sensei.result/1.0` records paired with an explicit
+  `checkpoint_status` (`awaiting_candidate_freeze`, `candidate_observed`,
+  `accepted`, `execution_unknown`, or `blocked`), keeping `publication: null`
+  and `qa_required_for_delivery: true`. Explicit `--route-mode fixture|live`
+  selects a qualified configured route and refuses unavailable, excluded, or
+  unqualified routes without substitution.
+- **Live-profile handoff (`#83`):** `code-sensei manager-handoff-policy
+  --live-profile FILE` and `code-sensei manager-handoff-live
+  freeze|settle|read` separate candidate freeze (`candidate_observed`,
+  `independently_accepted: false`) from settlement verified strictly by an
+  independent Review `0.9.5` envelope. Freeze/settle/read preserve the original
+  checkpoint, verify checkout freshness, support lost-ack readback and identical
+  replay, reject partial/held/swapped/conflicting evidence, and keep
+  `publication: null` and `qa_required_for_delivery: true`. No live provider is
+  enabled by default.
+
+The embedded closed Draft 2020-12 schemas live under
+`src/code_sensei/resources/schemas/v2.13/`.
+
 ## Bounds and retained evidence
 
 The default shared profile uses a 720-second local attempt,

@@ -1,0 +1,48 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:code-sensei:schema:v2.13:sensei-task-1.0",
+  "title": "Sensei Protocol v1 task projection (sensei.task/1.0)",
+  "description": "Closed projection matching manager-sensei protocol-v1 sensei.task/1.0. Grants no execution or delivery authority.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "subject",
+    "intent",
+    "base_commit",
+    "criteria",
+    "policy_sha256",
+    "context_sha256",
+    "publication"
+  ],
+  "properties": {
+    "schema": {"const": "sensei.task/1.0"},
+    "subject": {"$ref": "#/$defs/subject"},
+    "intent": {
+      "enum": ["qualify_route", "implement", "review_candidate", "verify_candidate", "prove_continuity"]
+    },
+    "base_commit": {"$ref": "#/$defs/git"},
+    "criteria": {"$ref": "#/$defs/ids", "minItems": 1},
+    "policy_sha256": {"$ref": "#/$defs/digest"},
+    "context_sha256": {"$ref": "#/$defs/digest"},
+    "publication": {"const": "not_requested"}
+  },
+  "$defs": {
+    "digest": {"type": "string", "pattern": "^[0-9a-f]{64}$", "maxLength": 64},
+    "git": {"type": "string", "pattern": "^[0-9a-f]{40}$", "maxLength": 40},
+    "id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$", "not": {"pattern": "[^A-Za-z0-9._-]"}, "maxLength": 128},
+    "ids": {"type": "array", "uniqueItems": true, "maxItems": 64, "items": {"$ref": "#/$defs/id"}},
+    "role": {"enum": ["manager", "code", "review", "qa"]},
+    "subject": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["workflow_id", "task_id", "task_revision", "role"],
+      "properties": {
+        "workflow_id": {"$ref": "#/$defs/id"},
+        "task_id": {"$ref": "#/$defs/id"},
+        "task_revision": {"type": "integer", "minimum": 1},
+        "role": {"$ref": "#/$defs/role"}
+      }
+    }
+  }
+}

@@ -1,0 +1,89 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:code-sensei:schema:v2.13:sensei-result-1.0",
+  "title": "Sensei Protocol v1 result projection (sensei.result/1.0)",
+  "description": "Closed projection matching manager-sensei protocol-v1 sensei.result/1.0. Keeps execution, assessment, effects, and recovery distinct.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "subject",
+    "candidate_sha256",
+    "execution",
+    "assessment",
+    "effects",
+    "publication",
+    "criteria",
+    "evidence",
+    "obligations",
+    "recovery",
+    "usage"
+  ],
+  "properties": {
+    "schema": {"const": "sensei.result/1.0"},
+    "subject": {"$ref": "#/$defs/subject"},
+    "candidate_sha256": {"$ref": "#/$defs/digest"},
+    "execution": {"enum": ["completed", "not_run", "indeterminate"]},
+    "assessment": {"enum": ["passed", "failed", "incomplete", "blocked", "pending", "needs_decision"]},
+    "effects": {"enum": ["confirmed", "not_sent", "unknown", "pending"]},
+    "publication": {"const": "not_requested"},
+    "criteria": {
+      "type": "array",
+      "items": {"$ref": "#/$defs/criterion"},
+      "minItems": 1,
+      "maxItems": 64,
+      "uniqueItems": true
+    },
+    "evidence": {
+      "type": "array",
+      "items": {"$ref": "#/$defs/artifact"},
+      "minItems": 1,
+      "maxItems": 69,
+      "uniqueItems": true
+    },
+    "obligations": {"$ref": "#/$defs/ids"},
+    "recovery": {"const": "readback_only"},
+    "usage": {"type": "null"}
+  },
+  "$defs": {
+    "digest": {"type": "string", "pattern": "^[0-9a-f]{64}$", "maxLength": 64},
+    "git": {"type": "string", "pattern": "^[0-9a-f]{40}$", "maxLength": 40},
+    "id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$", "not": {"pattern": "[^A-Za-z0-9._-]"}, "maxLength": 128},
+    "ids": {"type": "array", "uniqueItems": true, "maxItems": 64, "items": {"$ref": "#/$defs/id"}},
+    "role": {"enum": ["manager", "code", "review", "qa"]},
+    "subject": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["workflow_id", "task_id", "task_revision", "role"],
+      "properties": {
+        "workflow_id": {"$ref": "#/$defs/id"},
+        "task_id": {"$ref": "#/$defs/id"},
+        "task_revision": {"type": "integer", "minimum": 1},
+        "role": {"$ref": "#/$defs/role"}
+      }
+    },
+    "artifact": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema", "kind", "producer", "producer_revision", "sha256", "bytes"],
+      "properties": {
+        "schema": {"const": "sensei.artifact/1.0"},
+        "kind": {"$ref": "#/$defs/id"},
+        "producer": {"enum": ["manager-sensei", "code-sensei", "qa-sensei", "review-sensei"]},
+        "producer_revision": {"$ref": "#/$defs/git"},
+        "sha256": {"$ref": "#/$defs/digest"},
+        "bytes": {"type": "integer", "minimum": 0, "maximum": 1048576}
+      }
+    },
+    "criterion": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["role", "id", "outcome"],
+      "properties": {
+        "role": {"$ref": "#/$defs/role"},
+        "id": {"$ref": "#/$defs/id"},
+        "outcome": {"enum": ["passed", "failed", "blocked", "skipped", "flaky", "not_run"]}
+      }
+    }
+  }
+}

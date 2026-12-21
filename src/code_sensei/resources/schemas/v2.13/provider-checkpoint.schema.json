@@ -1,0 +1,46 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:code-sensei:schema:v2.13:provider-checkpoint",
+  "title": "Code Sensei keyed provider checkpoint projection (code-sensei.provider-checkpoint/1)",
+  "description": "Closed projection pairing sensei.task/1.0 and sensei.result/1.0 with an explicit awaiting_candidate_freeze, candidate_observed, accepted, execution_unknown, or blocked checkpoint status.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "checkpoint_status",
+    "publication",
+    "independently_accepted",
+    "qa_required_for_delivery",
+    "route",
+    "task",
+    "result"
+  ],
+  "properties": {
+    "schema": {"const": "code-sensei.provider-checkpoint/1"},
+    "checkpoint_status": {
+      "enum": [
+        "awaiting_candidate_freeze",
+        "candidate_observed",
+        "accepted",
+        "execution_unknown",
+        "blocked"
+      ]
+    },
+    "publication": {"type": "null"},
+    "independently_accepted": {"type": "boolean"},
+    "qa_required_for_delivery": {"const": true},
+    "route": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["provider", "mode", "qualified", "substituted"],
+      "properties": {
+        "provider": {"type": "string", "minLength": 1, "maxLength": 64},
+        "mode": {"enum": ["fixture", "live"]},
+        "qualified": {"const": true},
+        "substituted": {"const": false}
+      }
+    },
+    "task": {"$ref": "urn:code-sensei:schema:v2.13:sensei-task-1.0"},
+    "result": {"$ref": "urn:code-sensei:schema:v2.13:sensei-result-1.0"}
+  }
+}
