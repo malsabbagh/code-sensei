@@ -629,4 +629,6 @@ class LocalDockerBackend:
             # Exact container still exists.
             return False
         err = (proc.stderr or "").lower()
-        return ("no such" in err) or ("not found" in err)
+        out = (proc.stdout or "").strip()
+        target = f"no such container: {container_name.lower()}"
+        return (out in {"", "[]"}) and (target in err)

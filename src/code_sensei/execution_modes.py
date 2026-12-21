@@ -671,10 +671,10 @@ def capability_matrix(*, platform_name: str | None = None) -> dict[str, Any]:
                 "requires_docker": True,
                 "requires_new_auth": True,
                 "support_tier": "experimental_opt_in",
-                "descendant_cessation": "host_docker_client_plus_container_inspect_absence_check",
+                "descendant_cessation": "unknown_without_in_container_subreaper_witness",
                 "known_limitations": [
                     "Requires explicit pinned image digest (@sha256:...) and separate container auth grant.",
-                    "Host supervision observes the docker CLI client and verifies container absence via docker inspect; in-container PR_SET_CHILD_SUBREAPER is verified separately via _linux_lifetime.py.",
+                    "Host supervision observes the docker CLI client and verifies exact container absence via docker inspect; LifecycleOutcome reports descendant_cessation='unknown' and holds the lease until an in-container PR_SET_CHILD_SUBREAPER witness is threaded separately.",
                     "Never copies host credentials, home directory, or controller sockets.",
                 ],
             },

@@ -355,7 +355,7 @@ class SharingLedger:
 
     @property
     def durable(self) -> bool:
-        return self._ledger_path is not None
+        return self._ledger_path is not None and _fcntl is not None
 
     def entries(self) -> tuple[LedgerEntry, ...]:
         self._refresh()

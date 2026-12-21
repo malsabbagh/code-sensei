@@ -315,21 +315,27 @@ class RemoteDockerBackend:
         cleanup_state = "cleanup_failed"
         transmitted: tuple[str, ...] = ()
         worker_still_alive = False
-        quarantine_state = {"defer_cleanup": False, "thread_exited": False}
+        quarantine_state = {"defer_cleanup": False, "thread_exited": False, "cleanup_started": False, "cleanup_result": "cleanup_failed"}
         deadline = time.monotonic() + spec.timeout_seconds
 
         def _cleanup_job_dir() -> str:
+            with self._lock:
+                if quarantine_state["cleanup_started"]:
+                    return quarantine_state["cleanup_result"]
+                quarantine_state["cleanup_started"] = True
             try:
                 if job_root.exists():
                     shutil.rmtree(job_root)
                 ok = (not job_root.exists() and not session_dir.exists())
-                return "cleaned" if ok else "cleanup_failed"
+                res = "cleaned" if ok else "cleanup_failed"
             except OSError:
-                return "cleanup_failed"
+                res = "cleanup_failed"
             finally:
                 with self._lock:
+                    quarantine_state["cleanup_result"] = res
                     self._job_roots.pop(spec.job_id, None)
                     self._job_sessions.pop(spec.job_id, None)
+            return res
 
         try:
             transmitted = self._stage_manifest(source_root, spec.inputs, workspace_dir)
@@ -379,26 +385,27 @@ class RemoteDockerBackend:
 
                 if not done.is_set():
                     # Worker did not finish before deadline or cancellation; give it a
-                    # short grace period only if cancelled so cooperative workers exit.
-                    if cancelled:
-                        done.wait(timeout=0.05)
+                    # short grace join so cooperative workers exit before sampling.
+                    worker_thread.join(timeout=0.05 if cancelled else 0.0)
                     worker_still_alive = worker_thread.is_alive()
                     status = "cancelled" if cancelled else "timed_out"
                     settlement = "unsettled" if worker_still_alive else "settled"
-                elif "exc" in outcome_box:
-                    exc = outcome_box["exc"]
-                    if isinstance(exc, KeyboardInterrupt):
-                        cancelled = True
-                        status = "interrupted"
-                        settlement = "unsettled"
-                    else:
-                        status = "failed"
-                        settlement = "settled"
                 else:
-                    result_bytes = outcome_box["result"]
-                    raw_output = result_bytes if isinstance(result_bytes, bytes) else bytes(result_bytes)
-                    status = "completed"
-                    settlement = "settled"
+                    worker_thread.join(timeout=0.1)
+                    if "exc" in outcome_box:
+                        exc = outcome_box["exc"]
+                        if isinstance(exc, KeyboardInterrupt):
+                            cancelled = True
+                            status = "interrupted"
+                            settlement = "unsettled"
+                        else:
+                            status = "failed"
+                            settlement = "settled"
+                    else:
+                        result_bytes = outcome_box["result"]
+                        raw_output = result_bytes if isinstance(result_bytes, bytes) else bytes(result_bytes)
+                        status = "completed"
+                        settlement = "settled"
         finally:
             if worker_still_alive:
                 # Never delete a workspace while a daemon worker thread may still

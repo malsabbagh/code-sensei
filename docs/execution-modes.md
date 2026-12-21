@@ -99,7 +99,7 @@ PYTHONPATH=src CODESENSEI_TEST_REAL_DOCKER=1 python3 -m unittest \
   tests.test_remote_backend -v
 ```
 
-Result: **30/30 tests passed** (`1.203s`).
+Result: **30/30 tests passed** (`1.088s`).
 
 ### Real Docker `29.6.2 linux/arm64` (`linux/aarch64`)
 
