@@ -57,7 +57,9 @@ include docs/examples/handoff-campaign/evidence/b-result.json
 include docs/examples/handoff-campaign/evidence/b-start.json
 include docs/examples/handoff-campaign/fixture.json
 include docs/execution-modes.md
+include docs/executor-support-matrix.md
 include docs/fixture-walkthrough.md
+include docs/handoff-campaign-report.md
 include docs/handoff-campaign.md
 include docs/muse-shutdown.md
 include docs/operations.md
@@ -424,6 +426,7 @@ include tests/test_execution_bindings.py
 include tests/test_execution_modes.py
 include tests/test_executor_contract.py
 include tests/test_executor_registry.py
+include tests/test_executor_support_matrix.py
 include tests/test_foreground_experiment.py
 include tests/test_frozen_handoff.py
 include tests/test_handoff_campaign.py
