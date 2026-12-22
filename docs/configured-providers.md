@@ -581,8 +581,11 @@ offline-verifiable contracts for Code `#74`, `#75`, and `#83`:
   Unicode filenames), exact raw `result.json`/`outcome.json` byte digests,
   ordered path and hunk coverage, findings/verdict/obligations, effect
   certainty, and recovery state. Import and replay run zero inference and zero
-  review subprocesses; `--import-key` stores the immutable receipt in State and
-  refuses conflicting replays.
+  review subprocesses. `--import-key` stores the receipt and original request,
+  result envelope, diff and both native report files privately under one
+  immutable link. Reformatting either envelope is a different byte capture.
+  An import validates data, not who produced it. Historical projection-only
+  imports remain readable; they cannot establish original bytes later.
 - **Protocol v1 projections (`#75`):** `code-sensei protocol-projection`
   projects a keyed provider operation into closed Draft 2020-12
   `sensei.task/1.0` and `sensei.result/1.0` records paired with an explicit

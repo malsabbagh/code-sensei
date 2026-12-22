@@ -42,6 +42,7 @@ from code_sensei.integrations.review_envelope_import import (
     import_review_envelope,
     load_review_envelope_schemas,
     read_review_import,
+    read_review_originals,
     validate_canonical_diff_inventory,
     verify_review_artifact_and_capability,
 )
@@ -277,6 +278,21 @@ def _git_run(repo: Path, env: dict[str, str], *args: str, raw: bool = False):
 class ReviewEnvelopeImportTests(unittest.TestCase):
     """#74 offline wheel/capability/inventory/envelope import qualification."""
 
+    def test_cli_reports_oversized_diff_before_receipt_validation(self):
+        from code_sensei.validation import MAX_DOCUMENT_BYTES
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            document = root / "empty.json"
+            document.write_bytes(b"{}")
+            diff = root / "diff"
+            with diff.open("wb") as file:
+                file.truncate(8 * MAX_DOCUMENT_BYTES + 1)
+            run = subprocess.run([sys.executable, "-m", "code_sensei", "--json", "review-envelope-import",
+                "--request", str(document), "--result", str(document), "--diff", str(diff), "--result-bytes", str(document),
+                "--outcome-bytes", str(document), "--wheel-sha256", WHEEL_SHA256], capture_output=True, timeout=15)
+            self.assertNotEqual(run.returncode, 0)
+            self.assertEqual(json.loads(run.stdout)["errors"][0]["code"], "document_too_large")
+
     def test_capability_precheck_refuses_wrong_wheel_and_missing_operation(self):
         ok = verify_review_artifact_and_capability(_capabilities())
         self.assertTrue(ok["ok"])
@@ -353,6 +369,61 @@ class ReviewEnvelopeImportTests(unittest.TestCase):
                 stored = svc.import_review_envelope(**bundle, import_key="imp-1")
                 self.assertEqual(svc.import_review_envelope(**bundle, import_key="imp-1"), stored)
                 self.assertEqual(read_review_import(svc._store, import_key="imp-1"), stored)
+                # Keep literal bytes, including JSON whitespace; keyed import is not issuer provenance.
+                req_bytes = (json.dumps(bundle["request_envelope"], indent=2) + "\n").encode()
+                env_bytes = (json.dumps(bundle["result_envelope"], indent=4) + "\n").encode()
+                pretty = svc.import_review_envelope(**bundle, import_key="pretty",
+                    request_envelope_bytes=req_bytes, result_envelope_bytes=env_bytes)
+                self.assertEqual(pretty, stored)
+                with patch.object(svc._store, "setting", wraps=svc._store.setting) as lookup:
+                    originals = read_review_originals(svc._store, import_key="pretty")
+                    lookup.assert_called_once()
+                self.assertEqual(originals, (stored, {
+                    "request_envelope": req_bytes, "result_envelope": env_bytes, "diff": diff,
+                    "result": bundle["result_bytes"], "outcome": bundle["outcome_bytes"]}))
+                # Dict-only readback must not downgrade or overwrite an existing originals pointer.
+                self.assertEqual(svc.import_review_envelope(**bundle, import_key="pretty"), pretty)
+                self.assertEqual(read_review_originals(svc._store, import_key="pretty")[1]["result_envelope"], env_bytes)
+                # Restore immediately: model an unavailable original in this disposable private fixture.
+                target = svc._store.blob_root / _sha(env_bytes)
+                unavailable = Path(state_tmp) / "offline-original"
+                target.rename(unavailable)
+                try:
+                    for readback in (
+                        lambda: svc.import_review_envelope(**bundle, import_key="pretty"),
+                        lambda: svc.import_review_envelope(**bundle, import_key="pretty",
+                            request_envelope_bytes=req_bytes, result_envelope_bytes=env_bytes),
+                        lambda: read_review_originals(svc._store, import_key="pretty"),
+                    ):
+                        with self.assertRaises(CodeSenseiError) as lost:
+                            readback()
+                        self.assertEqual(lost.exception.code, "review_evidence_missing")
+                finally:
+                    unavailable.rename(target)
+                for single_key in ("request_envelope_bytes", "result_envelope_bytes"):
+                    with self.subTest(single_key=single_key):
+                        with self.assertRaises(CodeSenseiError) as partial:
+                            svc.import_review_envelope(**bundle, import_key="half", **{single_key: req_bytes})
+                        self.assertEqual(partial.exception.code, "invalid_request")
+                with self.assertRaises(CodeSenseiError) as absent:
+                    read_review_originals(svc._store, import_key="half")
+                self.assertEqual(absent.exception.code, "review_import_unobserved")
+                # Dict-only projections stay readable; replays never synthesize missing historical bytes.
+                with self.assertRaises(CodeSenseiError) as upgrade:
+                    svc.import_review_envelope(**bundle, import_key="imp-1",
+                        request_envelope_bytes=req_bytes, result_envelope_bytes=env_bytes)
+                self.assertEqual(upgrade.exception.code, "review_import_conflict")
+                self.assertEqual(read_review_import(svc._store, import_key="imp-1"), stored)
+                self.assertEqual(svc.import_review_envelope(**bundle, import_key="imp-1"), stored)
+                with self.assertRaises(CodeSenseiError) as historical:
+                    read_review_originals(svc._store, import_key="imp-1")
+                self.assertEqual(historical.exception.code, "review_evidence_missing")
+                for raw in (req_bytes, env_bytes, diff, bundle["result_bytes"], bundle["outcome_bytes"]):
+                    self.assertEqual(svc._store.get_blob(_sha(raw)), raw)
+                with self.assertRaises(CodeSenseiError) as conflicting_bytes:
+                    svc.import_review_envelope(**bundle, import_key="pretty",
+                        request_envelope_bytes=req_bytes, result_envelope_bytes=env_bytes + b" ")
+                self.assertEqual(conflicting_bytes.exception.code, "review_import_conflict")
                 other_bundle = _make_envelope_bundle(
                     base_sha=base_sha, head_sha=head_sha, raw_diff=diff, inventory=inventory,
                     model="different-model",
@@ -389,6 +460,15 @@ class ReviewEnvelopeImportTests(unittest.TestCase):
                 with self.assertRaises(CodeSenseiError) as err:
                     import_review_envelope(**case)
                 self.assertEqual(err.exception.code, expected_code)
+
+        for field in ("mode", "provider", "stage"):
+            malformed = deepcopy(bundle)
+            del malformed["request_envelope"]["qualified_route"][field]
+            malformed["result_envelope"]["request_sha256"] = _canonical_sha(malformed["request_envelope"])
+            with self.subTest(missing_route_field=field):
+                with self.assertRaises(CodeSenseiError) as invalid_route:
+                    import_review_envelope(**malformed)
+                self.assertEqual(invalid_route.exception.code, "review_schema_invalid")
 
         # Swapped request digest fails.
         swapped = deepcopy(bundle)

@@ -19,7 +19,7 @@ from referencing import Registry, Resource
 
 from ..errors import CodeSenseiError
 from ..paths import safe_relative
-from ..validation import canonical_bytes, digest, loads
+from ..validation import MAX_DOCUMENT_BYTES, canonical_bytes, digest, loads
 from .review_install import PAYLOAD_SHA256, RELEASE, WHEEL_SHA256
 from .reviewsensei import (
     PROVIDERS as REVIEW_PROVIDERS,
@@ -451,7 +451,31 @@ def import_review_envelope(
     return receipt
 
 
-def persist_and_replay_review_import(store, *, import_key: str, receipt: dict[str, Any]) -> dict[str, Any]:
+_ORIGINAL_KEYS = {"request_envelope", "result_envelope", "result", "outcome", "diff"}
+
+
+def _originals_match(originals, receipt):
+    return (set(originals) == _ORIGINAL_KEYS and all(type(raw) is bytes for raw in originals.values())
+            and len(originals["diff"]) <= 8 * MAX_DOCUMENT_BYTES
+            and all(_sha256_bytes(originals[k]) == receipt[k + "_sha256"] for k in ("diff", "result", "outcome"))
+            and _canonical_sha256(loads(originals["request_envelope"])) == receipt["request_sha256"]
+            and _canonical_sha256(loads(originals["result_envelope"])) == receipt["result_envelope_sha256"])
+
+
+def _retained_originals(store, refs, receipt):
+    if type(refs) is not dict or set(refs) != _ORIGINAL_KEYS:
+        _refuse("review_evidence_missing", "No complete original capture is available; do not reconstruct it.")
+    try:
+        # get_blob checks each content address and recorded size while reading.
+        raw = {k: store.get_blob(refs[k]) for k in refs}
+        if _originals_match(raw, receipt):
+            return raw
+    except (CodeSenseiError, OSError, TypeError):
+        pass
+    _refuse("review_evidence_missing", "An immutable original in this review import is unavailable or inconsistent.")
+
+
+def persist_and_replay_review_import(store, *, import_key: str, receipt: dict[str, Any], originals: dict[str, bytes] | None = None) -> dict[str, Any]:
     """Persist an imported envelope idempotently in State; refuse conflicting keys."""
     if type(import_key) is not str or not _IMPORT_KEY.fullmatch(import_key):
         _refuse("invalid_request", "Supply a valid bounded import_key.")
@@ -461,32 +485,59 @@ def persist_and_replay_review_import(store, *, import_key: str, receipt: dict[st
     if receipt.get("review_import_sha256") != expected_digest:
         _refuse("review_evidence_invalid", "The review import receipt digest is invalid.")
     name = _IMPORT_SETTING_PREFIX + import_key
-    ref_doc = canonical_bytes({"sha256": store.put_blob(canonical_bytes(receipt), redaction_version="private-v1")["sha256"]}).decode()
-    with store.transaction() as db:
-        db.execute("INSERT OR IGNORE INTO settings VALUES(?,?)", (name, ref_doc))
-        row = db.execute("SELECT document FROM settings WHERE name=?", (name,)).fetchone()
-        existing_ref = loads(row[0]) if row else None
-        if existing_ref is None:
-            _refuse("review_evidence_invalid", "Failed to persist review import receipt.", exit_code=4, effect_outcome="uncertain")
-        stored = loads(store.get_blob(existing_ref["sha256"]))
-        if canonical_bytes(stored) != canonical_bytes(receipt):
-            _refuse(
-                "review_import_conflict",
-                "This import key already holds a different review envelope receipt.",
-                exit_code=4,
-                effect_outcome="uncertain",
-            )
+    receipt_bytes = canonical_bytes(receipt)
+    ref = {"sha256": _sha256_bytes(receipt_bytes)}
+    if originals is not None:
+        if not _originals_match(originals, receipt):
+            _refuse("review_evidence_mismatch", "Original bytes do not match the validated review.")
+        ref["originals"] = {k: _sha256_bytes(raw) for k, raw in originals.items()}
+
+    def replay(existing):
+        stored = loads(store.get_blob(existing["sha256"]))
+        if stored != receipt or ("originals" in ref and existing != ref):
+            _refuse("review_import_conflict", "This key cannot record different or missing originals. Use a separate import key.",
+                    exit_code=4, effect_outcome="uncertain")
+        if "originals" in existing:
+            _retained_originals(store, existing["originals"], stored)
         return stored
 
+    existing = store.setting(name)
+    if existing is not None:
+        return replay(existing)
+    # Commit one immutable pointer only after every referenced blob is durable.
+    store.put_blob(receipt_bytes, media_type="application/json", redaction_version="private-v1")
+    for k, raw in (originals or {}).items():
+        store.put_blob(raw, media_type="text/x-diff" if k == "diff" else "application/json", redaction_version="private-v1")
+    with store.transaction() as db:
+        db.execute("INSERT OR IGNORE INTO settings VALUES(?,?)", (name, canonical_bytes(ref).decode()))
+        row = db.execute("SELECT document FROM settings WHERE name=?", (name,)).fetchone()
+        if row is None:
+            _refuse("review_evidence_invalid", "Failed to persist review import receipt.", exit_code=4, effect_outcome="uncertain")
+        return replay(loads(row[0]))
 
-def read_review_import(store, *, import_key: str) -> dict[str, Any]:
-    """Read back a previously imported envelope receipt without rerunning Review."""
+
+def _read_review_link(store, import_key: str) -> tuple[dict, dict]:
+    """Load the validated receipt and its immutable link from one setting lookup."""
     if type(import_key) is not str or not _IMPORT_KEY.fullmatch(import_key):
         _refuse("invalid_request", "Supply a valid bounded import_key.")
     ref = store.setting(_IMPORT_SETTING_PREFIX + import_key)
     if ref is None:
         _refuse("review_import_unobserved", "No review import receipt is stored for this key.", exit_code=4)
+    if type(ref) is not dict or type(ref.get("sha256")) is not str or not _HEX64.fullmatch(ref["sha256"]):
+        _refuse("review_evidence_invalid", "The stored review import link is corrupted.", exit_code=4)
     stored = loads(store.get_blob(ref["sha256"]))
     if stored.get("review_import_sha256") != digest({k: v for k, v in stored.items() if k != "review_import_sha256"}):
         _refuse("review_evidence_invalid", "The stored review import receipt is corrupted.", exit_code=4)
-    return stored
+    return stored, ref
+
+
+def read_review_import(store, *, import_key: str) -> dict[str, Any]:
+    """Read back a previously imported envelope receipt without rerunning Review."""
+    receipt, _ = _read_review_link(store, import_key)
+    return receipt
+
+
+def read_review_originals(store, *, import_key: str) -> tuple[dict, dict[str, bytes]]:
+    """Read the exact five inputs of a keyed import. Data validation does not authenticate an actor."""
+    receipt, ref = _read_review_link(store, import_key)
+    return receipt, _retained_originals(store, ref.get("originals"), receipt)

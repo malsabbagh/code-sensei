@@ -228,7 +228,7 @@ class StandaloneSkillsTests(unittest.TestCase):
         self.assertEqual(ho["candidate_receipt_state"], "blocked")
         self.assertIs(ho["candidate_receipt_independently_accepted"], False)
         self.assertEqual(ho["feature_review_refusal_code"], "review_scope_mismatch")
-        self.assertEqual(ho["substituted_review_refusal_code"], "review_evidence_missing")
+        self.assertEqual(ho["substituted_review_refusal_code"], "review_import_unobserved")
         self.assertEqual(ho["stale_head_refusal_code"], "requirement_handoff_conflict")
         self.assertEqual(ho["failed_check_refusal_exit"], 3)
         self.assertEqual(ho["failed_check_submissions_consumed"], 1)
