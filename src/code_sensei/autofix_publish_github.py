@@ -92,6 +92,7 @@ class GitHubBranch:
                 or membership == "organization_member" and repo["owner"]["type"] == "Organization",
                 "autofix_credential_unqualified")
         require(pr["state"] == "open" and pr["merged"] is False
+                and pr["base"]["ref"] == grant["base_ref"] and repo["default_branch"] == grant["default_ref"]
                 and pr["base"]["sha"] == selected.request["base_sha"]
                 and pr["head"]["sha"] == auth["expected_head_sha"]
                 and auth["head_ref"] not in (repo["default_branch"], pr["base"]["ref"]),

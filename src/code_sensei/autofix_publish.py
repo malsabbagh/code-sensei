@@ -158,6 +158,8 @@ def publish(owner, *, authorization, proposal, apply=False, push=False):
             return _reconcile(selected, owner, journal)
         if not apply:
             return _result(auth, "held", "autofix_publication_unobserved")
+        if selected.invalid_confirmation():
+            return _result(auth, "refused", "autofix_grant_revoked")
         if not journal.insert("claim", {"authorization_sha256": selected.authorization_sha256}):
             return _reconcile(selected, owner, journal)
         require(all(journal.get(key) is None for key in ("intent", "send", "ack", "receipt", "refusal", "discrepancy")),

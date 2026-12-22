@@ -56,6 +56,7 @@ class FakeAPI:
         self.reads = []
         self.permission = True
         self.protected = False
+        self.base_ref, self.default_ref = "main", "stable"
         self.before = self.after = None
 
     def __call__(self, method, path, body=None):
@@ -70,10 +71,10 @@ class FakeAPI:
             if "/pulls/" in path:
                 return {"number": 42, "state": "open", "merged": False, "user": {"id": 600},
                         "head": {"repo": {"id": self.request["repository_id"]}, "ref": "fix/stock", "sha": self.head},
-                        "base": {"repo": {"id": self.request["repository_id"]}, "ref": "main", "sha": self.request["base_sha"]}}
+                        "base": {"repo": {"id": self.request["repository_id"]}, "ref": self.base_ref, "sha": self.request["base_sha"]}}
             if "/branches/" in path:
                 return {"name": "fix/stock", "commit": {"sha": self.head}, "protected": self.protected}
-            return {"id": self.request["repository_id"], "full_name": self.request["repository"], "default_branch": "main", "archived": False,
+            return {"id": self.request["repository_id"], "full_name": self.request["repository"], "default_branch": self.default_ref, "archived": False,
                     "disabled": False, "owner": {"id": 900, "type": "Organization"}, "permissions": {"push": True}}
         assert path == "/graphql" and method == "POST"
         if body["query"].startswith("query"):
@@ -142,6 +143,8 @@ class PublisherTests(unittest.TestCase):
                          expected_head_sha=request["head_sha"], tree_sha=proof["tree_sha"],
                          changed_paths=["src/stock.py"], confirmed_at=self.now - 5, expires_at=self.now + 1800,
                          route="local" if receiver else "hosted", push=True)
+        if request["source_kind"] == "cli":
+            self.auth["source_sha256"] = sha(b"fresh manual confirmation")
         self.profile = {"schema": "sensei.autofix-publisher/1", "store_uuid": self.store.store_uuid,
                         "enabled": True, "qualification": "synthetic", "route": self.auth["route"],
                         "expires_at": self.now + 3000, "repository_id": request["repository_id"], "repository": request["repository"],
@@ -229,6 +232,33 @@ class PublisherTests(unittest.TestCase):
         self.assertEqual(replay, result)
         self.assertEqual(replay["receipt"]["body"]["authorization_sha256"], first)
         self.assertEqual(len(self.api.mutations), 1)
+
+    def test_explicit_requires_an_independent_confirmation_before_claim(self):
+        self.auth["source_sha256"] = self.request["source_sha256"]
+        self.install()
+        self.assertEqual(self.send()["status"], "refused")
+        self.assertFalse(self.api.mutations)
+        self.build(changes=lambda req, *_: req.update(
+            source_kind="issue_comment", source_id=71, source_sha256=sha(b"preview event")))
+        for event, fingerprint in ((71, sha(b"preview event")), (71, sha(b"edited")), (72, sha(b"preview event"))):
+            self.auth.update(source_id=event, source_sha256=fingerprint)
+            self.install()
+            self.assertEqual(self.send()["status"], "refused")
+            self.assertFalse(self.api.mutations)
+        self.auth.update(source_id=72, source_sha256=sha(b"fresh confirmation"))
+        self.install()
+        self.assertEqual(self.send()["status"], "confirmed")
+        self.assertEqual(len(self.api.mutations), 1)
+
+    def test_base_retarget_at_same_commit_invalidates_grant(self):
+        self.api.base_ref = "new-base"
+        self.assertEqual(self.send()["reason"], "autofix_stale_target")
+        self.assertFalse(self.api.mutations)
+
+    def test_changed_default_branch_invalidates_grant(self):
+        self.api.default_ref = "new-default"
+        self.assertEqual(self.send()["reason"], "autofix_stale_target")
+        self.assertFalse(self.api.mutations)
 
     def test_timeout_after_commit_and_later_advance_recover_one_receipt(self):
         def lost():

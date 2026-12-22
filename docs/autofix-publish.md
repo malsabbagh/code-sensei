@@ -75,8 +75,9 @@ The closed confirmation body carries `schema` equal to
 `pull_request`, `head_ref`, `expected_head_sha`, `tree_sha`, sorted
 `changed_paths`, `policy_sha256`, `actor_id`, `source_kind`, `source_id`,
 `source_sha256`, `confirmed_at`, `expires_at`, `route` and `push` equal to
-true. Use Unix seconds. CLI source IDs are null. Issue comment IDs must be
-positive. Derive the publication key from the canonical object containing
+true. Use Unix seconds. Explicit confirmation requires a new event digest.
+CLI source IDs are null. Issue comments require the hosted route and a
+positive ID distinct from the preview comment. Derive the publication key from the canonical object containing
 only `schema` and `proposal_digest`. Another human, comment or invocation
 cannot create a second operation for that proposal.
 
@@ -84,7 +85,9 @@ The private controller checks its State UUID and the approved build,
 repository, role, policy and credential bindings. A separately authenticated
 grant binds the exact confirmation digest and controller profile, current
 permissions, unedited source, open same-repository PR, active finding,
-branch restrictions, current base and original head. It must be within both
+branch restrictions, current base and original head. The hosted preflight
+also compares the live base and default branch names with the grant, even
+when the base commit is unchanged. The grant must be within both
 its expiration and the enrolled observation age. Revoke by disabling the
 profile, withdrawing the live grant or revoking the credential. Never delete
 the external operation marker or any unresolved private evidence.
