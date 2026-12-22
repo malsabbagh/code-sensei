@@ -401,8 +401,12 @@ class ReviewEnvelopeImportTests(unittest.TestCase):
                     with self.subTest(single_key=single_key), self.assertRaises(CodeSenseiError):
                         svc.import_review_envelope(**bundle, import_key="half", **{single_key: req_bytes})
                 # Dict-only projections stay readable; replays never synthesize missing historical bytes.
-                self.assertEqual(svc.import_review_envelope(**bundle, import_key="imp-1",
-                    request_envelope_bytes=req_bytes, result_envelope_bytes=env_bytes), stored)
+                with self.assertRaises(CodeSenseiError) as upgrade:
+                    svc.import_review_envelope(**bundle, import_key="imp-1",
+                        request_envelope_bytes=req_bytes, result_envelope_bytes=env_bytes)
+                self.assertEqual(upgrade.exception.code, "review_import_conflict")
+                self.assertEqual(read_review_import(svc._store, import_key="imp-1"), stored)
+                self.assertEqual(svc.import_review_envelope(**bundle, import_key="imp-1"), stored)
                 with self.assertRaises(CodeSenseiError) as historical:
                     read_review_originals(svc._store, import_key="imp-1")
                 self.assertEqual(historical.exception.code, "review_evidence_missing")
@@ -448,6 +452,15 @@ class ReviewEnvelopeImportTests(unittest.TestCase):
                 with self.assertRaises(CodeSenseiError) as err:
                     import_review_envelope(**case)
                 self.assertEqual(err.exception.code, expected_code)
+
+        for field in ("mode", "provider", "stage"):
+            malformed = deepcopy(bundle)
+            del malformed["request_envelope"]["qualified_route"][field]
+            malformed["result_envelope"]["request_sha256"] = _canonical_sha(malformed["request_envelope"])
+            with self.subTest(missing_route_field=field):
+                with self.assertRaises(CodeSenseiError) as invalid_route:
+                    import_review_envelope(**malformed)
+                self.assertEqual(invalid_route.exception.code, "review_schema_invalid")
 
         # Swapped request digest fails.
         swapped = deepcopy(bundle)

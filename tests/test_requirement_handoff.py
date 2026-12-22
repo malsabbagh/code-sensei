@@ -262,29 +262,61 @@ class OwnedReviewTests(ServiceFixture, unittest.TestCase):
             outcome_sha=imported["outcome_sha256"], covered_hunks=imported["covered_hunks"])
         request["review"]["import_key"] = key
 
-        with patch.object(store, "run", return_value=accepted | {"acceptance_id": None}):
-            with self.assertRaises(CodeSenseiError) as missing:
-                settle_requirement_handoff(store, request)
-            self.assertEqual(missing.exception.code, "review_producer_unobserved")
+        # A fresh verification keeps older run history outside the current acceptance.
+        self.assertLess(set(decision["evidence_ids"]), set(accepted["evidence_ids"]))
+        without_check = [eid for eid in accepted["evidence_ids"] if eid != check["evidence_id"]]
+        for field, value in (("acceptance_id", None), ("evidence_ids", without_check)):
+            with self.subTest(field=field), patch.object(store, "run", return_value=accepted | {field: value}):
+                with self.assertRaises(CodeSenseiError) as missing:
+                    settle_requirement_handoff(store, request)
+                self.assertEqual(missing.exception.code, "review_producer_unobserved")
 
         detail = store.detail
-        for field, value, expected in (
-            ("acceptance_id", str(uuid.uuid4()), "review_producer_unobserved"),
-            ("qualification", "production", "review_producer_unobserved"),
-            ("spec_digest", "0" * 64, "review_subject_mismatch"),
-            ("policy_digest", "0" * 64, "review_policy_mismatch"),
+        attempt = detail("attempts", check["attempt_id"])
+        other_workspace = attempt["workspace"] | {"repository_identity": "0" * 64}
+
+        def different_checkout(table, identity):
+            if table == "attempts" and identity == attempt["attempt_id"]:
+                return attempt | {"workspace": other_workspace}
+            return detail(table, identity)
+
+        with patch.object(store, "detail", side_effect=different_checkout):
+            with self.assertRaises(CodeSenseiError) as replaced:
+                settle_requirement_handoff(store, request)
+            self.assertEqual(replaced.exception.code, "review_subject_mismatch")
+
+        for kind, field, value, expected in (
+            ("acceptance", "acceptance_id", str(uuid.uuid4()), "review_producer_unobserved"),
+            ("acceptance", "evidence_set_digest", "0" * 64, "review_producer_unobserved"),
+            ("acceptance", "qualification", "production", "review_producer_unobserved"),
+            ("acceptance", "spec_digest", "0" * 64, "review_subject_mismatch"),
+            ("acceptance", "policy_digest", "0" * 64, "review_policy_mismatch"),
+            ("evidence", "evidence_id", str(uuid.uuid4()), "review_producer_unobserved"),
+            ("evidence", "run_id", str(uuid.uuid4()), "review_producer_unobserved"),
+            ("evidence", "attempt_id", str(uuid.uuid4()), "review_producer_unobserved"),
+            ("evidence", "spec_digest", "0" * 64, "review_producer_unobserved"),
         ):
-            changed = seal("acceptance", decision | {field: value})
+            table, identity = ("acceptances", decision["acceptance_id"]) if kind == "acceptance" else (
+                "evidence", check["evidence_id"])
+            changed = seal(kind, detail(table, identity) | {field: value})
 
-            def read(table, identity):
-                if table == "acceptances" and identity == decision["acceptance_id"]:
-                    return changed
-                return detail(table, identity)
+            def read(name, key, *, target=(table, identity), replacement=changed):
+                return replacement if (name, key) == target else detail(name, key)
 
-            with self.subTest(field=field), patch.object(store, "detail", side_effect=read):
+            with self.subTest(kind=kind, field=field), patch.object(store, "detail", side_effect=read):
                 with self.assertRaises(CodeSenseiError) as refused:
                     settle_requirement_handoff(store, request)
                 self.assertEqual(refused.exception.code, expected)
+
+        # A valid import receipt cannot authorize settlement without all five retained files.
+        diff_file = store.blob_root / imported["diff_sha256"]
+        saved = diff_file.rename(self.root / "offline-diff")
+        try:
+            with self.assertRaises(CodeSenseiError) as lost:
+                settle_requirement_handoff(store, request)
+            self.assertEqual(lost.exception.code, "review_evidence_missing")
+        finally:
+            saved.rename(diff_file)
 
         raw = {"result": self.bundle["result_bytes"], "outcome": self.bundle["outcome_bytes"]}
         for field in ("criteria", "allowed_paths", "developer_checks"):

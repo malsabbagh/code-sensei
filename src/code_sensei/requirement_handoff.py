@@ -282,7 +282,15 @@ def _owned_review(store: Any, frozen: dict, raw: dict[str, bytes], request: dict
         acceptance = validate("acceptance", store.detail("acceptances", run["acceptance_id"]))
         spec = store.spec(run)
         registration = store.repository(run["repository_registration_id"])
-        rows = [validate("evidence", store.detail("evidence", eid)) for eid in acceptance["evidence_ids"]]
+        if not run["attempts"]:
+            _refuse("review_producer_unobserved", "No verifier attempt is available for this run.")
+        attempt_id = run["attempts"][-1]["attempt_id"]
+        attempt = store.detail("attempts", attempt_id)
+        # Reverification appends history to the run. Only the current decision's subset can supply evidence.
+        ids = acceptance["evidence_ids"]
+        if acceptance["evidence_set_digest"] != digest(sorted(ids)) or not set(ids).issubset(run["evidence_ids"]):
+            _refuse("review_producer_unobserved", "The current acceptance must select evidence owned by this run.")
+        rows = [validate("evidence", store.detail("evidence", eid)) for eid in ids]
     except CodeSenseiError as exc:
         if exc.code in {"run_not_found", "record_missing", "repository_not_registered"}:
             _refuse("review_producer_unobserved", "The frozen story has no matching private verifier evidence.")
@@ -291,19 +299,31 @@ def _owned_review(store: Any, frozen: dict, raw: dict[str, bytes], request: dict
     qualification = "synthetic" if frozen["evidence_mode"] == "fixture" else "production"
     if (run["state"] != "accepted" or run["blockers"] or run["active_attempt_id"] is not None or run["pending_effect_ids"]
             or acceptance["decision"] != "accepted" or acceptance["reasons"]
-            or acceptance["run_id"] != frozen["run_id"] or acceptance["acceptance_id"] != run["acceptance_id"]
+            or run["run_id"] != frozen["run_id"] or acceptance["run_id"] != run["run_id"]
+            or acceptance["acceptance_id"] != run["acceptance_id"]
             or run["qualification"] != qualification or spec["qualification"] != qualification
             or acceptance["qualification"] != qualification
             or route["mode"] != ("fixture" if qualification == "synthetic" else "live")):
         _refuse("review_producer_unobserved", "A qualified, owned independent verifier acceptance is required.")
+    if (attempt.get("attempt_id") != attempt_id or attempt.get("run_id") != run["run_id"]
+            or attempt.get("status") != "completed" or attempt.get("termination_confirmed") is not True):
+        _refuse("review_producer_unobserved", "Verification requires the same completed attempt.")
     subject = canonical_subject(frozen)
+    workspace = attempt.get("workspace")
     if (acceptance["candidate"] != run["candidate"] or canonical_subject(acceptance["candidate"]) != subject
             or spec["task_id"] != frozen["task_id"] or spec["revision"] != frozen["story_revision"]
             or spec["digest"] != acceptance["spec_digest"] or spec["repository"]["base_commit"] != frozen["base_commit"]
             or spec["repository"]["registration_id"] != registration["registration_id"]
+            or type(workspace) is not dict or workspace.get("repository_identity") != registration["identity"]
+            or workspace.get("repository_path") != registration["path"]
             or frozen["repository"] != registration["path"]
             or registration["identity"] != inspect_repository(frozen["repository"], require_clean=False)["identity"]):
         _refuse("review_subject_mismatch", "The owned verifier reviewed a different repository, task or candidate.")
+    for eid, row in zip(ids, rows, strict=True):
+        if (row["evidence_id"] != eid or row["run_id"] != run["run_id"] or row["attempt_id"] != attempt_id
+                or row["spec_digest"] != spec["digest"] or row["producer"]["role"] != "verifier"
+                or row["subject"] != subject or row["qualification"] != qualification):
+            _refuse("review_producer_unobserved", "The verifier evidence differs from its accepted run or candidate.")
     story = {k: frozen[k] for k in ("workflow_id", "story_id", "handoff_id", "operation_key")}
     if (spec["extensions"].get("code-sensei:requirement-story") != story
             or request["task_context_sha256"] != spec["digest"]
@@ -330,9 +350,7 @@ def _owned_review(store: Any, frozen: dict, raw: dict[str, bytes], request: dict
     issuer = record["producer"]
     receipt = record["extensions"].get("code-sensei:review", {})
     artifacts = record["artifacts"]
-    if (record["evidence_id"] not in run["evidence_ids"] or record["run_id"] != run["run_id"]
-            or record["spec_digest"] != spec["digest"] or record["subject"] != subject
-            or record["qualification"] != qualification or record["result"] != "passed"
+    if (record["result"] != "passed"
             or issuer["role"] != "verifier" or issuer["tool"] != "review-sensei" or issuer["version"] != RELEASE
             or len(artifacts) != 4 or type(receipt) is not dict or receipt.get("artifacts") != artifacts[1:]
             or receipt.get("version") != RELEASE or receipt.get("wheel_sha256") != WHEEL_SHA256

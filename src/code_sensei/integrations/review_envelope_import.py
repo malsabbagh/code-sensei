@@ -494,12 +494,11 @@ def persist_and_replay_review_import(store, *, import_key: str, receipt: dict[st
 
     def replay(existing):
         stored = loads(store.get_blob(existing["sha256"]))
-        if stored != receipt or ("originals" in existing and "originals" in ref and existing != ref):
-            _refuse("review_import_conflict", "This import key already holds different Review inputs.",
+        if stored != receipt or ("originals" in ref and existing != ref):
+            _refuse("review_import_conflict", "This key cannot record different or missing originals. Use a separate import key.",
                     exit_code=4, effect_outcome="uncertain")
         if "originals" in existing:
             _retained_originals(store, existing["originals"], stored)
-        # A legacy key has no historical bytes to recover. Never enrich it after the fact.
         return stored
 
     existing = store.setting(name)
