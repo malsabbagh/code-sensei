@@ -21,14 +21,16 @@ Follow this sequence whenever a run is interrupted, times out, fails, or is resu
    ```sh
    code-sensei --state-dir "$STATE" reconcile "$RUN_ID" --key "reconcile-$RUN_ID" --expected-revision "$REV" --json
    ```
-   - On a terminal run (including after a timeout), `reconcile` exits `0` and reports `status: "observed"`.
+   - **Known terminal process:** When the retained run event carries a `process_receipt` matching `process.json`, `reconcile` exits `0` and reports `status: "observed"`.
+   - **Missing or conflicting process evidence:** When `process.json` is present and the run event has a missing or non-matching `process_receipt` (for example, if startup validation failed before `running` persisted), `reconcile` refuses with exit `4`, `provider_control_process_conflict`, and `effect_outcome: "uncertain"`. Preserve all retained files unchanged, stop, and do **not** run follow-on `cancel`, open a second invocation, mint a new key/successor/workspace, or claim a refund/settlement.
    - If the expected revision is stale, read `status` again and pass the current `run_revision`.
 
-3. **Cancel if still active (or confirm terminal state):**
+3. **Cancel if separately authorized after known cessation (or confirm terminal state):**
    ```sh
    code-sensei --state-dir "$STATE" cancel "$RUN_ID" --key "cancel-$RUN_ID" --expected-revision "$REV" --json
    ```
-   - On an already-terminal run, `cancel` exits `0` and reports `status: "observation_only"`.
+   - On a known already-terminal run (after `reconcile` returned `observed`), `cancel` exits `0` and reports `status: "observation_only"`.
+   - Do **not** run `cancel` after `provider_control_process_conflict` (`effect_outcome: "uncertain"`).
 
 4. **Report and stop:**
    Return the observed `run_id`, `state`, `error` / `protocol_errors` / `timed_out`, staged patch path (if `proposal_ready`), and one safe next action for the user to authorize.

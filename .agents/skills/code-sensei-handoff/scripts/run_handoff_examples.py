@@ -81,7 +81,7 @@ def run_examples(work_dir: Path, cli: str = "code-sensei") -> dict:
     pol = _parse_json(out_pol, "requirement-handoff-policy")
     assert rc_pol == 0 and pol["data"]["preselected_hashes"] is False
 
-    # 2. Requirement handoff: admit -> freeze -> read, plus preselected hash and out-of-scope refusals.
+    # 2. Requirement handoff: admit -> freeze -> read, plus preselected hash, OOB, failed check, second freeze, and settle refusals.
     repo = work_dir / "repo"
     base = _init_repo(repo)
     commit_ok, tree_ok, diff_ok = _commit_file(repo, "src/store.py", "VALUE = 2\n", "in-scope change")
@@ -90,6 +90,7 @@ def run_examples(work_dir: Path, cli: str = "code-sensei") -> dict:
     state.mkdir(mode=0o700, exist_ok=True)
 
     run_id = str(uuid.uuid4())
+    proposal_sha = _sha(b"proposal-seed-1")
     admit_req = {
         "run_id": run_id,
         "operation_key": "op-handoff-1",
@@ -119,7 +120,7 @@ def run_examples(work_dir: Path, cli: str = "code-sensei") -> dict:
     bad_payload = _parse_json(out_bad, "admit bad")
     assert rc_bad in (2, 3) and bad_payload["errors"][0]["code"] == "preselected_hashes_forbidden"
 
-    # Valid admit -> freeze -> read
+    # Valid admit -> freeze -> read (distinct proposal vs diff identities, exact clean postimages)
     admit_p = work_dir / "admit.json"
     admit_p.write_text(json.dumps(admit_req), encoding="utf-8")
     rc_admit, _, _ = _run([cli, "--state-dir", str(state), "requirement-handoff", "admit", "--request", str(admit_p), "--json"])
@@ -129,7 +130,7 @@ def run_examples(work_dir: Path, cli: str = "code-sensei") -> dict:
         "run_id": run_id,
         "operation_key": "op-handoff-1",
         "commit": commit_ok,
-        "proposal_sha256": _sha(b"proposal-seed-1"),
+        "proposal_sha256": proposal_sha,
         "model_profile": _model_profile(),
         "developer_check_results": [{
             "check_id": "CHK-unit",
@@ -148,6 +149,133 @@ def run_examples(work_dir: Path, cli: str = "code-sensei") -> dict:
     rc_read, out_read, _ = _run([cli, "--state-dir", str(state), "requirement-handoff", "read", "--run-id", run_id, "--json"])
     read_data = _parse_json(out_read, "read")["data"]
     assert rc_read == 0 and read_data["state"] == "candidate_observed"
+    assert read_data["base_commit"] == base
+    assert read_data["commit"] == commit_ok
+    assert read_data["tree"] == tree_ok
+    assert read_data["diff_sha256"] == diff_ok
+    assert read_data["proposal_sha256"] == proposal_sha
+    assert read_data["proposal_sha256"] != read_data["diff_sha256"]
+    assert read_data["max_submissions"] == 1
+    assert read_data["submissions"] == 1
+    assert read_data["changed_paths"] == ["src/store.py"]
+    assert "src/store.py" in read_data["observed_postimages"]
+    assert read_data["independently_accepted"] is False
+
+    # Candidate receipt on clean HEAD without a reviewer -> blocked (no independent acceptance).
+    cand_manifest = {
+        "schema": "sensei.candidate/1.0",
+        "repository": str(repo),
+        "base_commit": base,
+        "commit": commit_ok,
+        "tree": tree_ok,
+        "diff_sha256": diff_ok,
+        "dirty": False,
+        "untracked_sha256": _sha(b"[]"),
+        "fixture_sha256": _sha(b"fixture-cand-1"),
+        "environment_sha256": _sha(b"env-cand-1"),
+    }
+    cand_p = work_dir / "candidate.json"
+    cand_p.write_text(json.dumps(cand_manifest), encoding="utf-8")
+    rc_cand, out_cand, _ = _run([
+        cli, "--state-dir", str(state), "candidate-receipt",
+        "--repository", str(repo), "--candidate", str(cand_p), "--json",
+    ])
+    cand_data = _parse_json(out_cand, "candidate-receipt")["data"]
+    assert rc_cand == 3
+    assert cand_data["state"] == "blocked"
+    assert "implementation_run_not_observed" in cand_data["reason_codes"]
+    assert cand_data["independently_accepted"] is False
+
+    # Settle refusals: feature review (settlement_target=None), substituted missing blob, and stale head.
+    base_settle = {
+        "run_id": run_id,
+        "operation_key": "op-handoff-1",
+        "frozen_sha256": read_data["frozen_sha256"],
+        "base_commit": base,
+        "commit": commit_ok,
+        "diff_sha256": diff_ok,
+        "story_id": "S1",
+        "review": {
+            "review_receipt_sha256": "1" * 64,
+            "result_sha256": "2" * 64,
+            "outcome_sha256": "3" * 64,
+            "settlement_target": None,
+            "coverage_complete": True,
+            "unresolved_blocking_findings": 0,
+            "verdict": "approved",
+            "covered_paths": ["src/store.py"],
+            "covered_hunks": 1,
+        },
+    }
+    settle_feat_p = work_dir / "settle-feature.json"
+    settle_feat_p.write_text(json.dumps(base_settle), encoding="utf-8")
+    rc_sf, out_sf, _ = _run([cli, "--state-dir", str(state), "requirement-handoff", "settle", "--request", str(settle_feat_p), "--json"])
+    sf_payload = _parse_json(out_sf, "settle feature review")
+    assert rc_sf == 3 and sf_payload["errors"][0]["code"] == "review_scope_mismatch"
+
+    sub_settle = dict(base_settle, review=dict(base_settle["review"], settlement_target="journal:S1:review_candidate"))
+    settle_sub_p = work_dir / "settle-substituted.json"
+    settle_sub_p.write_text(json.dumps(sub_settle), encoding="utf-8")
+    rc_ss, out_ss, _ = _run([cli, "--state-dir", str(state), "requirement-handoff", "settle", "--request", str(settle_sub_p), "--json"])
+    ss_payload = _parse_json(out_ss, "settle substituted")
+    assert rc_ss == 3 and ss_payload["errors"][0]["code"] == "review_evidence_missing"
+
+    stale_settle = dict(sub_settle, commit="0" * 40)
+    settle_stale_p = work_dir / "settle-stale.json"
+    settle_stale_p.write_text(json.dumps(stale_settle), encoding="utf-8")
+    rc_st, out_st, _ = _run([cli, "--state-dir", str(state), "requirement-handoff", "settle", "--request", str(settle_stale_p), "--json"])
+    st_payload = _parse_json(out_st, "settle stale")
+    assert rc_st == 3 and st_payload["errors"][0]["code"] == "requirement_handoff_conflict"
+
+    # Failed developer check refusal consumes submission; second freeze refuses with submission_limit_exceeded.
+    fail_run_id = str(uuid.uuid4())
+    fail_admit_p = work_dir / "admit-fail.json"
+    fail_admit_p.write_text(json.dumps(dict(admit_req, run_id=fail_run_id, operation_key="op-fail-1")), encoding="utf-8")
+    rc_fa, _, _ = _run([cli, "--state-dir", str(state), "requirement-handoff", "admit", "--request", str(fail_admit_p), "--json"])
+    assert rc_fa == 0
+    fail_freeze_p = work_dir / "freeze-fail.json"
+    fail_freeze_p.write_text(json.dumps({
+        "run_id": fail_run_id,
+        "operation_key": "op-fail-1",
+        "commit": commit_ok,
+        "proposal_sha256": _sha(b"proposal-fail"),
+        "model_profile": _model_profile(),
+        "developer_check_results": [{
+            "check_id": "CHK-unit",
+            "passed": False,
+            "evidence_sha256": _sha(f"chk-fail:{fail_run_id}:{commit_ok}".encode("utf-8")),
+            "run_id": fail_run_id,
+            "commit": commit_ok,
+            "tree": tree_ok,
+        }],
+    }), encoding="utf-8")
+    rc_ff, out_ff, _ = _run([cli, "--state-dir", str(state), "requirement-handoff", "freeze", "--request", str(fail_freeze_p), "--json"])
+    ff_payload = _parse_json(out_ff, "freeze failed check")
+    assert rc_ff == 3 and ff_payload["errors"][0]["code"] == "developer_check_failed"
+
+    rc_fread, out_fread, _ = _run([cli, "--state-dir", str(state), "requirement-handoff", "read", "--run-id", fail_run_id, "--json"])
+    fread_data = _parse_json(out_fread, "read after failed freeze")["data"]
+    assert rc_fread == 0 and fread_data["submissions"] == 1
+
+    second_freeze_p = work_dir / "freeze-second.json"
+    second_freeze_p.write_text(json.dumps({
+        "run_id": fail_run_id,
+        "operation_key": "op-fail-1",
+        "commit": commit_ok,
+        "proposal_sha256": _sha(b"proposal-second"),
+        "model_profile": _model_profile(),
+        "developer_check_results": [{
+            "check_id": "CHK-unit",
+            "passed": True,
+            "evidence_sha256": _sha(f"chk-ok2:{fail_run_id}:{commit_ok}".encode("utf-8")),
+            "run_id": fail_run_id,
+            "commit": commit_ok,
+            "tree": tree_ok,
+        }],
+    }), encoding="utf-8")
+    rc_sf2, out_sf2, _ = _run([cli, "--state-dir", str(state), "requirement-handoff", "freeze", "--request", str(second_freeze_p), "--json"])
+    sf2_payload = _parse_json(out_sf2, "freeze second")
+    assert rc_sf2 == 3 and sf2_payload["errors"][0]["code"] == "submission_limit_exceeded"
 
     # Out-of-scope edit refusal
     commit_oob, tree_oob, _ = _commit_file(repo, "outside.py", "OOB = True\n", "out of scope")
@@ -260,6 +388,16 @@ def run_examples(work_dir: Path, cli: str = "code-sensei") -> dict:
         "policy_preselected_hashes": pol["data"]["preselected_hashes"],
         "preselected_refusal_exit": rc_bad,
         "frozen_state": read_data["state"],
+        "proposal_diff_distinct": read_data["proposal_sha256"] != read_data["diff_sha256"],
+        "candidate_receipt_exit": rc_cand,
+        "candidate_receipt_state": cand_data["state"],
+        "candidate_receipt_independently_accepted": cand_data["independently_accepted"],
+        "feature_review_refusal_code": sf_payload["errors"][0]["code"],
+        "substituted_review_refusal_code": ss_payload["errors"][0]["code"],
+        "stale_head_refusal_code": st_payload["errors"][0]["code"],
+        "failed_check_refusal_exit": rc_ff,
+        "failed_check_submissions_consumed": fread_data["submissions"],
+        "second_freeze_refusal_code": sf2_payload["errors"][0]["code"],
         "oob_refusal_exit": rc_oob_f,
         "verify_ok_exit": rc_v_ok,
         "verify_unverified_exit": rc_v_unv,

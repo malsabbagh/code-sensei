@@ -85,8 +85,9 @@ See [references/recovery.md](references/recovery.md) for the exact reconciliatio
    ```sh
    code-sensei --state-dir "$STATE" reconcile "$RUN_ID" --key "$RECONCILE_KEY" --expected-revision "$REV" --json
    ```
-   On a terminal run, `reconcile` exits `0` with `status: "observed"`.
-4. If cancellation is requested on an already-terminal run, `cancel` exits `0` with `status: "observation_only"`.
+   - **Known terminal process (Control 3a):** When the `running` event persisted a matching `process_receipt` matching `process.json`, `reconcile` exits `0` with `status: "observed"`.
+   - **Missing or conflicting process evidence (Control 3b):** When `process.json` exists with a missing or non-matching `process_receipt` (for example, if pre-release workspace verification stopped before the `running` event was written), `reconcile` refuses with exit `4`, `provider_control_process_conflict`, and `effect_outcome: "uncertain"`. Stop immediately: do **not** run follow-on `cancel`, dispatch a second attempt, create a new key/successor/workspace, or claim a refund/settlement.
+4. Only when `reconcile` confirmed a known terminal process and cancellation is separately authorized, `cancel` exits `0` with `status: "observation_only"`.
 5. Only after known cessation and explicit user authorization may a fresh attempt be started with a new `--key`.
 
 ## Stop conditions

@@ -1,52 +1,89 @@
 # Install, update, and remove `code-sensei-prepare`
 
-Copy only this single folder from a reviewed revision of `code-sensei`. Do not perform a global install and do not modify agent or editor settings.
+Copy only this single folder from an immutable reviewed commit SHA of `code-sensei`. Do not perform a global install and do not modify agent or editor settings.
 
 ## 1. Pick and record a reviewed commit SHA
 
-In a separate checkout or archive of `malsabbagh/code-sensei`, inspect and record the exact commit SHA you reviewed:
+In a separate checkout of `malsabbagh/code-sensei`, record the immutable commit SHA you reviewed:
 
 ```sh
-REVIEWED_SHA=$(git -C /path/to/code-sensei rev-parse HEAD)
+SRC="/path/to/code-sensei"
+REVIEWED_SHA=$(git -C "$SRC" rev-parse --verify "HEAD^{commit}")
 echo "$REVIEWED_SHA"
 ```
 
-## 2. Install into a target project (preserve custom copies)
+## 2. Install from an immutable revision (plain `/bin/sh`)
 
-Target path inside your project: `.agents/skills/code-sensei-prepare/`.
-
-Before copying, check whether the destination already exists:
+Target path inside your project: `.agents/skills/code-sensei-prepare/`. Extract from `git archive` into a staging directory, verify `SKILL.md` and absence of symlinks, refuse to overwrite an existing custom copy, swap atomically with backup, and verify readback:
 
 ```sh
-TARGET=".agents/skills/code-sensei-prepare"
+set -eu
+SKILL="code-sensei-prepare"
+SRC="/path/to/code-sensei"
+COMMIT=$(git -C "$SRC" rev-parse --verify "${REVIEWED_SHA}^{commit}")
+TARGET=".agents/skills/$SKILL"
+if [ -L "$TARGET" ]; then
+  echo "Refusing to modify symlink target: $TARGET" >&2
+  exit 1
+fi
+STAGE=$(mktemp -d)
+trap 'rm -rf "$STAGE"' EXIT
+git -C "$SRC" archive --format=tar "$COMMIT" -- ".agents/skills/$SKILL" | tar -xf - -C "$STAGE"
+STAGED="$STAGE/.agents/skills/$SKILL"
+test -f "$STAGED/SKILL.md"
+if find "$STAGED" -type l | grep -q .; then
+  echo "Refusing skill archive containing symlinks" >&2
+  exit 1
+fi
 if [ -e "$TARGET" ]; then
-  echo "Destination exists; compare before updating and do not overwrite custom copies."
-  diff -ru "$TARGET" "/path/to/code-sensei/.agents/skills/code-sensei-prepare"
+  if ! diff -ru "$TARGET" "$STAGED"; then
+    echo "Destination differs from $COMMIT; merge manually before updating." >&2
+    exit 1
+  fi
+  echo "Already matches $COMMIT."
 else
-  mkdir -p .agents/skills
-  cp -R "/path/to/code-sensei/.agents/skills/code-sensei-prepare" "$TARGET"
+  mkdir -p .agents/skills "$STAGE/verify"
+  mv "$STAGED" "$TARGET"
+  git -C "$SRC" archive --format=tar "$COMMIT" -- ".agents/skills/$SKILL" | tar -xf - -C "$STAGE/verify"
+  diff -ru "$TARGET" "$STAGE/verify/.agents/skills/$SKILL"
 fi
 ```
 
-Record the source repository, `$REVIEWED_SHA`, and the installed `code-sensei --version` in your project's notes or change description.
+Record the source repository, `$COMMIT`, and the installed `code-sensei --version` in your project's notes or change description.
 
-## 3. Update
+## 3. Update (backup swap + readback)
 
-1. Inspect the diff between your project's `.agents/skills/code-sensei-prepare` and the new reviewed commit SHA:
+1. Extract the new reviewed commit `$NEW_SHA` to `$STAGE` as above and diff against your installed `$TARGET`:
    ```sh
-   diff -ru .agents/skills/code-sensei-prepare /path/to/code-sensei/.agents/skills/code-sensei-prepare
+   diff -ru ".agents/skills/$SKILL" "$STAGED"
    ```
-2. If you have local customizations, merge changes manually rather than overwriting the folder.
-3. Re-run the bundled verification script against your installed `code-sensei`:
+2. If you have local customizations compared with your recorded `$OLD_SHA` baseline, merge manually rather than overwriting.
+3. Once ready to swap cleanly:
+   ```sh
+   set -eu
+   SKILL="code-sensei-prepare"
+   TARGET=".agents/skills/$SKILL"
+   BACKUP=".agents/skills/.${SKILL}.bak.$$"
+   test ! -L "$TARGET" && test -d "$STAGED" && test -f "$STAGED/SKILL.md"
+   mv "$TARGET" "$BACKUP"
+   if ! mv "$STAGED" "$TARGET"; then
+     mv "$BACKUP" "$TARGET"
+     exit 1
+   fi
+   git -C "$SRC" archive --format=tar "$NEW_COMMIT" -- ".agents/skills/$SKILL" | tar -xf - -C "$STAGE/verify"
+   diff -ru "$TARGET" "$STAGE/verify/.agents/skills/$SKILL"
+   rm -rf "$BACKUP"
+   ```
+4. Re-run the bundled verification script against your installed `code-sensei`:
    ```sh
    python3 .agents/skills/code-sensei-prepare/scripts/run_prepare_examples.py
    ```
 
 ## 4. Remove
 
-1. Check for local customizations first (for example via `git status` or `diff -ru` against the recorded `$REVIEWED_SHA`).
-2. If no custom files need preservation, remove only this folder:
+1. Compare against the recorded `$REVIEWED_SHA` extracted into a temp directory (`diff -ru .agents/skills/code-sensei-prepare "$STAGE/.agents/skills/code-sensei-prepare"`). If custom edits exist, stop and preserve them first.
+2. Confirm `$TARGET` is not a symlink, then remove only this folder:
    ```sh
-   rm -rf .agents/skills/code-sensei-prepare
+   test ! -L .agents/skills/code-sensei-prepare && rm -rf .agents/skills/code-sensei-prepare
    ```
 3. Leave other skill folders and all private `--state-dir` stores untouched.

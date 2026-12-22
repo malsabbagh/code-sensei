@@ -1,7 +1,9 @@
 """Self-contained synthetic Codex local CLI double for offline skill verification.
 
 Reads mode from `CS_DOUBLE_MODE` (`ok`, `invalid-path`, or `timeout`) and appends
-one line per invocation to `CS_DOUBLE_LOG` when set. Uses Python stdlib only.
+one line per invocation to `CS_DOUBLE_LOG` when set. In `timeout` mode, optionally
+writes a synchronization marker to `CS_DOUBLE_READY_FILE` and sleeps for
+`CS_DOUBLE_SLEEP_SECONDS` (default 15s). Uses Python stdlib only.
 """
 
 from __future__ import annotations
@@ -24,17 +26,28 @@ def _extract_bundle_digest(prompt_text: str) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
+    mode = os.environ.get("CS_DOUBLE_MODE", "ok")
     log_path = os.environ.get("CS_DOUBLE_LOG")
     if log_path:
-        Path(log_path).open("a", encoding="utf-8").write(f"called mode={os.environ.get('CS_DOUBLE_MODE', 'ok')}\n")
+        with Path(log_path).open("a", encoding="utf-8") as handle:
+            handle.write(f"called mode={mode}\n")
+            handle.flush()
 
     prompt_text = ""
     if not sys.stdin.isatty():
         prompt_text = sys.stdin.read()
 
-    mode = os.environ.get("CS_DOUBLE_MODE", "ok")
     if mode == "timeout":
-        time.sleep(10)
+        ready_path = os.environ.get("CS_DOUBLE_READY_FILE")
+        if ready_path:
+            target = Path(ready_path)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with target.open("w", encoding="utf-8") as handle:
+                handle.write("ready\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+        sleep_seconds = float(os.environ.get("CS_DOUBLE_SLEEP_SECONDS", "15"))
+        time.sleep(sleep_seconds)
         return 0
 
     output_last_message: Path | None = None

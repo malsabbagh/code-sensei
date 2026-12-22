@@ -77,6 +77,13 @@ jobs:
         env:
           CODE_SENSEI_STANDALONE_BIN: ${{ runner.temp }}/code-only/bin
         run: python -m unittest discover -s tests -v
+      - name: Run standalone skill isolation and contract tests
+        env:
+          CODE_SENSEI_STANDALONE_BIN: ${{ runner.temp }}/code-only/bin
+        run: |
+          mkdir -p "$RUNNER_TEMP/skills-check"
+          cd "$RUNNER_TEMP/skills-check"
+          "$RUNNER_TEMP/code-only/bin/python" -I -B -m unittest discover -s "$GITHUB_WORKSPACE/tests" -p test_skills.py -v
       - name: Check documentation and whitespace
         run: |
           python scripts/check_docs.py

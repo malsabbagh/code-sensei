@@ -88,6 +88,7 @@ def run_examples(work_dir: Path, cli: str = "code-sensei") -> dict:
     assert rc_modes == 0 and modes["data"]["default_backend"] == "direct-local"
     assert modes["data"]["silent_fallback_allowed"] is False
     assert rc_policy == 0 and policy["data"]["new_providers_enabled"] is False
+    assert policy["data"]["silent_fallback"] is False
     assert policy["data"]["dispatch_authorized"] is False
 
     # 2. Absent store with --existing-state must refuse without touching the filesystem.
@@ -140,6 +141,9 @@ def run_examples(work_dir: Path, cli: str = "code-sensei") -> dict:
     rc_budget, out_budget, _ = _run(
         [cli, "--state-dir", str(state_dir), "provider-budget", "codex", "--request", str(task_req_path), "--json"]
     )
+    rc_doctor, out_doctor, _ = _run(
+        [cli, "--state-dir", str(state_dir), "doctor", "--json"]
+    )
     after_files = sorted(p.relative_to(state_dir).as_posix() for p in state_dir.rglob("*") if not p.name.endswith("-shm"))
 
     prov_payload = _parse_json(out_prov, "providers")
@@ -147,8 +151,17 @@ def run_examples(work_dir: Path, cli: str = "code-sensei") -> dict:
     unconf_payload = _parse_json(out_unconf, "prepare unconfigured")
     unsup_payload = _parse_json(out_unsup, "prepare unsupported")
     budget_payload = _parse_json(out_budget, "provider-budget")
+    doctor_payload = _parse_json(out_doctor, "doctor")
 
-    assert rc_prov == 0 and rc_prep == 0 and rc_budget == 0
+    assert rc_prov == 0 and rc_prep == 0 and rc_budget == 0 and rc_doctor == 0
+    codex_view = prov_payload["data"]["providers"][0]
+    assert codex_view["configured"] is True
+    assert codex_view["experimental"] is True
+    assert codex_view["capabilities"]["production_dispatch"] == "unsupported"
+    assert codex_view["capabilities"]["hard_cost_cap"] == "unsupported"
+    assert codex_view["capabilities"]["hard_token_cap"] == "unsupported"
+    assert doctor_payload["data"]["production_dispatch_qualified"] is False
+    assert doctor_payload["data"]["live_inference"] is False
     assert rc_unconf == 3 and unconf_payload["errors"][0]["code"] == "provider_not_configured"
     assert rc_unsup == 3 and unsup_payload["errors"][0]["code"] == "provider_unavailable"
     assert budget_payload["data"]["model_free"] is True
@@ -221,9 +234,24 @@ def run_examples(work_dir: Path, cli: str = "code-sensei") -> dict:
 
     assert rc_simple == 0 and simple_data["selected_route"]["route_id"] == "fast-local"
     assert rc_complex == 0 and complex_data["selected_route"]["route_id"] == "deep-local"
+    ranking_reasons = {
+        reason
+        for entry in simple_data["selection_ranking"]
+        for reason in entry.get("disqualification_reasons", [])
+    }
+    assert {"route_unavailable", "unqualified", "live_provider_not_enabled"} <= ranking_reasons
     assert rc_over == 3 and over_payload["errors"][0]["code"] == "no_qualified_route"
     assert rc_over_read == 0 and over_read_data["state"] == "refused"
     assert over_read_data["refusal"]["dispatches_attempted"] == 0
+    assert "exceeds_cost_budget" in over_read_data["refusal"]["reasons"]
+
+    # Exact replay returns the identical selection digest without re-ranking.
+    rc_replay, out_replay, _ = _run(
+        [cli, "--state-dir", str(routing_state), "story-routing", "select", "--request", str(simple_req), "--json"]
+    )
+    replay_data = _parse_json(out_replay, "replay simple")["data"]
+    assert rc_replay == 0 and replay_data["replayed"] is True
+    assert replay_data["selection_sha256"] == simple_data["selection_sha256"]
 
     # Changed inventory for existing run_id refuses; read recovers original selection.
     modified_routes = [dict(item, measured_cost_units=999) for item in routes]
@@ -252,6 +280,10 @@ def run_examples(work_dir: Path, cli: str = "code-sensei") -> dict:
         "complex_selected": complex_data["selected_route"]["route_id"],
         "overbudget_exit": rc_over,
         "overbudget_dispatches": over_read_data["refusal"]["dispatches_attempted"],
+        "replay_same_digest": replay_data["replayed"] is True and replay_data["selection_sha256"] == simple_data["selection_sha256"],
+        "unconfigured_exit": rc_unconf,
+        "unsupported_exit": rc_unsup,
+        "production_dispatch_qualified": doctor_payload["data"]["production_dispatch_qualified"],
         "conflict_exit": rc_conflict,
         "recovered_selection_sha256": recover_data["selection_sha256"],
     }

@@ -10,7 +10,7 @@ Code Sensei ships three standalone, portable agent skills under `.agents/skills/
 
 ## Installing a skill
 
-Copy only the single skill folder you need from a reviewed commit SHA of `malsabbagh/code-sensei` into your target project's `.agents/skills/<skill-name>/` directory. Each skill folder includes a `references/install.md` with exact copy, diff-before-update, and removal instructions that preserve custom copies and leave global settings untouched.
+Extract only the single skill folder you need from an immutable reviewed commit SHA of `malsabbagh/code-sensei` (via `git archive` into a staging directory, verifying `SKILL.md` and absence of symlinks, diffing against any existing copy, swapping with backup on update, and reading back to confirm) into your target project's `.agents/skills/<skill-name>/` directory. Each skill folder includes a `references/install.md` with plain-`/bin/sh` install, backup-swap update, and baseline-checked removal instructions that preserve custom copies and leave global settings untouched.
 
 ## Offline verification
 
