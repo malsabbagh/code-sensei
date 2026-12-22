@@ -11,6 +11,7 @@ whole-module batches; both protocols retain the same phase and total deadlines.
 from __future__ import annotations
 
 import argparse
+from collections.abc import Collection
 from contextlib import contextmanager, redirect_stdout
 import hashlib
 import io
@@ -35,6 +36,7 @@ REVIEW_SHA256 = "c3c32333d2b601dc58c45f4123a0400b887cf2e407b8ddca1fa9447bad907e6
 REVIEW_PAYLOAD_SHA256 = "9d38f3157929d7d3f9d7c6cd582a8d1333d157ee09c3913dd0b4d1f6b1b927d0"
 REVIEW_URL = "https://github.com/malsabbagh/review-sensei/releases/download/v0.9.5/review_sensei-0.9.5-py3-none-any.whl"
 FIXTURES = ("tests/fixtures/fake_codex.py", "tests/fixtures/fake_gh.py")
+HARNESS_DOCS = frozenset({"docs/executor-support-matrix.md", "docs/handoff-campaign-report.md"})
 MAX_ARTIFACT_BYTES = 32 * 1024 * 1024
 PHASE_SECONDS = 600
 QUALIFICATION_SECONDS = 1500
@@ -492,18 +494,33 @@ def snapshot_artifact(source: Path, directory: Path) -> tuple[Path, str]:
     return target, hashlib.sha256(data).hexdigest()
 
 
-def snapshot_harness(source: Path, work: Path) -> str:
-    """Freeze reviewed test/fixture/lock inputs before slow installation begins."""
-    inventory = json.loads((source / "distribution-inventory.json").read_text(encoding="utf-8"))
-    inputs = {"tools/qualify_installed.py", "tools/qualify_runtime.py", "tools/qualify_handoff.py", "requirements-dev.lock"} | {
-        path for path in inventory["sdist_sources"]
+def harness_inputs(source_files: Collection[str]) -> set[str]:
+    """Select paths from the sdist inventory or the matching producer's tracked file names.
+
+    Each qualification creates a fresh snapshot and runs its own copied verifier.
+    The producer binding rejects other commits and run attempts before this step.
+    """
+    if not HARNESS_DOCS.issubset(source_files):
+        raise ValueError("missing installed harness documentation")
+    return {"tools/qualify_installed.py", "tools/qualify_runtime.py", "tools/qualify_handoff.py",
+            "requirements-dev.lock", *HARNESS_DOCS} | {
+        path for path in source_files
         if path.startswith("tests/") and path not in {"tests/test_distribution.py", "tests/test_skills.py"}}
+
+
+def snapshot_harness(source: Path, work: Path) -> str:
+    """Freeze reviewed tests, fixtures, docs and lock before slow installation begins."""
+    inventory = json.loads((source / "distribution-inventory.json").read_text(encoding="utf-8"))
+    inputs = harness_inputs(inventory["sdist_sources"])
     values = {relative: (source / relative).read_bytes() for relative in sorted(inputs)}
     (work / "qualify_installed.py").write_bytes(values["tools/qualify_installed.py"])
     (work / "requirements-dev.lock").write_bytes(values["requirements-dev.lock"])
     (work / "tools").mkdir()
     (work / "tools" / "qualify_runtime.py").write_bytes(values["tools/qualify_runtime.py"])
     (work / "tools" / "qualify_handoff.py").write_bytes(values["tools/qualify_handoff.py"])
+    (work / "docs").mkdir()
+    for relative in HARNESS_DOCS:
+        (work / relative).write_bytes(values[relative])
     (work / "fixtures").mkdir()
     for relative in FIXTURES:
         (work / "fixtures" / Path(relative).name).write_bytes(values[relative])
@@ -550,6 +567,16 @@ def verify_harness(work: Path, expected_sha256: str):
     manifest = json.loads((work / 'harness-manifest.json').read_text())
     if not isinstance(manifest, list) or json_digest(manifest) != expected_sha256:
         raise ValueError('frozen harness manifest identity changed')
+    docs = work / 'docs'
+    if docs.is_symlink() or not docs.is_dir():
+        raise ValueError('frozen installed documentation inventory changed')
+    try:
+        actual_docs = {path.relative_to(work).as_posix() for path in docs.iterdir()}
+    except OSError as exc:
+        raise ValueError('frozen installed documentation inventory changed') from exc
+    if actual_docs != HARNESS_DOCS:
+        raise ValueError('frozen installed documentation inventory changed')
+    recorded_docs = set()
     installed_paths = set()
     for row in manifest:
         if not isinstance(row, dict) or set(row) != {'path', 'sha256'} or not is_sha(row['sha256']):
@@ -559,6 +586,9 @@ def verify_harness(work: Path, expected_sha256: str):
             raise ValueError('invalid frozen harness path')
         if relative in {'tools/qualify_installed.py', 'requirements-dev.lock'}:
             paths = [work / Path(relative).name]
+        elif relative in HARNESS_DOCS:
+            recorded_docs.add(relative)
+            paths = [work / relative]
         elif relative in {'tools/qualify_runtime.py', 'tools/qualify_handoff.py'}:
             paths = [work / relative]
         elif relative.startswith('tests/') and relative not in {'tests/test_distribution.py', 'tests/test_skills.py'}:
@@ -577,6 +607,8 @@ def verify_harness(work: Path, expected_sha256: str):
     actual = {str(p.relative_to(work / 'installed-tests')) for p in (work / 'installed-tests').rglob('*') if p.is_file()}
     if installed_paths != actual:
         raise ValueError('frozen installed test inventory changed')
+    if recorded_docs != HARNESS_DOCS:
+        raise ValueError('frozen installed documentation inventory changed')
 
 
 @contextmanager

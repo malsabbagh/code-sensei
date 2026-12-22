@@ -6,6 +6,9 @@ submission, run task checks, open a Store, register trust or change durable stat
 The installed `code-sensei` command supports the registered fixture rehearsal below
 and a separate, opt-in configured-provider handoff.
 Issue #12 still requires a qualified actual campaign and separate E1 evidence.
+See the [executor support matrix](executor-support-matrix.md) and the
+[redacted two-harness campaign report](handoff-campaign-report.md) for current
+driver boundaries and recorded macOS/Docker observations.
 
 The [public example](examples/handoff-campaign/campaign.json) is generated from
 the synthetic fixture in [the campaign tests](../tests/test_handoff_campaign.py).

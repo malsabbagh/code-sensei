@@ -53,16 +53,28 @@ class QualificationShardTests(unittest.TestCase):
         root = Path(__file__).resolve().parents[1]
         inventory = auditor.load_inventory(root)
         tests = {str(path.relative_to(root)) for path in (root / 'tests').rglob('test_*.py')}
-        self.assertFalse(tests - set(inventory['sdist_sources']))
+        docs = {'docs/executor-support-matrix.md', 'docs/handoff-campaign-report.md'}
+        self.assertFalse((tests | docs) - set(inventory['sdist_sources']))
         manifest = set((root / 'MANIFEST.in').read_text().splitlines())
-        self.assertTrue({'include ' + path for path in tests} <= manifest)
-        inputs = {'tools/qualify_installed.py', 'tools/qualify_runtime.py', 'tools/qualify_handoff.py', 'requirements-dev.lock'} | {
+        self.assertTrue({'include ' + path for path in tests | docs} <= manifest)
+        inputs = docs | {'tools/qualify_installed.py', 'tools/qualify_runtime.py',
+                         'tools/qualify_handoff.py', 'requirements-dev.lock'} | {
             path for path in inventory['sdist_sources']
             if path.startswith('tests/') and path not in {'tests/test_distribution.py', 'tests/test_skills.py'}}
         producer = {'source_files': {path: hashlib.sha256((root / path).read_bytes()).hexdigest() for path in inputs}}
         with tempfile.TemporaryDirectory() as directory:
-            observed = qualifier.snapshot_harness(root, Path(directory))
+            work = Path(directory)
+            observed = qualifier.snapshot_harness(root, work)
+            qualifier.verify_harness(work, observed)
+            self.assertEqual({path.relative_to(work).as_posix() for path in (work / 'docs').iterdir()}, docs)
+            for path in docs:
+                self.assertEqual((work / path).read_bytes(), (root / path).read_bytes())
         self.assertEqual(observed, self.shards.harness_digest(producer))
+        for path in docs:
+            with self.subTest(path=path), mock.patch.dict(producer['source_files'], {path: '0' * 64}):
+                self.assertNotEqual(observed, self.shards.harness_digest(producer))
+            with self.subTest(missing=path), self.assertRaisesRegex(ValueError, 'missing installed harness documentation'):
+                qualifier.harness_inputs(inputs - {path})
 
     @classmethod
     def setUpClass(cls):
@@ -83,7 +95,7 @@ class QualificationShardTests(unittest.TestCase):
         q = self.shards
         binding = {'run_id': '1234', 'run_attempt': '2', 'event': 'pull_request',
                    'source_commit': 'c' * 40, 'source_tree': 'd' * 40,
-                   'source_files': {name: 'a' * 64 for name in ('requirements-dev.lock',
+                   'source_files': {name: 'a' * 64 for name in ('requirements-dev.lock', *qualifier.HARNESS_DOCS,
                        'tools/qualify_installed.py', 'tools/qualify_runtime.py', 'tools/qualify_handoff.py', 'tests/test_a.py')}}
         producer = binding | {'format_version': 1, 'os_profile': system, 'python_profile': python,
             'producer_job_key': f'producer / {system} / Python {python}',
@@ -777,6 +789,7 @@ packages = ["code_sensei"]
             files = {'tools/qualify_installed.py': b'original qualifier', 'requirements-dev.lock': b'original lock',
                      'tools/qualify_runtime.py': b'original runtime qualifier',
                      'tools/qualify_handoff.py': b'original handoff preparation tool',
+                     **{path: b'original doc' for path in qualifier.HARNESS_DOCS},
                      'tests/fixtures/fake_codex.py': b'original worker', 'tests/fixtures/fake_gh.py': b'original boundary',
                      'tests/test_a.py': b'original test'}
             for name, data in files.items():
@@ -787,14 +800,41 @@ packages = ["code_sensei"]
             for relative in ('qualify_installed.py', 'requirements-dev.lock', 'installed-tests/test_a.py',
                              'tools/qualify_runtime.py',
                              'tools/qualify_handoff.py',
+                             *qualifier.HARNESS_DOCS,
                              'installed-tests/fixtures/fake_codex.py', 'fixtures/fake_codex.py'):
                 path = work / relative; original = path.read_bytes(); path.write_bytes(b'changed')
                 with self.subTest(path=relative), self.assertRaises(ValueError):
                     qualifier.verify_harness(work, expected)
                 path.write_bytes(original)
-            (work / 'installed-tests/test_extra.py').write_bytes(b'new test')
-            with self.assertRaises(ValueError):
+            for relative in ('installed-tests/test_extra.py', 'docs/extra.md'):
+                path = work / relative
+                path.write_bytes(b'unexpected input')
+                with self.subTest(path=relative), self.assertRaises(ValueError):
+                    qualifier.verify_harness(work, expected)
+                path.unlink()
+
+    def test_current_snapshot_requires_its_docs_directory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            expected = qualifier.snapshot_harness(Path(__file__).resolve().parents[1], work)
+            (work / 'docs').rename(work / 'saved-docs')
+            with self.assertRaisesRegex(ValueError, 'frozen installed documentation inventory changed'):
                 qualifier.verify_harness(work, expected)
+
+    def test_predecessor_manifest_cannot_qualify_current_documentation(self):
+        # A new qualification must bind both documents to the same run and source revision.
+        for has_docs in (False, True):
+            with self.subTest(has_docs=has_docs), tempfile.TemporaryDirectory() as directory:
+                work = Path(directory)
+                qualifier.snapshot_harness(Path(__file__).resolve().parents[1], work)
+                if not has_docs:
+                    (work / 'docs').rename(work / 'saved-docs')
+                self.assertEqual((work / 'docs').exists(), has_docs)
+                manifest = work / 'harness-manifest.json'
+                legacy = [row for row in json.loads(manifest.read_text()) if row['path'] not in qualifier.HARNESS_DOCS]
+                manifest.write_text(json.dumps(legacy))
+                with self.assertRaisesRegex(ValueError, 'frozen installed documentation inventory changed'):
+                    qualifier.verify_harness(work, qualifier.json_digest(legacy))
 
     def test_evidence_export_excludes_arbitrary_json_and_private_fields(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1323,6 +1363,7 @@ packages = ["code_sensei"]
             files = {"tools/qualify_installed.py": b"synthetic harness", "requirements-dev.lock": b"first lock",
                      "tools/qualify_runtime.py": b"first runtime qualifier",
                      "tools/qualify_handoff.py": b"first handoff preparation tool",
+                     **{path: b"first doc" for path in qualifier.HARNESS_DOCS},
                      "tests/test_example.py": b"first test", "tests/fixtures/fake_codex.py": b"first codex",
                      "tests/fixtures/fake_gh.py": b"first gh"}
             for relative, data in files.items():
