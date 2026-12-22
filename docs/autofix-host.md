@@ -1,0 +1,154 @@
+# Exercise preview recovery across two job processes
+
+`autofix-host` is an installed, synthetic qualification command. Live hosted
+execution is disabled. The normal [local proposal](autofix.md) and
+[independent checks](autofix-verification.md) retain their existing setup.
+
+## Trusted boundary
+
+Keep one operator-owned controller on local storage. Only the controller
+opens its dedicated SQLite State, private receipt directory and enrolled
+service. A real runner must never receive those directories or a shell as
+that account. Here separate local client processes stand in for two job
+deliveries at this boundary. They exercise recovery without provisioning
+infrastructure, establishing GitHub identity or using live credentials.
+
+| Evidence | Supported fixture |
+| --- | --- |
+| Controller | Single operator on Darwin or Linux, private local storage, fresh lease per registration |
+| Installation | Installed CodeSensei package version and hash of its checked payload, recorded Python version and platform |
+| Generation | Byte-pinned [synthetic process](../tests/fixtures/autofix/host_provider.py), configured `codex` protocol, `synthetic-model`, high effort, `native-only` |
+| Destination | Local inert process with no home or credential source and no model or remote API |
+| Verification | Frozen JSON scalar check plus a regression check, disposable Git tree, no PR or model-selected executable |
+| Publication | Unavailable. A passing check conveys no acceptance, approval, signature, DCO or publishing authority |
+
+The process environment contains the system executable path and C locale.
+The test plants unusable canaries for provider, GitHub, OIDC, home and cache
+variables and requires the inert process to observe none. This demonstrates
+the environment boundary of the fixture. No OS containment or egress guarantee
+for arbitrary code follows. An unrecognized binary, missing data-only oracle
+or unsupported route refuses. Do not copy an operator's home, session,
+catalog or credentials to a runner.
+
+## Enroll one frozen case
+
+Start with a fresh private temporary directory and the installed CLI.
+The [fixture helper](../tests/fixtures/autofix/host_fixture.py) exposes
+`prepare(root, cli)`. It builds a synthetic Git repository, configures the
+inert executable in dedicated State, and returns paths for the following
+commands. The [installed tests](../tests/test_autofix_host.py) show the
+full invocation and verification. Run them from the matching source checkout
+using the interpreter of the installed wheel.
+
+```sh
+python -m unittest discover -s tests -p test_autofix_host.py -v
+```
+
+The trusted operator supplies absolute paths and a dedicated State with
+only the pinned provider configuration. The controller and Review
+service directories must be absent under existing private parents outside
+State and the source repository. The case is a
+[`sensei.autofix-request/1` document](../tests/fixtures/autofix/request.json)
+with `source_id`, `source_sha256` and `operation_key` omitted. Keep
+`source_kind`, the actor and every other field frozen. Use `expires_at` as
+the maximum authorized expiry. The event can shorten this interval.
+
+```sh
+code-sensei --state-dir "$STATE" autofix-host register --fixture \
+  --controller "$CONTROLLER" --review-service "$SERVICE" \
+  --case "$CASE" --repository "$CHECKOUT" --oracle "$ORACLE" --json
+code-sensei --state-dir "$STATE" autofix-host capabilities \
+  --controller "$CONTROLLER" --json
+```
+
+Registration generates an owner-only controller key and a distinct
+domain-separated Review key for this fixture. Store both locally. Only
+the trusted co-located Review service, after its own admission checks, may
+authorize an actual event. Never expose this command or its key directory
+to an untrusted job. Keep the request and admission proof private.
+
+```sh
+code-sensei --state-dir "$STATE" autofix-host authorize \
+  --controller "$CONTROLLER" --review-service "$SERVICE" \
+  --request "$REQUEST" --admission-output "$ADMISSION" --json
+```
+
+The first authorization records the request, its operation key and the
+authenticated event binding. Repeating the exact request can produce a new
+private copy at an absent path. Another event cannot replace that request.
+Expired, unsigned, altered, fork or mismatched subjects stop before generation.
+
+## Dispatch and recover
+
+The controller uses this fixed command with its own trusted paths. A job
+provides an authenticated delivery. No caller-supplied command, executable
+or output location travels inside the request.
+
+```sh
+preview_step() {
+  code-sensei --state-dir "$STATE" autofix-host "$1" \
+    --controller "$CONTROLLER" --request "$REQUEST" --admission "$ADMISSION" --json
+}
+preview_step baseline
+# Continue only for reproduced with matched evidence.
+preview_step propose
+# From another process, including after a lost acknowledgement.
+preview_step read
+# Continue only after observing proposal_ready for the same operation.
+preview_step verify
+```
+
+Use `--read-only` with baseline or verify to require a prior observation.
+Each successful command returns the original versioned `data` and an
+authenticated `extensions["code-sensei:autofix-host-v1"]` reference.
+The envelope can describe a hold or failed verification. Check its status.
+An unobserved submission remains held. On contention or cancellation inspect
+the existing native operation. Use the original revision-bound cancellation
+procedure in [configured providers](configured-providers.md). Never change
+keys, workspaces, State, accounts or models to obtain another submission.
+
+The enrolled Review service compares the expected controller UUID, phase,
+operation key, complete request SHA-256 and SHA-256 of the entire canonical
+`data` object including its digest. Verify the lowercase HMAC-SHA256 in
+`mac_sha256` with the 32-byte private `admission.key` using the ASCII prefix
+`code-sensei:autofix-host-response/1`, a single NUL byte, then the canonical
+reference omitting only `mac_sha256`. Require `qualification=synthetic`,
+`live_enabled=false`, `accepted=false` and `workspace_reusable=false`.
+A digest alone is insufficient. Never forward this key to generation,
+verification, a runner or a publisher.
+
+Only the co-located trusted Review service can request a private patch copy.
+Select an absent file in an existing private directory outside the source,
+controller, service and State. The controller reopens the native evidence
+and original checkout before creating the 0400 file. No bytes are printed.
+
+```sh
+code-sensei --state-dir "$STATE" autofix-host read \
+  --controller "$CONTROLLER" --request "$REQUEST" --admission "$ADMISSION" \
+  --review-service "$SERVICE" --patch-output "$PRIVATE_PATCH" --json
+```
+
+The trusted controller can reopen the baseline, native proposal and tested
+tree with `autofix_host.verified_evidence`. A separate publisher would need
+its own authenticated handoff, live approval, current head and independently
+qualified route. This experiment grants no such authority.
+
+## Revoke and preserve evidence
+
+Stop new deliveries. If a job owns the controller, observe it and use its
+native cancellation procedure when authorized. Then revoke access.
+
+```sh
+code-sensei --state-dir "$STATE" autofix-host revoke --controller "$CONTROLLER" --json
+```
+
+Revocation and expiry stop new work and exports. Preserve both stores,
+locks, original package, native captures, charge records and check receipts.
+A stale lease, one-sided restore, missing record, changed artifact or missing
+State is an incident. Stop the caller, restrict access and investigate the
+original owner. Never recreate a missing half, reset an intent or substitute
+an Actions artifact. Remove disposable job copies after inspection under
+operator retention policy. Retain unresolved charges indefinitely, including
+after expiry. Never reuse the generation workspace. Unknown process
+cessation or remote settlement remains unknown. See
+[ADR0030](adr/0030-autofix-host.md) for rollback and the remaining hosted gates.

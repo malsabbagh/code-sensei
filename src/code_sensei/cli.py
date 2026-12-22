@@ -12,6 +12,31 @@ from .errors import CodeSenseiError
 from .validation import canonical_bytes, load_json
 
 
+def _host_commands(parser):
+    sub = parser.add_subparsers(dest="action", required=True)
+    for action in ("register", "authorize", "capabilities", "baseline", "propose", "read", "verify", "revoke"):
+        p = sub.add_parser(action, allow_abbrev=False)
+        p.add_argument("--controller", required=True)
+        p.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+        if action in {"register", "authorize", "read"}:
+            p.add_argument("--review-service", required=action != "read")
+        if action == "register":
+            p.add_argument("--case", required=True)
+            p.add_argument("--repository", required=True)
+            p.add_argument("--oracle", required=True)
+            p.add_argument("--fixture", action="store_true")
+        if action in {"authorize", "baseline", "propose", "read", "verify"}:
+            p.add_argument("--request", required=True)
+            if action == "authorize":
+                p.add_argument("--admission-output", required=True)
+            else:
+                p.add_argument("--admission", required=True)
+        if action in {"baseline", "verify"}:
+            p.add_argument("--read-only", action="store_true")
+        if action == "read":
+            p.add_argument("--patch-output")
+
+
 def parser():
     root = argparse.ArgumentParser(prog="code-sensei", description="Local development tasks with configured experimental providers and manual patch review.")
     root.add_argument("--version", action="version", version=f"code-sensei {__version__} (API/schema 1.0)")
@@ -23,6 +48,7 @@ def parser():
         p.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
         return p
     p = command("guide"); p.add_argument("name", nargs="?", default="fixture", choices=("fixture", "operations", "contracts", "qualification", "ordered"))
+    _host_commands(command("autofix-host"))
     p = command("configure-provider"); p.add_argument("provider"); p.add_argument("--config", required=True)
     inspect_help = "Open the explicitly selected existing State read-only, without initialization."
     command("providers").add_argument("--existing-state", action="store_true", help=inspect_help)
@@ -251,6 +277,13 @@ def main(argv=None):
             return exc.code
         if args.command == "provider-operation" and args.include_reservation and not json_output:
             raise CodeSenseiError("invalid_cli", "Use --json with --include-reservation.")
+        if args.command == "autofix-host":
+            from .autofix_host import EXTENSION, command
+            result, receipt = command(args)
+            output = envelope(args.command, data=result, operation_key=receipt["operation_key"])
+            output["extensions"][EXTENSION] = receipt
+            print(canonical_bytes(output).decode())
+            return 0
         if args.command == "manager-handoff-policy":
             from .manager_handoff import reader_policy
             live_profile = load_json(args.live_profile) if args.live_profile else None

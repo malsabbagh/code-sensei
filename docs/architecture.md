@@ -1,5 +1,9 @@
 # Architecture
 
+The [synthetic hosted-preview controller](autofix-host.md) exercises
+independent job clients with one durable local owner. See
+[ADR0030](adr/0030-autofix-host.md) for the enrollment and recovery limits.
+
 The [direct autofix adapter](autofix.md) binds a versioned repair request
 to the configured provider owner. [ADR0028](adr/0028-autofix-operation.md)
 records reservation, historical lookup and private export boundaries.
