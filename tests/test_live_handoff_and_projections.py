@@ -375,7 +375,10 @@ class ReviewEnvelopeImportTests(unittest.TestCase):
                 pretty = svc.import_review_envelope(**bundle, import_key="pretty",
                     request_envelope_bytes=req_bytes, result_envelope_bytes=env_bytes)
                 self.assertEqual(pretty, stored)
-                self.assertEqual(read_review_originals(svc._store, import_key="pretty"), (stored, {
+                with patch.object(svc._store, "setting", wraps=svc._store.setting) as lookup:
+                    originals = read_review_originals(svc._store, import_key="pretty")
+                    lookup.assert_called_once()
+                self.assertEqual(originals, (stored, {
                     "request_envelope": req_bytes, "result_envelope": env_bytes, "diff": diff,
                     "result": bundle["result_bytes"], "outcome": bundle["outcome_bytes"]}))
                 # Dict-only readback must not downgrade or overwrite an existing originals pointer.
@@ -398,8 +401,13 @@ class ReviewEnvelopeImportTests(unittest.TestCase):
                 finally:
                     unavailable.rename(target)
                 for single_key in ("request_envelope_bytes", "result_envelope_bytes"):
-                    with self.subTest(single_key=single_key), self.assertRaises(CodeSenseiError):
-                        svc.import_review_envelope(**bundle, import_key="half", **{single_key: req_bytes})
+                    with self.subTest(single_key=single_key):
+                        with self.assertRaises(CodeSenseiError) as partial:
+                            svc.import_review_envelope(**bundle, import_key="half", **{single_key: req_bytes})
+                        self.assertEqual(partial.exception.code, "invalid_request")
+                with self.assertRaises(CodeSenseiError) as absent:
+                    read_review_originals(svc._store, import_key="half")
+                self.assertEqual(absent.exception.code, "review_import_unobserved")
                 # Dict-only projections stay readable; replays never synthesize missing historical bytes.
                 with self.assertRaises(CodeSenseiError) as upgrade:
                     svc.import_review_envelope(**bundle, import_key="imp-1",

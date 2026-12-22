@@ -220,7 +220,7 @@ class OwnedReviewTests(ServiceFixture, unittest.TestCase):
 
     def test_only_current_matching_verifier_acceptance_can_settle(self):
         from code_sensei.integrations.reviewsensei import ReviewSenseiAdapter
-        from code_sensei.requirement_handoff import _owned_review
+        from code_sensei.requirement_handoff import _owned_review, _verify_retained_review
 
         key = "offline-story"
         store = self.service._store
@@ -262,6 +262,17 @@ class OwnedReviewTests(ServiceFixture, unittest.TestCase):
             outcome_sha=imported["outcome_sha256"], covered_hunks=imported["covered_hunks"])
         request["review"]["import_key"] = key
 
+        for field, value, expected in (
+            ("tree", "0" * 40, "review_subject_mismatch"),
+            ("diff_sha256", "0" * 64, "review_subject_mismatch"),
+            ("policy_sha256", "0" * 64, "review_policy_mismatch"),
+        ):
+            with self.subTest(frozen_field=field):
+                with self.assertRaises(CodeSenseiError) as changed_subject:
+                    _verify_retained_review(store, frozen | {field: value}, request["review"],
+                                            request["review"]["settlement_target"])
+                self.assertEqual(changed_subject.exception.code, expected)
+
         # A fresh verification keeps older run history outside the current acceptance.
         self.assertLess(set(decision["evidence_ids"]), set(accepted["evidence_ids"]))
         without_check = [eid for eid in accepted["evidence_ids"] if eid != check["evidence_id"]]
@@ -272,6 +283,21 @@ class OwnedReviewTests(ServiceFixture, unittest.TestCase):
                 self.assertEqual(missing.exception.code, "review_producer_unobserved")
 
         detail = store.detail
+        expanded = sorted([*decision["evidence_ids"], str(uuid.uuid4())])
+        unrelated = seal("acceptance", decision | {"evidence_ids": expanded, "evidence_set_digest": digest(expanded)})
+
+        def expanded_decision(table, identity):
+            if table == "acceptances" and identity == decision["acceptance_id"]:
+                return unrelated
+            if table == "evidence":
+                self.assertIn(identity, accepted["evidence_ids"])
+            return detail(table, identity)
+
+        with patch.object(store, "detail", side_effect=expanded_decision):
+            with self.assertRaises(CodeSenseiError) as unowned:
+                settle_requirement_handoff(store, request)
+            self.assertEqual(unowned.exception.code, "review_producer_unobserved")
+
         attempt = detail("attempts", check["attempt_id"])
         other_workspace = attempt["workspace"] | {"repository_identity": "0" * 64}
 

@@ -163,16 +163,20 @@ class ReviewPreflightTests(ServiceFixture, unittest.TestCase):
         bundle.update(result_bytes=result, outcome_bytes=outcome, allow_legacy_fixture=True)
         bundle["result_envelope"].update(result_sha256=sha(result), outcome_sha256=sha(outcome))
 
-        def cli(*arguments):
+        def cli(*arguments, expected_error=None):
             process = subprocess.run([sys.executable, "-m", "code_sensei", "--state-dir", str(self.state),
                 "--json", *arguments], check=False, capture_output=True, timeout=30)
+            if expected_error:
+                self.assertNotEqual(process.returncode, 0)
+                self.assertEqual(json.loads(process.stdout)["errors"][0]["code"], expected_error)
+                return
             self.assertEqual(process.returncode, 0, process.stdout.decode() + process.stderr.decode())
             return json.loads(process.stdout)["data"]
 
-        def bind(service, values, import_key, *, via_cli=False):
+        def bind(service, values, import_key, *, via_cli=False, cli_error=None):
             rq = (json.dumps(values["request_envelope"], indent=2) + "\n").encode()
             re = (json.dumps(values["result_envelope"], indent=4) + "\n").encode()
-            if via_cli:
+            if via_cli or cli_error:
                 args = ["review-envelope-import", "--import-key", import_key, "--allow-legacy-fixture",
                         "--wheel-sha256", WHEEL_SHA256]
                 for flag, raw in (("request", rq), ("result", re), ("outcome-bytes", values["outcome_bytes"]),
@@ -180,7 +184,9 @@ class ReviewPreflightTests(ServiceFixture, unittest.TestCase):
                     path = self.root / (flag + ".input")
                     path.write_bytes(raw)
                     args.extend(["--" + flag, str(path)])
-                imported = cli(*args)
+                imported = cli(*args, expected_error=cli_error)
+                if cli_error:
+                    return
             else:
                 imported = service.import_review_envelope(**values, import_key=import_key,
                     request_envelope_bytes=rq, result_envelope_bytes=re)
@@ -241,6 +247,22 @@ class ReviewPreflightTests(ServiceFixture, unittest.TestCase):
             with self.subTest(field=field), self.assertRaises(CodeSenseiError) as invalid:
                 bind(self.service, unrelated, "invalid-" + field)
             self.assertEqual(invalid.exception.code, expected)
+            if field == "result":
+                bind(self.service, unrelated, "invalid-cli-result", cli_error=expected)
+
+        for label, changes, expected in (
+            ("nonzero", {"exit_code": 1}, "review_not_complete"),
+            ("unverified", {"verification": bundle["result_envelope"]["verification"] | {"status": "incomplete"}},
+             "review_not_complete"),
+            ("unknown-effect", {"effect_certainty": "unknown"}, "review_effect_unconfirmed"),
+            ("contradiction", {"publication_status": "published", "effect_certainty": "none"}, "review_evidence_mismatch"),
+        ):
+            unrelated = deepcopy(bundle)
+            unrelated["result_envelope"].update(changes)
+            with self.subTest(label=label):
+                with self.assertRaises(CodeSenseiError) as invalid:
+                    bind(self.service, unrelated, label)
+                self.assertEqual(invalid.exception.code, expected)
 
         not_review = deepcopy(bundle)
         not_review["result_envelope"]["schema"] = "other/1"

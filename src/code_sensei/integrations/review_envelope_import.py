@@ -516,21 +516,28 @@ def persist_and_replay_review_import(store, *, import_key: str, receipt: dict[st
         return replay(loads(row[0]))
 
 
-def read_review_import(store, *, import_key: str) -> dict[str, Any]:
-    """Read back a previously imported envelope receipt without rerunning Review."""
+def _read_review_link(store, import_key: str) -> tuple[dict, dict]:
+    """Load the validated receipt and its immutable link from one setting lookup."""
     if type(import_key) is not str or not _IMPORT_KEY.fullmatch(import_key):
         _refuse("invalid_request", "Supply a valid bounded import_key.")
     ref = store.setting(_IMPORT_SETTING_PREFIX + import_key)
     if ref is None:
         _refuse("review_import_unobserved", "No review import receipt is stored for this key.", exit_code=4)
+    if type(ref) is not dict or type(ref.get("sha256")) is not str or not _HEX64.fullmatch(ref["sha256"]):
+        _refuse("review_evidence_invalid", "The stored review import link is corrupted.", exit_code=4)
     stored = loads(store.get_blob(ref["sha256"]))
     if stored.get("review_import_sha256") != digest({k: v for k, v in stored.items() if k != "review_import_sha256"}):
         _refuse("review_evidence_invalid", "The stored review import receipt is corrupted.", exit_code=4)
-    return stored
+    return stored, ref
+
+
+def read_review_import(store, *, import_key: str) -> dict[str, Any]:
+    """Read back a previously imported envelope receipt without rerunning Review."""
+    receipt, _ = _read_review_link(store, import_key)
+    return receipt
 
 
 def read_review_originals(store, *, import_key: str) -> tuple[dict, dict[str, bytes]]:
     """Read the exact five inputs of a keyed import. Data validation does not authenticate an actor."""
-    receipt = read_review_import(store, import_key=import_key)
-    refs = store.setting(_IMPORT_SETTING_PREFIX + import_key).get("originals")
-    return receipt, _retained_originals(store, refs, receipt)
+    receipt, ref = _read_review_link(store, import_key)
+    return receipt, _retained_originals(store, ref.get("originals"), receipt)

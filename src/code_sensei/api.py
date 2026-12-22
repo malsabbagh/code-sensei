@@ -428,6 +428,8 @@ class RunService:
             import_review_envelope as _import_envelope,
             persist_and_replay_review_import,
         )
+        if (request_envelope_bytes is None) != (result_envelope_bytes is None):
+            raise CodeSenseiError("invalid_request", "Supply both original Review envelopes together or omit both.")
         receipt = _import_envelope(
             request_envelope=request_envelope,
             result_envelope=result_envelope,
@@ -446,7 +448,7 @@ class RunService:
             # Historical dict-only callers supplied no wrapper file bytes. Keep their projection
             # readable without inventing originals or authorizing a settlement from it.
             originals = None
-            if request_envelope_bytes is not None or result_envelope_bytes is not None:
+            if request_envelope_bytes is not None:
                 originals = {"request_envelope": request_envelope_bytes, "result_envelope": result_envelope_bytes,
                              "diff": raw_diff, "result": result_bytes, "outcome": outcome_bytes}
             return persist_and_replay_review_import(self._store, import_key=import_key, receipt=receipt, originals=originals)
