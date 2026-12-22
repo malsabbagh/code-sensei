@@ -130,7 +130,7 @@ def validate_config(raw):
     reported = model_name(raw["expected_reported_model"])
     if raw["format"] == FORMATTER_FORMAT and not (
             backend == "ollama" and route["inference"] == "cloud" and context == "native-only"
-            and cli["version"] == f"{FORMATTER_VERSION} (Claude Code)"
+            and effort == "max" and turns == 64 and cli["version"] == f"{FORMATTER_VERSION} (Claude Code)"
             and selected == reported == FORMATTER_MODEL):
         refuse("claude_local_formatter_profile_unsupported")
     return {"format": raw["format"], "provider_id": PROVIDER_ID, "backend": backend,
@@ -138,14 +138,12 @@ def validate_config(raw):
             "effort": effort, "context": context, "max_turns": turns, "backend_config": route}
 
 
-def bound_config(raw, binding):
-    """Use the same task/installation match for command construction and decoding."""
-    config = validate_config(raw)
+def check_config_binding(config, binding):
+    """Match already validated installation and task inputs for construction and decoding."""
     if (binding["backend"] != config["backend"] or binding["requested_model"] != config["model"]
             or binding["expected_reported_model"] != config["expected_reported_model"]
             or binding["requested_effort"] != config["effort"] or binding["context"] != config["context"]):
         refuse("claude_local_configuration_mismatch")
-    return config
 
 
 def capabilities(raw):

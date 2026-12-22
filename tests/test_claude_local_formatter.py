@@ -4,6 +4,7 @@ import json
 import unittest
 
 from code_sensei.errors import CodeSenseiError
+from code_sensei.executors.claude_local import create_adapter
 from code_sensei.local_provider_adapters import adapter_invocation, decoder, normalize_configuration
 from code_sensei.validation import canonical_bytes
 from test_local_provider_adapters import PROPOSAL, binding, configuration, descriptor, wire
@@ -18,7 +19,7 @@ class ClaudeFormatterTests(unittest.TestCase):
     def setUp(self):
         self.cfg = configuration("claude-code", backend="ollama")
         inner = self.cfg["adapter_configuration"]
-        inner.update(format="claude-local/2", context="native-only",
+        inner.update(format="claude-local/2", context="native-only", effort="max", max_turns=64,
                      model=self.selected, expected_reported_model=self.selected)
         inner["backend_config"].update(inference="cloud", saved_model=self.selected)
         inner["executable"]["version"] = "2.1.220 (Claude Code)"
@@ -27,7 +28,7 @@ class ClaudeFormatterTests(unittest.TestCase):
             "path": "/synthetic", "settings_file": descriptor("/synthetic/home/.ollama/config.json", "c"),
             "model_pointer": ["integrations", "claude", "models", 0]}
         self.b = binding("claude-code", "ollama") | {
-            "requested_model": self.selected, "context_policy": "native-only"}
+            "requested_model": self.selected, "context_policy": "native-only", "requested_effort": "max"}
         base = {"session_id": self.b["attempt_id"]}
         self.init = base | {
             "type": "system", "subtype": "init", "uuid": "init-1", "model": self.selected,
@@ -51,7 +52,9 @@ class ClaudeFormatterTests(unittest.TestCase):
             "is_error": False, "permission_denials": [], "api_error_status": None, "num_turns": 2,
             "terminal_reason": "completed", "stop_reason": "tool_use", "structured_output": copy.deepcopy(PROPOSAL),
             "result": json.dumps(PROPOSAL, indent=2, sort_keys=True),
-            "modelUsage": {self.selected: {"webSearchRequests": 0, "canonicalModel": self.selected, "provider": "firstParty"}},
+            "modelUsage": {self.selected: {"canonicalModel": self.selected, "provider": "firstParty",
+                "inputTokens": 15, "outputTokens": 9, "cacheReadInputTokens": 3, "cacheCreationInputTokens": 0,
+                "webSearchRequests": 0, "costUSD": 0.0001, "contextWindow": 16000, "maxOutputTokens": 2048}},
             "usage": {"output_tokens": 6, "iterations": [], "server_tool_use": {"web_search_requests": 0, "web_fetch_requests": 0}}}
         self.events = [self.init, self.tokens, self.tokens | {"uuid": "counter-2"},
                        self.thought, self.call, self.ack, self.result]
@@ -82,6 +85,49 @@ class ClaudeFormatterTests(unittest.TestCase):
         self.assertEqual(observation["diagnostics"], {
             "qualification": "native_unqualified", "reported_schema_formatter": "StructuredOutput"})
 
+    def test_nonextended_adapter_records_the_matched_invocation_and_honors_its_explicit_content_limit(self):
+        # Exercise the passive adapter itself, as distinct from the shared owner (outer profile /1).
+        cfg = {k: v for k, v in self.cfg["adapter_configuration"].items() if k != "runtime_closure"}
+        b = {k: self.b[k] for k in ("backend", "run_id", "attempt_id", "bundle_digest",
+                                     "requested_model", "requested_effort")}
+        b.update(provider_id="claude-code", expected_reported_model=self.selected, context="native-only",
+                 writable_outputs=sorted(self.b["writable_outputs"]))
+        make = create_adapter().new_decoder
+        native = make(b, self.cfg["limits"], configuration=cfg)
+        native.feed("stdout", wire(*self.events))
+        tool = self.call["message"]["content"][0]
+        self.assertEqual(native.finish(exit_code=0)["tool_observation"], {"reported_tools": ["StructuredOutput"],
+            "observed_invocations": [{"name": tool["name"], "call_id": tool["id"], "acknowledged": True}]})
+        self.assertNotIn(tool["id"], json.dumps(self.observe(self.events)))
+        small = make(b, self.cfg["limits"], configuration=cfg, max_content_bytes=2)
+        with self.assertRaises(CodeSenseiError) as caught:
+            small.feed("stdout", wire(self.init, self.call))
+        self.assertEqual(caught.exception.code, "claude_local_proposal_text_invalid")
+
+    def test_minimum_terminal_model_usage_is_explicit_typed_and_never_substituted_for_settlement(self):
+        sample = self.result["modelUsage"][self.selected]
+        for key in sample:
+            with self.subTest(missing=key):
+                self.assert_held([*self.events[:-1], self.result | {"modelUsage": {
+                    self.selected: {k: v for k, v in sample.items() if k != key}}}], "claude_local_usage_invalid")
+        for key in ("inputTokens", "outputTokens", "cacheReadInputTokens", "cacheCreationInputTokens",
+                    "contextWindow", "maxOutputTokens", "costUSD"):
+            for invalid in (None, False, -1, "0"):
+                with self.subTest(key=key, bad=invalid):
+                    self.assert_held([*self.events[:-1], self.result | {"modelUsage": {
+                        self.selected: sample | {key: invalid}}}], "claude_local_usage_invalid")
+        self.assertGreater(sample["costUSD"], 0)
+        reported = self.observe(self.events)["reported_usage"]
+        self.assertIsNone(reported["input_tokens"])     # The per-model count cannot fill absent terminal counters.
+        self.assertIsNone(reported["cost_micro_usd"])  # No terminal total_cost_usd was supplied.
+        self.assertIsNone(reported["financial_settlement"])
+
+    def test_valid_echo_alone_cannot_replace_terminal_structured_output(self):
+        for terminal in ({k: v for k, v in self.result.items() if k != "structured_output"},
+                         self.result | {"structured_output": None}):
+            self.assertEqual(json.loads(terminal["result"]), PROPOSAL)
+            self.assert_held([*self.events[:-1], terminal], "claude_local_proposal_binding_mismatch")
+
     def test_old_profile_never_treats_formatter_as_an_empty_tool_inventory(self):
         cfg = copy.deepcopy(self.cfg)
         cfg["adapter_configuration"]["format"] = "claude-local/1"
@@ -104,7 +150,8 @@ class ClaudeFormatterTests(unittest.TestCase):
         other_model = self.assistant_model + ":other"
         for change in (
                 {"executable": wrong_cli, "runtime_closure": inner["runtime_closure"] | {"claude_on_path": wrong_cli}},
-                {"context": "include"}, {"expected_reported_model": self.assistant_model},
+                {"context": "include"}, {"effort": "high"}, {"effort": None}, {"max_turns": 1}, {"max_turns": 63},
+                {"expected_reported_model": self.assistant_model},
                 {"model": other_model, "expected_reported_model": other_model,
                  "backend_config": inner["backend_config"] | {"saved_model": other_model}},
                 {"backend_config": inner["backend_config"] | {"saved_model": other_model}},
@@ -116,6 +163,13 @@ class ClaudeFormatterTests(unittest.TestCase):
                 {"expected_assistant_model": "arbitrary"}):
             with self.subTest(change=change), self.assertRaises(CodeSenseiError) as caught:
                 normalize_configuration("claude-code", self.cfg | {"adapter_configuration": inner | change})
+            self.assertEqual(caught.exception.effect_outcome, "not_sent")
+        # The decoder facade itself revalidates the full closure before projecting the inner protocol config.
+        for key, value in (("claude_on_path", wrong_cli), ("model_pointer", ["models", 0]), ("path", "/other")):
+            cfg = self.cfg | {"adapter_configuration": inner | {"runtime_closure": inner["runtime_closure"] | {key: value}}}
+            with self.subTest(closure=key), self.assertRaises(CodeSenseiError) as caught:
+                decoder(cfg, self.b, self.cfg["limits"])
+            self.assertEqual(caught.exception.code, "local_provider_runtime_closure_invalid")
             self.assertEqual(caught.exception.effect_outcome, "not_sent")
         with self.assertRaises(CodeSenseiError) as caught:
             decoder(self.cfg, self.b | {"requested_model": self.assistant_model}, self.cfg["limits"])
@@ -154,7 +208,7 @@ class ClaudeFormatterTests(unittest.TestCase):
                        {"parent_tool_use_id": "other"}, {"origin": {"kind": "human"}}, {"unexpected": True}):
             self.assert_held([self.init, self.call, self.ack | change, self.result])
 
-    def test_other_actions_models_stream_schemas_and_implicit_terminal_tools_never_succeed(self):
+    def test_other_actions_models_and_stream_schemas_never_succeed(self):
         message = self.call["message"]
         original = message["content"][0]
         for block in (original | {"name": "Other"}, original | {"type": "server_tool_use"},
@@ -171,9 +225,6 @@ class ClaudeFormatterTests(unittest.TestCase):
                   self.call | {"type": "rate_limit_event", "rate_limit_info": {"status": "allowed"}},
                   self.call | {"type": "future.event"}):
             self.assert_held([self.init, e, *self.events[4:]])
-        cfg = copy.deepcopy(self.cfg)
-        cfg["adapter_configuration"]["format"] = "claude-local/1"
-        self.assert_held([self.init | {"tools": []}, self.result], "claude_local_tool_observed", cfg=cfg)
 
     def test_progress_cannot_smuggle_events_or_become_usage(self):
         for change in ({"estimated_tokens_delta": True}, {"estimated_tokens_delta": -1},

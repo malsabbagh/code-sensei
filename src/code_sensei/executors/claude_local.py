@@ -8,13 +8,14 @@ from __future__ import annotations
 
 import json
 
-from .claude_local_config import PROVIDER_ID, absolute_path, bound_config, capabilities, refuse, validate_config
+from .claude_local_config import PROVIDER_ID, absolute_path, capabilities, check_config_binding, refuse, validate_config
 from .claude_local_protocol import ClaudeLocalDecoder, validate_binding, response_schema
 
 
 def build_invocation(raw, task_binding, locations):
+    config = validate_config(raw)
     binding = validate_binding(task_binding)
-    config = bound_config(raw, binding)
+    check_config_binding(config, binding)
     requirements = task_binding.get("required_guarantees", [])
     if type(requirements) is not list or requirements:
         # No implied satisfaction of a new hard guarantee by an unqualified flag.

@@ -14,7 +14,9 @@ from uuid import UUID
 
 from ..errors import CodeSenseiError
 from ..validation import canonical_bytes
-from .claude_local_config import CONTEXTS, EFFORTS, FORMATTER_FORMAT, PROVIDER_ID, bound_config, model_name, refuse
+from .claude_local_config import (
+    CONTEXTS, EFFORTS, FORMATTER_FORMAT, PROVIDER_ID, check_config_binding, model_name, refuse, validate_config,
+)
 from .claude_local_formatter import FORMATTER, SchemaFormatter
 
 _MAX_INTEGER = 2**53 - 1
@@ -159,9 +161,12 @@ class ClaudeLocalDecoder:
         if any(type(limits[k]) is not int or not 1 <= limits[k] <= bounds[k] for k in names):
             refuse("claude_local_limits_invalid")
         self._limits = {k: limits[k] for k in names}
-        config = bound_config(configuration, self._binding) if configuration is not None else None
-        self._formatter = (SchemaFormatter(self._fail, self._validate_proposal, self._limits["max_record_bytes"])
-                           if config is not None and config["format"] == FORMATTER_FORMAT else None)
+        self._formatter = None
+        if configuration is not None:
+            config = validate_config(configuration)
+            check_config_binding(config, self._binding)
+            if config["format"] == FORMATTER_FORMAT:
+                self._formatter = SchemaFormatter(self._fail, self._validate_proposal, self._limits["max_record_bytes"])
         self._pending = bytearray()
         self._counts = {"stdout": 0, "stderr": 0}
         self._hashes = {name: hashlib.sha256() for name in self._counts}
@@ -354,9 +359,7 @@ class ClaudeLocalDecoder:
         proposal = event.get("structured_output")
         self._validate_proposal(proposal)
         if self._formatter is not None:
-            self._formatter.complete(event, proposal)
-        elif event.get("stop_reason") == "tool_use":
-            self._fail("claude_local_tool_observed")
+            self._formatter.complete(event)
         self._usage = self._reported_usage(event)
         self._terminal = proposal
 
@@ -378,6 +381,8 @@ class ClaudeLocalDecoder:
         try:
             encoded = canonical_bytes(proposal)
         except CodeSenseiError:
+            if self._formatter is None:
+                raise  # Preserve the legacy authority-document error.
             self._fail("claude_local_proposal_limit")
         if len(encoded) > self._limits["max_proposal_bytes"]:
             self._fail("claude_local_proposal_limit")
@@ -417,14 +422,18 @@ class ClaudeLocalDecoder:
         if not self._initialized or self._terminal is None:
             self._fail("claude_local_terminal_missing")
         if self._finished is None:
-            tools = [FORMATTER] if self._formatter is not None else []
+            formatter = self._formatter
+            tools = {"reported_tools": [], "observed_invocations": []}
+            if formatter is not None:
+                tools = {"reported_tools": [FORMATTER], "observed_invocations": [{
+                    "name": FORMATTER, "call_id": formatter.call_id, "acknowledged": formatter.acknowledged}]}
             self._finished = {"provider_id": PROVIDER_ID, "backend": self._binding["backend"],
                 "protocol_status": "complete", "native_session_id": self._binding["attempt_id"],
                 "native_turn_id": None, "requested_model": self._binding["requested_model"],
                 "reported_model": self._binding["expected_reported_model"],
                 "requested_effort": self._binding["requested_effort"], "reported_effort": self._reported_effort,
                 "effective_effort": None, "reported_usage": self._usage, "structured_response": self._terminal,
-                "failure_classification": None, "tool_observation": {"reported_tools": tools, "observed_invocations": list(tools)},
+                "failure_classification": None, "tool_observation": tools,
                 "context_observation": None, "backend_route_observation": None,
                 "capture": {stream: {"bytes": self._counts[stream], "sha256": self._hashes[stream].hexdigest()}
                             for stream in self._counts}, "protocol_records": self._records,

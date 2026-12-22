@@ -363,9 +363,11 @@ class _Decoder:
         self._initialized_session = None
         if self.provider == "claude-code":
             inner = self.config["adapter_configuration"]
+            # The full profile, including its closure, was normalized above. The owner rechecks the
+            # executable/settings fingerprints at release. The passive wire parser takes only inner fields.
+            options = {"extended_wire": True, "max_content_bytes": self.limits.max_proposal_bytes} if self.extended else {}
             self.native = create_adapter().new_decoder(self.binding, self.limits.to_dict(),
-                configuration={k: v for k, v in inner.items() if k != "runtime_closure"},
-                extended_wire=self.extended, max_content_bytes=self.limits.max_proposal_bytes if self.extended else 65536)
+                configuration={k: v for k, v in inner.items() if k != "runtime_closure"}, **options)
         elif self.provider == "antigravity":
             if "workspace" not in binding:
                 _fail("local_provider_binding_invalid")

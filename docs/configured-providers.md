@@ -230,6 +230,10 @@ Ollama Cloud task, select `adapter_configuration.format: "claude-local/2"` only
 for the following combination:
 
 - `backend: "ollama"`, `backend_config.inference: "cloud"`, `context: "native-only"`.
+- Set `effort: "max"` and `max_turns: 64` explicitly. These were the settings
+  used by the installed CLI. They are not evidence of effective effort or a
+  count or limit on billed requests. Other effort/turn settings are not
+  admitted by this formatter profile.
 - `model`, `expected_reported_model` and the launcher's bound `saved_model` all
   equal `deepseek-v4.1-flash:cloud`.
 - Both fingerprinted Claude descriptors have version `2.1.220 (Claude Code)`;
@@ -243,7 +247,11 @@ formatter input for the current bundle and writable paths, one matching success
 acknowledgement, and the same proposal in both terminal result representations.
 Only the assistant-message model field uses the exact separate spelling
 `deepseek-v4.1-flash`; init and terminal model usage must identify the configured
-`:cloud` model. Progress estimates are not added to usage. An unexpected field
+`:cloud` model. The per-model wire record must include nonnegative input,
+output and cache token counts, context/output limits and cost, an explicit
+zero web-search count, and both native identity labels. These figures and
+progress estimates never fill missing terminal usage or establish billing
+settlement. An unexpected field
 in the exchange, a denial, another tool/model, or a missing or inconsistent
 result fails closed. Do not retry a consumed or uncertain task to change formats.
 

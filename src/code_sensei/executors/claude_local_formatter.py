@@ -6,6 +6,7 @@ identity/usage are reports, never proof of the serving backend or settlement.
 from __future__ import annotations
 
 import re
+from decimal import Decimal
 
 from ..errors import CodeSenseiError
 from ..provider_wire import loads_wire
@@ -23,8 +24,9 @@ _AGENTS = {"claude", "Explore", "general-purpose", "Plan"}
 _CAPABILITIES = {"interrupt_receipt_v1", "interrupt_cancel_queued_v1", "msg_lifecycle_v1"}
 _TERMINAL_USAGE = {"input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens", "output_tokens",
                    "server_tool_use", "service_tier", "cache_creation", "inference_geo", "iterations", "speed"}
-_MODEL_USAGE = {"inputTokens", "outputTokens", "cacheReadInputTokens", "cacheCreationInputTokens", "webSearchRequests",
-               "costUSD", "contextWindow", "maxOutputTokens", "canonicalModel", "provider"}
+_MODEL_COUNTS = {"inputTokens", "outputTokens", "cacheReadInputTokens", "cacheCreationInputTokens",
+                 "contextWindow", "maxOutputTokens"}
+_MODEL_USAGE = _MODEL_COUNTS | {"webSearchRequests", "costUSD", "canonicalModel", "provider"}
 _THINKING = _ENVELOPE | {"subtype", "estimated_tokens", "estimated_tokens_delta"}
 _ASSISTANT = {"id", "type", "role", "model", "content", "usage", "context_management"}
 _TERMINAL = _ENVELOPE | {
@@ -111,7 +113,8 @@ class SchemaFormatter:
         self.validate_proposal(block["input"])
         self.call_id, self.proposal = block["id"], block["input"]
 
-    def complete(self, event, proposal):
+    def complete(self, event):
+        proposal = event.get("structured_output")
         if (not self.acknowledged or set(event) - _TERMINAL or "uuid" not in event
                 or event.get("terminal_reason") != "completed" or event.get("stop_reason") != "tool_use"
                 or "api_error_status" not in event or self.proposal != proposal
@@ -121,15 +124,21 @@ class SchemaFormatter:
         if type(event.get("modelUsage")) is not dict or set(event["modelUsage"]) != {FORMATTER_MODEL}:
             self.fail("claude_local_model_mismatch")
         model_usage = event["modelUsage"][FORMATTER_MODEL]
-        if model_usage.get("canonicalModel") != FORMATTER_MODEL or model_usage.get("provider") != "firstParty":
+        if type(model_usage) is not dict or set(model_usage) != _MODEL_USAGE:
+            self.fail("claude_local_usage_invalid")
+        if model_usage["canonicalModel"] != FORMATTER_MODEL or model_usage["provider"] != "firstParty":
             self.fail("claude_local_model_mismatch")  # Native labels, not authenticated provenance.
+        # Per-model figures are native telemetry only. Never backfill missing terminal counters or cost.
+        cost = model_usage["costUSD"]
+        if (not all(_count(model_usage[k]) for k in _MODEL_COUNTS)
+                or type(cost) not in (int, Decimal) or cost < 0):
+            self.fail("claude_local_usage_invalid")
         usage = event.get("usage")
-        if (set(model_usage) - _MODEL_USAGE or type(usage) is not dict or set(usage) - _TERMINAL_USAGE
-                or usage.get("iterations") != []):
+        if type(usage) is not dict or set(usage) - _TERMINAL_USAGE or usage.get("iterations") != []:
             self.fail("claude_local_usage_invalid")
         server = usage.get("server_tool_use")
         if (type(server) is not dict or set(server) != {"web_search_requests", "web_fetch_requests"}
-                or not all(type(n) is int and n == 0 for n in [*server.values(), model_usage.get("webSearchRequests")])):
+                or not all(type(n) is int and n == 0 for n in [*server.values(), model_usage["webSearchRequests"]])):
             self.fail("claude_local_tool_observed")
         try:
             echo = loads_wire(event["result"], max_bytes=self.max_record_bytes)
