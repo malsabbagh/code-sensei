@@ -36,6 +36,9 @@ jobs:
           python-version: '3.14.10'
           cache: pip
           cache-dependency-path: requirements-dev.lock
+      # This source-only policy suite must use the standard library; no project dependencies are installed yet.
+      - name: Test merge-approval readback policy (source only)
+        run: python -I -m unittest discover -s tools -p test_verify_merge_approvals.py -v
       - name: Install locked build and test dependencies
         run: python -m pip --isolated install --require-hashes -r requirements-dev.lock
       - name: Build candidate artifacts
