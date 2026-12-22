@@ -84,7 +84,7 @@ def inventory_receipt(binding, producer, ids):
 
 
 def discover_inventory(root: Path):
-    """Independent producer discovery; distribution-only tests are not installed."""
+    """Independent producer discovery; distribution and standalone-skill tests are not installed."""
     def flatten(suite):
         for item in suite:
             if isinstance(item, unittest.TestSuite):
@@ -95,7 +95,11 @@ def discover_inventory(root: Path):
     suite = loader.discover(str(root / 'tests'))
     if loader.errors:
         raise ValueError('producer inventory discovery failed')
-    ids = [identifier for identifier in flatten(suite) if not identifier.startswith('test_distribution.')]
+    ids = [
+        identifier
+        for identifier in flatten(suite)
+        if not identifier.startswith(('test_distribution.', 'test_skills.'))
+    ]
     make_schedule(ids)
     return sorted(ids)
 
