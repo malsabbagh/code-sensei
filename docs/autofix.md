@@ -62,8 +62,10 @@ one sorted list of existing regular text files. Paths must be literal,
 distinct and free of case or ancestor aliases. Hidden components, instruction
 files and CODEOWNERS are protected. Every file's Git blob and executable bit
 must match. The configured owner's file and aggregate snapshot limits apply.
-Only the opaque key, expected behavior and declared native plan inputs enter
-the prompt. Native context, credential handling and process limits follow the
+The task encodes the opaque key and expected behavior as a single JSON
+value. Only these values and declared native plan inputs enter the prompt.
+The file allowlist and independent checker enforce scope even if the model
+misreads the data. Native context, credential handling and process limits follow the
 existing [provider policy](configured-providers.md).
 
 ## Submit once

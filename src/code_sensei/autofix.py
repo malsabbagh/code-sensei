@@ -23,7 +23,10 @@ from .workspace import isolated_git
 
 _OPERATION = "configured-provider-operation:"
 _SUBJECT = "autofix-subject:"
-_EVIDENCE_ERRORS = (OSError, ValueError, TypeError, AttributeError, KeyError, RuntimeError, sqlite3.Error)
+# An incomplete retained document may lack a key or have the wrong shape.
+# I/O failures are reported separately and must never authorize another run.
+_DOCUMENT_ERRORS = (ValueError, TypeError, AttributeError, KeyError, RecursionError)
+_STORAGE_ERRORS = (OSError, sqlite3.Error)
 
 
 def _fail(code, *, uncertain=False):
@@ -39,6 +42,8 @@ def _backend(config):
 
 
 def _available(store, config):
+    if not store.blob_root.is_dir():
+        _fail("store_missing")
     if sys.platform not in {"darwin", "linux"}:
         _fail("provider_platform_unsupported")
     if store.setting("provider-config:" + config["digest"]) != config:
@@ -174,7 +179,10 @@ def retained(store, request):
     try:
         record, _, config = _native(store, request, None)
         return _verified(store, request, record, config)
-    except _EVIDENCE_ERRORS as exc:
+    except _STORAGE_ERRORS as exc:
+        raise CodeSenseiError("autofix_evidence_unavailable", "Check access to the original State.", exit_code=5,
+                              effect_outcome="uncertain") from exc
+    except _DOCUMENT_ERRORS as exc:
         raise CodeSenseiError("autofix_history_conflict", "Preserve the original evidence.", exit_code=5,
                               effect_outcome="uncertain") from exc
 
@@ -210,9 +218,11 @@ def _result(request, state, reason, *, reservation=None, record=None, config=Non
 
 def _export(store, repository, record, output):
     target = Path(output)
-    if (not target.is_absolute() or ".." in target.parts or not target.name
-            or target.resolve().is_relative_to(store.root.resolve())
-            or target.resolve().is_relative_to(Path(repository).resolve())):
+    # Never dereference a supplied leaf. The descriptor-based writer also
+    # requires an absent entry and rejects a changed directory or symlink.
+    if (not target.is_absolute() or ".." in target.parts or not target.name or target.is_symlink()
+            or target.parent.resolve().is_relative_to(store.root.resolve())
+            or target.parent.resolve().is_relative_to(Path(repository).resolve())):
         _fail("autofix_export_unsafe")
     patch = record["proposal"]
     data = read_regular(record["output"], "proposed.patch", max_bytes=4 * 1048576, private=True,
@@ -246,7 +256,9 @@ def read(store, request, *, repository, patch_output=None):
         return result
     except CodeSenseiError as exc:
         return _result(request, "held", exc.code)
-    except _EVIDENCE_ERRORS:
+    except _STORAGE_ERRORS:
+        return _result(request, "held", "autofix_evidence_unavailable")
+    except _DOCUMENT_ERRORS:
         return _result(request, "held", "autofix_history_conflict")
 
 
@@ -279,6 +291,8 @@ def propose(store, request, *, repository):
             check_plan(request, plan)
             if len(render_prompt(plan)) > 1048576:
                 _fail("provider_prompt_too_large")
+            # The owner may already have committed its reservation when a
+            # later admission fails. Only readback can establish the effect.
             preflight = False
             owner.run_once(store, provider, request=native, key=key, output=None,
                            expected_plan_digest=plan["digest"], expected_configuration_digest=config["digest"],
@@ -286,6 +300,8 @@ def propose(store, request, *, repository):
     except CodeSenseiError as exc:
         if preflight and exc.effect_outcome == "not_sent":
             return _result(request, "refused", exc.code)
-    except _EVIDENCE_ERRORS:
+    except _STORAGE_ERRORS:
+        return _result(request, "held", "autofix_evidence_unavailable")
+    except _DOCUMENT_ERRORS:
         return _result(request, "held", "autofix_history_conflict")
     return read(store, request, repository=repository)
