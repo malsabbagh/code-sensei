@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+from contextvars import ContextVar
 import fcntl
 import hashlib
 import json
@@ -29,6 +30,7 @@ _OID = re.compile(r"[0-9a-f]{40}\Z")
 _MAX_FILE_BYTES = 1024 * 1024
 _MAX_CANDIDATE_BYTES = 8 * 1024 * 1024
 _SCRATCH = ".code-sensei-scratch"
+_ISOLATED_GIT = ContextVar("isolated_git", default=False)
 _GIT_ENV_BLOCK = {
     "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
     "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_CONFIG",
@@ -49,7 +51,22 @@ def _digest(value: Any) -> str:
     return hashlib.sha256(_json_bytes(value)).hexdigest()
 
 
+@contextlib.contextmanager
+def isolated_git():
+    """Apply a clean environment to nested source observations in this context only."""
+    token = _ISOLATED_GIT.set(True)
+    try:
+        yield
+    finally:
+        _ISOLATED_GIT.reset(token)
+
+
 def _env(overrides: dict[str, str] | None = None) -> dict[str, str]:
+    if _ISOLATED_GIT.get():
+        return {"PATH": os.defpath, "LC_ALL": "C", "TZ": "UTC", "GIT_TERMINAL_PROMPT": "0",
+                "GIT_OPTIONAL_LOCKS": "0", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+                "GIT_ATTR_NOSYSTEM": "1", "GIT_ALLOW_PROTOCOL": "", "GIT_NO_REPLACE_OBJECTS": "1",
+                "GIT_NO_LAZY_FETCH": "1"}
     result = {k: v for k, v in os.environ.items() if k not in _GIT_ENV_BLOCK and not k.startswith("GIT_CONFIG_KEY_") and not k.startswith("GIT_CONFIG_VALUE_")}
     result.update({"LC_ALL": "C", "GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0"})
     if overrides:

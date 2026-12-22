@@ -20,9 +20,10 @@ class RunService:
     not authenticate a human from a name or claim. Injected synthetic transports
     are operator configuration, never portable task permissions.
     """
-    def __init__(self, state_dir=None, *, _lookup_only=False, _inspect_only=False):
+    def __init__(self, state_dir=None, *, _lookup_only=False, _inspect_only=False, _existing_only=False):
         try:
-            self._store = Store(state_dir or default_state_dir(), _lookup_only=_lookup_only or _inspect_only)
+            self._store = Store(state_dir or default_state_dir(), _lookup_only=_lookup_only or _inspect_only,
+                                _existing_only=_existing_only)
         except CodeSenseiError as exc:
             if not _lookup_only:
                 raise
@@ -71,6 +72,18 @@ class RunService:
     def prepare_provider_task(self, provider, *, request):
         from .local_provider_runtime import prepare
         return prepare(self._store, provider, request=request)
+
+    def autofix_capabilities(self):
+        from .autofix import capabilities
+        return capabilities(self._store)
+
+    def autofix_propose(self, *, request, repository):
+        from .autofix import propose
+        return propose(self._store, request, repository=repository)
+
+    def autofix_read(self, *, request, repository, patch_output=None):
+        from .autofix import read
+        return read(self._store, request, repository=repository, patch_output=patch_output)
 
     def provider_context(self, provider="muse", *, output):
         """Private local-only startup snapshot, without a remote model request."""

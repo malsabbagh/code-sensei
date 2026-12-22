@@ -1,0 +1,291 @@
+"""A direct local adapter to the one configured-provider owner.
+
+Only propose may reserve a submission. Inspection and recovery always use the
+original native operation. No review, test, application or publication occurs.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+import os
+from pathlib import Path
+import sqlite3
+import sys
+
+from . import __version__, local_provider_runtime as owner
+from .artifact_io import read_regular, stage_regular
+from .autofix_contract import RESULT, request_digest, require_fresh, validate_request
+from .autofix_source import check_plan, repository_path, source, task
+from .errors import CodeSenseiError
+from .local_provider_tasks import render_prompt, verify_task
+from .provider_evidence import lifetime_observation, validated_proposal
+from .validation import canonical_bytes, digest, screen_sensitive
+from .workspace import isolated_git
+
+_OPERATION = "configured-provider-operation:"
+_SUBJECT = "autofix-subject:"
+_EVIDENCE_ERRORS = (OSError, ValueError, TypeError, AttributeError, KeyError, RuntimeError, sqlite3.Error)
+
+
+def _fail(code, *, uncertain=False):
+    raise CodeSenseiError(code, "Preserve the original autofix request, State and native evidence.",
+                         exit_code=5 if uncertain else 3, effect_outcome="uncertain" if uncertain else "not_sent")
+
+
+def _backend(config):
+    inner = config["adapter_configuration"]
+    if inner.get("backend") == "ollama":
+        return "ollama-" + inner["backend_config"]["inference"]
+    return config.get("route", {}).get("backend", inner.get("backend"))
+
+
+def _available(store, config):
+    if sys.platform not in {"darwin", "linux"}:
+        _fail("provider_platform_unsupported")
+    if store.setting("provider-config:" + config["digest"]) != config:
+        _fail("provider_configuration_changed")
+    inner = config["adapter_configuration"]
+    if not inner.get("effort"):
+        _fail("autofix_effort_unsupported")
+    if store.root.resolve() != store.root:
+        _fail("autofix_state_path_unsupported")
+    entrypoint = inner["runtime_closure"].get("entrypoint")
+    if any(item != entrypoint and not os.access(item["path"], os.X_OK)
+           for item in owner._adapters().executable_descriptors(owner._passive(config))):
+        _fail("provider_executable_unavailable")
+    owner._check_executables(config)
+    owner._check_native_roots(store, config)
+
+
+def capabilities(store):
+    """Observe declared profiles without executing a tool or discovering credentials."""
+    profiles = []
+    for provider in sorted(owner.PROVIDERS):
+        if store.setting("provider:" + provider) is None:
+            continue
+        config = owner._configuration(store, provider)
+        inner = config["adapter_configuration"]
+        reason = None
+        try:
+            _available(store, config)
+        except CodeSenseiError as exc:
+            reason = exc.code
+        profiles.append({"provider": provider, "model": inner["model"], "effort": inner.get("effort"),
+                         "context": inner["context"], "backend": _backend(config), "keyed": True,
+                         "configuration_sha256": config["digest"], "available": reason is None, "reason": reason})
+    result = {"schema": "sensei.autofix-capabilities/1", "version": __version__, "platform": sys.platform,
+              "default_provider": None, "profiles": profiles}
+    screen_sensitive(result)
+    return result
+
+
+@dataclass(frozen=True)
+class _Binding:
+    request: dict
+    repository: str
+    request_sha256: str
+
+    def subject(self, store, reservation):
+        value = {"format": "autofix-subject/1", "store_uuid": store.store_uuid, "repository": self.repository,
+                 "request_sha256": self.request_sha256, "reservation_sha256": reservation["digest"]}
+        return {**value, "digest": digest(value)}
+
+    def reserve(self, store, db, reservation, plan):
+        """Pin the subject in the same transaction as the one native reservation."""
+        key = self.request["operation_key"]
+        require_fresh(self.request)
+        check_plan(self.request, plan)
+        if (reservation["operation_key"] != key or reservation["autofix_digest"] != request_digest(self.request)
+                or reservation["configuration_digest"] != self.request["configuration_sha256"]
+                or store.setting(_SUBJECT + key) is not None
+                or store.setting("configured-provider-claim:" + plan["intent_digest"]) is not None):
+            _fail("autofix_history_conflict", uncertain=True)
+        db.execute("INSERT INTO settings VALUES (?,?)",
+                   (_SUBJECT + key, canonical_bytes(self.subject(store, reservation)).decode()))
+
+    def admit(self, store, reservation, plan):
+        """Recheck before the native claim and while the target gate is still closed."""
+        key = self.request["operation_key"]
+        if (store.setting(_OPERATION + key) != reservation
+                or store.setting(_SUBJECT + key) != self.subject(store, reservation)
+                or self.request_sha256 != request_digest(self.request)):
+            _fail("autofix_history_conflict", uncertain=True)
+        check_plan(self.request, plan)
+        source(store, self.request, self.repository)
+        require_fresh(self.request)
+
+
+def _original_config(store, request):
+    # Recovery is intentionally independent of the currently selected profile.
+    sha = request["configuration_sha256"]
+    config = store.setting("provider-config:" + sha)
+    if (not config or config.get("digest") != sha or digest(config) != sha
+            or owner._adapters().normalize_configuration(request["provider"], owner._passive(config))
+            != owner._passive(config) or config["adapter_configuration"]["model"] != request["model"]):
+        _fail("autofix_configuration_mismatch", uncertain=True)
+    return config
+
+
+def _native(store, request, repository):
+    key = request["operation_key"]
+    subject = store.setting(_SUBJECT + key)
+    reservation = store.setting(_OPERATION + key)
+    if reservation is None:
+        _fail("provider_operation_unobserved", uncertain=True)
+    if subject is None:
+        _fail("provider_autofix_mismatch", uncertain=True)
+    original = repository_path(subject["repository"])
+    binding = _Binding(request, original, request_digest(request))
+    if (repository is not None and original != repository_path(repository)
+            or subject != binding.subject(store, reservation)):
+        _fail("autofix_history_conflict", uncertain=True)
+    record, observed = owner.read_operation(store, request["provider"], request=task(request, original),
+        output=None, key=key, expected_plan_digest=reservation["plan_digest"],
+        expected_configuration_digest=request["configuration_sha256"],
+        _autofix_digest=binding.request_sha256, include_reservation=True)
+    if observed != reservation:
+        _fail("autofix_history_conflict", uncertain=True)
+    return record, observed, _original_config(store, request)
+
+
+def _verified(store, request, record, config):
+    if record["state"] != "proposal_ready":
+        _fail("provider_operation_unresolved", uncertain=True)
+    observed, plan, response = validated_proposal(store, record["run_id"])
+    check_plan(request, plan)
+    inner = config["adapter_configuration"]
+    route = inner["backend_config"] if inner.get("backend") == "anthropic" else config.get("route")
+    if (observed != record or plan["backend"] != inner.get("backend")
+            or plan["context_policy"] != inner["context"] or plan["reasoning_effort"] != inner["effort"]
+            or record.get("requested_route") != route or record["limits"] != config["limits"]
+            or record["output"] != str(store.root / "provider-output" / record["run_id"])):
+        _fail("autofix_history_conflict", uncertain=True)
+    observation = record["observation"]
+    if (observation["reported_model"] not in (None, inner.get("expected_reported_model", inner["model"]))
+            or observation["effective_effort"] not in (None, inner["effort"])):
+        _fail("autofix_reported_route_mismatch", uncertain=True)
+    if any(item["before"] is None or item["after"] is None for item in record["proposal"]["files"]):
+        _fail("autofix_scope_change")
+    return record, plan, response
+
+
+def retained(store, request):
+    """Inspect historical evidence. Callers must check freshness before any new work."""
+    validate_request(request)
+    try:
+        record, _, config = _native(store, request, None)
+        return _verified(store, request, record, config)
+    except _EVIDENCE_ERRORS as exc:
+        raise CodeSenseiError("autofix_history_conflict", "Preserve the original evidence.", exit_code=5,
+                              effect_outcome="uncertain") from exc
+
+
+def _counter(value):
+    return value if type(value) is int and 0 <= value < 2**53 else None
+
+
+def _result(request, state, reason, *, reservation=None, record=None, config=None):
+    provenance = {"version": __version__, "provider": request["provider"], "model": request["model"],
+                  "effort": None, "backend": None, "reported_model": None, "effective_effort": None,
+                  "input_tokens": None, "output_tokens": None, "controller_submissions": None,
+                  "owned_descendant_cessation": "unknown"}
+    if config is not None:
+        inner = config["adapter_configuration"]
+        provenance.update(effort=inner["effort"], backend=_backend(config))
+    if record is not None:
+        provenance["controller_submissions"] = record.get("controller_submissions")
+        if record["state"] == "proposal_ready":
+            observation = record["observation"]
+            usage = observation["reported_usage"]
+            provenance.update(reported_model=observation["reported_model"], effective_effort=observation["effective_effort"],
+                              input_tokens=_counter(usage.get("input_tokens")),
+                              output_tokens=_counter(usage.get("output_tokens")),
+                              owned_descendant_cessation=lifetime_observation(record)[1])
+    patch = record["proposal"] if state == "proposal_ready" else {}
+    return {"schema": RESULT, "state": state, "reason": reason, "operation_key": request["operation_key"],
+            "request_sha256": request_digest(request), "configuration_sha256": request["configuration_sha256"],
+            "run_id": reservation["run_id"] if reservation else None,
+            "plan_sha256": reservation["plan_digest"] if reservation else None, "provenance": provenance,
+            "patch_sha256": patch.get("patch_sha256"), "proposal_sha256": patch.get("digest")}
+
+
+def _export(store, repository, record, output):
+    target = Path(output)
+    if (not target.is_absolute() or ".." in target.parts or not target.name
+            or target.resolve().is_relative_to(store.root.resolve())
+            or target.resolve().is_relative_to(Path(repository).resolve())):
+        _fail("autofix_export_unsafe")
+    patch = record["proposal"]
+    data = read_regular(record["output"], "proposed.patch", max_bytes=4 * 1048576, private=True,
+                        expected_bytes=patch["patch_bytes"], expected_mode=0o400,
+                        expected_sha256=patch["patch_sha256"])
+    stage_regular(target.parent, target.name, data, expected_sha256=patch["patch_sha256"])
+
+
+def read(store, request, *, repository, patch_output=None):
+    """Recover the same operation. Never prepare, repair, switch or redispatch."""
+    validate_request(request)
+    try:
+        record, reservation, config = _native(store, request, repository_path(repository))
+        identity = {"reservation": reservation, "record": record, "config": config}
+        if record["state"] != "proposal_ready":
+            return _result(request, "held", "provider_operation_unresolved", **identity)
+        try:
+            _, plan, _ = _verified(store, request, record, config)
+        except CodeSenseiError as exc:
+            if exc.code == "autofix_scope_change":
+                return _result(request, "needs_planning", exc.code, **identity)
+            raise
+        require_fresh(request)
+        result = _result(request, "proposal_ready", None, **identity)
+        if patch_output is not None:
+            with isolated_git():
+                source(store, request, repository)
+                verify_task(plan, repository=repository)
+            require_fresh(request)
+            _export(store, repository, record, patch_output)
+        return result
+    except CodeSenseiError as exc:
+        return _result(request, "held", exc.code)
+    except _EVIDENCE_ERRORS:
+        return _result(request, "held", "autofix_history_conflict")
+
+
+def propose(store, request, *, repository):
+    """Reserve the original plan once. All duplicate or uncertain paths only read."""
+    validate_request(request)
+    key = request["operation_key"]
+    repository = repository_path(repository)
+    preflight = False
+    try:
+        if store.setting(_OPERATION + key) is not None or store.setting(_SUBJECT + key) is not None:
+            return read(store, request, repository=repository)
+        preflight = True
+        require_fresh(request)
+        provider = request["provider"]
+        config = owner._configuration(store, provider)
+        if (config["digest"] != request["configuration_sha256"]
+                or config["adapter_configuration"]["model"] != request["model"]):
+            _fail("autofix_configuration_mismatch")
+        _available(store, config)
+        if any(Path(item["path"]).resolve().is_relative_to(repository)
+               for item in owner._adapters().executable_descriptors(owner._passive(config))):
+            _fail("autofix_untrusted_runtime")
+        with isolated_git():
+            source(store, request, repository)
+            native = task(request, repository)
+            if any(len(path) > 1024 for path in native["writable_paths"]):
+                _fail("autofix_native_path_unsupported")
+            plan = owner.prepare(store, provider, request=native)
+            check_plan(request, plan)
+            if len(render_prompt(plan)) > 1048576:
+                _fail("provider_prompt_too_large")
+            preflight = False
+            owner.run_once(store, provider, request=native, key=key, output=None,
+                           expected_plan_digest=plan["digest"], expected_configuration_digest=config["digest"],
+                           _autofix=_Binding(request, repository, request_digest(request)))
+    except CodeSenseiError as exc:
+        if preflight and exc.effect_outcome == "not_sent":
+            return _result(request, "refused", exc.code)
+    except _EVIDENCE_ERRORS:
+        return _result(request, "held", "autofix_history_conflict")
+    return read(store, request, repository=repository)

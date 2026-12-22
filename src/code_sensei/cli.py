@@ -30,6 +30,15 @@ def parser():
     p = command("provider-budget"); p.add_argument("provider", nargs="?", default="muse"); p.add_argument("--request", required=True)
     p = command("prepare-provider-task"); p.add_argument("provider"); p.add_argument("--request", required=True)
     p.add_argument("--existing-state", action="store_true", help=inspect_help)
+    autofix = command("autofix").add_subparsers(dest="action", required=True)
+    for action in ("capabilities", "propose", "read"):
+        p = autofix.add_parser(action)
+        p.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+        if action != "capabilities":
+            p.add_argument("--request", required=True)
+            p.add_argument("--repository", required=True)
+        if action == "read":
+            p.add_argument("--patch-output", help="Fresh file in an existing private directory outside State and source")
     p = command("provider-successor-plan"); p.add_argument("provider", nargs="?", default="muse"); p.add_argument("--predecessor", required=True)
     p.add_argument("--reason", choices=("timeout","capture","interrupted","interrupted-high","malformed-response","proposal-limit"), default="timeout")
     p = command("provider-successor"); p.add_argument("provider", nargs="?", default="muse"); p.add_argument("--predecessor", required=True); p.add_argument("--key", required=True); p.add_argument("--plan-digest", required=True); p.add_argument("--output", required=True)
@@ -317,13 +326,29 @@ def main(argv=None):
             return 0
         from .api import RunService
         inspect = getattr(args, "existing_state", False)
-        if inspect and not (args.state_dir or "").strip():
+        direct = args.command == "autofix"
+        if (inspect or direct) and not (args.state_dir or "").strip():
             raise CodeSenseiError("state_dir_required", "Supply --state-dir for existing State inspection.", exit_code=2)
-        with RunService(args.state_dir, _lookup_only=args.command in {"provider-operation", "protocol-projection"},
-                        _inspect_only=inspect) as service:
+        if direct and not json_output:
+            raise CodeSenseiError("invalid_cli", "Use --json with autofix.")
+        lookup = args.command in {"provider-operation", "protocol-projection"} or (direct and args.action == "read")
+        with RunService(args.state_dir, _lookup_only=lookup, _existing_only=direct,
+                        _inspect_only=inspect or (direct and args.action == "capabilities")) as service:
             cmd = args.command
             mutation = {"operation_key": getattr(args, "key", None), "expected_revision": getattr(args, "expected_revision", None)}
             if cmd == "configure-provider": result = service.configure_provider(args.provider, load_json(args.config))
+            elif cmd == "autofix":
+                if args.action == "capabilities":
+                    result = service.autofix_capabilities()
+                else:
+                    from .autofix_contract import load_request
+                    request = load_request(args.request)
+                    args.key = request["operation_key"]
+                    if args.action == "read":
+                        result = service.autofix_read(request=request, repository=args.repository,
+                                                      patch_output=args.patch_output)
+                    else:
+                        result = service.autofix_propose(request=request, repository=args.repository)
             elif cmd == "providers": result = service.providers()
             elif cmd == "provider-context": result = service.provider_context(args.provider, output=args.output)
             elif cmd == "provider-budget": result = service.provider_budget(args.provider, request=load_json(args.request))

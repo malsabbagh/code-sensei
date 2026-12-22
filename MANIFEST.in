@@ -37,9 +37,11 @@ include docs/adr/0023-finite-manual-muse-successors.md
 include docs/adr/0024-bounded-implementation-capture.md
 include docs/adr/0026-configured-provider-owner.md
 include docs/adr/0027-execution-modes-and-session-sharing.md
+include docs/adr/0028-autofix-operation.md
 include docs/antigravity-protocol.md
 include docs/architecture.md
 include docs/artifact-handoff.md
+include docs/autofix.md
 include docs/build-receipts.md
 include docs/claude-protocol.md
 include docs/configured-providers.md
@@ -93,6 +95,9 @@ include src/code_sensei/admission.py
 include src/code_sensei/api.py
 include src/code_sensei/artifact_handoff.py
 include src/code_sensei/artifact_io.py
+include src/code_sensei/autofix.py
+include src/code_sensei/autofix_contract.py
+include src/code_sensei/autofix_source.py
 include src/code_sensei/bindings.py
 include src/code_sensei/build_receipt.py
 include src/code_sensei/candidate_receipt.py
@@ -326,6 +331,8 @@ include src/code_sensei/trial_review.py
 include src/code_sensei/validation.py
 include src/code_sensei/workflow.py
 include src/code_sensei/workspace.py
+include tests/fixtures/autofix/negative.json
+include tests/fixtures/autofix/request.json
 include tests/fixtures/claude_local/README.txt
 include tests/fixtures/claude_local/proposal.jsonl
 include tests/fixtures/code-handoff/frozen.json
@@ -401,6 +408,7 @@ include tests/test_artifact_import.py
 include tests/test_artifact_io.py
 include tests/test_artifact_store.py
 include tests/test_authority.py
+include tests/test_autofix.py
 include tests/test_bindings.py
 include tests/test_build_receipt.py
 include tests/test_cancel_resume.py
