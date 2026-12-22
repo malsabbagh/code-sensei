@@ -9,7 +9,7 @@ import time
 
 from .artifact_io import read_regular
 from .autofix_publish_contract import (
-    INTENT_DOMAIN, RECEIPT, RECEIPT_DOMAIN, authenticated, exact, identity, require, seal, subject,
+    INTENT_DOMAIN, RECEIPT, RECEIPT_DOMAIN, authenticated, delegated, exact, identity, require, seal, subject,
 )
 from .autofix_publish_control import Controller
 from .errors import CodeSenseiError
@@ -150,7 +150,8 @@ def _reconcile(selected, owner, journal):
 def publish(owner, *, authorization, proposal, apply=False, push=False):
     """The caller supplies a trusted controller, never a transport in an input file."""
     require(type(apply) is bool and type(push) is bool and apply == push, "autofix_explicit_push_required")
-    selected = subject(authorization, proposal, owner.keys)
+    selected = subject(authorization, proposal, owner.keys,
+                       delegation_key=owner.delegation_key() if delegated(authorization) else None)
     auth = selected.auth
     journal = _Journal(owner, auth["operation_key"])
     try:

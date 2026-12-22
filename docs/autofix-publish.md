@@ -132,3 +132,39 @@ linkage on readback. No identity or address is assumed. Preserve any
 post-write discrepancy for the owner without rewriting history.
 
 See [ADR0031](adr/0031-autofix-publish.md) for ownership and recovery.
+
+## Proposed delegated mode
+
+The [separate delegation decision](adr/0031-autofix-publish.md) is pending.
+Ordinary explicit apply still requires inspection. Existing installations
+do not acquire the new role. The operator must independently validate the
+accepted design, exact owner consent and prior explicit-apply qualification
+for the enrolled publisher and builds. A test receipt carries no live grant.
+
+The delegated handoff uses schema `sensei.autofix-publish-delegated/1` and
+the domain `reviewsensei:autofix-publish-delegated:v1` followed by a zero
+byte. It adds `delegation_sha256` and `qualification_sha256`. Its source is
+`delegated_issue_comment` with the same actor, comment ID and event digest
+as the original request. Its operation key still uses the explicit schema
+and proposal digest. Both modes share one durable publication claim.
+
+In addition to the ordinary independent controls, require a private
+`delegation.key` distinct from all existing role keys and a private
+`delegation.json`. The grant owner authenticates this separate policy with
+the domain `codesensei:autofix-delegation-policy:v1` and a zero byte.
+Its body includes the following exact fields.
+
+- `schema` is `sensei.autofix-delegation-policy/1`. Require `enabled` true,
+  numeric `actor_id`, Unix `expires_at` and the current `profile_sha256`.
+- `owner_opt_in_sha256`, `accepted_design_sha256` and
+  `qualification_sha256` select three separate approved records.
+  `executable_sha256` pins the authorized launcher.
+
+Reconstruct the signed original instruction using the authenticated request
+and the installed controller profile. Match all approvals, initial event,
+permitted effects and the delegation digest. The ordinary current grant
+still covers the exact new authorization and rechecked human permission.
+Its `previewed_at` must be null for delegated publication. Never invent a
+manual inspection, sign-off or verified attribution. Withdrawing delegation
+stops pending writes. Preserve the original role key and private ledger to
+read back an already attempted operation.

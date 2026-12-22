@@ -47,3 +47,20 @@ cache or matching patch digest cannot replace them. Neither the synthetic
 GitHub transport nor the disposable bare receiver qualifies a live route.
 Disable the profile and revoke outstanding grants to roll back. Preserve
 all reservations, readback and evidence until effects have been resolved.
+
+## Proposed amendment for delegated PR repairs
+
+[ReviewSensei #824](https://github.com/malsabbagh/review-sensei/issues/824)
+proposes a distinct initial human delegation. It remains disabled without
+a new role key, signed owner policy, accepted decision and prior qualified
+explicit application. Authenticate the original PR conversation comment,
+approved actor, complete request, permitted effects and qualified runtime.
+Recompute the original delegation before sending. A delegated grant must
+have a null inspection time. Keep the original explicit confirmation and
+manual proposal rules unchanged.
+
+Use the same proposal-based writer and receipt, including the original
+authorization digest and a distinct delegated source. A change of mode
+cannot create another writer. Retain the reader and role key while disabling
+new delegations. Exercise synthetic policy withdrawal, receipt recovery,
+source changes and cross-mode redelivery before any separate live decision.
