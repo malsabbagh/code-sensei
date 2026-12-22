@@ -26,6 +26,11 @@ configuration digest, availability and reason. The ordinary parser's Muse
 default has no keyed operation. This version has no keyed default and reports
 `default_provider: null`. Never select the first row as a fallback. Check the
 declared executable closure and native-root binding without starting a model.
+A null backend means the profile has no explicit backend identity. Do not
+infer the destination from a provider name. Missing database or lock files
+return a command error without initializing State. A readable database
+with missing blobs reports unavailable profiles. Submission refuses the
+incomplete store and read can only report what the retained evidence proves.
 Availability describes local prerequisites. It establishes no authenticated
 account, inference location, containment, hard token or monetary cap.
 Use only a profile whose data destination and context the operator permits.

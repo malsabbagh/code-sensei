@@ -492,8 +492,47 @@ raise SystemExit(cli.main())
         profile, = self.cli("autofix", "capabilities")["profiles"]
         self.assertFalse(profile["available"])
         self.assertEqual(profile["reason"], "store_missing")
+        refusal = self.cli(*self.args("propose"), expected=4)
+        self.assertEqual(refusal["errors"][0]["code"], "store_missing")
+        self.assertEqual(refusal["errors"][0]["effect_outcome"], "uncertain")
+        self.assertEqual(self.cli(*self.args("read"))["state"], "held")
         self.assertFalse(blob_root.exists())
         self.assertEqual(self.count(), 0)
+
+    def test_incomplete_locks_never_initialize_or_submit(self):
+        for name in ("maintenance.lock", "initialize.lock"):
+            gate = self.state / name
+            saved = self.root / name
+            gate.rename(saved)
+            for args in (self.args("propose"), self.args("read"), ["autofix", "capabilities"]):
+                result = self.cli(*args, expected=4)
+                self.assertEqual(result["errors"][0]["code"], "store_missing")
+                self.assertEqual(result["errors"][0]["effect_outcome"], "uncertain")
+                self.assertFalse(gate.exists())
+            saved.rename(gate)
+        self.assertEqual(self.count(), 0)
+
+    def test_export_io_failure_after_verification_keeps_authenticated_run(self):
+        first = self.cli(*self.args("propose"))
+        program = """
+from code_sensei import autofix, cli
+def unavailable(*args):
+    raise OSError("synthetic private failure")
+autofix._export = unavailable
+raise SystemExit(cli.main())
+"""
+        output = self.root / "unavailable"
+        run = subprocess.run([sys.executable, "-I", "-c", program, "--state-dir", self.state,
+                              *self.args("read"), "--patch-output", output, "--json"], env=self.env,
+                             cwd=self.root, check=True, capture_output=True, timeout=45)
+        held = loads(run.stdout)["data"]
+        self.assertEqual((held["state"], held["reason"]), ("held", "autofix_evidence_unavailable"))
+        for field in ("run_id", "plan_sha256", "provenance"):
+            self.assertEqual(held[field], first[field])
+        self.assertIsNone(held["patch_sha256"])
+        self.assertIsNone(held["proposal_sha256"])
+        self.assertFalse(output.exists())
+        self.assertEqual(self.count(), 1)
 
     def test_loss_after_claim_holds_without_launching_or_refunding(self):
         self.interrupt("claim")

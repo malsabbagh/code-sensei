@@ -275,6 +275,8 @@ def read(store, request, *, repository, patch_output=None):
             if exc.code in {"autofix_expired", "autofix_export_unsafe"} and exc.effect_outcome == "not_sent":
                 return _result(request, "refused", exc.code, **identity)
             return _result(request, "held", exc.code, **identity)
+        except _STORAGE_ERRORS:
+            return _result(request, "held", "autofix_evidence_unavailable", **identity)
     except CodeSenseiError as exc:
         return _result(request, "held", exc.code)
     except _STORAGE_ERRORS:

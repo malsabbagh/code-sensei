@@ -249,6 +249,10 @@ def _check_export_parent(parent, links, excluded_roots):
 def stage_regular(root, relative, data, *, expected_sha256, mode=0o400, excluded_roots=()):
     """Create a fresh private copy; never overwrite or link an existing entry.
 
+    With excluded_roots, require pre-existing private parents and hold the
+    protected chains until readback. Other callers may create relative
+    directories below the existing root as before.
+
     The caller must journal the intent and reserve capacity first. On a failure
     after file/directory creation, preserve those bytes for exact reconciliation;
     the error reports an uncertain effect instead of deleting possible work.

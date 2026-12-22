@@ -32,6 +32,11 @@ class RunService:
                                       exit_code=4, effect_outcome="uncertain") from exc
             raise CodeSenseiError(exc.code, exc.message, exit_code=exc.exit_code, effect_outcome="uncertain") from exc
         except (OSError, sqlite3.Error) as exc:
+            if _existing_only:
+                missing = isinstance(exc, FileNotFoundError)
+                raise CodeSenseiError("store_missing" if missing else "store_unavailable",
+                                      "Preserve the complete original State for recovery.",
+                                      exit_code=4 if missing else 5, effect_outcome="uncertain") from exc
             if _inspect_only:
                 raise CodeSenseiError("store_unavailable", "The selected State could not be inspected.",
                                       exit_code=5) from exc
