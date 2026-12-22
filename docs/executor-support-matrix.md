@@ -4,18 +4,26 @@ This matrix records the exact implementation, qualification, and refusal
 boundaries for every built-in executor and configured-provider route in
 `code-sensei` as of 2026-12-21 (`origin/main` base `bbd049e4f1e2f4e4e50a0340623e5fe2cf69545e`).
 
-Every row keeps these boundaries intact:
-
-- `delivery_authorized: false`
-- `publication: null`
-- `fabricated_passes: 0`
-- Production dispatch remains disabled. Discovery of a vendor binary never
-  registers it, admits execution, or qualifies a route.
-
 See the [redacted two-harness campaign report](handoff-campaign-report.md) for
 the live observations behind the `codex` and `claude-code` rows, and
 [handoff campaign preparation](handoff-campaign.md) for the strict Linux
 `code-sensei handoff-run` admission rules.
+
+## Safety and authority invariants
+
+```json
+{
+  "delivery_authorized": false,
+  "publication": null,
+  "fabricated_passes": 0,
+  "production_dispatch_allowed": false,
+  "remote_settlement": "unknown",
+  "remote_cancellation": "unknown"
+}
+```
+
+These limits apply to every row. Discovering a vendor binary never registers
+it, admits execution, or qualifies a route.
 
 ## Drivers and routes
 
@@ -33,7 +41,7 @@ the live observations behind the `codex` and `claude-code` rows, and
 | Host / OS | Process lifetime backend | Status in this campaign | Notes |
 | --- | --- | --- | --- |
 | macOS (`darwin` `arm64`) | `darwin-foreground-experimental` | Live two-harness bounded turns & local `SIGTERM` cancel observed | Full descendant cessation remains `unknown_on_darwin`. Strict `code-sensei handoff-run` refuses with `campaign_host_unsupported`. |
-| Linux (`linux/aarch64`, Docker `29.6.2`, kernel `6.12.76-linuxkit`, `python:3.12-slim`, `--network none`) | `linux-child-subreaper` (`PR_SET_CHILD_SUBREAPER`) | **24/25 runnable `test_linux_lifetime.py` tests passed** (1 skipped: non-Linux; 1 error: `jsonschema` absent in bare container image) | Proves kernel subreaper adoption, grandchild reaping, detached `setsid` and same-group descendant uncertainty detection, control FD closure, same-UID protection, signal forwarding, and closed-gate protocol. No vendor CLI was run inside Docker. |
+| Linux (`linux/aarch64`, Docker `29.6.2`, kernel `6.12.76-linuxkit`, `python:3.12-slim`, `--network none`) | `linux-child-subreaper` (`PR_SET_CHILD_SUBREAPER`) | **Partial Linux evidence** from `test_linux_lifetime.py`. 24 passed, 1 non-Linux case skipped, 1 error. | The passing cases covered reaping, descendant uncertainty, descriptor handling, signals and the helper gate. The driver callbacks remain unverified in this run because the image lacked `jsonschema`. No vendor CLI ran inside Docker. |
 | Linux with live M9 actual-provider trust receipts | `linux-child-subreaper` | **Not yet executed** | Required for strict `code-sensei handoff-run` live admission (`handoff_admission.admit`). |
 | Windows and other hosts | None qualified | **Unsupported** | POSIX descriptor-relative safe reads and Linux subreaper lifetime are not qualified on Windows. |
 

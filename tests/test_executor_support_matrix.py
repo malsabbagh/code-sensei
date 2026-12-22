@@ -10,6 +10,7 @@ from code_sensei.executors.codex_protocol import CodexEventDecoder
 from code_sensei.executors.registry import _CONTRACTS
 from code_sensei.handoff_preparation import CampaignError, prepare, validate_manifest
 from code_sensei.local_provider_adapters import PROVIDERS
+from code_sensei.validation import canonical_bytes, loads
 from test_handoff_campaign import fixture
 from test_qualification import NOW
 
@@ -21,32 +22,47 @@ REPORT = ROOT / "docs/handoff-campaign-report.md"
 class ExecutorSupportMatrixTests(unittest.TestCase):
     def test_matrix_covers_every_driver_and_provider(self):
         text = MATRIX.read_text(encoding="utf-8")
+        table = text.split("## Drivers and routes\n", 1)[1].split("\n## ", 1)[0]
+        drivers = re.findall(r"^\| `([^`\n]+)` \|", table, re.MULTILINE)
         expected_drivers = {"codex", "claude-code", "ollama", "muse", "cursor", "antigravity"}
-        for driver in expected_drivers:
-            with self.subTest(driver=driver):
-                self.assertIn(f"`{driver}`", text)
-        for provider in PROVIDERS:
-            with self.subTest(provider=provider):
-                self.assertIn(f"`{provider}`", text)
+        self.assertCountEqual(drivers, expected_drivers | PROVIDERS)
         projections = {key[1] for key in _CONTRACTS}
         for projection in projections:
             with self.subTest(projection=projection):
-                self.assertIn(f"`{projection}`", text)
+                self.assertIn(f"`{projection}`", table)
 
     def test_public_docs_are_redacted_and_preserve_safety_invariants(self):
+        safety = {
+            "delivery_authorized": False,
+            "publication": None,
+            "fabricated_passes": 0,
+            "production_dispatch_allowed": False,
+            "remote_settlement": "unknown",
+            "remote_cancellation": "unknown",
+        }
         for path in (MATRIX, REPORT):
             text = path.read_text(encoding="utf-8")
             with self.subTest(doc=path.name):
-                self.assertNotIn("/Users/", text)
-                self.assertIsNone(re.search(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", text))
-                self.assertIn("delivery_authorized: false", text.replace('"', "").replace(": ", ": "))
-                self.assertIn("publication: null", text.replace('"', "").replace(": ", ": "))
-                self.assertIn("fabricated_passes: 0", text.replace('"', "").replace(": ", ": "))
+                self.assertFalse(re.search(r"(?i)(?:/Users/|/home/|[A-Z]:\\Users\\)", text), "Local user path")
+                self.assertFalse(re.search(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", text), "Email address")
+                sections = re.split(r"^## Safety and authority invariants$", text, flags=re.MULTILINE)
+                self.assertEqual(len(sections), 2, "Expected one safety section")
+                section = sections[1].split("\n## ", 1)[0].strip()
+                self.assertEqual(section.count("```"), 2, "Expected one fenced safety block")
+                block = re.match(r"```json\n(.*?)\n```$", section, re.DOTALL | re.MULTILINE)
+                self.assertIsNotNone(block, "Safety section must begin with a JSON block")
+                expected = safety
+                if path == REPORT:
+                    expected = safety | {"public_repos_touched": False, "raw_provider_transcripts_committed": False}
+                # Strict decoding rejects duplicate keys. Canonical JSON distinguishes false from 0.
+                self.assertEqual(canonical_bytes(loads(block.group(1))), canonical_bytes(expected))
+                self.assertIn("driver callbacks remain unverified in this run", text)
         report = REPORT.read_text(encoding="utf-8")
         self.assertIn("darwin", report)
         self.assertIn("linux/aarch64", report)
         self.assertIn("unknown_on_darwin", report)
         self.assertIn("campaign_producer_model_unobservable", report)
+        self.assertIn("test_real_closed_gate_driver_callbacks_pass_predetermined_repetitions", report)
 
     def test_negative_campaign_blockers_prevent_dispatch(self):
         manifest, blobs = fixture()

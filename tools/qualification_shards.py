@@ -12,7 +12,7 @@ import unittest
 
 from qualification_bundle import hashes, CI_PYTHON_PROFILE, CI_PYTHON_VERSION
 from qualify_installed import (PHASE_SECONDS, QUALIFICATION_SECONDS, REVIEW_SHA256,
-                               batch_count, is_sha, json_digest, make_schedule,
+                               batch_count, harness_inputs, is_sha, json_digest, make_schedule,
                                validate_journey, validate_test_accounting)
 
 PROFILES = [(system, CI_PYTHON_PROFILE) for system in ('ubuntu-24.04', 'macos-15')]
@@ -62,9 +62,7 @@ def validate_producer(value: dict, binding: dict, system: str, python: str):
 
 
 def harness_digest(producer):
-    inputs = {'tools/qualify_installed.py', 'tools/qualify_runtime.py', 'tools/qualify_handoff.py', 'requirements-dev.lock'} | {
-        path for path in producer['source_files']
-        if path.startswith('tests/') and path not in {'tests/test_distribution.py', 'tests/test_skills.py'}}
+    inputs = harness_inputs(producer['source_files'])
     return json_digest([{'path': path, 'sha256': producer['source_files'][path]} for path in sorted(inputs)])
 
 

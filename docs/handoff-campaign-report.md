@@ -23,6 +23,13 @@ All identifiers below are SHA-256 digests, byte counts, exit codes, elapsed
 times, or redacted protocol summaries. No local user paths, account emails,
 organization IDs, credentials, or raw provider transcripts are included.
 
+This report records a single campaign at the source revision above. The
+[consistency tests](../tests/test_executor_support_matrix.py) check the public
+documents and synthetic refusal cases. They cannot reproduce live sessions or
+establish current provider support. To update the observations, repeat the
+[campaign](handoff-campaign.md) with fresh authorization and record the new
+revision, host, CLI versions and redacted outcomes separately.
+
 ## Environment and host separation
 
 | Role | Host / OS | Runtime / CLI | Auth status (redacted) |
@@ -31,12 +38,10 @@ organization IDs, credentials, or raw provider transcripts are included.
 | Live two-harness bounded turns | macOS (`darwin`, `arm64`) | `codex` `0.163.0` (`native-chatgpt`) | Signed in (ChatGPT account; explicit `-m gpt-5.6-luna`) |
 | Local presence check only (no live turn) | macOS (`darwin`, `arm64`) | `ollama` `0.40.23`, `muse` `1.4.10-R6427.1`, `cursor-agent` `2026.10.14-941492e`, `agy` | Not invoked for campaign turns |
 | Review diff inventory (no inference) | macOS (`darwin`, `arm64`) | `review-sensei` `0.8.15` | Offline `plan --diff ... --json --diff-inventory-only` |
-| Kernel `PR_SET_CHILD_SUBREAPER` proof | Linux (`linux/aarch64`, Docker `29.6.2`, kernel `6.12.76-linuxkit`, `python:3.12-slim`, `--network none`) | Python `3.12.15` | Offline kernel proof only; no vendor CLI run in container |
+| Partial `PR_SET_CHILD_SUBREAPER` checks | Linux (`linux/aarch64`, Docker `29.6.2`, kernel `6.12.76-linuxkit`, `python:3.12-slim`, `--network none`) | Python `3.12.15` | The driver callbacks remain unverified in this run. No vendor CLI ran in the container. |
 
-Note on host separation: macOS `darwin` runs the live CLI turns with
-`descendant_cessation: "unknown_on_darwin"`. Linux `PR_SET_CHILD_SUBREAPER`
-descendant-cessation proofs run inside local Docker `29.6.2 linux/aarch64`. The
-two observations are recorded separately and never merged into a single claim.
+The live macOS CLI turns recorded `descendant_cessation: "unknown_on_darwin"`.
+The separate Docker checks cannot establish whether those descendants exited.
 
 ## Disposable nonsecret fixture
 
@@ -130,7 +135,7 @@ observed via its `system/init` frame, and sent local `SIGTERM`:
 - `remote_cancellation: "unknown"`
 - `descendant_cessation: "unknown_on_darwin"`
 
-## Real Linux `PR_SET_CHILD_SUBREAPER` proof (Docker `linux/aarch64`)
+## Partial Linux `PR_SET_CHILD_SUBREAPER` checks (Docker `linux/aarch64`)
 
 Executed inside local Docker `29.6.2` (`python:3.12-slim`, kernel
 `6.12.76-linuxkit`, `--platform linux/arm64 --network none`, repository mounted
@@ -154,6 +159,12 @@ read-only):
     `ModuleNotFoundError: No module named 'jsonschema'` inside the bare
     `python:3.12-slim` image (no packages installed into the container).
 
+The error prevented the repeated Codex and Claude fixture callbacks from
+running. The 24 passing tests cover the helper and protocol cases above.
+Verifying cancellation through the drivers requires rerunning the
+[Linux lifetime suite](../tests/test_linux_lifetime.py) with the
+[locked dependencies](../requirements-dev.lock) installed.
+
 ## Negative campaign proofs
 
 All negative cases blocked before any consumer submission:
@@ -168,10 +179,10 @@ All negative cases blocked before any consumer submission:
 
 ## Remaining open criteria (explicitly not claimed)
 
-This campaign proves real bounded two-harness digest-bound artifact handoff in
-both directions, local cancel observation, offline ReviewSensei diff inventory,
-negative pre-dispatch blockers, and real Linux `PR_SET_CHILD_SUBREAPER` kernel
-enforcement inside local Docker. It does **not** claim:
+The campaign recorded digest-bound handoffs in both directions, local
+cancellation, an offline ReviewSensei diff inventory and pre-dispatch refusals.
+The Docker run established subreaper activation and the behavior of the 24
+passing cases. The following remain unverified by this campaign.
 
 1. Strict Linux-hosted `code-sensei handoff-run` execution with an installed
    wheel, `site-packages` byte binding, and independent M9 `actual_provider`
@@ -183,3 +194,4 @@ enforcement inside local Docker. It does **not** claim:
    `antigravity`; see [executor-support-matrix.md](executor-support-matrix.md).
 5. Remote cancellation, remote financial settlement, hard token/cost caps, or
    full macOS descendant cessation.
+6. End-to-end Linux driver callbacks for cancellation before gate release.
