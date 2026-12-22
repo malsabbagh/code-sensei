@@ -53,10 +53,13 @@ def _available(store, config):
         _fail("autofix_effort_unsupported")
     if store.root.resolve() != store.root:
         _fail("autofix_state_path_unsupported")
-    entrypoint = inner["runtime_closure"].get("entrypoint")
-    if any(item != entrypoint and not os.access(item["path"], os.X_OK)
-           for item in owner._adapters().executable_descriptors(owner._passive(config))):
-        _fail("provider_executable_unavailable")
+    # The normalized Node entrypoint is a descriptor for a readable script.
+    # Its launcher and the separate native binary both need execute access.
+    closure = inner["runtime_closure"]
+    script = closure["entrypoint"]["path"] if closure["kind"] == "node" else None
+    for item in owner._adapters().executable_descriptors(owner._passive(config)):
+        if not os.access(item["path"], os.R_OK if item["path"] == script else os.X_OK):
+            _fail("provider_executable_unavailable")
     owner._check_executables(config)
     owner._check_native_roots(store, config)
 
@@ -208,27 +211,36 @@ def _result(request, state, reason, *, reservation=None, record=None, config=Non
                               input_tokens=_counter(usage.get("input_tokens")),
                               output_tokens=_counter(usage.get("output_tokens")),
                               owned_descendant_cessation=lifetime_observation(record)[1])
-    patch = record["proposal"] if state == "proposal_ready" else {}
+    # Native usage survives a refusal or scope change. Only the returned
+    # decision can expose an applicable patch, even for a finished native run.
+    patch_sha256 = proposal_sha256 = None
+    if state == "proposal_ready":
+        patch_sha256 = record["proposal"]["patch_sha256"]
+        proposal_sha256 = record["proposal"]["digest"]
     return {"schema": RESULT, "state": state, "reason": reason, "operation_key": request["operation_key"],
             "request_sha256": request_digest(request), "configuration_sha256": request["configuration_sha256"],
             "run_id": reservation["run_id"] if reservation else None,
             "plan_sha256": reservation["plan_digest"] if reservation else None, "provenance": provenance,
-            "patch_sha256": patch.get("patch_sha256"), "proposal_sha256": patch.get("digest")}
+            "patch_sha256": patch_sha256, "proposal_sha256": proposal_sha256}
 
 
 def _export(store, repository, record, output):
     target = Path(output)
-    # Never dereference a supplied leaf. The descriptor-based writer also
-    # requires an absent entry and rejects a changed directory or symlink.
-    if (not target.is_absolute() or ".." in target.parts or not target.name or target.is_symlink()
-            or target.parent.resolve().is_relative_to(store.root.resolve())
-            or target.parent.resolve().is_relative_to(Path(repository).resolve())):
+    if not target.is_absolute() or ".." in target.parts or not target.name:
         _fail("autofix_export_unsafe")
     patch = record["proposal"]
     data = read_regular(record["output"], "proposed.patch", max_bytes=4 * 1048576, private=True,
                         expected_bytes=patch["patch_bytes"], expected_mode=0o400,
                         expected_sha256=patch["patch_sha256"])
-    stage_regular(target.parent, target.name, data, expected_sha256=patch["patch_sha256"])
+    # Containment uses the same held directory chain as exclusive
+    # O_EXCL | O_NOFOLLOW creation. A failed evidence read above stays held.
+    try:
+        stage_regular(target.parent, target.name, data, expected_sha256=patch["patch_sha256"],
+                      excluded_roots=(store.root, repository))
+    except CodeSenseiError as exc:
+        if exc.effect_outcome == "not_sent":
+            _fail("autofix_export_unsafe")
+        raise
 
 
 def read(store, request, *, repository, patch_output=None):
@@ -245,15 +257,22 @@ def read(store, request, *, repository, patch_output=None):
             if exc.code == "autofix_scope_change":
                 return _result(request, "needs_planning", exc.code, **identity)
             raise
-        require_fresh(request)
-        result = _result(request, "proposal_ready", None, **identity)
-        if patch_output is not None:
-            with isolated_git():
-                source(store, request, repository)
-                verify_task(plan, repository=repository)
+        # Only after authenticating the retained run can we distinguish a
+        # refused observation/export from missing or conflicting evidence.
+        try:
             require_fresh(request)
-            _export(store, repository, record, patch_output)
-        return result
+            result = _result(request, "proposal_ready", None, **identity)
+            if patch_output is not None:
+                with isolated_git():
+                    source(store, request, repository)
+                    verify_task(plan, repository=repository)
+                require_fresh(request)
+                _export(store, repository, record, patch_output)
+            return result
+        except CodeSenseiError as exc:
+            if exc.code in {"autofix_expired", "autofix_export_unsafe"} and exc.effect_outcome == "not_sent":
+                return _result(request, "refused", exc.code, **identity)
+            return _result(request, "held", exc.code, **identity)
     except CodeSenseiError as exc:
         return _result(request, "held", exc.code)
     except _STORAGE_ERRORS:

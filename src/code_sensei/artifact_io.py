@@ -233,7 +233,20 @@ def read_regular(root, relative, *, max_bytes, expected_sha256=None,
         raise _invalid() from None
 
 
-def stage_regular(root, relative, data, *, expected_sha256, mode=0o400):
+def _check_export_parent(parent, links, excluded_roots):
+    """Compare the held output chain with protected directories by device and inode."""
+    _unchanged_directories(links)
+    ancestry = {_identity(os.fstat(parent))}
+    ancestry.update(identity for _, _, _, identity, _, _ in links)
+    if links:
+        ancestry.add(_identity(os.fstat(links[0][0])))
+    for directory in excluded_roots:
+        info = _stat(directory, follow_symlinks=False)
+        if not stat.S_ISDIR(info.st_mode) or _identity(info) in ancestry:
+            raise _invalid()
+
+
+def stage_regular(root, relative, data, *, expected_sha256, mode=0o400, excluded_roots=()):
     """Create a fresh private copy; never overwrite or link an existing entry.
 
     The caller must journal the intent and reserve capacity first. On a failure
@@ -247,13 +260,18 @@ def stage_regular(root, relative, data, *, expected_sha256, mode=0o400):
         raise _invalid()
     changes = [False]
     try:
-        with _parent(root, relative, private=True, create=True, changes=changes) as (parent, name, links):
+        # Exports only select a leaf under an already private directory.
+        with _parent(root, relative, private=True, create=not excluded_roots, changes=changes) as (parent, name, links):
+            if excluded_roots:
+                _check_export_parent(parent, links, excluded_roots)
             descriptor = _open(name, os.O_CREAT | os.O_EXCL | os.O_RDWR
                                | os.O_NOFOLLOW | os.O_NONBLOCK
                                | getattr(os, "O_CLOEXEC", 0), 0o600, dir_fd=parent)
             changes[0] = True
             try:
                 _regular(os.fstat(descriptor), private=True, max_bytes=len(data))
+                if excluded_roots:
+                    _check_export_parent(parent, links, excluded_roots)
                 offset = 0
                 while offset < len(data):
                     written = _write(descriptor, data[offset:offset + _CHUNK])

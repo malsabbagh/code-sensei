@@ -223,22 +223,90 @@ with RunService(sys.argv[1], _inspect_only=True, _existing_only=True) as service
         link = self.root / "link.patch"
         untouched = self.root / "untouched"
         link.symlink_to(untouched)
-        self.assertEqual(self.cli(*self.args("read"), "--patch-output", link)["state"], "held")
+        rejected = self.cli(*self.args("read"), "--patch-output", link)
+        self.assertEqual((rejected["state"], rejected["reason"]), ("refused", "autofix_export_unsafe"))
+        self.assertEqual(rejected["run_id"], result["run_id"])
+        self.assertEqual(rejected["provenance"], result["provenance"])
+        self.assertIsNone(rejected["patch_sha256"])
+        self.assertIsNone(rejected["proposal_sha256"])
         self.assertFalse(untouched.exists())
         target = self.root / "private.patch"
         self.assertEqual(self.cli(*self.args("read"), "--patch-output", target), result)
         self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o400)
         self.assertEqual(hashlib.sha256(target.read_bytes()).hexdigest(), result["patch_sha256"])
         self.assertIn(b"+    return stock - 1", target.read_bytes())
-        self.assertEqual(self.cli(*self.args("read"), "--patch-output", target)["state"], "held")
-        self.assertEqual(self.cli(*self.args("read"), "--patch-output", self.repo / "x")["state"], "held")
-        self.assertFalse((self.repo / "x").exists())
+        original = target.read_bytes()
+        other = self.root / "other.patch"
+        os.link(target, other)
+        for path in (target, other):
+            self.assertEqual(self.cli(*self.args("read"), "--patch-output", path), rejected)
+            self.assertEqual(path.read_bytes(), original)
+        for directory in (self.repo, self.state):
+            private = directory / "private"
+            private.mkdir(mode=0o700)
+            self.assertEqual(self.cli(*self.args("read"), "--patch-output", private / "x"), rejected)
+            self.assertFalse((private / "x").exists())
         self.file.write_text("changed after proposal\n")
         self.assertEqual(self.cli(*self.args("read")), result)
         stale = self.root / "stale.patch"
         self.assertEqual(self.cli(*self.args("read"), "--patch-output", stale)["state"], "held")
         self.assertFalse(stale.exists())
         self.assertEqual(self.count(), 1)
+
+    def test_read_refuses_expiry_after_authenticating_original_submission(self):
+        result = self.cli(*self.args("propose"))
+        program = """
+from code_sensei import autofix_contract, cli
+from types import SimpleNamespace
+autofix_contract.time = SimpleNamespace(time=lambda: 2**52)
+raise SystemExit(cli.main())
+"""
+        expired = subprocess.run([sys.executable, "-I", "-c", program, "--state-dir", self.state,
+                                  *self.args("read"), "--json"], env=self.env, cwd=self.root,
+                                 check=True, capture_output=True, timeout=45)
+        rejected = loads(expired.stdout)["data"]
+        self.assertEqual((rejected["state"], rejected["reason"]), ("refused", "autofix_expired"))
+        self.assertEqual(rejected["run_id"], result["run_id"])
+        self.assertEqual(rejected["provenance"], result["provenance"])
+        self.assertIsNone(rejected["patch_sha256"])
+        self.assertIsNone(rejected["proposal_sha256"])
+        self.assertEqual(self.count(), 1)
+
+    def test_node_script_needs_read_access_and_both_binaries_need_execute_access(self):
+        inner = self.config["adapter_configuration"]
+        self.executor.chmod(0o600)
+        closure = {"kind": "node", "entrypoint": inner["executable"]}
+        for name in ("node", "native_binary"):
+            component = self.root / name
+            component.write_bytes(self.executor.read_bytes())
+            component.chmod(0o700)
+            closure[name] = inner["executable"] | {"path": str(component)}
+        inner["runtime_closure"] = closure
+        self.configure()
+        self.assertTrue(self.cli("autofix", "capabilities")["profiles"][0]["available"])
+        for name in ("node", "native_binary"):
+            component = self.root / name
+            component.chmod(0o600)
+            profile, = self.cli("autofix", "capabilities")["profiles"]
+            self.assertEqual(profile["reason"], "provider_executable_unavailable")
+            component.chmod(0o700)
+        self.executor.write_text("changed")
+        self.assertFalse(self.cli("autofix", "capabilities")["profiles"][0]["available"])
+        self.assertEqual(self.count(), 0)
+
+    def test_failure_after_prepare_has_no_durable_reservation(self):
+        program = """
+from code_sensei import autofix, cli
+autofix.render_prompt = lambda plan: b"x" * 1048577
+raise SystemExit(cli.main())
+"""
+        refusal = subprocess.run([sys.executable, "-I", "-c", program, "--state-dir", self.state,
+                                  *self.args("propose"), "--json"], env=self.env, cwd=self.root,
+                                 check=True, capture_output=True, timeout=45)
+        result = loads(refusal.stdout)["data"]
+        self.assertEqual((result["state"], result["reason"]), ("refused", "provider_prompt_too_large"))
+        self.assertEqual(self.cli(*self.args("read"))["reason"], "provider_operation_unobserved")
+        self.assertEqual(self.count(), 0)
 
     def test_changed_route_source_blobs_modes_and_expiry_make_zero_claims(self):
         for key, change in (("head_sha", "0"*40), ("merge_base_sha", "0"*40), ("tree_sha", "0"*40),
@@ -312,6 +380,8 @@ with RunService(sys.argv[1], _inspect_only=True, _existing_only=True) as service
         self.assertEqual(result["reason"], "autofix_scope_change")
         self.assertIsNone(result["patch_sha256"])
         self.assertIsNone(result["proposal_sha256"])
+        self.assertEqual(result["provenance"]["input_tokens"], 7)
+        self.assertEqual(result["provenance"]["controller_submissions"], 1)
         target = self.root / "refused.patch"
         self.assertEqual(self.cli(*self.args("read"), "--patch-output", target), result)
         self.assertFalse(target.exists())

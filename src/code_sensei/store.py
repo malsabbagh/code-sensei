@@ -78,6 +78,8 @@ class Store:
         self._maintenance_mode = _maintenance
         self.db_path = self.root / "state.sqlite3"
         self._lookup_only = _lookup_only
+        # Existing-only forbids initialization. Propose still needs rw to
+        # reserve its operation. Inspection and recovery also require lookup-only (ro).
         self._existing_only = _existing_only or _lookup_only
         if _maintenance and not self.db_path.is_file():
             raise CodeSenseiError("store_missing", "Maintenance requires an existing tagged store.", exit_code=3)

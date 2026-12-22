@@ -94,7 +94,14 @@ native retries and independent acceptance remain outside this record.
 | `proposal_ready` | Inspect the retained patch privately. Require separate independent verification. |
 | `needs_planning` | A deletion exceeds the localized change policy. Reconsider scope with the owner. No patch is exported. |
 | `held` | Preserve all evidence and the original charge. Inspect the same operation. |
-| `refused` | Inspect the preflight reason. Do not generate a replacement key. |
+| `refused` | Inspect the preflight, expiry or export reason. Do not generate a replacement key. |
+
+A refusal during read concerns only this observation or private copy. A
+previously completed submission remains charged. Its run identity and known
+usage survive, while both patch identities are withheld. Missing, changed
+or unauthenticated history and an uncertain write stay held. Export checks
+the held directory chain against State and the checkout and exclusively
+creates an absent leaf under the same private directory descriptor.
 
 An independent baseline can dispute a finding before this operation starts.
 A dispute has no applicable patch. Unknown schemas, malformed requests and
