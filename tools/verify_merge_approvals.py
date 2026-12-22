@@ -40,7 +40,8 @@ def author(pr, repo, number, head):
 
 def approval_ids(reviews, required, head):
     """Fold the paginated snapshot once, keeping each required actor independent."""
-    latest = {}
+    latest_time = {}
+    latest_states = {}
     seen = set()
     for review in reviews:
         if not isinstance(review, dict):
@@ -68,20 +69,21 @@ def approval_ids(reviews, required, head):
             raise Hold("Duplicate native review in paginated inventory.")
         seen.add(rid)
 
-        previous = latest.get(who)
-        if previous is None or submitted > previous[0]:
-            latest[who] = (submitted, rid, state)
-        elif submitted == previous[0]:
-            # IDs identify reviews, not the order of same-second submissions.
-            # An ID tiebreak is used only for equivalent states, never to grant approval.
-            old_time, old_id, old_state = previous
-            latest[who] = (old_time, max(rid, old_id), state if state == old_state else None)
+        # Store all distinct states at the maximum timestamp, across every page.
+        # For equivalent states only, keep the largest real review ID as receipt.
+        if who not in latest_time or submitted > latest_time[who]:
+            latest_time[who] = submitted
+            latest_states[who] = {state: rid}
+        elif submitted == latest_time[who]:
+            states = latest_states[who]
+            states[state] = max(rid, states.get(state, 0))
 
     result = {}
     for who in required:
-        if who not in latest or latest[who][2] != "APPROVED":
+        states = latest_states.get(who, {})
+        if states.keys() != {"APPROVED"}:
             raise Hold(f"Missing unambiguous current native approval from {who[1]}.")
-        result[who] = latest[who][1]
+        result[who] = states["APPROVED"]
     return result
 
 def check_inventory(pages):

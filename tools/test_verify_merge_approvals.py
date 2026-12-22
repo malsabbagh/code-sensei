@@ -4,6 +4,7 @@ import unittest
 from unittest import mock
 from pathlib import Path
 import importlib.util
+from itertools import permutations
 
 spec = importlib.util.spec_from_file_location("merge_check", Path(__file__).with_name("verify_merge_approvals.py"))
 gate = importlib.util.module_from_spec(spec)
@@ -81,6 +82,21 @@ class Policy(unittest.TestCase):
             with self.assertRaises(gate.Hold):
                 self.results(reviews=pages)
             self.assertEqual(self.results(reviews=pages + [[verdict(BOT, seq=6)]])["native_app_review_id"], 6)
+
+    def test_order_independence_for_multiple_equal_timestamp_reviews(self):
+        for states in (("APPROVED", "APPROVED", "CHANGES_REQUESTED"),
+                       ("APPROVED", "DISMISSED", "APPROVED"),
+                       ("APPROVED", "APPROVED", "APPROVED")):
+            rows = [{**verdict(BOT, state, rid), "submitted_at": "2026-10-01T10:00:00Z"}
+                    for rid, state in enumerate(states, 1)]
+            for first, second, third in permutations(rows):
+                pages = [[first], [second, third]]
+                with self.subTest(states=states, order=[first["id"], second["id"], third["id"]]):
+                    if set(states) == {"APPROVED"}:
+                        self.assertEqual(self.results(reviews=pages)["native_app_review_id"], 3)
+                    else:
+                        with self.assertRaises(gate.Hold):
+                            self.results(reviews=pages)
 
     def test_malformed_check_pages_never_create_positive_or_untyped_verdict(self):
         for pages in ({"check_runs": [CHECK]}, [None], [{"x": []}], [{"check_runs": None}],

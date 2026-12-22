@@ -15,7 +15,7 @@ From a trusted checkout, run `python3 tools/verify_merge_approvals.py --repo mal
 
 A successful read considers each required reviewer separately. Conflicting decisions from the same reviewer at the latest submission timestamp are ambiguous and hold until a later decision. Missing, unreadable or malformed GitHub evidence also yields `HOLD` (exit 1); this is not an approval. The command makes up to four sequential `gh api` invocations, each with a 45-second timeout (including pagination).
 
-This command only inspects current evidence. Its exit status **is not** a hosted merge gate. A green fixture CI job proves the checker’s behavior on those cases, not approvals on the candidate. The [CODEOWNERS file](../CODEOWNERS) requests the human owner's review; it is not conditional merge enforcement on its own.
+This command is a point-in-time preflight: it re-reads the PR's open/draft, base, head and author fields before returning, but GitHub does not lock reviews while the CLI reads them. Later reviews and dismissals require a new evaluation; do not cache or use its success to authorize a merge. Its exit status **is not** a hosted merge gate. A green fixture CI job proves the checker’s behavior on those cases, not approvals on the candidate. The [CODEOWNERS file](../CODEOWNERS) requests the human owner's review; it is not conditional merge enforcement on its own.
 
 ## Requirements before enabling enforcement
 
