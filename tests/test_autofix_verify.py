@@ -377,3 +377,15 @@ class FrozenProcedureTests(unittest.TestCase):
     def test_exact_top_level_token_in_escaped_names_and_nested_data(self):
         data = b'{ "object":{"limit":1}, "li\\u006dit" : 1, "other":1 }\n'
         self.assertEqual(autofix_oracle._expected_bytes(data, "limit", 2), data.replace(b" : 1", b" : 2"))
+
+    def test_scalar_oracle_refuses_a_second_write_before_generation(self):
+        first = {"path": "rules.json", "field": "limit", "before": 1, "expected": 2}
+        guard = {"path": "spare.json", "field": "minimum", "before": 0, "expected": 0}
+        oracle = {"schema": "sensei.autofix-oracle/1", "kind": "json-fields", "checks": [first, guard]}
+        request = {"files": [{"path": "rules.json", "access": "write"},
+                             {"path": "spare.json", "access": "read"}]}
+        autofix_oracle._validate_fields(oracle, request)
+        request["files"][1]["access"] = "write"
+        with self.assertRaises(CodeSenseiError) as error:
+            autofix_oracle._validate_fields(oracle, request)
+        self.assertEqual(error.exception.code, "autofix_invalid_oracle")

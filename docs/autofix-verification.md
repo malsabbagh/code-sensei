@@ -28,8 +28,9 @@ and a boolean `strict` of true. Only the numeric token can change.
 }
 ```
 
-The first row names a writable JSON file and an existing top-level scalar
-whose exact value must change. Supply one to 31 additional distinct field
+The first row names the single writable JSON file and an existing top-level
+scalar whose exact value must change. Mark other selected files read-only.
+Supply one to 31 additional distinct field
 checks with unchanged values in selected files. JSON types matter. Integers,
 booleans, strings and null are supported. The expected replacement uses
 canonical JSON spelling. Preserve every other byte, including whitespace,

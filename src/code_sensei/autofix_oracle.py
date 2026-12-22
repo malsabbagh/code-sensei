@@ -33,6 +33,10 @@ def _validate_fields(oracle, request):
         refuse("autofix_invalid_oracle")
     seen = set()
     allowed = {item["path"]: item["access"] for item in request["files"]}
+    # This check can verify exactly one changed scalar. Both consumers require
+    # every declared write to change, so other inputs must be read-only.
+    if sum(access == "write" for access in allowed.values()) != 1:
+        refuse("autofix_invalid_oracle")
     for index, check in enumerate(oracle["checks"]):
         if (type(check) is not dict or set(check) != {"path", "field", "before", "expected"}
                 or type(check["path"]) is not str or check["path"] not in allowed
