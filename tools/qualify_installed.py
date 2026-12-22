@@ -11,6 +11,7 @@ whole-module batches; both protocols retain the same phase and total deadlines.
 from __future__ import annotations
 
 import argparse
+from collections.abc import Collection
 from contextlib import contextmanager, redirect_stdout
 import hashlib
 import io
@@ -493,8 +494,12 @@ def snapshot_artifact(source: Path, directory: Path) -> tuple[Path, str]:
     return target, hashlib.sha256(data).hexdigest()
 
 
-def harness_inputs(source_files) -> set[str]:
-    """Select the same frozen inputs from the sdist inventory and the producer's tracked files."""
+def harness_inputs(source_files: Collection[str]) -> set[str]:
+    """Select paths from the sdist inventory or the matching producer's tracked file names.
+
+    Each qualification creates a fresh snapshot and runs its own copied verifier.
+    The producer binding rejects other commits and run attempts before this step.
+    """
     if not HARNESS_DOCS.issubset(source_files):
         raise ValueError("missing installed harness documentation")
     return {"tools/qualify_installed.py", "tools/qualify_runtime.py", "tools/qualify_handoff.py",

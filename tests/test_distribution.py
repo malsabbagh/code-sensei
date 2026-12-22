@@ -812,19 +812,29 @@ packages = ["code_sensei"]
                 with self.subTest(path=relative), self.assertRaises(ValueError):
                     qualifier.verify_harness(work, expected)
                 path.unlink()
-            docs = work / 'docs'
-            saved = docs.rename(work / 'saved-docs')
+
+    def test_current_snapshot_requires_its_docs_directory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            expected = qualifier.snapshot_harness(Path(__file__).resolve().parents[1], work)
+            (work / 'docs').rename(work / 'saved-docs')
             with self.assertRaisesRegex(ValueError, 'frozen installed documentation inventory changed'):
                 qualifier.verify_harness(work, expected)
-            # Older snapshots have neither a docs directory nor hashes for the documents.
-            manifest = work / 'harness-manifest.json'
-            legacy = [row for row in json.loads(manifest.read_text()) if row['path'] not in qualifier.HARNESS_DOCS]
-            manifest.write_text(json.dumps(legacy))
-            with self.assertRaisesRegex(ValueError, 'frozen installed documentation inventory changed'):
-                qualifier.verify_harness(work, qualifier.json_digest(legacy))
-            saved.rename(docs)
-            with self.assertRaisesRegex(ValueError, 'frozen installed documentation inventory changed'):
-                qualifier.verify_harness(work, qualifier.json_digest(legacy))
+
+    def test_predecessor_manifest_cannot_qualify_current_documentation(self):
+        # A new qualification must bind both documents to the same run and source revision.
+        for has_docs in (False, True):
+            with self.subTest(has_docs=has_docs), tempfile.TemporaryDirectory() as directory:
+                work = Path(directory)
+                qualifier.snapshot_harness(Path(__file__).resolve().parents[1], work)
+                if not has_docs:
+                    (work / 'docs').rename(work / 'saved-docs')
+                self.assertEqual((work / 'docs').exists(), has_docs)
+                manifest = work / 'harness-manifest.json'
+                legacy = [row for row in json.loads(manifest.read_text()) if row['path'] not in qualifier.HARNESS_DOCS]
+                manifest.write_text(json.dumps(legacy))
+                with self.assertRaisesRegex(ValueError, 'frozen installed documentation inventory changed'):
+                    qualifier.verify_harness(work, qualifier.json_digest(legacy))
 
     def test_evidence_export_excludes_arbitrary_json_and_private_fields(self):
         with tempfile.TemporaryDirectory() as directory:

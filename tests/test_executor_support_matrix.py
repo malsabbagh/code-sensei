@@ -27,13 +27,37 @@ class ExecutorSupportMatrixTests(unittest.TestCase):
     def test_matrix_covers_every_driver_and_provider(self):
         text = MATRIX.read_text(encoding="utf-8")
         table = text.split("## Drivers and routes\n", 1)[1].split("\n## ", 1)[0]
-        drivers = re.findall(r"^\| `([^`\n]+)` \|", table, re.MULTILINE)
-        expected_drivers = {"codex", "claude-code", "ollama", "muse", "cursor", "antigravity"}
-        self.assertCountEqual(drivers, expected_drivers | PROVIDERS)
-        projections = {key[1] for key in _CONTRACTS}
-        for projection in projections:
-            with self.subTest(projection=projection):
-                self.assertIn(f"`{projection}`", table)
+        # Each row names its own projections, configured owner (if any) and handoff limit.
+        expected = {
+            "codex": ({"codex-v1", "codex-v1-fixture/1"}, "codex", "campaign_producer_model_unobservable"),
+            "claude-code": ({"claude-print-fixture/1"}, "claude-code", "M9"),
+            "ollama": ({"claude-ollama-fixture/1"}, "claude-code", "campaign_route_unsupported"),
+            "muse": ({"muse-plain-fixture/1", "muse-production-plain/1"}, None, "campaign_harness_unsupported"),
+            "cursor": ({"cursor-print-fixture/1"}, None, "campaign_harness_unsupported"),
+            "antigravity": ({"antigravity-headless-fixture/1"}, "antigravity", "campaign_harness_unsupported"),
+        }
+        self.assertEqual({owner for _, owner, _ in expected.values() if owner}, PROVIDERS)
+        self.assertEqual(set().union(*(row[0] for row in expected.values())), {key[1] for key in _CONTRACTS})
+        rows = {}
+        for line in table.strip().splitlines()[2:]:
+            self.assertTrue(line.startswith("|") and line.endswith("|"))
+            cells = [cell.strip() for cell in line[1:-1].split("|")]
+            self.assertEqual(len(cells), 6)
+            self.assertTrue(all(cells))
+            name, contract, route, _, disposition, _ = cells
+            self.assertRegex(name, r"^`[a-z-]+`$")
+            driver = name.strip("`")
+            self.assertNotIn(driver, rows)
+            rows[driver] = (contract, route, disposition)
+        self.assertEqual(rows.keys(), expected.keys())
+        for driver, (projections, owner, limit) in expected.items():
+            with self.subTest(driver=driver):
+                contract, route, disposition = rows[driver]
+                for projection in projections:
+                    self.assertIn(f"`{projection}`", contract)
+                if owner:
+                    self.assertIn(f"`{owner}`", route)
+                self.assertIn(limit, disposition)
 
     def test_local_path_detection(self):
         for sample in ("/Users/sample", "/home/sample", "/root/data", "/var/log", "/private/tmp",

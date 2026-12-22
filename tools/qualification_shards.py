@@ -62,7 +62,7 @@ def validate_producer(value: dict, binding: dict, system: str, python: str):
 
 
 def harness_digest(producer):
-    inputs = harness_inputs(producer['source_files'])
+    inputs = harness_inputs(producer['source_files'].keys())
     return json_digest([{'path': path, 'sha256': producer['source_files'][path]} for path in sorted(inputs)])
 
 
