@@ -12,6 +12,10 @@ from urllib.parse import urlsplit
 from ..errors import CodeSenseiError
 
 FORMAT = "claude-local/1"
+FORMATTER_FORMAT = "claude-local/2"
+FORMATTER_VERSION = "2.1.220"
+FORMATTER_MODEL = "deepseek-v4.1-flash:cloud"
+FORMATTER_ASSISTANT_MODEL = "deepseek-v4.1-flash"
 PROVIDER_ID = "claude-code"
 EFFORTS = frozenset({"low", "medium", "high", "xhigh", "max"})
 CONTEXTS = frozenset({"include", "native-only"})
@@ -82,7 +86,7 @@ def validate_config(raw):
     """Return a fresh strict JSON-compatible mapping; no I/O or secret values."""
     _object(raw, {"format", "provider_id", "backend", "executable", "model",
                   "expected_reported_model", "backend_config"}, {"effort", "context", "max_turns"})
-    if raw["format"] != FORMAT or raw["provider_id"] != PROVIDER_ID:
+    if raw["format"] not in (FORMAT, FORMATTER_FORMAT) or raw["provider_id"] != PROVIDER_ID:
         refuse("claude_local_config_invalid")
     backend = raw["backend"]
     if type(backend) is not str or backend not in {"anthropic", "ollama"}:
@@ -122,10 +126,26 @@ def validate_config(raw):
         route = {"transport": "ollama-launch", "endpoint": _ollama_endpoint(cfg["endpoint"]),
                  "inference": cfg["inference"], "launcher": executable(cfg["launcher"]),
                  "saved_model": selected}
-    return {"format": FORMAT, "provider_id": PROVIDER_ID, "backend": backend,
-            "executable": executable(raw["executable"]), "model": selected,
-            "expected_reported_model": model_name(raw["expected_reported_model"]),
+    cli = executable(raw["executable"])
+    reported = model_name(raw["expected_reported_model"])
+    if raw["format"] == FORMATTER_FORMAT and not (
+            backend == "ollama" and route["inference"] == "cloud" and context == "native-only"
+            and cli["version"] == f"{FORMATTER_VERSION} (Claude Code)"
+            and selected == reported == FORMATTER_MODEL):
+        refuse("claude_local_formatter_profile_unsupported")
+    return {"format": raw["format"], "provider_id": PROVIDER_ID, "backend": backend,
+            "executable": cli, "model": selected, "expected_reported_model": reported,
             "effort": effort, "context": context, "max_turns": turns, "backend_config": route}
+
+
+def bound_config(raw, binding):
+    """Use the same task/installation match for command construction and decoding."""
+    config = validate_config(raw)
+    if (binding["backend"] != config["backend"] or binding["requested_model"] != config["model"]
+            or binding["expected_reported_model"] != config["expected_reported_model"]
+            or binding["requested_effort"] != config["effort"] or binding["context"] != config["context"]):
+        refuse("claude_local_configuration_mismatch")
+    return config
 
 
 def capabilities(raw):

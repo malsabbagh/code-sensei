@@ -14,7 +14,8 @@ from uuid import UUID
 
 from ..errors import CodeSenseiError
 from ..validation import canonical_bytes
-from .claude_local_config import CONTEXTS, EFFORTS, PROVIDER_ID, model_name, refuse
+from .claude_local_config import CONTEXTS, EFFORTS, FORMATTER_FORMAT, PROVIDER_ID, bound_config, model_name, refuse
+from .claude_local_formatter import FORMATTER, SchemaFormatter
 
 _MAX_INTEGER = 2**53 - 1
 
@@ -140,7 +141,7 @@ class ClaudeLocalDecoder:
     finish() returns protocol observation only; optional exit_code checks an
     owner-observed exit and does not manufacture cessation evidence.
     """
-    def __init__(self, task_binding, limits, *, max_content_bytes=65536, extended_wire=False):
+    def __init__(self, task_binding, limits, *, max_content_bytes=65536, extended_wire=False, configuration=None):
         self._binding = validate_binding(task_binding)
         if (type(extended_wire) is not bool or type(max_content_bytes) is not int
                 or not 1 <= max_content_bytes <= 1048576):
@@ -158,6 +159,9 @@ class ClaudeLocalDecoder:
         if any(type(limits[k]) is not int or not 1 <= limits[k] <= bounds[k] for k in names):
             refuse("claude_local_limits_invalid")
         self._limits = {k: limits[k] for k in names}
+        config = bound_config(configuration, self._binding) if configuration is not None else None
+        self._formatter = (SchemaFormatter(self._fail, self._validate_proposal, self._limits["max_record_bytes"])
+                           if config is not None and config["format"] == FORMATTER_FORMAT else None)
         self._pending = bytearray()
         self._counts = {"stdout": 0, "stderr": 0}
         self._hashes = {name: hashlib.sha256() for name in self._counts}
@@ -252,7 +256,9 @@ class ClaudeLocalDecoder:
             if kind != "system" or event.get("subtype") != "init":
                 self._fail("claude_local_init_missing")
             self._model(event.get("model"))
-            if event.get("tools") != []:
+            if self._formatter is not None:
+                self._formatter.init(event)
+            elif event.get("tools") != []:
                 self._fail("claude_local_tools_mismatch")
             if self._binding["context"] == "native-only" and event.get("mcp_servers") not in (None, []):
                 self._fail("claude_local_context_mismatch")
@@ -260,6 +266,8 @@ class ClaudeLocalDecoder:
             return
         if kind == "result":
             self._result(event)
+        elif self._formatter is not None:
+            self._formatter.observe(event)
         elif kind == "system":
             if event.get("subtype") == "permission_denied":
                 self._fail("claude_local_permission_denied")
@@ -344,6 +352,15 @@ class ClaudeLocalDecoder:
         if event["permission_denials"]:
             self._fail("claude_local_permission_denied")
         proposal = event.get("structured_output")
+        self._validate_proposal(proposal)
+        if self._formatter is not None:
+            self._formatter.complete(event, proposal)
+        elif event.get("stop_reason") == "tool_use":
+            self._fail("claude_local_tool_observed")
+        self._usage = self._reported_usage(event)
+        self._terminal = proposal
+
+    def _validate_proposal(self, proposal):
         if (type(proposal) is not dict or set(proposal) != {"bundle_digest", "changes"}
                 or proposal["bundle_digest"] != self._binding["bundle_digest"]):
             self._fail("claude_local_proposal_binding_mismatch")
@@ -358,11 +375,12 @@ class ClaudeLocalDecoder:
                     or any(ord(c) < 32 and c not in "\n\t" for c in content)
                     or "\x7f" in content or content and not content.endswith("\n")):
                 self._fail("claude_local_proposal_text_invalid")
-        encoded = canonical_bytes(proposal)
+        try:
+            encoded = canonical_bytes(proposal)
+        except CodeSenseiError:
+            self._fail("claude_local_proposal_limit")
         if len(encoded) > self._limits["max_proposal_bytes"]:
             self._fail("claude_local_proposal_limit")
-        self._usage = self._reported_usage(event)
-        self._terminal = proposal
 
     def _reported_usage(self, event):
         raw = event.get("usage")
@@ -399,13 +417,14 @@ class ClaudeLocalDecoder:
         if not self._initialized or self._terminal is None:
             self._fail("claude_local_terminal_missing")
         if self._finished is None:
+            tools = [FORMATTER] if self._formatter is not None else []
             self._finished = {"provider_id": PROVIDER_ID, "backend": self._binding["backend"],
                 "protocol_status": "complete", "native_session_id": self._binding["attempt_id"],
                 "native_turn_id": None, "requested_model": self._binding["requested_model"],
                 "reported_model": self._binding["expected_reported_model"],
                 "requested_effort": self._binding["requested_effort"], "reported_effort": self._reported_effort,
                 "effective_effort": None, "reported_usage": self._usage, "structured_response": self._terminal,
-                "failure_classification": None, "tool_observation": {"reported_tools": [], "observed_invocations": []},
+                "failure_classification": None, "tool_observation": {"reported_tools": tools, "observed_invocations": list(tools)},
                 "context_observation": None, "backend_route_observation": None,
                 "capture": {stream: {"bytes": self._counts[stream], "sha256": self._hashes[stream].hexdigest()}
                             for stream in self._counts}, "protocol_records": self._records,
