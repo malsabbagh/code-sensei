@@ -6,7 +6,7 @@ or establish isolation from another process running as the operator.
 """
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import hashlib
 import os
 from pathlib import Path
@@ -233,8 +233,25 @@ def read_regular(root, relative, *, max_bytes, expected_sha256=None,
         raise _invalid() from None
 
 
-def stage_regular(root, relative, data, *, expected_sha256, mode=0o400):
+def _check_export_parent(parent, links, excluded_roots):
+    """Compare the held output chain with protected directories by device and inode."""
+    _unchanged_directories(links)
+    ancestry = {_identity(os.fstat(parent))}
+    ancestry.update(identity for _, _, _, identity, _, _ in links)
+    if links:
+        ancestry.add(_identity(os.fstat(links[0][0])))
+    for directory, _, chain in excluded_roots:
+        _unchanged_directories(chain)
+        if _identity(os.fstat(directory)) in ancestry:
+            raise _invalid()
+
+
+def stage_regular(root, relative, data, *, expected_sha256, mode=0o400, excluded_roots=()):
     """Create a fresh private copy; never overwrite or link an existing entry.
+
+    With excluded_roots, require pre-existing private parents and hold the
+    protected chains until readback. Other callers may create relative
+    directories below the existing root as before.
 
     The caller must journal the intent and reserve capacity first. On a failure
     after file/directory creation, preserve those bytes for exact reconciliation;
@@ -247,13 +264,22 @@ def stage_regular(root, relative, data, *, expected_sha256, mode=0o400):
         raise _invalid()
     changes = [False]
     try:
-        with _parent(root, relative, private=True, create=True, changes=changes) as (parent, name, links):
+        # Exports only select a leaf under an already private directory.
+        with ExitStack() as directories:
+            protected = [directories.enter_context(_parent(path, "protected-root", private=False))
+                         for path in excluded_roots]
+            parent, name, links = directories.enter_context(
+                _parent(root, relative, private=True, create=not protected, changes=changes))
+            if protected:
+                _check_export_parent(parent, links, protected)
             descriptor = _open(name, os.O_CREAT | os.O_EXCL | os.O_RDWR
                                | os.O_NOFOLLOW | os.O_NONBLOCK
                                | getattr(os, "O_CLOEXEC", 0), 0o600, dir_fd=parent)
             changes[0] = True
             try:
                 _regular(os.fstat(descriptor), private=True, max_bytes=len(data))
+                if protected:
+                    _check_export_parent(parent, links, protected)
                 offset = 0
                 while offset < len(data):
                     written = _write(descriptor, data[offset:offset + _CHUNK])
@@ -272,7 +298,10 @@ def stage_regular(root, relative, data, *, expected_sha256, mode=0o400):
                         or _file_state(after) != _file_state(entry)
                         or observed != data or stat.S_IMODE(after.st_mode) != mode):
                     raise _invalid(changed=True)
-                _unchanged_directories(links)
+                if protected:
+                    _check_export_parent(parent, links, protected)
+                else:
+                    _unchanged_directories(links)
                 os.fsync(parent)
             finally:
                 os.close(descriptor)

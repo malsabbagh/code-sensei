@@ -28,6 +28,8 @@ approve its own output.
   capture, cancellation and manual patch validation. See the
   [configured providers guide](docs/configured-providers.md) for supported
   configurations and the separate native qualification limitations.
+- The optional [direct autofix adapter](docs/autofix.md) binds one localized
+  review request to a private, recoverable proposal from a configured provider.
 - Installed read-only guides: `code-sensei guide`, `code-sensei guide operations`,
   `code-sensei guide contracts` and `code-sensei guide qualification`.
 - Explicit Codex, Claude, Cursor and Antigravity synthetic driver projections sharing one supervisor,

@@ -568,11 +568,23 @@ def _check_handoff(handoff, expected, reservation):
               uncertain=reservation is not None)
 
 
-def _reserved_result(store, reservation, key, payload, provider, *, retain, expected, handoff_digest):
+def _check_autofix(subject, expected, reservation):
+    """A direct subject cannot adopt a legacy key or masquerade as a Manager."""
+    from .local_provider_controls import _sha
+    if subject is None and "autofix_digest" not in reservation:
+        return
+    if (not _sha(subject) or not all(_sha(pin) for pin in expected)
+            or reservation.get("autofix_digest") != subject):
+        _fail("provider_autofix_mismatch", "Use the original direct request and both approvals.", uncertain=True)
+
+
+def _reserved_result(store, reservation, key, payload, provider, *, retain, expected, handoff_digest,
+                     autofix_digest=None):
     from .local_provider_controls import _sha
     fields = {"operation_key", "payload_digest", "run_id", "configuration_digest",
               "plan_digest", "deadline_ms", "digest"}
-    if (type(reservation) is not dict or set(reservation) not in (fields, fields | {"handoff_digest"})
+    if (type(reservation) is not dict or set(reservation) not in (
+            fields, fields | {"handoff_digest"}, fields | {"autofix_digest"})
             or "handoff_digest" in reservation and not _sha(reservation["handoff_digest"])
             or reservation["operation_key"] != key or reservation["digest"] != digest(reservation)
             or type(reservation["deadline_ms"]) is not int or reservation["deadline_ms"] <= 0
@@ -582,6 +594,7 @@ def _reserved_result(store, reservation, key, payload, provider, *, retain, expe
     if reservation["payload_digest"] != payload:
         _fail("operation_key_conflict", "This operation key already belongs to different inputs.")
     _check_handoff(handoff_digest, expected, reservation)
+    _check_autofix(autofix_digest, expected, reservation)
     _check_approval(expected, reservation["plan_digest"], reservation["configuration_digest"], reserved=True)
     result = inspect(store, reservation["run_id"])
     if result is not None:
@@ -603,8 +616,8 @@ def _reserved_result(store, reservation, key, payload, provider, *, retain, expe
 
 def read_operation(store, provider, *, request, output, key,
                    expected_plan_digest=None, expected_configuration_digest=None, handoff_digest=None,
-                   include_reservation=False):
-    """Read the native result and optionally its verified Manager reservation."""
+                   include_reservation=False, _autofix_digest=None):
+    """Read the original native operation with its exact subject, if any."""
     if type(include_reservation) is not bool:
         _fail("invalid_request", "Select a boolean reservation preference.")
     if type(provider) is not str or provider not in PROVIDERS:
@@ -617,11 +630,11 @@ def read_operation(store, provider, *, request, output, key,
                   uncertain=True)
         result = _reserved_result(store, previous, key, payload, provider, retain=False,
                                   expected=(expected_plan_digest, expected_configuration_digest),
-                                  handoff_digest=handoff_digest)
+                                  handoff_digest=handoff_digest, autofix_digest=_autofix_digest)
         if not include_reservation:
             return result
         # Export the same checked record, never a reconstruction from caller flags.
-        if "handoff_digest" not in previous:
+        if "handoff_digest" not in previous and _autofix_digest is None:
             _fail("provider_handoff_mismatch", "This reservation has no Manager handoff.", uncertain=True)
         if result.get("run_id") != previous["run_id"]:
             _fail("provider_history_conflict", "The reserved operation and run disagree.", uncertain=True)
@@ -638,14 +651,15 @@ def read_operation(store, provider, *, request, output, key,
 
 
 def run_once(store, provider, *, request, output, key,
-             expected_plan_digest=None, expected_configuration_digest=None, handoff_digest=None):
+             expected_plan_digest=None, expected_configuration_digest=None, handoff_digest=None, _autofix=None):
     """Reserve an ordinary implementation handle before the first external effect."""
     expected = (expected_plan_digest, expected_configuration_digest)
+    subject = None if _autofix is None else _autofix.request_sha256
     name, payload = _operation_identity(provider, request, output, key)
     previous = store.setting(name)
     if previous is not None:
-        return _reserved_result(store, previous, key, payload, provider, retain=True,
-                                expected=expected, handoff_digest=handoff_digest)
+        return _reserved_result(store, previous, key, payload, provider, retain=_autofix is None,
+                                expected=expected, handoff_digest=handoff_digest, autofix_digest=subject)
     config = _configuration(store, provider)
     plan = prepare(store, provider, request=request)
     with store.transaction() as db:
@@ -658,16 +672,25 @@ def run_once(store, provider, *, request, output, key,
                            "deadline_ms": int(time.time() * 1000) + 1000 * config["limits"]["attempt_seconds"]}
             if handoff_digest is not None:
                 reservation["handoff_digest"] = handoff_digest
+            if _autofix is not None:
+                if handoff_digest is not None or output is not None:
+                    _fail("provider_autofix_mismatch", "A direct proposal requires private managed output.")
+                reservation["autofix_digest"] = subject
+                _check_autofix(subject, expected, reservation)
             reservation["digest"] = digest(reservation)
+            if _autofix is not None:
+                _autofix.reserve(store, db, reservation, plan)
             db.execute("INSERT INTO settings VALUES (?,?)", (name, canonical_bytes(reservation).decode()))
     if previous is not None:
-        return _reserved_result(store, previous, key, payload, provider, retain=True,
-                                expected=expected, handoff_digest=handoff_digest)
+        return _reserved_result(store, previous, key, payload, provider, retain=_autofix is None,
+                                expected=expected, handoff_digest=handoff_digest, autofix_digest=subject)
 
     def admit(current, current_plan):
         if (current["digest"] != config["digest"] or _configuration(store, provider)["digest"] != config["digest"]
                 or current_plan["digest"] != plan["digest"]):
             _fail("provider_operation_mismatch", "The configured route or frozen task changed before launch.")
+        if _autofix is not None:
+            _autofix.admit(store, reservation, current_plan)
 
     return run(store, provider, request=request, output=output, _run_id=reservation["run_id"],
                _deadline_ms=reservation["deadline_ms"], _admit=admit)

@@ -74,10 +74,8 @@ def validated_proposal(store, run_id):
     return record, plan, response
 
 
-def retained_proposal(store, run_id, *, native_event=None):
-    """Return the native event, plan, response and a small disclosure-safe reference."""
-    record, plan, response = validated_proposal(store, run_id)
-    observation, patch = record["observation"], record["proposal"]
+def lifetime_observation(record):
+    """Project only the owned process facts a validated event can establish."""
     # A root exit, a process group alone, or the Darwin foreground experiment
     # cannot supply this positive Linux kernel lifetime observation.
     proc = record["process"]
@@ -86,6 +84,15 @@ def retained_proposal(store, run_id, *, native_event=None):
               and proc.get("termination_confirmed") is True and proc.get("group_termination_confirmed") is True
               and proc.get("unaccounted_descendants") is False and proc.get("protocol_error") is None
               and not proc.get("boundary_failures") and root_exit and proc["root_exit_code"] == 0)
+    return root_exit, "observed" if ceased else "unknown"
+
+
+def retained_proposal(store, run_id, *, native_event=None):
+    """Return the native event, plan, response and a small disclosure-safe reference."""
+    record, plan, response = validated_proposal(store, run_id)
+    observation, patch = record["observation"], record["proposal"]
+    proc = record["process"]
+    root_exit, cessation = lifetime_observation(record)
     original = canonical_bytes(record)
     if native_event is None:
         native_event = store.put_blob(original, redaction_version="private-v1")
@@ -105,7 +112,7 @@ def retained_proposal(store, run_id, *, native_event=None):
                "session_digest": digest({"session_id": observation["session_id"]}) if observation["session_id"] else None,
                "requested_route": record.get("requested_route"), "authenticated_account": "unknown",
                "root_exit_observed": root_exit, "lifetime_backend": proc.get("lifetime_backend"),
-               "owned_descendant_cessation": "observed" if ceased else "unknown",
+               "owned_descendant_cessation": cessation,
                "controller_submissions": record["controller_submissions"], "reported_usage": observation["reported_usage"],
                "remote_usage": record["remote_usage"], "native_internal_retries": record["native_internal_retries"]}
     return record, plan, response, summary

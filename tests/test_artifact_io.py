@@ -28,6 +28,20 @@ class ArtifactIOTests(unittest.TestCase):
         return read_regular(self.root, "value", max_bytes=len(self.payload),
                             expected_sha256=self.sha, expected_bytes=len(self.payload), **options)
 
+    def test_export_rechecks_the_exact_protected_directory_after_writing(self):
+        directory = self.root / "protected"
+        directory.mkdir()
+        write = artifact_io._write
+        def replace_directory(descriptor, data):
+            count = write(descriptor, data)
+            directory.rename(self.root / "original")
+            directory.mkdir()
+            return count
+        with patch.object(artifact_io, "_write", replace_directory), self.assertRaises(CodeSenseiError) as caught:
+            stage_regular(self.root, "export", self.payload, expected_sha256=self.sha, excluded_roots=(directory,))
+        self.assertEqual(caught.exception.effect_outcome, "uncertain")
+        self.assertEqual((self.root / "export").read_bytes(), self.payload)
+
     def test_parent_cleanup_attempts_all_descriptors_once_after_close_errors(self):
         for missing_root in (False, True):
             with self.subTest(missing_root=missing_root):

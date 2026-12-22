@@ -1,5 +1,9 @@
 # Architecture
 
+The [direct autofix adapter](autofix.md) binds a versioned repair request
+to the configured provider owner. [ADR0028](adr/0028-autofix-operation.md)
+records reservation, historical lookup and private export boundaries.
+
 The explicit 2.10 artifact family reuses the ordered owner and adds exact
 producer-manifest, resolved-input and import-journal associations. A committed
 import forms a separate edge between predecessor and target checkpoints;
