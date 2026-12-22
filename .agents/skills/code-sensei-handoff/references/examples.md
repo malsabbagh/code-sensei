@@ -23,7 +23,7 @@ The script exits `0` and prints a compact JSON summary of every observed exit co
    - `candidate-receipt` on the clean candidate without a run/reviewer exits `3` with `state: "blocked"`, `implementation_run_not_observed`, and `independently_accepted: false`.
 5. **Story settlement refusals:**
    - Feature review (`settlement_target: null`) refuses with exit `3` (`review_scope_mismatch`).
-   - Substituted/unretained review blob refuses with exit `3` (`review_evidence_missing`).
+   - A story request with only blob digests and no `review.import_key` refuses with exit `3` (`review_import_unobserved`); the digests cannot identify an owned review.
    - Stale head / mismatched commit refuses with exit `3` (`requirement_handoff_conflict`).
 6. **Failed developer check & second freeze refusal:**
    - Failed developer check refuses with exit `3` (`developer_check_failed`) while recording `submissions: 1`.

@@ -186,7 +186,7 @@ def run_examples(work_dir: Path, cli: str = "code-sensei") -> dict:
     assert "implementation_run_not_observed" in cand_data["reason_codes"]
     assert cand_data["independently_accepted"] is False
 
-    # Settle refusals: feature review (settlement_target=None), substituted missing blob, and stale head.
+    # Settle refusals: feature review (settlement_target=None), unkeyed blob references, and stale head.
     base_settle = {
         "run_id": run_id,
         "operation_key": "op-handoff-1",
@@ -218,7 +218,7 @@ def run_examples(work_dir: Path, cli: str = "code-sensei") -> dict:
     settle_sub_p.write_text(json.dumps(sub_settle), encoding="utf-8")
     rc_ss, out_ss, _ = _run([cli, "--state-dir", str(state), "requirement-handoff", "settle", "--request", str(settle_sub_p), "--json"])
     ss_payload = _parse_json(out_ss, "settle substituted")
-    assert rc_ss == 3 and ss_payload["errors"][0]["code"] == "review_evidence_missing"
+    assert rc_ss == 3 and ss_payload["errors"][0]["code"] == "review_import_unobserved"
 
     stale_settle = dict(sub_settle, commit="0" * 40)
     settle_stale_p = work_dir / "settle-stale.json"
