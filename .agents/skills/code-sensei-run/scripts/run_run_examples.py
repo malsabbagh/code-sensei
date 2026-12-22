@@ -27,7 +27,11 @@ DOUBLE_SCRIPT = SKILL_DIR / "scripts" / "synthetic_codex_double.py"
 
 
 def _run(cmd: list[str], *, cwd: Path | None = None, env: dict[str, str] | None = None) -> tuple[int, str, str]:
-    proc = subprocess.run(cmd, cwd=cwd, env=env, text=True, capture_output=True, check=False)
+    run_env = dict(os.environ if env is None else env)
+    run_env.setdefault("GIT_CONFIG_GLOBAL", os.devnull)
+    run_env.setdefault("GIT_CONFIG_NOSYSTEM", "1")
+    run_env.setdefault("GIT_ATTR_NOSYSTEM", "1")
+    proc = subprocess.run(cmd, cwd=cwd, env=run_env, text=True, capture_output=True, check=False)
     return proc.returncode, proc.stdout, proc.stderr
 
 

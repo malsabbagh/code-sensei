@@ -51,6 +51,9 @@ def _minimal_env(home_dir: Path, cli_path: str) -> dict[str, str]:
         "PATH": os.pathsep.join(path_parts),
         "LANG": os.environ.get("LANG", "C.UTF-8"),
         "TMPDIR": str(home_dir / "tmp"),
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_ATTR_NOSYSTEM": "1",
     }
 
 
