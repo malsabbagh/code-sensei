@@ -132,6 +132,22 @@ class Policy(unittest.TestCase):
             with self.subTest(modify=modify), self.assertRaises(gate.Hold):
                 self.results(reviews=[[verdict(BOT),{**verdict(BOT,seq=2),**modify}]])
 
+    def test_missing_native_decision_fields_hold_for_api_callers(self):
+        for field in ("user", "id", "state", "commit_id", "submitted_at"):
+            row = verdict(BOT, seq=2)
+            del row[field]
+            with self.subTest(field=field), self.assertRaises(gate.Hold):
+                self.results(reviews=[[verdict(BOT), row]])
+        for field, bad in (("state", {}), ("commit_id", True), ("submitted_at", 12)):
+            with self.subTest(field=field), self.assertRaises(gate.Hold):
+                self.results(reviews=[[verdict(BOT), {**verdict(BOT, seq=2), field: bad}]])
+
+    def test_malformed_check_record_cannot_hide_beside_a_valid_row(self):
+        for delta in ({"name": 7}, {"head_sha": True}, {"status": []}, {"conclusion": 0},
+                      {"app": {**CHECK["app"], "id": True}}, {"app": {"id": 4619866}}):
+            with self.subTest(delta=delta), self.assertRaisesRegex(gate.Hold, "check.run inventory"):
+                self.results(checks=[CHECK, {**CHECK, **delta}])
+
     def test_duplicate_native_review_holds(self):
         with self.assertRaises(gate.Hold):
             self.results(reviews=[[verdict(BOT)],[verdict(BOT)]])

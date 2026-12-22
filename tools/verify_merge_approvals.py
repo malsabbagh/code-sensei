@@ -22,18 +22,29 @@ def fetch_gh(path, pages=False):
     output = subprocess.run(command + [path], capture_output=True, text=True, check=True, timeout=45)
     return json.loads(output.stdout)
 
+def nonempty(value):
+    return isinstance(value, str) and bool(value)
+
+def is_sha(value):
+    return isinstance(value, str) and re.fullmatch("[0-9a-f]{40}", value) is not None
+
 def actor(record):
-    identity = (record["id"], record["login"], record["type"])
-    if type(identity[0]) is not int or not identity[0] > 0 or not all(isinstance(v,str) and v for v in identity[1:]):
-        raise Hold("Unusable actor identity.")
-    return identity
+    if isinstance(record, dict):
+        identity = record.get("id"), record.get("login"), record.get("type")
+        if type(identity[0]) is int and identity[0] > 0 and all(nonempty(v) for v in identity[1:]):
+            return identity
+    raise Hold("Unusable actor identity.")
 
 def author(pr, repo, number, head):
-    if (pr["number"] != number or pr["state"] != "open" or pr["draft"] is not False
-            or pr["base"]["ref"] != "main" or pr["base"]["repo"]["full_name"] != repo
-            or pr["head"]["sha"] != head):
+    if not isinstance(pr, dict):
+        raise Hold("Unusable PR identity.")
+    base, proposed = pr.get("base"), pr.get("head")
+    if (type(pr.get("number")) is not int or pr["number"] != number or pr.get("state") != "open"
+            or pr.get("draft") is not False or not isinstance(base, dict) or base.get("ref") != "main"
+            or not isinstance(base.get("repo"), dict) or base["repo"].get("full_name") != repo
+            or not isinstance(proposed, dict) or proposed.get("sha") != head):
         raise Hold("PR must be open, ready for review, and on the expected main/head pair.")
-    who = actor(pr["user"])
+    who = actor(pr.get("user"))
     if who == REVIEWER:
         raise Hold("The required native reviewer cannot independently approve its own PR.")
     return who
@@ -46,23 +57,23 @@ def approval_ids(reviews, required, head):
     for review in reviews:
         if not isinstance(review, dict):
             raise Hold("Unusable native review inventory.")
-        if not review.get("user"):
-            continue
-        who = actor(review["user"])
+        who = actor(review.get("user"))
         if who not in required:
             continue
-        state = review["state"]
+        state = review.get("state")
+        if not nonempty(state):
+            raise Hold("Incomplete native review evidence.")
         if state in {"PENDING", "COMMENTED"}:
             continue
-        if state not in DECISIONS or not re.fullmatch("[0-9a-f]{40}", review["commit_id"] or ""):
+        if state not in DECISIONS or not is_sha(review.get("commit_id")):
             raise Hold("Incomplete native review evidence.")
         if review["commit_id"] != head:
             continue
         try:
-            submitted = datetime.fromisoformat(review["submitted_at"].replace("Z", "+00:00"))
+            submitted = datetime.fromisoformat(review.get("submitted_at").replace("Z", "+00:00"))
         except (AttributeError, ValueError) as exc:
             raise Hold("Cannot order native reviews reliably.") from exc
-        rid = review["id"]
+        rid = review.get("id")
         if submitted.utcoffset() is None or type(rid) is not int or rid < 1:
             raise Hold("Cannot order native reviews reliably.")
         if rid in seen:
@@ -93,14 +104,18 @@ def check_inventory(pages):
         if not isinstance(page, dict) or not isinstance(page.get("check_runs"), list):
             raise Hold("Unusable check-run inventory.")
         for row in page["check_runs"]:
-            if (not isinstance(row, dict) or not isinstance(row.get("app"), dict)
-                    or not {"id", "slug"} <= row["app"].keys()
-                    or not {"name", "head_sha", "status", "conclusion"} <= row.keys()):
+            if not isinstance(row, dict) or not isinstance(row.get("app"), dict):
+                raise Hold("Unusable check-run inventory.")
+            app = row["app"]
+            if (type(app.get("id")) is not int or app["id"] <= 0 or not nonempty(app.get("slug"))
+                    or not nonempty(row.get("name")) or not is_sha(row.get("head_sha"))
+                    or not nonempty(row.get("status")) or "conclusion" not in row
+                    or (row["conclusion"] is not None and not nonempty(row["conclusion"]))):
                 raise Hold("Unusable check-run inventory.")
             yield row
 
 def verify(repo, number, head, fetch=None):
-    if repo not in REPOSITORIES or type(number) is not int or number < 1 or not re.fullmatch("[0-9a-f]{40}", head):
+    if not isinstance(repo, str) or repo not in REPOSITORIES or type(number) is not int or number < 1 or not is_sha(head):
         raise Hold("Provide a supported Sensei repository, positive PR number, and full lowercase head SHA.")
     fetch = fetch or fetch_gh
     prefix = f"repos/{repo}"
