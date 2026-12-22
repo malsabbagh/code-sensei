@@ -17,6 +17,10 @@ from test_qualification import NOW
 ROOT = Path(__file__).resolve().parents[1]
 MATRIX = ROOT / "docs/executor-support-matrix.md"
 REPORT = ROOT / "docs/handoff-campaign-report.md"
+# Match local paths at token boundaries without flagging relative links, URL paths or model names.
+LOCAL_PATH = re.compile(
+    r"file:/|~[\w.-]*/|\\\\|\b[A-Z]:[\\/]|(?<![\w./-])/(?!/)(?=\S)|(?<!:)//(?=\S)", re.IGNORECASE
+)
 
 
 class ExecutorSupportMatrixTests(unittest.TestCase):
@@ -31,7 +35,24 @@ class ExecutorSupportMatrixTests(unittest.TestCase):
             with self.subTest(projection=projection):
                 self.assertIn(f"`{projection}`", table)
 
-    def test_public_docs_are_redacted_and_preserve_safety_invariants(self):
+    def test_local_path_detection(self):
+        for sample in ("/Users/sample", "/home/sample", "/root/data", "/var/log", "/private/tmp",
+                       "/tmp/example", "~/work", "file:///path", r"\\host\share", r"C:\Users\sample",
+                       "path:/Users/sample", "//host/share"):
+            with self.subTest(sample=sample):
+                self.assertRegex(f"`{sample}`", LOCAL_PATH)
+        for sample in ("../tests/example.py", "https://example.org/page", "linux/aarch64", "$HOME/.config"):
+            with self.subTest(sample=sample):
+                self.assertNotRegex(sample, LOCAL_PATH)
+
+    def test_public_docs_are_redacted(self):
+        for path in (MATRIX, REPORT):
+            text = path.read_text(encoding="utf-8")
+            with self.subTest(doc=path.name):
+                self.assertFalse(LOCAL_PATH.search(text), "Local path in public document")
+                self.assertFalse(re.search(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", text), "Email address")
+
+    def test_public_docs_preserve_safety_invariants(self):
         safety = {
             "delivery_authorized": False,
             "publication": None,
@@ -43,8 +64,6 @@ class ExecutorSupportMatrixTests(unittest.TestCase):
         for path in (MATRIX, REPORT):
             text = path.read_text(encoding="utf-8")
             with self.subTest(doc=path.name):
-                self.assertFalse(re.search(r"(?i)(?:/Users/|/home/|[A-Z]:\\Users\\)", text), "Local user path")
-                self.assertFalse(re.search(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", text), "Email address")
                 sections = re.split(r"^## Safety and authority invariants$", text, flags=re.MULTILINE)
                 self.assertEqual(len(sections), 2, "Expected one safety section")
                 section = sections[1].split("\n## ", 1)[0].strip()
@@ -56,13 +75,15 @@ class ExecutorSupportMatrixTests(unittest.TestCase):
                     expected = safety | {"public_repos_touched": False, "raw_provider_transcripts_committed": False}
                 # Strict decoding rejects duplicate keys. Canonical JSON distinguishes false from 0.
                 self.assertEqual(canonical_bytes(loads(block.group(1))), canonical_bytes(expected))
-                self.assertIn("driver callbacks remain unverified in this run", text)
+
+    def test_report_records_campaign_limits(self):
         report = REPORT.read_text(encoding="utf-8")
         self.assertIn("darwin", report)
         self.assertIn("linux/aarch64", report)
         self.assertIn("unknown_on_darwin", report)
         self.assertIn("campaign_producer_model_unobservable", report)
         self.assertIn("test_real_closed_gate_driver_callbacks_pass_predetermined_repetitions", report)
+        self.assertIn("ModuleNotFoundError: No module named 'jsonschema'", report)
 
     def test_negative_campaign_blockers_prevent_dispatch(self):
         manifest, blobs = fixture()

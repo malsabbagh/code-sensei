@@ -812,6 +812,19 @@ packages = ["code_sensei"]
                 with self.subTest(path=relative), self.assertRaises(ValueError):
                     qualifier.verify_harness(work, expected)
                 path.unlink()
+            docs = work / 'docs'
+            saved = docs.rename(work / 'saved-docs')
+            with self.assertRaisesRegex(ValueError, 'frozen installed documentation inventory changed'):
+                qualifier.verify_harness(work, expected)
+            # Older snapshots have neither a docs directory nor hashes for the documents.
+            manifest = work / 'harness-manifest.json'
+            legacy = [row for row in json.loads(manifest.read_text()) if row['path'] not in qualifier.HARNESS_DOCS]
+            manifest.write_text(json.dumps(legacy))
+            with self.assertRaisesRegex(ValueError, 'frozen installed documentation inventory changed'):
+                qualifier.verify_harness(work, qualifier.json_digest(legacy))
+            saved.rename(docs)
+            with self.assertRaisesRegex(ValueError, 'frozen installed documentation inventory changed'):
+                qualifier.verify_harness(work, qualifier.json_digest(legacy))
 
     def test_evidence_export_excludes_arbitrary_json_and_private_fields(self):
         with tempfile.TemporaryDirectory() as directory:

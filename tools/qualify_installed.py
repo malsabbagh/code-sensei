@@ -562,6 +562,16 @@ def verify_harness(work: Path, expected_sha256: str):
     manifest = json.loads((work / 'harness-manifest.json').read_text())
     if not isinstance(manifest, list) or json_digest(manifest) != expected_sha256:
         raise ValueError('frozen harness manifest identity changed')
+    docs = work / 'docs'
+    if docs.is_symlink() or not docs.is_dir():
+        raise ValueError('frozen installed documentation inventory changed')
+    try:
+        actual_docs = {path.relative_to(work).as_posix() for path in docs.iterdir()}
+    except OSError as exc:
+        raise ValueError('frozen installed documentation inventory changed') from exc
+    if actual_docs != HARNESS_DOCS:
+        raise ValueError('frozen installed documentation inventory changed')
+    recorded_docs = set()
     installed_paths = set()
     for row in manifest:
         if not isinstance(row, dict) or set(row) != {'path', 'sha256'} or not is_sha(row['sha256']):
@@ -571,7 +581,10 @@ def verify_harness(work: Path, expected_sha256: str):
             raise ValueError('invalid frozen harness path')
         if relative in {'tools/qualify_installed.py', 'requirements-dev.lock'}:
             paths = [work / Path(relative).name]
-        elif relative in HARNESS_DOCS or relative in {'tools/qualify_runtime.py', 'tools/qualify_handoff.py'}:
+        elif relative in HARNESS_DOCS:
+            recorded_docs.add(relative)
+            paths = [work / relative]
+        elif relative in {'tools/qualify_runtime.py', 'tools/qualify_handoff.py'}:
             paths = [work / relative]
         elif relative.startswith('tests/') and relative not in {'tests/test_distribution.py', 'tests/test_skills.py'}:
             suffix = relative.removeprefix('tests/')
@@ -589,7 +602,7 @@ def verify_harness(work: Path, expected_sha256: str):
     actual = {str(p.relative_to(work / 'installed-tests')) for p in (work / 'installed-tests').rglob('*') if p.is_file()}
     if installed_paths != actual:
         raise ValueError('frozen installed test inventory changed')
-    if {p.relative_to(work).as_posix() for p in (work / 'docs').iterdir()} != HARNESS_DOCS:
+    if recorded_docs != HARNESS_DOCS:
         raise ValueError('frozen installed documentation inventory changed')
 
 
