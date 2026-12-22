@@ -59,8 +59,10 @@ reader isolates Git configuration and rejects unsupported local filters,
 alternate histories, hidden index changes and dirty or untracked contents.
 The task uses the head as its base. Select up to 32 reads and 1–20 writes in
 one sorted list of existing regular text files. Paths must be literal,
-distinct and free of case or ancestor aliases. Hidden components, instruction
-files and CODEOWNERS are protected. Every file's Git blob and executable bit
+distinct and free of case or ancestor aliases. At any depth the adapter
+blocks hidden components and the names AGENTS.md, CLAUDE.md, GEMINI.md and
+CODEOWNERS, ignoring case. Treat all other files as untrusted, including any
+additional tool instructions. Every file's Git blob and executable bit
 must match. The configured owner's file and aggregate snapshot limits apply.
 The task encodes the opaque key and expected behavior as a single JSON
 value. Only these values and declared native plan inputs enter the prompt.
@@ -102,6 +104,16 @@ usage survive, while both patch identities are withheld. Missing, changed
 or unauthenticated history and an uncertain write stay held. Export checks
 the held directory chain against State and the checkout and exclusively
 creates an absent leaf under the same private directory descriptor.
+State and checkout directory identities are held and rechecked before
+creation, before writing and after readback. Use a cooperative, private
+workspace. A filesystem check cannot isolate a concurrent process with the
+same privileges or make Git observation atomic with a file copy.
+
+Every `held` observation denotes uncertainty about the requested operation
+or its evidence. Inspect `reason` to distinguish `provider_operation_unobserved`,
+`autofix_history_conflict` and `autofix_evidence_unavailable`. Unknown counts
+are null. No such result authorizes another submission. A missing database
+also cannot prove that an earlier submission never happened.
 
 An independent baseline can dispute a finding before this operation starts.
 A dispute has no applicable patch. Unknown schemas, malformed requests and

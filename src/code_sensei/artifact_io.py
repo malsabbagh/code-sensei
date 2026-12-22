@@ -6,7 +6,7 @@ or establish isolation from another process running as the operator.
 """
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import hashlib
 import os
 from pathlib import Path
@@ -240,9 +240,9 @@ def _check_export_parent(parent, links, excluded_roots):
     ancestry.update(identity for _, _, _, identity, _, _ in links)
     if links:
         ancestry.add(_identity(os.fstat(links[0][0])))
-    for directory in excluded_roots:
-        info = _stat(directory, follow_symlinks=False)
-        if not stat.S_ISDIR(info.st_mode) or _identity(info) in ancestry:
+    for directory, _, chain in excluded_roots:
+        _unchanged_directories(chain)
+        if _identity(os.fstat(directory)) in ancestry:
             raise _invalid()
 
 
@@ -261,17 +261,21 @@ def stage_regular(root, relative, data, *, expected_sha256, mode=0o400, excluded
     changes = [False]
     try:
         # Exports only select a leaf under an already private directory.
-        with _parent(root, relative, private=True, create=not excluded_roots, changes=changes) as (parent, name, links):
-            if excluded_roots:
-                _check_export_parent(parent, links, excluded_roots)
+        with ExitStack() as directories:
+            protected = [directories.enter_context(_parent(path, "protected-root", private=False))
+                         for path in excluded_roots]
+            parent, name, links = directories.enter_context(
+                _parent(root, relative, private=True, create=not protected, changes=changes))
+            if protected:
+                _check_export_parent(parent, links, protected)
             descriptor = _open(name, os.O_CREAT | os.O_EXCL | os.O_RDWR
                                | os.O_NOFOLLOW | os.O_NONBLOCK
                                | getattr(os, "O_CLOEXEC", 0), 0o600, dir_fd=parent)
             changes[0] = True
             try:
                 _regular(os.fstat(descriptor), private=True, max_bytes=len(data))
-                if excluded_roots:
-                    _check_export_parent(parent, links, excluded_roots)
+                if protected:
+                    _check_export_parent(parent, links, protected)
                 offset = 0
                 while offset < len(data):
                     written = _write(descriptor, data[offset:offset + _CHUNK])
@@ -290,7 +294,10 @@ def stage_regular(root, relative, data, *, expected_sha256, mode=0o400, excluded
                         or _file_state(after) != _file_state(entry)
                         or observed != data or stat.S_IMODE(after.st_mode) != mode):
                     raise _invalid(changed=True)
-                _unchanged_directories(links)
+                if protected:
+                    _check_export_parent(parent, links, protected)
+                else:
+                    _unchanged_directories(links)
                 os.fsync(parent)
             finally:
                 os.close(descriptor)

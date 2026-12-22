@@ -224,7 +224,7 @@ def _result(request, state, reason, *, reservation=None, record=None, config=Non
             "patch_sha256": patch_sha256, "proposal_sha256": proposal_sha256}
 
 
-def _export(store, repository, record, output):
+def _export(store, repository, request, record, plan, output):
     target = Path(output)
     if not target.is_absolute() or ".." in target.parts or not target.name:
         _fail("autofix_export_unsafe")
@@ -232,6 +232,12 @@ def _export(store, repository, record, output):
     data = read_regular(record["output"], "proposed.patch", max_bytes=4 * 1048576, private=True,
                         expected_bytes=patch["patch_bytes"], expected_mode=0o400,
                         expected_sha256=patch["patch_sha256"])
+    # Validate the selected source after reading the authenticated bytes.
+    # This is the exact record matched to validated_proposal by _verified.
+    with isolated_git():
+        source(store, request, repository)
+        verify_task(plan, repository=repository)
+    require_fresh(request)
     # Containment uses the same held directory chain as exclusive
     # O_EXCL | O_NOFOLLOW creation. A failed evidence read above stays held.
     try:
@@ -263,11 +269,7 @@ def read(store, request, *, repository, patch_output=None):
             require_fresh(request)
             result = _result(request, "proposal_ready", None, **identity)
             if patch_output is not None:
-                with isolated_git():
-                    source(store, request, repository)
-                    verify_task(plan, repository=repository)
-                require_fresh(request)
-                _export(store, repository, record, patch_output)
+                _export(store, repository, request, record, plan, patch_output)
             return result
         except CodeSenseiError as exc:
             if exc.code in {"autofix_expired", "autofix_export_unsafe"} and exc.effect_outcome == "not_sent":

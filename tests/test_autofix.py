@@ -340,6 +340,12 @@ raise SystemExit(cli.main())
         changed = self.request | {"expires_at": self.request["expires_at"] + 60}
         self.document.write_bytes(canonical_bytes(changed))
         self.assertEqual(self.cli(*self.args("propose"))["state"], "held")
+        output = self.root / "conflict.patch"
+        held = self.cli(*self.args("read"), "--patch-output", output)
+        self.assertEqual((held["state"], held["reason"]), ("held", "autofix_history_conflict"))
+        self.assertIsNone(held["provenance"]["controller_submissions"])
+        self.assertIsNone(held["proposal_sha256"])
+        self.assertFalse(output.exists())
         self.document.write_bytes(canonical_bytes(self.request))
         native = self.root / "native.json"
         native.write_bytes(canonical_bytes(task(self.request, str(self.repo))))
@@ -361,6 +367,12 @@ raise SystemExit(cli.main())
             db.execute("DELETE FROM settings WHERE name=?", ("configured-provider-operation:" + key,))
         self.assertEqual(self.cli(*self.args("propose"))["state"], "held")
         self.assertEqual(self.count(), 1)
+
+    def test_invalid_read_is_a_command_error_before_history_recovery(self):
+        self.document.write_bytes(canonical_bytes(self.request | {"effects": ["push"]}))
+        result = self.cli(*self.args("read"), expected=3)
+        self.assertFalse(result["ok"])
+        self.assertEqual(self.count(), 0)
 
     def test_no_retroactive_attachment_to_legacy_key(self):
         native = self.root / "native.json"
