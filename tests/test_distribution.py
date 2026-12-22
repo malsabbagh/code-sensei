@@ -58,7 +58,7 @@ class QualificationShardTests(unittest.TestCase):
         self.assertTrue({'include ' + path for path in tests} <= manifest)
         inputs = {'tools/qualify_installed.py', 'tools/qualify_runtime.py', 'tools/qualify_handoff.py', 'requirements-dev.lock'} | {
             path for path in inventory['sdist_sources']
-            if path.startswith('tests/') and path != 'tests/test_distribution.py'}
+            if path.startswith('tests/') and path not in {'tests/test_distribution.py', 'tests/test_skills.py'}}
         producer = {'source_files': {path: hashlib.sha256((root / path).read_bytes()).hexdigest() for path in inputs}}
         with tempfile.TemporaryDirectory() as directory:
             observed = qualifier.snapshot_harness(root, Path(directory))

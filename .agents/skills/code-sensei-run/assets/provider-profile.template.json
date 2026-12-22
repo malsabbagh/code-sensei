@@ -1,0 +1,26 @@
+{
+  "format": "configured-provider-profile/1",
+  "provider": "codex",
+  "adapter_configuration": {
+    "format": "codex-local/1",
+    "executable": {
+      "path": "__EXECUTABLE_PATH__",
+      "version": "synthetic-codex-1",
+      "sha256": "__EXECUTABLE_SHA256__"
+    },
+    "model": "synthetic-model",
+    "effort": "high",
+    "context": "include",
+    "runtime_closure": {
+      "kind": "native"
+    }
+  },
+  "limits": {
+    "attempt_seconds": 5,
+    "max_output_bytes": 1048576,
+    "max_protocol_records": 1000,
+    "max_record_bytes": 1048576,
+    "max_proposal_bytes": 65536,
+    "max_controller_submissions": 1
+  }
+}

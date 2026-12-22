@@ -67,6 +67,7 @@ include docs/proposals/code-sensei-muse-model-free.service
 include docs/provenance.json
 include docs/qualification.md
 include docs/requirement-handoff.md
+include docs/skills.md
 include docs/story-routing.md
 include packages/npm/cli/LICENSE
 include packages/npm/cli/README.md
@@ -494,6 +495,7 @@ include tests/test_runtime_qualification.py
 include tests/test_scope.py
 include tests/test_sensei_ports.py
 include tests/test_session_sharing.py
+include tests/test_skills.py
 include tests/test_steps.py
 include tests/test_store.py
 include tests/test_store_migration.py
