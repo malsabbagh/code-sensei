@@ -63,7 +63,8 @@ def validate_producer(value: dict, binding: dict, system: str, python: str):
 
 def harness_digest(producer):
     inputs = {'tools/qualify_installed.py', 'tools/qualify_runtime.py', 'tools/qualify_handoff.py', 'requirements-dev.lock'} | {
-        path for path in producer['source_files'] if path.startswith('tests/') and path != 'tests/test_distribution.py'}
+        path for path in producer['source_files']
+        if path.startswith('tests/') and path not in {'tests/test_distribution.py', 'tests/test_skills.py'}}
     return json_digest([{'path': path, 'sha256': producer['source_files'][path]} for path in sorted(inputs)])
 
 
@@ -83,7 +84,7 @@ def inventory_receipt(binding, producer, ids):
 
 
 def discover_inventory(root: Path):
-    """Independent producer discovery; distribution-only tests are not installed."""
+    """Independent producer discovery; distribution and standalone-skill tests are not installed."""
     def flatten(suite):
         for item in suite:
             if isinstance(item, unittest.TestSuite):
@@ -94,7 +95,11 @@ def discover_inventory(root: Path):
     suite = loader.discover(str(root / 'tests'))
     if loader.errors:
         raise ValueError('producer inventory discovery failed')
-    ids = [identifier for identifier in flatten(suite) if not identifier.startswith('test_distribution.')]
+    ids = [
+        identifier
+        for identifier in flatten(suite)
+        if not identifier.startswith(('test_distribution.', 'test_skills.'))
+    ]
     make_schedule(ids)
     return sorted(ids)
 

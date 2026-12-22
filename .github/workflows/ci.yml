@@ -36,6 +36,9 @@ jobs:
           python-version: '3.14.10'
           cache: pip
           cache-dependency-path: requirements-dev.lock
+      # This source-only policy suite must use the standard library; no project dependencies are installed yet.
+      - name: Test merge-approval readback policy (source only)
+        run: python -I -m unittest discover -s tools -p test_verify_merge_approvals.py -v
       - name: Install locked build and test dependencies
         run: python -m pip --isolated install --require-hashes -r requirements-dev.lock
       - name: Build candidate artifacts
@@ -77,6 +80,13 @@ jobs:
         env:
           CODE_SENSEI_STANDALONE_BIN: ${{ runner.temp }}/code-only/bin
         run: python -m unittest discover -s tests -v
+      - name: Run standalone skill isolation and contract tests
+        env:
+          CODE_SENSEI_STANDALONE_BIN: ${{ runner.temp }}/code-only/bin
+        run: |
+          mkdir -p "$RUNNER_TEMP/skills-check"
+          cd "$RUNNER_TEMP/skills-check"
+          "$RUNNER_TEMP/code-only/bin/python" -I -B -m unittest discover -s "$GITHUB_WORKSPACE/tests" -p test_skills.py -v
       - name: Check documentation and whitespace
         run: |
           python scripts/check_docs.py

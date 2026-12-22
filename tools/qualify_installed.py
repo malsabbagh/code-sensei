@@ -496,7 +496,8 @@ def snapshot_harness(source: Path, work: Path) -> str:
     """Freeze reviewed test/fixture/lock inputs before slow installation begins."""
     inventory = json.loads((source / "distribution-inventory.json").read_text(encoding="utf-8"))
     inputs = {"tools/qualify_installed.py", "tools/qualify_runtime.py", "tools/qualify_handoff.py", "requirements-dev.lock"} | {
-        path for path in inventory["sdist_sources"] if path.startswith("tests/") and path != "tests/test_distribution.py"}
+        path for path in inventory["sdist_sources"]
+        if path.startswith("tests/") and path not in {"tests/test_distribution.py", "tests/test_skills.py"}}
     values = {relative: (source / relative).read_bytes() for relative in sorted(inputs)}
     (work / "qualify_installed.py").write_bytes(values["tools/qualify_installed.py"])
     (work / "requirements-dev.lock").write_bytes(values["requirements-dev.lock"])
@@ -560,7 +561,7 @@ def verify_harness(work: Path, expected_sha256: str):
             paths = [work / Path(relative).name]
         elif relative in {'tools/qualify_runtime.py', 'tools/qualify_handoff.py'}:
             paths = [work / relative]
-        elif relative.startswith('tests/') and relative != 'tests/test_distribution.py':
+        elif relative.startswith('tests/') and relative not in {'tests/test_distribution.py', 'tests/test_skills.py'}:
             suffix = relative.removeprefix('tests/')
             installed_paths.add(suffix)
             paths = [work / 'installed-tests' / suffix]
