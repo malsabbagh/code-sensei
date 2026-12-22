@@ -371,6 +371,20 @@ def run_examples(work_dir: Path, cli: str = "code-sensei") -> dict:
         "digest_algorithm": "sha256",
         "digest_scope": "platform_manifest",
     }), encoding="utf-8")
+    obs_scope_p = work_dir / "obs-scope-mismatch.json"
+    obs_scope_p.write_text(json.dumps({
+        "observed_artifact_sha256": "a" * 64,
+        "output_kind": "oci-image",
+        "digest_algorithm": "sha256",
+        "digest_scope": "tar_archive",
+    }), encoding="utf-8")
+    obs_kind_p = work_dir / "obs-kind-mismatch.json"
+    obs_kind_p.write_text(json.dumps({
+        "observed_artifact_sha256": "a" * 64,
+        "output_kind": "wheel",
+        "digest_algorithm": "sha256",
+        "digest_scope": "platform_manifest",
+    }), encoding="utf-8")
 
     rc_v_ok, out_v_ok, _ = _run([cli, "build-receipt", "--action", "verify", "--receipt", str(rcpt_p), "--observation", str(obs_ok_p), "--attestation", str(att_p), "--json"])
     v_ok = _parse_json(out_v_ok, "verify ok")["data"]
@@ -383,6 +397,14 @@ def run_examples(work_dir: Path, cli: str = "code-sensei") -> dict:
     rc_v_mis, out_v_mis, _ = _run([cli, "build-receipt", "--action", "verify", "--receipt", str(rcpt_p), "--observation", str(obs_bad_p), "--attestation", str(att_p), "--json"])
     v_mis = _parse_json(out_v_mis, "verify mismatch")["data"]
     assert rc_v_mis == 3 and v_mis["lineage_status"] == "mismatch"
+
+    rc_v_scope, out_v_scope, _ = _run([cli, "build-receipt", "--action", "verify", "--receipt", str(rcpt_p), "--observation", str(obs_scope_p), "--attestation", str(att_p), "--json"])
+    v_scope = _parse_json(out_v_scope, "verify scope mismatch")["data"]
+    assert rc_v_scope == 3 and v_scope["source_qualified"] is False and v_scope["lineage_status"] != "verified"
+
+    rc_v_kind, out_v_kind, _ = _run([cli, "build-receipt", "--action", "verify", "--receipt", str(rcpt_p), "--observation", str(obs_kind_p), "--attestation", str(att_p), "--json"])
+    v_kind = _parse_json(out_v_kind, "verify kind mismatch")["data"]
+    assert rc_v_kind == 3 and v_kind["source_qualified"] is False and v_kind["lineage_status"] != "verified"
 
     return {
         "policy_preselected_hashes": pol["data"]["preselected_hashes"],
@@ -402,6 +424,10 @@ def run_examples(work_dir: Path, cli: str = "code-sensei") -> dict:
         "verify_ok_exit": rc_v_ok,
         "verify_unverified_exit": rc_v_unv,
         "verify_mismatch_exit": rc_v_mis,
+        "verify_scope_mismatch_exit": rc_v_scope,
+        "verify_scope_mismatch_status": v_scope["lineage_status"],
+        "verify_kind_mismatch_exit": rc_v_kind,
+        "verify_kind_mismatch_status": v_kind["lineage_status"],
     }
 
 

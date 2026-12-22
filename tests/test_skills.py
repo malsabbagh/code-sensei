@@ -234,6 +234,10 @@ class StandaloneSkillsTests(unittest.TestCase):
         self.assertEqual(ho["verify_ok_exit"], 0)
         self.assertEqual(ho["verify_unverified_exit"], 3)
         self.assertEqual(ho["verify_mismatch_exit"], 3)
+        self.assertEqual(ho["verify_scope_mismatch_exit"], 3)
+        self.assertNotEqual(ho["verify_scope_mismatch_status"], "verified")
+        self.assertEqual(ho["verify_kind_mismatch_exit"], 3)
+        self.assertNotEqual(ho["verify_kind_mismatch_status"], "verified")
 
     def test_plain_sh_immutable_install_update_remove(self) -> None:
         install_script = (
