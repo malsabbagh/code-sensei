@@ -9,6 +9,7 @@ import tempfile
 import unittest
 import uuid
 from pathlib import Path
+from unittest.mock import patch
 
 from code_sensei.errors import CodeSenseiError
 from code_sensei.requirement_handoff import (
@@ -21,7 +22,8 @@ from code_sensei.requirement_handoff import (
     settle_requirement_handoff,
 )
 from code_sensei.store import Store
-from code_sensei.validation import canonical_bytes
+from code_sensei.validation import canonical_bytes, digest, seal
+from helpers import ServiceFixture
 
 
 def _sha(data: bytes) -> str:
@@ -192,6 +194,108 @@ def _settle_req(
             "covered_hunks": covered_hunks,
         },
     }
+
+
+class OwnedReviewTests(ServiceFixture, unittest.TestCase):
+    """Exercise settlement offline. The released CLI has separate tests in test_review_preflight."""
+
+    def _fixture_review(self, diff, subject, *, expected_config_digest, qualification, **kwargs):
+        from code_sensei.integrations.review_install import RELEASE, WHEEL_SHA256
+        from code_sensei.integrations.reviewsensei import ReviewReceipt, diff_inventory
+        from test_live_handoff_and_projections import _make_envelope_bundle
+
+        paths, hunks = diff_inventory(diff)
+        inventory = {"schema_version": "1.0", "diff_sha256": _sha(diff), "paths": paths,
+                     "hunks": [{"index": i, "path": path} for i, path in hunks]}
+        self.bundle = _make_envelope_bundle(base_sha=subject["base_commit"], head_sha=subject["candidate_commit"],
+            raw_diff=diff, inventory=inventory, provider="fixture", model="fixture-v1", mode="fixture",
+            policy_sha256=self.policy)
+        originals = (self.bundle["result_bytes"], self.bundle["outcome_bytes"], canonical_bytes(inventory))
+        artifacts = tuple({"sha256": _sha(raw), "bytes": len(raw), "redaction_version": "private-v1",
+                           "media_type": "application/json"} for raw in originals)
+        return ReviewReceipt(invocation_id=str(uuid.uuid4()), executable_sha256=_sha(self.executable.read_bytes()),
+            version=RELEASE, wheel_sha256=WHEEL_SHA256, provider="fixture", config_digest=expected_config_digest,
+            subject=subject, qualification=qualification, result=json.loads(originals[0]), outcome=json.loads(originals[1]),
+            duration_ms=1, output_bytes=sum(map(len, originals)), artifacts=artifacts, originals=originals)
+
+    def test_only_current_matching_verifier_acceptance_can_settle(self):
+        from code_sensei.integrations.reviewsensei import ReviewSenseiAdapter
+        from code_sensei.requirement_handoff import _owned_review
+
+        key = "offline-story"
+        store = self.service._store
+        spec = self.spec()
+        config = Path(__file__).parent / "fixtures/reviewsensei/approved.yml"
+        spec["review"]["config_digest"] = _sha(config.read_bytes())
+        spec["extensions"]["code-sensei:requirement-story"] = {
+            "workflow_id": "wf-notes-81", "story_id": "S1", "handoff_id": "H-S1", "operation_key": key}
+        run, spec = self.submit(seal("task-spec", spec))
+        rid = run["run_id"]
+        self.policy = digest(spec["review"])
+        admit_requirement_handoff(store, _admit_req(self.repo, self.base, run_id=rid, op_key=key) | {
+            "task_id": spec["task_id"], "policy_sha256": self.policy, "criteria": ["addition"],
+            "allowed_paths": ["arithmetic.py"], "developer_checks": ["unit"]})
+        self.start(run)
+        blocked = self.wait(rid)
+        self.assertIn("required_review_missing", {b["code"] for b in blocked["blockers"]})
+
+        # Only the external reviewer is simulated. The core runs the check and issues its own decision.
+        with (patch("code_sensei.workflow.installed_review"),
+              patch.object(ReviewSenseiAdapter, "review", side_effect=self._fixture_review)):
+            self.service.configure_review(config, executable=self.executable, fixture_response=config.with_name("clean.json"))
+            accepted = self.service.verify(rid, operation_key="fixture-review", expected_revision=blocked["revision"])
+        self.assertEqual(accepted["state"], "accepted", accepted["blockers"])
+        decision = store.detail("acceptances", accepted["acceptance_id"])
+        records = [store.detail("evidence", eid) for eid in decision["evidence_ids"]]
+        check, = (row for row in records if row["type"] == "command")
+        candidate = accepted["candidate"]
+        freeze = _freeze_req(rid, key, candidate["commit"], candidate["tree"], "offline-proposal")
+        freeze["developer_check_results"][0].update(check_id="unit", evidence_sha256=check["artifacts"][0]["sha256"])
+        frozen = freeze_requirement_handoff(store, freeze)
+        envelope = self.bundle["request_envelope"]
+        envelope["task_context_sha256"] = spec["digest"]
+        self.bundle["result_envelope"]["request_sha256"] = _sha(canonical_bytes(envelope))
+        result = canonical_bytes(self.bundle["result_envelope"])
+        imported = self.service.import_review_envelope(**self.bundle, import_key=key, allow_legacy_fixture=True,
+            request_envelope_bytes=canonical_bytes(envelope), result_envelope_bytes=result)
+        request = _settle_req(frozen, receipt_sha=_sha(result), result_sha=imported["result_sha256"],
+            outcome_sha=imported["outcome_sha256"], covered_hunks=imported["covered_hunks"])
+        request["review"]["import_key"] = key
+
+        with patch.object(store, "run", return_value=accepted | {"acceptance_id": None}):
+            with self.assertRaises(CodeSenseiError) as missing:
+                settle_requirement_handoff(store, request)
+            self.assertEqual(missing.exception.code, "review_producer_unobserved")
+
+        detail = store.detail
+        for field, value, expected in (
+            ("acceptance_id", str(uuid.uuid4()), "review_producer_unobserved"),
+            ("qualification", "production", "review_producer_unobserved"),
+            ("spec_digest", "0" * 64, "review_subject_mismatch"),
+            ("policy_digest", "0" * 64, "review_policy_mismatch"),
+        ):
+            changed = seal("acceptance", decision | {field: value})
+
+            def read(table, identity):
+                if table == "acceptances" and identity == decision["acceptance_id"]:
+                    return changed
+                return detail(table, identity)
+
+            with self.subTest(field=field), patch.object(store, "detail", side_effect=read):
+                with self.assertRaises(CodeSenseiError) as refused:
+                    settle_requirement_handoff(store, request)
+                self.assertEqual(refused.exception.code, expected)
+
+        raw = {"result": self.bundle["result_bytes"], "outcome": self.bundle["outcome_bytes"]}
+        for field in ("criteria", "allowed_paths", "developer_checks"):
+            with self.subTest(field=field):
+                with self.assertRaises(CodeSenseiError) as scope:
+                    _owned_review(store, frozen | {field: ["other"]}, raw, envelope)
+                self.assertEqual(scope.exception.code, "review_scope_mismatch")
+        self.assertEqual(read_requirement_handoff(store, run_id=rid)["state"], "candidate_observed")
+        settled = settle_requirement_handoff(store, request)
+        self.assertEqual((settled["state"], settled["independently_accepted"], settled["replayed"]),
+                         ("accepted", True, False))
 
 
 class RequirementHandoffTests(unittest.TestCase):
