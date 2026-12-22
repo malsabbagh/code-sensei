@@ -9,7 +9,7 @@ spec = importlib.util.spec_from_file_location("merge_check", Path(__file__).with
 gate = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(gate)
 
-REPO, HEAD = "malsabbagh/qa-sensei", "a" * 40
+REPO, HEAD = "malsabbagh/code-sensei", "a" * 40
 OWNER = {"id": 13791232, "login": "malsabbagh", "type": "User"}
 BOT = {"id": 317764649, "login": "reviewsensei[bot]", "type": "Bot"}
 OTHER = {"id": 1000, "login": "contributor", "type": "User"}
@@ -22,7 +22,7 @@ def pull(author):
 
 def verdict(actor, state="APPROVED", seq=1, sha=HEAD):
     return {"user": actor, "id": seq, "state": state, "commit_id": sha,
-            "submitted_at": "2026-10-01T10:00:00Z"}
+            "submitted_at": f"2026-10-01T10:00:{seq:02d}Z"}
 
 class Policy(unittest.TestCase):
     def results(self, author=OWNER, reviews=None, checks=None, final=None):
@@ -61,6 +61,43 @@ class Policy(unittest.TestCase):
                 self.results(OTHER, reviews=[[verdict(BOT),verdict(OWNER,seq=2),verdict(OWNER,state,5)]])
         self.assertTrue(self.results(reviews=[[verdict(BOT,seq=1),verdict(BOT,"COMMENTED",2)]]))
         self.assertTrue(self.results(reviews=[[verdict(BOT,"CHANGES_REQUESTED",1),verdict(BOT,seq=2)]]))
+
+    def test_each_reviewer_needs_its_own_latest_decision_across_pages(self):
+        # A fresh decision from either actor cannot overwrite the other's refusal.
+        for earlier, later in ((BOT, OWNER), (OWNER, BOT)):
+            with self.subTest(earlier=earlier):
+                pages = [[verdict(later, seq=4), verdict(earlier, seq=1)],
+                         [verdict(earlier, "DISMISSED", 3), verdict(later, seq=2)]]
+                with self.assertRaises(gate.Hold):
+                    self.results(OTHER, reviews=pages)
+                pages[0].append(verdict(earlier, seq=5))
+                evidence = self.results(OTHER, reviews=pages)
+                self.assertEqual({evidence["native_app_review_id"], evidence["owner_review_id"]}, {4, 5})
+
+    def test_conflicting_verdicts_at_same_second_hold_in_either_input_order(self):
+        a = verdict(BOT, seq=5)
+        b = {**verdict(BOT, "CHANGES_REQUESTED", 3), "submitted_at": a["submitted_at"]}
+        for pages in ([[a], [b]], [[b], [a]]):
+            with self.assertRaises(gate.Hold):
+                self.results(reviews=pages)
+            self.assertEqual(self.results(reviews=pages + [[verdict(BOT, seq=6)]])["native_app_review_id"], 6)
+
+    def test_malformed_check_pages_never_create_positive_or_untyped_verdict(self):
+        for pages in ({"check_runs": [CHECK]}, [None], [{"x": []}], [{"check_runs": None}],
+                      [{"check_runs": {}}], [{"check_runs": [CHECK]}, {"check_runs": [None]}]):
+            with self.subTest(pages=pages), self.assertRaisesRegex(gate.Hold, "check.run inventory"):
+                gate.verify(REPO, 7, HEAD, fetch=mock.Mock(side_effect=[pull(OWNER), [[verdict(BOT)]], pages]))
+
+    def test_source_ownership_and_supported_repositories(self):
+        self.assertEqual(gate.REPOSITORIES, {"malsabbagh/code-sensei", "malsabbagh/manager-sensei",
+                                            "malsabbagh/qa-sensei"})
+        rules = (Path(__file__).resolve().parents[1] / "CODEOWNERS").read_text().splitlines()
+        self.assertEqual([r.split() for r in rules if r.strip() and not r.lstrip().startswith("#")],
+                         [["*", "@" + gate.OWNER[1]]])
+        unused = mock.Mock()
+        with self.assertRaises(gate.Hold):
+            gate.verify(REPO + "-other", 7, HEAD, fetch=unused)
+        unused.assert_not_called()
 
     def test_check_requires_exact_app_sha_and_success(self):
         for checks in [[], [CHECK,CHECK], [{**CHECK,"conclusion":"neutral"}],

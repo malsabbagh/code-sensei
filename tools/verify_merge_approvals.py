@@ -38,11 +38,17 @@ def author(pr, repo, number, head):
         raise Hold("The required native reviewer cannot independently approve its own PR.")
     return who
 
-def latest_verdict(reviews, reviewer, head):
-    candidates = []
+def approval_ids(reviews, required, head):
+    """Fold the paginated snapshot once, keeping each required actor independent."""
+    latest = {}
     seen = set()
     for review in reviews:
-        if not review.get("user") or actor(review["user"]) != reviewer:
+        if not isinstance(review, dict):
+            raise Hold("Unusable native review inventory.")
+        if not review.get("user"):
+            continue
+        who = actor(review["user"])
+        if who not in required:
             continue
         state = review["state"]
         if state in {"PENDING", "COMMENTED"}:
@@ -52,19 +58,44 @@ def latest_verdict(reviews, reviewer, head):
         if review["commit_id"] != head:
             continue
         try:
-            time = datetime.fromisoformat(review["submitted_at"].replace("Z", "+00:00"))
+            submitted = datetime.fromisoformat(review["submitted_at"].replace("Z", "+00:00"))
         except (AttributeError, ValueError) as exc:
             raise Hold("Cannot order native reviews reliably.") from exc
         rid = review["id"]
-        if time.utcoffset() is None or type(rid) is not int or rid < 1:
+        if submitted.utcoffset() is None or type(rid) is not int or rid < 1:
             raise Hold("Cannot order native reviews reliably.")
         if rid in seen:
             raise Hold("Duplicate native review in paginated inventory.")
         seen.add(rid)
-        candidates.append((time, rid, state))
-    if not candidates or max(candidates)[2] != "APPROVED":
-        raise Hold(f"Missing current native approval from {reviewer[1]}.")
-    return max(candidates)[1]
+
+        previous = latest.get(who)
+        if previous is None or submitted > previous[0]:
+            latest[who] = (submitted, rid, state)
+        elif submitted == previous[0]:
+            # IDs identify reviews, not the order of same-second submissions.
+            # An ID tiebreak is used only for equivalent states, never to grant approval.
+            old_time, old_id, old_state = previous
+            latest[who] = (old_time, max(rid, old_id), state if state == old_state else None)
+
+    result = {}
+    for who in required:
+        if who not in latest or latest[who][2] != "APPROVED":
+            raise Hold(f"Missing unambiguous current native approval from {who[1]}.")
+        result[who] = latest[who][1]
+    return result
+
+def check_inventory(pages):
+    if not isinstance(pages, list):
+        raise Hold("Unusable check-run inventory.")
+    for page in pages:
+        if not isinstance(page, dict) or not isinstance(page.get("check_runs"), list):
+            raise Hold("Unusable check-run inventory.")
+        for row in page["check_runs"]:
+            if (not isinstance(row, dict) or not isinstance(row.get("app"), dict)
+                    or not {"id", "slug"} <= row["app"].keys()
+                    or not {"name", "head_sha", "status", "conclusion"} <= row.keys()):
+                raise Hold("Unusable check-run inventory.")
+            yield row
 
 def verify(repo, number, head, fetch=None):
     if repo not in REPOSITORIES or type(number) is not int or number < 1 or not re.fullmatch("[0-9a-f]{40}", head):
@@ -76,13 +107,12 @@ def verify(repo, number, head, fetch=None):
     review_pages = fetch(path + "/reviews?per_page=100", pages=True)
     if not isinstance(review_pages,list) or not all(isinstance(page,list) for page in review_pages):
         raise Hold("Unusable native review inventory.")
-    reviews = [review for page in review_pages for review in page]
-    bot_id = latest_verdict(reviews, REVIEWER, head)
-    owner_id = None if initial_author == OWNER else latest_verdict(reviews, OWNER, head)
+    required = (REVIEWER,) if initial_author == OWNER else (REVIEWER, OWNER)
+    ids = approval_ids((review for page in review_pages for review in page), required, head)
 
     check_pages = fetch(f"{prefix}/commits/{head}/check-runs?app_id={APP_ID}&check_name=ReviewSensei"
                         "&filter=latest&per_page=100", pages=True)
-    matches = [c for page in check_pages for c in page["check_runs"]
+    matches = [c for c in check_inventory(check_pages)
                if c["name"] == "ReviewSensei" and c["app"]["id"] == APP_ID
                and c["app"]["slug"] == "reviewsensei" and c["head_sha"] == head]
     if len(matches) != 1 or matches[0]["status"] != "completed" or matches[0]["conclusion"] != "success":
@@ -90,7 +120,7 @@ def verify(repo, number, head, fetch=None):
     if author(fetch(path), repo, number, head) != initial_author:
         raise Hold("PR identity changed during the read.")
     return {"repo":repo, "pr":number, "head":head, "author":initial_author[1],
-            "native_app_review_id":bot_id, "owner_review_id":owner_id,
+            "native_app_review_id":ids[REVIEWER], "owner_review_id":ids.get(OWNER),
             "owner_is_author":initial_author == OWNER}
 
 def main(argv=None):
