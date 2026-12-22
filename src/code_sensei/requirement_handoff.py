@@ -300,6 +300,8 @@ def _owned_review(store: Any, frozen: dict, raw: dict[str, bytes], request: dict
     if (acceptance["candidate"] != run["candidate"] or canonical_subject(acceptance["candidate"]) != subject
             or spec["task_id"] != frozen["task_id"] or spec["revision"] != frozen["story_revision"]
             or spec["digest"] != acceptance["spec_digest"] or spec["repository"]["base_commit"] != frozen["base_commit"]
+            or spec["repository"]["registration_id"] != registration["registration_id"]
+            or frozen["repository"] != registration["path"]
             or registration["identity"] != inspect_repository(frozen["repository"], require_clean=False)["identity"]):
         _refuse("review_subject_mismatch", "The owned verifier reviewed a different repository, task or candidate.")
     story = {k: frozen[k] for k in ("workflow_id", "story_id", "handoff_id", "operation_key")}
@@ -344,9 +346,12 @@ def _owned_review(store: Any, frozen: dict, raw: dict[str, bytes], request: dict
             or (receipt["provider"] == "fixture") != (qualification == "synthetic")):
         _refuse("review_producer_unobserved", "The imported records do not have the required owned Review lineage.")
     original_receipt, result, outcome, inventory = (store.get_blob(ref["sha256"]) for ref in artifacts)
+    original_inventory = loads(inventory)
     if (original_receipt != canonical_bytes(receipt) or result != raw["result"] or outcome != raw["outcome"]
-            or loads(inventory) != loads(raw["request_envelope"])["inventory"]):
+            or original_inventory != request["inventory"]):
         _refuse("review_evidence_mismatch", "The import differs from the verifier's original result, outcome or inventory.")
+    if sorted(original_inventory["paths"]) != frozen["changed_paths"]:
+        _refuse("review_coverage_mismatch", "Frozen paths differ from the owned verifier's original inventory.")
     if route["stage"] not in loads(outcome)["stage_summary"]:
         _refuse("review_provider_mismatch", "The claimed review stage was not observed in the owned outcome.")
 

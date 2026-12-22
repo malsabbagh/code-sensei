@@ -451,6 +451,30 @@ def import_review_envelope(
     return receipt
 
 
+_ORIGINAL_KEYS = {"request_envelope", "result_envelope", "result", "outcome", "diff"}
+
+
+def _originals_match(originals, receipt):
+    return (set(originals) == _ORIGINAL_KEYS and all(type(raw) is bytes for raw in originals.values())
+            and len(originals["diff"]) <= 8 * MAX_DOCUMENT_BYTES
+            and all(_sha256_bytes(originals[k]) == receipt[k + "_sha256"] for k in ("diff", "result", "outcome"))
+            and _canonical_sha256(loads(originals["request_envelope"])) == receipt["request_sha256"]
+            and _canonical_sha256(loads(originals["result_envelope"])) == receipt["result_envelope_sha256"])
+
+
+def _retained_originals(store, refs, receipt):
+    if type(refs) is not dict or set(refs) != _ORIGINAL_KEYS:
+        _refuse("review_evidence_missing", "No complete original capture is available; do not reconstruct it.")
+    try:
+        # get_blob checks each content address and recorded size while reading.
+        raw = {k: store.get_blob(refs[k]) for k in refs}
+        if _originals_match(raw, receipt):
+            return raw
+    except (CodeSenseiError, OSError, TypeError):
+        pass
+    _refuse("review_evidence_missing", "An immutable original in this review import is unavailable or inconsistent.")
+
+
 def persist_and_replay_review_import(store, *, import_key: str, receipt: dict[str, Any], originals: dict[str, bytes] | None = None) -> dict[str, Any]:
     """Persist an imported envelope idempotently in State; refuse conflicting keys."""
     if type(import_key) is not str or not _IMPORT_KEY.fullmatch(import_key):
@@ -464,12 +488,7 @@ def persist_and_replay_review_import(store, *, import_key: str, receipt: dict[st
     receipt_bytes = canonical_bytes(receipt)
     ref = {"sha256": _sha256_bytes(receipt_bytes)}
     if originals is not None:
-        if (set(originals) != {"request_envelope", "result_envelope", "result", "outcome", "diff"}
-                or any(type(raw) is not bytes for raw in originals.values())
-                or len(originals["diff"]) > 8 * MAX_DOCUMENT_BYTES
-                or any(_sha256_bytes(originals[k]) != receipt[k + "_sha256"] for k in ("diff", "result", "outcome"))
-                or _canonical_sha256(loads(originals["request_envelope"])) != receipt["request_sha256"]
-                or _canonical_sha256(loads(originals["result_envelope"])) != receipt["result_envelope_sha256"]):
+        if not _originals_match(originals, receipt):
             _refuse("review_evidence_mismatch", "Original bytes do not match the validated review.")
         ref["originals"] = {k: _sha256_bytes(raw) for k, raw in originals.items()}
 
@@ -478,6 +497,8 @@ def persist_and_replay_review_import(store, *, import_key: str, receipt: dict[st
         if stored != receipt or ("originals" in existing and "originals" in ref and existing != ref):
             _refuse("review_import_conflict", "This import key already holds different Review inputs.",
                     exit_code=4, effect_outcome="uncertain")
+        if "originals" in existing:
+            _retained_originals(store, existing["originals"], stored)
         # A legacy key has no historical bytes to recover. Never enrich it after the fact.
         return stored
 
@@ -513,9 +534,4 @@ def read_review_originals(store, *, import_key: str) -> tuple[dict, dict[str, by
     """Read the exact five inputs of a keyed import. Data validation does not authenticate an actor."""
     receipt = read_review_import(store, import_key=import_key)
     refs = store.setting(_IMPORT_SETTING_PREFIX + import_key).get("originals")
-    if type(refs) is not dict or set(refs) != {"request_envelope", "result_envelope", "result", "outcome", "diff"}:
-        _refuse("review_evidence_missing", "Historical projection has no retained originals; do not infer or recreate them.")
-    try:
-        return receipt, {k: store.get_blob(refs[k]) for k in refs}
-    except (CodeSenseiError, OSError, TypeError):
-        _refuse("review_evidence_missing", "An immutable original in this review import is unavailable.")
+    return receipt, _retained_originals(store, refs, receipt)

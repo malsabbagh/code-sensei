@@ -101,7 +101,10 @@ class ReviewPreflightTests(ServiceFixture, unittest.TestCase):
     def test_same_owned_native_fixture_review_cannot_settle_another_story(self):
         self._qualify_requirement_review(admitted_story="other-story")
 
-    def _qualify_requirement_review(self, *, admitted_story="S1"):
+    def test_same_git_objects_in_another_worktree_do_not_replace_registered_checkout(self):
+        self._qualify_requirement_review(alternate_checkout=True)
+
+    def _qualify_requirement_review(self, *, admitted_story="S1", alternate_checkout=False):
         from copy import deepcopy
         from code_sensei.api import RunService
         from code_sensei.requirement_handoff import admit_requirement_handoff, freeze_requirement_handoff, settle_requirement_handoff
@@ -123,7 +126,11 @@ class ReviewPreflightTests(ServiceFixture, unittest.TestCase):
             "workflow_id": "wf-notes-81", "story_id": "S1", "handoff_id": "H-S1", "operation_key": key}
         run, spec = self.submit(seal("task-spec", spec))
         rid = run["run_id"]
-        admit = _admit_req(self.repo, self.base, run_id=rid, op_key=key, story_id=admitted_story) | {
+        repo = self.repo
+        if alternate_checkout:
+            repo = self.root / "other-checkout"
+            git(self.repo, "worktree", "add", "--detach", str(repo), self.base)
+        admit = _admit_req(repo, self.base, run_id=rid, op_key=key, story_id=admitted_story) | {
             "task_id": spec["task_id"], "policy_sha256": digest(spec["review"]),
             "criteria": ["addition"], "allowed_paths": ["arithmetic.py"], "developer_checks": ["unit"]}
         store = self.service._store
@@ -182,11 +189,11 @@ class ReviewPreflightTests(ServiceFixture, unittest.TestCase):
             req["review"]["import_key"] = import_key
             return req
 
-        if admitted_story != "S1":
-            # Both the actor and candidate are genuine: only the prospective story identity differs.
+        if admitted_story != "S1" or alternate_checkout:
+            # Actor and Git objects are genuine. Only the prospective story or registered checkout differs.
             with self.assertRaises(CodeSenseiError) as scope:
                 settle_requirement_handoff(store, bind(self.service, bundle, "other-story"))
-            self.assertEqual(scope.exception.code, "review_scope_mismatch")
+            self.assertEqual(scope.exception.code, "review_subject_mismatch" if alternate_checkout else "review_scope_mismatch")
             self.assertEqual(self.service.requirement_handoff("read", run_id=rid)["state"], "candidate_observed")
             return
 
@@ -235,7 +242,21 @@ class ReviewPreflightTests(ServiceFixture, unittest.TestCase):
                 bind(self.service, unrelated, "invalid-" + field)
             self.assertEqual(invalid.exception.code, expected)
 
+        not_review = deepcopy(bundle)
+        not_review["result_envelope"]["schema"] = "other/1"
+        with self.assertRaises(CodeSenseiError) as other_schema:
+            bind(self.service, not_review, "unknown-schema")
+        self.assertEqual(other_schema.exception.code, "review_schema_invalid")
         request = bind(self.service, bundle, "real-fixture-bytes", via_cli=True)
+        for field, value, expected in (("covered_paths", ["other.txt"], "review_coverage_mismatch"),
+                ("covered_hunks", request["review"]["covered_hunks"] + 1, "review_coverage_mismatch"),
+                ("coverage_complete", False, "review_not_approved"), ("verdict", "changes_requested", "review_not_approved")):
+            mixed = deepcopy(request)
+            mixed["review"][field] = value
+            with self.subTest(field=field), self.assertRaises(CodeSenseiError) as changed_review:
+                settle_requirement_handoff(store, mixed)
+            self.assertEqual(changed_review.exception.code, expected)
+
         # Even if the same keyed import exists, a settlement cannot replace any selected raw file.
         for field in ("review_receipt_sha256", "result_sha256", "outcome_sha256"):
             mixed = deepcopy(request)
@@ -254,6 +275,13 @@ class ReviewPreflightTests(ServiceFixture, unittest.TestCase):
         self.assertEqual((settled["state"], settled["evidence_mode"], settled["publication"]),
                          ("accepted", "fixture", None))
         with RunService(self.state) as reopened:
+            # The CLI subprocess opened a separate RunService; the detached reviewer has a
+            # separate invocation identity but reviewed the SAME durable TaskRun and subject.
+            owned = reopened.inspect(rid)
+            decision = reopened._store.detail("acceptances", owned["acceptance_id"])
+            self.assertEqual((owned["run_id"], decision["run_id"], review["run_id"]), (rid, rid, rid))
+            self.assertTrue(review["producer"]["invocation_id"])
+            self.assertNotEqual(review["producer"]["invocation_id"], rid)
             self.assertTrue(settle_requirement_handoff(reopened._store, request)["replayed"])
         self.assertEqual(store.get_blob(sha(result)), result)
         self.assertEqual(store.get_blob(sha(outcome)), outcome)

@@ -278,6 +278,21 @@ def _git_run(repo: Path, env: dict[str, str], *args: str, raw: bool = False):
 class ReviewEnvelopeImportTests(unittest.TestCase):
     """#74 offline wheel/capability/inventory/envelope import qualification."""
 
+    def test_cli_reports_oversized_diff_before_receipt_validation(self):
+        from code_sensei.validation import MAX_DOCUMENT_BYTES
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            document = root / "empty.json"
+            document.write_bytes(b"{}")
+            diff = root / "diff"
+            with diff.open("wb") as file:
+                file.truncate(8 * MAX_DOCUMENT_BYTES + 1)
+            run = subprocess.run([sys.executable, "-m", "code_sensei", "--json", "review-envelope-import",
+                "--request", str(document), "--result", str(document), "--diff", str(diff), "--result-bytes", str(document),
+                "--outcome-bytes", str(document), "--wheel-sha256", WHEEL_SHA256], capture_output=True, timeout=15)
+            self.assertNotEqual(run.returncode, 0)
+            self.assertEqual(json.loads(run.stdout)["errors"][0]["code"], "document_too_large")
+
     def test_capability_precheck_refuses_wrong_wheel_and_missing_operation(self):
         ok = verify_review_artifact_and_capability(_capabilities())
         self.assertTrue(ok["ok"])
@@ -363,6 +378,25 @@ class ReviewEnvelopeImportTests(unittest.TestCase):
                 self.assertEqual(read_review_originals(svc._store, import_key="pretty"), (stored, {
                     "request_envelope": req_bytes, "result_envelope": env_bytes, "diff": diff,
                     "result": bundle["result_bytes"], "outcome": bundle["outcome_bytes"]}))
+                # Dict-only readback must not downgrade or overwrite an existing originals pointer.
+                self.assertEqual(svc.import_review_envelope(**bundle, import_key="pretty"), pretty)
+                self.assertEqual(read_review_originals(svc._store, import_key="pretty")[1]["result_envelope"], env_bytes)
+                # Restore immediately: model an unavailable original in this disposable private fixture.
+                target = svc._store.blob_root / _sha(env_bytes)
+                unavailable = Path(state_tmp) / "offline-original"
+                target.rename(unavailable)
+                try:
+                    for readback in (
+                        lambda: svc.import_review_envelope(**bundle, import_key="pretty"),
+                        lambda: svc.import_review_envelope(**bundle, import_key="pretty",
+                            request_envelope_bytes=req_bytes, result_envelope_bytes=env_bytes),
+                        lambda: read_review_originals(svc._store, import_key="pretty"),
+                    ):
+                        with self.assertRaises(CodeSenseiError) as lost:
+                            readback()
+                        self.assertEqual(lost.exception.code, "review_evidence_missing")
+                finally:
+                    unavailable.rename(target)
                 for single_key in ("request_envelope_bytes", "result_envelope_bytes"):
                     with self.subTest(single_key=single_key), self.assertRaises(CodeSenseiError):
                         svc.import_review_envelope(**bundle, import_key="half", **{single_key: req_bytes})
