@@ -1,5 +1,9 @@
 # Architecture
 
+The [existing-branch publisher](autofix-publish.md) consumes independently
+verified postimages and a fresh human confirmation. [ADR0031](adr/0031-autofix-publish.md)
+separates its one-write ledger, credentials and readback from the draft-PR publisher.
+
 The [synthetic hosted-preview controller](autofix-host.md) exercises
 independent job clients with one durable local owner. See
 [ADR0030](adr/0030-autofix-host.md) for the enrollment and recovery limits.

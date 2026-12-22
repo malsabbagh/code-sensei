@@ -68,6 +68,14 @@ def parser():
             p.add_argument("--read-only", action="store_true", help="Verify stored observations without running a check")
         if action == "read":
             p.add_argument("--patch-output", help="Fresh file in an existing private directory outside State and source")
+    publish = command("autofix-publish").add_subparsers(dest="action", required=True)
+    for action in ("apply", "read"):
+        p = publish.add_parser(action, allow_abbrev=False)
+        p.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+        p.add_argument("--authorization", required=True)
+        p.add_argument("--proposal", required=True)
+        if action == "apply":
+            p.add_argument("--push", action="store_true")
     p = command("provider-successor-plan"); p.add_argument("provider", nargs="?", default="muse"); p.add_argument("--predecessor", required=True)
     p.add_argument("--reason", choices=("timeout","capture","interrupted","interrupted-high","malformed-response","proposal-limit"), default="timeout")
     p = command("provider-successor"); p.add_argument("provider", nargs="?", default="muse"); p.add_argument("--predecessor", required=True); p.add_argument("--key", required=True); p.add_argument("--plan-digest", required=True); p.add_argument("--output", required=True)
@@ -359,6 +367,11 @@ def main(argv=None):
             elif args.command == "supervised-pilot-stage":
                 result = supervised_pilot.stage(bundle=args.bundle, response=supervised_pilot.read_document(args.response), output=args.output)
             print(canonical_bytes(envelope(args.command, data=result)).decode() if json_output else json.dumps(result, indent=2))
+            return 0
+        if args.command == "autofix-publish":
+            from . import autofix_publish
+            result = autofix_publish.command(args)
+            print(canonical_bytes(envelope(args.command, data=result, operation_key=result["operation_key"])).decode())
             return 0
         from .api import RunService
         inspect = getattr(args, "existing_state", False)
