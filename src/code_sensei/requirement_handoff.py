@@ -268,115 +268,135 @@ def _reserve_freeze_attempt(
         return None, admitted, next_count
 
 
-def _require_review_blob(store: Any, sha256: str, field: str) -> bytes:
+def _owned_review(store: Any, frozen: dict, raw: dict[str, bytes], request: dict) -> None:
+    """Resolve the *existing private verifier run*. Never admit a JSON actor declaration."""
+    from .evidence import canonical_subject
+    from .integrations.review_install import CONTRACT, RELEASE, WHEEL_SHA256
+    from .validation import validate
+    from .workspace import inspect_repository
+
     try:
-        return store.get_blob(sha256)
+        run = store.run(frozen["run_id"])
+        if not run.get("acceptance_id"):
+            _refuse("review_producer_unobserved", "No current private verifier acceptance for this story run.")
+        acceptance = validate("acceptance", store.detail("acceptances", run["acceptance_id"]))
+        spec = store.spec(run)
+        registration = store.repository(run["repository_registration_id"])
+        rows = [validate("evidence", store.detail("evidence", eid)) for eid in acceptance["evidence_ids"]]
     except CodeSenseiError as exc:
-        _refuse("review_evidence_missing", f"Retained review artifact {field} ({sha256}) is missing or failed integrity checks.")
-        raise exc  # pragma: no cover
+        if exc.code in {"run_not_found", "record_missing", "repository_not_registered"}:
+            _refuse("review_producer_unobserved", "The frozen story has no matching private verifier evidence.")
+        raise
+    route = request["qualified_route"]
+    qualification = "synthetic" if frozen["evidence_mode"] == "fixture" else "production"
+    if (run["state"] != "accepted" or run["blockers"] or run["active_attempt_id"] is not None or run["pending_effect_ids"]
+            or acceptance["decision"] != "accepted" or acceptance["reasons"]
+            or acceptance["run_id"] != frozen["run_id"] or acceptance["acceptance_id"] != run["acceptance_id"]
+            or run["qualification"] != qualification or spec["qualification"] != qualification
+            or acceptance["qualification"] != qualification
+            or route["mode"] != ("fixture" if qualification == "synthetic" else "live")):
+        _refuse("review_producer_unobserved", "A qualified, owned independent verifier acceptance is required.")
+    subject = canonical_subject(frozen)
+    if (acceptance["candidate"] != run["candidate"] or canonical_subject(acceptance["candidate"]) != subject
+            or spec["task_id"] != frozen["task_id"] or spec["revision"] != frozen["story_revision"]
+            or spec["digest"] != acceptance["spec_digest"] or spec["repository"]["base_commit"] != frozen["base_commit"]
+            or registration["identity"] != inspect_repository(frozen["repository"], require_clean=False)["identity"]):
+        _refuse("review_subject_mismatch", "The owned verifier reviewed a different repository, task or candidate.")
+    story = {k: frozen[k] for k in ("workflow_id", "story_id", "handoff_id", "operation_key")}
+    if (spec["extensions"].get("code-sensei:requirement-story") != story
+            or request["task_context_sha256"] != spec["digest"]
+            or sorted(frozen["criteria"]) != sorted(c["id"] for c in spec["criteria"])
+            or sorted(frozen["allowed_paths"]) != sorted(spec["scope"]["files"])):
+        _refuse("review_scope_mismatch", "The native task was not bound to these story requirements and scope.")
+    checks = {check["id"]: digest(check) for check in spec["checks"] if check["required"]}
+    if sorted(checks) != sorted(frozen["developer_checks"]):
+        _refuse("review_scope_mismatch", "The story checks differ from those required by the native task.")
+    for check in frozen["developer_check_results"]:
+        matches = [row for row in rows if row["type"] == "command" and row["result"] == "passed"
+                   and row["inputs"]["check_digest"] == checks.get(check["check_id"])
+                   and check["evidence_sha256"] in {ref["sha256"] for ref in row["artifacts"]}]
+        if len(matches) != 1:
+            _refuse("review_scope_mismatch", "The story check lacks its exact owned observation.")
+    if (spec["review"]["contract"] != CONTRACT or not spec["review"]["required"]
+            or acceptance["policy_digest"] != digest(spec["review"])
+            or frozen["policy_sha256"] != acceptance["policy_digest"]):
+        _refuse("review_policy_mismatch", "The admitted story did not bind the owned verifier's review policy.")
+    records = [row for row in rows if row["type"] == "review"]
+    if len(records) != 1:
+        _refuse("review_producer_unobserved", "Exactly one owned review in the current acceptance is required.")
+    record = records[0]
+    issuer = record["producer"]
+    receipt = record["extensions"].get("code-sensei:review", {})
+    artifacts = record["artifacts"]
+    if (record["evidence_id"] not in run["evidence_ids"] or record["run_id"] != run["run_id"]
+            or record["spec_digest"] != spec["digest"] or record["subject"] != subject
+            or record["qualification"] != qualification or record["result"] != "passed"
+            or issuer["role"] != "verifier" or issuer["tool"] != "review-sensei" or issuer["version"] != RELEASE
+            or len(artifacts) != 4 or type(receipt) is not dict or receipt.get("artifacts") != artifacts[1:]
+            or receipt.get("version") != RELEASE or receipt.get("wheel_sha256") != WHEEL_SHA256
+            or receipt.get("producer_role") != "verifier" or receipt.get("result") != "passed"
+            or receipt.get("assurance") != "full-reviewed-diff-v1" or receipt.get("qualification") != qualification
+            or receipt.get("subject") != subject or receipt.get("invocation_id") != issuer["invocation_id"]
+            or receipt.get("executable_sha256") != issuer["executable_sha256"]
+            or receipt.get("config_digest") != spec["review"]["config_digest"]
+            or record["inputs"]["review_config_digest"] != receipt["config_digest"]
+            or receipt.get("provider") != route["provider"]
+            or (receipt["provider"] == "fixture") != (qualification == "synthetic")):
+        _refuse("review_producer_unobserved", "The imported records do not have the required owned Review lineage.")
+    original_receipt, result, outcome, inventory = (store.get_blob(ref["sha256"]) for ref in artifacts)
+    if (original_receipt != canonical_bytes(receipt) or result != raw["result"] or outcome != raw["outcome"]
+            or loads(inventory) != loads(raw["request_envelope"])["inventory"]):
+        _refuse("review_evidence_mismatch", "The import differs from the verifier's original result, outcome or inventory.")
+    if route["stage"] not in loads(outcome)["stage_summary"]:
+        _refuse("review_provider_mismatch", "The claimed review stage was not observed in the owned outcome.")
 
 
 def _verify_retained_review(store: Any, frozen: dict[str, Any], rev: dict[str, Any], expected_target: str) -> None:
-    """Bind settlement review hashes to retained ReviewSensei artifacts and the frozen candidate."""
-    if set(rev) != _REVIEW_KEYS:
-        extra = sorted(set(rev) - _REVIEW_KEYS)
-        missing = sorted(_REVIEW_KEYS - set(rev))
-        _refuse("requirement_handoff_invalid", f"Invalid review keys (missing={missing}, unexpected={extra}).", exit_code=2)
-    receipt_sha = _hex(rev["review_receipt_sha256"], _HEX64, "review.review_receipt_sha256")
-    result_sha = _hex(rev["result_sha256"], _HEX64, "review.result_sha256")
-    outcome_sha = _hex(rev["outcome_sha256"], _HEX64, "review.outcome_sha256")
+    """An import validates data. Only an independently owned Review can establish provenance."""
+    from .integrations.review_envelope_import import import_review_envelope, read_review_originals
+
+    if set(rev) not in (_REVIEW_KEYS, _REVIEW_KEYS | {"import_key"}):
+        _refuse("requirement_handoff_invalid", "Invalid story Review fields.", exit_code=2)
+    for field in ("review_receipt_sha256", "result_sha256", "outcome_sha256"):
+        _hex(rev[field], _HEX64, "review." + field)
     if rev["settlement_target"] != expected_target:
-        _refuse("review_scope_mismatch", f"Story settlement requires settlement_target={expected_target!r}, got {rev.get('settlement_target')!r}.")
-    if rev["coverage_complete"] is not True or rev["unresolved_blocking_findings"] != 0 or rev["verdict"] != "approved":
-        _refuse("review_not_approved", "Independent story Review requires complete coverage, zero blocking findings, and approved verdict.")
-    covered_paths = rev["covered_paths"]
-    if type(covered_paths) is not list or any(type(p) is not str or not p.strip() for p in covered_paths):
-        _refuse("requirement_handoff_invalid", "review.covered_paths must be a list of non-empty strings.", exit_code=2)
-    if len(set(covered_paths)) != len(covered_paths):
-        _refuse("review_coverage_mismatch", "review.covered_paths contains duplicate entries.")
-    covered_hunks = rev["covered_hunks"]
-    if type(covered_hunks) is not int or covered_hunks < 1:
-        _refuse("requirement_handoff_invalid", "review.covered_hunks must be an integer >= 1.", exit_code=2)
-    if sorted(covered_paths) != sorted(frozen["changed_paths"] or []):
-        _refuse("review_coverage_mismatch", "Review covered_paths do not match the frozen candidate paths.")
-
-    receipt_raw = _require_review_blob(store, receipt_sha, "review_receipt_sha256")
-    result_raw = _require_review_blob(store, result_sha, "result_sha256")
-    outcome_raw = _require_review_blob(store, outcome_sha, "outcome_sha256")
-
-    try:
-        receipt_doc = loads(receipt_raw)
-    except Exception:
-        _refuse("review_evidence_invalid", "Retained review receipt is not valid canonical JSON.")
-    if type(receipt_doc) is not dict or receipt_doc.get("schema") != "sensei.review/1.0":
-        _refuse("review_evidence_invalid", "Retained review receipt must be a sensei.review/1.0 envelope.")
-    if receipt_doc.get("result_sha256") != result_sha or receipt_doc.get("outcome_sha256") != outcome_sha:
-        _refuse("review_evidence_mismatch", "Retained review receipt result/outcome digests do not match settlement request.")
-
-    cand = receipt_doc.get("candidate")
-    if (
-        type(cand) is not dict
-        or cand.get("base_sha") != frozen["base_commit"]
-        or cand.get("merge_base_sha") != frozen["base_commit"]
-        or cand.get("head_sha") != frozen["commit"]
-        or cand.get("diff_sha256") != frozen["diff_sha256"]
-        or receipt_doc.get("policy_sha256") != frozen["policy_sha256"]
-    ):
-        _refuse("review_subject_mismatch", "Retained review receipt candidate does not match the frozen commit/base/diff/policy.")
-    repo_path = Path(frozen["repository"])
-    if not repo_path.is_dir():
-        _refuse("review_subject_mismatch", "Frozen repository directory is missing; cannot verify reviewed tree.")
-    resolved_tree = git(repo_path, "rev-parse", f"{cand['head_sha']}^{{tree}}", failure_code="review_subject_mismatch")
-    if resolved_tree != frozen["tree"]:
-        _refuse("review_subject_mismatch", "Reviewed commit tree does not match the frozen candidate tree.")
-
-    ver = receipt_doc.get("verification")
-    if (
-        receipt_doc.get("exit_code") != 0
-        or receipt_doc.get("verdict") != "approved"
-        or receipt_doc.get("coverage_complete") is not True
-        or receipt_doc.get("recovery_state") != "none"
-        or receipt_doc.get("effect_certainty") not in ("confirmed", "none")
-        or receipt_doc.get("publication_status") == "unknown"
-        or (receipt_doc.get("effect_certainty") == "none" and receipt_doc.get("publication_status") == "published")
-        or (receipt_doc.get("effect_certainty") == "confirmed" and receipt_doc.get("publication_status") == "not_requested")
-        or type(ver) is not dict
-        or ver.get("status") != "verified"
-        or ver.get("unresolved_blocking") != 0
-    ):
-        _refuse("review_not_approved", "Retained review receipt is not a verified, settled approval.")
-
-    rc_paths = receipt_doc.get("covered_paths")
-    rc_hunks = receipt_doc.get("covered_hunks")
-    if (
-        type(rc_paths) is not list
-        or len(set(rc_paths)) != len(rc_paths)
-        or sorted(rc_paths) != sorted(frozen["changed_paths"] or [])
-        or type(rc_hunks) is not int
-        or rc_hunks != covered_hunks
-    ):
-        _refuse("review_coverage_mismatch", "Retained review receipt coverage does not match settlement request or frozen paths.")
-
-    try:
-        result_doc = loads(result_raw)
-    except Exception:
-        _refuse("review_evidence_invalid", "Retained review result is not valid canonical JSON.")
-    if type(result_doc) is not dict or result_doc.get("commit") != frozen["commit"]:
-        _refuse("review_subject_mismatch", "Retained review result does not bind the frozen commit.")
-    if "diff_sha256" in result_doc and result_doc["diff_sha256"] != frozen["diff_sha256"]:
-        _refuse("review_subject_mismatch", "Retained review result diff_sha256 does not match the frozen candidate.")
-
-    try:
-        outcome_doc = loads(outcome_raw)
-    except Exception:
-        _refuse("review_evidence_invalid", "Retained review outcome is not valid canonical JSON.")
-    if type(outcome_doc) is not dict:
-        _refuse("review_evidence_invalid", "Retained review outcome must be a JSON object.")
-    if "commit" in outcome_doc and outcome_doc["commit"] != frozen["commit"]:
-        _refuse("review_subject_mismatch", "Retained review outcome commit does not match the frozen candidate.")
-    for exit_key in ("exit_code", "exit"):
-        if exit_key in outcome_doc and outcome_doc[exit_key] != 0:
-            _refuse("review_not_approved", f"Retained review outcome recorded non-zero {exit_key}.")
+        _refuse("review_scope_mismatch", "The Review must target this story.")
+    if (rev["coverage_complete"] is not True or type(rev["unresolved_blocking_findings"]) is not int
+            or rev["unresolved_blocking_findings"] != 0 or rev["verdict"] != "approved"):
+        _refuse("review_not_approved", "Complete independent approval with zero blockers is required.")
+    paths = _str_list(rev["covered_paths"], "review.covered_paths")
+    if len(paths) != len(set(paths)) or sorted(paths) != sorted(frozen["changed_paths"]):
+        _refuse("review_coverage_mismatch", "The Review paths do not match the frozen candidate.")
+    if type(rev["covered_hunks"]) is not int or rev["covered_hunks"] < 1:
+        _refuse("requirement_handoff_invalid", "The Review must cover at least one hunk.", exit_code=2)
+    if "import_key" not in rev:
+        _refuse("review_import_unobserved", "A validated keyed Review import is required; loose blobs cannot identify a verifier.")
+    imported, raw = read_review_originals(store, import_key=rev["import_key"])
+    if any(_sha256_bytes(raw[k]) != rev[f] for k, f in (
+            ("result_envelope", "review_receipt_sha256"), ("result", "result_sha256"), ("outcome", "outcome_sha256"))):
+        _refuse("review_evidence_mismatch", "Settlement does not select the exact retained original bytes.")
+    repo = Path(frozen["repository"])
+    base, head = frozen["base_commit"], frozen["commit"]
+    diff = git(repo, "diff", "--no-ext-diff", "--no-textconv", "--binary", base, head, "--",
+               binary=True, failure_code="review_subject_mismatch")
+    if (diff != raw["diff"] or _sha256_bytes(diff) != frozen["diff_sha256"]
+            or git(repo, "merge-base", base, head, failure_code="review_subject_mismatch") != base
+            or git(repo, "rev-parse", head + "^{tree}", failure_code="review_subject_mismatch") != frozen["tree"]):
+        _refuse("review_subject_mismatch", "Original diff, tree or ancestry differs from the frozen Git subject.")
+    request = loads(raw["request_envelope"])
+    # Re-run the mandatory *validator*, not the reviewer. Native result has no top-level commit;
+    # the native outcome identifies base/head, and the original bytes are separately issuer-bound.
+    checked = import_review_envelope(request_envelope=request, result_envelope=loads(raw["result_envelope"]),
+        raw_diff=diff, result_bytes=raw["result"], outcome_bytes=raw["outcome"], wheel_sha256=imported["wheel_sha256"],
+        expected_candidate={"base_sha": base, "merge_base_sha": base, "head_sha": head, "diff_sha256": frozen["diff_sha256"]},
+        expected_policy_sha256=frozen["policy_sha256"], allow_legacy_fixture=frozen["evidence_mode"] == "fixture")
+    if checked != imported or not checked["accepted"]:
+        _refuse("review_evidence_mismatch", "The import receipt does not reproduce from the retained originals.")
+    if checked["publication_status"] != "not_requested" or checked["effect_certainty"] != "none":
+        _refuse("review_effect_unconfirmed", "This local verifier cannot confirm any external publication or effect.")
+    if checked["covered_paths"] != paths or checked["covered_hunks"] != rev["covered_hunks"]:
+        _refuse("review_coverage_mismatch", "The Review coverage differs from its verified originals.")
+    _owned_review(store, frozen, raw, request)
 
 
 def _validate_model_profile(value: Any) -> dict[str, Any]:

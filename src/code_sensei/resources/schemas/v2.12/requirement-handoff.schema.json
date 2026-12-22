@@ -175,6 +175,7 @@
     "review": {
       "type": ["object", "null"],
       "properties": {
+        "import_key": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$" },
         "review_receipt_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
         "result_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
         "outcome_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },

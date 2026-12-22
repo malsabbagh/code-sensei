@@ -117,28 +117,14 @@ def _freeze_req(run_id: str, op_key: str, commit: str, tree: str, proposal_seed:
     }
 
 
-def _retain_review_evidence(
-    store: Store,
-    frozen: dict,
-    *,
-    head_sha: str | None = None,
-    diff_sha256: str | None = None,
-    verdict: str = "approved",
-    verification_status: str = "verified",
-    effect_certainty: str = "none",
-    publication_status: str = "not_requested",
-    covered_paths: list[str] | None = None,
-    covered_hunks: int = 1,
-    outcome_exit: int = 0,
-    result_sha_override: str | None = None,
-    result_commit_override: str | None = None,
-) -> tuple[str, str, str]:
+def _unowned_legacy_review(store: Store, frozen: dict) -> tuple[str, str, str]:
+    """The old receipt-only fixture was never output from the released reviewer."""
     result_bytes = canonical_bytes({
         "summary": "ok",
-        "commit": result_commit_override if result_commit_override is not None else frozen["commit"],
+        "commit": frozen["commit"],
         "diff_sha256": frozen["diff_sha256"],
     })
-    outcome_bytes = canonical_bytes({"exit_code": outcome_exit})
+    outcome_bytes = canonical_bytes({"exit_code": 0})
     result_sha = store.put_blob(result_bytes, media_type="application/json")["sha256"]
     outcome_sha = store.put_blob(outcome_bytes, media_type="application/json")["sha256"]
     receipt = {
@@ -147,27 +133,27 @@ def _retain_review_evidence(
         "candidate": {
             "base_sha": frozen["base_commit"],
             "merge_base_sha": frozen["base_commit"],
-            "head_sha": head_sha if head_sha is not None else frozen["commit"],
-            "diff_sha256": diff_sha256 if diff_sha256 is not None else frozen["diff_sha256"],
+            "head_sha": frozen["commit"],
+            "diff_sha256": frozen["diff_sha256"],
         },
         "policy_sha256": frozen["policy_sha256"],
         "inventory_sha256": "b" * 64,
-        "result_sha256": result_sha_override if result_sha_override is not None else result_sha,
+        "result_sha256": result_sha,
         "outcome_sha256": outcome_sha,
-        "exit_code": outcome_exit,
+        "exit_code": 0,
         "coverage_complete": True,
-        "covered_paths": covered_paths if covered_paths is not None else list(frozen["changed_paths"]),
-        "covered_hunks": covered_hunks,
+        "covered_paths": list(frozen["changed_paths"]),
+        "covered_hunks": 1,
         "findings": [],
         "verification": {
-            "status": verification_status,
+            "status": "verified",
             "decisions_sha256": "c" * 64,
             "unresolved_blocking": 0,
         },
-        "verdict": verdict,
+        "verdict": "approved",
         "obligations": [],
-        "publication_status": publication_status,
-        "effect_certainty": effect_certainty,
+        "publication_status": "not_requested",
+        "effect_certainty": "none",
         "recovery_state": "none",
     }
     receipt_sha = store.put_blob(canonical_bytes(receipt), media_type="application/json")["sha256"]
@@ -245,7 +231,7 @@ class RequirementHandoffTests(unittest.TestCase):
                     settle_requirement_handoff(s1, _settle_req(f1, coverage_complete=False))
                 with self.assertRaises(CodeSenseiError) as unbound_err:
                     settle_requirement_handoff(s1, _settle_req(f1))
-                self.assertEqual(unbound_err.exception.code, "review_evidence_missing")
+                self.assertEqual(unbound_err.exception.code, "review_import_unobserved")
 
                 # Duplicate covered_paths refused.
                 dup_paths = list(f1["changed_paths"]) + list(f1["changed_paths"])
@@ -253,53 +239,25 @@ class RequirementHandoffTests(unittest.TestCase):
                     settle_requirement_handoff(s1, _settle_req(f1, paths=dup_paths))
                 self.assertEqual(dup_err.exception.code, "review_coverage_mismatch")
 
-                # Mismatched retained review subject/result/approval status refused.
-                bad_subj = _retain_review_evidence(s1, f1, head_sha=f2["commit"])
-                with self.assertRaises(CodeSenseiError) as subj_err:
-                    settle_requirement_handoff(s1, _settle_req(f1, receipt_sha=bad_subj[0], result_sha=bad_subj[1], outcome_sha=bad_subj[2]))
-                self.assertEqual(subj_err.exception.code, "review_subject_mismatch")
-
-                bad_res = _retain_review_evidence(s1, f1, result_sha_override="9" * 64)
-                with self.assertRaises(CodeSenseiError) as res_err:
-                    settle_requirement_handoff(s1, _settle_req(f1, receipt_sha=bad_res[0], result_sha=bad_res[1], outcome_sha=bad_res[2]))
-                self.assertEqual(res_err.exception.code, "review_evidence_mismatch")
-
-                bad_eff = _retain_review_evidence(s1, f1, effect_certainty="unknown")
-                with self.assertRaises(CodeSenseiError) as eff_err:
-                    settle_requirement_handoff(s1, _settle_req(f1, receipt_sha=bad_eff[0], result_sha=bad_eff[1], outcome_sha=bad_eff[2]))
-                self.assertEqual(eff_err.exception.code, "review_not_approved")
-
-                # Unrelated non-sensei.review/1.0 receipt blob refused (RS-0CBCC6).
-                wrong_schema_sha = s1.put_blob(canonical_bytes({"schema": "other/1", "ok": True}), media_type="application/json")["sha256"]
-                with self.assertRaises(CodeSenseiError) as inv_err:
-                    settle_requirement_handoff(s1, _settle_req(f1, receipt_sha=wrong_schema_sha, result_sha=bad_eff[1], outcome_sha=bad_eff[2]))
-                self.assertEqual(inv_err.exception.code, "review_evidence_invalid")
-
-                # Result blob bound to a different commit refused (RS-F5A787).
-                bad_res_commit = _retain_review_evidence(s1, f1, result_commit_override=f2["commit"])
-                with self.assertRaises(CodeSenseiError) as rc_err:
-                    settle_requirement_handoff(s1, _settle_req(f1, receipt_sha=bad_res_commit[0], result_sha=bad_res_commit[1], outcome_sha=bad_res_commit[2]))
-                self.assertEqual(rc_err.exception.code, "review_subject_mismatch")
-
-                # Both settle independently against real retained review blobs; exact replay returns original decision.
-                ev1 = _retain_review_evidence(s1, f1)
-                ev2 = _retain_review_evidence(s2, f2)
-                st1 = settle_requirement_handoff(s1, _settle_req(f1, receipt_sha=ev1[0], result_sha=ev1[1], outcome_sha=ev1[2]))
-                st2 = settle_requirement_handoff(s2, _settle_req(f2, receipt_sha=ev2[0], result_sha=ev2[1], outcome_sha=ev2[2]))
-                self.assertTrue(st1["independently_accepted"] and st2["independently_accepted"])
-                rep = settle_requirement_handoff(s1, _settle_req(f1, receipt_sha=ev1[0], result_sha=ev1[1], outcome_sha=ev1[2]))
-                self.assertTrue(rep["replayed"])
-                self.assertEqual(rep["frozen_sha256"], f1["frozen_sha256"])
+                # Historical hand-built blobs have neither a validated originals link nor an owned Review.
+                # Both legitimate candidates remain frozen; neither can self-issue independent approval.
+                for st, fr in ((s1, f1), (s2, f2)):
+                    envelope, result, outcome = _unowned_legacy_review(st, fr)
+                    with self.assertRaises(CodeSenseiError) as unowned:
+                        settle_requirement_handoff(st, _settle_req(fr, receipt_sha=envelope,
+                            result_sha=result, outcome_sha=outcome))
+                    self.assertEqual(unowned.exception.code, "review_import_unobserved")
+                    self.assertFalse(read_requirement_handoff(st, run_id=fr["run_id"])["independently_accepted"])
                 self.assertEqual(a2["submissions"], 0)
             finally:
                 s1.close()
                 s2.close()
 
-            # Restart recovery reads back exact accepted state without rebuilding.
+            # Restart does not turn a missing verified source into acceptance.
             reopened = Store(root / "s1")
             try:
                 rec = read_requirement_handoff(reopened, run_id=r1)
-                self.assertEqual((rec["state"], rec["submissions"]), ("accepted", 1))
+                self.assertEqual((rec["state"], rec["submissions"]), ("candidate_observed", 1))
             finally:
                 reopened.close()
 

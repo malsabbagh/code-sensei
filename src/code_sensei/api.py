@@ -420,6 +420,8 @@ class RunService:
         allow_legacy_fixture=False,
         require_accepted=True,
         import_key=None,
+        request_envelope_bytes=None,
+        result_envelope_bytes=None,
     ):
         """Validate and optionally persist a #772 sensei.review/1.0 envelope with zero review reruns."""
         from .integrations.review_envelope_import import (
@@ -441,7 +443,13 @@ class RunService:
             require_accepted=require_accepted,
         )
         if import_key is not None:
-            return persist_and_replay_review_import(self._store, import_key=import_key, receipt=receipt)
+            # Historical dict-only callers supplied no wrapper file bytes. Keep their projection
+            # readable without inventing originals or authorizing a settlement from it.
+            originals = None
+            if request_envelope_bytes is not None or result_envelope_bytes is not None:
+                originals = {"request_envelope": request_envelope_bytes, "result_envelope": result_envelope_bytes,
+                             "diff": raw_diff, "result": result_bytes, "outcome": outcome_bytes}
+            return persist_and_replay_review_import(self._store, import_key=import_key, receipt=receipt, originals=originals)
         return receipt
 
     def protocol_projection(

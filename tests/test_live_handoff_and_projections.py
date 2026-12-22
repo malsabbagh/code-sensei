@@ -42,6 +42,7 @@ from code_sensei.integrations.review_envelope_import import (
     import_review_envelope,
     load_review_envelope_schemas,
     read_review_import,
+    read_review_originals,
     validate_canonical_diff_inventory,
     verify_review_artifact_and_capability,
 )
@@ -353,6 +354,30 @@ class ReviewEnvelopeImportTests(unittest.TestCase):
                 stored = svc.import_review_envelope(**bundle, import_key="imp-1")
                 self.assertEqual(svc.import_review_envelope(**bundle, import_key="imp-1"), stored)
                 self.assertEqual(read_review_import(svc._store, import_key="imp-1"), stored)
+                # Keep literal bytes, including JSON whitespace; keyed import is not issuer provenance.
+                req_bytes = (json.dumps(bundle["request_envelope"], indent=2) + "\n").encode()
+                env_bytes = (json.dumps(bundle["result_envelope"], indent=4) + "\n").encode()
+                pretty = svc.import_review_envelope(**bundle, import_key="pretty",
+                    request_envelope_bytes=req_bytes, result_envelope_bytes=env_bytes)
+                self.assertEqual(pretty, stored)
+                self.assertEqual(read_review_originals(svc._store, import_key="pretty"), (stored, {
+                    "request_envelope": req_bytes, "result_envelope": env_bytes, "diff": diff,
+                    "result": bundle["result_bytes"], "outcome": bundle["outcome_bytes"]}))
+                for single_key in ("request_envelope_bytes", "result_envelope_bytes"):
+                    with self.subTest(single_key=single_key), self.assertRaises(CodeSenseiError):
+                        svc.import_review_envelope(**bundle, import_key="half", **{single_key: req_bytes})
+                # Dict-only projections stay readable; replays never synthesize missing historical bytes.
+                self.assertEqual(svc.import_review_envelope(**bundle, import_key="imp-1",
+                    request_envelope_bytes=req_bytes, result_envelope_bytes=env_bytes), stored)
+                with self.assertRaises(CodeSenseiError) as historical:
+                    read_review_originals(svc._store, import_key="imp-1")
+                self.assertEqual(historical.exception.code, "review_evidence_missing")
+                for raw in (req_bytes, env_bytes, diff, bundle["result_bytes"], bundle["outcome_bytes"]):
+                    self.assertEqual(svc._store.get_blob(_sha(raw)), raw)
+                with self.assertRaises(CodeSenseiError) as conflicting_bytes:
+                    svc.import_review_envelope(**bundle, import_key="pretty",
+                        request_envelope_bytes=req_bytes, result_envelope_bytes=env_bytes + b" ")
+                self.assertEqual(conflicting_bytes.exception.code, "review_import_conflict")
                 other_bundle = _make_envelope_bundle(
                     base_sha=base_sha, head_sha=head_sha, raw_diff=diff, inventory=inventory,
                     model="different-model",

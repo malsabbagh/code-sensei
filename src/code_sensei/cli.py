@@ -195,13 +195,26 @@ def envelope(command, *, data=None, operation_key=None, error=None):
 
 
 def _load_review_envelope_args(args):
-    from pathlib import Path
+    from .validation import MAX_DOCUMENT_BYTES, loads
+
+    def original(path, limit=MAX_DOCUMENT_BYTES):
+        try:
+            with open(path, "rb") as source:
+                raw = source.read(limit + 1)
+        except OSError as exc:
+            raise CodeSenseiError("document_unreadable", "The requested Review original cannot be read.") from exc
+        if len(raw) > limit:
+            raise CodeSenseiError("document_too_large", "The Review original exceeds its byte limit.")
+        return raw
+
+    request, result = original(args.request), original(args.result)
     return {
-        "request_envelope": load_json(args.request),
-        "result_envelope": load_json(args.result),
-        "raw_diff": Path(args.diff).read_bytes(),
-        "result_bytes": Path(args.result_bytes).read_bytes(),
-        "outcome_bytes": Path(args.outcome_bytes).read_bytes(),
+        **({"request_envelope_bytes": request, "result_envelope_bytes": result} if args.import_key else {}),
+        "request_envelope": loads(request),
+        "result_envelope": loads(result),
+        "raw_diff": original(args.diff, 8 * MAX_DOCUMENT_BYTES),
+        "result_bytes": original(args.result_bytes),
+        "outcome_bytes": original(args.outcome_bytes),
         "wheel_sha256": args.wheel_sha256,
         "capabilities": load_json(args.capabilities) if args.capabilities else None,
         "expected_candidate": load_json(args.expected_candidate) if args.expected_candidate else None,
