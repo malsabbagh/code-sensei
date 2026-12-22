@@ -24,7 +24,7 @@ from .executors.antigravity_native import NativeAntigravityConfig, plan_native_t
 from .executors.antigravity_native_protocol import NativeAntigravityDecoder, checked_native_schema
 from .executors.claude_local import create_adapter
 from .executors.claude_local_config import absolute_path, executable, model_name
-from .executors.claude_local_protocol import ClaudeLocalDecoder, response_schema
+from .executors.claude_local_protocol import response_schema
 from .executors.codex_protocol import CodexEventDecoder
 from .executors.codex_route import normalize_route, route_overrides, SUPPORTED_CLIENT_VERSIONS
 
@@ -103,7 +103,7 @@ def normalize_configuration(provider, raw):
     All preserve the shared default of 720 and the supplied format, with
     unchanged output and submission bounds.
 
-    Claude uses its existing claude-local/1 mapping plus runtime_closure. Codex
+    Claude uses a closed claude-local mapping plus runtime_closure. Codex
     and Antigravity use format/executable/model/effort/context/runtime_closure;
     Antigravity additionally requires print_timeout_seconds. Descriptors are
     exactly {path,version,sha256}; they are declarations pending owner checks.
@@ -362,9 +362,12 @@ class _Decoder:
         self._stderr_count, self._stderr_hash = 0, hashlib.sha256()
         self._initialized_session = None
         if self.provider == "claude-code":
-            self.native = (ClaudeLocalDecoder(self.binding, self.limits.to_dict(),
-                max_content_bytes=self.limits.max_proposal_bytes, extended_wire=True) if self.extended else
-                create_adapter().new_decoder(self.binding, self.limits.to_dict()))
+            inner = self.config["adapter_configuration"]
+            # The full profile, including its closure, was normalized above. The owner rechecks the
+            # executable/settings fingerprints at release. The passive wire parser takes only inner fields.
+            options = {"extended_wire": True, "max_content_bytes": self.limits.max_proposal_bytes} if self.extended else {}
+            self.native = create_adapter().new_decoder(self.binding, self.limits.to_dict(),
+                configuration={k: v for k, v in inner.items() if k != "runtime_closure"}, **options)
         elif self.provider == "antigravity":
             if "workspace" not in binding:
                 _fail("local_provider_binding_invalid")
@@ -462,6 +465,8 @@ class _Decoder:
                 native = self.native.finish(exit_code=exit_code)
                 value.update(session_id=native["native_session_id"], reported_model=native["reported_model"],
                     structured_result=native["structured_response"], reported_usage=native["reported_usage"], terminal_status="completed")
+                if native["tool_observation"]["reported_tools"]:
+                    value["diagnostics"]["reported_schema_formatter"] = native["tool_observation"]["reported_tools"][0]
             elif self.provider == "antigravity":
                 native = (self.native.finish(exit_code=exit_code, stderr_metadata={
                     "bytes": self._stderr_count, "sha256": self._stderr_hash.hexdigest()}) if self.extended else

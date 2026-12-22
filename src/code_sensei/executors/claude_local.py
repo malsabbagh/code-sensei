@@ -8,17 +8,14 @@ from __future__ import annotations
 
 import json
 
-from .claude_local_config import PROVIDER_ID, absolute_path, capabilities, refuse, validate_config
+from .claude_local_config import PROVIDER_ID, absolute_path, capabilities, check_config_binding, refuse, validate_config
 from .claude_local_protocol import ClaudeLocalDecoder, validate_binding, response_schema
 
 
 def build_invocation(raw, task_binding, locations):
     config = validate_config(raw)
     binding = validate_binding(task_binding)
-    if (binding["backend"] != config["backend"] or binding["requested_model"] != config["model"]
-            or binding["expected_reported_model"] != config["expected_reported_model"]
-            or binding["requested_effort"] != config["effort"] or binding["context"] != config["context"]):
-        refuse("claude_local_configuration_mismatch")
+    check_config_binding(config, binding)
     requirements = task_binding.get("required_guarantees", [])
     if type(requirements) is not list or requirements:
         # No implied satisfaction of a new hard guarantee by an unqualified flag.
@@ -67,8 +64,9 @@ def build_invocation(raw, task_binding, locations):
                 "context_native_only_is_partial" if config["context"] == "native-only" else "native_customizations_included"]}
 
 
-def new_decoder(task_binding, limits):
-    return ClaudeLocalDecoder(task_binding, limits)
+def new_decoder(task_binding, limits, *, configuration=None, extended_wire=False, max_content_bytes=65536):
+    return ClaudeLocalDecoder(task_binding, limits, configuration=configuration,
+                              extended_wire=extended_wire, max_content_bytes=max_content_bytes)
 
 
 class ClaudeLocalAdapter:

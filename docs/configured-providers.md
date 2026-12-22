@@ -41,6 +41,7 @@ observation, not a bypass of native trust checks.
 | `codex` | `codex-local/1` | Native client | `include`, partial `native-only` | `file-replacements/1`, `unified-diff/1` |
 | `antigravity` | `antigravity-native/1` | Native client | `include` | `file-replacements/1`, `unified-diff/1` |
 | `claude-code` | `claude-local/1` | `anthropic` or `ollama` | `include`, partial `native-only` | `file-replacements/1` |
+| `claude-code` | `claude-local/2` | Pinned Ollama Cloud formatter described below | partial `native-only` | `file-replacements/1` |
 
 Use `include` as the normal policy: preserve the client's existing account and
 preconfigured native context. Codex and Antigravity configurations require the
@@ -221,6 +222,42 @@ explicit configuration intent. A model explicitly named with `:cloud` or `-cloud
 cannot be labeled local. Endpoint locality and reported model strings alone do
 not prove local-only inference or billing behavior. No live native Anthropic
 qualification is claimed by the synthetic configuration or protocol tests.
+
+### Built-in response formatter (opt-in)
+
+Keep `claude-local/1` for the empty-tool stream. For a **new** configured
+Ollama Cloud task, select `adapter_configuration.format: "claude-local/2"` only
+for the following combination:
+
+- `backend: "ollama"`, `backend_config.inference: "cloud"`, `context: "native-only"`.
+- Set `effort: "max"` and `max_turns: 64` explicitly. These were the settings
+  used by the installed CLI. They are not evidence of effective effort or a
+  count or limit on billed requests. Other effort/turn settings are not
+  admitted by this formatter profile.
+- `model`, `expected_reported_model` and the launcher's bound `saved_model` all
+  equal `deepseek-v4.1-flash:cloud`.
+- Both fingerprinted Claude descriptors have version `2.1.220 (Claude Code)`;
+  the native init reports `2.1.220`. Keep the existing launcher, PATH and settings
+  fingerprint checks. The outer profile and its finite limits are unchanged.
+
+The invocation still sends an empty `--tools` argument plus `--json-schema`.
+This build reports one built-in response formatter, `StructuredOutput`. It
+does not grant shell, file, network, or agent tools. Code Sensei requires one
+formatter input for the current bundle and writable paths, one matching success
+acknowledgement, and the same proposal in both terminal result representations.
+Only the assistant-message model field uses the exact separate spelling
+`deepseek-v4.1-flash`; init and terminal model usage must identify the configured
+`:cloud` model. The per-model wire record must include nonnegative input,
+output and cache token counts, context/output limits and cost, an explicit
+zero web-search count, and both native identity labels. These figures and
+progress estimates never fill missing terminal usage or establish billing
+settlement. An unexpected field
+in the exchange, a denial, another tool/model, or a missing or inconsistent
+result fails closed. Do not retry a consumed or uncertain task to change formats.
+
+This compatibility check yields a proposal for manual review. It neither
+authenticates the serving model/account nor proves cost, process cessation,
+acceptance or production qualification.
 
 ## Task preparation and use
 

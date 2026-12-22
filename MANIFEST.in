@@ -114,6 +114,7 @@ include src/code_sensei/executors/base.py
 include src/code_sensei/executors/claude_code.py
 include src/code_sensei/executors/claude_local.py
 include src/code_sensei/executors/claude_local_config.py
+include src/code_sensei/executors/claude_local_formatter.py
 include src/code_sensei/executors/claude_local_protocol.py
 include src/code_sensei/executors/claude_protocol.py
 include src/code_sensei/executors/codex_cli.py
@@ -406,6 +407,7 @@ include tests/test_cancel_resume.py
 include tests/test_candidate_receipt.py
 include tests/test_claude_driver.py
 include tests/test_claude_local_config.py
+include tests/test_claude_local_formatter.py
 include tests/test_claude_local_protocol.py
 include tests/test_claude_protocol.py
 include tests/test_cli.py
