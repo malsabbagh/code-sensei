@@ -406,6 +406,15 @@ def run_examples(work_dir: Path, cli: str = "code-sensei") -> dict:
     v_kind = _parse_json(out_v_kind, "verify kind mismatch")["data"]
     assert rc_v_kind == 3 and v_kind["source_qualified"] is False and v_kind["lineage_status"] != "verified"
 
+    expected_stale_p = work_dir / "expected-stale-commit.json"
+    expected_stale_p.write_text(json.dumps({
+        "commit": base,
+        "base_commit": base,
+    }), encoding="utf-8")
+    rc_v_lin, out_v_lin, _ = _run([cli, "build-receipt", "--action", "verify", "--receipt", str(rcpt_p), "--observation", str(obs_ok_p), "--expected", str(expected_stale_p), "--attestation", str(att_p), "--json"])
+    v_lin = _parse_json(out_v_lin, "verify lineage mismatch")["data"]
+    assert rc_v_lin == 3 and v_lin["source_qualified"] is False and v_lin["lineage_status"] == "mismatch" and "expected_mismatch:commit" in v_lin["reasons"]
+
     return {
         "policy_preselected_hashes": pol["data"]["preselected_hashes"],
         "preselected_refusal_exit": rc_bad,
@@ -428,6 +437,9 @@ def run_examples(work_dir: Path, cli: str = "code-sensei") -> dict:
         "verify_scope_mismatch_status": v_scope["lineage_status"],
         "verify_kind_mismatch_exit": rc_v_kind,
         "verify_kind_mismatch_status": v_kind["lineage_status"],
+        "verify_lineage_mismatch_exit": rc_v_lin,
+        "verify_lineage_mismatch_status": v_lin["lineage_status"],
+        "verify_lineage_mismatch_qualified": v_lin["source_qualified"],
     }
 
 
