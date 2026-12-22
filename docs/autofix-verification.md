@@ -1,0 +1,114 @@
+# Check a proposed autofix without changing the checkout
+
+Use this optional procedure with the [direct local adapter](autofix.md).
+The host owns the independent check, expected behavior, reviewed scope and
+authorization. The worker receives the behavior and selected files. It cannot
+choose a check or provide its outcome. These commands run no candidate code.
+They support one narrow data repair and a pinned historical control pair.
+
+## Freeze the check before generation
+
+Use an existing private State and a clean, complete Git checkout at the exact
+reviewed head. Store the operator-selected UTF-8 oracle in a regular file
+outside both. Set the request's `oracle_sha256` to the SHA-256 of **all file
+bytes**, including any trailing newline. Recalculate the request's operation
+key. Retain the same request and file for both phases and subsequent reads.
+
+This example tests an existing `rules.json` with a numeric `limit` of 1
+and a boolean `strict` of true. Only the numeric token can change.
+
+```json
+{
+  "schema": "sensei.autofix-oracle/1",
+  "kind": "json-fields",
+  "checks": [
+    {"path": "rules.json", "field": "limit", "before": 1, "expected": 2},
+    {"path": "rules.json", "field": "strict", "before": true, "expected": true}
+  ]
+}
+```
+
+The first row names a writable JSON file and an existing top-level scalar
+whose exact value must change. Supply one to 31 additional distinct field
+checks with unchanged values in selected files. JSON types matter. Integers,
+booleans, strings and null are supported. The expected replacement uses
+canonical JSON spelling. Preserve every other byte, including whitespace,
+other fields and other selected files. A changed policy or workflow cannot
+qualify. Unsupported or executable check types return a refusal.
+
+## Observe once and recover by reading
+
+Use absolute paths. Check the command envelope, its `data.status` and
+`data.evidence` before advancing. A zero exit says the command returned an
+observation. It can still describe a dispute or a failed check.
+
+```sh
+code-sensei --state-dir "$STATE" autofix baseline --json \
+  --request "$REQUEST" --repository "$CHECKOUT" --oracle "$ORACLE"
+```
+
+Proceed only for `reproduced` with `matched` evidence and independently
+current authorization. An already passing baseline is `disputed`. Missing,
+invalid or unrelated behavior is `inconclusive`. Stop in both cases.
+Keep the finding open and retain the evidence for a human decision.
+
+Only the separately authorized [proposal step](autofix.md#submit-once) can
+invoke the configured provider. It must follow baseline collection. A
+pre-existing proposal can still be inspected through the direct adapter,
+but cannot acquire a retroactive baseline. After a ready proposal, run the
+independent verifier with the original selections.
+
+```sh
+code-sensei --state-dir "$STATE" autofix verify --json \
+  --request "$REQUEST" --repository "$CHECKOUT" --oracle "$ORACLE"
+```
+
+Append `--read-only` to either command to reopen the stored proof without a
+new check. It revalidates the source, environment, operator check and stored
+identities. Candidate reads additionally reconstruct the tested tree and
+diff from the original native evidence. Expired records are historical only.
+On missing, stale, changed or interrupted evidence, stop. Preserve the
+original State and the outstanding intent. A missing acknowledgement never
+authorizes another model call or a new observation.
+
+## Interpret the evidence
+
+The `sensei.autofix-verification/1` receipt binds the operation and request,
+original head, oracle and environment digests, tested tree and observations.
+The baseline tree is the original and the candidate fields are null. The
+candidate receipt includes the original baseline observation, native run ID,
+raw proposal patch digest, canonical Git diff digest and a sorted list of
+every writable path, mode and tested Git blob identity. The diff uses the
+[request's Git options](autofix.md#before-the-first-submission) with the
+original and candidate trees. The top-level `digest` covers compact sorted
+UTF-8 JSON excluding that field. Each observation binds its private proof
+and reports expected behavior, actual verdict and a bounded reason.
+
+A valid `failed` candidate can have `matched` evidence. An `inconclusive`
+check has `incomplete` evidence. Only `verified` with `matched` evidence
+demonstrates a passing candidate for this procedure. It grants no review,
+application, publication, signing or disposition authority. A later publisher
+must separately authenticate the original State, request and still-current
+head. A commit must have exactly that parent and tested tree regardless of
+commit metadata. Fresh independent review and CI remain separate.
+
+## Replay historical controls offline
+
+The [pinned controls](../tests/fixtures/autofix-offline-controls.json) are
+the complete independent observation from ReviewSensei's
+`tests/qualification/qualify_autofix_pilot.py`. From the matching ReviewSensei
+checkout, use its qualified Python 3.12 environment to compare the saved file.
+
+```sh
+python -IB tests/qualification/qualify_autofix_pilot.py --verify "$SAVED_REPORT"
+```
+
+The verifier recognizes the exact saved report as an offline oracle on the
+original PR 811 tree only. It requires the matching repository, review, full
+finding identity and single authorized write path. The derived-line defect
+reproduces. The disabled-route control is disputed. The reference correction
+exceeded scope. No proposed tree can pass using this report. It supplies no
+live PR authorization or current provider evidence.
+
+See [ADR0029](adr/0029-autofix-verification.md) for the isolation, retention
+and rollback boundaries.
