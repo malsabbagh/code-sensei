@@ -169,6 +169,18 @@ raise SystemExit(cli.main())
         self.assertEqual(self.call("read", "--review-service", self.paths["service"], "--patch-output", patch), original)
         self.assertEqual(stat.S_IMODE(patch.stat().st_mode), 0o400)
         self.assertEqual(sha(patch.read_bytes()), original["patch_sha256"])
+        # A later job may observe the proposal without the service key. Neither
+        # observation may create or rewrite the original witnesses or export.
+        def witnesses():
+            root = self.paths["controller"]
+            return [(p.stat().st_ino, p.stat().st_mtime_ns, p.read_bytes())
+                    for p in (root / "propose-intent.json", root / "propose-receipt.json", patch)]
+
+        saved = witnesses()
+        for _ in range(2):
+            self.assertEqual(self.call("read", job=self.second), original)
+            self.assertEqual(witnesses(), saved)
+            self.assertEqual(self.count(), 1)
         with closing(Store(self.paths["state"], _lookup_only=True)) as store:
             evidence = verified_evidence(store, self.paths["document"], controller=self.paths["controller"],
                                          repository=self.paths["repository"])
@@ -311,6 +323,36 @@ raise SystemExit(cli.main())
             self.assertIs(failure.exception, cleanup)
             with control.opened(store, p["controller"]):
                 pass
+        self.assertEqual(self.count(), 0)
+
+    def test_activation_only_parent_refuses_enrollment_and_generation(self):
+        p = self.paths
+        # The parent sees the installed wheel via PYTHONPATH. The same
+        # interpreter in isolated mode sees only its empty environment.
+        isolated = self.root / "activation-only"
+        subprocess.run([sys.executable, "-I", "-B", "-m", "venv", "--symlinks", "--without-pip", isolated],
+                       cwd=self.second, env={"PATH": os.defpath}, check=True, capture_output=True, timeout=30)
+        env = {"PATH": os.defpath, "PYTHONPATH": str(Path(autofix_host.__file__).resolve().parents[1])}
+
+        def refused(argv):
+            result = subprocess.run([isolated / "bin" / "python", "-B", "-m", "code_sensei", *argv[1:]],
+                                    cwd=self.second, env=env, capture_output=True, timeout=60)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse(result.stderr)
+            error = json.loads(result.stdout)["errors"][0]
+            self.assertEqual(error["code"], "autofix_host_installation_unproven")
+            self.assertFalse(error["retryable"])
+            self.assertEqual(self.count(), 0)
+
+        refused(self.argv("register", "--case", p["case"], "--repository", p["repository"],
+                          "--oracle", p["oracle"], "--review-service", p["service"], "--fixture"))
+        self.assertFalse(p["controller"].exists())
+        self.assertFalse(p["service"].exists())
+        self.before()
+        refused(self.argv("propose"))
+        self.assertTrue((p["controller"] / "propose-intent.json").is_file())
+        self.assertFalse((p["controller"] / "propose-receipt.json").exists())
+        self.assertEqual(self.call("propose")["state"], "held")
         self.assertEqual(self.count(), 0)
 
     def test_isolated_interpreter_must_resolve_the_registered_installation(self):
@@ -533,6 +575,17 @@ raise SystemExit(cli.main())
         original = self.call("read")
         self.assertEqual(original["state"], "proposal_ready")
         self.assertFalse(receipt.exists())
+        # Calling the helpers with a writable Store must still be an
+        # observation. The CLI's lookup-only connection is independent.
+        with (Store(p["state"], _existing_only=True) as store, control.opened(store, p["controller"]) as host,
+              patch.object(control.Controller, "record", side_effect=AssertionError("unexpected receipt")),
+              patch.object(autofix_host, "_generate", side_effect=AssertionError("unexpected launch"))):
+            changes = store.db.total_changes
+            previous = autofix_host._baseline(host, p["document"])
+            self.assertEqual(autofix_host._proposal(host, p["document"], previous), original)
+            self.assertEqual(store.db.total_changes, changes)
+        self.assertFalse(receipt.exists())
+        self.assertEqual(self.count(), 1)
         before = autofix_host._baseline
 
         def changed(*args):
