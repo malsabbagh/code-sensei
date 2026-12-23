@@ -246,114 +246,156 @@ class StandaloneSkillsTests(unittest.TestCase):
         self.assertFalse(ho["verify_lineage_mismatch_qualified"])
 
     def test_plain_sh_immutable_install_update_remove(self) -> None:
-        install_script = (
-            "set -eu\n"
-            "SRC=\"$1\"; REV=\"$2\"; SKILL=\"$3\"; TARGET=\".agents/skills/$SKILL\"\n"
-            "COMMIT=$(git -C \"$SRC\" rev-parse --verify \"${REV}^{commit}\")\n"
-            "if [ -L \"$TARGET\" ]; then exit 1; fi\n"
-            "STAGE=$(mktemp -d)\n"
-            "trap 'rm -rf \"$STAGE\"' EXIT\n"
-            "git -C \"$SRC\" archive --format=tar \"$COMMIT\" -- \".agents/skills/$SKILL\" | tar -xf - -C \"$STAGE\"\n"
-            "STAGED=\"$STAGE/.agents/skills/$SKILL\"\n"
-            "test -f \"$STAGED/SKILL.md\"\n"
-            "if find \"$STAGED\" -type l | grep -q .; then exit 1; fi\n"
-            "if [ -e \"$TARGET\" ]; then\n"
-            "  diff -ru \"$TARGET\" \"$STAGED\" >/dev/null\n"
-            "else\n"
-            "  mkdir -p .agents/skills \"$STAGE/verify\"\n"
-            "  mv \"$STAGED\" \"$TARGET\"\n"
-            "  git -C \"$SRC\" archive --format=tar \"$COMMIT\" -- \".agents/skills/$SKILL\" | tar -xf - -C \"$STAGE/verify\"\n"
-            "  diff -ru \"$TARGET\" \"$STAGE/verify/.agents/skills/$SKILL\"\n"
-            "fi\n"
-        )
-        update_script = (
-            "set -eu\n"
-            "SRC=\"$1\"; OLD_REV=\"$2\"; NEW_REV=\"$3\"; SKILL=\"$4\"; TARGET=\".agents/skills/$SKILL\"\n"
-            "OLD_COMMIT=$(git -C \"$SRC\" rev-parse --verify \"${OLD_REV}^{commit}\")\n"
-            "NEW_COMMIT=$(git -C \"$SRC\" rev-parse --verify \"${NEW_REV}^{commit}\")\n"
-            "STAGE=$(mktemp -d)\n"
-            "trap 'rm -rf \"$STAGE\"' EXIT\n"
-            "mkdir -p \"$STAGE/old\" \"$STAGE/new\" \"$STAGE/verify\"\n"
-            "git -C \"$SRC\" archive --format=tar \"$OLD_COMMIT\" -- \".agents/skills/$SKILL\" | tar -xf - -C \"$STAGE/old\"\n"
-            "diff -ru \"$TARGET\" \"$STAGE/old/.agents/skills/$SKILL\" >/dev/null\n"
-            "git -C \"$SRC\" archive --format=tar \"$NEW_COMMIT\" -- \".agents/skills/$SKILL\" | tar -xf - -C \"$STAGE/new\"\n"
-            "test -f \"$STAGE/new/.agents/skills/$SKILL/SKILL.md\"\n"
-            "BACKUP=\".agents/skills/.${SKILL}.bak.$$\"\n"
-            "test ! -L \"$TARGET\"\n"
-            "mv \"$TARGET\" \"$BACKUP\"\n"
-            "if ! mv \"$STAGE/new/.agents/skills/$SKILL\" \"$TARGET\"; then mv \"$BACKUP\" \"$TARGET\"; exit 1; fi\n"
-            "git -C \"$SRC\" archive --format=tar \"$NEW_COMMIT\" -- \".agents/skills/$SKILL\" | tar -xf - -C \"$STAGE/verify\"\n"
-            "diff -ru \"$TARGET\" \"$STAGE/verify/.agents/skills/$SKILL\"\n"
-            "rm -rf \"$BACKUP\"\n"
-        )
-        remove_script = (
-            "set -eu\n"
-            "SRC=\"$1\"; REV=\"$2\"; SKILL=\"$3\"; TARGET=\".agents/skills/$SKILL\"\n"
-            "COMMIT=$(git -C \"$SRC\" rev-parse --verify \"${REV}^{commit}\")\n"
-            "STAGE=$(mktemp -d)\n"
-            "trap 'rm -rf \"$STAGE\"' EXIT\n"
-            "git -C \"$SRC\" archive --format=tar \"$COMMIT\" -- \".agents/skills/$SKILL\" | tar -xf - -C \"$STAGE\"\n"
-            "diff -ru \"$TARGET\" \"$STAGE/.agents/skills/$SKILL\" >/dev/null\n"
-            "test ! -L \"$TARGET\" && rm -rf \"$TARGET\"\n"
-        )
-
+        """Run the shipped instructions, never a separately maintained shell program."""
         with tempfile.TemporaryDirectory(prefix="skill-install-") as tmp:
             root = Path(tmp).resolve()
-            src = root / "src"
-            proj = root / "proj"
-            proj.mkdir()
-            (src / ".agents" / "skills" / "code-sensei-run").mkdir(parents=True)
-            (src / ".agents" / "skills" / "other-skill").mkdir(parents=True)
+            src = root / "reviewed source"
+            src.mkdir()
             _git(src, "init", "-b", "main")
             _git(src, "config", "user.email", "test@example.invalid")
             _git(src, "config", "user.name", "Test")
-            (src / ".agents" / "skills" / "code-sensei-run" / "SKILL.md").write_text("---\nname: code-sensei-run\ndescription: v1\n---\n", encoding="utf-8")
-            (src / ".agents" / "skills" / "other-skill" / "SKILL.md").write_text("---\nname: other-skill\ndescription: keep\n---\n", encoding="utf-8")
+            _git(src, "commit", "--allow-empty", "-m", "no skill yet")
+            absent = _git(src, "rev-parse", "HEAD")
+            revisions = []
+            for version in ("v1", "v2"):
+                for name in SKILL_RUNNERS:
+                    folder = src / ".agents" / "skills" / name
+                    folder.mkdir(parents=True, exist_ok=True)
+                    (folder / "SKILL.md").write_text(version)
+                    (folder / "extra.txt").write_text(version + " content")
+                _git(src, "add", ".")
+                _git(src, "commit", "-m", version)
+                revisions.append(_git(src, "rev-parse", "HEAD"))
+            old, new = revisions
+            for name in SKILL_RUNNERS:
+                (src / ".agents" / "skills" / name / "unsafe").symlink_to("extra.txt")
             _git(src, "add", ".")
-            _git(src, "commit", "-m", "v1")
-            rev1 = _git(src, "rev-parse", "HEAD")
+            _git(src, "commit", "-m", "symlink")
+            unsafe = _git(src, "rev-parse", "HEAD")
 
-            (src / ".agents" / "skills" / "code-sensei-run" / "SKILL.md").write_text("---\nname: code-sensei-run\ndescription: v2\n---\n", encoding="utf-8")
-            _git(src, "add", ".")
-            _git(src, "commit", "-m", "v2")
-            rev2 = _git(src, "rev-parse", "HEAD")
+            for name in SKILL_RUNNERS:
+                doc = (SKILLS_ROOT / name / "references/install.md").read_text()
+                script = next(b for b in re.findall(r"```sh\n(.*?)\n[ \t]*```", doc, re.S) if "BACKUP=" in b)
+                for mode in ("-c", "-euc"):
+                    with self.subTest(skill=name, mode=mode):
+                        project = root / (name + mode)
+                        skills = project / ".agents" / "skills"
+                        sibling = skills / "other-skill" / "SKILL.md"
+                        sibling.parent.mkdir(parents=True)
+                        sibling.write_text("preserve")
+                        state = project / "private-state" / "journal"
+                        state.parent.mkdir()
+                        state.write_text("untouched")
+                        target = skills / name
+                        marker = target / "SKILL.md"
+                        extra = target / "extra.txt"
+                        env = _minimal_env(root, "")
+                        env.update(SRC=str(src), OLD_SHA=old, NEW_SHA=new)
 
-            # Bad revision fails cleanly without creating target.
-            r_bad = subprocess.run(["/bin/sh", "-c", install_script, "sh", str(src), "0" * 40, "code-sensei-run"], cwd=proj, capture_output=True, text=True)
-            self.assertNotEqual(r_bad.returncode, 0)
-            self.assertFalse((proj / ".agents" / "skills" / "code-sensei-run").exists())
+                        def run(action, *, ok=False, **inputs):
+                            result = subprocess.run(
+                                ["/bin/sh", mode, script, "sh", action], cwd=project,
+                                env={**env, **inputs}, capture_output=True, text=True, timeout=15,
+                            )
+                            self.assertEqual(result.returncode == 0, ok, (action, result.stderr))
+                            self.assertEqual(sibling.read_text(), "preserve")
+                            self.assertEqual(state.read_text(), "untouched")
+                            return result
 
-            # Missing skill fails cleanly.
-            r_miss = subprocess.run(["/bin/sh", "-c", install_script, "sh", str(src), rev1, "no-such-skill"], cwd=proj, capture_output=True, text=True)
-            self.assertNotEqual(r_miss.returncode, 0)
-            self.assertFalse((proj / ".agents" / "skills" / "no-such-skill").exists())
+                        run("install", NEW_SHA="0" * 40)
+                        run("install", NEW_SHA=unsafe)
+                        self.assertFalse(target.exists())
+                        run("install", NEW_SHA=old, ok=True)
+                        run("install", NEW_SHA=old, ok=True)
+                        run("install")
+                        run("update", OLD_SHA="1" * 40)
+                        run("update", OLD_SHA=absent)
+                        run("update", NEW_SHA=absent)
+                        run("update", NEW_SHA=unsafe)
+                        self.assertEqual(marker.read_text(), "v1")
+                        extra.write_text("local")
+                        run("update")
+                        run("remove")
+                        self.assertEqual(extra.read_text(), "local")
+                        extra.write_text("v1 content")
+                        link = target / "link"
+                        link.symlink_to(extra)
+                        run("update")
+                        run("remove")
+                        self.assertTrue(link.is_symlink())
+                        link.unlink()
 
-            # Clean install succeeds for both skills.
-            r_ok = subprocess.run(["/bin/sh", "-c", install_script, "sh", str(src), rev1, "code-sensei-run"], cwd=proj, capture_output=True, text=True)
-            self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
-            r_other = subprocess.run(["/bin/sh", "-c", install_script, "sh", str(src), rev1, "other-skill"], cwd=proj, capture_output=True, text=True)
-            self.assertEqual(r_other.returncode, 0, r_other.stderr)
-
-            # Custom local edit blocks overwrite on update and blocks removal.
-            skill_md = proj / ".agents" / "skills" / "code-sensei-run" / "SKILL.md"
-            original = skill_md.read_text(encoding="utf-8")
-            skill_md.write_text(original + "local custom edit\n", encoding="utf-8")
-            r_upd_block = subprocess.run(["/bin/sh", "-c", update_script, "sh", str(src), rev1, rev2, "code-sensei-run"], cwd=proj, capture_output=True, text=True)
-            self.assertNotEqual(r_upd_block.returncode, 0)
-            self.assertIn("local custom edit", skill_md.read_text(encoding="utf-8"))
-            r_rm_block = subprocess.run(["/bin/sh", "-c", remove_script, "sh", str(src), rev1, "code-sensei-run"], cwd=proj, capture_output=True, text=True)
-            self.assertNotEqual(r_rm_block.returncode, 0)
-            self.assertTrue(skill_md.exists())
-
-            # Restore baseline -> clean update -> clean remove; other-skill remains untouched.
-            skill_md.write_text(original, encoding="utf-8")
-            r_upd = subprocess.run(["/bin/sh", "-c", update_script, "sh", str(src), rev1, rev2, "code-sensei-run"], cwd=proj, capture_output=True, text=True)
-            self.assertEqual(r_upd.returncode, 0, r_upd.stderr)
-            self.assertIn("description: v2", skill_md.read_text(encoding="utf-8"))
-            r_rm = subprocess.run(["/bin/sh", "-c", remove_script, "sh", str(src), rev2, "code-sensei-run"], cwd=proj, capture_output=True, text=True)
-            self.assertEqual(r_rm.returncode, 0, r_rm.stderr)
-            self.assertFalse((proj / ".agents" / "skills" / "code-sensei-run").exists())
-            self.assertTrue((proj / ".agents" / "skills" / "other-skill" / "SKILL.md").is_file())
+                        # Fail the installed readback after the replacement is visible.
+                        fake = project / "tools"
+                        fake.mkdir()
+                        diff = fake / "diff"
+                        diff.write_text(
+                            '#!/bin/sh\nif [ "$(cat "$MARKER" 2>/dev/null)" = v2 ]; then\n'
+                            '  echo interrupted > "$SEEN"\n  exit 2\nfi\nexec /usr/bin/diff "$@"\n'
+                        )
+                        diff.chmod(0o700)
+                        seen = project / "seen"
+                        run("update", PATH=str(fake) + ":" + env["PATH"], MARKER=str(marker), SEEN=str(seen))
+                        self.assertTrue(seen.exists())
+                        self.assertEqual(marker.read_text(), "v1")
+                        self.assertEqual(extra.read_text(), "v1 content")
+                        # A signal just after the second rename must also restore the old tree.
+                        move = fake / "mv"
+                        move.write_text(
+                            '#!/bin/sh\n/bin/mv "$@" || exit 1\n'
+                            'case "$1" in */replacement) kill -TERM "$PPID" ;; esac\n'
+                        )
+                        move.chmod(0o700)
+                        diff.unlink()
+                        run("update", PATH=str(fake) + ":" + env["PATH"])
+                        self.assertEqual(marker.read_text(), "v1")
+                        self.assertEqual(extra.read_text(), "v1 content")
+                        # A concurrent edit during the first move must survive rollback.
+                        move.write_text(
+                            '#!/bin/sh\n/bin/mv "$@" || exit 1\n'
+                            'case "$2" in */backup) echo edited > "$2/extra.txt" ;; esac\n'
+                        )
+                        run("update", PATH=str(fake) + ":" + env["PATH"])
+                        self.assertEqual(marker.read_text(), "v1")
+                        self.assertEqual(extra.read_text(), "edited\n")
+                        extra.write_text("v1 content")
+                        # Leave an independently recreated destination alone and retain the backup.
+                        move.write_text(
+                            '#!/bin/sh\n/bin/mv "$@" || exit 1\n'
+                            'case "$2" in */backup) mkdir "$1" && echo peer > "$1/SKILL.md" ;; esac\n'
+                        )
+                        conflict = run("update", PATH=str(fake) + ":" + env["PATH"])
+                        self.assertEqual(marker.read_text(), "peer\n")
+                        backups = list((project / ".agents").glob(f".{name}.*/backup"))
+                        self.assertEqual(len(backups), 1)
+                        self.assertIn(str(backups[0].parent.relative_to(project)), conflict.stderr)
+                        target.rename(project / "peer")
+                        backups[0].rename(target)
+                        self.assertEqual(marker.read_text(), "v1")
+                        move.write_text(
+                            '#!/bin/sh\ncase "$1" in */replacement) exit 2 ;; esac\n'
+                            'exec /bin/mv "$@"\n'
+                        )
+                        run("update", PATH=str(fake) + ":" + env["PATH"])
+                        self.assertEqual(marker.read_text(), "v1")
+                        move.unlink()
+                        run("update", ok=True)
+                        self.assertEqual(marker.read_text(), "v2")
+                        self.assertEqual(extra.read_text(), "v2 content")
+                        run("remove", OLD_SHA=new, ok=True)
+                        self.assertFalse(target.exists())
+                        self.assertEqual(sorted(x.name for x in skills.iterdir()), ["other-skill"])
+                        target.symlink_to(sibling.parent, target_is_directory=True)
+                        run("install")
+                        run("update")
+                        run("remove")
+                        self.assertTrue(target.is_symlink())
+                        target.unlink()
+                        actual_parent = skills.with_name("relocated")
+                        skills.rename(actual_parent)
+                        skills.symlink_to(actual_parent, target_is_directory=True)
+                        run("install")
+                        self.assertFalse(target.exists())
 
 
 if __name__ == "__main__":
