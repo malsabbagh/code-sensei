@@ -149,7 +149,7 @@ class Controller:
 
     def delegation_key(self):
         key = read_regular(self.root, "delegation.key", private=True, max_bytes=64)
-        require(len(key) >= 32 and key not in vars(self.keys).values(), "autofix_hosted_mode_unqualified")
+        self.keys.require_delegation_key(key)
         return key
 
     def profile(self, selected):
@@ -161,9 +161,9 @@ class Controller:
         profile = self.profile(selected)
         now = int(time.time())
         require(selected.auth["confirmed_at"] <= now < selected.auth["expires_at"], "autofix_confirmation_expired")
-        grant = _grant(self.read(selected.authorization_sha256 + ".grant"), selected, profile, self.keys.grant, now)
         if selected.auth["schema"] == DELEGATED:
             _delegation(self.read("delegation.json"), selected, profile, self.delegation_key(), self.keys.grant)
+        grant = _grant(self.read(selected.authorization_sha256 + ".grant"), selected, profile, self.keys.grant, now)
         files = postimages(self.read(selected.auth["proposal_digest"] + ".postimages"), selected, self.keys.evidence,
                            "local" if profile["route"] == "local" else profile["qualification"])
         intent = {"auth": selected.auth, "authorization_sha256": selected.authorization_sha256,

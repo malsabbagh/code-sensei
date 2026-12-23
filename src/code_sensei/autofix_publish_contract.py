@@ -78,8 +78,15 @@ class Keys:
     grant: bytes
     receipt: bytes
 
+    def _role_keys(self):
+        return self.proposal, self.authorization, self.evidence, self.grant, self.receipt
+
+    def require_delegation_key(self, key):
+        require(type(key) is bytes and 32 <= len(key) <= 64 and key not in self._role_keys(),
+                "autofix_hosted_mode_unqualified")
+
     def __post_init__(self):
-        values = tuple(vars(self).values())
+        values = self._role_keys()
         require(all(type(key) is bytes and 32 <= len(key) <= 64 for key in values)
                 and len(set(values)) == len(values), "autofix_publisher_key_unavailable")
 
@@ -107,18 +114,18 @@ def delegated(authorization):
 
 def subject(authorization, proposal, keys, *, delegation_key=None):
     if delegated(authorization):
-        require(delegation_key is not None and delegation_key not in vars(keys).values(),
-                "autofix_hosted_mode_unqualified")
+        keys.require_delegation_key(delegation_key)
         auth = authenticated(authorization, delegation_key, DELEGATED_DOMAIN)
+        require(auth.get("schema") == DELEGATED)
         require(set(auth) == _AUTH_KEYS | {"delegation_sha256", "qualification_sha256"}
                 and identity(auth["delegation_sha256"]) and identity(auth["qualification_sha256"])
                 and auth["route"] == "hosted" and auth["source_kind"] == "delegated_issue_comment"
                 and positive(auth["source_id"]))
     else:
         auth = authenticated(authorization, keys.authorization, AUTH_DOMAIN)
-        require(set(auth) == _AUTH_KEYS and auth["schema"] == AUTH
-                and (auth["source_kind"] == "cli" and auth["source_id"] is None
-                     or auth["source_kind"] == "issue_comment" and positive(auth["source_id"])))
+        require(set(auth) == _AUTH_KEYS and auth["schema"] == AUTH)
+        require(auth["source_kind"] == "cli" and auth["source_id"] is None
+                or auth["source_kind"] == "issue_comment" and positive(auth["source_id"]))
     body = authenticated(proposal, keys.proposal, PROPOSAL_DOMAIN, label="proposal_digest")
     require(auth["push"] is True
             and auth["route"] in ("local", "hosted") and positive(auth["actor_id"])

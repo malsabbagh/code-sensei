@@ -18,7 +18,7 @@ from code_sensei.autofix_publish import publish
 from code_sensei.autofix_publish_contract import (
     AUTH, AUTH_DOMAIN, DELEGATED, DELEGATED_DOMAIN, DELEGATION_DOMAIN, EVIDENCE_DOMAIN, GRANT_DOMAIN,
     POLICY_DOMAIN, PROPOSAL_DOMAIN, RECEIPT_DOMAIN,
-    Keys, authenticated, publication_key, seal, sha,
+    Keys, authenticated, publication_key, seal, sha, subject,
 )
 from code_sensei.autofix_publish_control import Controller
 from code_sensei.autofix_publish_git import BareGitBranch
@@ -186,9 +186,9 @@ class PublisherTests(unittest.TestCase):
     def send(self, *, read=False):
         return publish(self.owner, authorization=self.authorization, proposal=self.proposal, apply=not read, push=not read)
 
-    def delegate(self):
+    def delegate(self, comment=b"original comment"):
         def issued(request, proof, result):
-            request.update(source_kind="issue_comment", source_id=71, source_sha256=sha(b"original comment"))
+            request.update(source_kind="issue_comment", source_id=71, source_sha256=sha(comment))
 
         self.build(changes=issued)
         self.delegation_key = b"d" * 32
@@ -257,6 +257,70 @@ class PublisherTests(unittest.TestCase):
         private(self.control / "delegation.key", KEYS.authorization)
         with self.assertRaises(CodeSenseiError):
             self.send()
+        self.assertEqual(self.api.mutations, [])
+
+    def test_explicit_schema_is_required_even_with_valid_authorization_seal(self):
+        for schema in ("sensei.autofix-publish/2", "", None, 1, DELEGATED):
+            with self.subTest(schema=schema):
+                self.authorization = seal(self.auth | {"schema": schema}, KEYS.authorization, AUTH_DOMAIN)
+                with self.assertRaises(CodeSenseiError):
+                    subject(self.authorization, self.proposal, KEYS, delegation_key=b"d" * 32)
+                with self.assertRaises(CodeSenseiError):
+                    self.send()
+        self.assertEqual(self.api.mutations, [])
+        self.assertIsNone(self.store.setting("autofix-publish:" + self.auth["operation_key"] + ":claim"))
+
+    def test_delegation_key_must_differ_from_every_role_at_both_boundaries(self):
+        self.delegate()
+        for role in ("proposal", "authorization", "evidence", "grant", "receipt"):
+            with self.subTest(role=role):
+                role_key = getattr(KEYS, role)
+                duplicate = bytes(bytearray(role_key))
+                self.assertIsNot(duplicate, role_key)
+                private(self.control / "delegation.key", duplicate)
+                with self.assertRaises(CodeSenseiError) as controller:
+                    self.owner.delegation_key()
+                self.assertEqual(controller.exception.code, "autofix_hosted_mode_unqualified")
+                envelope = seal(self.auth, duplicate, DELEGATED_DOMAIN)
+                with self.assertRaises(CodeSenseiError) as contract:
+                    subject(envelope, self.proposal, KEYS, delegation_key=duplicate)
+                self.assertEqual(contract.exception.code, "autofix_hosted_mode_unqualified")
+        self.assertEqual(self.api.mutations, [])
+
+    def test_delegation_requires_both_the_authenticated_proposal_and_the_original_event(self):
+        self.delegate()
+        original = self.auth["delegation_sha256"]
+        self.request["source_sha256"] = self.auth["source_sha256"] = sha(b"changed comment")
+        self.install_delegation()
+        with self.assertRaises(CodeSenseiError) as invalid:
+            self.send()
+        self.assertEqual(invalid.exception.code, "autofix_authentication_failed")
+        self.delegate(comment=b"changed comment")
+        self.assertNotEqual(original, self.auth["delegation_sha256"])
+        self.auth["delegation_sha256"] = original
+        self.install_delegation()
+        self.assertEqual(self.send()["reason"], "autofix_hosted_mode_unqualified")
+        self.assertEqual(self.api.mutations, [])
+
+    def test_delegated_recovery_only_observes_the_original_validated_intent(self):
+        self.delegate()
+        result = self.send()
+        self.assertEqual(result["status"], "confirmed")
+        self.grant["previewed_at"] = self.now - 10
+        self.install_delegation()
+        with patch.object(self.owner, "read", wraps=self.owner.read) as read:
+            self.assertEqual(self.send(read=True), result)
+            self.assertEqual(self.send(), result)
+        self.assertFalse(any(call.args[0].endswith(".grant") for call in read.call_args_list))
+        self.assertEqual(len(self.api.mutations), 1)
+
+    def test_withdrawn_delegation_stops_before_grant_read(self):
+        self.delegate()
+        self.policy["enabled"] = False
+        self.install_delegation()
+        with patch.object(self.owner, "read", wraps=self.owner.read) as read:
+            self.assertEqual(self.send()["reason"], "autofix_hosted_mode_unqualified")
+        self.assertFalse(any(call.args[0].endswith(".grant") for call in read.call_args_list))
         self.assertEqual(self.api.mutations, [])
 
     def test_delegation_rechecks_opt_in_before_sending(self):

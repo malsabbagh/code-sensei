@@ -53,8 +53,12 @@ all reservations, readback and evidence until effects have been resolved.
 [ReviewSensei #824](https://github.com/malsabbagh/review-sensei/issues/824)
 proposes a distinct initial human delegation. It remains disabled without
 a new role key, signed owner policy, accepted decision and prior qualified
-explicit application. Authenticate the original PR conversation comment,
-approved actor, complete request, permitted effects and qualified runtime.
+explicit application. The grant owner authenticates the private policy
+with the existing grant key under a separate policy domain. The new
+delegation key authenticates the initial instruction and the delegated
+authorization under two distinct domains. The independently sealed
+proposal binds the original PR conversation comment, approved actor and
+complete request. Check these bindings, permitted effects and qualified runtime.
 Recompute the original delegation before sending. A delegated grant must
 have a null inspection time. Keep the original explicit confirmation and
 manual proposal rules unchanged.

@@ -150,7 +150,7 @@ and proposal digest. Both modes share one durable publication claim.
 
 In addition to the ordinary independent controls, require a private
 `delegation.key` distinct from all existing role keys and a private
-`delegation.json`. The grant owner authenticates this separate policy with
+`delegation.json`. The grant owner uses the existing `grant.key` with
 the domain `codesensei:autofix-delegation-policy:v1` and a zero byte.
 Its body includes the following exact fields.
 
@@ -160,11 +160,17 @@ Its body includes the following exact fields.
   `qualification_sha256` select three separate approved records.
   `executable_sha256` pins the authorized launcher.
 
-Reconstruct the signed original instruction using the authenticated request
-and the installed controller profile. Match all approvals, initial event,
-permitted effects and the delegation digest. The ordinary current grant
-still covers the exact new authorization and rechecked human permission.
+Use `delegation.key` for the initial instruction and delegated authorization
+under their separate domains. Independently authenticate the proposal with
+`proposal.key` and match the request's actor, source ID and event digest
+to the delegated authorization. Reconstruct the initial instruction using
+that complete request and the installed controller profile. Match all
+approvals, permitted effects and the delegation digest before reading the
+current grant. The grant binds the new authorization and rechecked human
+permission.
 Its `previewed_at` must be null for delegated publication. Never invent a
 manual inspection, sign-off or verified attribution. Withdrawing delegation
 stops pending writes. Preserve the original role key and private ledger to
-read back an already attempted operation.
+read back an already attempted operation. Recovery checks the authenticated
+intent, send record and any existing receipt. It never reopens a replacement
+grant to qualify an earlier send or to permit a second one.
