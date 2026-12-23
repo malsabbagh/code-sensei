@@ -5,8 +5,8 @@ Only synthetic task data reaches external boundary fixtures. Dependency artifact
 downloads are permitted by this explicit qualification command; no model call,
 real GitHub mutation, auth lookup, or runtime installation is performed.
 
-Format 2 remains the default two-batch protocol. Explicit format 3 runs four
-whole-module batches in two pairs with the same phase and artifact deadlines.
+Format 2 runs two batches serially by default. Explicit formats 3 and 4
+run four or eight whole-module batches in pairs under the same deadlines.
 """
 from __future__ import annotations
 
@@ -49,10 +49,17 @@ def json_digest(value) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
+BATCH_FORMATS = {
+    2: (2, 'whole-modules-count-desc-greedy-two-v2'),
+    3: (4, 'whole-modules-count-desc-greedy-four-v3'),
+    4: (8, 'whole-modules-count-desc-greedy-eight-v4'),
+}
+
+
 def batch_count(format_version: int) -> int:
-    if type(format_version) is not int or format_version not in {2, 3}:
+    if type(format_version) is not int or format_version not in BATCH_FORMATS:
         raise ValueError('unsupported qualification format')
-    return 2 if format_version == 2 else 4
+    return BATCH_FORMATS[format_version][0]
 
 
 def test_phases(format_version: int) -> list[str]:
@@ -75,8 +82,7 @@ def make_schedule(ids: list[str], *, format_version: int = 2) -> dict:
         loads[index] += len(modules[module])
     batches = [[identifier for module in sorted(group) for identifier in modules[module]]
                for group in assigned]
-    rule = ('whole-modules-count-desc-greedy-two-v2' if format_version == 2
-            else 'whole-modules-count-desc-greedy-four-v3')
+    rule = BATCH_FORMATS[format_version][1]
     return {'format_version': format_version, 'rule': rule,
             'inventory_sha256': json_digest(sorted(ids)), 'batches': batches}
 
@@ -1238,8 +1244,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--source-root", help=argparse.SUPPRESS)
     parser.add_argument("--build-source-root", help=argparse.SUPPRESS)
     parser.add_argument('--phase-input', help=argparse.SUPPRESS)
-    parser.add_argument('--format-version', type=int, choices=(2, 3), default=2,
-                        help='2: unchanged two-batch protocol; 3: explicit four-batch protocol')
+    parser.add_argument('--format-version', type=int, choices=tuple(BATCH_FORMATS), default=2,
+                        help='Use 2 for two serial batches, 3 for four paired batches or 4 for eight paired batches.')
     args = parser.parse_args(argv)
     try:
         if args.child:

@@ -151,17 +151,18 @@ class QualificationShardTests(unittest.TestCase):
                 (directory / f'installed-{mode}.json').write_text(json.dumps(receipts[mode]))
             q.validate_lane(directory, binding, system, python, lane, seal=True, format_version=format_version)
 
-    def format3_fixture(self, system='ubuntu-24.04', python='3.11'):
+    def paired_fixture(self, system='ubuntu-24.04', python='3.11', *, version=3):
+        names = ['inventory', 'sample'] + [f'tests-{i}' for i in range({3: 4, 4: 8}[version])]
         binding, producer, receipts = self.fixture(system, python)
         for mode, value in receipts.items():
-            value['format_version'] = 3
+            value['format_version'] = version
             core = mode == 'core-only'
             if not core:
-                value['schedule'] = qualifier.make_schedule(value['behavior_test_ids'], format_version=3)
+                value['schedule'] = qualifier.make_schedule(value['behavior_test_ids'], format_version=version)
                 template = value['phases'][2]
-                value['phases'] = value['phases'][:2] + [copy.deepcopy(template) for _ in range(4)]
+                value['phases'] = value['phases'][:2] + [copy.deepcopy(template) for _ in names[2:]]
             for index, phase in enumerate(value['phases']):
-                name = 'sample' if core else ['inventory', 'sample', 'tests-0', 'tests-1', 'tests-2', 'tests-3'][index]
+                name = 'sample' if core else names[index]
                 phase['identity'].update(phase=name, schedule_sha256=(None if core or name == 'inventory'
                     else qualifier.json_digest(value['schedule'])))
                 for stream in ('stdout', 'stderr'):
@@ -169,14 +170,19 @@ class QualificationShardTests(unittest.TestCase):
         return binding, producer, receipts
 
     def test_full_cli_gate_requires_valid_windows_receipt_after_posix_results(self):
+        for version in (3, 4):
+            with self.subTest(version=version):
+                self.check_full_cli_gate(version)
+
+    def check_full_cli_gate(self, version):
         q = self.shards
         with tempfile.TemporaryDirectory() as scratch:
             root = Path(scratch) / 'shards'
             root.mkdir()
             for system, python in q.PROFILES:
-                binding, producer, receipts = self.format3_fixture(system, python)
-                self.write_lanes(root, binding, producer, receipts, format_version=3)
-            argv = ['qualification_shards', 'aggregate', '--format-version', '3', '--directory', str(root)]
+                binding, producer, receipts = self.paired_fixture(system, python, version=version)
+                self.write_lanes(root, binding, producer, receipts, format_version=version)
+            argv = ['qualification_shards', 'aggregate', '--format-version', str(version), '--directory', str(root)]
             with mock.patch.object(q, 'source_binding', return_value=binding), \
                     mock.patch.object(sys, 'argv', argv), redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
                 with self.assertRaises(SystemExit):
@@ -198,7 +204,9 @@ class QualificationShardTests(unittest.TestCase):
                         mock.patch.object(portable, 'verify_artifacts', return_value={'verified_artifacts': 3}), \
                         mock.patch.object(sys, 'argv', argv + ['--portable-receipt', str(receipt_path)]), redirect_stdout(output):
                     q.main()
-                self.assertEqual(json.loads(output.getvalue())['windows_portable']['tests_per_artifact'], 8)
+                result = json.loads(output.getvalue())
+                self.assertEqual(result['windows_portable']['tests_per_artifact'], 8)
+                self.assertEqual(result['qualification_format_version'], version)
                 receipt['binding'] = dict(binding, run_attempt='999')
                 receipt_path.write_text(json.dumps(receipt))
                 with mock.patch.object(q, 'source_binding', return_value=binding), \
@@ -210,9 +218,49 @@ class QualificationShardTests(unittest.TestCase):
             finally:
                 receipt_path.unlink(missing_ok=True)
 
+    def test_format4_requires_all_eight_phases_and_rejects_four_batch_evidence(self):
+        q = self.shards
+        profile = [('ubuntu-24.04', '3.11')]
+        binding, producer, receipts = self.paired_fixture(version=4)
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            self.write_lanes(root, binding, producer, receipts, format_version=4)
+            self.assertEqual(q.aggregate(root, binding, profile, format_version=4)['qualification_format_version'], 4)
+            for old in (2, 3):
+                with self.subTest(old=old), self.assertRaises(ValueError):
+                    q.aggregate(root, binding, profile, format_version=old)
+            lane = root / q.result_name(binding, *profile[0], 'sdist')
+            path = lane / 'shard.json'
+            envelope = json.loads(path.read_text())
+            self.assertEqual((envelope['format_version'], envelope['qualification_format_version']), (2, 4))
+            path.write_text(json.dumps(dict(envelope, qualification_format_version=3)))
+            with self.assertRaises(ValueError):
+                q.aggregate(root, binding, profile, format_version=4)
+            _, _, previous = self.paired_fixture(version=3)
+            (lane / 'installed-sdist.json').write_text(json.dumps(previous['sdist']))
+            path.unlink()
+            q.validate_lane(lane, binding, *profile[0], 'sdist', seal=True, format_version=3)
+            with self.assertRaises(ValueError):
+                q.aggregate(root, binding, profile, format_version=4)
+        for fault in ('missing', 'duplicate', 'schedule', 'late', 'version'):
+            with self.subTest(fault=fault):
+                value = copy.deepcopy(receipts['wheel'])
+                if fault == 'missing':
+                    value['phases'].pop()
+                elif fault == 'duplicate':
+                    value['phases'][-1] = value['phases'][-2]
+                elif fault == 'schedule':
+                    value['schedule'] = previous['wheel']['schedule']
+                elif fault == 'late':
+                    value['phases'][-1]['elapsed_seconds'] = 601
+                else:
+                    value['format_version'] = 4.0
+                with self.assertRaises(ValueError):
+                    q.validate_receipt(value, producer, 'wheel', format_version=4)
+
     def test_format3_envelope2_requires_uniform_protocol_and_all_four_phases(self):
         q = self.shards
-        binding, producer, receipts = self.format3_fixture()
+        binding, producer, receipts = self.paired_fixture()
         profile = [('ubuntu-24.04', '3.11')]
         with tempfile.TemporaryDirectory() as scratch:
             root = Path(scratch)
@@ -255,7 +303,7 @@ class QualificationShardTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as scratch:
             root = Path(scratch)
             for system, python in q.PROFILES:
-                binding, producer, receipts = self.format3_fixture(system, python)
+                binding, producer, receipts = self.paired_fixture(system, python)
                 self.write_lanes(root, binding, producer, receipts, format_version=3)
             result = q.aggregate(root, binding, format_version=3)
             self.assertEqual(result['shards'], 4)
@@ -265,7 +313,7 @@ class QualificationShardTests(unittest.TestCase):
     def test_format3_rejects_mixed_lane_versions_even_with_valid_individual_envelopes(self):
         q = self.shards
         profile = [('ubuntu-24.04', '3.11')]
-        binding, producer, receipts = self.format3_fixture()
+        binding, producer, receipts = self.paired_fixture()
         _, _, legacy = self.fixture()
         with tempfile.TemporaryDirectory() as scratch:
             root = Path(scratch)
@@ -426,7 +474,7 @@ class QualificationFormat3Tests(unittest.TestCase):
     def test_four_batch_closed_schedule_and_version_faults_fail(self):
         ids = [f'test_{name}.C.test_x' for name in 'abcdefgh']
         schedule = qualifier.make_schedule(ids, format_version=3)
-        for version in (True, False, 1, 4, 3.0, '3', None):
+        for version in (True, False, 1, 5, 3.0, 4.0, '3', '4', None):
             with self.subTest(version=version), self.assertRaises(ValueError):
                 qualifier.make_schedule(ids, format_version=version)
         for fault in ('version', 'boolean', 'rule', 'missing', 'duplicate', 'order', 'digest', 'extra'):
@@ -452,14 +500,19 @@ class QualificationFormat3Tests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 qualifier.validate_test_accounting(schedule, bad, 'darwin')
 
-    def test_actual_child_selection_runs_each_four_batch_test_exactly_once(self):
+    def test_actual_child_selection_runs_each_paired_test_exactly_once(self):
+        for version, names in ((3, 'abcd'), (4, 'abcdefgh')):
+            with self.subTest(version=version):
+                self.check_child_selection(version, names)
+
+    def check_child_selection(self, version, names):
         with tempfile.TemporaryDirectory() as scratch:
             work = Path(scratch)
             (work / 'diagnostics').mkdir()
             tests = work / 'installed-tests'
             tests.mkdir()
-            for name in 'abcd':
-                (tests / f'test_format3_toy_{name}.py').write_text(
+            for name in names:
+                (tests / f'test_format{version}_toy_{name}.py').write_text(
                     'import unittest\nclass Cases(unittest.TestCase):\n def test_x(self): self.assertEqual(2+2,4)\n')
             lock = work / 'requirements-dev.lock'
             lock.write_text('synthetic locked input\n')
@@ -470,24 +523,24 @@ class QualificationFormat3Tests(unittest.TestCase):
                 with mock.patch.object(Path, 'cwd', return_value=work), \
                      mock.patch.object(qualifier, 'installed_context', return_value=lambda: {'package': 'frozen'}), \
                      mock.patch.object(qualifier, 'verify_harness'), redirect_stderr(io.StringIO()):
-                    for phase in ['inventory', 'tests-0', 'tests-1', 'tests-2', 'tests-3']:
+                    for phase in ['inventory', *(f'tests-{i}' for i in range(len(names)))]:
                         identity = {'phase': phase, 'artifact_sha256': 'a' * 64, 'harness_sha256': 'b' * 64,
                             'lock_sha256': hashlib.sha256(lock.read_bytes()).hexdigest(),
                             'schedule_sha256': None if schedule is None else qualifier.json_digest(schedule)}
                         phase_input = work / 'phase-input.json'
                         phase_input.write_text(json.dumps({'identity': identity, 'schedule': schedule}))
-                        args = type('Args', (), {'phase_input': str(phase_input), 'format_version': 3})()
+                        args = type('Args', (), {'phase_input': str(phase_input), 'format_version': version})()
                         receipt = qualifier.child_phase(args)
-                        payload = qualifier.validate_phase(receipt, identity, format_version=3)
+                        payload = qualifier.validate_phase(receipt, identity, format_version=version)
                         if phase == 'inventory': schedule = payload['schedule']
                         else: executed.extend(payload['test_ids'])
                         with self.assertRaises(ValueError): qualifier.validate_phase(receipt, identity)
-                self.assertEqual(len(executed), 4)
-                self.assertEqual(len(set(executed)), 4)
+                self.assertEqual(len(executed), len(names))
+                self.assertEqual(len(set(executed)), len(names))
                 self.assertEqual(sorted(executed), sorted(sum(schedule['batches'], [])))
             finally:
                 sys.path[:] = original_path
-                for name in 'abcd': sys.modules.pop(f'test_format3_toy_{name}', None)
+                for name in names: sys.modules.pop(f'test_format{version}_toy_{name}', None)
 
     def test_additional_phase_protocol_and_public_safe_export_are_version_bound(self):
         ids = [f'test_{name}.C.test_x' for name in 'abcd']
@@ -522,6 +575,44 @@ class QualificationFormat3Tests(unittest.TestCase):
             self.assertEqual(json.loads((output / 'discovered-inventory.json').read_text()), schedule)
 
 
+class QualificationFormat4Tests(unittest.TestCase):
+    def test_whole_modules_are_deterministic_and_keep_the_same_inventory(self):
+        names = 'abcdefghijklmnop'
+        groups = {name: [f'test_{name}.Cases.test_{i:02d}' for i in range(count)]
+                  for name, count in zip(names, range(16, 0, -1))}
+        ids = sum(groups.values(), [])
+        schedule = qualifier.make_schedule(list(reversed(ids)), format_version=4)
+        self.assertEqual(schedule, {'format_version': 4, 'rule': 'whole-modules-count-desc-greedy-eight-v4',
+            'inventory_sha256': qualifier.json_digest(sorted(ids)),
+            'batches': [groups[names[i]] + groups[names[-1-i]] for i in range(8)]})
+        qualifier.check_schedule(schedule, format_version=4)
+        for version in (2, 3):
+            with self.assertRaises(ValueError):
+                qualifier.check_schedule(schedule, format_version=version)
+            old = qualifier.make_schedule(ids, format_version=version)
+            self.assertEqual(old['inventory_sha256'], schedule['inventory_sha256'])
+            with self.assertRaises(ValueError):
+                qualifier.check_schedule(old, format_version=4)
+        good = [{'test_ids': batch, 'outcomes': {i: 'passed' for i in batch},
+                 'skipped_platform_cases': []} for batch in schedule['batches']]
+        self.assertEqual(qualifier.validate_test_accounting(schedule, good, 'darwin'), (len(ids), []))
+        for bad in (good[:7], good + good[:1], good[:7] + good[:1]):
+            with self.assertRaises(ValueError):
+                qualifier.validate_test_accounting(schedule, bad, 'darwin')
+
+    def test_failure_in_third_pair_stops_the_fourth(self):
+        seen = []
+        def execute(phase, pair=None):
+            seen.append(phase)
+            if phase == 'tests-5':
+                raise RuntimeError('third pair failed')
+            return phase
+
+        with self.assertRaisesRegex(RuntimeError, 'third pair failed'):
+            list(qualifier._ordered_phases(execute, format_version=4, core_only=False))
+        self.assertCountEqual(seen, ['inventory', 'sample', *(f'tests-{i}' for i in range(6))])
+
+
 class QualificationPairTests(unittest.TestCase):
     def test_format3_pairs_overlap_but_receipts_keep_schedule_order(self):
         started, finished = [], []
@@ -552,7 +643,7 @@ class QualificationPairTests(unittest.TestCase):
         self.assertEqual(finished, ['tests-1', 'tests-0', 'tests-3', 'tests-2'])
 
     def test_default_and_core_only_stay_serial(self):
-        for version, core in [(2, False), (2, True), (3, True)]:
+        for version, core in [(2, False), (2, True), (3, True), (4, True)]:
             calls = []
             with mock.patch.object(qualifier, 'ThreadPoolExecutor', side_effect=AssertionError):
                 list(qualifier._ordered_phases(calls.append, format_version=version, core_only=core))
@@ -1268,7 +1359,7 @@ packages = ["code_sensei"]
             self.assertTrue(method.__unittest_skip__)
             required['test_local_provider_streaming.LocalProviderStreamingTests.' + name] = method.__unittest_skip_why__
         ordinary = 'test_ordinary.Case.test_required_behavior'
-        for version in (2, 3):
+        for version in (2, 3, 4):
             schedule = qualifier.make_schedule([*required, ordinary], format_version=version)
             results = [{'test_ids': batch,
                 'outcomes': {i: 'skipped' if i in required else 'passed' for i in batch},
@@ -1791,7 +1882,7 @@ class PortableReceiptTests(unittest.TestCase):
             results = scratch / 'posix'
             results.mkdir()
             for system, version in q.PROFILES:
-                binding, producer, receipts = shards.format3_fixture(system, version)
+                binding, producer, receipts = shards.paired_fixture(system, version)
                 shards.write_lanes(results, binding, producer, receipts, format_version=3)
             calls = []
             def command(argv, **kwargs):
