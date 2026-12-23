@@ -28,8 +28,9 @@ and a boolean `strict` of true. Only the numeric token can change.
 }
 ```
 
-The first row names a writable JSON file and an existing top-level scalar
-whose exact value must change. Supply one to 31 additional distinct field
+The first row names the single writable JSON file and an existing top-level
+scalar whose exact value must change. Mark other selected files read-only.
+Supply one to 31 additional distinct field
 checks with unchanged values in selected files. JSON types matter. Integers,
 booleans, strings and null are supported. The expected replacement uses
 canonical JSON spelling. Preserve every other byte, including whitespace,
@@ -65,11 +66,26 @@ code-sensei --state-dir "$STATE" autofix verify --json \
 
 Append `--read-only` to either command to reopen the stored proof without a
 new check. It revalidates the source, environment, operator check and stored
-identities. Candidate reads additionally reconstruct the tested tree and
-diff from the original native evidence. Expired records are historical only.
+identities. A changed observation intent stops recovery even if its result
+is missing. The candidate claim and result each require the same reproduced
+baseline receipt. Candidate reads additionally reconstruct the tested tree and
+diff from the original native evidence, including with `--read-only`. A
+missing proposal or changed tree stops the read. Reconstruction does not
+repeat the behavioral observation or dispatch a worker. Expired records
+are historical only.
 On missing, stale, changed or interrupted evidence, stop. Preserve the
 original State and the outstanding intent. A missing acknowledgement never
 authorizes another model call or a new observation.
+
+## Private scratch data
+
+Each tree reconstruction uses an owner-only temporary directory under
+`/tmp` with the prefix `code-autofix-`. It can contain selected private file
+contents. The temporary directory is removed on ordinary exit. If a process
+is killed, the operator should check ownership and confirm that the job
+has stopped before removing its specific leftover directory. The OS can
+also reclaim temporary files. Keep the durable private State and proof
+blobs for recovery independently of this scratch directory.
 
 ## Interpret the evidence
 
@@ -84,6 +100,18 @@ original and candidate trees. The top-level `digest` covers compact sorted
 UTF-8 JSON excluding that field. Each observation binds its private proof
 and reports expected behavior, actual verdict and a bounded reason.
 
+To compare `environment_sha256`, hash the compact sorted UTF-8 JSON of
+the private observation's `subject.environment`. It contains `format`
+(`autofix-data-only/1`), the three-part Python version array `python`,
+`implementation` (Python implementation name), `git` (trimmed version
+output), `files` (SHA-256 of the installed bytes of `autofix_verify.py`,
+`autofix_oracle.py`, `autofix_tree.py` and `validation.py` keyed by filename)
+and `historical` (the pinned report's environment, otherwise null).
+The private subject also binds the checkout separately as
+`checkout_sha256`, the digest of a one-key object mapping `path` to
+the absolute repository path. Keep this path and original evidence private.
+Replaying from a different checkout or installation can be refused.
+
 A valid `failed` candidate can have `matched` evidence. An `inconclusive`
 check has `incomplete` evidence. Only `verified` with `matched` evidence
 demonstrates a passing candidate for this procedure. It grants no review,
@@ -91,6 +119,19 @@ application, publication, signing or disposition authority. A later publisher
 must separately authenticate the original State, request and still-current
 head. A commit must have exactly that parent and tested tree regardless of
 commit metadata. Fresh independent review and CI remain separate.
+
+## Reproduce the installed preview offline
+
+The [fixture builder](../tests/fixtures/autofix/host_fixture.py),
+[inert provider](../tests/fixtures/autofix/host_provider.py) and
+[request](../tests/fixtures/autofix/request.json) belong to the test harness.
+Use this revision's `tests/fixtures/autofix` directory as the
+`--code-fixtures` input for ReviewSensei's installed preview check. It
+verifies all three files by digest and runs them in a disposable directory.
+No hosted controller or provider account is needed. The baseline must
+reproduce the defect before generation. An already-correct control must
+produce a dispute without a submission. Neither exercise qualifies a live
+account.
 
 ## Replay historical controls offline
 
@@ -103,10 +144,13 @@ checkout, use its qualified Python 3.12 environment to compare the saved file.
 python -IB tests/qualification/qualify_autofix_pilot.py --verify "$SAVED_REPORT"
 ```
 
-The verifier recognizes the exact saved report as an offline oracle on the
+The verifier replays the saved observation without running the historical
+procedure again. It recognizes the exact report as an offline oracle on the
 original PR 811 tree only. It requires the matching repository, review, full
-finding identity and single authorized write path. The derived-line defect
-reproduces. The disabled-route control is disputed. The reference correction
+finding identity and single authorized write path. The original derived-line defect
+fails its check, so its baseline status is `reproduced`. The disabled route
+is already rejected as required. That check passes, so its baseline status
+is `disputed`. Both receipts have a null candidate. The reference correction
 exceeded scope. No proposed tree can pass using this report. It supplies no
 live PR authorization or current provider evidence.
 
