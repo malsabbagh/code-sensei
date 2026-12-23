@@ -33,6 +33,10 @@ def _validate_fields(oracle, request):
         refuse("autofix_invalid_oracle")
     seen = set()
     allowed = {item["path"]: item["access"] for item in request["files"]}
+    # This check can verify exactly one changed scalar. Both consumers require
+    # every declared write to change, so other inputs must be read-only.
+    if sum(access == "write" for access in allowed.values()) != 1:
+        refuse("autofix_invalid_oracle")
     for index, check in enumerate(oracle["checks"]):
         if (type(check) is not dict or set(check) != {"path", "field", "before", "expected"}
                 or type(check["path"]) is not str or check["path"] not in allowed
@@ -47,6 +51,10 @@ def _validate_fields(oracle, request):
 
 
 def _historical_case(oracle, request):
+    # The pinned file is canonical JSON with one final LF. Recheck the
+    # parsed snapshot too, including both original reasons and the control.
+    if request["oracle_sha256"] != _HISTORICAL or _sha(canonical_bytes(oracle) + b"\n") != _HISTORICAL:
+        refuse("autofix_fixture_mismatch")
     original = oracle["subjects"]["original"]
     if (request["repository"] != "malsabbagh/review-sensei"
             or any(request[k] != oracle[k] for k in ("repository_id", "pull_request", "review_id"))
@@ -88,19 +96,28 @@ def environment(oracle, git_version):
     }
 
 
-def _expected_bytes(data, field, expected):
-    """Replace one already parsed top-level scalar token, preserving every other byte."""
+def _expected_bytes(data, field, expected, *, before):
+    """Locate one scalar in a complete, strictly parsed object and preserve all other bytes."""
+    document = loads(data)
+    if field not in document or type(document[field]) not in (str, int, bool, type(None)):
+        refuse("autofix_observation_mismatch")
     text = data.decode("utf-8")
     decoder = json.JSONDecoder()
-    # Strict validation and unique keys were checked by loads(). raw_decode
-    # locates the token even for escaped names, repeated values and nested keys.
+    # loads rejects duplicates, invalid separators and trailing content. Follow
+    # its top-level keys in source order, skipping each complete value token.
     index = text.index("{") + 1
-    while index < len(text):
+    for name in document:
         index = _BEFORE_KEY.match(text, index).end()
         key, index = decoder.raw_decode(text, index)
+        if key != name:
+            refuse("autofix_observation_mismatch")
         index = _BEFORE_VALUE.match(text, index).end()
-        _, end = decoder.raw_decode(text, index)
+        value, end = decoder.raw_decode(text, index)
         if key == field:
+            # JSON object names were decoded before duplicate detection. Use
+            # canonical bytes here so true and 1 cannot share a preimage.
+            if canonical_bytes(value) != canonical_bytes(before):
+                refuse("autofix_observation_mismatch")
             return text[:index].encode() + canonical_bytes(expected) + text[end:].encode()
         index = end
     refuse("autofix_observation_mismatch")
@@ -114,6 +131,8 @@ def observe(oracle, request, original, candidate):
         # correction exceeded scope and no new tree has been qualified here.
         if candidate is not None:
             return {"historical": None}
+        if original is None or original.tree != request["tree_sha"]:
+            refuse("autofix_fixture_mismatch")
         return {"historical": _historical_case(oracle, request)}
     try:
         parsed = {path: loads(subject.files[path]) for path in {row["path"] for row in oracle["checks"]}}
@@ -128,7 +147,7 @@ def observe(oracle, request, original, candidate):
     if candidate is not None:
         first = oracle["checks"][0]
         path = first["path"]
-        expected = _expected_bytes(original.files[path], first["field"], first["expected"])
+        expected = _expected_bytes(original.files[path], first["field"], first["expected"], before=first["before"])
         scope = candidate.files == original.files | {path: expected}
     return {"values": values, "scope": scope}
 

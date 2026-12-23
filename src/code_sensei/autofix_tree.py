@@ -3,10 +3,14 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import hashlib
+import os
 from pathlib import Path
 import re
+import select
+import selectors
 import subprocess
 import tempfile
+import time
 
 from .artifact_io import read_regular
 from .autofix_source import DIFF_ARGS, check_plan
@@ -24,6 +28,39 @@ _ENV = {
 }
 
 
+def _capture(process, data, limit):
+    # Drain while feeding the patch. A full input pipe must not block the
+    # deadline or force us to buffer unbounded Git output in communicate().
+    deadline = time.monotonic() + 15
+    pending = memoryview(data)
+    output = bytearray()
+    with selectors.DefaultSelector() as ready:
+        ready.register(process.stdout, selectors.EVENT_READ)
+        if pending:
+            ready.register(process.stdin, selectors.EVENT_WRITE)
+        while ready.get_map():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired(process.args, 15)
+            for key, _ in ready.select(remaining):
+                if key.fileobj is process.stdin:
+                    count = os.write(key.fd, pending[:select.PIPE_BUF])
+                    pending = pending[count:]
+                    if not pending:
+                        ready.unregister(process.stdin)
+                        process.stdin.close()
+                    continue
+                chunk = os.read(key.fd, min(65536, limit - len(output) + 1))
+                if len(output) + len(chunk) > limit:
+                    refuse("autofix_materialization_failed")
+                if not chunk:
+                    ready.unregister(process.stdout)
+                output.extend(chunk)
+    if process.wait(timeout=max(0, deadline - time.monotonic())):
+        refuse("autofix_materialization_failed")
+    return bytes(output)
+
+
 def _git(cwd, *args, objects=None, data=b"", limit=8 * 1024 * 1024):
     # The source is used only to resolve identities. Neither its config, hooks
     # nor attributes can supply a command to the temporary Git repository.
@@ -33,13 +70,15 @@ def _git(cwd, *args, objects=None, data=b"", limit=8 * 1024 * 1024):
     argv = [_GIT, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
             "-c", "core.autocrlf=false", "-c", "core.ignorecase=false", *args]
     try:
-        result = subprocess.run(argv, cwd=cwd, env=env, input=data, stdout=subprocess.PIPE,
-                                stderr=subprocess.DEVNULL, timeout=15, check=False)
+        with subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.PIPE if data else subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0) as process:
+            try:
+                return _capture(process, data, limit)
+            finally:
+                if process.poll() is None:
+                    process.kill()
     except (OSError, subprocess.TimeoutExpired):
         refuse("autofix_materialization_unavailable")
-    if result.returncode or len(result.stdout) > limit:
-        refuse("autofix_materialization_failed")
-    return result.stdout
 
 
 def _sha(data):
@@ -83,19 +122,28 @@ class Subject:
 
 def _source(repository, request):
     root = Path(repository).absolute()
-    if (not root.is_dir() or root.resolve() != root
-            or _git(root, "rev-parse", "--show-toplevel") != bytes(root) + b"\n"
-            or _git(root, "rev-parse", "HEAD", "HEAD^{tree}") !=
-            (request["head_sha"] + "\n" + request["tree_sha"] + "\n").encode()):
+    if not root.is_dir() or root.resolve() != root:
         refuse("autofix_stale_head")
-    common = Path(_git(root, "rev-parse", "--path-format=absolute", "--git-common-dir").decode().removesuffix("\n"))
+    # Keep the pre-apply and final reads independent. Bind the common directory
+    # to the same rev-parse output as the head and tree on each read.
+    rows = _git(root, "rev-parse", "--show-toplevel", "--path-format=absolute",
+                "--git-common-dir", "HEAD", "HEAD^{tree}").split(b"\n")
+    if (len(rows) != 5 or rows[0] != bytes(root)
+            or rows[2:] != [request["head_sha"].encode(), request["tree_sha"].encode(), b""]):
+        refuse("autofix_stale_head")
+    try:
+        common = Path(rows[1].decode())
+    except UnicodeDecodeError:
+        refuse("autofix_unsafe_repository")
+    if not common.is_absolute() or b"\0" in rows[1]:
+        refuse("autofix_unsafe_repository")
     objects = common / "objects"
-    if (not objects.is_dir() or objects.resolve() != objects or ":" in str(objects)
-            or not common.is_absolute() or "\n" in str(common)):
+    if not objects.is_dir() or objects.resolve() != objects or ":" in str(objects):
         refuse("autofix_unsafe_repository")
     info = common.stat()
     identity = digest({"common_dir": str(common), "device": info.st_dev, "inode": info.st_ino})
-    return root, objects, identity
+    directory = objects.stat()
+    return root, objects, identity, (directory.st_dev, directory.st_ino)
 
 
 def _inspect_index(git, request, original=None, manifest=None):
@@ -104,6 +152,9 @@ def _inspect_index(git, request, original=None, manifest=None):
     rows = git("ls-files", "--stage", "-z", "--", *(":(icase,literal)" + path for path in paths))
     changes = {item["path"]: item for item in manifest["files"]} if manifest is not None else {}
     contents = {}
+    remaining = MAX_SNAPSHOT_BYTES
+    if original is not None:
+        remaining -= sum(len(original.files[path]) for path in paths.keys() - changes.keys())
     for row in rows.split(b"\0")[:-1]:
         header, _, name = row.partition(b"\t")
         path = name.decode("utf-8", "replace")
@@ -119,10 +170,19 @@ def _inspect_index(git, request, original=None, manifest=None):
             if original is not None:
                 contents[path] = original.files[path]
                 continue
-        if not 0 <= int(git("cat-file", "-s", blob)) <= MAX_FILE_BYTES:
+        # Twenty unsigned decimal digits plus LF cover a 64-bit object
+        # size. Keep the metadata budget independent of the content budget.
+        size_line = git("cat-file", "-s", blob, limit=21)
+        if not re.fullmatch(rb"(?:0|[1-9][0-9]{0,19})\n", size_line):
+            refuse("autofix_materialization_failed")
+        size = int(size_line)
+        if not 0 <= size <= MAX_FILE_BYTES:
             refuse("autofix_snapshot_limit")
-        data = git("cat-file", "blob", blob, limit=MAX_FILE_BYTES)
-        if (_blob(data) != blob or not _supported_text(data)
+        if size > remaining:
+            refuse("autofix_snapshot_mismatch")
+        remaining -= size
+        data = git("cat-file", "blob", blob, limit=size)
+        if (len(data) != size or _blob(data) != blob or not _supported_text(data)
                 or path in changes and changes[path]["after"] !=
                 {"bytes": len(data), "sha256": _sha(data), "mode": mode}):
             refuse("autofix_postimage_mismatch")
@@ -165,7 +225,8 @@ def materialize(request, *, repository, retained=None):
     object database supplies unmodified trees and blobs through Git alternates.
     No checkout, clean/smudge filters, commit, user index refresh or ref update.
     """
-    root, objects, identity = _source(repository, request)
+    source = _source(repository, request)
+    root, objects, identity, _ = source
     with tempfile.TemporaryDirectory(prefix="code-autofix-", dir="/tmp") as temporary:
         _git(temporary, "init", "--quiet", "--template=", "--object-format=sha1")
 
@@ -186,6 +247,8 @@ def materialize(request, *, repository, retained=None):
         candidate = None
         if retained is not None:
             run_id, manifest, patch = _proposal(request, original, retained)
+            if _source(root, request) != source:
+                refuse("autofix_stale_head")
             git("apply", "--cached", "--whitespace=nowarn", "-", data=patch)
             after = _inspect_index(git, request, original, manifest)
             new_tree = _oid(git("write-tree"))
@@ -199,6 +262,6 @@ def materialize(request, *, repository, retained=None):
             if not diff:
                 refuse("autofix_diff_unavailable")
             candidate = Subject(new_tree, after, identity, version, run_id, _sha(patch), diff, manifest["digest"])
-    if _source(root, request) != (root, objects, identity):
+    if _source(root, request) != source:
         refuse("autofix_stale_head")
     return original, candidate

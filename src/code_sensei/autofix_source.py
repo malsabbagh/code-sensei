@@ -46,10 +46,12 @@ def _check_source(store, request, repository):
     for relative in ("info/grafts", "objects/info/alternates", "info/attributes"):
         if (common / relative).exists() or (common / relative).is_symlink():
             _fail("autofix_repository_invalid")
-    if (Path(git(root, "rev-parse", "--show-toplevel")).resolve() != root
-            or git(root, "rev-parse", "--show-object-format") != "sha1"
-            or git(root, "rev-parse", "HEAD^{commit}") != request["head_sha"]
-            or git(root, "rev-parse", "HEAD^{tree}") != request["tree_sha"]
+    # Read the checkout identity together on each observation, after refusing
+    # alternate history. Never reuse an earlier head across controller phases.
+    identity = git(root, "rev-parse", "--show-toplevel", "--show-object-format",
+                   "HEAD^{commit}", "HEAD^{tree}", binary=True)
+    expected = (bytes(root), b"sha1", request["head_sha"].encode(), request["tree_sha"].encode(), b"")
+    if (identity != b"\n".join(expected)
             or git(root, "merge-base", "--all", request["base_sha"], request["head_sha"]) != request["merge_base_sha"]):
         _fail()
     selected = {item["path"].lower().encode(): item["path"].encode() for item in request["files"]}

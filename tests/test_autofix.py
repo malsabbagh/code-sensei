@@ -16,6 +16,7 @@ import unittest
 from code_sensei.autofix_contract import load_request, operation_key, request_digest, validate_request
 from code_sensei.autofix_source import DIFF_ARGS, task
 from code_sensei.errors import CodeSenseiError
+from code_sensei.store import Store
 from code_sensei.validation import canonical_bytes, loads
 from test_local_provider_adapters import configuration
 
@@ -203,6 +204,30 @@ with RunService(sys.argv[1], _inspect_only=True, _existing_only=True) as service
         self.assertFalse(self.cli("autofix", "capabilities")["profiles"][0]["available"])
         self.assertEqual(self.cli(*self.args("propose"))["state"], "refused")
         self.assertEqual(self.count(), 0)
+
+    def change_historical_limit_type(self):
+        key = "provider-config:" + self.request["configuration_sha256"]
+        with Store(self.state, _existing_only=True) as store:
+            profile = store.setting(key)
+            self.assertIs(type(profile["limits"]["max_controller_submissions"]), int)
+            profile["limits"]["max_controller_submissions"] = True
+            store.set_setting(key, profile)
+
+    def test_historical_limit_type_change_refuses_direct_submission(self):
+        self.change_historical_limit_type()
+        result = self.cli(*self.args("propose"))
+        self.assertEqual((result["state"], result["reason"]), ("refused", "provider_configuration_changed"))
+        self.assertEqual(self.count(), 0)
+
+    def test_historical_limit_type_change_holds_direct_read_and_replay(self):
+        self.assertEqual(self.cli(*self.args("propose"))["state"], "proposal_ready")
+        self.change_historical_limit_type()
+        target = self.root / "changed.patch"
+        result = self.cli(*self.args("read"), "--patch-output", target)
+        self.assertEqual((result["state"], result["reason"]), ("held", "autofix_configuration_mismatch"))
+        self.assertFalse(target.exists())
+        self.assertEqual(self.cli(*self.args("propose")), result)
+        self.assertEqual(self.count(), 1)
 
     def test_installed_replay_and_private_export_use_original_profile_and_receipt(self):
         result = self.cli(*self.args("propose"))
