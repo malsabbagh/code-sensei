@@ -134,7 +134,8 @@ def _source(repository, request):
         refuse("autofix_unsafe_repository")
     info = common.stat()
     identity = digest({"common_dir": str(common), "device": info.st_dev, "inode": info.st_ino})
-    return root, objects, identity
+    directory = objects.stat()
+    return root, objects, identity, (directory.st_dev, directory.st_ino)
 
 
 def _inspect_index(git, request, original=None, manifest=None):
@@ -161,7 +162,12 @@ def _inspect_index(git, request, original=None, manifest=None):
             if original is not None:
                 contents[path] = original.files[path]
                 continue
-        size = int(git("cat-file", "-s", blob))
+        # Twenty unsigned decimal digits plus LF cover a 64-bit object
+        # size. Keep the metadata budget independent of the content budget.
+        size_line = git("cat-file", "-s", blob, limit=21)
+        if not re.fullmatch(rb"(?:0|[1-9][0-9]{0,19})\n", size_line):
+            refuse("autofix_materialization_failed")
+        size = int(size_line)
         if not 0 <= size <= MAX_FILE_BYTES:
             refuse("autofix_snapshot_limit")
         if size > remaining:
@@ -211,7 +217,8 @@ def materialize(request, *, repository, retained=None):
     object database supplies unmodified trees and blobs through Git alternates.
     No checkout, clean/smudge filters, commit, user index refresh or ref update.
     """
-    root, objects, identity = _source(repository, request)
+    source = _source(repository, request)
+    root, objects, identity, _ = source
     with tempfile.TemporaryDirectory(prefix="code-autofix-", dir="/tmp") as temporary:
         _git(temporary, "init", "--quiet", "--template=", "--object-format=sha1")
 
@@ -232,6 +239,8 @@ def materialize(request, *, repository, retained=None):
         candidate = None
         if retained is not None:
             run_id, manifest, patch = _proposal(request, original, retained)
+            if _source(root, request) != source:
+                refuse("autofix_stale_head")
             git("apply", "--cached", "--whitespace=nowarn", "-", data=patch)
             after = _inspect_index(git, request, original, manifest)
             new_tree = _oid(git("write-tree"))
@@ -245,6 +254,6 @@ def materialize(request, *, repository, retained=None):
             if not diff:
                 refuse("autofix_diff_unavailable")
             candidate = Subject(new_tree, after, identity, version, run_id, _sha(patch), diff, manifest["digest"])
-    if _source(root, request) != (root, objects, identity):
+    if _source(root, request) != source:
         refuse("autofix_stale_head")
     return original, candidate

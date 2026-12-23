@@ -100,6 +100,18 @@ original and candidate trees. The top-level `digest` covers compact sorted
 UTF-8 JSON excluding that field. Each observation binds its private proof
 and reports expected behavior, actual verdict and a bounded reason.
 
+To compare `environment_sha256`, hash the compact sorted UTF-8 JSON of
+the private observation's `subject.environment`. It contains `format`
+(`autofix-data-only/1`), the three-part Python version array `python`,
+`implementation` (Python implementation name), `git` (trimmed version
+output), `files` (SHA-256 of the installed bytes of `autofix_verify.py`,
+`autofix_oracle.py`, `autofix_tree.py` and `validation.py` keyed by filename)
+and `historical` (the pinned report's environment, otherwise null).
+The private subject also binds the checkout separately as
+`checkout_sha256`, the digest of a one-key object mapping `path` to
+the absolute repository path. Keep this path and original evidence private.
+Replaying from a different checkout or installation can be refused.
+
 A valid `failed` candidate can have `matched` evidence. An `inconclusive`
 check has `incomplete` evidence. Only `verified` with `matched` evidence
 demonstrates a passing candidate for this procedure. It grants no review,
@@ -132,7 +144,8 @@ checkout, use its qualified Python 3.12 environment to compare the saved file.
 python -IB tests/qualification/qualify_autofix_pilot.py --verify "$SAVED_REPORT"
 ```
 
-The verifier recognizes the exact saved report as an offline oracle on the
+The verifier replays the saved observation without running the historical
+procedure again. It recognizes the exact report as an offline oracle on the
 original PR 811 tree only. It requires the matching repository, review, full
 finding identity and single authorized write path. The original derived-line defect
 fails its check, so its baseline status is `reproduced`. The disabled route

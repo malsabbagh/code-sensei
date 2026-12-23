@@ -62,6 +62,37 @@ class TreeBoundsTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, "autofix_snapshot_mismatch")
         self.assertEqual(self.blob_reads, [])
 
+    def test_size_probe_has_a_separate_bound_and_invalid_output_never_selects_a_blob(self):
+        item = self.stage("rules.json", b"1")
+        for output in (b"-1\n", b"1\n2\n", b" 1\n", b"nan\n", b"1", b"01\n"):
+            def malformed(*args, **kwargs):
+                if args[:2] == ("cat-file", "-s"):
+                    self.assertEqual(kwargs, {"limit": 21})
+                    return output
+                return self.git(*args, **kwargs)
+
+            with self.subTest(output=output):
+                with self.assertRaises(CodeSenseiError) as error:
+                    tree._inspect_index(malformed, {"files": [item]})
+                self.assertEqual(error.exception.code, "autofix_materialization_failed")
+        self.assertEqual(self.blob_reads, [])
+
+    def test_overshooting_the_declared_size_by_multiple_chunks_stops_at_one_extra_byte(self):
+        item = self.stage("rules.json", b"x" * 220000)
+        count = []
+
+        def read(fd, size):
+            data = os.read(fd, size)
+            count.append(len(data))
+            return data
+
+        with patch.object(tree, "os", wraps=os) as system:
+            system.read.side_effect = read
+            with self.assertRaises(CodeSenseiError) as caught:
+                self.git("cat-file", "blob", item["blob_sha"], limit=65537)
+            self.assertEqual(caught.exception.code, "autofix_materialization_failed")
+            self.assertEqual(sum(count), 65538)
+
     def test_empty_blob_fits_zero_budget(self):
         item = self.stage("empty.json", b"")
         self.assertEqual(tree._inspect_index(self.git, {"files": [item]}), {"empty.json": b""})

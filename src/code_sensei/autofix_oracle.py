@@ -51,6 +51,10 @@ def _validate_fields(oracle, request):
 
 
 def _historical_case(oracle, request):
+    # The pinned file is canonical JSON with one final LF. Recheck the
+    # parsed snapshot too, including both original reasons and the control.
+    if request["oracle_sha256"] != _HISTORICAL or _sha(canonical_bytes(oracle) + b"\n") != _HISTORICAL:
+        refuse("autofix_fixture_mismatch")
     original = oracle["subjects"]["original"]
     if (request["repository"] != "malsabbagh/review-sensei"
             or any(request[k] != oracle[k] for k in ("repository_id", "pull_request", "review_id"))
@@ -92,7 +96,7 @@ def environment(oracle, git_version):
     }
 
 
-def _expected_bytes(data, field, expected):
+def _expected_bytes(data, field, expected, *, before):
     """Locate one scalar in a complete, strictly parsed object and preserve all other bytes."""
     document = loads(data)
     if field not in document or type(document[field]) not in (str, int, bool, type(None)):
@@ -108,8 +112,12 @@ def _expected_bytes(data, field, expected):
         if key != name:
             refuse("autofix_observation_mismatch")
         index = _BEFORE_VALUE.match(text, index).end()
-        _, end = decoder.raw_decode(text, index)
+        value, end = decoder.raw_decode(text, index)
         if key == field:
+            # JSON object names were decoded before duplicate detection. Use
+            # canonical bytes here so true and 1 cannot share a preimage.
+            if canonical_bytes(value) != canonical_bytes(before):
+                refuse("autofix_observation_mismatch")
             return text[:index].encode() + canonical_bytes(expected) + text[end:].encode()
         index = end
     refuse("autofix_observation_mismatch")
@@ -123,6 +131,8 @@ def observe(oracle, request, original, candidate):
         # correction exceeded scope and no new tree has been qualified here.
         if candidate is not None:
             return {"historical": None}
+        if original is None or original.tree != request["tree_sha"]:
+            refuse("autofix_fixture_mismatch")
         return {"historical": _historical_case(oracle, request)}
     try:
         parsed = {path: loads(subject.files[path]) for path in {row["path"] for row in oracle["checks"]}}
@@ -137,7 +147,7 @@ def observe(oracle, request, original, candidate):
     if candidate is not None:
         first = oracle["checks"][0]
         path = first["path"]
-        expected = _expected_bytes(original.files[path], first["field"], first["expected"])
+        expected = _expected_bytes(original.files[path], first["field"], first["expected"], before=first["before"])
         scope = candidate.files == original.files | {path: expected}
     return {"values": values, "scope": scope}
 

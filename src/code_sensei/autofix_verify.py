@@ -102,11 +102,14 @@ def _precondition(store, request, *, baseline, previous):
             refuse("autofix_late_baseline")
         return
     # Bind both candidate writes to the exact baseline re-derived by _verify.
-    # Do not run the oracle or reopen artifacts inside the writer transaction.
+    # Reopen just the registered baseline proof at each write. Its address
+    # is fixed by the re-derived receipt. No new observation or Git work.
     current = store.setting(_key(request, "baseline") + ":result")
     if (current is None or current.get("status") != "reproduced"
             or canonical_bytes(current) != canonical_bytes(previous)):
         refuse("autofix_verification_mismatch", uncertain=True)
+    proof = loads(store.get_blob(previous["baseline"]["observation_sha256"]))
+    _require_intent(store.setting(_key(request, "baseline")), proof["subject"])
 
 
 def _require_intent(saved, intent):

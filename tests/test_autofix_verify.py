@@ -7,6 +7,7 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -285,6 +286,48 @@ class VerificationTests(unittest.TestCase):
             self.assertEqual(observe.call_count, 1)
         self.assertEqual(self.dispatch.call_count, 1)
 
+    def test_lost_baseline_proof_during_candidate_check_cannot_commit(self):
+        before, _ = self.ready()
+        run = autofix_oracle.observe
+
+        def change_proof(*args):
+            result = run(*args)
+            (self.store.blob_root / before["baseline"]["observation_sha256"]).write_bytes(b"{}")
+            return result
+
+        with patch.object(autofix_oracle, "observe", side_effect=change_proof) as observe:
+            self.command("verify", error="blob_integrity")
+            self.assertIsNotNone(self.store.setting(self.intent_key("candidate")))
+            self.assertIsNone(self.store.setting(self.key("candidate")))
+            self.command("verify", "--read-only", error="blob_integrity")
+            self.assertEqual(observe.call_count, 1)
+        self.assertEqual(self.dispatch.call_count, 1)
+
+    def test_replacing_the_object_directory_before_apply_is_held(self):
+        from code_sensei import autofix_tree
+        self.ready()
+        proposal, run = autofix_tree._proposal, autofix_tree._git
+        commands = []
+
+        def switch_objects(*args):
+            result = proposal(*args)
+            objects = self.repo / ".git" / "objects"
+            original = objects.with_name("first-objects")
+            objects.rename(original)
+            shutil.copytree(original, objects)
+            return result
+
+        def track(cwd, *args, **options):
+            commands.append(args[0])
+            return run(cwd, *args, **options)
+
+        with patch.object(autofix_tree, "_proposal", side_effect=switch_objects), \
+                patch.object(autofix_tree, "_git", side_effect=track):
+            self.command("verify", error="autofix_stale_head")
+        self.assertNotIn("apply", commands)
+        self.assertIsNone(self.store.setting(self.intent_key("candidate")))
+        self.assertEqual(self.dispatch.call_count, 1)
+
     def test_swapped_receipt_and_forged_positive_fail_closed(self):
         self.ready()
         positive = self.command("verify")
@@ -315,7 +358,8 @@ class VerificationTests(unittest.TestCase):
         verified = self.command("verify")
         original = loads(self.store.get_blob(verified["candidate"]["observation_sha256"]))
         with patch.object(autofix_oracle, "observe") as observe:
-            for field, update in (("subject", {"phase": "baseline"}), ("observation", {"scope": False})):
+            for field, update in (("subject", {"phase": "baseline"}), ("subject", {"diff_sha256": None}),
+                                  ("subject", {"diff_sha256": "f" * 64}), ("observation", {"scope": False})):
                 with self.subTest(field=field):
                     proof = copy.deepcopy(original)
                     proof[field].update(update)
@@ -441,12 +485,12 @@ class FrozenProcedureTests(unittest.TestCase):
                                oracle_sha256=autofix_oracle._HISTORICAL,
                                files=[{"path": "src/review_sensei/role_routing.py", "access": "write"}])
                 oracle, _ = autofix_oracle.frozen_oracle(fixture.resolve(), request, tmp)
-                observation = autofix_oracle.observe(oracle, request, None, None)
+                subject = autofix_verify.Subject(original["tree"], {}, "fixture", "git")
+                observation = autofix_oracle.observe(oracle, request, subject, None)
                 actual = autofix_oracle.classify(oracle, request, observation, candidate=False)
                 expected = ("failure", "expected_failure") if row["case"] == "RS-AE245B" else ("pass", "expected_behavior")
                 self.assertEqual(actual, expected)
                 request["operation_key"] = operation_key(request)
-                subject = autofix_verify.Subject(original["tree"], {}, "fixture", "git")
                 proof = {"subject": {"environment": report["environment"]}, "observation": observation}
                 receipt = autofix_verify._receipt(request, subject, None, proof, oracle)
                 status = "reproduced" if row["case"] == "RS-AE245B" else "disputed"
@@ -458,13 +502,38 @@ class FrozenProcedureTests(unittest.TestCase):
                 self.assertIsNone(receipt["candidate"])
                 self.assertIsNone(receipt["publication"])
                 self.assertFalse(receipt["independently_accepted"])
-                unknown = autofix_oracle.observe(oracle, request, None, object())
+                unknown = autofix_oracle.observe(oracle, request, subject, object())
                 self.assertEqual(autofix_oracle.classify(oracle, request, unknown, candidate=True),
                                  ("inconclusive", "unqualified_subject"))
                 for change in ({"tree_sha": "c" * 40}, {"review_id": 1}, {"finding_id": "e" * 64},
                                {"files": [{"path": "src/review_sensei/configuration.py", "access": "write"}]}):
                     with self.assertRaises(CodeSenseiError):
                         autofix_oracle.frozen_oracle(fixture.resolve(), request | change, tmp)
+
+    def test_control_rejects_a_substituted_subject_or_mutated_pinned_row(self):
+        fixture = Path(__file__).parent / "fixtures" / "autofix-offline-controls.json"
+        oracle = loads(fixture.read_bytes())
+        original = oracle["subjects"]["original"]
+        row = next(row for row in original["findings"] if row["case"] == "RS-D4B29F")
+        request = {key: oracle[key] for key in ("repository_id", "pull_request", "review_id")}
+        request.update(repository="malsabbagh/review-sensei", head_sha=original["commit"],
+                       tree_sha=original["tree"], finding_id=row["instance"],
+                       oracle_sha256=autofix_oracle._HISTORICAL,
+                       files=[{"path": "src/review_sensei/role_routing.py", "access": "write"}])
+        for other in (None, autofix_verify.Subject("f" * 40, {}, "fixture", "git")):
+            with self.subTest(subject=other):
+                with self.assertRaises(CodeSenseiError) as caught:
+                    autofix_oracle.observe(oracle, request, other, None)
+                self.assertEqual(caught.exception.code, "autofix_fixture_mismatch")
+        for field, changed in (("reason", "different"), ("verdict", "defect"), ("case", "RS-AE245B")):
+            edited = copy.deepcopy(oracle)
+            item = next(item for item in edited["subjects"]["original"]["findings"]
+                        if item["instance"] == request["finding_id"])
+            item[field] = changed
+            with self.subTest(field=field):
+                with self.assertRaises(CodeSenseiError) as caught:
+                    autofix_oracle.classify(edited, request, {"historical": item}, candidate=False)
+                self.assertEqual(caught.exception.code, "autofix_fixture_mismatch")
 
     def test_non_object_json_cannot_reproduce_or_verify_a_finding(self):
         oracle = {"schema": "sensei.autofix-oracle/1", "kind": "json-fields", "checks": [
@@ -497,19 +566,33 @@ class FrozenProcedureTests(unittest.TestCase):
 
     def test_exact_top_level_token_in_escaped_names_and_nested_data(self):
         data = b'{ "object":{"limit":1}, "li\\u006dit" : 1, "other":1 }\n'
-        self.assertEqual(autofix_oracle._expected_bytes(data, "limit", 2), data.replace(b" : 1", b" : 2"))
+        self.assertEqual(autofix_oracle._expected_bytes(data, "limit", 2, before=1),
+                         data.replace(b" : 1", b" : 2"))
+
+    def test_duplicate_decoded_keys_fail_in_both_orders_and_baseline_types_are_exact(self):
+        for data in (b'{"li\\u006dit":1,"limit":2}', b'{"limit":1,"li\\u006dit":2}', b'{"limit":1,"limit":2}'):
+            with self.subTest(data=data):
+                with self.assertRaises(CodeSenseiError) as caught:
+                    autofix_oracle._expected_bytes(data, "limit", 2, before=1)
+                self.assertEqual(caught.exception.code, "duplicate_key")
+        for value in (b"true", b'"1"', b"0"):
+            with self.subTest(value=value):
+                with self.assertRaises(CodeSenseiError) as caught:
+                    autofix_oracle._expected_bytes(b'{"limit":' + value + b'}', "limit", 2, before=1)
+                self.assertEqual(caught.exception.code, "autofix_observation_mismatch")
 
     def test_token_lookup_rejects_malformed_duplicate_and_non_object_documents(self):
         for data in (b'[{"limit":1}]', b'{"limit":1} []', b'{"limit":1,"li\\u006dit":2}',
                      b'{"limit":1 "later":2}', b'{"limit":1', b'{"limit":[1]}',
                      b'{"nested":[{"limit":1}]}', b'{"message":"{\\"limit\\":1}"}'):
             with self.subTest(data=data), self.assertRaises(CodeSenseiError):
-                autofix_oracle._expected_bytes(data, "limit", 2)
+                autofix_oracle._expected_bytes(data, "limit", 2, before=1)
 
     def test_token_lookup_ignores_quoted_and_nested_keys_before_and_after_the_target(self):
         data = (b' \n{ "quoted": "a } , \\"limit\\": 1 {", "first": [{"limit":1}],\r\n'
                 b' "li\\u006dit"\t:  1, "last":{"limit":1}, "emoji":"\\ud83d\\ude80" }\r\n')
-        self.assertEqual(autofix_oracle._expected_bytes(data, "limit", 2), data.replace(b":  1,", b":  2,"))
+        self.assertEqual(autofix_oracle._expected_bytes(data, "limit", 2, before=1),
+                         data.replace(b":  1,", b":  2,"))
 
     def test_scalar_oracle_refuses_a_second_write_before_generation(self):
         first = {"path": "rules.json", "field": "limit", "before": 1, "expected": 2}
