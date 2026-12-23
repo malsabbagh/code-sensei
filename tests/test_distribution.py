@@ -20,6 +20,7 @@ import time
 import unittest
 from unittest import mock
 from contextlib import redirect_stdout, redirect_stderr
+from concurrent.futures import CancelledError, Future
 import zipfile
 import copy
 from pathlib import Path
@@ -586,7 +587,10 @@ class QualificationPairTests(unittest.TestCase):
             for i, reason in enumerate(['peer_failed', 'nonzero_exit']):
                 result = json.loads((output / f'tests-{i}.parent.json').read_text())
                 self.assertEqual(result['failure'], reason)
+                self.assertTrue(result['receipt_persisted'])
                 self.assertTrue(result['direct_child_reaped'])
+                self.assertIsInstance(result['direct_child_exit'], int)
+                self.assertNotEqual(result['direct_child_exit'], 0)
                 self.assertFalse(result['descendant_cleanup_confirmed'])
                 self.assertFalse(result['ok'])
             self.assertNotIn(b'private diagnostic', b''.join(p.read_bytes() for p in output.iterdir()))
@@ -603,9 +607,29 @@ class QualificationPairTests(unittest.TestCase):
                         timeout=600, pair=pair, deadline=time.monotonic() + (5 if reason == 'peer_failed' else -1),
                         format_version=3)
                 start.assert_not_called()
-                self.assertEqual(caught.exception.receipt['failure'], reason)
-                self.assertFalse(caught.exception.receipt['direct_child_reaped'])
+                receipt = caught.exception.receipt
+                self.assertEqual(receipt['failure'], reason)
+                self.assertFalse(receipt['direct_child_reaped'])
+                self.assertIsNone(receipt['direct_child_exit'])
+                self.assertTrue(receipt['receipt_persisted'])
+                parent = Path(scratch) / 'diagnostics/tests-1.parent.json'
+                self.assertEqual(json.loads(parent.read_text()), receipt)
                 self.assertEqual(pair.first, 'tests-0' if reason == 'peer_failed' else 'tests-1')
+
+    def test_stopped_phase_does_not_claim_a_failed_parent_write(self):
+        pair = qualifier._Pair()
+        pair.stop('tests-0')
+        with tempfile.TemporaryDirectory() as scratch, mock.patch.object(subprocess, 'Popen') as launch, \
+                mock.patch.object(qualifier, 'write_json', side_effect=OSError('private storage error')):
+            with self.assertRaises(qualifier.PhaseFailure) as caught:
+                qualifier.run_phase(['unused'], cwd=Path(scratch), env={}, identity={'phase': 'tests-1'},
+                                    timeout=5, format_version=3, pair=pair)
+            launch.assert_not_called()
+            result = caught.exception.receipt
+            self.assertFalse(result['receipt_persisted'])
+            self.assertEqual(result['failure'], 'peer_failed')
+            self.assertEqual(result['secondary_errors'], [{'stage': 'persist_receipt', 'errno': None}])
+            self.assertFalse((Path(scratch) / 'diagnostics/tests-1.parent.json').exists())
 
     def test_parent_interruption_joins_workers_before_propagation(self):
         returned = []
@@ -681,6 +705,43 @@ class QualificationPairTests(unittest.TestCase):
             qualifier._run_pair(['tests-0', 'tests-1'], execute)
         self.assertFalse(caught.exception.unpersisted_peer['direct_child_reaped'])
         self.assertEqual(caught.exception.unpersisted_peer['secondary_errors'], [{'stage':'wait','errno':5}])
+
+    def test_non_phase_peer_failure_survives_export_without_private_text(self):
+        first = qualifier.PhaseFailure({'failure': 'timeout', 'receipt_persisted': True})
+        def execute(name, pair):
+            if name == 'tests-1':
+                raise first
+            self.assertTrue(pair.stopped.wait(5))
+            raise OSError(5, 'private runtime inventory path')
+        with self.assertRaises(qualifier.PhaseFailure) as caught:
+            qualifier._run_pair(['tests-0', 'tests-1'], execute)
+        self.assertIs(caught.exception, first)
+        output = io.StringIO()
+        with mock.patch.object(qualifier, 'qualify', side_effect=first), redirect_stdout(output):
+            self.assertEqual(qualifier.main(['--artifact', 'wheel', '--mode', 'fixture']), 1)
+        report = json.loads(output.getvalue())
+        self.assertEqual(report['failure']['failure'], 'timeout')
+        self.assertEqual(report['secondary_errors'], [{'stage': 'peer_tests-0', 'errno': 5}])
+        self.assertNotIn('private', output.getvalue())
+
+    def test_stop_without_an_exception_fails_closed(self):
+        def execute(name, pair):
+            pair.stop(name)
+            return name
+        with self.assertRaisesRegex(RuntimeError, 'stopped without an exception'):
+            qualifier._run_pair(['tests-0', 'tests-1'], execute)
+
+    def test_cancelled_future_cannot_hide_the_first_failure(self):
+        jobs = {'tests-0': Future(), 'tests-1': Future()}
+        jobs['tests-0'].cancel()
+        original = ValueError('package observation changed')
+        jobs['tests-1'].set_exception(original)
+        with self.assertRaises(ValueError) as caught:
+            qualifier._pair_results(jobs, 'tests-1')
+        self.assertIs(caught.exception, original)
+        self.assertEqual(original.qualification_secondary_errors, [{'stage': 'peer_tests-0', 'errno': None}])
+        with self.assertRaises(CancelledError):
+            qualifier._pair_results(jobs, 'tests-0')
 
 
 class DistributionTests(unittest.TestCase):

@@ -203,7 +203,7 @@ class PhaseFailure(RuntimeError):
 
 
 class _Pair:
-    """Serialize admission with the first failure, including parent interruption."""
+    """Hold the gate only for admission and spawn or for recording the first failure."""
     def __init__(self):
         self.gate = threading.RLock()
         self.stopped = threading.Event()
@@ -233,16 +233,33 @@ def _run_pair(names, execute):
         except BaseException:
             pair.stop(None)
             raise
-    if pair.first is not None:
-        # A peer may have acknowledged cancellation before the failing child
-        # completed cleanup. Always surface the original cause.
-        primary = jobs[pair.first].exception()
-        for name, job in jobs.items():
-            error = job.exception()
-            if name != pair.first and isinstance(error, PhaseFailure) and not error.receipt['receipt_persisted']:
+    return _pair_results(jobs, pair.first)
+
+
+def _pair_results(jobs, first):
+    """Collect both terminal results, including cancellation, in schedule order."""
+    values, failures = [], {}
+    for name, job in jobs.items():
+        try:
+            values.append((name, job.result()))
+        except BaseException as error:
+            failures[name] = error
+    if first is None:
+        if not failures:
+            return values
+        first = next(iter(failures))
+    # A peer can finish cleanup before the phase that stopped admission.
+    primary = failures.pop(first, None)
+    if primary is None:
+        primary = RuntimeError('installed phase stopped without an exception')
+    for name, error in failures.items():
+        if isinstance(error, PhaseFailure):
+            if not error.receipt['receipt_persisted']:
                 primary.unpersisted_peer = error.receipt
-        raise primary
-    return [(name, jobs[name].result()) for name in names]
+        else:
+            # An input check can fail outside run_phase, with no parent receipt.
+            primary.qualification_secondary_errors = [error_code(f'peer_{name}', error)]
+    raise primary
 
 
 def _ordered_phases(execute, *, format_version, core_only):
@@ -264,7 +281,7 @@ class _NotStarted(Exception):
     """The parent stopped this phase before subprocess admission."""
 
 
-def error_code(stage: str, error: Exception) -> dict:
+def error_code(stage: str, error: BaseException) -> dict:
     number = getattr(error, 'errno', None)
     return {'stage': stage, 'errno': number if type(number) is int else None}
 
@@ -331,17 +348,20 @@ def run_phase(argv: list[str], *, cwd: Path, env: dict, identity: dict, timeout:
             pipe = getattr(child, name)
             os.set_blocking(pipe.fileno(), False)
             selector.register(pipe, selectors.EVENT_READ, name)
-        while selector.get_map() or child.poll() is None:
+        while True:
+            status = child.poll()
+            if status is not None and not selector.get_map():
+                break
             now = time.monotonic()
             if pair is not None and pair.stopped.is_set():
                 fail('peer_failed')
             if now - start >= timeout:
                 fail('timeout')
-            if pair is not None and child.poll() not in (None, 0):
+            if pair is not None and status not in (None, 0):
                 fail('nonzero_exit')
-            if failure is not None and final_deadline is None:
+            if final_deadline is None and (failure is not None or status is not None):
                 final_deadline = now + 3
-                if child.poll() is None:
+                if status is None:
                     child.kill()
             if final_deadline is not None and now >= final_deadline:
                 break
@@ -359,8 +379,6 @@ def run_phase(argv: list[str], *, cwd: Path, env: dict, identity: dict, timeout:
                 if len(chunk) > available:
                     meta[name]['truncated'] = True
                     fail('output_limit')
-            if child.poll() is not None and selector.get_map() and final_deadline is None:
-                final_deadline = time.monotonic() + 3
         if selector.get_map():
             fail('pipe_cleanup_uncertain')
     except _NotStarted:
@@ -411,10 +429,13 @@ def run_phase(argv: list[str], *, cwd: Path, env: dict, identity: dict, timeout:
             stop_peer()
             receipt['failure'] = 'invalid_terminal_receipt'
     receipt['ok'] = receipt['failure'] is None
-    receipt['receipt_persisted'] = True
-    persisted, _ = attempt('persist_receipt', lambda: write_json(folder / f'{phase}.parent.json', receipt))
+    # The parent records admission failures too. This flag describes the
+    # parent file, independently of whether a child started or was reaped.
+    persisted, _ = attempt('persist_receipt', lambda: write_json(
+        folder / f'{phase}.parent.json', dict(receipt, receipt_persisted=True)))
+    receipt['receipt_persisted'] = persisted
     if not persisted:
-        receipt.update(ok=False, receipt_persisted=False, failure=receipt['failure'] or 'cleanup_or_evidence_failure')
+        receipt.update(ok=False, failure=receipt['failure'] or 'cleanup_or_evidence_failure')
     if not receipt['ok']:
         raise PhaseFailure(receipt)
     return payload, receipt
@@ -430,7 +451,7 @@ def finalize_export(work: Path, output: Path, schedule: dict | None, *, reservat
             primary.receipt['secondary_errors'].append(secondary)
             primary.receipt['receipt_persisted'] = False  # Updated in memory after the original receipt write.
         elif primary is not None:
-            primary.qualification_secondary_errors = [secondary]
+            primary.qualification_secondary_errors = [*getattr(primary, 'qualification_secondary_errors', []), secondary]
         else:
             receipt = dict(completed or {}, ok=False, failure='evidence_export_failed', receipt_persisted=False)
             receipt['secondary_errors'] = list(receipt.get('secondary_errors', [])) + [secondary]

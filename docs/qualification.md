@@ -109,8 +109,13 @@ schedule order. Core-only qualification runs just the sample.
 On failure the parent stops further launches, signals the peer supervisor to
 stop its direct child and joins both supervisors before exporting evidence.
 The original failure stays primary. A stopped peer reports `peer_failed`.
-If its receipt could not be saved, the failure report retains that observation
-under `unpersisted_peer`. Preserve the failed run for reconciliation.
+The parent writes a receipt even if it refused to start a child. In that
+case the exit code is absent and the parent cannot claim a reap.
+`receipt_persisted` records whether the parent saved its file. If the peer
+receipt could not be saved, the failure report retains that observation
+under `unpersisted_peer`. A failing peer input check outside the child
+supervisor appears in `secondary_errors` with its stage and optional error
+number. Preserve the failed run for reconciliation.
 
 The sample and every scheduled batch must succeed. The disjoint union of
 executed test IDs must equal the discovered inventory,
