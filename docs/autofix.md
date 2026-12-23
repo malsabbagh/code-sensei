@@ -75,6 +75,10 @@ The file allowlist and independent checker enforce scope even if the model
 misreads the data. Native context, credential handling and process limits follow the
 existing [provider policy](configured-providers.md).
 
+For [independent verification](autofix-verification.md), collect the frozen
+baseline before any provider reservation. Only a reproduced defect can advance
+to candidate verification. The direct proposal alone provides no check proof.
+
 ## Submit once
 
 After admitting the finding and reproducing the problem independently, the

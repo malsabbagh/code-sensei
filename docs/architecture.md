@@ -3,6 +3,9 @@
 The [direct autofix adapter](autofix.md) binds a versioned repair request
 to the configured provider owner. [ADR0028](adr/0028-autofix-operation.md)
 records reservation, historical lookup and private export boundaries.
+The [independent verifier](autofix-verification.md) binds a frozen baseline to
+a disposable candidate tree. [ADR0029](adr/0029-autofix-verification.md)
+records the separate observation, recovery and limited authority.
 
 The explicit 2.10 artifact family reuses the ordered owner and adds exact
 producer-manifest, resolved-input and import-journal associations. A committed

@@ -31,12 +31,15 @@ def parser():
     p = command("prepare-provider-task"); p.add_argument("provider"); p.add_argument("--request", required=True)
     p.add_argument("--existing-state", action="store_true", help=inspect_help)
     autofix = command("autofix").add_subparsers(dest="action", required=True)
-    for action in ("capabilities", "propose", "read"):
+    for action in ("capabilities", "propose", "read", "baseline", "verify"):
         p = autofix.add_parser(action)
         p.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
         if action != "capabilities":
             p.add_argument("--request", required=True)
             p.add_argument("--repository", required=True)
+        if action in {"baseline", "verify"}:
+            p.add_argument("--oracle", required=True)
+            p.add_argument("--read-only", action="store_true", help="Verify stored observations without running a check")
         if action == "read":
             p.add_argument("--patch-output", help="Fresh file in an existing private directory outside State and source")
     p = command("provider-successor-plan"); p.add_argument("provider", nargs="?", default="muse"); p.add_argument("--predecessor", required=True)
@@ -331,7 +334,7 @@ def main(argv=None):
             raise CodeSenseiError("state_dir_required", "Supply --state-dir for existing State inspection.", exit_code=2)
         if direct and not json_output:
             raise CodeSenseiError("invalid_cli", "Use --json with autofix.")
-        lookup = args.command in {"provider-operation", "protocol-projection"} or (direct and args.action == "read")
+        lookup = args.command in {"provider-operation", "protocol-projection"} or (direct and (args.action == "read" or getattr(args, "read_only", False)))
         with RunService(args.state_dir, _lookup_only=lookup, _existing_only=direct,
                         _inspect_only=inspect or (direct and args.action == "capabilities")) as service:
             cmd = args.command
@@ -344,7 +347,11 @@ def main(argv=None):
                     from .autofix_contract import load_request
                     request = load_request(args.request)
                     args.key = request["operation_key"]
-                    if args.action == "read":
+                    if args.action in {"baseline", "verify"}:
+                        check = service.autofix_baseline if args.action == "baseline" else service.autofix_verify
+                        result = check(request=request, repository=args.repository, oracle=args.oracle,
+                                       read_only=args.read_only)
+                    elif args.action == "read":
                         result = service.autofix_read(request=request, repository=args.repository,
                                                       patch_output=args.patch_output)
                     else:

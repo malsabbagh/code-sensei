@@ -86,6 +86,14 @@ class RunService:
         from .autofix import propose
         return propose(self._store, request, repository=repository)
 
+    def autofix_baseline(self, *, request, repository, oracle, read_only=False):
+        from .autofix_verify import baseline
+        return baseline(self._store, request, repository=repository, oracle=oracle, read_only=read_only)
+
+    def autofix_verify(self, *, request, repository, oracle, read_only=False):
+        from .autofix_verify import verify
+        return verify(self._store, request, repository=repository, oracle=oracle, read_only=read_only)
+
     def autofix_read(self, *, request, repository, patch_output=None):
         from .autofix import read
         return read(self._store, request, repository=repository, patch_output=patch_output)
