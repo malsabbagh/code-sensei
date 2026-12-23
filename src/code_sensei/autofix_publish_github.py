@@ -135,9 +135,9 @@ class GitHubBranch:
         nodes = repo["object"]["history"]["nodes"]
         require(nodes and nodes[0]["oid"] == start, "autofix_history_unavailable")
         result = []
+        # The reconciler selects the acknowledged OID or a unique operation
+        # trailer. Preserve the observed rows even if the message changed.
         for row in nodes:
-            if auth["operation_key"] not in row["message"] and row["oid"] != start:
-                continue
             signature = row["signature"]
             signed = signature and signature["isValid"] is True and signature["wasSignedByGitHub"] is True
             author = (row["author"] or {}).get("user") or {}

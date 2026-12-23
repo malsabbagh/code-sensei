@@ -126,8 +126,11 @@ def _reconcile(selected, owner, journal):
     if not identity(start, 40):
         return _result(auth, "held", "autofix_write_unresolved", head=current)
     rows = branch.lookup(intent, start)
-    matches = [row for row in rows if (row["commit_sha"] == start if ack else
-               auth["operation_key"] in row["message"])]
+    if ack:
+        matches = [row for row in rows if row["commit_sha"] == start]
+    else:
+        marker = "CodeSensei-Operation: " + auth["operation_key"]
+        matches = [row for row in rows if marker in row["message"].split("\n")]
     if len(matches) != 1:
         return _result(auth, "held", "autofix_write_unresolved", head=current)
     observed = matches[0]

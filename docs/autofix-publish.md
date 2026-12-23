@@ -57,6 +57,19 @@ result means a remote observation failed the commit checks. Preserve these
 records, stop further writes and have the authorized owner reconcile the
 branch. Do not force, amend, reset State or infer that a timeout failed.
 
+The publisher checks for current provider profiles and retained provider
+records when it opens State, reloads the profile or opens the receiver.
+A detected change stops a pending send. Keep the State directory private
+to the publisher and preserve any outstanding operation for reconciliation.
+
+GitHub acknowledgements bind the returned commit ID to the operation's
+client mutation ID. When an acknowledgement is lost, recovery requires
+a unique, exact operation trailer in reachable history and a complete
+commit match. A local receiver also needs the commit ID and corresponding
+reflog subject. An unrelated mention of the operation or a rewritten
+message cannot establish success. If the evidence is insufficient, keep
+the hold and do not send the mutation again.
+
 ## Private contract
 
 Use compact, key-sorted UTF-8 JSON without ASCII escapes. Reject duplicate

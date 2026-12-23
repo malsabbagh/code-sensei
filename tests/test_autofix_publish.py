@@ -310,6 +310,71 @@ class PublisherTests(unittest.TestCase):
         self.assertEqual(self.send()["reason"], "autofix_grant_revoked")
         self.assertEqual(len(self.api.mutations), 0)
 
+    def test_acknowledged_oid_with_rewritten_message_cannot_be_confirmed(self):
+        self.api.after = lambda: self.api.commits[0].update(message="Changed remotely")
+        result = self.send()
+        self.assertEqual(result["status"], "discrepant")
+        self.assertIsNone(result["receipt"])
+        self.assertEqual(self.send()["status"], "discrepant")
+        self.assertEqual(len(self.api.mutations), 1)
+
+    def test_lost_ack_and_missing_marker_remain_unresolved_without_retry(self):
+        def rewrite():
+            self.api.commits[0]["message"] = "Changed remotely"
+            raise TimeoutError()
+
+        self.api.after = rewrite
+        result = self.send()
+        self.assertEqual(result["status"], "held")
+        self.assertEqual(result["reason"], "autofix_write_unresolved")
+        self.assertEqual(self.api.head, NEW)
+        self.assertIsNone(result["receipt"])
+        self.assertEqual(self.send(read=True), result)
+        self.assertEqual(self.send(), result)
+        self.assertEqual(len(self.api.mutations), 1)
+
+    def test_operation_key_in_unrelated_prose_cannot_identify_an_unacknowledged_write(self):
+        def rewrite():
+            self.api.commits[0]["message"] = "Unrelated note " + self.auth["operation_key"]
+            raise TimeoutError()
+
+        self.api.after = rewrite
+        self.assertEqual(self.send()["reason"], "autofix_write_unresolved")
+        self.assertEqual(self.send(read=True)["reason"], "autofix_write_unresolved")
+        self.assertEqual(len(self.api.mutations), 1)
+
+    def test_preflight_binds_the_entire_grant_including_the_actor_login(self):
+        preflight = GitHubBranch.preflight
+
+        def rename(branch, *args):
+            preflight(branch, *args)
+            self.grant["actor_login"] = "changed-login"
+            self.install()
+
+        with patch.object(GitHubBranch, "preflight", new=rename):
+            self.assertEqual(self.send()["reason"], "autofix_grant_revoked")
+        self.assertEqual(self.api.mutations, [])
+
+    def test_publisher_rechecks_isolation_after_preflight(self):
+        preflight = GitHubBranch.preflight
+
+        def change_state(branch, *args):
+            preflight(branch, *args)
+            self.store.set_setting("provider:synthetic", {"fixture": True})
+
+        with patch.object(GitHubBranch, "preflight", new=change_state):
+            self.assertEqual(self.send()["reason"], "autofix_publisher_disabled")
+        self.assertEqual(self.api.mutations, [])
+
+    def test_retained_configuration_is_incompatible_with_publisher_state(self):
+        self.store.set_setting("provider-config:" + "f" * 64, {"fixture": True})
+        with self.assertRaises(CodeSenseiError) as refusal:
+            Controller(self.store)
+        self.assertEqual(refusal.exception.code, "autofix_publisher_disabled")
+        self.assertEqual(self.send()["reason"], "autofix_publisher_disabled")
+        self.assertEqual(self.api.reads, [])
+        self.assertEqual(self.api.mutations, [])
+
     def test_protected_target(self):
         self.api.protected = True
         self.assertEqual(self.send()["status"], "refused")
@@ -534,8 +599,31 @@ class PublisherTests(unittest.TestCase):
         with patch.object(BareGitBranch, "send", new=lost):
             result = self.send()
         self.assertEqual(result["status"], "confirmed", result)
-        self.assertEqual(result["receipt"]["body"]["commit_sha"], self.git("rev-parse", self.ref))
+        commit = self.git("rev-parse", self.ref)
+        self.assertEqual(result["receipt"]["body"]["commit_sha"], commit)
+        self.assertEqual(self.git("reflog", "show", "--format=%H%x00%gs", "-n", "1", self.ref),
+                         commit + "\0CodeSensei " + self.auth["operation_key"])
         self.assertEqual(self.send(), result)
+        self.assertEqual(self.git("rev-list", "--count", self.ref), "2")
+
+    def test_lost_local_ack_without_matching_reflog_does_not_authorize_a_retry(self):
+        self.local()
+        normal = BareGitBranch.send
+
+        def lost(branch, *args, **kwargs):
+            normal(branch, *args, **kwargs)
+            raise TimeoutError()
+
+        with patch.object(BareGitBranch, "send", new=lost), \
+                patch.object(BareGitBranch, "confirmed_update", return_value=False) as check:
+            held = self.send()
+            check.assert_called_once()
+            self.assertEqual(check.call_args.args[1], self.git("rev-parse", self.ref))
+            self.assertEqual(held["reason"], "autofix_actor_unverified")
+            self.assertIsNone(held["receipt"])
+            self.assertEqual(self.send(), held)
+        recovered = self.send(read=True)
+        self.assertEqual(recovered["status"], "confirmed")
         self.assertEqual(self.git("rev-list", "--count", self.ref), "2")
 
     def test_local_signature_requirement_needs_qualified_signer(self):
@@ -590,4 +678,14 @@ class PublisherTests(unittest.TestCase):
         with self.assertRaises(CodeSenseiError):
             export_verified(source.store, frame | {"result": result | {"patch_sha256": "a" * 64}},
                             repository=source.repo, oracle=source.oracle, evidence_key=KEYS.evidence)
+        self.assertEqual(source.dispatch.call_count, 1)
+        from types import SimpleNamespace
+
+        bad = SimpleNamespace(files={"rules.json": b"\xff"}, identity={"tree_sha": proof["tree_sha"]},
+                              candidate_files=lambda _: proof["candidate_files"])
+        with patch("code_sensei.autofix_publish_evidence.materialize", return_value=(None, bad)):
+            with self.assertRaises(CodeSenseiError) as refusal:
+                export_verified(source.store, frame, repository=source.repo, oracle=source.oracle,
+                                evidence_key=KEYS.evidence)
+            self.assertEqual(refusal.exception.code, "autofix_postimage_mismatch")
         self.assertEqual(source.dispatch.call_count, 1)

@@ -5,6 +5,7 @@ from . import autofix, autofix_verify
 from .autofix_contract import request_digest, validate_request
 from .autofix_publish_contract import EVIDENCE_DOMAIN, exact, require, seal
 from .autofix_tree import materialize
+from .errors import CodeSenseiError
 from .validation import digest
 from .workspace import isolated_git
 
@@ -36,9 +37,12 @@ def export_verified(store, proposal_body, *, repository, evidence_key, oracle=No
         _, candidate = materialize(request, repository=repository, retained=autofix.retained(store, request))
     require(candidate is not None and candidate.candidate_files(request) == proof["candidate_files"]
             and all(candidate.identity[key] == proof[key] for key in candidate.identity), "autofix_evidence_changed")
+    try:
+        files = {row["path"]: candidate.files[row["path"]].decode("utf-8") for row in proof["candidate_files"]}
+    except UnicodeDecodeError:
+        raise CodeSenseiError("autofix_postimage_mismatch", "Publication requires UTF-8 text.", exit_code=3) from None
     body = {"schema": "sensei.autofix-postimages/1", "qualification": qualification,
             "proposal_digest": digest(proposal_body), "request_sha256": request_digest(request),
             "result_sha256": digest(evidence["result"]), "verification_digest": proof["digest"],
-            "files": {item["path"]: candidate.files[item["path"]].decode()
-                      for item in proof["candidate_files"]}}
+            "files": files}
     return seal(body, evidence_key, EVIDENCE_DOMAIN)
