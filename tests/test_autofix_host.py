@@ -13,7 +13,7 @@ import sys
 import tempfile
 import time
 import unittest
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -118,10 +118,10 @@ def interrupt(*args):
     raise KeyboardInterrupt()
 if AFTER:
     original = Controller.record
-    def record(self, name, data):
+    def record(self, name, data, *, request):
         if name == 'propose-receipt':
             interrupt()
-        return original(self, name, data)
+        return original(self, name, data, request=request)
     Controller.record = record
 else:
     host._generate = interrupt
@@ -286,6 +286,198 @@ raise SystemExit(cli.main())
         self.authorize(error="provider_configuration_changed")
         self.assertFalse((self.paths["controller"] / "request.json").exists())
         self.assertEqual(self.count(), 0)
+
+    def test_phase_uses_installed_interpreter_without_environment_activation(self):
+        self.before()
+        launches = []
+
+        def run(command, **options):
+            self.assertEqual(command[:5], [sys.executable, "-I", "-B", "-m", "code_sensei"])
+            self.assertEqual(options["env"], {"PATH": os.defpath, "LC_ALL": "C"})
+            result = subprocess.run(command, **options)
+            launches.append(result.returncode)
+            return result
+
+        child = SimpleNamespace(run=run, DEVNULL=subprocess.DEVNULL, TimeoutExpired=subprocess.TimeoutExpired)
+        args = parser().parse_args(list(map(str, self.argv("propose")[1:])))
+        with patch.object(autofix_host, "subprocess", child):
+            observed, _ = autofix_host.command(args)
+        self.assertEqual(launches, [0])
+        self.assertEqual(observed["state"], "proposal_ready")
+        self.assertEqual(self.call("read"), observed)
+        self.assertEqual(self.count(), 1)
+
+    def test_registration_preflight_sees_only_committed_settings(self):
+        p = self.paths
+        case = json.loads(p["case"].read_bytes())
+        with Store(p["state"], _existing_only=True) as other, Store(p["state"], _existing_only=True) as observer:
+            expected = control._registration_runtime(observer, case, str(p["repository"]))
+            with other.transaction() as db:
+                db.execute("INSERT INTO settings VALUES (?,?)", ("unrelated-operation", "{}"))
+                self.assertIsNone(observer.setting("unrelated-operation"))
+                self.assertEqual(control._registration_runtime(observer, case, str(p["repository"])), expected)
+            with self.assertRaises(CodeSenseiError) as rejected:
+                control._registration_runtime(observer, case, str(p["repository"]))
+            self.assertEqual(rejected.exception.code, "autofix_host_state_not_dedicated")
+        self.assertFalse(p["controller"].exists())
+        self.assertEqual(self.count(), 0)
+
+    def test_native_reservation_during_authorization_wait_prevents_staging(self):
+        self.register()
+        p = self.paths
+        with Store(p["state"], _existing_only=True) as store, control.opened(store, p["controller"]) as host:
+            transaction = store.transaction
+            key = "autofix-subject:" + p["document"]["operation_key"]
+
+            @contextmanager
+            def interleave():
+                with Store(p["state"], _existing_only=True) as other:
+                    other.set_setting(key, {"state": "held"})
+                with transaction() as db:
+                    yield db
+
+            with patch.object(store, "transaction", interleave), self.assertRaises(CodeSenseiError) as failure:
+                host.authorize(p["document"], p["service"], p["admission"])
+            self.assertEqual(failure.exception.code, "autofix_host_existing_operation")
+            self.assertEqual(store.setting(key), {"state": "held"})
+            self.assertIsNone(store.setting("autofix-host:authorized"))
+        self.assertFalse((p["controller"] / "request.json").exists())
+        self.assertFalse(p["admission"].exists())
+
+    def test_service_change_before_commit_leaves_only_a_conflict(self):
+        self.register()
+        p = self.paths
+        write = control._write
+
+        def changed(root, name, raw):
+            write(root, name, raw)
+            if name == "authorized.json":
+                key = p["service"] / "admission.key"
+                key.chmod(0o600)
+                key.write_bytes(b"x" * 32)
+                key.chmod(0o400)
+
+        with Store(p["state"], _existing_only=True) as store, control.opened(store, p["controller"]) as host:
+            with patch.object(control, "_write", changed), self.assertRaises(CodeSenseiError) as failure:
+                host.authorize(p["document"], p["service"], p["admission"])
+            self.assertEqual(failure.exception.code, "autofix_host_service_mismatch")
+            self.assertIsNone(store.setting("autofix-host:authorized"))
+            self.assertTrue((p["controller"] / "authorized.json").exists())
+            with self.assertRaises(CodeSenseiError) as conflict:
+                host.observe("authorized")
+            self.assertEqual(conflict.exception.code, "autofix_host_checkpoint_mismatch")
+        self.assertFalse(p["admission"].exists())
+        self.assertEqual(self.count(), 0)
+
+    def test_read_without_proposal_receipt_rechecks_binding_between_phases(self):
+        self.before()
+        self.interrupt(after_generation=True)
+        p = self.paths
+        receipt = p["controller"] / "propose-receipt.json"
+        verified = self.call("verify")
+        self.assertEqual(verified["status"], "verified")
+        original = self.call("read")
+        self.assertEqual(original["state"], "proposal_ready")
+        self.assertFalse(receipt.exists())
+        before = autofix_host._baseline
+
+        def changed(*args):
+            result = before(*args)
+            path = p["controller"] / "request.json"
+            path.chmod(0o600)
+            path.write_bytes(b"{}")
+            path.chmod(0o400)
+            return result
+
+        args = parser().parse_args(list(map(str, self.argv("read")[1:])))
+        with (patch.object(autofix_host, "_baseline", changed),
+              patch.object(autofix_host.autofix, "read", wraps=autofix_host.autofix.read) as native,
+              self.assertRaises(CodeSenseiError) as failure):
+            autofix_host.command(args)
+        self.assertEqual(failure.exception.code, "autofix_host_admission_mismatch")
+        native.assert_not_called()
+        self.assertFalse(receipt.exists())
+        self.assertEqual(self.count(), 1)
+
+    def test_authorization_expiry_while_waiting_for_state_cannot_commit(self):
+        self.register()
+        p = self.paths
+        request = dict(p["document"], expires_at=p["document"]["expires_at"] - 600)
+        with Store(p["state"], _existing_only=True) as store, control.opened(store, p["controller"]) as host:
+            transaction = store.transaction
+            clock = [request["expires_at"] - 1]
+
+            @contextmanager
+            def after_wait():
+                with transaction() as db:
+                    clock[0] += 1
+                    yield db
+
+            with (patch.object(store, "transaction", after_wait),
+                  patch("code_sensei.autofix_contract.time", SimpleNamespace(time=lambda: clock[0])),
+                  self.assertRaises(CodeSenseiError) as error):
+                host.authorize(request, p["service"], p["admission"])
+            self.assertEqual(error.exception.code, "autofix_expired")
+            self.assertIsNone(store.setting("autofix-host:authorized"))
+        self.assertFalse((p["controller"] / "authorized.json").exists())
+        self.assertFalse((p["controller"] / "request.json").exists())
+        self.assertFalse(p["admission"].exists())
+        self.assertEqual(self.count(), 0)
+
+    def test_lease_must_remain_current_after_baseline_intent(self):
+        self.register()
+        self.authorize()
+        p = self.paths
+        record = control.Controller.record
+        current = control.Controller.current
+        committed = False
+
+        def save(host, name, data, *, request):
+            nonlocal committed
+            record(host, name, data, request=request)
+            if name == "baseline-intent":
+                committed = True
+
+        def check(host):
+            if committed:
+                control.refuse("autofix_host_lease_changed")
+            current(host)
+
+        args = parser().parse_args(list(map(str, self.argv("baseline")[1:])))
+        with (patch.object(control.Controller, "record", save),
+              patch.object(control.Controller, "current", check),
+              patch.object(autofix_host.autofix_verify, "baseline", wraps=autofix_host.autofix_verify.baseline) as native,
+              self.assertRaises(CodeSenseiError) as error):
+            autofix_host.command(args)
+        self.assertEqual(error.exception.code, "autofix_host_lease_changed")
+        native.assert_not_called()
+        self.assertTrue((p["controller"] / "baseline-intent.json").is_file())
+        self.assertFalse((p["controller"] / "baseline-receipt.json").exists())
+        self.assertEqual(self.count(), 0)
+
+    def test_historical_observation_rechecks_request_expiry_at_return(self):
+        p = self.paths
+        request = dict(p["document"], expires_at=p["document"]["expires_at"] - 600)
+        p["request"].write_bytes(canonical(request))
+        self.before()
+        self.call("propose")
+        self.assertEqual(self.call("verify")["status"], "verified")
+        clock = [request["expires_at"] - 1]
+        verify = autofix_host.autofix_verify.verify
+
+        def finish(*args, **kwargs):
+            result = verify(*args, **kwargs)
+            clock[0] += 1
+            return result
+
+        with (Store(p["state"], _lookup_only=True) as store,
+              patch("code_sensei.autofix_contract.time", SimpleNamespace(time=lambda: clock[0])),
+              patch.object(autofix_host.autofix_verify, "verify", finish),
+              self.assertRaises(CodeSenseiError) as error):
+            verified_evidence(store, request, controller=p["controller"])
+        self.assertEqual(error.exception.code, "autofix_expired")
+        self.assertEqual(clock[0], request["expires_at"])
+        self.assertEqual(self.count(), 1)
 
     def changed_during_authorization(self, path, reason):
         self.register()

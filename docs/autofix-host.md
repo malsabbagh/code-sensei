@@ -79,9 +79,11 @@ code-sensei --state-dir "$STATE" autofix-host authorize \
   --request "$REQUEST" --admission-output "$ADMISSION" --json
 ```
 
-Before committing the first authorization the controller reopens the staged
-request, lease and both keys. It records the authenticated binding in both
-stores before exporting a proof. A lost copy does not release the case.
+The controller acquires the State write transaction before staging the first
+request. It checks the expiry, lease, keys and competing reservations after
+the wait. It reopens the staged request and checks both authorities before
+committing the binding. Only a matching pair of committed witnesses can
+authorize proof export. A lost copy does not release the case.
 When both stores confirm the binding, repeat the exact request with the
 original expiry and an absent private output path. Another event or a
 changed expiry cannot replace that request. If the staged request lacks
@@ -109,7 +111,11 @@ preview_step verify
 ```
 
 Use `--read-only` with baseline or verify to require a prior observation.
-Both prerequisites of verification are always read-only. Each job presents
+Both prerequisites of verification are always read-only. After resolving
+each intent, the controller checks the lease and the original request
+binding again before observing the native operation. It repeats these
+checks after waiting to record a receipt and before returning evidence,
+including historical reads. Each job presents
 the original request and admission, including for `read`. That command
 returns only the signed observation. Exporting private patch bytes also
 requires the enrolled Review service and an explicit output path.

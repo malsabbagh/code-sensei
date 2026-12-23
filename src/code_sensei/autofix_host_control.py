@@ -169,10 +169,13 @@ class Controller:
         except (CodeSenseiError, OSError, TypeError, KeyError):
             refuse("autofix_host_checkpoint_mismatch")
 
-    def record(self, name, value):
+    def record(self, name, value, *, request):
         # A crash between fsync and SQLite commit leaves a *conflict*, never a
         # free slot. No external work occurs during this transaction.
         with self.store.transaction() as db:
+            # BEGIN IMMEDIATE may wait. Revocation must also work after expiry.
+            if name != "revoked":
+                self.check_authorized(request)
             self._record(db, name, value)
 
     def _record(self, db, name, value):
@@ -233,6 +236,7 @@ class Controller:
             refuse("autofix_host_admission_mismatch")
 
     def check_authorized(self, request):
+        self.current()
         self._check_binding(request, self.observe("authorized"))
 
     def authorize(self, request, service, output):
@@ -243,22 +247,28 @@ class Controller:
         new = {"request": request, "admission": proof}
         if old is None:
             key = request["operation_key"]
-            if any(self.store.setting(name) is not None for name in (
-                    "configured-provider-operation:" + key, "autofix-subject:" + key,
-                    "autofix-verification:" + key + ":baseline")):
-                refuse("autofix_host_existing_operation")
-            _directory(target.parent)
-            require_absent(target.parent, target.name)
-            _write(self.root, "request.json", canonical_bytes(request))
-            # Check the staged request and both authorities before consuming the case.
-            self.current()
-            self.check_service(service)
-            self._check_binding(request, new)
-            self.record("authorized", new)
+            # Revalidate after waiting for State and again with the staged bytes.
+            # Only the matching pair of committed witnesses can authorize a copy.
+            with self.store.transaction() as db:
+                self.current()
+                self.check_service(service)
+                self.check_case(request)
+                if any(self.store.setting(name) is not None for name in (
+                        "configured-provider-operation:" + key, "autofix-subject:" + key,
+                        "autofix-verification:" + key + ":baseline")):
+                    refuse("autofix_host_existing_operation")
+                _directory(target.parent)
+                require_absent(target.parent, target.name)
+                _write(self.root, "request.json", canonical_bytes(request))
+                self.current()
+                self.check_service(service)
+                self._check_binding(request, new)
+                self._record(db, "authorized", new)
+                self.check_service(service)
+                self.check_authorized(request)
         elif old != new:
             refuse("autofix_host_case_consumed")
         # A lost output must leave a durable binding for exact-copy recovery.
-        self.current()
         self.check_service(service)
         self.check_authorized(request)
         _write(target.parent, target.name, canonical_bytes(proof))
