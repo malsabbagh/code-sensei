@@ -97,14 +97,26 @@ and tests in lexical order. The digest covers the version, rule, complete
 inventory digest and exact ordered batches. Prior outcomes, skip predictions
 and timings have no effect on assignment.
 
-Default format 2 uses `whole-modules-count-desc-greedy-two-v2` and runs both
-batches in sequence. Hosted CI selects `--format-version 3`, which uses
-`whole-modules-count-desc-greedy-four-v3`. Inventory and the sample finish
-first. The parent then starts batches 0 and 1 together. Only if both succeed
-and their inputs and package observations still match can batches 2 and 3
-start together. This can increase peak CPU and memory use. Each child has its
-own input, streams, progress and receipt. The parent records receipts in
-schedule order. Core-only qualification runs just the sample.
+Default format 2 uses `whole-modules-count-desc-greedy-two-v2` and runs two
+batches in sequence. Explicit format 3 retains four batches in two pairs
+under `whole-modules-count-desc-greedy-four-v3`. Hosted CI selects
+`--format-version 4` and `whole-modules-count-desc-greedy-eight-v4`.
+Eight smaller batches reduce the chance that several slow modules share
+one phase. A module still runs in a single child.
+
+In both paired formats the inventory and sample finish first. The parent
+runs consecutive pairs in schedule order, starting with batches 0 and 1.
+It starts the next pair only when both children succeed and the input and
+package observations still match. Format 4 starts four pairs, with at most
+two concurrent children and the same shared artifact deadline. The extra
+child startups and repeated checks count against that deadline. Each child
+has separate inputs, streams, progress and receipts. Core-only runs only
+the sample.
+
+The installed command, shard seal and aggregate gate must select the same
+qualification format. Formats 3 and 4 use shard and aggregate envelope
+version 2 with the exact `qualification_format_version`. An older receipt,
+a missing last phase or a mixed pair of lanes cannot qualify a new run.
 
 On failure the parent stops further launches, signals the peer supervisor to
 stop its direct child and joins both supervisors before exporting evidence.

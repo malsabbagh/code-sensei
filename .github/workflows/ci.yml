@@ -172,11 +172,11 @@ jobs:
       - name: Qualify ordinary wheel and core-only sample
         if: matrix.lane == 'wheel-core'
         run: |
-          python tools/qualify_installed.py --format-version 3 --dist-dir dist --artifact wheel --mode fixture --review-wheel "$RUNNER_TEMP/review_sensei-0.9.5-py3-none-any.whl" --evidence-dir qualification-progress/wheel > installed-wheel.json
-          python tools/qualify_installed.py --format-version 3 --dist-dir dist --artifact wheel --mode fixture --core-only --evidence-dir qualification-progress/core-only > installed-core-only.json
+          python tools/qualify_installed.py --format-version 4 --dist-dir dist --artifact wheel --mode fixture --review-wheel "$RUNNER_TEMP/review_sensei-0.9.5-py3-none-any.whl" --evidence-dir qualification-progress/wheel > installed-wheel.json
+          python tools/qualify_installed.py --format-version 4 --dist-dir dist --artifact wheel --mode fixture --core-only --evidence-dir qualification-progress/core-only > installed-core-only.json
       - name: Qualify rebuilt sdist
         if: matrix.lane == 'sdist'
-        run: python tools/qualify_installed.py --format-version 3 --dist-dir dist --artifact sdist --mode fixture --review-wheel "$RUNNER_TEMP/review_sensei-0.9.5-py3-none-any.whl" --evidence-dir qualification-progress/sdist > installed-sdist.json
+        run: python tools/qualify_installed.py --format-version 4 --dist-dir dist --artifact sdist --mode fixture --review-wheel "$RUNNER_TEMP/review_sensei-0.9.5-py3-none-any.whl" --evidence-dir qualification-progress/sdist > installed-sdist.json
       - name: Seal complete lane receipts against this producer and attempt
         run: |
           mkdir shard-result
@@ -186,7 +186,7 @@ jobs:
           else
             cp installed-sdist.json shard-result/
           fi
-          python tools/qualification_shards.py seal --format-version 3 --directory shard-result --os-profile '${{ matrix.os }}' --python-profile '${{ matrix.python }}' --lane '${{ matrix.lane }}'
+          python tools/qualification_shards.py seal --format-version 4 --directory shard-result --os-profile '${{ matrix.os }}' --python-profile '${{ matrix.python }}' --lane '${{ matrix.lane }}'
       - name: Retain complete sealed shard result
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -309,7 +309,7 @@ jobs:
           name: windows-portable-${{ github.sha }}-${{ github.run_attempt }}
           path: portable-result/
       - name: Validate the entire required platform and artifact matrix
-        run: python tools/qualification_shards.py aggregate --format-version 3 --directory shard-results --portable-receipt portable-result/windows-portable.json > qualification-aggregate.json
+        run: python tools/qualification_shards.py aggregate --format-version 4 --directory shard-results --portable-receipt portable-result/windows-portable.json > qualification-aggregate.json
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: qualification-aggregate-${{ github.sha }}-${{ github.run_attempt }}

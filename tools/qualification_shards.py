@@ -11,7 +11,7 @@ import subprocess
 import unittest
 
 from qualification_bundle import hashes, CI_PYTHON_PROFILE, CI_PYTHON_VERSION
-from qualify_installed import (PHASE_SECONDS, QUALIFICATION_SECONDS, REVIEW_SHA256,
+from qualify_installed import (BATCH_FORMATS, PHASE_SECONDS, QUALIFICATION_SECONDS, REVIEW_SHA256,
                                batch_count, harness_inputs, is_sha, json_digest, make_schedule,
                                validate_journey, validate_test_accounting)
 
@@ -199,8 +199,8 @@ def validate_lane(directory: Path, binding: dict, system: str, python: str, lane
     expected = {'kind': 'qualification_shard', 'format_version': 1, 'lane': lane,
         'os_profile': system, 'python_profile': python, 'binding': binding,
         'files': hashes(directory, files), 'producer_identity_sha256': json_digest(producer)}
-    if format_version == 3:
-        expected.update(format_version=2, qualification_format_version=3)
+    if format_version in (3, 4):
+        expected.update(format_version=2, qualification_format_version=format_version)
     path = directory / 'shard.json'
     if seal:
         with path.open('x', encoding='utf-8') as output:
@@ -246,8 +246,8 @@ def aggregate(root: Path, binding: dict, profiles=PROFILES, *, format_version: i
             'qualification_seconds': {m: r['elapsed_seconds'] for m, r in lanes.items()}})
     result = {'kind': 'qualification_aggregate', 'format_version': 1, 'ok': True,
               'binding': binding, 'shards': len(expected), 'profiles': summaries}
-    if format_version == 3:
-        result.update(format_version=2, qualification_format_version=3)
+    if format_version in (3, 4):
+        result.update(format_version=2, qualification_format_version=format_version)
     return result
 
 
@@ -259,7 +259,7 @@ def main():
     parser.add_argument('--python-profile', choices=sorted({p for _, p in PROFILES}))
     parser.add_argument('--portable-receipt', type=Path)
     parser.add_argument('--lane', choices=LANES)
-    parser.add_argument('--format-version', type=int, choices=(2, 3), default=2,
+    parser.add_argument('--format-version', type=int, choices=tuple(BATCH_FORMATS), default=2,
                         help='Explicit qualification format expected by seal/aggregate')
     args = parser.parse_args()
     binding = source_binding(Path(__file__).resolve().parents[1])
