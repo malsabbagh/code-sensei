@@ -33,6 +33,7 @@ canonical, sha = FIXTURE["canonical"], FIXTURE["sha"]
 @unittest.skipUnless(sys.platform in {"linux", "darwin"}, "Local fixture qualification")
 class ControllerTests(unittest.TestCase):
     def setUp(self):
+        self.assertTrue(os.access(CLI, os.X_OK), "Run with the installed wheel’s Python and sibling code-sensei CLI")
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name).resolve()
@@ -285,6 +286,121 @@ raise SystemExit(cli.main())
         self.call("capabilities", error="provider_configuration_changed")
         self.authorize(error="provider_configuration_changed")
         self.assertFalse((self.paths["controller"] / "request.json").exists())
+        self.assertEqual(self.count(), 0)
+
+    def test_failed_lease_close_preserves_the_original_error(self):
+        self.register()
+        p = self.paths
+        original = RuntimeError("operation interrupted")
+        cleanup = OSError("lease close uncertain")
+
+        def close(fd):
+            os.close(fd)
+            raise cleanup
+
+        scoped_os = SimpleNamespace(**(vars(os) | {"close": close}))
+        with Store(p["state"], _existing_only=True) as store:
+            with (patch.object(control, "os", scoped_os), self.assertRaises(RuntimeError) as failure,
+                  control.opened(store, p["controller"])):
+                raise original
+            self.assertIs(failure.exception, original)
+            self.assertIs(failure.exception.__cause__, cleanup)
+            with (patch.object(control, "os", scoped_os), self.assertRaises(OSError) as failure,
+                  control.opened(store, p["controller"])):
+                pass
+            self.assertIs(failure.exception, cleanup)
+            with control.opened(store, p["controller"]):
+                pass
+        self.assertEqual(self.count(), 0)
+
+    def test_isolated_interpreter_must_resolve_the_registered_installation(self):
+        p = self.paths
+        # A second interpreter can see a different package without activation.
+        # It may not stand in for the distribution measured by the controller.
+        isolated = self.root / "other-environment"
+        subprocess.run([sys.executable, "-I", "-B", "-m", "venv", "--symlinks", "--without-pip", isolated],
+                       cwd=self.second, env={"PATH": os.defpath}, check=True, capture_output=True, timeout=30)
+        interpreter = str(isolated / "bin" / "python")
+        site = subprocess.check_output([interpreter, "-I", "-B", "-c",
+                                        "import sysconfig; print(sysconfig.get_path('purelib'))"],
+                                       cwd=self.second, env={"PATH": os.defpath}, text=True, timeout=15)
+        package = Path(site.strip()) / "code_sensei"
+        package.mkdir()
+        (package / "__init__.py").write_text("")
+        command = self.argv("register", "--case", p["case"], "--repository", p["repository"],
+                            "--oracle", p["oracle"], "--review-service", p["service"], "--fixture")
+        with patch.object(control.sys, "executable", interpreter), self.assertRaises(CodeSenseiError) as failure:
+            autofix_host.command(parser().parse_args(list(map(str, command[1:]))))
+        self.assertEqual(failure.exception.code, "autofix_host_installation_unproven")
+        self.assertFalse(p["controller"].exists())
+        self.assertFalse(p["service"].exists())
+        self.assertEqual(self.count(), 0)
+
+    def test_isolated_interpreter_change_after_enrollment_cannot_generate(self):
+        self.before()
+        enabled = control.check_isolated_owner
+        intent = self.paths["controller"] / "propose-intent.json"
+
+        def changed(*args):
+            if intent.exists():
+                control.refuse("autofix_host_installation_unproven")
+            enabled(*args)
+
+        args = parser().parse_args(list(map(str, self.argv("propose")[1:])))
+        with patch.object(control, "check_isolated_owner", changed), self.assertRaises(CodeSenseiError) as failure:
+            autofix_host.command(args)
+        self.assertEqual(failure.exception.code, "autofix_host_installation_unproven")
+        self.assertTrue(intent.exists())
+        for action in ("read", "propose"):
+            self.assertEqual(self.call(action)["state"], "held")
+        self.assertEqual(self.count(), 0)
+
+    def test_plain_read_does_not_create_or_update_a_proposal(self):
+        self.before()
+        p = self.paths
+        files = [p["controller"] / f"propose-{name}.json" for name in ("intent", "receipt")]
+        args = parser().parse_args(list(map(str, self.argv("read")[1:])))
+        with (patch.object(control.Controller, "record", side_effect=AssertionError("unexpected record")),
+              patch.object(autofix_host, "_generate", side_effect=AssertionError("unexpected generation"))):
+            with self.assertRaises(CodeSenseiError) as failure:
+                autofix_host.command(args)
+            self.assertEqual(failure.exception.code, "autofix_host_intent_missing")
+            self.assertTrue(all(not path.exists() for path in files))
+            self.assertEqual(self.count(), 0)
+            original = self.call("propose")
+            before = [path.read_bytes() for path in files]
+            self.assertEqual(autofix_host.command(args)[0], original)
+            self.assertEqual([path.read_bytes() for path in files], before)
+        self.assertEqual(self.count(), 1)
+
+    def test_native_child_fails_before_submission_and_is_not_relaunched(self):
+        self.before()
+        p = self.paths
+        codes = []
+
+        def stop(command, **options):
+            # A lost request at child startup makes the installed CLI exit nonzero.
+            original = p["controller"] / "request.json"
+            aside = original.with_name("request-offline")
+            original.rename(aside)
+            try:
+                result = subprocess.run(command, **options)
+                codes.append(result.returncode)
+                return result
+            finally:
+                aside.rename(original)
+
+        child = SimpleNamespace(run=stop, DEVNULL=subprocess.DEVNULL, TimeoutExpired=subprocess.TimeoutExpired)
+        args = parser().parse_args(list(map(str, self.argv("propose")[1:])))
+        with patch.object(autofix_host, "subprocess", child):
+            observed, _ = autofix_host.command(args)
+        self.assertEqual(len(codes), 1)
+        self.assertNotEqual(codes[0], 0)
+        self.assertEqual(observed["state"], "held")
+        self.assertTrue((p["controller"] / "propose-intent.json").exists())
+        self.assertFalse((p["controller"] / "propose-receipt.json").exists())
+        for action in ("read", "propose"):
+            self.assertEqual(self.call(action), observed)
         self.assertEqual(self.count(), 0)
 
     def test_phase_uses_installed_interpreter_without_environment_activation(self):

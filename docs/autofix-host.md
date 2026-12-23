@@ -28,7 +28,16 @@ later client leaves the original State and controller intact.
 | Verification | Frozen JSON scalar check plus a regression check, disposable Git tree, no PR or model-selected executable |
 | Publication | Unavailable. A passing check conveys no acceptance, approval, signature, DCO or publishing authority |
 
+Use an installed virtual environment with its own Python and sibling
+`code-sensei` launcher. The qualification tests use that exact pair and
+never search the caller's PATH for a different installed CLI.
+
 The process environment contains the system executable path and C locale.
+At enrollment and immediately before generation the controller starts the
+same isolated Python interpreter with those settings to resolve the package
+without importing it. Its location must match the verified installation.
+Missing packages and a different installation selected by isolated Python
+both stop the operation. No activation variables are forwarded.
 The test plants unusable canaries for provider, GitHub, OIDC, home and cache
 variables and requires the inert process to observe none. This demonstrates
 the environment boundary of the fixture. No OS containment or egress guarantee
@@ -126,7 +135,10 @@ returns `autofix_host_busy` while the controller owns that lease.
 Immediately before launch the controller checks the enrolled runtime
 again. A mismatch leaves the intent in place and starts no child.
 The child reserves the native operation and its direct subject in one
-SQLite transaction.
+SQLite transaction. This fixture admits only `configured-provider-profile/1`.
+Its controller timeout adds 120 seconds for startup and cleanup to the
+profile's attempt limit. A later profile needs separate timing qualification.
+A nonzero exit or a timeout alone cannot release an intent.
 If the child disappears at either boundary, a later delivery can only
 observe the original operation. Never clear the intent to retry.
 

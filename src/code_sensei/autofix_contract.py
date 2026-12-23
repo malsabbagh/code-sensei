@@ -16,14 +16,14 @@ from .validation import MAX_DOCUMENT_BYTES, canonical_bytes, digest, loads, scre
 
 REQUEST = "sensei.autofix-request/1"
 RESULT = "sensei.autofix-result/1"
-_IDS = {"repository_id", "pull_request", "head_repository_id", "review_id", "actor_id", "expires_at"}
-_OIDS = {"base_sha", "merge_base_sha", "head_sha", "tree_sha"}
-_DIGESTS = {"result_sha256", "finding_id", "evidence_sha256", "diff_sha256", "source_sha256",
-            "policy_sha256", "oracle_sha256", "configuration_sha256", "operation_key"}
+_IDS = frozenset({"repository_id", "pull_request", "head_repository_id", "review_id", "actor_id", "expires_at"})
+_OIDS = frozenset({"base_sha", "merge_base_sha", "head_sha", "tree_sha"})
+_DIGESTS = frozenset({"result_sha256", "finding_id", "evidence_sha256", "diff_sha256", "source_sha256",
+                      "policy_sha256", "oracle_sha256", "configuration_sha256", "operation_key"})
 _FIELDS = _IDS | _OIDS | _DIGESTS | {"schema", "repository", "head_ref", "source_kind", "source_id",
                                      "behavior", "files", "provider", "model", "effects"}
 _PROTECTED = {"agents.md", "gemini.md", "claude.md", "codeowners"}
-EVENT_FIELDS = {"source_id", "source_sha256", "operation_key"}
+EVENT_FIELDS = frozenset({"source_id", "source_sha256", "operation_key"})
 
 
 def _invalid(code="autofix_invalid_request"):

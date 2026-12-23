@@ -17,6 +17,7 @@ from pathlib import Path
 import platform
 import secrets
 import stat
+import subprocess
 import sys
 
 from . import __version__, autofix, local_provider_runtime as owner
@@ -91,6 +92,31 @@ def _create(path):
         _unchanged_directories(links)
 
 
+def owner_environment():
+    return {"PATH": os.defpath, "LC_ALL": "C"}
+
+
+def check_isolated_owner(directory):
+    """Resolve the package under the same isolation flags as the native owner.
+
+    The console launcher can see an additional installed distribution that
+    isolated Python cannot. Resolve the import without executing the package.
+    """
+    origin = Path(__file__).resolve().with_name("__init__.py")
+    probe = (
+        "import importlib.util, pathlib, sys\n"
+        "spec = importlib.util.find_spec('code_sensei')\n"
+        "if not spec or not spec.origin or pathlib.Path(spec.origin).resolve() != pathlib.Path(sys.argv[1]):\n"
+        "    raise SystemExit(1)\n"
+    )
+    try:
+        subprocess.run([sys.executable, "-I", "-B", "-c", probe, str(origin)], cwd=directory,
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       close_fds=True, env=owner_environment(), timeout=15, check=True)
+    except (OSError, subprocess.SubprocessError):
+        refuse("autofix_host_installation_unproven")
+
+
 def _runtime(store, case, repository):
     """Measure the actual installed payload and restrict every admission to an inert route."""
     config = owner._configuration(store, case["provider"])
@@ -121,7 +147,7 @@ def _runtime(store, case, repository):
                 or base64.urlsafe_b64encode(actual).rstrip(b"=").decode() != item.hash.value):
             refuse("autofix_host_installation_unproven")
         payload[str(item)] = actual.hex()
-    if "code_sensei/autofix_host.py" not in payload:
+    if not {"code_sensei/__init__.py", "code_sensei/__main__.py", "code_sensei/autofix_host.py"} <= payload.keys():
         refuse("autofix_host_installation_unproven")
     return {"platform": sys.platform, "architecture": platform.machine(), "python": platform.python_version(),
             "version": __version__, "package_sha256": digest(payload), "harness_sha256": _FIXTURE,
@@ -185,9 +211,11 @@ class Controller:
         _write(self.root, name + ".json", canonical_bytes(sealed))
         db.execute("INSERT INTO settings VALUES (?,?)", (_PREFIX + name, encode(sealed)))
 
-    def check_runtime(self):
+    def check_runtime(self, *, launching=False):
         if _runtime(self.store, self.registration["case"], self.repository) != self.registration["runtime"]:
             refuse("autofix_host_environment_changed")
+        if launching:
+            check_isolated_owner(self.root)
 
     def check_service(self, service):
         root = absolute(service)
@@ -303,6 +331,7 @@ def register(store, *, controller, service, case, repository, oracle, fixture):
     root = external(controller, store.root, repository)
     service = external(service, root, store.root, repository)
     runtime = _registration_runtime(store, case, repository)
+    check_isolated_owner(store.root)
     with isolated_git():
         source(store, case, repository)
     frozen, raw = frozen_oracle(oracle, case, repository)
@@ -339,6 +368,7 @@ def opened(store, controller, *, revoking=False):
     root = absolute(controller)
     with _parent(root, "lease", private=True) as (parent, name, links):
         fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+        primary_error = None
         try:
             info = os.fstat(fd)
             if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.getuid()
@@ -368,5 +398,13 @@ def opened(store, controller, *, revoking=False):
             if not revoking:
                 host.current()
             _unchanged_directories(links)
+        except BaseException as exc:
+            primary_error = exc
+            raise
         finally:
-            os.close(fd)
+            try:
+                os.close(fd)
+            except OSError as cleanup:
+                if primary_error is not None:
+                    raise primary_error from cleanup
+                raise

@@ -5,7 +5,6 @@ Enrollment and authorization are private operator/review-service operations.
 """
 from __future__ import annotations
 
-import os
 import sqlite3
 import subprocess
 import sys
@@ -13,7 +12,7 @@ import sys
 from . import autofix, autofix_verify
 from .artifact_io import read_regular
 from .autofix_contract import load_request, request_digest
-from .autofix_host_control import absolute, external, opened, refuse, register
+from .autofix_host_control import absolute, external, opened, owner_environment, refuse, register
 from .errors import CodeSenseiError
 from .store import Store
 from .validation import canonical_bytes, loads
@@ -32,11 +31,11 @@ def _generate(host, request):
                "--repository", host.repository, "--json"]
     # Enrollment was checked on open. Recheck after observing predecessors
     # and sealing the launch intent, immediately before starting the child.
-    host.check_runtime()
+    host.check_runtime(launching=True)
     host.check_authorized(request)
     try:
         subprocess.run(command, cwd=host.root, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                       stderr=subprocess.DEVNULL, close_fds=True, env={"PATH": os.defpath, "LC_ALL": "C"},
+                       stderr=subprocess.DEVNULL, close_fds=True, env=owner_environment(),
                        check=False, timeout=host.registration["runtime"]["attempt_seconds"] + 120)
     except (OSError, subprocess.TimeoutExpired):
         # The attempted submission remains charged and only a read is allowed.
