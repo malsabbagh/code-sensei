@@ -336,15 +336,33 @@ raise SystemExit(cli.main())
         self.assertFalse(p["service"].exists())
         self.assertEqual(self.count(), 0)
 
+    def test_isolated_entry_files_must_match_the_measured_wheel(self):
+        p = self.paths
+        command = self.argv("register", "--case", p["case"], "--repository", p["repository"],
+                            "--oracle", p["oracle"], "--review-service", p["service"], "--fixture")
+        check = control.check_isolated_owner
+        for name in ("__init__", "__main__", "cli", "autofix_host"):
+            def changed(directory, entries):
+                self.assertEqual(set(entries), {"__init__", "__main__", "cli", "autofix_host"})
+                check(directory, {**entries, name: "0" * 64})
+
+            with self.subTest(name=name), patch.object(control, "check_isolated_owner", changed):
+                with self.assertRaises(CodeSenseiError) as failure:
+                    autofix_host.command(parser().parse_args(list(map(str, command[1:]))))
+                self.assertEqual(failure.exception.code, "autofix_host_installation_unproven")
+                self.assertFalse(p["controller"].exists())
+                self.assertFalse(p["service"].exists())
+        self.assertEqual(self.count(), 0)
+
     def test_isolated_interpreter_change_after_enrollment_cannot_generate(self):
         self.before()
         enabled = control.check_isolated_owner
         intent = self.paths["controller"] / "propose-intent.json"
 
-        def changed(*args):
+        def changed(directory, entries):
             if intent.exists():
-                control.refuse("autofix_host_installation_unproven")
-            enabled(*args)
+                entries = {**entries, "__main__": "0" * 64}
+            enabled(directory, entries)
 
         args = parser().parse_args(list(map(str, self.argv("propose")[1:])))
         with patch.object(control, "check_isolated_owner", changed), self.assertRaises(CodeSenseiError) as failure:
@@ -353,6 +371,26 @@ raise SystemExit(cli.main())
         self.assertTrue(intent.exists())
         for action in ("read", "propose"):
             self.assertEqual(self.call(action)["state"], "held")
+        self.assertEqual(self.count(), 0)
+
+    def test_read_rejects_a_mismatched_existing_intent_before_native_lookup(self):
+        self.before()
+        self.interrupt(after_generation=False)
+        args = parser().parse_args(list(map(str, self.argv("read")[1:])))
+        observe = control.Controller.observe
+        with (patch.object(autofix_host.autofix, "read", side_effect=AssertionError("unexpected lookup")),
+              patch.object(control.Controller, "record", side_effect=AssertionError("unexpected record"))):
+            for field in ("operation_key", "request_sha256", "predecessor_sha256"):
+                def different(host, name):
+                    value = observe(host, name)
+                    if name == "propose-intent":
+                        return {**value, field: "0" * 64}
+                    return value
+
+                with self.subTest(field=field), patch.object(control.Controller, "observe", different):
+                    with self.assertRaises(CodeSenseiError) as failure:
+                        autofix_host.command(args)
+                    self.assertEqual(failure.exception.code, "autofix_host_intent_mismatch")
         self.assertEqual(self.count(), 0)
 
     def test_plain_read_does_not_create_or_update_a_proposal(self):

@@ -34,10 +34,13 @@ never search the caller's PATH for a different installed CLI.
 
 The process environment contains the system executable path and C locale.
 At enrollment and immediately before generation the controller starts the
-same isolated Python interpreter with those settings to resolve the package
-without importing it. Its location must match the verified installation.
-Missing packages and a different installation selected by isolated Python
-both stop the operation. No activation variables are forwarded.
+same isolated Python interpreter with those settings. The probe resolves one
+package directory without importing CodeSensei. It compares the paths and
+SHA-256 hashes of `__init__.py`, `__main__.py`, `cli.py` and `autofix_host.py`
+with the files the controller verified against the installed wheel. Missing
+files, a different installation or a changed entry point stop the operation.
+The trusted operator must keep the interpreter and installation stable from
+the check through execution. No activation variables are forwarded.
 The test plants unusable canaries for provider, GitHub, OIDC, home and cache
 variables and requires the inert process to observe none. This demonstrates
 the environment boundary of the fixture. No OS containment or egress guarantee
@@ -51,7 +54,10 @@ Start with a fresh private temporary directory and the installed CLI.
 The [fixture helper](../tests/fixtures/autofix/host_fixture.py) exposes
 `prepare(root, cli)`. It builds a synthetic Git repository, configures the
 inert executable in dedicated State, and returns paths for the following
-commands. The [installed tests](../tests/test_autofix_host.py) show the
+commands. The fixture declares mode `100644` for `rules.json`. A file created
+as `0600` under a restrictive creation mask fails the exact mode check before
+generation. Keep the private directory and State permissions intact.
+The [installed tests](../tests/test_autofix_host.py) show the
 full invocation and verification. Run them from the matching source checkout
 using the interpreter of the installed wheel.
 

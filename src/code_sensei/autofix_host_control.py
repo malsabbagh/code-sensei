@@ -96,28 +96,46 @@ def owner_environment():
     return {"PATH": os.defpath, "LC_ALL": "C"}
 
 
-def check_isolated_owner(directory):
-    """Resolve the package under the same isolation flags as the native owner.
+_OWNER_MODULES = ("__init__", "__main__", "cli", "autofix_host")
 
-    The console launcher can see an additional installed distribution that
-    isolated Python cannot. Resolve the import without executing the package.
-    """
-    origin = Path(__file__).resolve().with_name("__init__.py")
-    probe = (
-        "import importlib.util, pathlib, sys\n"
-        "spec = importlib.util.find_spec('code_sensei')\n"
-        "if not spec or not spec.origin or pathlib.Path(spec.origin).resolve() != pathlib.Path(sys.argv[1]):\n"
-        "    raise SystemExit(1)\n"
-    )
+# Use the launch interpreter's search path without importing the package.
+# Pass only the installed directory and hashes from the checked wheel.
+_OWNER_PROBE = """
+import hashlib, importlib.util, json, sys
+from importlib.machinery import PathFinder, SourceFileLoader
+from pathlib import Path
+
+root = Path(sys.argv[1])
+package = importlib.util.find_spec("code_sensei")
+locations = list(package.submodule_search_locations or ()) if package else []
+if len(locations) != 1 or Path(locations[0]).resolve() != root:
+    raise SystemExit(1)
+for name, expected in json.loads(sys.argv[2]).items():
+    spec = package if name == "__init__" else PathFinder.find_spec("code_sensei." + name, locations)
+    if not spec or not isinstance(spec.loader, SourceFileLoader) or not spec.origin:
+        raise SystemExit(1)
+    path = Path(spec.origin)
+    if path.is_symlink() or not path.is_file() or path.resolve() != root / (name + ".py"):
+        raise SystemExit(1)
+    with path.open("rb") as stream:
+        if hashlib.file_digest(stream, "sha256").hexdigest() != expected:
+            raise SystemExit(1)
+"""
+
+
+def check_isolated_owner(directory, entries):
+    """Confirm the launcher and the isolated native owner see the same entry files."""
+    root = Path(__file__).resolve().parent
     try:
-        subprocess.run([sys.executable, "-I", "-B", "-c", probe, str(origin)], cwd=directory,
+        subprocess.run([sys.executable, "-I", "-B", "-c", _OWNER_PROBE, str(root),
+                        canonical_bytes(entries).decode("ascii")], cwd=directory,
                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                        close_fds=True, env=owner_environment(), timeout=15, check=True)
     except (OSError, subprocess.SubprocessError):
         refuse("autofix_host_installation_unproven")
 
 
-def _runtime(store, case, repository):
+def _runtime(store, case, repository, probe_in=None):
     """Measure the actual installed payload and restrict every admission to an inert route."""
     config = owner._configuration(store, case["provider"])
     inner = config["adapter_configuration"]
@@ -131,7 +149,7 @@ def _runtime(store, case, repository):
             or not os.access("/usr/bin/python3", os.X_OK)):
         refuse("autofix_host_isolation_unqualified", uncertain=False)
     read_regular(exe.parent, exe.name, private=True, expected_mode=0o500, max_bytes=8192, expected_sha256=_FIXTURE)
-    if store.db.execute("SELECT 1 FROM settings WHERE name LIKE 'provider:%' AND name <> 'provider:codex' LIMIT 1").fetchone():
+    if store.has_unexpected_settings({"provider:codex"}, prefix="provider:"):
         refuse("autofix_host_state_not_dedicated", uncertain=False)
     autofix._available(store, config)
     dist = importlib.metadata.distribution("code-sensei")
@@ -147,8 +165,11 @@ def _runtime(store, case, repository):
                 or base64.urlsafe_b64encode(actual).rstrip(b"=").decode() != item.hash.value):
             refuse("autofix_host_installation_unproven")
         payload[str(item)] = actual.hex()
-    if not {"code_sensei/__init__.py", "code_sensei/__main__.py", "code_sensei/autofix_host.py"} <= payload.keys():
+    entries = {name: payload.get(f"code_sensei/{name}.py") for name in _OWNER_MODULES}
+    if None in entries.values():
         refuse("autofix_host_installation_unproven")
+    if probe_in is not None:
+        check_isolated_owner(probe_in, entries)
     return {"platform": sys.platform, "architecture": platform.machine(), "python": platform.python_version(),
             "version": __version__, "package_sha256": digest(payload), "harness_sha256": _FIXTURE,
             "provider": case["provider"], "model": case["model"], "context": inner["context"],
@@ -212,10 +233,10 @@ class Controller:
         db.execute("INSERT INTO settings VALUES (?,?)", (_PREFIX + name, encode(sealed)))
 
     def check_runtime(self, *, launching=False):
-        if _runtime(self.store, self.registration["case"], self.repository) != self.registration["runtime"]:
+        observed = _runtime(self.store, self.registration["case"], self.repository,
+                            self.root if launching else None)
+        if observed != self.registration["runtime"]:
             refuse("autofix_host_environment_changed")
-        if launching:
-            check_isolated_owner(self.root)
 
     def check_service(self, service):
         root = absolute(service)
@@ -310,12 +331,11 @@ class Controller:
         return {**body, "mac_sha256": _mac(self.service_key, _RESPONSE, body)}
 
 
-def _registration_runtime(store, case, repository):
+def _registration_runtime(store, case, repository, probe_in=None):
     if store.setting(_PREFIX + "registration") is not None:
         refuse("autofix_host_already_registered")
-    runtime = _runtime(store, case, repository)
-    if store.db.execute("SELECT 1 FROM settings WHERE name NOT IN (?,?) LIMIT 1",
-                        ("provider:codex", "provider-config:" + case["configuration_sha256"])).fetchone():
+    runtime = _runtime(store, case, repository, probe_in)
+    if store.has_unexpected_settings({"provider:codex", "provider-config:" + case["configuration_sha256"]}):
         refuse("autofix_host_state_not_dedicated", uncertain=False)
     return runtime
 
@@ -330,8 +350,7 @@ def register(store, *, controller, service, case, repository, oracle, fixture):
     repository = repository_path(repository)
     root = external(controller, store.root, repository)
     service = external(service, root, store.root, repository)
-    runtime = _registration_runtime(store, case, repository)
-    check_isolated_owner(store.root)
+    runtime = _registration_runtime(store, case, repository, probe_in=store.root)
     with isolated_git():
         source(store, case, repository)
     frozen, raw = frozen_oracle(oracle, case, repository)
