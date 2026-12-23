@@ -3,10 +3,14 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import hashlib
+import os
 from pathlib import Path
 import re
+import select
+import selectors
 import subprocess
 import tempfile
+import time
 
 from .artifact_io import read_regular
 from .autofix_source import DIFF_ARGS, check_plan
@@ -24,6 +28,39 @@ _ENV = {
 }
 
 
+def _capture(process, data, limit):
+    # Drain while feeding the patch. A full input pipe must not block the
+    # deadline or force us to buffer unbounded Git output in communicate().
+    deadline = time.monotonic() + 15
+    pending = memoryview(data)
+    output = bytearray()
+    with selectors.DefaultSelector() as ready:
+        ready.register(process.stdout, selectors.EVENT_READ)
+        if pending:
+            ready.register(process.stdin, selectors.EVENT_WRITE)
+        while ready.get_map():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired(process.args, 15)
+            for key, _ in ready.select(remaining):
+                if key.fileobj is process.stdin:
+                    count = os.write(key.fd, pending[:select.PIPE_BUF])
+                    pending = pending[count:]
+                    if not pending:
+                        ready.unregister(process.stdin)
+                        process.stdin.close()
+                    continue
+                chunk = os.read(key.fd, min(65536, limit - len(output) + 1))
+                if len(output) + len(chunk) > limit:
+                    refuse("autofix_materialization_failed")
+                if not chunk:
+                    ready.unregister(process.stdout)
+                output.extend(chunk)
+    if process.wait(timeout=max(0, deadline - time.monotonic())):
+        refuse("autofix_materialization_failed")
+    return bytes(output)
+
+
 def _git(cwd, *args, objects=None, data=b"", limit=8 * 1024 * 1024):
     # The source is used only to resolve identities. Neither its config, hooks
     # nor attributes can supply a command to the temporary Git repository.
@@ -33,13 +70,15 @@ def _git(cwd, *args, objects=None, data=b"", limit=8 * 1024 * 1024):
     argv = [_GIT, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
             "-c", "core.autocrlf=false", "-c", "core.ignorecase=false", *args]
     try:
-        result = subprocess.run(argv, cwd=cwd, env=env, input=data, stdout=subprocess.PIPE,
-                                stderr=subprocess.DEVNULL, timeout=15, check=False)
+        with subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.PIPE if data else subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0) as process:
+            try:
+                return _capture(process, data, limit)
+            finally:
+                if process.poll() is None:
+                    process.kill()
     except (OSError, subprocess.TimeoutExpired):
         refuse("autofix_materialization_unavailable")
-    if result.returncode or len(result.stdout) > limit:
-        refuse("autofix_materialization_failed")
-    return result.stdout
 
 
 def _sha(data):
@@ -104,6 +143,9 @@ def _inspect_index(git, request, original=None, manifest=None):
     rows = git("ls-files", "--stage", "-z", "--", *(":(icase,literal)" + path for path in paths))
     changes = {item["path"]: item for item in manifest["files"]} if manifest is not None else {}
     contents = {}
+    remaining = MAX_SNAPSHOT_BYTES
+    if original is not None:
+        remaining -= sum(len(original.files[path]) for path in paths.keys() - changes.keys())
     for row in rows.split(b"\0")[:-1]:
         header, _, name = row.partition(b"\t")
         path = name.decode("utf-8", "replace")
@@ -119,10 +161,14 @@ def _inspect_index(git, request, original=None, manifest=None):
             if original is not None:
                 contents[path] = original.files[path]
                 continue
-        if not 0 <= int(git("cat-file", "-s", blob)) <= MAX_FILE_BYTES:
+        size = int(git("cat-file", "-s", blob))
+        if not 0 <= size <= MAX_FILE_BYTES:
             refuse("autofix_snapshot_limit")
-        data = git("cat-file", "blob", blob, limit=MAX_FILE_BYTES)
-        if (_blob(data) != blob or not _supported_text(data)
+        if size > remaining:
+            refuse("autofix_snapshot_mismatch")
+        remaining -= size
+        data = git("cat-file", "blob", blob, limit=size)
+        if (len(data) != size or _blob(data) != blob or not _supported_text(data)
                 or path in changes and changes[path]["after"] !=
                 {"bytes": len(data), "sha256": _sha(data), "mode": mode}):
             refuse("autofix_postimage_mismatch")

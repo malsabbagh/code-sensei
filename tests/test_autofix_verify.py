@@ -15,7 +15,7 @@ import unittest
 from unittest.mock import patch
 
 import test_local_provider_runtime as runtime
-from code_sensei import autofix_oracle, cli, local_provider_runtime
+from code_sensei import autofix_oracle, autofix_verify, cli, local_provider_runtime
 from code_sensei.autofix_contract import operation_key
 from code_sensei.autofix_source import DIFF_ARGS
 from code_sensei.errors import CodeSenseiError
@@ -112,7 +112,10 @@ class VerificationTests(unittest.TestCase):
         return before, result
 
     def key(self, phase):
-        return "autofix-verification:" + self.request["operation_key"] + ":" + phase + ":result"
+        return self.intent_key(phase) + ":result"
+
+    def intent_key(self, phase):
+        return "autofix-verification:" + self.request["operation_key"] + ":" + phase
 
     def test_entrypoints_replay_private_evidence_without_calling_the_worker_or_check(self):
         original_index = (self.repo / ".git/index").read_bytes()
@@ -207,8 +210,80 @@ class VerificationTests(unittest.TestCase):
                 self.service.autofix_baseline(request=self.request, repository=self.repo, oracle=self.oracle)
             error = self.command("baseline", error="autofix_verification_unresolved")
             self.assertEqual(error["effect_outcome"], "uncertain")
+            key = self.intent_key("baseline")
+            self.store.set_setting(key, self.store.setting(key) | {"phase": "candidate"})
+            self.command("baseline", error="autofix_verification_mismatch")
             self.assertEqual(count.call_count, 1)
         self.dispatch.assert_not_called()
+
+    def test_replay_requires_canonical_intent_even_when_python_values_compare_equal(self):
+        with patch.object(autofix_oracle, "environment", return_value={"python": [3, 11, 1]}):
+            self.command("baseline")
+            key = self.intent_key("baseline")
+            changed = self.store.setting(key)
+            changed["environment"]["python"][-1] = True
+            self.store.set_setting(key, changed)
+            with patch.object(autofix_oracle, "observe") as observe:
+                self.command("baseline", "--read-only", error="autofix_verification_mismatch")
+                observe.assert_not_called()
+        self.dispatch.assert_not_called()
+
+    def test_intent_swaps_and_wrong_baseline_bindings_never_observe_again(self):
+        before, _ = self.ready()
+        self.command("verify")
+        intents = {phase: self.store.setting(self.intent_key(phase)) for phase in ("baseline", "candidate")}
+        with patch.object(autofix_oracle, "observe") as observe:
+            for phase, changed in (
+                ("baseline", intents["candidate"]),
+                ("candidate", intents["baseline"]),
+                ("baseline", intents["baseline"] | {"baseline_digest": before["digest"]}),
+                ("candidate", intents["candidate"] | {"baseline_digest": None}),
+            ):
+                with self.subTest(phase=phase, changed_phase=changed["phase"]):
+                    key = self.intent_key(phase)
+                    self.store.set_setting(key, changed)
+                    self.command("verify", "--read-only", error="autofix_verification_mismatch")
+                    self.store.set_setting(key, intents[phase])
+            observe.assert_not_called()
+        self.assertEqual(self.dispatch.call_count, 1)
+
+    def test_candidate_claim_requires_the_same_reproduced_baseline(self):
+        before, _ = self.ready()
+        phase = autofix_verify._phase
+
+        def change_between_phases(check, **kwargs):
+            if kwargs.get("candidate") is not None:
+                # Preserve the positive status but change the verified observation.
+                altered = copy.deepcopy(before)
+                altered["baseline"]["observation_sha256"] = "f" * 64
+                altered["digest"] = digest(altered)
+                self.store.set_setting(self.key("baseline"), altered)
+            return phase(check, **kwargs)
+
+        with patch.object(autofix_verify, "_phase", side_effect=change_between_phases), \
+                patch.object(autofix_oracle, "observe", wraps=autofix_oracle.observe) as observe:
+            self.command("verify", error="autofix_verification_mismatch")
+            observe.assert_not_called()
+        self.assertIsNone(self.store.setting(self.intent_key("candidate")))
+        self.assertEqual(self.dispatch.call_count, 1)
+
+    def test_baseline_drift_during_candidate_observation_quarantines_the_claim(self):
+        before, _ = self.ready()
+        run = autofix_oracle.observe
+
+        def changed(*args):
+            observed = run(*args)
+            self.store.set_setting(self.key("baseline"), before | {"status": "disputed"})
+            return observed
+
+        with patch.object(autofix_oracle, "observe", side_effect=changed) as observe:
+            self.command("verify", error="autofix_verification_mismatch")
+            self.assertIsNotNone(self.store.setting(self.intent_key("candidate")))
+            self.assertIsNone(self.store.setting(self.key("candidate")))
+            self.store.set_setting(self.key("baseline"), before)
+            self.command("verify", error="autofix_verification_unresolved")
+            self.assertEqual(observe.call_count, 1)
+        self.assertEqual(self.dispatch.call_count, 1)
 
     def test_swapped_receipt_and_forged_positive_fail_closed(self):
         self.ready()
@@ -233,6 +308,26 @@ class VerificationTests(unittest.TestCase):
         proof = self.store.blob_root / before["baseline"]["observation_sha256"]
         proof.write_bytes(b"{}")
         self.command("baseline", "--read-only", error="blob_integrity")
+        self.assertEqual(self.dispatch.call_count, 1)
+
+    def test_replay_rederives_receipt_from_registered_evidence(self):
+        self.ready()
+        verified = self.command("verify")
+        original = loads(self.store.get_blob(verified["candidate"]["observation_sha256"]))
+        with patch.object(autofix_oracle, "observe") as observe:
+            for field, update in (("subject", {"phase": "baseline"}), ("observation", {"scope": False})):
+                with self.subTest(field=field):
+                    proof = copy.deepcopy(original)
+                    proof[field].update(update)
+                    # Register the altered evidence under its own *valid* content
+                    # address so only subject binding or reclassification can reject it.
+                    blob = self.store.put_blob(canonical_bytes(proof), redaction_version="private-v1")
+                    forged = copy.deepcopy(verified)
+                    forged["candidate"]["observation_sha256"] = blob["sha256"]
+                    forged["digest"] = digest(forged)
+                    self.store.set_setting(self.key("candidate"), forged)
+                    self.command("verify", "--read-only", error="autofix_verification_mismatch")
+            observe.assert_not_called()
         self.assertEqual(self.dispatch.call_count, 1)
 
     def test_changed_oracle_during_check_cannot_yield_a_baseline(self):
@@ -350,6 +445,16 @@ class FrozenProcedureTests(unittest.TestCase):
                 actual = autofix_oracle.classify(oracle, request, observation, candidate=False)
                 expected = ("failure", "expected_failure") if row["case"] == "RS-AE245B" else ("pass", "expected_behavior")
                 self.assertEqual(actual, expected)
+                request["operation_key"] = operation_key(request)
+                subject = autofix_verify.Subject(original["tree"], {}, "fixture", "git")
+                proof = {"subject": {"environment": report["environment"]}, "observation": observation}
+                receipt = autofix_verify._receipt(request, subject, None, proof, oracle)
+                status = "reproduced" if row["case"] == "RS-AE245B" else "disputed"
+                self.assertEqual(receipt["status"], status)
+                self.assertEqual(receipt["baseline"]["verdict"], actual[0])
+                self.assertIsNone(receipt["candidate"])
+                self.assertIsNone(receipt["publication"])
+                self.assertFalse(receipt["independently_accepted"])
                 unknown = autofix_oracle.observe(oracle, request, None, object())
                 self.assertEqual(autofix_oracle.classify(oracle, request, unknown, candidate=True),
                                  ("inconclusive", "unqualified_subject"))
@@ -357,6 +462,19 @@ class FrozenProcedureTests(unittest.TestCase):
                                {"files": [{"path": "src/review_sensei/configuration.py", "access": "write"}]}):
                     with self.assertRaises(CodeSenseiError):
                         autofix_oracle.frozen_oracle(fixture.resolve(), request | change, tmp)
+
+    def test_non_object_json_cannot_reproduce_or_verify_a_finding(self):
+        oracle = {"schema": "sensei.autofix-oracle/1", "kind": "json-fields", "checks": [
+            {"path": "rules.json", "field": "limit", "before": 1, "expected": 2},
+            {"path": "rules.json", "field": "strict", "before": True, "expected": True}]}
+        for data in (b'null', b'1', b'true', b'"limit"', b'["limit"]'):
+            subject = autofix_verify.Subject("0" * 40, {"rules.json": data}, "fixture", "git")
+            for candidate in (False, True):
+                with self.subTest(data=data, candidate=candidate):
+                    observation = autofix_oracle.observe(oracle, {}, subject, subject if candidate else None)
+                    self.assertEqual(observation, {"invalid_input": True})
+                    self.assertEqual(autofix_oracle.classify(oracle, {}, observation, candidate=candidate),
+                                     ("inconclusive", "invalid_input"))
 
     def test_oracle_schema_binds_distinct_failure_and_unchanged_regressions(self):
         for path in ("rules.json", "policy.json", "policies/repo.json", "ci/workflows/owner.json"):

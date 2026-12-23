@@ -66,7 +66,9 @@ code-sensei --state-dir "$STATE" autofix verify --json \
 
 Append `--read-only` to either command to reopen the stored proof without a
 new check. It revalidates the source, environment, operator check and stored
-identities. Candidate reads additionally reconstruct the tested tree and
+identities. A changed observation intent stops recovery even if its result
+is missing. The candidate claim and result each require the same reproduced
+baseline receipt. Candidate reads additionally reconstruct the tested tree and
 diff from the original native evidence. Expired records are historical only.
 On missing, stale, changed or interrupted evidence, stop. Preserve the
 original State and the outstanding intent. A missing acknowledgement never
@@ -93,6 +95,19 @@ must separately authenticate the original State, request and still-current
 head. A commit must have exactly that parent and tested tree regardless of
 commit metadata. Fresh independent review and CI remain separate.
 
+## Reproduce the installed preview offline
+
+The [fixture builder](../tests/fixtures/autofix/host_fixture.py),
+[inert provider](../tests/fixtures/autofix/host_provider.py) and
+[request](../tests/fixtures/autofix/request.json) belong to the test harness.
+Use this revision's `tests/fixtures/autofix` directory as the
+`--code-fixtures` input for ReviewSensei's installed preview check. It
+verifies all three files by digest and runs them in a disposable directory.
+No hosted controller or provider account is needed. The baseline must
+reproduce the defect before generation. An already-correct control must
+produce a dispute without a submission. Neither exercise qualifies a live
+account.
+
 ## Replay historical controls offline
 
 The [pinned controls](../tests/fixtures/autofix-offline-controls.json) are
@@ -106,8 +121,10 @@ python -IB tests/qualification/qualify_autofix_pilot.py --verify "$SAVED_REPORT"
 
 The verifier recognizes the exact saved report as an offline oracle on the
 original PR 811 tree only. It requires the matching repository, review, full
-finding identity and single authorized write path. The derived-line defect
-reproduces. The disabled-route control is disputed. The reference correction
+finding identity and single authorized write path. The original derived-line defect
+fails its check, so its baseline status is `reproduced`. The disabled route
+is already rejected as required. That check passes, so its baseline status
+is `disputed`. Both receipts have a null candidate. The reference correction
 exceeded scope. No proposed tree can pass using this report. It supplies no
 live PR authorization or current provider evidence.
 

@@ -90,16 +90,33 @@ def _receipt(request, subject, previous, proof, oracle):
     return receipt | {"digest": digest(receipt)}
 
 
-def _precondition(store, request, *, baseline):
+def _key(request, phase):
+    return "autofix-verification:" + request["operation_key"] + ":" + phase
+
+
+def _precondition(store, request, *, baseline, previous):
     require_fresh(request)
-    if baseline and any(store.setting(prefix + request["operation_key"]) is not None
-                        for prefix in ("configured-provider-operation:", "autofix-subject:")):
-        refuse("autofix_late_baseline")
+    if baseline:
+        if any(store.setting(prefix + request["operation_key"]) is not None
+               for prefix in ("configured-provider-operation:", "autofix-subject:")):
+            refuse("autofix_late_baseline")
+        return
+    # Bind both candidate writes to the exact baseline re-derived by _verify.
+    # Do not run the oracle or reopen artifacts inside the writer transaction.
+    current = store.setting(_key(request, "baseline") + ":result")
+    if (current is None or current.get("status") != "reproduced"
+            or canonical_bytes(current) != canonical_bytes(previous)):
+        refuse("autofix_verification_mismatch", uncertain=True)
 
 
-def _proof(store, key, intent, receipt, raw, subject):
+def _require_intent(saved, intent):
+    if canonical_bytes(saved) != canonical_bytes(intent):
+        refuse("autofix_verification_mismatch", uncertain=True)
+
+
+def _proof(store, intent, receipt, raw, subject):
     """Treat the original private State as authority, never an imported receipt."""
-    if store.setting(key) != intent or type(receipt) is not dict:
+    if type(receipt) is not dict:
         refuse("autofix_verification_mismatch", uncertain=True)
     row = receipt.get("candidate") if subject.run_id else receipt.get("baseline")
     if type(row) is not dict or type(row.get("observation_sha256")) is not str:
@@ -116,7 +133,7 @@ def _phase(check, *, read_only, candidate=None, previous=None):
     store, request, original = check.store, check.request, check.original
     subject = candidate or original
     phase = "candidate" if candidate else "baseline"
-    key = "autofix-verification:" + request["operation_key"] + ":" + phase
+    key = _key(request, phase)
     result_key = key + ":result"
     intent = {
         "schema": "autofix-observation/1", "phase": phase, "store_uuid": store.store_uuid,
@@ -130,17 +147,19 @@ def _phase(check, *, read_only, candidate=None, previous=None):
     saved = store.setting(key)
     receipt = store.setting(result_key)
     if saved is not None or receipt is not None:
+        _require_intent(saved, intent)
         if receipt is None:
             refuse("autofix_verification_unresolved", uncertain=True)
-        proof = _proof(store, key, intent, receipt, check.raw, subject)
+        proof = _proof(store, intent, receipt, check.raw, subject)
         expected = _receipt(request, subject, previous, proof, check.oracle)
         if canonical_bytes(receipt) != canonical_bytes(expected):
             refuse("autofix_verification_mismatch", uncertain=True)
+        _require_intent(store.setting(key), intent)
         return expected
     if read_only:
         refuse("autofix_verification_missing", uncertain=True)
     with store.transaction() as db:
-        _precondition(store, request, baseline=candidate is None)
+        _precondition(store, request, baseline=candidate is None, previous=previous)
         # The unique insert is the only right to observe. A crash leaves the
         # intent visible and ineligible for automatic replay or replacement.
         if store.setting(key) is not None or store.setting(result_key) is not None:
@@ -157,8 +176,7 @@ def _phase(check, *, read_only, candidate=None, previous=None):
     with store.transaction() as db:
         # A proposal reservation that raced baseline collection invalidates
         # ordering. Never turn that ambiguous baseline into positive evidence.
-        _precondition(store, request, baseline=candidate is None)
-        if store.setting(key) != intent:
-            refuse("autofix_verification_mismatch", uncertain=True)
+        _precondition(store, request, baseline=candidate is None, previous=previous)
+        _require_intent(store.setting(key), intent)
         db.execute("INSERT INTO settings VALUES (?,?)", (result_key, encode(receipt)))
     return receipt
