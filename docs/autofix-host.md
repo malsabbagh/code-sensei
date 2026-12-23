@@ -13,6 +13,12 @@ that account. Here separate local client processes stand in for two job
 deliveries at this boundary. They exercise recovery without provisioning
 infrastructure, establishing GitHub identity or using live credentials.
 
+Source and oracle checks run before reserving State. Registration then
+takes an immediate SQLite write transaction and checks the dedicated
+State and enrolled runtime again before it creates either directory.
+If another client already registered or wrote unrelated settings, the
+later client leaves the original State and controller intact.
+
 | Evidence | Supported fixture |
 | --- | --- |
 | Controller | Single operator on Darwin or Linux, private local storage, fresh lease per registration |
@@ -109,8 +115,12 @@ returns only the signed observation. Exporting private patch bytes also
 requires the enrolled Review service and an explicit output path.
 
 The controller holds its exclusive lease through generation and records
-the proposal intent before starting the child. The child reserves the
-native operation and its direct subject in one SQLite transaction.
+the proposal intent before starting the child. A concurrent read
+returns `autofix_host_busy` while the controller owns that lease.
+Immediately before launch the controller checks the enrolled runtime
+again. A mismatch leaves the intent in place and starts no child.
+The child reserves the native operation and its direct subject in one
+SQLite transaction.
 If the child disappears at either boundary, a later delivery can only
 observe the original operation. Never clear the intent to retry.
 

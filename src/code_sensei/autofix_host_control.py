@@ -173,11 +173,18 @@ class Controller:
         # A crash between fsync and SQLite commit leaves a *conflict*, never a
         # free slot. No external work occurs during this transaction.
         with self.store.transaction() as db:
-            if self.observe(name) is not None:
-                refuse("autofix_host_checkpoint_conflict")
-            sealed = self._seal(name, value)
-            _write(self.root, name + ".json", canonical_bytes(sealed))
-            db.execute("INSERT INTO settings VALUES (?,?)", (_PREFIX + name, encode(sealed)))
+            self._record(db, name, value)
+
+    def _record(self, db, name, value):
+        if self.observe(name) is not None:
+            refuse("autofix_host_checkpoint_conflict")
+        sealed = self._seal(name, value)
+        _write(self.root, name + ".json", canonical_bytes(sealed))
+        db.execute("INSERT INTO settings VALUES (?,?)", (_PREFIX + name, encode(sealed)))
+
+    def check_runtime(self):
+        if _runtime(self.store, self.registration["case"], self.repository) != self.registration["runtime"]:
+            refuse("autofix_host_environment_changed")
 
     def check_service(self, service):
         root = absolute(service)
@@ -265,11 +272,19 @@ class Controller:
         return {**body, "mac_sha256": _mac(self.service_key, _RESPONSE, body)}
 
 
+def _registration_runtime(store, case, repository):
+    if store.setting(_PREFIX + "registration") is not None:
+        refuse("autofix_host_already_registered")
+    runtime = _runtime(store, case, repository)
+    if store.db.execute("SELECT 1 FROM settings WHERE name NOT IN (?,?) LIMIT 1",
+                        ("provider:codex", "provider-config:" + case["configuration_sha256"])).fetchone():
+        refuse("autofix_host_state_not_dedicated", uncertain=False)
+    return runtime
+
+
 def register(store, *, controller, service, case, repository, oracle, fixture):
     if not fixture:
         refuse("autofix_host_live_unqualified", uncertain=False)
-    if store.setting(_PREFIX + "registration") is not None:
-        refuse("autofix_host_already_registered")
     validate_host_case(case)
     require_fresh(case)
     if case["repository_id"] != case["head_repository_id"]:
@@ -277,33 +292,36 @@ def register(store, *, controller, service, case, repository, oracle, fixture):
     repository = repository_path(repository)
     root = external(controller, store.root, repository)
     service = external(service, root, store.root, repository)
-    runtime = _runtime(store, case, repository)
-    if store.db.execute("SELECT 1 FROM settings WHERE name NOT IN (?,?) LIMIT 1",
-                        ("provider:codex", "provider-config:" + case["configuration_sha256"])).fetchone():
-        refuse("autofix_host_state_not_dedicated", uncertain=False)
+    runtime = _registration_runtime(store, case, repository)
     with isolated_git():
         source(store, case, repository)
     frozen, raw = frozen_oracle(oracle, case, repository)
     if frozen.get("kind") != "json-fields":
         refuse("autofix_host_isolation_unqualified", uncertain=False)
-    _create(root)
-    _create(service)
-    key = secrets.token_bytes(32)
-    _write(root, "controller.key", key)
-    _write(root, "oracle.json", raw)
-    lease = secrets.token_bytes(32)
-    _write(root, "lease", lease)
-    definition = {"schema": "code-sensei.autofix-host/1", "controller_id": identifier(), "case": case,
-                  "repository": repository, "runtime": runtime, "controller": str(root),
-                  "directory_id": _directory(root), "lease_id": _identity((root / "lease").lstat()),
-                  "lease_sha256": _sha(lease),
-                  "state_uuid": store.store_uuid, "state_id": _directory(store.root),
-                  "database_id": _identity(store.db_path.lstat()), "service": str(service),
-                  "service_id": _directory(service)}
-    host = Controller(store, root, key, definition)
-    _write(service, "admission.key", host.service_key)
-    host.record("registration", definition)
-    return host
+    # The controller lease doesn't exist yet. Serialize on the dedicated State
+    # and repeat preflight before either client's directory or keys can appear.
+    with store.transaction() as db:
+        if _registration_runtime(store, case, repository) != runtime:
+            refuse("autofix_host_environment_changed")
+        require_fresh(case)
+        _create(root)
+        _create(service)
+        key = secrets.token_bytes(32)
+        _write(root, "controller.key", key)
+        _write(root, "oracle.json", raw)
+        lease = secrets.token_bytes(32)
+        _write(root, "lease", lease)
+        definition = {"schema": "code-sensei.autofix-host/1", "controller_id": identifier(), "case": case,
+                      "repository": repository, "runtime": runtime, "controller": str(root),
+                      "directory_id": _directory(root), "lease_id": _identity((root / "lease").lstat()),
+                      "lease_sha256": _sha(lease),
+                      "state_uuid": store.store_uuid, "state_id": _directory(store.root),
+                      "database_id": _identity(store.db_path.lstat()), "service": str(service),
+                      "service_id": _directory(service)}
+        host = Controller(store, root, key, definition)
+        _write(service, "admission.key", host.service_key)
+        host._record(db, "registration", definition)
+        return host
 
 
 @contextmanager
@@ -332,8 +350,7 @@ def opened(store, controller, *, revoking=False):
                 if host.observe("revoked") is not None:
                     refuse("autofix_host_revoked")
                 host.current()
-                if _runtime(store, definition["case"], host.repository) != definition["runtime"]:
-                    refuse("autofix_host_environment_changed")
+                host.check_runtime()
                 if _sha(_read(root, "oracle.json", size=65536)) != definition["case"]["oracle_sha256"]:
                     refuse("autofix_host_oracle_mismatch")
             _unchanged_directories(links)

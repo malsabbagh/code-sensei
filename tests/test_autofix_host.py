@@ -138,13 +138,17 @@ raise SystemExit(cli.main())
         self.assertEqual(capabilities["profiles"][0]["model"], "synthetic-model")
         self.interrupt(after_generation=True)
         self.assertEqual(self.count(), 1)
+        receipt = self.paths["controller"] / "propose-receipt.json"
+        self.assertFalse(receipt.exists())
         original = self.call("read")
         self.assertEqual(original["state"], "proposal_ready")
+        self.assertFalse(receipt.exists())
         another = self.root / "different-comment"
         case = json.loads(self.paths["case"].read_bytes())
         another.write_bytes(canonical(FIXTURE["event"](case, source_id=555)))
         self.call("read", request=another, error="autofix_host_admission_invalid")
         self.assertEqual(self.call("propose"), original)
+        self.assertTrue(receipt.is_file())
         self.assertEqual(self.call("baseline", "--read-only"), before)
         if sys.platform == "darwin":
             self.assertEqual(original["provenance"]["owned_descendant_cessation"], "unknown")
@@ -156,6 +160,7 @@ raise SystemExit(cli.main())
         self.assertEqual(proof["patch_sha256"], original["patch_sha256"])
         self.assertEqual(self.call("verify", "--read-only", job=self.first), proof)
         patch = self.root / "private.patch"
+        self.call("read", "--review-service", self.paths["service"], error="autofix_host_service_required")
         self.call("read", "--patch-output", patch, error="autofix_host_service_required")
         self.call("read", "--review-service", self.second, "--patch-output", patch,
                   error="autofix_host_service_mismatch")
@@ -171,6 +176,71 @@ raise SystemExit(cli.main())
                 verified_evidence(store, self.paths["document"], controller=self.paths["controller"],
                                   repository=self.root / "other")
         self.assertEqual(self.count(), 1)
+
+    def test_interleaved_registration_creates_only_the_winning_controller(self):
+        p = self.paths
+        losing, service = self.root / "late-controller", self.root / "late-service"
+        command = self.argv("register", "--case", p["case"], "--repository", p["repository"],
+                            "--oracle", p["oracle"], "--review-service", service, "--fixture", controller=losing)
+        frozen = control.frozen_oracle
+
+        def interleave(*args):
+            result = frozen(*args)
+            # The second installed CLI finishes registration during the first
+            # client's independent source and oracle checks.
+            self.register()
+            return result
+
+        with patch.object(control, "frozen_oracle", interleave), self.assertRaises(CodeSenseiError) as failure:
+            autofix_host.command(parser().parse_args(list(map(str, command[1:]))))
+        self.assertFalse(losing.exists())
+        self.assertFalse(service.exists())
+        self.assertEqual(failure.exception.code, "autofix_host_already_registered")
+        self.authorize()
+        self.assertEqual(self.count(), 0)
+
+    def test_registration_rechecks_dedicated_state_after_source_validation(self):
+        p = self.paths
+        command = self.argv("register", "--case", p["case"], "--repository", p["repository"],
+                            "--oracle", p["oracle"], "--review-service", p["service"], "--fixture")
+        frozen = control.frozen_oracle
+
+        def interleave(*args):
+            result = frozen(*args)
+            with Store(p["state"], _existing_only=True) as other:
+                other.set_setting("unrelated-operation", {"state": "held"})
+            return result
+
+        with patch.object(control, "frozen_oracle", interleave), self.assertRaises(CodeSenseiError) as failure:
+            autofix_host.command(parser().parse_args(list(map(str, command[1:]))))
+        self.assertEqual(failure.exception.code, "autofix_host_state_not_dedicated")
+        self.assertFalse(p["controller"].exists())
+        self.assertFalse(p["service"].exists())
+        with Store(p["state"], _lookup_only=True) as store:
+            self.assertEqual(store.setting("unrelated-operation"), {"state": "held"})
+            self.assertIsNone(store.setting("autofix-host:registration"))
+        self.assertEqual(self.count(), 0)
+
+    def test_runtime_change_after_intent_cannot_launch_or_release_the_claim(self):
+        self.before()
+        intent = self.paths["controller"] / "propose-intent.json"
+        runtime = control._runtime
+
+        def upgraded(*args):
+            measured = runtime(*args)
+            if intent.exists():
+                measured["package_sha256"] = "0" * 64
+            return measured
+
+        args = parser().parse_args(list(map(str, self.argv("propose")[1:])))
+        with patch.object(control, "_runtime", upgraded), self.assertRaises(CodeSenseiError) as failure:
+            autofix_host.command(args)
+        self.assertEqual(failure.exception.code, "autofix_host_environment_changed")
+        self.assertTrue(intent.is_file())
+        for action in ("read", "propose"):
+            result = self.call(action)
+            self.assertEqual((result["state"], result["reason"]), ("held", "provider_operation_unobserved"))
+        self.assertEqual(self.count(), 0)
 
     def test_registration_refuses_live_and_operator_selected_fake(self):
         self.register(fixture=False, error="autofix_host_live_unqualified")
@@ -256,6 +326,19 @@ raise SystemExit(cli.main())
         key.chmod(0o400)
         self.authorize(error="autofix_host_service_mismatch")
         self.assertFalse((self.paths["controller"] / "request.json").exists())
+
+    def test_absent_authorization_or_proof_cannot_start_a_phase(self):
+        self.register()
+        p = self.paths
+        with (Store(p["state"], _lookup_only=True) as store, self.assertRaises(CodeSenseiError) as failure):
+            verified_evidence(store, p["document"], controller=p["controller"])
+        self.assertEqual(failure.exception.code, "autofix_host_admission_mismatch")
+        self.authorize()
+        missing = self.root / "absent-admission"
+        for action in ("read", "baseline", "verify"):
+            self.call(action, admission=missing, error="artifact_file_invalid")
+        self.assertFalse(any(p["controller"].glob("*-intent.json")))
+        self.assertEqual(self.count(), 0)
 
     def test_lost_admission_output_preserves_exact_original_binding(self):
         self.register()
@@ -413,6 +496,10 @@ raise SystemExit(cli.main())
                 while not self.count() and client.poll() is None and time.monotonic() < deadline:
                     time.sleep(.05)
                 self.assertEqual(self.count(), 1)
+                controller = self.paths["controller"]
+                self.assertTrue((controller / "propose-intent.json").is_file())
+                self.assertFalse((controller / "propose-receipt.json").exists())
+                self.call("read", error="autofix_host_busy")
                 self.call("propose", error="autofix_host_busy")
                 with closing(Store(self.paths["state"], _lookup_only=True)) as store:
                     operation = store.setting("configured-provider-operation:" + self.paths["document"]["operation_key"])

@@ -30,6 +30,9 @@ def _generate(host):
     command = [sys.executable, "-I", "-B", "-m", "code_sensei", "--state-dir", str(host.store.root),
                "autofix", "propose", "--request", str(host.root / "request.json"),
                "--repository", host.repository, "--json"]
+    # Enrollment was checked on open. Recheck after observing predecessors
+    # and sealing the launch intent, immediately before starting the child.
+    host.check_runtime()
     try:
         subprocess.run(command, cwd=host.root, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                        stderr=subprocess.DEVNULL, close_fds=True, env={"PATH": os.defpath, "LC_ALL": "C"},
