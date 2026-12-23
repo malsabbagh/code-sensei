@@ -5,14 +5,15 @@ Only synthetic task data reaches external boundary fixtures. Dependency artifact
 downloads are permitted by this explicit qualification command; no model call,
 real GitHub mutation, auth lookup, or runtime installation is performed.
 
-Format 2 remains the default two-batch protocol. Explicit format 3 uses four
-whole-module batches; both protocols retain the same phase and total deadlines.
+Format 2 remains the default two-batch protocol. Explicit format 3 runs four
+whole-module batches in two pairs with the same phase and artifact deadlines.
 """
 from __future__ import annotations
 
 import argparse
 from collections.abc import Collection
-from contextlib import contextmanager, redirect_stdout
+from concurrent.futures import ThreadPoolExecutor, wait
+from contextlib import contextmanager, nullcontext, redirect_stdout
 import hashlib
 import io
 import json
@@ -26,6 +27,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 import urllib.request
 import unittest
@@ -200,13 +202,93 @@ class PhaseFailure(RuntimeError):
         self.receipt = receipt
 
 
-def error_code(stage: str, error: Exception) -> dict:
+class _Pair:
+    """Hold the gate only for admission and spawn or for recording the first failure."""
+    def __init__(self):
+        self.gate = threading.RLock()
+        self.stopped = threading.Event()
+        self.first = None
+
+    def stop(self, phase):
+        with self.gate:
+            if not self.stopped.is_set():
+                self.first = phase
+                self.stopped.set()
+
+
+def _run_pair(names, execute):
+    pair = _Pair()
+
+    def observe(name):
+        try:
+            return execute(name, pair)
+        except BaseException:
+            pair.stop(name)
+            raise
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        try:
+            jobs = {name: pool.submit(observe, name) for name in names}
+            wait(jobs.values())
+        except BaseException:
+            pair.stop(None)
+            raise
+    return _pair_results(jobs, pair.first)
+
+
+def _pair_results(jobs, first):
+    """Collect both terminal results, including cancellation, in schedule order."""
+    values, failures = [], {}
+    for name, job in jobs.items():
+        try:
+            values.append((name, job.result()))
+        except BaseException as error:
+            failures[name] = error
+    if first is None:
+        if not failures:
+            return values
+        first = next(iter(failures))
+    # A peer can finish cleanup before the phase that stopped admission.
+    primary = failures.pop(first, None)
+    if primary is None:
+        primary = RuntimeError('installed phase stopped without an exception')
+    for name, error in failures.items():
+        if isinstance(error, PhaseFailure):
+            if not error.receipt['receipt_persisted']:
+                primary.unpersisted_peer = error.receipt
+        else:
+            # An input check can fail outside run_phase, with no parent receipt.
+            primary.qualification_secondary_errors = [error_code(f'peer_{name}', error)]
+    raise primary
+
+
+def _ordered_phases(execute, *, format_version, core_only):
+    phases = test_phases(format_version)
+    if not core_only:
+        yield 'inventory', execute('inventory')
+    yield 'sample', execute('sample')
+    if core_only:
+        return
+    if format_version == 2:
+        for phase in phases:
+            yield phase, execute(phase)
+    else:
+        for index in range(0, len(phases), 2):
+            yield from _run_pair(phases[index:index + 2], execute)
+
+
+class _NotStarted(Exception):
+    """The parent stopped this phase before subprocess admission."""
+
+
+def error_code(stage: str, error: BaseException) -> dict:
     number = getattr(error, 'errno', None)
     return {'stage': stage, 'errno': number if type(number) is int else None}
 
 
 def run_phase(argv: list[str], *, cwd: Path, env: dict, identity: dict, timeout: float,
-              stream_limit: int = STREAM_LIMIT, format_version: int = 2) -> tuple[dict, dict]:
+              stream_limit: int = STREAM_LIMIT, format_version: int = 2,
+              pair: _Pair | None = None, deadline: float | None = None) -> tuple[dict, dict]:
     """Own/reap only this child; retain bounded streams without trusting descendants."""
     phase = identity['phase']
     if phase not in {'inventory', 'sample', 'probe', *test_phases(format_version)}:
@@ -216,14 +298,27 @@ def run_phase(argv: list[str], *, cwd: Path, env: dict, identity: dict, timeout:
     meta = {name: {'file': f'diagnostics/{phase}.{name}', 'bytes': 0, 'truncated': False,
                    'sha256': None} for name in ('stdout', 'stderr')}
     start = time.monotonic()
+    if deadline is not None:
+        timeout = min(timeout, max(0, deadline - start))
     failure, child, reaped, exit_code = None, None, False, None
     selector = None
     final_deadline = None
+
+    def stop_peer():
+        if pair is not None:
+            pair.stop(phase)
+
+    def fail(reason):
+        nonlocal failure
+        if failure is None:
+            failure = reason
+            stop_peer()
 
     def attempt(stage, action):
         try:
             return True, action()
         except Exception as error:
+            stop_peer()
             secondary.append(error_code(stage, error))
             return False, None
 
@@ -237,18 +332,36 @@ def run_phase(argv: list[str], *, cwd: Path, env: dict, identity: dict, timeout:
                 attempt(f'close_descriptor_{name}', lambda: os.close(descriptor))
                 raise
         selector = selectors.DefaultSelector()
-        child = subprocess.Popen(argv, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        with pair.gate if pair is not None else nullcontext():
+            if pair is not None and pair.stopped.is_set():
+                fail('peer_failed')
+                raise _NotStarted
+            if time.monotonic() - start >= timeout:
+                fail('timeout')
+                raise _NotStarted
+            try:
+                child = subprocess.Popen(argv, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            except BaseException:
+                stop_peer()
+                raise
         for name in ('stdout', 'stderr'):
             pipe = getattr(child, name)
             os.set_blocking(pipe.fileno(), False)
             selector.register(pipe, selectors.EVENT_READ, name)
-        while selector.get_map() or child.poll() is None:
+        while True:
+            status = child.poll()
+            if status is not None and not selector.get_map():
+                break
             now = time.monotonic()
-            if failure is None and now - start >= timeout:
-                failure = 'timeout'
-            if failure is not None and final_deadline is None:
+            if pair is not None and pair.stopped.is_set():
+                fail('peer_failed')
+            if now - start >= timeout:
+                fail('timeout')
+            if pair is not None and status not in (None, 0):
+                fail('nonzero_exit')
+            if final_deadline is None and (failure is not None or status is not None):
                 final_deadline = now + 3
-                if child.poll() is None:
+                if status is None:
                     child.kill()
             if final_deadline is not None and now >= final_deadline:
                 break
@@ -265,13 +378,13 @@ def run_phase(argv: list[str], *, cwd: Path, env: dict, identity: dict, timeout:
                 meta[name]['bytes'] += len(retained)
                 if len(chunk) > available:
                     meta[name]['truncated'] = True
-                    failure = failure or 'output_limit'
-            if child.poll() is not None and selector.get_map() and final_deadline is None:
-                final_deadline = time.monotonic() + 3
+                    fail('output_limit')
         if selector.get_map():
-            failure = failure or 'pipe_cleanup_uncertain'
+            fail('pipe_cleanup_uncertain')
+    except _NotStarted:
+        pass
     except Exception as error:
-        failure = failure or 'wrapper_failure'
+        fail('wrapper_failure')
         secondary.append(error_code('execution', error))
     finally:
         # Every resource gets its own bounded cleanup attempt. A failure cannot
@@ -283,8 +396,10 @@ def run_phase(argv: list[str], *, cwd: Path, env: dict, identity: dict, timeout:
             observed, status = attempt('wait', lambda: child.wait(timeout=3))
             if observed:
                 reaped, exit_code = True, status
+                if exit_code != 0:
+                    fail('nonzero_exit')
             else:
-                failure = failure or 'direct_child_reap_uncertain'
+                fail('direct_child_reap_uncertain')
             for name in ('stdout', 'stderr'):
                 attempt(f'close_child_{name}', lambda name=name: getattr(child, name).close())
         if selector is not None:
@@ -297,12 +412,13 @@ def run_phase(argv: list[str], *, cwd: Path, env: dict, identity: dict, timeout:
                 data[name] = raw
                 meta[name]['bytes'] = len(raw)
                 meta[name]['sha256'] = hashlib.sha256(raw).hexdigest()
-    if exit_code is not None and exit_code != 0:
-        failure = failure or 'nonzero_exit'
     if secondary:
-        failure = failure or 'cleanup_or_evidence_failure'
+        fail('cleanup_or_evidence_failure')
+    elapsed = time.monotonic() - start
+    if elapsed > timeout:
+        fail('timeout')
     receipt = {'identity': identity, 'ok': False, 'failure': failure, 'secondary_errors': secondary,
-               'budget_seconds': timeout, 'elapsed_seconds': round(time.monotonic() - start, 6),
+               'budget_seconds': timeout, 'elapsed_seconds': round(elapsed, 6),
                'direct_child_exit': exit_code, 'direct_child_reaped': reaped,
                'descendant_cleanup_confirmed': False, 'receipt_persisted': False, **meta}
     payload = None
@@ -310,12 +426,16 @@ def run_phase(argv: list[str], *, cwd: Path, env: dict, identity: dict, timeout:
         try:
             payload = validate_phase(json.loads(data['stdout']), identity, format_version=format_version)
         except (ValueError, UnicodeError, KeyError):
+            stop_peer()
             receipt['failure'] = 'invalid_terminal_receipt'
     receipt['ok'] = receipt['failure'] is None
-    receipt['receipt_persisted'] = True
-    persisted, _ = attempt('persist_receipt', lambda: write_json(folder / f'{phase}.parent.json', receipt))
+    # The parent records admission failures too. This flag describes the
+    # parent file, independently of whether a child started or was reaped.
+    persisted, _ = attempt('persist_receipt', lambda: write_json(
+        folder / f'{phase}.parent.json', dict(receipt, receipt_persisted=True)))
+    receipt['receipt_persisted'] = persisted
     if not persisted:
-        receipt.update(ok=False, receipt_persisted=False, failure=receipt['failure'] or 'cleanup_or_evidence_failure')
+        receipt.update(ok=False, failure=receipt['failure'] or 'cleanup_or_evidence_failure')
     if not receipt['ok']:
         raise PhaseFailure(receipt)
     return payload, receipt
@@ -331,7 +451,7 @@ def finalize_export(work: Path, output: Path, schedule: dict | None, *, reservat
             primary.receipt['secondary_errors'].append(secondary)
             primary.receipt['receipt_persisted'] = False  # Updated in memory after the original receipt write.
         elif primary is not None:
-            primary.qualification_secondary_errors = [secondary]
+            primary.qualification_secondary_errors = [*getattr(primary, 'qualification_secondary_errors', []), secondary]
         else:
             receipt = dict(completed or {}, ok=False, failure='evidence_export_failed', receipt_persisted=False)
             receipt['secondary_errors'] = list(receipt.get('secondary_errors', [])) + [secondary]
@@ -460,7 +580,8 @@ def export_evidence(work: Path, output: Path, schedule: dict | None, *, reservat
                     or value['descendant_cleanup_confirmed'] is not False
                     or value['direct_child_exit'] is not None and type(value['direct_child_exit']) is not int
                     or value['failure'] not in {None, 'timeout', 'output_limit', 'pipe_cleanup_uncertain', 'nonzero_exit',
-                        'wrapper_failure', 'direct_child_reap_uncertain', 'invalid_terminal_receipt', 'cleanup_or_evidence_failure'}
+                        'wrapper_failure', 'direct_child_reap_uncertain', 'invalid_terminal_receipt', 'cleanup_or_evidence_failure',
+                        'peer_failed'}
                     or type(value['receipt_persisted']) is not bool or not isinstance(value['secondary_errors'], list)
                     or any(not isinstance(e, dict) or set(e) != {'stage', 'errno'}
                            or e['stage'] not in {'execution', 'poll', 'kill', 'wait', 'close_child_stdout', 'close_child_stderr',
@@ -1044,30 +1165,37 @@ def qualify(args: argparse.Namespace) -> dict:
             child_args.append("--core-only")
         lock_sha = hashlib.sha256((work / 'requirements-dev.lock').read_bytes()).hexdigest()
         phases, phase_receipts, schedule, package_sha = {}, [], None, None
-        order = ['sample'] if args.core_only else ['inventory', 'sample', *behavior_phases]
+
+        def check_inputs():
+            verify_harness(work, harness_inputs_sha256)
+            if hashlib.sha256((work / 'runtime-artifact-inventory.json').read_bytes()).hexdigest() != runtime_inventory_sha:
+                raise ValueError('runtime artifact inventory changed')
+
+        def execute(phase, pair=None):
+            # Only the parent advances the schedule and package observations,
+            # after joining both children. Each phase owns all of its output.
+            identity = {'phase': phase, 'artifact_sha256': artifact_sha256,
+                'harness_sha256': harness_inputs_sha256, 'lock_sha256': lock_sha,
+                'schedule_sha256': None if schedule is None else json_digest(schedule)}
+            phase_input = work / f'{phase}.input.json'
+            with phase_input.open('x', encoding='utf-8') as stream:
+                json.dump({'identity': identity, 'schedule': schedule}, stream, sort_keys=True)
+            check_inputs()
+            payload, receipt = run_phase(child_args + ['--phase-input', str(phase_input)], cwd=work,
+                env=env, identity=identity, timeout=budget(60 if phase == 'inventory' else PHASE_SECONDS),
+                format_version=format_version, pair=pair, deadline=started + QUALIFICATION_SECONDS)
+            check_inputs()
+            if package_sha is not None and payload['package_snapshot_sha256'] != package_sha:
+                raise ValueError('package changed between installed phases')
+            return payload, receipt
+
         primary = None
         try:
-            for phase in order:
-                identity = {'phase': phase, 'artifact_sha256': artifact_sha256,
-                    'harness_sha256': harness_inputs_sha256, 'lock_sha256': lock_sha,
-                    'schedule_sha256': None if schedule is None else json_digest(schedule)}
-                phase_input = work / 'phase-input.json'
-                write_json(phase_input, {'identity': identity, 'schedule': schedule})
-                verify_harness(work, harness_inputs_sha256)
-                if hashlib.sha256((work / 'runtime-artifact-inventory.json').read_bytes()).hexdigest() != runtime_inventory_sha:
-                    raise ValueError('runtime artifact inventory changed')
-                payload, receipt = run_phase(child_args + ['--phase-input', str(phase_input)], cwd=work,
-                    env=env, identity=identity, timeout=budget(60 if phase == 'inventory' else PHASE_SECONDS),
-                    format_version=format_version)
-                verify_harness(work, harness_inputs_sha256)
-                if hashlib.sha256((work / 'runtime-artifact-inventory.json').read_bytes()).hexdigest() != runtime_inventory_sha:
-                    raise ValueError('runtime artifact inventory changed')
+            for phase, (payload, receipt) in _ordered_phases(
+                    execute, format_version=format_version, core_only=args.core_only):
                 phases[phase] = payload
                 phase_receipts.append(receipt)
-                current = payload['package_snapshot_sha256']
-                if package_sha is not None and current != package_sha:
-                    raise ValueError('package changed between installed phases')
-                package_sha = current
+                package_sha = payload['package_snapshot_sha256']
                 if phase == 'inventory':
                     schedule = payload['schedule']
                     check_schedule(schedule, format_version=format_version)
@@ -1134,6 +1262,7 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps({"kind": "installed_qualification", "format_version": args.format_version, "ok": False,
                               "artifact": args.artifact, 'error': type(cause).__name__,
                               'failure': cause.receipt if isinstance(cause, PhaseFailure) else None,
+                              **({'unpersisted_peer': cause.unpersisted_peer} if hasattr(cause, 'unpersisted_peer') else {}),
                               'secondary_errors': getattr(cause, 'qualification_secondary_errors', []),
                               'retained_synthetic_state': True}, sort_keys=True))
         return 1
