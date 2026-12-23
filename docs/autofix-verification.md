@@ -69,10 +69,23 @@ new check. It revalidates the source, environment, operator check and stored
 identities. A changed observation intent stops recovery even if its result
 is missing. The candidate claim and result each require the same reproduced
 baseline receipt. Candidate reads additionally reconstruct the tested tree and
-diff from the original native evidence. Expired records are historical only.
+diff from the original native evidence, including with `--read-only`. A
+missing proposal or changed tree stops the read. Reconstruction does not
+repeat the behavioral observation or dispatch a worker. Expired records
+are historical only.
 On missing, stale, changed or interrupted evidence, stop. Preserve the
 original State and the outstanding intent. A missing acknowledgement never
 authorizes another model call or a new observation.
+
+## Private scratch data
+
+Each tree reconstruction uses an owner-only temporary directory under
+`/tmp` with the prefix `code-autofix-`. It can contain selected private file
+contents. The temporary directory is removed on ordinary exit. If a process
+is killed, the operator should check ownership and confirm that the job
+has stopped before removing its specific leftover directory. The OS can
+also reclaim temporary files. Keep the durable private State and proof
+blobs for recovery independently of this scratch directory.
 
 ## Interpret the evidence
 

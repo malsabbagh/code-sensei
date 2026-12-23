@@ -93,15 +93,20 @@ def environment(oracle, git_version):
 
 
 def _expected_bytes(data, field, expected):
-    """Replace one already parsed top-level scalar token, preserving every other byte."""
+    """Locate one scalar in a complete, strictly parsed object and preserve all other bytes."""
+    document = loads(data)
+    if field not in document or type(document[field]) not in (str, int, bool, type(None)):
+        refuse("autofix_observation_mismatch")
     text = data.decode("utf-8")
     decoder = json.JSONDecoder()
-    # Strict validation and unique keys were checked by loads(). raw_decode
-    # locates the token even for escaped names, repeated values and nested keys.
+    # loads rejects duplicates, invalid separators and trailing content. Follow
+    # its top-level keys in source order, skipping each complete value token.
     index = text.index("{") + 1
-    while index < len(text):
+    for name in document:
         index = _BEFORE_KEY.match(text, index).end()
         key, index = decoder.raw_decode(text, index)
+        if key != name:
+            refuse("autofix_observation_mismatch")
         index = _BEFORE_VALUE.match(text, index).end()
         _, end = decoder.raw_decode(text, index)
         if key == field:

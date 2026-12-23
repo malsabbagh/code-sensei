@@ -451,6 +451,9 @@ class FrozenProcedureTests(unittest.TestCase):
                 receipt = autofix_verify._receipt(request, subject, None, proof, oracle)
                 status = "reproduced" if row["case"] == "RS-AE245B" else "disputed"
                 self.assertEqual(receipt["status"], status)
+                if row["case"] == report["control"]["case"]:
+                    self.assertEqual(receipt["status"], report["control"]["outcome"])
+                    self.assertNotIn(receipt["status"], ("reproduced", "verified"))
                 self.assertEqual(receipt["baseline"]["verdict"], actual[0])
                 self.assertIsNone(receipt["candidate"])
                 self.assertIsNone(receipt["publication"])
@@ -495,6 +498,18 @@ class FrozenProcedureTests(unittest.TestCase):
     def test_exact_top_level_token_in_escaped_names_and_nested_data(self):
         data = b'{ "object":{"limit":1}, "li\\u006dit" : 1, "other":1 }\n'
         self.assertEqual(autofix_oracle._expected_bytes(data, "limit", 2), data.replace(b" : 1", b" : 2"))
+
+    def test_token_lookup_rejects_malformed_duplicate_and_non_object_documents(self):
+        for data in (b'[{"limit":1}]', b'{"limit":1} []', b'{"limit":1,"li\\u006dit":2}',
+                     b'{"limit":1 "later":2}', b'{"limit":1', b'{"limit":[1]}',
+                     b'{"nested":[{"limit":1}]}', b'{"message":"{\\"limit\\":1}"}'):
+            with self.subTest(data=data), self.assertRaises(CodeSenseiError):
+                autofix_oracle._expected_bytes(data, "limit", 2)
+
+    def test_token_lookup_ignores_quoted_and_nested_keys_before_and_after_the_target(self):
+        data = (b' \n{ "quoted": "a } , \\"limit\\": 1 {", "first": [{"limit":1}],\r\n'
+                b' "li\\u006dit"\t:  1, "last":{"limit":1}, "emoji":"\\ud83d\\ude80" }\r\n')
+        self.assertEqual(autofix_oracle._expected_bytes(data, "limit", 2), data.replace(b":  1,", b":  2,"))
 
     def test_scalar_oracle_refuses_a_second_write_before_generation(self):
         first = {"path": "rules.json", "field": "limit", "before": 1, "expected": 2}
