@@ -303,6 +303,38 @@ class VerificationTests(unittest.TestCase):
             self.assertEqual(observe.call_count, 1)
         self.assertEqual(self.dispatch.call_count, 1)
 
+    def test_linked_checkout_observations_recheck_root_format_head_and_tree(self):
+        from code_sensei import autofix_source, autofix_tree
+
+        linked = self.base.root / "linked checkout"
+        self.base.git("worktree", "add", "--detach", str(linked), self.head)
+        autofix_source.source(self.store, self.request, str(linked))
+        root, objects, *_ = autofix_tree._source(linked, self.request)
+        self.assertEqual((root, objects), (linked, self.repo / ".git/objects"))
+
+        read = autofix_source.git
+        expected = b"\n".join([bytes(linked), b"sha1", self.head.encode(), self.request["tree_sha"].encode(), b""])
+        for result in (expected[:-1], expected + b"extra\n", expected.replace(b"sha1", b"sha256"),
+                       expected.replace(bytes(linked), bytes(self.repo)), expected.replace(self.head.encode(), b"")):
+            def changed(path, *args, **options):
+                if "--show-object-format" in args:
+                    return result
+                return read(path, *args, **options)
+
+            with self.subTest(result=result), patch.object(autofix_source, "git", changed), \
+                    self.assertRaises(CodeSenseiError) as caught:
+                autofix_source.source(self.store, self.request, str(linked))
+            self.assertEqual(caught.exception.code, "autofix_source_mismatch")
+
+        self.base.git("-C", str(linked), "checkout", "--detach", self.base.base)
+        with self.assertRaises(CodeSenseiError) as stale:
+            autofix_source.source(self.store, self.request, str(linked))
+        self.assertEqual(stale.exception.code, "autofix_source_mismatch")
+        with self.assertRaises(CodeSenseiError) as moved:
+            autofix_tree._source(linked, self.request)
+        self.assertEqual(moved.exception.code, "autofix_stale_head")
+        self.dispatch.assert_not_called()
+
     def test_replacing_the_object_directory_before_apply_is_held(self):
         from code_sensei import autofix_tree
         self.ready()

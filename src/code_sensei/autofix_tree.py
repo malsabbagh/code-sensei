@@ -122,15 +122,23 @@ class Subject:
 
 def _source(repository, request):
     root = Path(repository).absolute()
-    if (not root.is_dir() or root.resolve() != root
-            or _git(root, "rev-parse", "--show-toplevel") != bytes(root) + b"\n"
-            or _git(root, "rev-parse", "HEAD", "HEAD^{tree}") !=
-            (request["head_sha"] + "\n" + request["tree_sha"] + "\n").encode()):
+    if not root.is_dir() or root.resolve() != root:
         refuse("autofix_stale_head")
-    common = Path(_git(root, "rev-parse", "--path-format=absolute", "--git-common-dir").decode().removesuffix("\n"))
+    # Keep the pre-apply and final reads independent. Bind the common directory
+    # to the same rev-parse output as the head and tree on each read.
+    rows = _git(root, "rev-parse", "--show-toplevel", "--path-format=absolute",
+                "--git-common-dir", "HEAD", "HEAD^{tree}").split(b"\n")
+    if (len(rows) != 5 or rows[0] != bytes(root)
+            or rows[2:] != [request["head_sha"].encode(), request["tree_sha"].encode(), b""]):
+        refuse("autofix_stale_head")
+    try:
+        common = Path(rows[1].decode())
+    except UnicodeDecodeError:
+        refuse("autofix_unsafe_repository")
+    if not common.is_absolute() or b"\0" in rows[1]:
+        refuse("autofix_unsafe_repository")
     objects = common / "objects"
-    if (not objects.is_dir() or objects.resolve() != objects or ":" in str(objects)
-            or not common.is_absolute() or "\n" in str(common)):
+    if not objects.is_dir() or objects.resolve() != objects or ":" in str(objects):
         refuse("autofix_unsafe_repository")
     info = common.stat()
     identity = digest({"common_dir": str(common), "device": info.st_dev, "inode": info.st_ino})
