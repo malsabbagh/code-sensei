@@ -29,6 +29,28 @@ class TreeBoundsTests(unittest.TestCase):
         self.git("update-index", "--add", "--cacheinfo", "100644", oid, name)
         return {"path": name, "mode": "100644", "blob_sha": oid}
 
+    def test_source_requires_exactly_one_complete_checkout_identity(self):
+        request = {"head_sha": "a" * 40, "tree_sha": "b" * 40}
+        root, common = bytes(self.root), bytes(self.root / ".git")
+        head, tree_id = b"a" * 40, b"b" * 40
+        parts = [root, common, head, tree_id, b""]
+        original = b"\n".join(parts)
+        with patch.object(tree, "_git", return_value=original) as read:
+            self.assertEqual(tree._source(self.root, request)[:2], (self.root, self.root / ".git/objects"))
+            read.assert_called_once()
+        for raw in (original[:-1], original + b"extra\n", original.replace(head + b"\n", b""),
+                    original.replace(head, tree_id), original.replace(tree_id, head),
+                    b"\n".join([root, common, tree_id, head, b""]), b"other" + original):
+            with self.subTest(raw=raw), patch.object(tree, "_git", return_value=raw), \
+                    self.assertRaises(CodeSenseiError) as result:
+                tree._source(self.root, request)
+            self.assertEqual(result.exception.code, "autofix_stale_head")
+        for directory in (b"", b"relative", b"/bad\x00path", b"/bad\xff"):
+            with self.subTest(directory=directory), patch.object(tree, "_git",
+                    return_value=original.replace(common, directory)), self.assertRaises(CodeSenseiError) as result:
+                tree._source(self.root, request)
+            self.assertEqual(result.exception.code, "autofix_unsafe_repository")
+
     def test_oversized_blob_never_streamed(self):
         item = self.stage("rules.json", b"x" * (tree.MAX_FILE_BYTES + 1))
         with self.assertRaises(CodeSenseiError) as caught:

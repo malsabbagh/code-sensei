@@ -16,13 +16,14 @@ from .validation import MAX_DOCUMENT_BYTES, canonical_bytes, digest, loads, scre
 
 REQUEST = "sensei.autofix-request/1"
 RESULT = "sensei.autofix-result/1"
-_IDS = {"repository_id", "pull_request", "head_repository_id", "review_id", "actor_id", "expires_at"}
-_OIDS = {"base_sha", "merge_base_sha", "head_sha", "tree_sha"}
-_DIGESTS = {"result_sha256", "finding_id", "evidence_sha256", "diff_sha256", "source_sha256",
-            "policy_sha256", "oracle_sha256", "configuration_sha256", "operation_key"}
+_IDS = frozenset({"repository_id", "pull_request", "head_repository_id", "review_id", "actor_id", "expires_at"})
+_OIDS = frozenset({"base_sha", "merge_base_sha", "head_sha", "tree_sha"})
+_DIGESTS = frozenset({"result_sha256", "finding_id", "evidence_sha256", "diff_sha256", "source_sha256",
+                      "policy_sha256", "oracle_sha256", "configuration_sha256", "operation_key"})
 _FIELDS = _IDS | _OIDS | _DIGESTS | {"schema", "repository", "head_ref", "source_kind", "source_id",
                                      "behavior", "files", "provider", "model", "effects"}
 _PROTECTED = {"agents.md", "gemini.md", "claude.md", "codeowners"}
+EVENT_FIELDS = frozenset({"source_id", "source_sha256", "operation_key"})
 
 
 def _invalid(code="autofix_invalid_request"):
@@ -76,11 +77,21 @@ def require_fresh(request):
 
 def validate_request(request):
     """Validate immutable identity independently of time for read-only recovery."""
+    return _validate(request, template=False)
+
+
+def validate_host_case(case):
+    """An unsubmitted case has no event identity and cannot be a request."""
+    return _validate(case, template=True)
+
+
+def _validate(request, *, template):
     canonical_bytes(request)
-    if (type(request) is not dict or set(request) != _FIELDS or request["schema"] != REQUEST
+    omitted = EVENT_FIELDS if template else set()
+    if (type(request) is not dict or set(request) != _FIELDS - omitted or request["schema"] != REQUEST
             or request["effects"] != ["propose"] or not all(_positive(request[key]) for key in _IDS)
             or not all(_matches(request[key], "[a-f0-9]{40}") for key in _OIDS)
-            or not all(_matches(request[key], "[a-f0-9]{64}") for key in _DIGESTS)
+            or not all(_matches(request[key], "[a-f0-9]{64}") for key in _DIGESTS - omitted)
             or not _matches(request["repository"], "[a-zA-Z0-9][a-zA-Z0-9-]{0,38}/[a-zA-Z0-9_.-]{1,100}")
             or request["repository"].split("/")[1] in {".", ".."}):
         _invalid()
@@ -88,8 +99,10 @@ def validate_request(request):
     if (not _matches(ref, "[a-zA-Z0-9._/-]{1,255}") or ref.startswith("-") or ref.endswith(".")
             or ".." in ref or any(not p or p.startswith(".") or p.endswith(".lock") for p in ref.split("/"))):
         _invalid()
-    if not (request["source_kind"] == "cli" and request["source_id"] is None
-            or request["source_kind"] == "issue_comment" and _positive(request["source_id"])):
+    if request["source_kind"] not in ("cli", "issue_comment"):
+        _invalid()
+    if not template and not (request["source_kind"] == "cli" and request["source_id"] is None
+                             or request["source_kind"] == "issue_comment" and _positive(request["source_id"])):
         _invalid()
     if type(request["provider"]) is not str or request["provider"] not in PROVIDERS:
         _invalid("provider_keyed_run_unsupported")
@@ -101,7 +114,7 @@ def validate_request(request):
     if not _matches(request["model"], "[A-Za-z0-9][A-Za-z0-9_.:/@+-]{0,255}"):
         _invalid()
     _files(request["files"])
-    if request["operation_key"] != operation_key(request):
+    if not template and request["operation_key"] != operation_key(request):
         _invalid("autofix_request_mismatch")
     screen_sensitive(request)
     return request

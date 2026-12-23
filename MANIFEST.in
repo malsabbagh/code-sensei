@@ -39,9 +39,11 @@ include docs/adr/0026-configured-provider-owner.md
 include docs/adr/0027-execution-modes-and-session-sharing.md
 include docs/adr/0028-autofix-operation.md
 include docs/adr/0029-autofix-verification.md
+include docs/adr/0030-autofix-host.md
 include docs/antigravity-protocol.md
 include docs/architecture.md
 include docs/artifact-handoff.md
+include docs/autofix-host.md
 include docs/autofix-verification.md
 include docs/autofix.md
 include docs/build-receipts.md
@@ -99,6 +101,8 @@ include src/code_sensei/artifact_handoff.py
 include src/code_sensei/artifact_io.py
 include src/code_sensei/autofix.py
 include src/code_sensei/autofix_contract.py
+include src/code_sensei/autofix_host.py
+include src/code_sensei/autofix_host_control.py
 include src/code_sensei/autofix_oracle.py
 include src/code_sensei/autofix_source.py
 include src/code_sensei/autofix_tree.py
@@ -417,6 +421,7 @@ include tests/test_artifact_io.py
 include tests/test_artifact_store.py
 include tests/test_authority.py
 include tests/test_autofix.py
+include tests/test_autofix_host.py
 include tests/test_autofix_tree_bounds.py
 include tests/test_autofix_verify.py
 include tests/test_bindings.py
