@@ -189,6 +189,7 @@ class Controller:
         """Reobserve the immutable fence even when a local lock is already held."""
         lease = self.root / "lease"
         if (self.observe("registration") != self.registration or self.observe("revoked") is not None
+                or not hmac.compare_digest(_read(self.root, "controller.key", size=32), self.key)
                 or self.registration["directory_id"] != _directory(self.root)
                 or self.registration["state_id"] != _directory(self.store.root)
                 or self.registration["database_id"] != _identity(self.store.db_path.lstat())
@@ -219,10 +220,13 @@ class Controller:
             refuse("autofix_host_admission_invalid", uncertain=False)
         self.check_authorized(request)
 
-    def check_authorized(self, request):
-        if (self.observe("authorized") != {"request": request, "admission": self.admission(request)}
+    def _check_binding(self, request, binding):
+        if (binding != {"request": request, "admission": self.admission(request)}
                 or _read(self.root, "request.json") != canonical_bytes(request)):
             refuse("autofix_host_admission_mismatch")
+
+    def check_authorized(self, request):
+        self._check_binding(request, self.observe("authorized"))
 
     def authorize(self, request, service, output):
         self.check_service(service)
@@ -236,10 +240,19 @@ class Controller:
                     "configured-provider-operation:" + key, "autofix-subject:" + key,
                     "autofix-verification:" + key + ":baseline")):
                 refuse("autofix_host_existing_operation")
+            _directory(target.parent)
+            require_absent(target.parent, target.name)
             _write(self.root, "request.json", canonical_bytes(request))
+            # Check the staged request and both authorities before consuming the case.
+            self.current()
+            self.check_service(service)
+            self._check_binding(request, new)
             self.record("authorized", new)
         elif old != new:
             refuse("autofix_host_case_consumed")
+        # A lost output must leave a durable binding for exact-copy recovery.
+        self.current()
+        self.check_service(service)
         self.check_authorized(request)
         _write(target.parent, target.name, canonical_bytes(proof))
         return {"state": "authorized", "admission_sha256": request_digest(proof)}

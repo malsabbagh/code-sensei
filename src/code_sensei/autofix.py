@@ -46,7 +46,8 @@ def _available(store, config):
         _fail("store_missing")
     if sys.platform not in {"darwin", "linux"}:
         _fail("provider_platform_unsupported")
-    if store.setting("provider-config:" + config["digest"]) != config:
+    # Python equality conflates JSON booleans with integer limits.
+    if canonical_bytes(store.setting("provider-config:" + config["digest"])) != canonical_bytes(config):
         _fail("provider_configuration_changed")
     inner = config["adapter_configuration"]
     if not inner.get("effort"):

@@ -73,9 +73,13 @@ code-sensei --state-dir "$STATE" autofix-host authorize \
   --request "$REQUEST" --admission-output "$ADMISSION" --json
 ```
 
-The first authorization records the request, its operation key and the
-authenticated event binding. Repeating the exact request can produce a new
-private copy at an absent path. Another event cannot replace that request.
+Before committing the first authorization the controller reopens the staged
+request, lease and both keys. It records the authenticated binding in both
+stores before exporting a proof. A lost copy does not release the case.
+When both stores confirm the binding, repeat the exact request with the
+original expiry and an absent private output path. Another event or a
+changed expiry cannot replace that request. If the staged request lacks
+either witness, preserve it and investigate without retrying.
 Expired, unsigned, altered, fork or mismatched subjects stop before generation.
 
 ## Dispatch and recover
@@ -99,6 +103,17 @@ preview_step verify
 ```
 
 Use `--read-only` with baseline or verify to require a prior observation.
+Both prerequisites of verification are always read-only. Each job presents
+the original request and admission, including for `read`. That command
+returns only the signed observation. Exporting private patch bytes also
+requires the enrolled Review service and an explicit output path.
+
+The controller holds its exclusive lease through generation and records
+the proposal intent before starting the child. The child reserves the
+native operation and its direct subject in one SQLite transaction.
+If the child disappears at either boundary, a later delivery can only
+observe the original operation. Never clear the intent to retry.
+
 Each successful command returns the original versioned `data` and an
 authenticated `extensions["code-sensei:autofix-host-v1"]` reference.
 The envelope can describe a hold or failed verification. Check its status.
@@ -142,7 +157,9 @@ native cancellation procedure when authorized. Then revoke access.
 code-sensei --state-dir "$STATE" autofix-host revoke --controller "$CONTROLLER" --json
 ```
 
-Revocation and expiry stop new work and exports. Preserve both stores,
+Revocation and expiry stop new work and exports. Repeating a confirmed
+revocation on the original controller is safe. A missing registered
+controller leaves revocation unconfirmed. Preserve both stores,
 locks, original package, native captures, charge records and check receipts.
 A stale lease, one-sided restore, missing record, changed artifact or missing
 State is an incident. Stop the caller, restrict access and investigate the

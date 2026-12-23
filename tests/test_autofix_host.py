@@ -1,12 +1,10 @@
 """Two independent job clients, one installed controller and no live credentials."""
 from __future__ import annotations
 
-from contextlib import closing
 import hashlib
 import hmac
 import json
 import os
-from pathlib import Path
 import runpy
 import sqlite3
 import stat
@@ -15,8 +13,15 @@ import sys
 import tempfile
 import time
 import unittest
+from contextlib import closing
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
+from code_sensei import autofix_host
+from code_sensei import autofix_host_control as control
 from code_sensei.autofix_host import EXTENSION, verified_evidence
+from code_sensei.cli import parser
 from code_sensei.errors import CodeSenseiError
 from code_sensei.store import Store
 
@@ -42,10 +47,10 @@ class ControllerTests(unittest.TestCase):
                 "ACTIONS_ID_TOKEN_REQUEST_TOKEN": "synthetic-canary", "OPENAI_API_KEY": "synthetic-canary",
                 "ACTIONS_ID_TOKEN_REQUEST_URL": "synthetic-canary", "SYNTHETIC_CANARY": "synthetic-canary"}
 
-    def argv(self, action, *extra, state=None, request=None, admission=None):
+    def argv(self, action, *extra, state=None, request=None, admission=None, controller=None):
         paths = self.paths
         args = [CLI, "--state-dir", state or paths["state"], "autofix-host", action,
-                "--controller", paths["controller"], "--json"]
+                "--controller", controller or paths["controller"], "--json"]
         if action in {"baseline", "propose", "verify", "read"}:
             args.extend(["--request", request or paths["request"], "--admission", admission or paths["admission"]])
         return [*args, *extra]
@@ -53,7 +58,7 @@ class ControllerTests(unittest.TestCase):
     def call(self, action, *extra, job=None, error=None, **kwargs):
         job = job or self.second
         proc = subprocess.run(self.argv(action, *extra, **kwargs), cwd=job, env=self.env(job),
-                              capture_output=True, timeout=60)
+                              capture_output=True, timeout=60, check=False)
         self.assertFalse(proc.stderr, proc.stderr)
         self.assertNotIn(str(self.root).encode(), proc.stdout)
         self.assertNotIn(b"synthetic-canary", proc.stdout)
@@ -65,7 +70,7 @@ class ControllerTests(unittest.TestCase):
             self.assertFalse(envelope["ok"])
             self.assertEqual(envelope["errors"][0]["code"], error, envelope)
             self.assertFalse(envelope["errors"][0]["retryable"])
-            return
+            return envelope["errors"][0]
         self.assertEqual(proc.returncode, 0, envelope)
         self.assertTrue(envelope["ok"])
         data = envelope["data"]
@@ -123,7 +128,7 @@ else:
 raise SystemExit(cli.main())
 """.replace("AFTER", str(after_generation))
         proc = subprocess.run([sys.executable, "-I", "-B", "-c", script, *self.argv("propose")[1:]],
-                              cwd=self.first, env=self.env(self.first), capture_output=True, timeout=60)
+                              cwd=self.first, env=self.env(self.first), capture_output=True, timeout=60, check=False)
         self.assertEqual(proc.returncode, 130, (proc.stdout, proc.stderr))
         self.assertFalse(proc.stdout)
 
@@ -135,6 +140,10 @@ raise SystemExit(cli.main())
         self.assertEqual(self.count(), 1)
         original = self.call("read")
         self.assertEqual(original["state"], "proposal_ready")
+        another = self.root / "different-comment"
+        case = json.loads(self.paths["case"].read_bytes())
+        another.write_bytes(canonical(FIXTURE["event"](case, source_id=555)))
+        self.call("read", request=another, error="autofix_host_admission_invalid")
         self.assertEqual(self.call("propose"), original)
         self.assertEqual(self.call("baseline", "--read-only"), before)
         if sys.platform == "darwin":
@@ -191,6 +200,93 @@ raise SystemExit(cli.main())
         self.assertFalse(self.paths["controller"].exists())
         self.assertEqual(self.count(), 0)
 
+    def test_historical_profile_cannot_substitute_boolean_for_integer_limit(self):
+        self.register()
+        with closing(Store(self.paths["state"], _existing_only=True)) as store:
+            key = "provider-config:" + self.paths["document"]["configuration_sha256"]
+            config = store.setting(key)
+            config["limits"]["max_controller_submissions"] = True
+            store.set_setting(key, config)
+        direct = subprocess.run([CLI, "--state-dir", self.paths["state"], "autofix", "capabilities", "--json"],
+                                cwd=self.first, env=self.env(self.first), check=True, capture_output=True, timeout=20)
+        profile, = json.loads(direct.stdout)["data"]["profiles"]
+        self.assertFalse(profile["available"])
+        self.assertEqual(profile["reason"], "provider_configuration_changed")
+        self.call("capabilities", error="provider_configuration_changed")
+        self.authorize(error="provider_configuration_changed")
+        self.assertFalse((self.paths["controller"] / "request.json").exists())
+        self.assertEqual(self.count(), 0)
+
+    def changed_during_authorization(self, path, reason):
+        self.register()
+        p = self.paths
+        original = control._write
+
+        def change(root, name, raw):
+            original(root, name, raw)
+            if name == "request.json":
+                path.chmod(0o600)
+                path.write_bytes(b"{}" if path.name == name else b"x" * 32)
+                path.chmod(0o400)
+
+        with closing(Store(p["state"], _existing_only=True)) as store:
+            with (patch.object(control, "_write", change), self.assertRaises(CodeSenseiError) as failure,
+                  control.opened(store, p["controller"]) as host):
+                host.authorize(p["document"], p["service"], p["admission"])
+            self.assertEqual(failure.exception.code, reason)
+            self.assertIsNone(store.setting("autofix-host:authorized"))
+        self.assertFalse((p["controller"] / "authorized.json").exists())
+        self.assertFalse(p["admission"].exists())
+        self.assertEqual(self.count(), 0)
+
+    def test_staged_request_must_match_before_authorization(self):
+        self.changed_during_authorization(self.paths["controller"] / "request.json", "autofix_host_admission_mismatch")
+
+    def test_controller_key_must_still_match_before_authorization(self):
+        self.changed_during_authorization(self.paths["controller"] / "controller.key", "autofix_host_lease_changed")
+
+    def test_review_key_must_still_match_before_authorization(self):
+        self.changed_during_authorization(self.paths["service"] / "admission.key", "autofix_host_service_mismatch")
+
+    def test_truncated_service_key_cannot_stage_a_request(self):
+        self.register()
+        key = self.paths["service"] / "admission.key"
+        key.chmod(0o600)
+        key.write_bytes(b"x" * 31)
+        key.chmod(0o400)
+        self.authorize(error="autofix_host_service_mismatch")
+        self.assertFalse((self.paths["controller"] / "request.json").exists())
+
+    def test_lost_admission_output_preserves_exact_original_binding(self):
+        self.register()
+        p = self.paths
+        occupied = self.root / "existing-output"
+        occupied.write_bytes(b"occupied")
+        self.authorize(output=occupied, error="artifact_file_invalid")
+        self.assertEqual(occupied.read_bytes(), b"occupied")
+        self.assertFalse((p["controller"] / "request.json").exists())
+        original = control._write
+
+        def lose(root, name, raw):
+            if root / name == p["admission"]:
+                raise OSError("interrupted proof copy")
+            original(root, name, raw)
+
+        with (closing(Store(p["state"], _existing_only=True)) as store, patch.object(control, "_write", lose),
+              self.assertRaises(OSError), control.opened(store, p["controller"]) as host):
+            host.authorize(p["document"], p["service"], p["admission"])
+        retained = p["controller"] / "authorized.json"
+        first = retained.read_bytes()
+        self.assertFalse(p["admission"].exists())
+        shorter = self.root / "shorter"
+        shorter.write_bytes(canonical(p["document"] | {"expires_at": p["document"]["expires_at"] - 1}))
+        self.authorize(request=shorter, error="autofix_host_case_consumed")
+        self.assertFalse(p["admission"].exists())
+        self.authorize()
+        self.assertEqual(retained.read_bytes(), first)
+        self.assertEqual(self.call("baseline")["status"], "reproduced")
+        self.assertEqual(self.count(), 0)
+
     def test_new_comment_requires_matching_authority_and_cannot_replace_one_case(self):
         self.register()
         case = json.loads(self.paths["case"].read_bytes())
@@ -204,6 +300,9 @@ raise SystemExit(cli.main())
         self.authorize()
         another.write_bytes(canonical(FIXTURE["event"](case, source_id=555)))
         self.authorize(request=another, output=self.root / "other-proof", error="autofix_host_case_consumed")
+        for action in ("baseline", "verify"):
+            self.call(action, request=another, error="autofix_host_admission_invalid")
+        self.call("verify", "--read-only", error="autofix_host_intent_missing")
         unsigned = self.root / "unsigned"
         unsigned.write_bytes(b"{}")
         unsigned.chmod(0o400)
@@ -224,6 +323,39 @@ raise SystemExit(cli.main())
             observed = self.call(action)
             self.assertEqual((observed["state"], observed["reason"]), ("held", "provider_operation_unobserved"))
         self.assertEqual(self.count(), 0)
+
+    def test_native_child_loss_after_submission_never_reopens_the_claim(self):
+        self.before()
+        # Only the disposable child stops. The inert provider has completed,
+        # but no terminal proposal event has been committed.
+        program = """
+import os
+from code_sensei import cli, local_provider_runtime as owner
+original = owner._event
+def stop(store, record, root, state, **fields):
+    if state == 'proposal_ready':
+        os._exit(73)
+    return original(store, record, root, state, **fields)
+owner._event = stop
+raise SystemExit(cli.main())
+"""
+
+        def interrupted(command, **options):
+            self.assertEqual(command[1:5], ["-I", "-B", "-m", "code_sensei"])
+            self.assertIs(options.pop("check"), False)
+            child = subprocess.run([*command[:3], "-c", program, *command[5:]], check=False, **options)
+            self.assertEqual(child.returncode, 73)
+            return child
+
+        child = SimpleNamespace(run=interrupted, DEVNULL=subprocess.DEVNULL, TimeoutExpired=subprocess.TimeoutExpired)
+        args = parser().parse_args(list(map(str, self.argv("propose")[1:])))
+        with patch.object(autofix_host, "subprocess", child):
+            observed, _ = autofix_host.command(args)
+        self.assertEqual(observed["state"], "held")
+        self.assertEqual(self.count(), 1)
+        for action in ("read", "propose"):
+            self.assertEqual(self.call(action), observed)
+        self.assertEqual(self.count(), 1)
 
     def test_empty_or_partially_restored_state_and_tampered_patch_do_not_redispatch(self):
         self.before()
@@ -254,9 +386,21 @@ raise SystemExit(cli.main())
         lock.chmod(0o400)
         self.call("propose", error="autofix_host_lease_changed")
         self.assertEqual(self.call("revoke")["state"], "revoked")
+        self.assertEqual(self.call("revoke")["state"], "revoked")
         self.call("propose", error="autofix_host_revoked")
         self.assertTrue((self.paths["controller"] / "baseline-receipt.json").exists())
         self.assertEqual(self.count(), 0)
+
+    def test_missing_registered_controller_cannot_confirm_revocation(self):
+        self.register()
+        error = self.call("revoke", controller="relative", error="autofix_host_path_invalid")
+        self.assertEqual(error["effect_outcome"], "not_sent")
+        self.paths["controller"].rename(self.root / "unavailable")
+        error = self.call("revoke", error="autofix_host_original_unavailable")
+        self.assertEqual(error["effect_outcome"], "uncertain")
+        self.assertFalse(self.paths["controller"].exists())
+        with closing(Store(self.paths["state"], _lookup_only=True)) as store:
+            self.assertIsNone(store.setting("autofix-host:revoked"))
 
     def test_overlapping_job_and_native_cancel_cannot_retry(self):
         self.before()
