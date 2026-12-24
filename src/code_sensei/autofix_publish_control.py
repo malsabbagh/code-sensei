@@ -7,7 +7,8 @@ import time
 
 from .artifact_io import read_regular, stage_regular
 from .autofix_publish_contract import (
-    GRANT_DOMAIN, Keys, authenticated, exact, identity, positive, postimages, require, sha,
+    DELEGATED, DELEGATION_DOMAIN, GRANT_DOMAIN, POLICY_DOMAIN, Keys, authenticated, exact, identity,
+    positive, postimages, require, seal, sha,
 )
 from .autofix_publish_git import BareGitBranch
 from .autofix_publish_github import GitHubAPI, GitHubBranch
@@ -58,8 +59,10 @@ def _grant(document, selected, profile, key, now):
             and row["schema"] == "sensei.autofix-publish-grant/1"
             and row["authorization_sha256"] == selected.authorization_sha256
             and row["profile_sha256"] == digest(profile)
-            and all(positive(row[k]) for k in ("previewed_at", "checked_at", "expires_at"))
-            and row["previewed_at"] <= auth["confirmed_at"] <= row["checked_at"] <= now
+            and all(positive(row[k]) for k in ("checked_at", "expires_at"))
+            and (row["previewed_at"] is None if auth["schema"] == DELEGATED else
+                 positive(row["previewed_at"]) and row["previewed_at"] <= auth["confirmed_at"])
+            and auth["confirmed_at"] <= row["checked_at"] <= now
             and now < row["expires_at"] <= auth["expires_at"]
             and now - row["checked_at"] <= profile["max_preflight_age_seconds"]
             and all(row[k] is True for k in ("review_active", "source_unchanged", "permission_current",
@@ -70,6 +73,30 @@ def _grant(document, selected, profile, key, now):
             and exact(row["head_repository_id"], auth["repository_id"]) and row["head_sha"] == auth["expected_head_sha"]
             and row["base_sha"] == selected.request["base_sha"], "autofix_grant_revoked")
     return row
+
+
+def _delegation(document, selected, profile, key, grant_key):
+    """Independently reconstruct the sealed initial instruction under the installed owner policy."""
+    policy = authenticated(document, grant_key, POLICY_DOMAIN)
+    auth = selected.auth
+    require(set(policy) == {"schema", "enabled", "profile_sha256", "actor_id", "qualification_sha256",
+                            "owner_opt_in_sha256", "accepted_design_sha256", "executable_sha256", "expires_at"}
+            and policy["schema"] == "sensei.autofix-delegation-policy/1" and policy["enabled"] is True
+            and policy["profile_sha256"] == digest(profile) and exact(policy["actor_id"], auth["actor_id"])
+            and policy["qualification_sha256"] == auth["qualification_sha256"]
+            and positive(policy["expires_at"]) and auth["expires_at"] <= policy["expires_at"]
+            and identity(policy["executable_sha256"]), "autofix_hosted_mode_unqualified")
+    pins = {k: policy[k] for k in ("owner_opt_in_sha256", "accepted_design_sha256", "qualification_sha256")}
+    require(all(identity(pin) and pin != "0" * 64 for pin in pins.values())
+            and len(set(pins.values())) == len(pins), "autofix_hosted_mode_unqualified")
+    original = {k: profile[k] for k in ("review_build_sha256", "code_build_sha256", "qualification", "route",
+                                         "publisher_id", "committer_id", "signature_required", "dco_required")}
+    original.update(pins, schema="sensei.autofix-delegation/1", request=selected.request,
+                    confirmed_at=auth["confirmed_at"], expires_at=auth["expires_at"],
+                    executable_sha256=policy["executable_sha256"], effects=["propose", "publish"],
+                    coauthor_id=None if profile["coauthor"] is None else profile["coauthor"]["id"])
+    require(digest(seal(original, key, DELEGATION_DOMAIN)) == auth["delegation_sha256"],
+            "autofix_hosted_mode_unqualified")
 
 
 def _trailer(row, name):
@@ -126,6 +153,11 @@ class Controller:
     def read(self, name):
         return loads(read_regular(self.root, name, private=True, max_bytes=MAX_DOCUMENT_BYTES))
 
+    def delegation_key(self):
+        key = read_regular(self.root, "delegation.key", private=True, max_bytes=64)
+        self.keys.require_delegation_key(key)
+        return key
+
     def profile(self, selected):
         self._require_dedicated_state()
         profile = self.read("profile.json")
@@ -136,6 +168,8 @@ class Controller:
         profile = self.profile(selected)
         now = int(time.time())
         require(selected.auth["confirmed_at"] <= now < selected.auth["expires_at"], "autofix_confirmation_expired")
+        if selected.auth["schema"] == DELEGATED:
+            _delegation(self.read("delegation.json"), selected, profile, self.delegation_key(), self.keys.grant)
         grant = _grant(self.read(selected.authorization_sha256 + ".grant"), selected, profile, self.keys.grant, now)
         files = postimages(self.read(selected.auth["proposal_digest"] + ".postimages"), selected, self.keys.evidence,
                            "local" if profile["route"] == "local" else profile["qualification"])

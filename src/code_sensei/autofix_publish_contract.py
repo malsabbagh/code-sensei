@@ -12,6 +12,10 @@ from .local_provider_tasks import MAX_FILE_BYTES, MAX_SNAPSHOT_BYTES
 from .validation import canonical_bytes, digest, screen_sensitive
 
 AUTH = "sensei.autofix-publish/1"
+DELEGATED = "sensei.autofix-publish-delegated/1"
+DELEGATED_DOMAIN = b"reviewsensei:autofix-publish-delegated:v1\x00"
+DELEGATION_DOMAIN = b"reviewsensei:autofix-delegation:v1\x00"
+POLICY_DOMAIN = b"codesensei:autofix-delegation-policy:v1\x00"
 RECEIPT = "sensei.autofix-publication/1"
 PROPOSAL_DOMAIN = b"reviewsensei:autofix-proposal:v1\x00"
 AUTH_DOMAIN = b"reviewsensei:autofix-publish:v1\x00"
@@ -74,8 +78,15 @@ class Keys:
     grant: bytes
     receipt: bytes
 
+    def _role_keys(self):
+        return self.proposal, self.authorization, self.evidence, self.grant, self.receipt
+
+    def require_delegation_key(self, key):
+        require(type(key) is bytes and 32 <= len(key) <= 64 and key not in self._role_keys(),
+                "autofix_hosted_mode_unqualified")
+
     def __post_init__(self):
-        values = tuple(vars(self).values())
+        values = self._role_keys()
         require(all(type(key) is bytes and 32 <= len(key) <= 64 for key in values)
                 and len(set(values)) == len(values), "autofix_publisher_key_unavailable")
 
@@ -104,18 +115,38 @@ def publication_key(proposal_digest):
     return digest({"schema": AUTH, "proposal_digest": proposal_digest})
 
 
-def subject(authorization, proposal, keys):
-    auth = authenticated(authorization, keys.authorization, AUTH_DOMAIN)
+def delegated(authorization):
+    # Untrusted selector only. Each mode requires its own exact schema, role key and domain.
+    return (type(authorization) is dict and type(authorization.get("body")) is dict
+            and authorization["body"].get("schema") == DELEGATED)
+
+
+def subject(authorization, proposal, keys, *, delegation_key=None):
+    if delegated(authorization):
+        keys.require_delegation_key(delegation_key)
+        auth = authenticated(authorization, delegation_key, DELEGATED_DOMAIN)
+        require(auth.get("schema") == DELEGATED)
+        require(set(auth) == _AUTH_KEYS | {"delegation_sha256", "qualification_sha256"}
+                and identity(auth["delegation_sha256"]) and identity(auth["qualification_sha256"])
+                and auth["route"] == "hosted" and auth["source_kind"] == "delegated_issue_comment"
+                and positive(auth["source_id"]))
+    else:
+        auth = authenticated(authorization, keys.authorization, AUTH_DOMAIN)
+        require(set(auth) == _AUTH_KEYS and auth["schema"] == AUTH)
+        require(auth["source_kind"] == "cli" and auth["source_id"] is None
+                or auth["source_kind"] == "issue_comment" and positive(auth["source_id"]))
     body = authenticated(proposal, keys.proposal, PROPOSAL_DOMAIN, label="proposal_digest")
-    require(set(auth) == _AUTH_KEYS and auth["schema"] == AUTH and auth["push"] is True
+    require(auth["push"] is True
             and auth["route"] in ("local", "hosted") and positive(auth["actor_id"])
             and positive(auth["confirmed_at"]) and positive(auth["expires_at"])
-            and auth["confirmed_at"] < auth["expires_at"] and identity(auth["source_sha256"])
-            and (auth["source_kind"] == "cli" and auth["source_id"] is None
-                 or auth["source_kind"] == "issue_comment" and positive(auth["source_id"])))
+            and auth["confirmed_at"] < auth["expires_at"] and identity(auth["source_sha256"]))
     require(set(body) == {"schema", "request", "result", "verification", "code_build_sha256", "review_build_sha256"}
             and body["schema"] == "sensei.autofix-proposal/1")
     request = validate_request(body["request"])
+    if auth["schema"] == DELEGATED:
+        require(request["source_kind"] == "issue_comment" and all(
+            exact(request[k], auth[k]) for k in ("actor_id", "source_id", "source_sha256")),
+            "autofix_authorization_mismatch")
     result, proof = body["result"], body["verification"]
     builds = {key: body[key] for key in ("code_build_sha256", "review_build_sha256")}
     require(all(identity(value) for value in builds.values()))
