@@ -100,6 +100,15 @@ class Subject:
     verification: dict = field(repr=False)
     builds: dict
 
+    def invalid_confirmation(self):
+        # Explicit apply requires an independent event. Recovery of an already
+        # claimed operation is still permitted using its original evidence.
+        if self.auth["schema"] != AUTH:
+            return False
+        return (self.auth["source_sha256"] == self.request["source_sha256"]
+                or self.auth["source_kind"] == "issue_comment"
+                and (self.auth["route"] != "hosted" or self.auth["source_id"] == self.request["source_id"]))
+
 
 def publication_key(proposal_digest):
     """All confirmation events for this one reviewed proposal share one writer."""

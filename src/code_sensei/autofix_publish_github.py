@@ -92,6 +92,7 @@ class GitHubBranch:
                 or membership == "organization_member" and repo["owner"]["type"] == "Organization",
                 "autofix_credential_unqualified")
         require(pr["state"] == "open" and pr["merged"] is False
+                and pr["base"]["ref"] == grant["base_ref"] and repo["default_branch"] == grant["default_ref"]
                 and pr["base"]["sha"] == selected.request["base_sha"]
                 and pr["head"]["sha"] == auth["expected_head_sha"]
                 and auth["head_ref"] not in (repo["default_branch"], pr["base"]["ref"]),
@@ -134,9 +135,9 @@ class GitHubBranch:
         nodes = repo["object"]["history"]["nodes"]
         require(nodes and nodes[0]["oid"] == start, "autofix_history_unavailable")
         result = []
+        # The reconciler selects the acknowledged OID or a unique operation
+        # trailer. Preserve the observed rows even if the message changed.
         for row in nodes:
-            if auth["operation_key"] not in row["message"] and row["oid"] != start:
-                continue
             signature = row["signature"]
             signed = signature and signature["isValid"] is True and signature["wasSignedByGitHub"] is True
             author = (row["author"] or {}).get("user") or {}

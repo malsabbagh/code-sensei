@@ -138,11 +138,17 @@ class Controller:
     def __init__(self, store):
         self.store = store
         self.root = store.root / "autofix-publisher"
-        require(self.root.is_dir() and not self.root.is_symlink()
-                and not self.store.db.execute("SELECT 1 FROM settings WHERE name LIKE 'provider:%' LIMIT 1").fetchone(),
-                "autofix_publisher_disabled")
+        self._require_dedicated_state()
         self.keys = Keys(*(read_regular(self.root, name + ".key", private=True, max_bytes=64)
                            for name in ("proposal", "authorization", "evidence", "grant", "receipt")))
+
+    def _require_dedicated_state(self):
+        # Both current provider settings and retained configuration, runs
+        # and control records belong to the implementation owner.
+        require(self.root.is_dir() and not self.root.is_symlink()
+                and not self.store.db.execute(
+                    "SELECT 1 FROM settings WHERE name LIKE 'provider:%' OR name LIKE 'provider-%' LIMIT 1"
+                ).fetchone(), "autofix_publisher_disabled")
 
     def read(self, name):
         return loads(read_regular(self.root, name, private=True, max_bytes=MAX_DOCUMENT_BYTES))
@@ -153,6 +159,7 @@ class Controller:
         return key
 
     def profile(self, selected):
+        self._require_dedicated_state()
         profile = self.read("profile.json")
         _profile(profile, selected, self.store.store_uuid, int(time.time()))
         return profile
@@ -176,6 +183,7 @@ class Controller:
         return profile, grant, intent, files
 
     def branch(self, selected, profile):
+        self._require_dedicated_state()
         if profile["route"] == "local":
             config = profile["receiver"]
             root = Path(config["path"])

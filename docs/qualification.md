@@ -90,17 +90,47 @@ launcher must pass both checks. Real provider settlement remains unqualified.
 
 Each wheel or rebuilt-sdist journey uses one frozen artifact, harness and lock
 snapshot in one fresh environment. A separate inventory child discovers the
-copied installed tests. Schedule version 2 visits whole modules by descending
-discovered test count, breaking ties lexically, and assigns each to the batch
-with fewer tests (batch 0 wins equal loads). Each batch then executes modules
-and their tests in lexical order. The rule is
-`whole-modules-count-desc-greedy-two-v2`; its digest includes the version, rule,
-complete inventory digest and exact ordered batches. It keeps every module
-intact and never uses prior outcomes, skip predictions or timings to select
-cases. Old alternating schedules cannot supply the new campaign's evidence.
-Count balancing does not guarantee a wall-time bound; every deadline still
-applies and a timeout remains a failure. One sample journey and both batches must
-succeed. Their disjoint executed-ID union must equal the discovered inventory,
+copied installed tests. The scheduler visits whole modules by descending
+test count, breaking ties lexically. Each module goes to the batch with the
+fewest tests, choosing the lowest index on ties. Each batch runs its modules
+and tests in lexical order. The digest covers the version, rule, complete
+inventory digest and exact ordered batches. Prior outcomes, skip predictions
+and timings have no effect on assignment.
+
+Default format 2 uses `whole-modules-count-desc-greedy-two-v2` and runs two
+batches in sequence. Explicit format 3 retains four batches in two pairs
+under `whole-modules-count-desc-greedy-four-v3`. Hosted CI selects
+`--format-version 4` and `whole-modules-count-desc-greedy-eight-v4`.
+Eight smaller batches reduce the chance that several slow modules share
+one phase. A module still runs in a single child.
+
+In both paired formats the inventory and sample finish first. The parent
+runs consecutive pairs in schedule order, starting with batches 0 and 1.
+It starts the next pair only when both children succeed and the input and
+package observations still match. Format 4 starts four pairs, with at most
+two concurrent children and the same shared artifact deadline. The extra
+child startups and repeated checks count against that deadline. Each child
+has separate inputs, streams, progress and receipts. Core-only runs only
+the sample.
+
+The installed command, shard seal and aggregate gate must select the same
+qualification format. Formats 3 and 4 use shard and aggregate envelope
+version 2 with the exact `qualification_format_version`. An older receipt,
+a missing last phase or a mixed pair of lanes cannot qualify a new run.
+
+On failure the parent stops further launches, signals the peer supervisor to
+stop its direct child and joins both supervisors before exporting evidence.
+The original failure stays primary. A stopped peer reports `peer_failed`.
+The parent writes a receipt even if it refused to start a child. In that
+case the exit code is absent and the parent cannot claim a reap.
+`receipt_persisted` records whether the parent saved its file. If the peer
+receipt could not be saved, the failure report retains that observation
+under `unpersisted_peer`. A failing peer input check outside the child
+supervisor appears in `secondary_errors` with its stage and optional error
+number. Preserve the failed run for reconciliation.
+
+The sample and every scheduled batch must succeed. The disjoint union of
+executed test IDs must equal the discovered inventory,
 including shared subclasses, with exactly the platform-specific skip cases and
 reasons. Missing, duplicate or unexpected tests, skips, or terminal receipts fail.
 Ordinary full discovery remains unpartitioned in its original order.
@@ -123,8 +153,8 @@ separate closed error codes; unavailable hashes and unconfirmed reaping stay
 explicit. A receipt-write failure cannot claim durable persistence. The new
 export destination is reserved before setup begins.
 
-Inventory has a 60-second ceiling; the sample and each of the two predetermined
-behavior batches have a 600-second ceiling. The whole artifact qualification has
+Inventory has a 60-second ceiling. The sample and each behavior batch have
+a 600-second ceiling. All phases share the same artifact deadline. The whole run has
 a 1,500-second budget across setup and phases, with at most nine seconds of owned
 child finalization outside an execution deadline. Finalization permits only
 termination, reaping and evidence retention. These are finite harness bounds;

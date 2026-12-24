@@ -13,6 +13,12 @@ that account. Here separate local client processes stand in for two job
 deliveries at this boundary. They exercise recovery without provisioning
 infrastructure, establishing GitHub identity or using live credentials.
 
+Source and oracle checks run before reserving State. Registration then
+takes an immediate SQLite write transaction and checks the dedicated
+State and enrolled runtime again before it creates either directory.
+If another client already registered or wrote unrelated settings, the
+later client leaves the original State and controller intact.
+
 | Evidence | Supported fixture |
 | --- | --- |
 | Controller | Single operator on Darwin or Linux, private local storage, fresh lease per registration |
@@ -22,7 +28,19 @@ infrastructure, establishing GitHub identity or using live credentials.
 | Verification | Frozen JSON scalar check plus a regression check, disposable Git tree, no PR or model-selected executable |
 | Publication | Unavailable. A passing check conveys no acceptance, approval, signature, DCO or publishing authority |
 
+Use an installed virtual environment with its own Python and sibling
+`code-sensei` launcher. The qualification tests use that exact pair and
+never search the caller's PATH for a different installed CLI.
+
 The process environment contains the system executable path and C locale.
+At enrollment and immediately before generation the controller starts the
+same isolated Python interpreter with those settings. The probe resolves one
+package directory without importing CodeSensei. It compares the paths and
+SHA-256 hashes of `__init__.py`, `__main__.py`, `cli.py` and `autofix_host.py`
+with the files the controller verified against the installed wheel. Missing
+files, a different installation or a changed entry point stop the operation.
+The trusted operator must keep the interpreter and installation stable from
+the check through execution. No activation variables are forwarded.
 The test plants unusable canaries for provider, GitHub, OIDC, home and cache
 variables and requires the inert process to observe none. This demonstrates
 the environment boundary of the fixture. No OS containment or egress guarantee
@@ -36,7 +54,10 @@ Start with a fresh private temporary directory and the installed CLI.
 The [fixture helper](../tests/fixtures/autofix/host_fixture.py) exposes
 `prepare(root, cli)`. It builds a synthetic Git repository, configures the
 inert executable in dedicated State, and returns paths for the following
-commands. The [installed tests](../tests/test_autofix_host.py) show the
+commands. The fixture declares mode `100644` for `rules.json`. A file created
+as `0600` under a restrictive creation mask fails the exact mode check before
+generation. Keep the private directory and State permissions intact.
+The [installed tests](../tests/test_autofix_host.py) show the
 full invocation and verification. Run them from the matching source checkout
 using the interpreter of the installed wheel.
 
@@ -73,9 +94,15 @@ code-sensei --state-dir "$STATE" autofix-host authorize \
   --request "$REQUEST" --admission-output "$ADMISSION" --json
 ```
 
-The first authorization records the request, its operation key and the
-authenticated event binding. Repeating the exact request can produce a new
-private copy at an absent path. Another event cannot replace that request.
+The controller acquires the State write transaction before staging the first
+request. It checks the expiry, lease, keys and competing reservations after
+the wait. It reopens the staged request and checks both authorities before
+committing the binding. Only a matching pair of committed witnesses can
+authorize proof export. A lost copy does not release the case.
+When both stores confirm the binding, repeat the exact request with the
+original expiry and an absent private output path. Another event or a
+changed expiry cannot replace that request. If the staged request lacks
+either witness, preserve it and investigate without retrying.
 Expired, unsigned, altered, fork or mismatched subjects stop before generation.
 
 ## Dispatch and recover
@@ -99,6 +126,28 @@ preview_step verify
 ```
 
 Use `--read-only` with baseline or verify to require a prior observation.
+Both prerequisites of verification are always read-only. After resolving
+each intent, the controller checks the lease and the original request
+binding again before observing the native operation. It repeats these
+checks after waiting to record a receipt and before returning evidence,
+including historical reads. Each job presents
+the original request and admission, including for `read`. That command
+returns only the signed observation. Exporting private patch bytes also
+requires the enrolled Review service and an explicit output path.
+
+The controller holds its exclusive lease through generation and records
+the proposal intent before starting the child. A concurrent read
+returns `autofix_host_busy` while the controller owns that lease.
+Immediately before launch the controller checks the enrolled runtime
+again. A mismatch leaves the intent in place and starts no child.
+The child reserves the native operation and its direct subject in one
+SQLite transaction. This fixture admits only `configured-provider-profile/1`.
+Its controller timeout adds 120 seconds for startup and cleanup to the
+profile's attempt limit. A later profile needs separate timing qualification.
+A nonzero exit or a timeout alone cannot release an intent.
+If the child disappears at either boundary, a later delivery can only
+observe the original operation. Never clear the intent to retry.
+
 Each successful command returns the original versioned `data` and an
 authenticated `extensions["code-sensei:autofix-host-v1"]` reference.
 The envelope can describe a hold or failed verification. Check its status.
@@ -142,7 +191,9 @@ native cancellation procedure when authorized. Then revoke access.
 code-sensei --state-dir "$STATE" autofix-host revoke --controller "$CONTROLLER" --json
 ```
 
-Revocation and expiry stop new work and exports. Preserve both stores,
+Revocation and expiry stop new work and exports. Repeating a confirmed
+revocation on the original controller is safe. A missing registered
+controller leaves revocation unconfirmed. Preserve both stores,
 locks, original package, native captures, charge records and check receipts.
 A stale lease, one-sided restore, missing record, changed artifact or missing
 State is an incident. Stop the caller, restrict access and investigate the

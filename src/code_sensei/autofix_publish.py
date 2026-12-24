@@ -126,11 +126,18 @@ def _reconcile(selected, owner, journal):
     if not identity(start, 40):
         return _result(auth, "held", "autofix_write_unresolved", head=current)
     rows = branch.lookup(intent, start)
-    matches = [row for row in rows if (row["commit_sha"] == start if ack else
-               auth["operation_key"] in row["message"])]
+    if ack:
+        matches = [row for row in rows if row["commit_sha"] == start]
+    else:
+        marker = "CodeSensei-Operation: " + auth["operation_key"]
+        matches = [row for row in rows if marker in row["message"].split("\n")]
     if len(matches) != 1:
         return _result(auth, "held", "autofix_write_unresolved", head=current)
     observed = matches[0]
+    # A copied trailer in unrelated history is not evidence about our write.
+    # Only the acknowledged OID can make a wrong parent a known discrepancy.
+    if not ack and observed["parents"] != [intent["auth"]["expected_head_sha"]]:
+        return _result(auth, "held", "autofix_write_unresolved", head=current)
     if not _matches(intent, observed):
         journal.insert("discrepancy", {"commit_sha": observed["commit_sha"], "observed_head_sha": current,
                                        "observation_sha256": digest(observed)})
@@ -159,6 +166,8 @@ def publish(owner, *, authorization, proposal, apply=False, push=False):
             return _reconcile(selected, owner, journal)
         if not apply:
             return _result(auth, "held", "autofix_publication_unobserved")
+        if selected.invalid_confirmation():
+            return _result(auth, "refused", "autofix_grant_revoked")
         if not journal.insert("claim", {"authorization_sha256": selected.authorization_sha256}):
             return _reconcile(selected, owner, journal)
         require(all(journal.get(key) is None for key in ("intent", "send", "ack", "receipt", "refusal", "discrepancy")),

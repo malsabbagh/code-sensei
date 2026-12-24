@@ -276,6 +276,21 @@ class Store:
         row = self.db.execute("SELECT document FROM settings WHERE name=?", (name,)).fetchone()
         return loads(row[0]) if row else default
 
+    def has_unexpected_settings(self, allowed: set[str], *, prefix: str | None = None) -> bool:
+        """Check names in the caller's current snapshot without loading unrelated documents.
+
+        Namespace selection ignores ASCII case. Allowed names must match exactly.
+        """
+        if prefix is None:
+            rows = self.db.execute("SELECT name FROM settings")
+        else:
+            rows = self.db.execute(
+                "SELECT name FROM settings WHERE substr(name, 1, length(?)) = ? COLLATE NOCASE",
+                (prefix, prefix),
+            )
+        with contextlib.closing(rows):
+            return any(row[0] not in allowed for row in rows)
+
     def set_setting(self, name: str, document: dict):
         with self.transaction() as db:
             db.execute("INSERT INTO settings VALUES (?,?) ON CONFLICT(name) DO UPDATE SET document=excluded.document", (name, encode(document)))

@@ -682,6 +682,7 @@
     "tests/test_autofix.py",
     "tests/test_autofix_host.py",
     "tests/test_autofix_publish.py",
+    "tests/test_autofix_tree_bounds.py",
     "tests/test_autofix_verify.py",
     "tests/test_bindings.py",
     "tests/test_build_receipt.py",

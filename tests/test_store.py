@@ -34,6 +34,23 @@ class StoreFixture(unittest.TestCase):
 
 
 class StoreTests(StoreFixture):
+    def test_setting_scope_uses_names_and_current_transaction_only(self):
+        allowed = {"provider:codex"}
+        self.store.set_setting("provider:codex", {"revision": 1})
+        self.store.set_setting("provider-config:one", {"revision": 1})
+        with Store(self.state, _lookup_only=True) as reader:
+            self.assertFalse(reader.has_unexpected_settings(allowed, prefix="provider:"))
+            self.assertTrue(reader.has_unexpected_settings(allowed))
+            self.assertFalse(reader.has_unexpected_settings(allowed | {"provider-config:one"}))
+            with self.store.transaction() as db:
+                # Classify the name without opening an unrelated settings document.
+                db.execute("INSERT INTO settings VALUES (?,?)", ("PROVIDER:other", "not a document"))
+                self.assertTrue(self.store.has_unexpected_settings(allowed, prefix="provider:"))
+                self.assertFalse(reader.has_unexpected_settings(allowed, prefix="provider:"))
+            self.assertTrue(reader.has_unexpected_settings(allowed, prefix="provider:"))
+            self.assertFalse(reader.has_unexpected_settings(set(), prefix="provider%"))
+            self.assertFalse(reader.db.in_transaction)
+
     def test_lookup_sees_committed_wal_without_acquiring_write_access(self):
         self.store.db.execute("PRAGMA wal_autocheckpoint=0")
         self.store.db.execute("PRAGMA wal_checkpoint(TRUNCATE)")

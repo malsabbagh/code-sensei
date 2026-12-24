@@ -140,4 +140,5 @@ class BareGitBranch:
     def confirmed_update(self, intent, oid):
         auth = intent["auth"]
         log = self._git("reflog", "show", "--format=%H%x00%gs", "-n", "64", "refs/heads/" + auth["head_ref"])
-        return oid + "\0CodeSensei " + auth["operation_key"] in log.splitlines()
+        subject = "CodeSensei " + auth["operation_key"]
+        return any(line.partition("\0") == (oid, "\0", subject) for line in log.split("\n"))

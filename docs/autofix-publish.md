@@ -57,6 +57,23 @@ result means a remote observation failed the commit checks. Preserve these
 records, stop further writes and have the authorized owner reconcile the
 branch. Do not force, amend, reset State or infer that a timeout failed.
 
+The publisher checks for current provider profiles and retained provider
+records when it opens State, reloads the profile or opens the receiver.
+A detected change stops a pending send. Keep the State directory private
+to the publisher and preserve any outstanding operation for reconciliation.
+
+GitHub acknowledgements bind the returned commit ID to the operation's
+client mutation ID. When an acknowledgement is lost, recovery requires
+a unique, exact operation trailer in reachable history and a complete
+commit match. A copied trailer without the sole expected parent leaves the
+operation held. If the receiver acknowledged that specific commit ID,
+a wrong parent is a recorded discrepancy. The local receiver also needs
+the commit ID and the full operation key in the corresponding reflog
+subject. Never shorten the key or retry a write after a missing response.
+Changing the enrolled signer changes the publisher profile and blocks
+unsettled recovery. A signature on an unrelated commit does not qualify
+the operation. Preserve the original profile and evidence for readback.
+
 ## Private contract
 
 Use compact, key-sorted UTF-8 JSON without ASCII escapes. Reject duplicate
@@ -75,8 +92,9 @@ The closed confirmation body carries `schema` equal to
 `pull_request`, `head_ref`, `expected_head_sha`, `tree_sha`, sorted
 `changed_paths`, `policy_sha256`, `actor_id`, `source_kind`, `source_id`,
 `source_sha256`, `confirmed_at`, `expires_at`, `route` and `push` equal to
-true. Use Unix seconds. CLI source IDs are null. Issue comment IDs must be
-positive. Derive the publication key from the canonical object containing
+true. Use Unix seconds. Explicit confirmation requires a new event digest.
+CLI source IDs are null. Issue comments require the hosted route and a
+positive ID distinct from the preview comment. Derive the publication key from the canonical object containing
 only `schema` and `proposal_digest`. Another human, comment or invocation
 cannot create a second operation for that proposal.
 
@@ -84,7 +102,9 @@ The private controller checks its State UUID and the approved build,
 repository, role, policy and credential bindings. A separately authenticated
 grant binds the exact confirmation digest and controller profile, current
 permissions, unedited source, open same-repository PR, active finding,
-branch restrictions, current base and original head. It must be within both
+branch restrictions, current base and original head. The hosted preflight
+also compares the live base and default branch names with the grant, even
+when the base commit is unchanged. The grant must be within both
 its expiration and the enrolled observation age. Revoke by disabling the
 profile, withdrawing the live grant or revoking the credential. Never delete
 the external operation marker or any unresolved private evidence.
