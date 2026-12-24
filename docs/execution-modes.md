@@ -50,9 +50,13 @@ refuse pre-launch with `execution_cessation_unknown`.
 
 For **Local Docker**, explicit container env bindings are passed via a private
 `0o600` `--env-file` stored outside the mounted workspace (never `-e KEY` host
-env forwarding and never values in argv). Container absence is confirmed via
-exact `docker inspect --type container <name>` semantics rather than substring
-`docker ps --filter` matching.
+env forwarding and never values in argv). Before staging inputs, the backend
+resolves the effective Docker context and verifies a standard local Unix socket
+for Docker Engine, rootless Docker, or Docker Desktop. The version probe, run,
+and cleanup use the same explicit socket. A context or socket change refuses
+launch or holds cleanup for reconciliation if the task already ran. Container
+absence is confirmed via exact `docker inspect --type container <name>`
+semantics.
 
 For **Session sharing**, pass `ledger_path` to `SharingLedger` for atomic
 durable cross-instance revocation tracking (content bytes are never stored in
@@ -70,8 +74,8 @@ remains held.
   native continuation, or `native_session` payload inside a sanitized handoff.
 - `execution_auth_missing`: missing, expired, revoked, wrong-scope,
   wrong-image, or host-copying container/remote auth grant.
-- `execution_destination_unapproved`: missing or unapproved remote host or
-  sharing destination.
+- `execution_destination_unapproved`: unsupported local Docker endpoint or
+  missing or unapproved remote host or sharing destination.
 - `execution_isolation_unavailable`: unavailable Docker daemon, forbidden host
   home / credential / socket mount, concurrent session ownership collision, or
   cross-job / controller-state access attempt.
