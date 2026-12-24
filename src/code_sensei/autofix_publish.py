@@ -134,6 +134,10 @@ def _reconcile(selected, owner, journal):
     if len(matches) != 1:
         return _result(auth, "held", "autofix_write_unresolved", head=current)
     observed = matches[0]
+    # A copied trailer in unrelated history is not evidence about our write.
+    # Only the acknowledged OID can make a wrong parent a known discrepancy.
+    if not ack and observed["parents"] != [intent["auth"]["expected_head_sha"]]:
+        return _result(auth, "held", "autofix_write_unresolved", head=current)
     if not _matches(intent, observed):
         journal.insert("discrepancy", {"commit_sha": observed["commit_sha"], "observed_head_sha": current,
                                        "observation_sha256": digest(observed)})

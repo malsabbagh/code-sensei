@@ -65,10 +65,14 @@ to the publisher and preserve any outstanding operation for reconciliation.
 GitHub acknowledgements bind the returned commit ID to the operation's
 client mutation ID. When an acknowledgement is lost, recovery requires
 a unique, exact operation trailer in reachable history and a complete
-commit match. A local receiver also needs the commit ID and corresponding
-reflog subject. An unrelated mention of the operation or a rewritten
-message cannot establish success. If the evidence is insufficient, keep
-the hold and do not send the mutation again.
+commit match. A copied trailer without the sole expected parent leaves the
+operation held. If the receiver acknowledged that specific commit ID,
+a wrong parent is a recorded discrepancy. The local receiver also needs
+the commit ID and the full operation key in the corresponding reflog
+subject. Never shorten the key or retry a write after a missing response.
+Changing the enrolled signer changes the publisher profile and blocks
+unsettled recovery. A signature on an unrelated commit does not qualify
+the operation. Preserve the original profile and evidence for readback.
 
 ## Private contract
 

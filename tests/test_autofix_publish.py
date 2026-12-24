@@ -588,6 +588,78 @@ class PublisherTests(unittest.TestCase):
         self.assertEqual(command("apply", "--push")["data"]["receipt"], result["receipt"])
         self.assertEqual(self.git("rev-list", "--count", self.ref), "2")
 
+    def test_unacknowledged_marker_in_unrelated_history_is_not_terminal(self):
+        self.local()
+        normal = BareGitBranch.send
+        updates = []
+
+        def lost(branch, intent, files, *, recheck):
+            written = normal(branch, intent, files, recheck=recheck)
+            # A new root repeats the entire message and tree, without the
+            # admitted parent. It cannot identify the unacknowledged write.
+            unrelated = self.git("commit-tree", intent["auth"]["tree_sha"],
+                                 data=(intent["message"] + "\n").encode())
+            self.git("update-ref", self.ref, unrelated, written)
+            updates.append((written, unrelated))
+            raise TimeoutError()
+
+        with patch.object(BareGitBranch, "send", new=lost):
+            held = self.send()
+            self.assertEqual(held["status"], "held")
+            self.assertIsNone(held["receipt"])
+            self.assertEqual(self.send(), held)
+            (written, unrelated), = updates
+            self.assertEqual(self.git("rev-list", "--parents", self.ref), unrelated)
+            self.git("update-ref", self.ref, written, unrelated)
+            recovered = self.send(read=True)
+            self.assertEqual(recovered["status"], "confirmed")
+            self.assertEqual(recovered["receipt"]["body"]["commit_sha"], written)
+            self.assertEqual(self.send(), recovered)
+            self.assertEqual(len(updates), 1)
+
+    def test_unacknowledged_hosted_marker_needs_the_single_expected_parent(self):
+        original = []
+
+        def lost():
+            original.append(self.api.commits.pop())
+            self.api.head = MOVED
+            self.api.commits.append(original[0] | {"oid": MOVED, "parents": {"nodes": [{"oid": "a" * 40}]}})
+            raise TimeoutError()
+
+        self.api.after = lost
+        result = self.send()
+        self.assertEqual(result["status"], "held")
+        self.assertIsNone(result["receipt"])
+        self.assertEqual(self.send(), result)
+        self.api.commits[0]["parents"]["nodes"].append({"oid": self.auth["expected_head_sha"]})
+        self.assertEqual(self.send(read=True), result)
+        self.api.head = NEW
+        self.api.commits[:] = original
+        self.assertEqual(self.send(read=True)["receipt"]["body"]["commit_sha"], NEW)
+        self.assertEqual(len(self.api.mutations), 1)
+
+    def test_receiver_signer_change_holds_before_opening_a_new_receiver(self):
+        self.local()
+        normal = BareGitBranch.send
+
+        def lost(branch, *args, **kwargs):
+            normal(branch, *args, **kwargs)
+            self.profile["receiver"]["signer"] = {"qualified": False}
+            self.install()
+            raise TimeoutError()
+
+        with patch.object(BareGitBranch, "send", new=lost):
+            result = self.send()
+        self.assertEqual(result["status"], "held")
+        self.assertEqual(result["reason"], "autofix_publisher_unavailable")
+        with patch.object(self.owner, "branch") as open_receiver:
+            self.assertEqual(self.send(read=True), result)
+            open_receiver.assert_not_called()
+        self.profile["receiver"]["signer"] = None
+        self.install()
+        self.assertEqual(self.send(read=True)["status"], "confirmed")
+        self.assertEqual(self.git("rev-list", "--count", self.ref), "2")
+
     def test_local_lost_ack_requires_receiver_reflog(self):
         self.local()
         normal = BareGitBranch.send
@@ -658,6 +730,27 @@ class PublisherTests(unittest.TestCase):
         self.install()
         self.assertEqual(self.send()["reason"], "autofix_linkage_unqualified")
         self.assertFalse(self.api.mutations)
+
+    def test_evidence_export_cannot_regenerate_a_missing_candidate_receipt(self):
+        import test_autofix_verify as verifier
+        from code_sensei.autofix_publish_evidence import export_verified
+
+        source = verifier.VerificationTests()
+        source.setUp()
+        self.addCleanup(source.doCleanups)
+        _, result = source.ready()
+        proof = source.command("verify")
+        frame = self.proposal["body"] | {"request": source.request, "result": result, "verification": proof}
+        with source.store.transaction() as db:
+            db.execute("DELETE FROM settings WHERE name = ?", (source.key("candidate"),))
+        with patch("code_sensei.autofix_oracle.observe") as observe:
+            with self.assertRaises(CodeSenseiError) as refusal:
+                export_verified(source.store, frame, repository=source.repo, oracle=source.oracle,
+                                evidence_key=KEYS.evidence)
+            self.assertEqual(refusal.exception.code, "autofix_verification_unresolved")
+            observe.assert_not_called()
+        self.assertIsNone(source.store.setting(source.key("candidate")))
+        self.assertEqual(source.dispatch.call_count, 1)
 
     def test_authenticated_evidence_export_reopens_original_native_artifacts(self):
         import test_autofix_verify as verifier
