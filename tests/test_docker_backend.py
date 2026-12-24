@@ -11,8 +11,11 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import stat
 import subprocess
+import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
@@ -21,6 +24,7 @@ from code_sensei.docker_backend import (
     DockerTaskSpec,
     LocalDockerBackend,
     StagedInput,
+    _approved_docker_sockets,
     build_docker_run_argv,
     stage_allowlisted_inputs,
     validate_image_digest,
@@ -32,6 +36,7 @@ _PINNED_DIGEST = "python@sha256:a0f57064cbdcd6285fa45f51237ab0b35ea8ebaed06a1f59
 _NOW = datetime(2026, 12, 21, 8, 0, 0, tzinfo=timezone.utc)
 _FUTURE = "2027-01-01T00:00:00Z"
 _PAST = "2026-01-01T00:00:00Z"
+_DOCKER_BIN = "/fixture/docker"
 
 
 def _sha256(data: bytes) -> str:
@@ -86,7 +91,191 @@ def _fake_runner(stdout: bytes = b"container-ok", exit_code: int = 0, *, cancell
     return run, captured
 
 
+def _task_spec() -> DockerTaskSpec:
+    return DockerTaskSpec(
+        image=_PINNED_DIGEST,
+        cli_name="synthetic-cli",
+        cli_version="1.0.0",
+        command=("python3", "-c", "print('ok')"),
+        inputs=(),
+    )
+
+
+class _DockerCLI:
+    """Inert CLI responses. Any unpinned daemon command fails the test."""
+
+    def __init__(self, socket_path: Path):
+        self.socket_path = socket_path
+        self.host = f"unix://{socket_path}"
+        self.socket_info = SimpleNamespace(st_mode=stat.S_IFSOCK, st_dev=1, st_ino=1, st_ctime_ns=0)
+        self.selection = mock.Mock(return_value=("desktop-linux", self.host))
+        self.inspect = mock.Mock(side_effect=lambda argv: subprocess.CompletedProcess(
+            argv, 1, "", f"Error: No such container: {argv[-1]}"
+        ))
+        self.remove = mock.Mock(side_effect=lambda argv: subprocess.CompletedProcess(argv, 0, "", ""))
+        self.daemon_commands = []
+
+    def __call__(self, argv, *, env, **kwargs):
+        if argv[1:4] == ["context", "inspect", "--format"] and len(argv) == 5:
+            return subprocess.CompletedProcess(argv, 0, json.dumps(self.selection(env)), "")
+        if argv[:3] != [_DOCKER_BIN, "--host", self.host]:
+            raise AssertionError(f"Docker daemon operation was not pinned: {argv}")
+        if any(name.startswith("DOCKER_") or name == "HOME" for name in env):
+            raise AssertionError("Docker daemon operation inherited host configuration")
+        operation = argv[3]
+        self.daemon_commands.append(operation)
+        if operation == "version":
+            return subprocess.CompletedProcess(argv, 0, "29.6.2|linux/arm64", "")
+        if operation == "inspect":
+            return self.inspect(argv)
+        if operation == "rm":
+            return self.remove(argv)
+        raise AssertionError(f"Unexpected Docker daemon operation: {operation}")
+
+
 class DockerBackendUnitTests(unittest.TestCase):
+    def _stub_docker(self) -> _DockerCLI:
+        if os.name != "posix":
+            self.skipTest("Local Docker socket admission requires a POSIX host")
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        socket_path = Path(directory).resolve() / "docker.sock"
+        socket_path.touch()
+        cli = _DockerCLI(socket_path)
+        real_lstat = Path.lstat
+
+        def lstat(path):
+            return cli.socket_info if path == socket_path else real_lstat(path)
+
+        self.enterContext(mock.patch.object(Path, "lstat", new=lstat))
+        self.enterContext(mock.patch.object(LocalDockerBackend, "_resolve_docker_bin", return_value=_DOCKER_BIN))
+        self.enterContext(mock.patch("code_sensei.docker_backend._approved_docker_sockets", return_value={socket_path}))
+        self.enterContext(mock.patch("code_sensei.docker_backend.subprocess.run", side_effect=cli))
+        return cli
+
+    def test_remote_context_and_environment_selection_refused_before_staging(self):
+        cli = self._stub_docker()
+        backend = LocalDockerBackend()
+        grant = _valid_grant(env_bindings={"CONTAINER_TOKEN": "synthetic-container-value"})
+        cases = (
+            ({}, ("persisted", "ssh://daemon.example.invalid")),
+            ({"DOCKER_CONTEXT": "remote"}, ("remote", "tcp://daemon.example.invalid:2376")),
+            ({"DOCKER_HOST": "tcp://daemon.example.invalid:2376"}, ("default", "tcp://daemon.example.invalid:2376")),
+        )
+        with tempfile.TemporaryDirectory() as source_root:
+            for overrides, selection in cases:
+                with self.subTest(overrides=overrides), mock.patch.dict(os.environ, overrides, clear=True):
+                    cli.selection.return_value = selection
+                    with (
+                        mock.patch("code_sensei.docker_backend.stage_allowlisted_inputs") as stage,
+                        mock.patch("code_sensei.docker_backend.write_private_env_file") as write_env,
+                        mock.patch("code_sensei.docker_backend.run_bounded") as launch,
+                        self.assertRaises(CodeSenseiError) as ctx,
+                    ):
+                        backend.run(_task_spec(), source_root=source_root, auth_grant=grant, now_utc=_NOW)
+                    self.assertEqual(ctx.exception.code, "execution_destination_unapproved")
+                    self.assertEqual(ctx.exception.effect_outcome, "not_sent")
+                    observed = cli.selection.call_args.args[0]
+                    self.assertEqual({name: value for name, value in observed.items() if name.startswith("DOCKER_")}, overrides)
+                    stage.assert_not_called()
+                    write_env.assert_not_called()
+                    launch.assert_not_called()
+        self.assertEqual(cli.daemon_commands, [])
+
+    @unittest.skipUnless(sys.platform in {"darwin", "linux"}, "Standard engine sockets are POSIX endpoints")
+    def test_standard_socket_approval_does_not_require_a_user_home(self):
+        expected = Path("/private/var/run/docker.sock") if sys.platform == "darwin" else Path("/run/docker.sock")
+        with mock.patch("pwd.getpwuid", side_effect=KeyError):
+            self.assertIn(expected, _approved_docker_sockets())
+
+    def test_refuses_regular_file_at_an_approved_socket_path(self):
+        cli = self._stub_docker()
+        cli.socket_info.st_mode = stat.S_IFREG
+        with self.assertRaises(CodeSenseiError) as ctx:
+            LocalDockerBackend().probe()
+        self.assertEqual(ctx.exception.code, "execution_isolation_unavailable")
+        self.assertEqual(cli.daemon_commands, [])
+
+    def test_socket_replacement_during_staging_refuses_launch(self):
+        cli = self._stub_docker()
+
+        def stage(*args, **kwargs):
+            staged = stage_allowlisted_inputs(*args, **kwargs)
+            cli.socket_info.st_ino += 1
+            return staged
+
+        with (
+            tempfile.TemporaryDirectory() as source_root,
+            mock.patch("code_sensei.docker_backend.stage_allowlisted_inputs", side_effect=stage),
+            mock.patch("code_sensei.docker_backend.run_bounded") as launch,
+            self.assertRaises(CodeSenseiError) as ctx,
+        ):
+            LocalDockerBackend().run(_task_spec(), source_root=source_root, auth_grant=_valid_grant(), now_utc=_NOW)
+        self.assertEqual(ctx.exception.code, "execution_isolation_unavailable")
+        self.assertEqual(ctx.exception.effect_outcome, "not_sent")
+        self.assertEqual(cli.daemon_commands, ["version"])
+        launch.assert_not_called()
+
+    def test_cached_probe_refuses_context_change_even_on_same_socket(self):
+        cli = self._stub_docker()
+        backend = LocalDockerBackend()
+        probe = backend.probe()
+        cli.selection.return_value = ("another-context", cli.host)
+
+        with (
+            tempfile.TemporaryDirectory() as source_root,
+            mock.patch("code_sensei.docker_backend.stage_allowlisted_inputs") as stage,
+            self.assertRaises(CodeSenseiError) as ctx,
+        ):
+            backend.run(_task_spec(), source_root=source_root, auth_grant=_valid_grant(), now_utc=_NOW, docker_probe=probe)
+        self.assertEqual(ctx.exception.code, "execution_isolation_unavailable")
+        self.assertEqual(cli.daemon_commands, ["version"])
+        stage.assert_not_called()
+
+    def test_context_change_after_launch_holds_result_without_cleanup_or_replay(self):
+        cli = self._stub_docker()
+        cli.selection.side_effect = lambda env: (env["DOCKER_CONTEXT"], cli.host)
+        runner, _ = _fake_runner()
+
+        def change_selection(argv, **kwargs):
+            result = runner(argv, **kwargs)
+            os.environ["DOCKER_CONTEXT"] = "another-context"
+            return result
+
+        with (
+            tempfile.TemporaryDirectory() as source_root,
+            mock.patch.dict(os.environ, {"DOCKER_CONTEXT": "desktop-linux"}),
+            mock.patch("code_sensei.docker_backend.run_bounded", side_effect=change_selection) as launch,
+        ):
+            result = LocalDockerBackend().run(_task_spec(), source_root=source_root, auth_grant=_valid_grant(), now_utc=_NOW)
+        launch.assert_called_once()
+        self.assertEqual(launch.call_args.args[0][:4], [_DOCKER_BIN, "--host", cli.host, "run"])
+        self.assertEqual(cli.daemon_commands, ["version"])
+        self.assertFalse(result.cleanup_confirmed)
+        self.assertTrue(result.lifecycle.lease_held)
+        self.assertFalse(result.lifecycle.replay_allowed)
+        self.assertEqual(result.lifecycle.reason, "container_cleanup_unconfirmed")
+
+    def test_context_change_between_remove_and_inspect_holds_cleanup(self):
+        cli = self._stub_docker()
+        cli.selection.side_effect = lambda env: ("default", env["DOCKER_HOST"])
+        runner, _ = _fake_runner(cancelled=True)
+
+        def remove(argv):
+            os.environ["DOCKER_HOST"] = "tcp://daemon.example.invalid:2376"
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        cli.remove.side_effect = remove
+        with (
+            tempfile.TemporaryDirectory() as source_root,
+            mock.patch.dict(os.environ, {"DOCKER_HOST": cli.host}),
+            mock.patch("code_sensei.docker_backend.run_bounded", side_effect=runner) as launch,
+        ):
+            result = LocalDockerBackend().run(_task_spec(), source_root=source_root, auth_grant=_valid_grant(), now_utc=_NOW)
+        launch.assert_called_once()
+        self.assertEqual(cli.daemon_commands, ["version", "rm"])
+        self.assertFalse(result.cleanup_confirmed)
+        self.assertTrue(result.lifecycle.lease_held)
+
     def test_rejects_mutable_tags_and_bad_digests(self):
         for bad in ("python:3.12-slim", "python:latest", "python", "python@sha256:ABCDEF", "python@sha256:1234"):
             with self.assertRaises(CodeSenseiError) as ctx:
@@ -168,6 +357,7 @@ class DockerBackendUnitTests(unittest.TestCase):
             self.assertEqual(ctx.exception.code, "execution_backend_invalid")
 
     def test_hardened_argv_env_file_and_mock_run_disclosure(self):
+        cli = self._stub_docker()
         with tempfile.TemporaryDirectory() as tmpdir:
             src = Path(tmpdir) / "input.txt"
             env_dir = Path(tmpdir) / "env"
@@ -204,13 +394,21 @@ class DockerBackendUnitTests(unittest.TestCase):
 
             runner, captured = _fake_runner(stdout=b"ok synthetic-lane-token-12345")
             backend = LocalDockerBackend()
-            with unittest.mock.patch.dict(os.environ, {"CONTAINER_LANE_TOKEN": "host-leak-should-not-forward"}):
+            with mock.patch.dict(os.environ, {
+                "CONTAINER_LANE_TOKEN": "host-leak-should-not-forward",
+                "DOCKER_CONFIG": tmpdir,
+                "DOCKER_CONTEXT": "desktop-linux",
+                "DOCKER_HOST": cli.host,
+            }):
                 res = backend.run(spec, source_root=tmpdir, auth_grant=grant, now_utc=_NOW, runner=runner)
             self.assertEqual(res.exit_code, 0)
             self.assertTrue(res.cleanup_confirmed)
+            self.assertEqual(cli.daemon_commands, ["version", "inspect"])
+            self.assertEqual(captured["argv"][:4], [_DOCKER_BIN, "--host", cli.host, "run"])
             self.assertIn("--env-file", captured["argv"])
             self.assertNotIn("-e", captured["argv"])
             self.assertNotIn("CONTAINER_LANE_TOKEN", captured["env"])
+            self.assertFalse(any(name.startswith("DOCKER_") for name in captured["env"]))
             self.assertNotIn("synthetic-lane-token-12345", res.stdout)
             self.assertIn("[REDACTED]", res.stdout)
             self.assertNotIn("HOME", captured["env"])
@@ -224,21 +422,27 @@ class DockerBackendUnitTests(unittest.TestCase):
             self.assertEqual(res.disclosure["fabricated_passes"], 0)
 
     def test_confirm_container_absent_uses_exact_inspect_semantics(self):
-        # Returns False when container still exists (rc=0)
-        present = subprocess.CompletedProcess(["docker", "inspect"], 0, stdout="[{}]", stderr="")
-        with unittest.mock.patch("code_sensei.docker_backend.subprocess.run", return_value=present):
-            self.assertFalse(LocalDockerBackend._confirm_container_absent("docker", "cs-exec-1"))
-        # Returns True only when inspect reports exact missing container
-        missing = subprocess.CompletedProcess(["docker", "inspect"], 1, stdout="", stderr="Error: No such container: cs-exec-1")
-        with unittest.mock.patch("code_sensei.docker_backend.subprocess.run", return_value=missing):
-            self.assertTrue(LocalDockerBackend._confirm_container_absent("docker", "cs-exec-1"))
-        # Returns False on ambiguous daemon errors
-        ambiguous = subprocess.CompletedProcess(["docker", "inspect"], 1, stdout="", stderr="Cannot connect to the Docker daemon")
-        with unittest.mock.patch("code_sensei.docker_backend.subprocess.run", return_value=ambiguous):
-            self.assertFalse(LocalDockerBackend._confirm_container_absent("docker", "cs-exec-1"))
+        cli = self._stub_docker()
+        runner, _ = _fake_runner()
+        cases = (
+            (0, "[{}]", "", False),
+            (1, "[]", "Error: No such container: {name}", True),
+            (1, "", "Cannot connect to the Docker daemon", False),
+        )
+        with tempfile.TemporaryDirectory() as source_root:
+            for code, stdout, stderr, absent in cases:
+                with self.subTest(code=code, stderr=stderr):
+                    cli.inspect.side_effect = lambda argv: subprocess.CompletedProcess(
+                        argv, code, stdout, stderr.format(name=argv[-1])
+                    )
+                    result = LocalDockerBackend().run(
+                        _task_spec(), source_root=source_root, auth_grant=_valid_grant(), now_utc=_NOW, runner=runner
+                    )
+                    self.assertEqual(result.cleanup_confirmed, absent)
 
     def test_raising_runner_attempts_cleanup_and_cleans_env_dir(self):
         from code_sensei.process import ProcessBoundaryError
+        cli = self._stub_docker()
         with tempfile.TemporaryDirectory() as tmpdir:
             src = Path(tmpdir) / "task.txt"
             data = b"payload"
@@ -263,6 +467,7 @@ class DockerBackendUnitTests(unittest.TestCase):
                 backend.run(spec, source_root=tmpdir, auth_grant=grant, now_utc=_NOW, runner=raising_runner)
             self.assertEqual(ctx.exception.code, "runner_fault")
             self.assertEqual(ctx.exception.effect_outcome, "uncertain")
+            self.assertEqual(cli.daemon_commands, ["version", "rm", "inspect"])
             self.assertFalse(seen_env_file["path"].exists())
 
     def test_unavailable_docker_refuses_without_fallback(self):
@@ -316,7 +521,7 @@ class RealDockerIntegrationTests(unittest.TestCase):
                 workspace_writable=False,
             )
             grant = _valid_grant(env_bindings={"CONTAINER_TOKEN": "synthetic-real-docker-secret"})
-            res = backend.run(spec, source_root=root, auth_grant=grant, now_utc=_NOW)
+            res = backend.run(spec, source_root=root, auth_grant=grant, now_utc=_NOW, docker_probe=probe)
             self.assertEqual(res.exit_code, 0, msg=res.stderr)
             self.assertIn("hello-from-allowlisted-staging", res.stdout)
             self.assertTrue(res.cleanup_confirmed)
@@ -359,22 +564,19 @@ class RealDockerIntegrationTests(unittest.TestCase):
                 ")\n"
                 "print(json.dumps({'lingering': lingering, 'reaped': reaped}))\n"
             )
-            cmd = [
-                probe["docker_bin"], "run", "--rm",
-                "--network", "none",
-                "--cap-drop", "ALL",
-                "--security-opt", "no-new-privileges",
-                "--pids-limit", "32",
-                "--read-only",
-                "--tmpfs", "/tmp:rw,noexec,nosuid,size=32m",
-                "-v", f"{root}:/workspace:ro",
-                "-w", "/workspace",
-                _PINNED_DIGEST,
-                "python3", "-c", driver,
-            ]
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30, check=False)
-            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
-            payload = json.loads(proc.stdout.strip())
+            spec = DockerTaskSpec(
+                image=_PINNED_DIGEST,
+                cli_name="python-container",
+                cli_version="3.12.0",
+                command=("python3", "-c", driver),
+                inputs=(StagedInput(path="_linux_lifetime.py", expected_sha256=_sha256(lifetime_bytes)),),
+                timeout_seconds=30,
+                pids_limit=32,
+            )
+            result = backend.run(spec, source_root=root, auth_grant=_valid_grant(), now_utc=_NOW, docker_probe=probe)
+            self.assertEqual(result.exit_code, 0, msg=result.stderr)
+            self.assertTrue(result.cleanup_confirmed)
+            payload = json.loads(result.stdout.strip())
             # Case (a): surviving forked grandchild is caught honestly.
             self.assertEqual(payload["lingering"]["final"]["dispatch_state"], "started")
             self.assertEqual(payload["lingering"]["final"]["root_exit_code"], 0)

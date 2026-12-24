@@ -2,6 +2,7 @@
 
 Enforces:
   - Explicit ``backend="local-docker"`` selection (never default, never fallback).
+  - One verified local Docker socket for the probe, launch, and cleanup.
   - Immutable image digest pinning (``@sha256:<64 hex>``).
   - Allowlisted disposable workspace staging (refuses host home mounts, native
     credential stores, controller sockets, symlinks, and digest mismatches).
@@ -17,12 +18,14 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 from typing import Any, Callable, Mapping, Sequence
 import uuid
@@ -43,6 +46,9 @@ from .validation import digest, screen_sensitive
 _IMAGE_DIGEST_RE = re.compile(r"^[a-z0-9][a-z0-9._/:+-]*@sha256:[a-f0-9]{64}$")
 _SAFE_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$")
 _SAFE_ENV_NAME_RE = re.compile(r"^[A-Z_][A-Z0-9_]{0,63}$")
+
+_DOCKER_CONTEXT_ENV = ("HOME", "DOCKER_CONFIG", "DOCKER_CONTEXT", "DOCKER_HOST", "DOCKER_TLS", "DOCKER_TLS_VERIFY")
+_DOCKER_CONTEXT_FORMAT = "[{{json .Name}},{{json .Endpoints.docker.Host}}]"
 
 _FORBIDDEN_HOST_ENV = frozenset({
     "HOME",
@@ -388,6 +394,96 @@ def build_docker_run_argv(
     return argv
 
 
+@dataclass(frozen=True, slots=True)
+class _DockerEndpoint:
+    context: str
+    configured_host: str
+    host: str
+    device: int
+    inode: int
+    changed_ns: int
+
+    def argv(self, docker_bin: str, *args: str) -> list[str]:
+        return [docker_bin, "--host", self.host, *args]
+
+
+def _approved_docker_sockets() -> set[Path]:
+    if sys.platform not in {"darwin", "linux"}:
+        return set()
+    import pwd
+
+    uid = os.getuid()
+    if sys.platform == "darwin":
+        approved = {Path("/private/var/run/docker.sock")}
+    else:
+        approved = {Path("/run/docker.sock"), Path("/var/run/docker.sock"), Path(f"/run/user/{uid}/docker.sock")}
+    try:
+        home = Path(pwd.getpwuid(uid).pw_dir)
+        if not home.is_absolute():
+            return approved
+        home = home.resolve(strict=True)
+    except (KeyError, OSError, RuntimeError):
+        return approved
+    approved.add(home / ".docker/run/docker.sock")
+    if sys.platform == "linux":
+        approved.add(home / ".docker/desktop/docker.sock")
+    return approved
+
+
+def _resolve_docker_endpoint(docker_bin: str) -> _DockerEndpoint:
+    # Inspect selection locally with Docker's own context precedence. Daemon
+    # commands use an explicit host and never receive these environment variables.
+    context_env = minimal_environment()
+    for name in _DOCKER_CONTEXT_ENV:
+        value = os.environ.get(name)
+        if value is not None:
+            context_env[name] = value
+    try:
+        proc = subprocess.run(
+            [docker_bin, "context", "inspect", "--format", _DOCKER_CONTEXT_FORMAT],
+            env=context_env,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        selection = json.loads(proc.stdout) if proc.returncode == 0 else None
+    except (OSError, subprocess.SubprocessError, ValueError):
+        selection = None
+    if not isinstance(selection, list) or len(selection) != 2 or not all(isinstance(value, str) and value for value in selection):
+        refuse("execution_isolation_unavailable", "Unable to determine the effective Docker context and endpoint.")
+
+    context, configured_host = selection
+    if not configured_host.startswith("unix:///"):
+        refuse("execution_destination_unapproved", "Local Docker requires an approved local Unix socket.")
+    try:
+        socket_path = Path(configured_host.removeprefix("unix://")).resolve(strict=True)
+        if socket_path not in _approved_docker_sockets():
+            refuse("execution_destination_unapproved", "Local Docker requires an approved local Unix socket.")
+        info = socket_path.lstat()
+    except (OSError, RuntimeError, ValueError):
+        refuse("execution_isolation_unavailable", "Unable to verify the selected local Docker socket.")
+    if not stat.S_ISSOCK(info.st_mode):
+        refuse("execution_isolation_unavailable", "The selected Docker endpoint is not a Unix socket.")
+    return _DockerEndpoint(context, configured_host, f"unix://{socket_path}", info.st_dev, info.st_ino, info.st_ctime_ns)
+
+
+def _require_same_endpoint(docker_bin: str, endpoint: _DockerEndpoint) -> None:
+    if _resolve_docker_endpoint(docker_bin) != endpoint:
+        refuse("execution_isolation_unavailable", "The selected Docker context or socket changed during the operation.")
+
+
+def _run_docker_command(docker_bin: str, endpoint: _DockerEndpoint, *args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        endpoint.argv(docker_bin, *args),
+        env=minimal_environment(),
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+
+
 class LocalDockerBackend:
     """Optional local Docker backend with strict pre-launch checks and cleanup."""
 
@@ -395,26 +491,28 @@ class LocalDockerBackend:
         self._docker_bin = docker_bin
 
     def _resolve_docker_bin(self) -> str:
-        candidate = self._docker_bin or shutil.which("docker")
+        candidate = shutil.which(self._docker_bin or "docker")
         if not candidate:
             refuse(
                 "execution_isolation_unavailable",
                 "Docker executable is unavailable on this host; refusing silent fallback to direct-local.",
             )
-        return candidate
+        return str(Path(candidate).absolute())
 
     def probe(self) -> dict[str, Any]:
         """Inspect local Docker daemon version and platform without launching a task."""
         docker_bin = self._resolve_docker_bin()
+        endpoint = _resolve_docker_endpoint(docker_bin)
+        version, platform_str = self._probe_daemon(docker_bin, endpoint)
+        return {"docker_bin": docker_bin, "version": version, "platform": platform_str, "endpoint": asdict(endpoint)}
+
+    @staticmethod
+    def _probe_daemon(docker_bin: str, endpoint: _DockerEndpoint) -> tuple[str, str]:
         try:
-            proc = subprocess.run(
-                [docker_bin, "version", "--format", "{{.Server.Version}}|{{.Server.Os}}/{{.Server.Arch}}"],
-                capture_output=True,
-                text=True,
-                timeout=10,
-                check=False,
+            proc = _run_docker_command(
+                docker_bin, endpoint, "version", "--format", "{{.Server.Version}}|{{.Server.Os}}/{{.Server.Arch}}"
             )
-        except (OSError, subprocess.SubprocessError):
+        except (OSError, subprocess.SubprocessError, UnicodeError):
             refuse(
                 "execution_isolation_unavailable",
                 "Unable to communicate with local Docker daemon; refusing silent fallback to direct-local.",
@@ -425,7 +523,8 @@ class LocalDockerBackend:
                 "Local Docker daemon is not ready; refusing silent fallback to direct-local.",
             )
         version, platform_str = proc.stdout.strip().split("|", 1)
-        return {"docker_bin": docker_bin, "version": version, "platform": platform_str}
+        _require_same_endpoint(docker_bin, endpoint)
+        return version, platform_str
 
     def run(
         self,
@@ -454,16 +553,13 @@ class LocalDockerBackend:
             )
         auth_grant.validate(expected_image_digest=spec.image, now_utc=now_utc)
 
-        if runner is None:
-            probe_info = docker_probe or self.probe()
-            docker_bin = probe_info["docker_bin"]
-            docker_version = probe_info["version"]
-            docker_platform = probe_info["platform"]
-        else:
-            probe_info = docker_probe or {"docker_bin": "/usr/bin/docker", "version": "synthetic", "platform": "linux/synthetic"}
-            docker_bin = probe_info["docker_bin"]
-            docker_version = probe_info.get("version")
-            docker_platform = probe_info.get("platform")
+        docker_bin = self._resolve_docker_bin()
+        endpoint = _resolve_docker_endpoint(docker_bin)
+        if docker_probe is not None and (
+            docker_probe.get("docker_bin") != docker_bin or docker_probe.get("endpoint") != asdict(endpoint)
+        ):
+            refuse("execution_isolation_unavailable", "The prior Docker probe does not match the selected Docker endpoint.")
+        docker_version, docker_platform = self._probe_daemon(docker_bin, endpoint)
 
         invocation_id = str(uuid.uuid4())
         container_name = f"cs-exec-{invocation_id[:12]}"
@@ -492,10 +588,11 @@ class LocalDockerBackend:
             env = dict(minimal_environment())
 
             exec_fn = run_bounded if runner is None else runner
+            _require_same_endpoint(docker_bin, endpoint)
             launch_attempted = True
             try:
                 proc_result = exec_fn(
-                    argv,
+                    endpoint.argv(docker_bin, *argv[1:]),
                     cwd=staging_root,
                     timeout_seconds=spec.timeout_seconds,
                     max_output_bytes=spec.max_output_bytes,
@@ -504,9 +601,8 @@ class LocalDockerBackend:
                     secrets=all_secrets,
                 )
             except ProcessBoundaryError as exc:
-                if runner is None:
-                    cleanup_attempted = True
-                    cleanup_confirmed = self._force_remove_container(docker_bin, container_name)
+                cleanup_attempted = True
+                cleanup_confirmed = self._force_remove_container(docker_bin, endpoint, container_name)
                 refuse(
                     exc.code or "execution_cessation_unknown",
                     "Docker client invocation failed at the process boundary; container cleanup attempted.",
@@ -519,15 +615,11 @@ class LocalDockerBackend:
                     }],
                 )
 
-            if runner is None and (proc_result.timed_out or proc_result.cancelled or not proc_result.termination_confirmed):
-                cleanup_attempted = True
-                cleanup_confirmed = self._force_remove_container(docker_bin, container_name)
-            elif runner is None:
-                cleanup_attempted = True
-                cleanup_confirmed = self._confirm_container_absent(docker_bin, container_name)
+            cleanup_attempted = True
+            if proc_result.timed_out or proc_result.cancelled or not proc_result.termination_confirmed:
+                cleanup_confirmed = self._force_remove_container(docker_bin, endpoint, container_name)
             else:
-                cleanup_attempted = True
-                cleanup_confirmed = True
+                cleanup_confirmed = self._confirm_container_absent(docker_bin, endpoint, container_name)
 
             # Host docker CLI exit + container inspect absence do NOT prove
             # in-container forked-descendant cessation unless a container-internal
@@ -535,7 +627,7 @@ class LocalDockerBackend:
             lifecycle = build_lifecycle_outcome(
                 proc_result,
                 remote_provider_settlement="not_applicable",
-                platform_name="linux" if (docker_platform or "").startswith("linux") else None,
+                platform_name="linux" if docker_platform.startswith("linux") else None,
                 in_container_cessation_proven=False,
             )
             if not cleanup_confirmed:
@@ -594,36 +686,33 @@ class LocalDockerBackend:
                 },
             )
         finally:
-            if launch_attempted and not cleanup_attempted and runner is None:
-                cleanup_confirmed = self._force_remove_container(docker_bin, container_name)
+            if launch_attempted and not cleanup_attempted:
+                self._force_remove_container(docker_bin, endpoint, container_name)
             shutil.rmtree(staging_root, ignore_errors=True)
             if env_root is not None:
                 shutil.rmtree(env_root, ignore_errors=True)
 
     @staticmethod
-    def _force_remove_container(docker_bin: str, container_name: str) -> bool:
+    def _force_remove_container(docker_bin: str, endpoint: _DockerEndpoint, container_name: str) -> bool:
         if not isinstance(container_name, str) or not _SAFE_NAME_RE.fullmatch(container_name):
             return False
         try:
-            subprocess.run([docker_bin, "rm", "-f", container_name], capture_output=True, timeout=10, check=False)
-        except (OSError, subprocess.SubprocessError):
+            _require_same_endpoint(docker_bin, endpoint)
+            _run_docker_command(docker_bin, endpoint, "rm", "-f", container_name)
+        except (CodeSenseiError, OSError, subprocess.SubprocessError, UnicodeError):
             return False
-        return LocalDockerBackend._confirm_container_absent(docker_bin, container_name)
+        return LocalDockerBackend._confirm_container_absent(docker_bin, endpoint, container_name)
 
     @staticmethod
-    def _confirm_container_absent(docker_bin: str, container_name: str) -> bool:
+    def _confirm_container_absent(docker_bin: str, endpoint: _DockerEndpoint, container_name: str) -> bool:
         """Use exact ``docker inspect`` rather than substring ``docker ps --filter``."""
         if not isinstance(container_name, str) or not _SAFE_NAME_RE.fullmatch(container_name):
             return False
         try:
-            proc = subprocess.run(
-                [docker_bin, "inspect", "--type", "container", container_name],
-                capture_output=True,
-                text=True,
-                timeout=10,
-                check=False,
-            )
-        except (OSError, subprocess.SubprocessError):
+            _require_same_endpoint(docker_bin, endpoint)
+            proc = _run_docker_command(docker_bin, endpoint, "inspect", "--type", "container", container_name)
+            _require_same_endpoint(docker_bin, endpoint)
+        except (CodeSenseiError, OSError, subprocess.SubprocessError, UnicodeError):
             return False
         if proc.returncode == 0:
             # Exact container still exists.
