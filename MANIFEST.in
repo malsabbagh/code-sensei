@@ -40,10 +40,12 @@ include docs/adr/0027-execution-modes-and-session-sharing.md
 include docs/adr/0028-autofix-operation.md
 include docs/adr/0029-autofix-verification.md
 include docs/adr/0030-autofix-host.md
+include docs/adr/0031-autofix-publish.md
 include docs/antigravity-protocol.md
 include docs/architecture.md
 include docs/artifact-handoff.md
 include docs/autofix-host.md
+include docs/autofix-publish.md
 include docs/autofix-verification.md
 include docs/autofix.md
 include docs/build-receipts.md
@@ -104,6 +106,12 @@ include src/code_sensei/autofix_contract.py
 include src/code_sensei/autofix_host.py
 include src/code_sensei/autofix_host_control.py
 include src/code_sensei/autofix_oracle.py
+include src/code_sensei/autofix_publish.py
+include src/code_sensei/autofix_publish_contract.py
+include src/code_sensei/autofix_publish_control.py
+include src/code_sensei/autofix_publish_evidence.py
+include src/code_sensei/autofix_publish_git.py
+include src/code_sensei/autofix_publish_github.py
 include src/code_sensei/autofix_source.py
 include src/code_sensei/autofix_tree.py
 include src/code_sensei/autofix_verify.py
@@ -344,6 +352,7 @@ include tests/fixtures/autofix-offline-controls.json
 include tests/fixtures/autofix/host_fixture.py
 include tests/fixtures/autofix/host_provider.py
 include tests/fixtures/autofix/negative.json
+include tests/fixtures/autofix/publish-proposal.json
 include tests/fixtures/autofix/request.json
 include tests/fixtures/claude_local/README.txt
 include tests/fixtures/claude_local/proposal.jsonl
@@ -422,6 +431,7 @@ include tests/test_artifact_store.py
 include tests/test_authority.py
 include tests/test_autofix.py
 include tests/test_autofix_host.py
+include tests/test_autofix_publish.py
 include tests/test_autofix_tree_bounds.py
 include tests/test_autofix_verify.py
 include tests/test_bindings.py
