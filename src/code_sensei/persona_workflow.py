@@ -46,6 +46,7 @@ from .staged_workflow import (
     _reject_forbidden_history,
     _sha256_text,
     _validate_schema,
+    resolve_route_entry,
     resolve_stage_route,
     validate_stage_config,
 )
@@ -408,12 +409,11 @@ def load_persona_overlay(overlay_path: str | Path) -> dict[str, Any]:
         _refuse("persona_overlay_invalid", "Overlay path must be a regular file.", exit_code=2)
 
     raw_bytes = _open_nofollow_regular(path, max_bytes=MAX_OVERLAY_BYTES, label="overlay file", code="persona_overlay_invalid")
-    overlay_sha256 = _sha256_bytes(raw_bytes)
     try:
         doc = loads(raw_bytes, max_bytes=MAX_OVERLAY_BYTES)
     except CodeSenseiError as exc:
         _refuse("persona_overlay_invalid", f"Overlay JSON is invalid: {exc.code}.", exit_code=2)
-    return validate_persona_overlay(doc, overlay_dir=path.parent, overlay_sha256=overlay_sha256)
+    return validate_persona_overlay(doc, overlay_dir=path.parent)
 
 
 def validate_persona_overlay(
@@ -450,7 +450,13 @@ def validate_persona_overlay(
         )
 
     base_dir = Path(overlay_dir) if overlay_dir is not None else None
-    computed_overlay_sha = overlay_sha256 if overlay_sha256 is not None else digest(overlay, exclude_digest=False)
+    computed_overlay_sha = digest(overlay, exclude_digest=False)
+    if overlay_sha256 is not None and overlay_sha256 != computed_overlay_sha:
+        _refuse(
+            "persona_overlay_invalid",
+            "Supplied overlay_sha256 does not match the canonical overlay digest.",
+            exit_code=2,
+        )
 
     # Validate overrides.
     raw_overrides = overlay.get("overrides", {})
@@ -644,7 +650,7 @@ def _resolve_route_spec(
     available_routes: Any,
     required_capabilities: tuple[str, ...],
 ) -> tuple[dict[str, Any], str]:
-    """Resolve a route via ``resolve_stage_route`` with zero silent fallback."""
+    """Resolve a route via shared route validation with zero silent fallback."""
     named_routes = norm_config.get("named_routes", {})
     if route_spec is not None:
         if type(route_spec) is str:
@@ -659,17 +665,15 @@ def _resolve_route_spec(
         else:
             raw_route = copy.deepcopy(route_spec)
             source = "persona_overlay"
-        check_cfg = {
-            "schema": norm_config["schema"],
-            "default_route": raw_route,
-            "stage_overrides": {"ImplementationPlanner": raw_route},
-            "method_version": norm_config["method_version"],
-        }
-        resolved = resolve_stage_route(
-            check_cfg,
-            "ImplementationPlanner",
+        resolved = resolve_route_entry(
+            raw_route,
+            label=stage_label,
+            source=source,
             available_routes=available_routes,
             required_capabilities=required_capabilities,
+            method_version=norm_config["method_version"],
+            prompt_version=norm_config["prompt_versions"].get(stage_label, "1.0"),
+            qualified_skills=norm_config["qualified_skills"].get(stage_label, []),
         )
         return resolved, source
 
@@ -684,16 +688,15 @@ def _resolve_route_spec(
 
     # Advisory specialist without explicit route defaults to config["default_route"].
     default_route = copy.deepcopy(norm_config["default_route"])
-    check_cfg = {
-        "schema": norm_config["schema"],
-        "default_route": default_route,
-        "method_version": norm_config["method_version"],
-    }
-    resolved = resolve_stage_route(
-        check_cfg,
-        "ImplementationPlanner",
+    resolved = resolve_route_entry(
+        default_route,
+        label=stage_label,
+        source="default_route",
         available_routes=available_routes,
         required_capabilities=required_capabilities,
+        method_version=norm_config["method_version"],
+        prompt_version="1.0",
+        qualified_skills=(),
     )
     return resolved, "default_route"
 

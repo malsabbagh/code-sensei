@@ -36,6 +36,7 @@ from code_sensei.persona_workflow import (
 )
 from code_sensei.staged_runner import (
     _STAGE_SYSTEM_INSTRUCTIONS,
+    _advice_entry_from_artifact,
     replay_staged_workflow,
     run_staged_workflow,
 )
@@ -53,7 +54,7 @@ from code_sensei.staged_workflow import (
     validate_stage_config,
 )
 from code_sensei.store import Store
-from code_sensei.validation import canonical_bytes
+from code_sensei.validation import canonical_bytes, digest
 
 BASE = "a" * 40
 HEAD1 = "b" * 40
@@ -275,7 +276,24 @@ class PersonaRecipeAndOverlayTests(unittest.TestCase):
         ov_file.write_text(json.dumps(overlay_doc), encoding="utf-8")
 
         loaded = load_persona_overlay(ov_file)
-        self.assertEqual(loaded["overlay_sha256"], _sha(ov_file.read_text(encoding="utf-8")))
+        # RS-FE10DA: overlay_sha256 is canonical parsed JSON digest, identical across file and dict inputs.
+        expected_canonical_sha = digest(overlay_doc, exclude_digest=False)
+        self.assertEqual(loaded["overlay_sha256"], expected_canonical_sha)
+        reordered_ov = ov_dir / "overlay-reordered.json"
+        reordered_ov.write_text(json.dumps(overlay_doc, indent=4, sort_keys=True), encoding="utf-8")
+        loaded_reordered = load_persona_overlay(reordered_ov)
+        self.assertEqual(loaded_reordered["overlay_sha256"], expected_canonical_sha)
+        explained_from_file = explain_staged_workflow(_config(), overlay=reordered_ov)
+        explained_from_dict = explain_staged_workflow(_config(), overlay=overlay_doc, overlay_dir=ov_dir)
+        self.assertEqual(explained_from_file["overlay_sha256"], explained_from_dict["overlay_sha256"])
+        self.assertEqual(
+            explained_from_file["effective_workflow_digest"],
+            explained_from_dict["effective_workflow_digest"],
+        )
+        # Mismatched explicit overlay_sha256 fails closed.
+        with self.assertRaises(CodeSenseiError) as ctx_sha:
+            validate_persona_overlay(overlay_doc, overlay_dir=ov_dir, overlay_sha256="0" * 64)
+        self.assertEqual(ctx_sha.exception.code, "persona_overlay_invalid")
         self.assertEqual(loaded["overrides"]["SelfReviewer"]["prompt_source"], "prompts/sr.md")
         self.assertEqual(loaded["add"][0]["prompt_source"], "prompts/api-compat.md")
         self.assertNotIn(str(self.root), json.dumps(loaded["overrides"]["SelfReviewer"]["prompt_source"]))
@@ -499,6 +517,51 @@ class PersonaRecipeAndOverlayTests(unittest.TestCase):
                 },
             )
         self.assertEqual(ctx.exception.code, "persona_route_unknown")
+
+        # RS-B98395: named_routes stays optional; invalid key names fail schema validation.
+        bad_named_cfg = _config()
+        bad_named_cfg["named_routes"]["bad key with spaces"] = {
+            "provider": "claude-code",
+            "model": "haiku",
+            "capabilities": ["structured_output"],
+        }
+        with self.assertRaises(CodeSenseiError) as ctx_named:
+            validate_stage_config(bad_named_cfg)
+        self.assertEqual(ctx_named.exception.code, "stage_route_invalid")
+
+        # RS-FCE481: _advice_entry_from_artifact drops extra keys and rejects invalid types.
+        tainted_adv = {
+            "specialist_id": "api-compatibility",
+            "status": "completed",
+            "artifact_id": "advisory:api-compatibility:1234567890ab",
+            "digest": "1" * 64,
+            "summary": "All good.",
+            "notes": ["n1"],
+            "risks": [],
+            "constraints": [],
+            "questions": [],
+            "limitations": [],
+            "extra_secret_key": "must_not_leak",
+        }
+        cleaned_adv = _advice_entry_from_artifact(tainted_adv)
+        self.assertNotIn("extra_secret_key", cleaned_adv)
+        self.assertEqual(set(cleaned_adv), {
+            "specialist_id",
+            "status",
+            "artifact_id",
+            "artifact_digest",
+            "summary",
+            "notes",
+            "risks",
+            "constraints",
+            "questions",
+            "limitations",
+        })
+        bad_adv = dict(tainted_adv)
+        bad_adv["notes"] = [123]
+        with self.assertRaises(CodeSenseiError) as ctx_adv:
+            _advice_entry_from_artifact(bad_adv)
+        self.assertEqual(ctx_adv.exception.code, "stage_artifact_invalid")
 
         # Advisory route lacking structured_output capability fails closed (zero fallback).
         with self.assertRaises(CodeSenseiError) as ctx:
@@ -962,6 +1025,158 @@ class PersonaWorkflowRunnerTests(unittest.TestCase):
                 stage_executor=self._make_executor([]),
             )
         self.assertEqual(ctx_subj.exception.code, "stage_subject_mismatch")
+
+    def test_failed_and_rejected_runs_still_persist_stage_cache_for_reuse(self) -> None:
+        # RS-48AA76 / RS-25145D(b): handoff=None (repair_exhausted & rejected) still caches stages.
+        repo, base = _init_repo(self.root)
+        ov_file = self._write_overlay("Cache test prompt v1.", "SR prompt v1.")
+
+        def failing_sr_executor(*, stage, route, envelope, attempt_id, output_schema):
+            if stage == "ImplementationPlanner":
+                return {
+                    "output": {
+                        "summary": "Fix add preserving API signature.",
+                        "steps": [{
+                            "step_id": "s1",
+                            "order": 1,
+                            "description": "Preserve public API signature for add(a, b) in src/calc.py",
+                            "target_paths": ["src/calc.py"],
+                            "verification_checks": ["unit-calc"],
+                        }],
+                        "scope_summary": ["src/calc.py"],
+                        "risks": [],
+                    },
+                    "observed_route": {"provider": "claude-code", "model": "claude-sonnet-test"},
+                    "usage_cost": "unknown",
+                    "calls": 1,
+                }
+            if stage == "api-compatibility":
+                return {
+                    "output": {
+                        "summary": "Signature OK.",
+                        "notes": [],
+                        "risks": [],
+                        "constraints": [],
+                        "questions": [],
+                        "limitations": [],
+                    },
+                    "observed_route": {"provider": "claude-code", "model": "claude-haiku-test"},
+                    "usage_cost": "unknown",
+                    "calls": 1,
+                }
+            if stage == "Coder":
+                return {
+                    "output": {
+                        "summary": "Attempt with bug.",
+                        "changes": [{"path": "src/calc.py", "content": "def add(a: int, b: int) -> int:\n    return a - b + 0\n"}],
+                        "claimed_steps": ["s1"],
+                        "claimed_outcomes": ["ac-add-sum"],
+                        "claimed_effects": ["modify"],
+                        "claimed_checks": ["unit-calc"],
+                        "unresolved_work": [],
+                    },
+                    "observed_route": "unknown",
+                    "usage_cost": "unknown",
+                    "calls": 1,
+                }
+            return {
+                "output": {
+                    "clean": False,
+                    "summary": "Still broken.",
+                    "findings": [{
+                        "finding_id": "F-1",
+                        "severity": "critical",
+                        "path": "src/calc.py",
+                        "line": 2,
+                        "message": "Still subtracts.",
+                        "step_id": "s1",
+                        "blocking": True,
+                    }],
+                },
+                "observed_route": {"provider": "claude-code", "model": "claude-sonnet-test"},
+                "usage_cost": "unknown",
+                "calls": 1,
+            }
+
+        held_run_id = str(uuid.uuid4())
+        held_res = run_staged_workflow(
+            self.store,
+            repository=repo,
+            base_commit=base,
+            config=_config(),
+            task=_task(),
+            run_id=held_run_id,
+            operation_key="op-held-cache",
+            max_repairs=0,
+            overlay=ov_file,
+            stage_executor=failing_sr_executor,
+        )
+        self.assertEqual(held_res["status"], "held")
+        self.assertIsNone(held_res["handoff"])
+        with self.assertRaises(CodeSenseiError) as ctx_rep:
+            replay_staged_workflow(self.store, run_id=held_run_id)
+        self.assertEqual(ctx_rep.exception.code, "staged_workflow_not_found")
+
+        # Subsequent run using held_run_id as base_run_id reuses ImplementationPlanner with 0 calls.
+        ov_file = self._write_overlay("Cache test prompt v2 (mutated!).", "SR prompt v1.")
+        follow_calls: list[dict] = []
+        follow_res = run_staged_workflow(
+            self.store,
+            repository=repo,
+            base_commit=base,
+            config=_config(),
+            task=_task(),
+            run_id=str(uuid.uuid4()),
+            operation_key="op-follow-from-held",
+            max_repairs=0,
+            overlay=ov_file,
+            base_run_id=held_run_id,
+            stage_executor=self._make_executor(follow_calls),
+        )
+        self.assertTrue(follow_res["verified_pass"])
+        self.assertEqual(follow_res["reuse_summary"]["reused_stages"], ["ImplementationPlanner"])
+        self.assertEqual([c["stage"] for c in follow_calls], ["api-compatibility", "Coder", "SelfReviewer"])
+        self.assertEqual(follow_res["new_model_calls"], 3)
+
+        # Integrity-rejected run (handoff=None, status="rejected") also persists cache.
+        rejected_run_id = str(uuid.uuid4())
+        def blind_sr_executor(*, stage, route, envelope, attempt_id, output_schema):
+            if stage == "SelfReviewer":
+                return {"output": {"clean": True, "summary": "Blind.", "findings": []}, "observed_route": "unknown", "usage_cost": "unknown", "calls": 1}
+            return failing_sr_executor(stage=stage, route=route, envelope=envelope, attempt_id=attempt_id, output_schema=output_schema)
+
+        rej_res = run_staged_workflow(
+            self.store,
+            repository=repo,
+            base_commit=base,
+            config=_config(),
+            task=_task(),
+            run_id=rejected_run_id,
+            operation_key="op-rej-cache",
+            max_repairs=0,
+            overlay=ov_file,
+            stage_executor=blind_sr_executor,
+        )
+        self.assertEqual(rej_res["status"], "rejected")
+        self.assertIsNone(rej_res["handoff"])
+        ov_file = self._write_overlay("Cache test prompt v3 (mutated!).", "SR prompt v1.")
+        follow_rej_calls: list[dict] = []
+        follow_rej_res = run_staged_workflow(
+            self.store,
+            repository=repo,
+            base_commit=base,
+            config=_config(),
+            task=_task(),
+            run_id=str(uuid.uuid4()),
+            operation_key="op-follow-from-rej",
+            max_repairs=0,
+            overlay=ov_file,
+            base_run_id=rejected_run_id,
+            stage_executor=self._make_executor(follow_rej_calls),
+        )
+        self.assertTrue(follow_rej_res["verified_pass"])
+        self.assertEqual(follow_rej_res["reuse_summary"]["reused_stages"], ["ImplementationPlanner"])
+        self.assertEqual([c["stage"] for c in follow_rej_calls], ["api-compatibility", "Coder", "SelfReviewer"])
 
     def test_optional_vs_mandatory_advisory_failure(self) -> None:
         repo, base = _init_repo(self.root)

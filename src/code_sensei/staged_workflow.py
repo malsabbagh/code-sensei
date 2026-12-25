@@ -519,6 +519,76 @@ def _match_available_route(route: dict[str, Any], available_routes: Any) -> tupl
     return False, None
 
 
+def resolve_route_entry(
+    route: dict[str, Any],
+    *,
+    label: str,
+    source: str,
+    available_routes: Any = None,
+    required_capabilities: tuple[str, ...] | list[str] = (),
+    method_version: str = "1.0",
+    prompt_version: str = "1.0",
+    qualified_skills: list[dict[str, str]] | tuple[dict[str, str], ...] = (),
+) -> dict[str, Any]:
+    """Validate and resolve a single normalized or raw route object with zero hidden fallback."""
+    norm_route = _normalize_route(route, label)
+    req_caps = set(_nonempty_str_list(list(required_capabilities), "required_capabilities", allow_empty=True, code="stage_route_invalid"))
+
+    if not norm_route["qualified"]:
+        _refuse("stage_route_unavailable", f"Resolved {source} for {label!r} is not qualified (no hidden fallback).")
+    if norm_route["health"] == "unavailable":
+        _refuse("stage_route_unavailable", f"Resolved {source} for {label!r} is unavailable (no hidden fallback).")
+
+    effective_caps = set(norm_route["capabilities"])
+    if available_routes is not None:
+        matched, entry = _match_available_route(norm_route, available_routes)
+        if not matched:
+            _refuse("stage_route_unavailable", f"Resolved {source} ({norm_route['provider']}/{norm_route['model']}) for {label!r} is not available (no hidden fallback).")
+        if entry is not None:
+            if entry.get("qualified") is False:
+                _refuse("stage_route_unavailable", f"Available route entry for {label!r} is unqualified (no hidden fallback).")
+            if entry.get("health") == "unavailable":
+                _refuse("stage_route_unavailable", f"Available route entry for {label!r} is unavailable (no hidden fallback).")
+            if "capabilities" in entry:
+                avail_caps = set(_nonempty_str_list(entry["capabilities"], "available_route.capabilities", allow_empty=True, code="stage_route_invalid"))
+                effective_caps = (effective_caps & avail_caps) if effective_caps else avail_caps
+
+    missing_caps = sorted(req_caps - effective_caps)
+    if missing_caps:
+        _refuse(
+            "stage_route_unavailable",
+            f"Resolved {source} for {label!r} lacks required capabilities {missing_caps} (no hidden fallback).",
+        )
+
+    requested_route: dict[str, Any] = {
+        "provider": norm_route["provider"],
+        "model": norm_route["model"],
+        "route_id": norm_route["route_id"],
+        "source": source,
+    }
+    if "harness" in norm_route:
+        requested_route["harness"] = norm_route["harness"]
+    if "profile_id" in norm_route:
+        requested_route["profile_id"] = norm_route["profile_id"]
+
+    return {
+        "stage": label,
+        "provider": norm_route["provider"],
+        "model": norm_route["model"],
+        "route_id": norm_route["route_id"],
+        "route_mode": norm_route["route_mode"],
+        "qualified": True,
+        "health": norm_route["health"],
+        "capabilities": sorted(effective_caps),
+        "source": source,
+        "fallback_used": False,
+        "qualified_skills": copy.deepcopy(list(qualified_skills)),
+        "method_version": method_version,
+        "prompt_version": prompt_version,
+        "requested_route": requested_route,
+    }
+
+
 def resolve_stage_route(
     config: dict[str, Any],
     stage: str,
@@ -535,7 +605,6 @@ def resolve_stage_route(
     normalized = validate_stage_config(config)
     if stage not in STAGES:
         _refuse("stage_route_invalid", f"Unsupported stage {stage!r}; expected one of {list(STAGES)}.", exit_code=2)
-    req_caps = set(_nonempty_str_list(list(required_capabilities), "required_capabilities", allow_empty=True, code="stage_route_invalid"))
 
     if stage in normalized["stage_overrides"]:
         route = copy.deepcopy(normalized["stage_overrides"][stage])
@@ -544,59 +613,16 @@ def resolve_stage_route(
         route = copy.deepcopy(normalized["default_route"])
         source = "default_route"
 
-    if not route["qualified"]:
-        _refuse("stage_route_unavailable", f"Resolved {source} for stage {stage!r} is not qualified (no hidden fallback).")
-    if route["health"] == "unavailable":
-        _refuse("stage_route_unavailable", f"Resolved {source} for stage {stage!r} is unavailable (no hidden fallback).")
-
-    effective_caps = set(route["capabilities"])
-    if available_routes is not None:
-        matched, entry = _match_available_route(route, available_routes)
-        if not matched:
-            _refuse("stage_route_unavailable", f"Resolved {source} ({route['provider']}/{route['model']}) for stage {stage!r} is not available (no hidden fallback).")
-        if entry is not None:
-            if entry.get("qualified") is False:
-                _refuse("stage_route_unavailable", f"Available route entry for stage {stage!r} is unqualified (no hidden fallback).")
-            if entry.get("health") == "unavailable":
-                _refuse("stage_route_unavailable", f"Available route entry for stage {stage!r} is unavailable (no hidden fallback).")
-            if "capabilities" in entry:
-                avail_caps = set(_nonempty_str_list(entry["capabilities"], "available_route.capabilities", allow_empty=True, code="stage_route_invalid"))
-                effective_caps = (effective_caps & avail_caps) if effective_caps else avail_caps
-
-    missing_caps = sorted(req_caps - effective_caps)
-    if missing_caps:
-        _refuse(
-            "stage_route_unavailable",
-            f"Resolved {source} for stage {stage!r} lacks required capabilities {missing_caps} (no hidden fallback).",
-        )
-
-    requested_route: dict[str, Any] = {
-        "provider": route["provider"],
-        "model": route["model"],
-        "route_id": route["route_id"],
-        "source": source,
-    }
-    if "harness" in route:
-        requested_route["harness"] = route["harness"]
-    if "profile_id" in route:
-        requested_route["profile_id"] = route["profile_id"]
-
-    return {
-        "stage": stage,
-        "provider": route["provider"],
-        "model": route["model"],
-        "route_id": route["route_id"],
-        "route_mode": route["route_mode"],
-        "qualified": True,
-        "health": route["health"],
-        "capabilities": sorted(effective_caps),
-        "source": source,
-        "fallback_used": False,
-        "qualified_skills": copy.deepcopy(normalized["qualified_skills"].get(stage, [])),
-        "method_version": normalized["method_version"],
-        "prompt_version": normalized["prompt_versions"].get(stage, "1.0"),
-        "requested_route": requested_route,
-    }
+    return resolve_route_entry(
+        route,
+        label=stage,
+        source=source,
+        available_routes=available_routes,
+        required_capabilities=required_capabilities,
+        method_version=normalized["method_version"],
+        prompt_version=normalized["prompt_versions"].get(stage, "1.0"),
+        qualified_skills=normalized["qualified_skills"].get(stage, []),
+    )
 
 
 def _extract_subject(artifact: dict[str, Any], label: str) -> dict[str, Any]:

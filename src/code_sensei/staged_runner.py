@@ -332,8 +332,21 @@ def _load_stage_cache(store: Any, run_id: str) -> dict[str, dict[str, Any]]:
     return copy.deepcopy(raw["stages"])
 
 
-def _save_stage_cache(store: Any, run_id: str, cache_stages: dict[str, dict[str, Any]]) -> None:
-    doc = {"run_id": run_id, "recipe": DEFAULT_RECIPE_ID, "stages": cache_stages}
+def _save_stage_cache(
+    store: Any,
+    run_id: str,
+    cache_stages: dict[str, dict[str, Any]],
+    *,
+    repo: str,
+    base_commit: str,
+) -> None:
+    doc = {
+        "run_id": run_id,
+        "recipe": DEFAULT_RECIPE_ID,
+        "repo": repo,
+        "base_commit": base_commit,
+        "stages": cache_stages,
+    }
     with store.transaction() as db:
         db.execute(
             "INSERT INTO settings VALUES (?,?) ON CONFLICT(name) DO UPDATE SET document=excluded.document",
@@ -342,18 +355,43 @@ def _save_stage_cache(store: Any, run_id: str, cache_stages: dict[str, dict[str,
 
 
 def _advice_entry_from_artifact(artifact: dict[str, Any]) -> dict[str, Any]:
-    return {
-        "specialist_id": artifact["specialist_id"],
-        "status": artifact["status"],
-        "artifact_id": artifact["artifact_id"],
-        "artifact_digest": artifact["digest"],
-        "summary": artifact["summary"],
-        "notes": list(artifact["notes"]),
-        "risks": list(artifact["risks"]),
-        "constraints": list(artifact["constraints"]),
-        "questions": list(artifact["questions"]),
-        "limitations": list(artifact["limitations"]),
+    """Project strictly allowlisted, type-checked fields from an advisory artifact."""
+    if type(artifact) is not dict:
+        _refuse("stage_artifact_invalid", "Advisory artifact must be a JSON object.", exit_code=2)
+    specialist_id = artifact.get("specialist_id")
+    if type(specialist_id) is not str or not specialist_id.strip():
+        _refuse("stage_artifact_invalid", "Advisory artifact specialist_id must be a non-empty string.", exit_code=2)
+    status = artifact.get("status")
+    if status not in ("completed", "absent_optional"):
+        _refuse("stage_artifact_invalid", "Advisory artifact status must be 'completed' or 'absent_optional'.", exit_code=2)
+    artifact_id = artifact.get("artifact_id")
+    artifact_digest = artifact.get("digest")
+    if status == "completed":
+        if type(artifact_id) is not str or not artifact_id.strip():
+            _refuse("stage_artifact_invalid", "Completed advisory artifact requires a non-empty artifact_id.", exit_code=2)
+        if type(artifact_digest) is not str or not _HEX64.fullmatch(artifact_digest):
+            _refuse("stage_artifact_invalid", "Completed advisory artifact requires a 64-hex digest.", exit_code=2)
+    else:
+        if artifact_id is not None and (type(artifact_id) is not str or not artifact_id.strip()):
+            _refuse("stage_artifact_invalid", "Absent advisory artifact_id must be a non-empty string or null.", exit_code=2)
+        if artifact_digest is not None and (type(artifact_digest) is not str or not _HEX64.fullmatch(artifact_digest)):
+            _refuse("stage_artifact_invalid", "Absent advisory artifact digest must be a 64-hex string or null.", exit_code=2)
+    summary = artifact.get("summary")
+    if type(summary) is not str:
+        _refuse("stage_artifact_invalid", "Advisory artifact summary must be a string.", exit_code=2)
+    entry: dict[str, Any] = {
+        "specialist_id": specialist_id,
+        "status": status,
+        "artifact_id": artifact_id,
+        "artifact_digest": artifact_digest,
+        "summary": summary,
     }
+    for field in ("notes", "risks", "constraints", "questions", "limitations"):
+        raw_list = artifact.get(field)
+        if type(raw_list) is not list or any(type(v) is not str for v in raw_list):
+            _refuse("stage_artifact_invalid", f"Advisory artifact {field} must be a list of strings.", exit_code=2)
+        entry[field] = list(raw_list)
+    return entry
 
 
 def _validate_observed_route(value: Any, stage: str) -> dict[str, Any] | str:
@@ -1823,13 +1861,18 @@ def run_staged_workflow(
         return replayed
 
     # Validate base_run_id (if supplied) strictly against (repo_label, base_commit)
-    # BEFORE any Git subprocess.
+    # BEFORE any Git subprocess. Accept either a frozen replayable run OR a
+    # stage-cache record from a held/rejected run so upstream stages remain reusable.
     base_cache: dict[str, dict[str, Any]] = {}
     if base_run_id is not None:
         base_record = store.setting(_live_run_key(base_run_id))
-        if base_record is None:
-            _refuse("staged_workflow_not_found", f"No frozen base run found for base_run_id {base_run_id!r}.", exit_code=3)
-        if base_record.get("repo") != repo_label or base_record.get("base_commit") != base_commit:
+        cache_record = store.setting(_live_cache_key(base_run_id))
+        subject_record = base_record if base_record is not None else cache_record
+        if subject_record is None:
+            _refuse("staged_workflow_not_found", f"No frozen base run or stage cache found for base_run_id {base_run_id!r}.", exit_code=3)
+        if type(subject_record) is not dict:
+            _refuse("staged_workflow_corrupt", f"Base run record for {base_run_id!r} is malformed.", exit_code=70)
+        if subject_record.get("repo") != repo_label or subject_record.get("base_commit") != base_commit:
             _refuse(
                 "stage_subject_mismatch",
                 f"base_run_id {base_run_id!r} belongs to a different repository or base_commit.",
@@ -2525,8 +2568,11 @@ def run_staged_workflow(
                 final_wt = dest
             persisted_wt_path = str(dest)
 
-        # If SelfReviewer still requires repair after max_repairs, refuse to claim success.
+        # If SelfReviewer still requires repair after max_repairs, refuse to claim success
+        # while still persisting the stage cache so subsequent --base-run-id runs reuse
+        # unaffected upstream stages.
         if repair_needed:
+            _save_stage_cache(store, run_id, cache_stages, repo=repo_label, base_commit=resolved_base)
             return {
                 "schema": LIVE_RUN_SCHEMA,
                 "run_id": run_id,
@@ -2718,8 +2764,12 @@ def run_staged_workflow(
             final_wt_parent.cleanup()
             final_wt_parent = None
 
+        # Persist stage cache unconditionally (including rejected/held runs where
+        # handoff is None) so subsequent --base-run-id runs reuse unaffected upstream
+        # stages without re-calling them. Only verified_pass runs with a handoff
+        # are committed to the replayable run index.
+        _save_stage_cache(store, run_id, cache_stages, repo=repo_label, base_commit=resolved_base)
         if handoff is not None:
-            _save_stage_cache(store, run_id, cache_stages)
             blob_sha = store.put_blob(canonical_bytes(result), media_type="application/json")["sha256"]
             index_doc = {
                 "run_id": run_id,
