@@ -321,10 +321,12 @@ class StagedRunnerTest(unittest.TestCase):
         # Strict JSON serializable (no floats anywhere).
         canonical_bytes(result)
 
-        # RS-2968C2: committed candidate file must have rehydrated email, not placeholder.
+        # RS-2968C2 & RS-23CE63: committed candidate file must have rehydrated email, not placeholder.
         committed_calc = (out_wt / "src" / "calc.py").read_text(encoding="utf-8")
         self.assertIn("owner@example.org", committed_calc)
         self.assertNotIn("<<CS_EMAIL_1>>", committed_calc)
+        self.assertGreater(result["rehydration"]["rehydrated_placeholders"], 0)
+        self.assertEqual(result["rehydration"]["unmapped_placeholders"], 0)
 
         self.assertTrue(result["verified_pass"])
         self.assertEqual(result["status"], "verified_pass")
@@ -938,6 +940,52 @@ class StagedRunnerTest(unittest.TestCase):
         self.assertEqual(ctx.exception.code, "git_worktree_cleanup_failed")
         self.assertEqual(ctx.exception.effect_outcome, "unknown")
 
+    def test_cleanup_failure_prevents_replay_index_commit(self) -> None:
+        # RS-088B48: cleanup failure before replay index commit must not leave verified_pass replayable.
+        repo, base = _init_repo(self.root)
+        run_id = str(uuid.uuid4())
+
+        def executor(*, stage, route, envelope, attempt_id, output_schema):
+            if stage == "ImplementationPlanner":
+                return {
+                    "summary": "Plan",
+                    "steps": [{"step_id": "s1", "order": 1, "description": "Fix", "target_paths": ["src/calc.py"], "verification_checks": ["unit-calc"]}],
+                    "scope_summary": ["src/calc.py"],
+                    "risks": [],
+                }
+            if stage == "Coder":
+                return {
+                    "summary": "Fix",
+                    "changes": [{"path": "src/calc.py", "content": "def add(a: int, b: int) -> int:\n    return a + b\n"}],
+                    "claimed_steps": ["s1"],
+                    "claimed_outcomes": ["ac-add-sum"],
+                    "claimed_effects": ["modify"],
+                    "claimed_checks": [],
+                    "unresolved_work": [],
+                }
+            return {"clean": True, "summary": "OK", "findings": []}
+
+        with mock.patch(
+            "code_sensei.staged_runner._remove_worktree",
+            side_effect=CodeSenseiError("git_worktree_cleanup_failed", "cleanup boom", effect_outcome="unknown"),
+        ):
+            with self.assertRaises(CodeSenseiError) as ctx:
+                run_staged_workflow(
+                    self.store,
+                    repository=repo,
+                    base_commit=base,
+                    config=_config(),
+                    task=_task(),
+                    run_id=run_id,
+                    operation_key="op-cleanup-fail-1",
+                    max_repairs=0,
+                    stage_executor=executor,
+                )
+        self.assertEqual(ctx.exception.code, "git_worktree_cleanup_failed")
+        with self.assertRaises(CodeSenseiError) as ctx_rep:
+            replay_staged_workflow(self.store, run_id=run_id)
+        self.assertEqual(ctx_rep.exception.code, "staged_workflow_not_found")
+
     def test_negative_partial_run_refuses_rerun_same_run_id(self) -> None:
         # RS-707D64
         repo, base = _init_repo(self.root)
@@ -1055,6 +1103,77 @@ class StagedRunnerTest(unittest.TestCase):
         self.assertEqual(rc_rep, 0)
         self.assertTrue(doc_rep["data"]["replayed"])
         self.assertEqual(doc_rep["data"]["new_model_calls"], 0)
+
+        # RS-86D8AB: Replay on a missing run_id returns exit 3 and staged_workflow_not_found.
+        missing_run_id = str(uuid.uuid4())
+        rc_miss, doc_miss = _invoke([
+            "--state-dir", str(state_dir), "staged-workflow", "replay",
+            "--run-id", missing_run_id, "--json",
+        ])
+        self.assertEqual(rc_miss, 3)
+        self.assertEqual(doc_miss["errors"][0]["code"], "staged_workflow_not_found")
+
+        # RS-86D8AB: Real end-to-end cli_main run + replay against temp state dir
+        # (patching only the provider CLI dispatchers so Store/reconcile/replay run live).
+        e2e_run_id = str(uuid.uuid4())
+        e2e_state = self.root / "cli-e2e-state"
+
+        def _fake_claude(*, stage, model, envelope, timeout_seconds):
+            if stage == "ImplementationPlanner":
+                return {
+                    "output": {
+                        "summary": "Fix add",
+                        "steps": [{"step_id": "s1", "order": 1, "description": "Fix add", "target_paths": ["src/calc.py"], "verification_checks": ["unit-calc"]}],
+                        "scope_summary": ["src/calc.py"],
+                        "risks": [],
+                    },
+                    "observed_route": {"provider": "claude-code", "model": "claude-sonnet-5"},
+                    "usage_cost": {"provider": "claude-code", "total_cost_usd": "0.001"},
+                    "calls": 1,
+                }
+            return {
+                "output": {"clean": True, "summary": "OK", "findings": []},
+                "observed_route": {"provider": "claude-code", "model": "claude-haiku-4-5"},
+                "usage_cost": {"provider": "claude-code", "total_cost_usd": "0.0005"},
+                "calls": 1,
+            }
+
+        def _fake_codex(*, stage, model, envelope, timeout_seconds):
+            return {
+                "output": {
+                    "summary": "Fixed add",
+                    "changes": [{"path": "src/calc.py", "content": "def add(a: int, b: int) -> int:\n    return a + b\n"}],
+                    "claimed_steps": ["s1"],
+                    "claimed_outcomes": ["ac-add-sum"],
+                    "claimed_effects": ["modify"],
+                    "claimed_checks": [],
+                    "unresolved_work": [],
+                },
+                "observed_route": "unknown",
+                "usage_cost": "unknown",
+                "calls": 1,
+            }
+
+        with mock.patch("code_sensei.staged_runner._dispatch_claude_code", side_effect=_fake_claude):
+            with mock.patch("code_sensei.staged_runner._dispatch_codex", side_effect=_fake_codex):
+                rc_e2e, doc_e2e = _invoke([
+                    "--state-dir", str(e2e_state), "staged-workflow", "run",
+                    "--repository", str(repo), "--base-commit", base,
+                    "--config", str(cfg_file), "--task", str(task_file),
+                    "--run-id", e2e_run_id, "--key", "op-cli-e2e-1", "--json",
+                ])
+        self.assertEqual(rc_e2e, 0)
+        self.assertTrue(doc_e2e["data"]["verified_pass"])
+        self.assertEqual(doc_e2e["data"]["rehydration"], {"rehydrated_placeholders": 0, "unmapped_placeholders": 0})
+
+        rc_e2e_rep, doc_e2e_rep = _invoke([
+            "--state-dir", str(e2e_state), "staged-workflow", "replay",
+            "--run-id", e2e_run_id, "--json",
+        ])
+        self.assertEqual(rc_e2e_rep, 0)
+        self.assertTrue(doc_e2e_rep["data"]["replayed"])
+        self.assertEqual(doc_e2e_rep["data"]["new_model_calls"], 0)
+        self.assertEqual(doc_e2e_rep["data"]["handoff"]["digest"], doc_e2e["data"]["handoff"]["digest"])
 
     def test_api_run_service_exposes_run_and_replay(self) -> None:
         svc = RunService(self.root / "api-state")

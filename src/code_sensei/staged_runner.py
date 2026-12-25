@@ -84,6 +84,7 @@ _ALLOWED_USAGE_COST_KEYS = frozenset({
 _MAX_PROVIDER_OUTPUT_BYTES = 8 * 1024 * 1024
 _HEX40 = re.compile(r"^[0-9a-f]{40}$")
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
+_PLACEHOLDER_TOKEN_RE = re.compile(r"<<CS_[A-Z0-9_]+_[1-9]\d*>>")
 _MAX_SOURCE_FILES = 64
 _MAX_SOURCE_FILE_BYTES = 64 * 1024
 _MAX_TOTAL_SOURCE_BYTES = 256 * 1024
@@ -1076,10 +1077,11 @@ def _apply_coder_changes(
     permitted_write_scope: list[str],
     writable_outputs: list[str],
     sanitizer: SanitizationSession,
-) -> tuple[list[str], list[dict[str, str]]]:
+) -> tuple[list[str], list[dict[str, str]], int]:
     seen: set[str] = set()
     changed_paths: list[str] = []
     patch_refs: list[dict[str, str]] = []
+    rehydrated_count = 0
     for entry in changes:
         rel_path = _validate_rel_path(entry["path"], "coder.changes.path", reject_root=True)
         if rel_path in seen:
@@ -1101,6 +1103,7 @@ def _apply_coder_changes(
                 _refuse("stage_artifact_invalid", f"Coder change content for {rel_path!r} must be string or null.", exit_code=2)
             # Rehydrate task-scoped sanitization placeholders in memory before
             # writing to disk; fail closed if any placeholder is unmapped or ambiguous.
+            token_count = len(_PLACEHOLDER_TOKEN_RE.findall(content)) if "<<CS_" in content else 0
             try:
                 restored_content = sanitizer.rehydrate_text(content)
             except CodeSenseiError as exc:
@@ -1109,6 +1112,7 @@ def _apply_coder_changes(
                     f"Cannot safely rehydrate sanitization placeholders for {rel_path!r}: {exc.code}.",
                     exit_code=3,
                 )
+            rehydrated_count += token_count
             target.parent.mkdir(parents=True, exist_ok=True)
             # Re-verify no symlink was introduced along the created parent chain.
             _check_worktree_path_safe(worktree, rel_path)
@@ -1116,7 +1120,7 @@ def _apply_coder_changes(
             target.write_bytes(data)
             changed_paths.append(rel_path)
             patch_refs.append({"ref_id": f"write:{rel_path}", "sha256": _sha256_bytes(data), "path": rel_path})
-    return sorted(changed_paths), patch_refs
+    return sorted(changed_paths), patch_refs, rehydrated_count
 
 
 def _commit_candidate(worktree: Path, changed_paths: list[str], *, attempt: int) -> tuple[str, str]:
@@ -1545,6 +1549,7 @@ def run_staged_workflow(
     attempts_run = 0
     repairs_performed = 0
     repair_needed = False
+    total_rehydrated = 0
     completed_normally = False
 
     try:
@@ -1599,13 +1604,14 @@ def run_staged_workflow(
             _add_worktree(repo_path, candidate_wt, resolved_base)
             final_wt = candidate_wt
 
-            changed_paths, patch_refs = _apply_coder_changes(
+            changed_paths, patch_refs, attempt_rehydrated = _apply_coder_changes(
                 candidate_wt,
                 coder_wire["changes"],
                 permitted_write_scope=permitted_scope,
                 writable_outputs=writable_outputs,
                 sanitizer=sanitizer,
             )
+            total_rehydrated += attempt_rehydrated
             candidate_commit, candidate_tree = _commit_candidate(candidate_wt, changed_paths, attempt=attempt)
             diff_bytes = git(
                 candidate_wt,
@@ -1812,6 +1818,10 @@ def run_staged_workflow(
                 "base_checks": base_checks,
                 "candidate_checks": candidate_checks,
                 "sanitization": sanitizer.report(),
+                "rehydration": {
+                    "rehydrated_placeholders": total_rehydrated,
+                    "unmapped_placeholders": 0,
+                },
                 "integrity_receipt": None,
                 "handoff": None,
                 "worktree_output": persisted_wt_path,
@@ -1912,6 +1922,10 @@ def run_staged_workflow(
             "base_checks": base_checks,
             "candidate_checks": candidate_checks,
             "sanitization": sanitizer.report(),
+            "rehydration": {
+                "rehydrated_placeholders": total_rehydrated,
+                "unmapped_placeholders": 0,
+            },
             "integrity_receipt": integrity_receipt,
             "handoff": handoff,
             "worktree_output": persisted_wt_path,
@@ -1930,6 +1944,16 @@ def run_staged_workflow(
             },
         }
         screen_sensitive(result)
+
+        # RS-088B48: Remove temporary worktrees BEFORE committing the durable
+        # replay index so a cleanup failure can never leave a verified_pass
+        # replay record behind after raising an exception.
+        if final_wt is not None and (worktree_output is None or final_wt.resolve() != Path(worktree_output).resolve()):
+            _remove_worktree(repo_path, final_wt)
+            final_wt = None
+        if final_wt_parent is not None:
+            final_wt_parent.cleanup()
+            final_wt_parent = None
 
         if handoff is not None:
             blob_sha = store.put_blob(canonical_bytes(result), media_type="application/json")["sha256"]
