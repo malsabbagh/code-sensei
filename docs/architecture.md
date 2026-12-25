@@ -4,6 +4,14 @@ The [existing-branch publisher](autofix-publish.md) consumes independently
 verified postimages and a fresh human confirmation. [ADR0031](adr/0031-autofix-publish.md)
 separates its one-write ledger, credentials and readback from the draft-PR publisher.
 
+The [staged standalone implementation workflow](staged-workflow.md) refines
+standalone implementation into separately configurable `ImplementationPlanner`,
+`Coder`, and `SelfReviewer` stages with closed outbound envelopes, no growing
+chat history, per-stage routing without hidden fallback, and selective
+downstream invalidation. [ADR0034](adr/0034-staged-implementation-workflow.md)
+documents the non-substitution invariants and remaining Epic #13 qualification
+work.
+
 The [synthetic hosted-preview controller](autofix-host.md) exercises
 independent job clients with one durable local owner. See
 [ADR0030](adr/0030-autofix-host.md) for the enrollment and recovery limits.

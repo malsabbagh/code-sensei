@@ -569,6 +569,51 @@ class RunService:
         from .story_routing import route_story
         return route_story(self._store, phase, request=request, run_id=run_id)
 
+    def prepare_code_task(self, *, task_input, operation_key):
+        """Normalize CodeTaskInput/v1 into durable keyed PreparedTask/v1."""
+        from .staged_workflow import prepare_code_task
+        return prepare_code_task(self._store, task_input=task_input, operation_key=operation_key)
+
+    def resolve_stage_route(self, config, stage, *, available_routes=None, required_capabilities=()):
+        """Resolve an exact stage route without hidden fallback."""
+        from .staged_workflow import resolve_stage_route
+        return resolve_stage_route(
+            config,
+            stage,
+            available_routes=available_routes,
+            required_capabilities=required_capabilities,
+        )
+
+    def project_stage_input(self, stage, request, *, sanitizer=None):
+        """Project allowlisted upstream fields into the closed outbound stage envelope."""
+        from .staged_workflow import project_stage_input
+        return project_stage_input(stage, request, sanitizer=sanitizer)
+
+    def record_implementation_plan(self, **kwargs):
+        """Validate and durably record an ImplementationPlan/v1 artifact and receipt."""
+        from .staged_workflow import record_implementation_plan
+        return record_implementation_plan(self._store, **kwargs)
+
+    def record_coder_proposal(self, **kwargs):
+        """Validate and durably record a WorkerProposal/v1 artifact and receipt."""
+        from .staged_workflow import record_coder_proposal
+        return record_coder_proposal(self._store, **kwargs)
+
+    def record_self_review_findings(self, **kwargs):
+        """Validate and durably record a RepairFindings/v1 artifact and receipt."""
+        from .staged_workflow import record_self_review_findings
+        return record_self_review_findings(self._store, **kwargs)
+
+    def invalidate_staged_dependents(self, *, run_id, revised_stage, reason):
+        """Invalidate only downstream dependent stage receipts after an upstream revision."""
+        from .staged_workflow import invalidate_dependents
+        return invalidate_dependents(self._store, run_id=run_id, revised_stage=revised_stage, reason=reason)
+
+    def staged_workflow_status(self, *, run_id):
+        """Return staged workflow receipts, status, and invariants without mutating state."""
+        from .staged_workflow import inspect_staged_workflow
+        return inspect_staged_workflow(self._store, run_id=run_id)
+
     def candidate_receipt(self, *, repository, candidate, run_id=None, local_review_digest=None):
         from .candidate_receipt import receipt
         return receipt(self._store, repository=repository, candidate=candidate, run_id=run_id,

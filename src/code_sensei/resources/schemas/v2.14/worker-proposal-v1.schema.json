@@ -1,0 +1,56 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:code-sensei:schema:v2.14:worker-proposal-v1",
+  "$comment": "Coder stage proposal; claims are never treated as evidence.",
+  "type": "object",
+  "properties": {
+    "schema": {"const": "sensei.code.worker-proposal/1.0"},
+    "artifact_id": {"type": "string", "minLength": 1},
+    "subject": {
+      "type": "object",
+      "properties": {
+        "repo": {"type": "string", "minLength": 1},
+        "base": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+        "head": {"type": ["string", "null"], "pattern": "^[0-9a-f]{40}$"}
+      },
+      "required": ["repo", "base", "head"],
+      "additionalProperties": false
+    },
+    "plan_digest": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "selected_step_ids": {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1}},
+    "base_commit": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+    "changed_paths": {"type": "array", "items": {"type": "string", "minLength": 1}},
+    "patch_refs": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "ref_id": {"type": "string", "minLength": 1},
+          "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+          "path": {"type": "string", "minLength": 1}
+        },
+        "required": ["ref_id", "sha256"],
+        "additionalProperties": false
+      }
+    },
+    "claimed_outcomes": {"type": "array", "items": {"type": "string"}},
+    "claimed_effects": {"type": "array", "items": {"type": "string"}},
+    "claims_are_evidence": {"const": false},
+    "summary": {"type": "string", "minLength": 1},
+    "digest": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+  },
+  "required": [
+    "schema",
+    "artifact_id",
+    "subject",
+    "plan_digest",
+    "selected_step_ids",
+    "base_commit",
+    "changed_paths",
+    "patch_refs",
+    "claims_are_evidence",
+    "summary",
+    "digest"
+  ],
+  "additionalProperties": false
+}
