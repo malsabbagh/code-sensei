@@ -347,8 +347,16 @@ class PersonaRecipeAndOverlayTests(unittest.TestCase):
             validate_persona_overlay(bad_dir_sym, overlay_dir=ov_dir)
         self.assertEqual(ctx.exception.code, "persona_overlay_invalid")
 
-        # Reject '..' traversal and absolute prompt paths.
-        for bad_path in ("../outside.md", str(outside), "/etc/passwd", "prompts/../api-compat.md"):
+        # Reject '..' traversal, absolute paths, and unsafe segment characters (RS-A9CAA5).
+        for bad_path in (
+            "../outside.md",
+            str(outside),
+            "/etc/passwd",
+            "prompts/../api-compat.md",
+            "prompts/bad:name.md",
+            'prompts/bad"quote.md',
+            "prompts/bad name.md",
+        ):
             with self.subTest(bad_path=bad_path):
                 bad = copy.deepcopy(overlay_doc)
                 bad["add"][0]["prompt"] = bad_path
@@ -767,6 +775,41 @@ class PersonaRecipeAndOverlayTests(unittest.TestCase):
         self.assertIn("advice", c_adv_env["payload"])
         self.assertIn(adv_rec["artifact"]["digest"], [u["artifact_digest"] for u in c_adv_env["upstream"]])
 
+        # RS-914491: unknown revised_stage refuses with stage_route_invalid before creating any blob.
+        blobs_before = store.db.execute("SELECT COUNT(*) FROM blobs").fetchone()[0]
+        with self.assertRaises(CodeSenseiError) as ctx_unk:
+            invalidate_dependents(store, run_id=run_id, revised_stage="nonexistent-stage", reason="Bad")
+        self.assertEqual(ctx_unk.exception.code, "stage_route_invalid")
+        self.assertEqual(ctx_unk.exception.exit_code, 2)
+        blobs_after = store.db.execute("SELECT COUNT(*) FROM blobs").fetchone()[0]
+        self.assertEqual(blobs_after, blobs_before)
+
+        # RS-956AB4 / RS-BE8D9C: built-in stage rejects advisory digest targeted at a different advice port.
+        from code_sensei.staged_workflow import _load_state, _validate_predecessor_receipts
+        cur_state = _load_state(store.db, run_id)
+        with self.assertRaises(CodeSenseiError) as ctx_port:
+            _validate_predecessor_receipts(
+                cur_state,
+                run_id=run_id,
+                stage="SelfReviewer",
+                predecessor_digests=[prepared["digest"], adv_rec["artifact"]["digest"]],
+                expected_digests=(prepared["digest"],),
+            )
+        self.assertEqual(ctx_port.exception.code, "stage_subject_mismatch")
+
+        # Advisory stage rejects undeclared upstream digest not in expected_depends_on.
+        with self.assertRaises(CodeSenseiError) as ctx_adv_dep:
+            _validate_predecessor_receipts(
+                cur_state,
+                run_id=run_id,
+                stage="early-advisor",
+                predecessor_digests=[prepared["digest"], plan_art["digest"]],
+                expected_digests=(prepared["digest"],),
+                is_advisory=True,
+                expected_depends_on=("PreparedTask",),
+            )
+        self.assertEqual(ctx_adv_dep.exception.code, "stage_subject_mismatch")
+
         # Revising ImplementationPlanner invalidates dependent advisory stage.
         inv = invalidate_dependents(store, run_id=run_id, revised_stage="ImplementationPlanner", reason="Replan")
         self.assertIn("api-compatibility", inv["invalidated_stages"])
@@ -1177,6 +1220,110 @@ class PersonaWorkflowRunnerTests(unittest.TestCase):
         self.assertTrue(follow_rej_res["verified_pass"])
         self.assertEqual(follow_rej_res["reuse_summary"]["reused_stages"], ["ImplementationPlanner"])
         self.assertEqual([c["stage"] for c in follow_rej_calls], ["api-compatibility", "Coder", "SelfReviewer"])
+
+        # RS-F88C73: mid-run exception (during SelfReviewer) preserves completed upstream cache.
+        crashed_run_id = str(uuid.uuid4())
+        def crashing_sr_executor(*, stage, route, envelope, attempt_id, output_schema):
+            if stage == "SelfReviewer":
+                raise CodeSenseiError("stage_provider_failed", "simulated mid-run crash")
+            return failing_sr_executor(stage=stage, route=route, envelope=envelope, attempt_id=attempt_id, output_schema=output_schema)
+
+        with self.assertRaises(CodeSenseiError) as ctx_crash:
+            run_staged_workflow(
+                self.store,
+                repository=repo,
+                base_commit=base,
+                config=_config(),
+                task=_task(),
+                run_id=crashed_run_id,
+                operation_key="op-crash-cache",
+                max_repairs=0,
+                overlay=ov_file,
+                stage_executor=crashing_sr_executor,
+            )
+        self.assertEqual(ctx_crash.exception.code, "stage_provider_failed")
+        crash_follow_calls: list[dict] = []
+        ov_file = self._write_overlay("Cache test prompt v4 (mutated!).", "SR prompt v1.")
+        crash_follow = run_staged_workflow(
+            self.store,
+            repository=repo,
+            base_commit=base,
+            config=_config(),
+            task=_task(),
+            run_id=str(uuid.uuid4()),
+            operation_key="op-follow-from-crash",
+            max_repairs=0,
+            overlay=ov_file,
+            base_run_id=crashed_run_id,
+            stage_executor=self._make_executor(crash_follow_calls),
+        )
+        self.assertTrue(crash_follow["verified_pass"])
+        self.assertEqual(crash_follow["reuse_summary"]["reused_stages"], ["ImplementationPlanner"])
+        self.assertEqual([c["stage"] for c in crash_follow_calls], ["api-compatibility", "Coder", "SelfReviewer"])
+
+        # RS-806841 / RS-981A4D: frozen run index stores repo & base_commit;
+        # disagreeing base_record vs cache_record fails closed with staged_workflow_corrupt.
+        idx_rec = self.store.setting(f"staged-workflow-live-run:{follow_res['run_id']}")
+        self.assertEqual(idx_rec["repo"], "repo")
+        self.assertEqual(idx_rec["base_commit"], base)
+        bad_cache = self.store.setting(f"staged-live-stage-cache:{follow_res['run_id']}")
+        bad_cache["repo"] = "other-repo"
+        with self.store.transaction() as db:
+            db.execute(
+                "INSERT INTO settings VALUES (?,?) ON CONFLICT(name) DO UPDATE SET document=excluded.document",
+                (f"staged-live-stage-cache:{follow_res['run_id']}", canonical_bytes(bad_cache).decode("utf-8")),
+            )
+        with self.assertRaises(CodeSenseiError) as ctx_disagree:
+            run_staged_workflow(
+                self.store,
+                repository=repo,
+                base_commit=base,
+                config=_config(),
+                task=_task(),
+                run_id=str(uuid.uuid4()),
+                operation_key="op-disagree-cache",
+                base_run_id=follow_res["run_id"],
+                stage_executor=self._make_executor([]),
+            )
+        self.assertEqual(ctx_disagree.exception.code, "staged_workflow_corrupt")
+
+        # RS-DB2611: tampered cached advisory output_digest fails closed with staged_workflow_corrupt.
+        tampered_run_id = str(uuid.uuid4())
+        tamper_ov = self._write_overlay("Stable prompt for tamper check.", "SR prompt v1.")
+        run_staged_workflow(
+            self.store,
+            repository=repo,
+            base_commit=base,
+            config=_config(),
+            task=_task(),
+            run_id=tampered_run_id,
+            operation_key="op-tamper-src",
+            max_repairs=0,
+            overlay=tamper_ov,
+            stage_executor=self._make_executor([]),
+        )
+        t_cache = self.store.setting(f"staged-live-stage-cache:{tampered_run_id}")
+        t_cache["stages"]["api-compatibility"]["output_digest"] = "0" * 64
+        with self.store.transaction() as db:
+            db.execute(
+                "INSERT INTO settings VALUES (?,?) ON CONFLICT(name) DO UPDATE SET document=excluded.document",
+                (f"staged-live-stage-cache:{tampered_run_id}", canonical_bytes(t_cache).decode("utf-8")),
+            )
+        with self.assertRaises(CodeSenseiError) as ctx_tamper:
+            run_staged_workflow(
+                self.store,
+                repository=repo,
+                base_commit=base,
+                config=_config(),
+                task=_task(),
+                run_id=str(uuid.uuid4()),
+                operation_key="op-tamper-reuse",
+                max_repairs=0,
+                overlay=tamper_ov,
+                base_run_id=tampered_run_id,
+                stage_executor=self._make_executor([]),
+            )
+        self.assertEqual(ctx_tamper.exception.code, "staged_workflow_corrupt")
 
     def test_optional_vs_mandatory_advisory_failure(self) -> None:
         repo, base = _init_repo(self.root)

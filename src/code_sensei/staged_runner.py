@@ -1628,6 +1628,7 @@ def _execute_advisory_stage(
         and sid in base_cache
         and not any(dep in upstream_invalidated for dep in stage_spec["depends_on"])
         and base_cache[sid].get("input_fingerprint") == fp
+        and base_cache[sid].get("prompt_sha256") == runtime_info["prompt_sha256"]
     )
     if can_reuse:
         cached = base_cache[sid]
@@ -1677,6 +1678,13 @@ def _execute_advisory_stage(
             usage_cost=cached.get("usage_cost", "unknown"),
             limitations=[f"Reused from base_run_id (fingerprint={fp[:12]})."],
         )
+        # RS-DB2611: verify reconstructed artifact digest matches cached digest when subject.head is deterministic.
+        if "Coder" not in stage_spec["depends_on"] and rec["artifact"]["digest"] != cached.get("output_digest"):
+            _refuse(
+                "staged_workflow_corrupt",
+                f"Cached advisory stage {sid!r} output_digest failed integrity verification.",
+                exit_code=70,
+            )
         if sid not in reused_stages:
             reused_stages.append(sid)
         cache_stages[sid] = copy.deepcopy(cached)
@@ -1862,16 +1870,29 @@ def run_staged_workflow(
 
     # Validate base_run_id (if supplied) strictly against (repo_label, base_commit)
     # BEFORE any Git subprocess. Accept either a frozen replayable run OR a
-    # stage-cache record from a held/rejected run so upstream stages remain reusable.
+    # stage-cache record from a held/rejected/interrupted run so upstream stages
+    # remain reusable; fail closed if both exist with disagreeing subjects.
     base_cache: dict[str, dict[str, Any]] = {}
     if base_run_id is not None:
         base_record = store.setting(_live_run_key(base_run_id))
         cache_record = store.setting(_live_cache_key(base_run_id))
-        subject_record = base_record if base_record is not None else cache_record
-        if subject_record is None:
+        if base_record is None and cache_record is None:
             _refuse("staged_workflow_not_found", f"No frozen base run or stage cache found for base_run_id {base_run_id!r}.", exit_code=3)
-        if type(subject_record) is not dict:
+        if base_record is not None and type(base_record) is not dict:
             _refuse("staged_workflow_corrupt", f"Base run record for {base_run_id!r} is malformed.", exit_code=70)
+        if cache_record is not None and type(cache_record) is not dict:
+            _refuse("staged_workflow_corrupt", f"Stage cache record for {base_run_id!r} is malformed.", exit_code=70)
+        if (
+            base_record is not None
+            and cache_record is not None
+            and (
+                base_record.get("repo") != cache_record.get("repo")
+                or base_record.get("base_commit") != cache_record.get("base_commit")
+            )
+        ):
+            _refuse("staged_workflow_corrupt", f"Base run record and stage cache disagree on subject for {base_run_id!r}.", exit_code=70)
+        subject_record = base_record if base_record is not None else cache_record
+        assert subject_record is not None
         if subject_record.get("repo") != repo_label or subject_record.get("base_commit") != base_commit:
             _refuse(
                 "stage_subject_mismatch",
@@ -1999,6 +2020,7 @@ def run_staged_workflow(
         total_calls += adv_calls
         advisory_outputs.append(adv_art)
         advice_by_consumer[adv_spec["deliver_to"]].append(_advice_entry_from_artifact(adv_art))
+        _save_stage_cache(store, run_id, cache_stages, repo=repo_label, base_commit=resolved_base)
 
     # --- Stage 1: ImplementationPlanner ---
     planner_spec = stage_spec_by_id["ImplementationPlanner"]
@@ -2116,6 +2138,7 @@ def run_staged_workflow(
         "prompt_sha256": planner_runtime["prompt_sha256"],
         "prompt_version": planner_runtime["prompt_version"],
     }
+    _save_stage_cache(store, run_id, cache_stages, repo=repo_label, base_commit=resolved_base)
 
     # --- Advisory stages before Coder ---
     for adv_spec in advisories_before["Coder"]:
@@ -2151,6 +2174,7 @@ def run_staged_workflow(
         total_calls += adv_calls
         advisory_outputs.append(adv_art)
         advice_by_consumer[adv_spec["deliver_to"]].append(_advice_entry_from_artifact(adv_art))
+        _save_stage_cache(store, run_id, cache_stages, repo=repo_label, base_commit=resolved_base)
 
     # --- Stage 2 & Stage 3 bounded loop ---
     coder_spec = stage_spec_by_id["Coder"]
@@ -2364,6 +2388,7 @@ def run_staged_workflow(
                 "prompt_sha256": coder_runtime["prompt_sha256"],
                 "prompt_version": coder_runtime["prompt_version"],
             }
+            _save_stage_cache(store, run_id, cache_stages, repo=repo_label, base_commit=resolved_base)
 
             # --- Advisory stages before SelfReviewer ---
             for adv_spec in advisories_before["SelfReviewer"]:
@@ -2397,6 +2422,10 @@ def run_staged_workflow(
                     executed_stages=executed_stages,
                 )
                 total_calls += adv_calls
+                advisory_outputs = [
+                    item for item in advisory_outputs
+                    if item["specialist_id"] != adv_spec["id"]
+                ]
                 advisory_outputs.append(adv_art)
                 if attempt > 0:
                     advice_by_consumer[adv_spec["deliver_to"]] = [
@@ -2404,6 +2433,7 @@ def run_staged_workflow(
                         if item["specialist_id"] != adv_spec["id"]
                     ]
                 advice_by_consumer[adv_spec["deliver_to"]].append(_advice_entry_from_artifact(adv_art))
+                _save_stage_cache(store, run_id, cache_stages, repo=repo_label, base_commit=resolved_base)
 
             # --- Stage 3: SelfReviewer (zero prior transcript) ---
             sr_attempt_id = f"{operation_key}:self-review:{attempt}"

@@ -1352,11 +1352,14 @@ def _validate_predecessor_receipts(
     predecessor_digests: list[str],
     expected_digests: tuple[str, ...] = (),
     is_advisory: bool = False,
+    expected_depends_on: tuple[str, ...] | None = None,
 ) -> None:
     """Bind ``predecessor_digests`` to currently valid active upstream receipt(s)."""
     if is_advisory:
         allowed_digests: set[str] = set()
-        for name, entries in state["stages"].items():
+        allowed_sources = set(expected_depends_on) if expected_depends_on is not None else set(state["stages"])
+        for name in allowed_sources:
+            entries = state["stages"].get(name, [])
             active = entries[-1] if entries else None
             if active is not None and active.get("status") == "valid":
                 allowed_digests.add(active["output_digest"])
@@ -1370,7 +1373,7 @@ def _validate_predecessor_receipts(
         if unexpected:
             _refuse(
                 "stage_subject_mismatch",
-                f"Advisory stage {stage!r} predecessor_digests contains stale or unknown digest(s) {unexpected}.",
+                f"Advisory stage {stage!r} predecessor_digests contains stale or undeclared digest(s) {unexpected}.",
             )
         return
 
@@ -1412,12 +1415,17 @@ def _validate_predecessor_receipts(
         if active is not None and active.get("status") == "valid":
             allowed_digests.add(active["output_digest"])
 
-    # Allow valid recorded advisory stage outputs as explicit predecessor bindings.
+    # Allow valid recorded advisory stage outputs ONLY when targeted at this stage's advice port.
+    expected_advice_port = f"{stage}.advice"
     for sname, s_entries in state["stages"].items():
         if sname in ALL_STAGE_NAMES:
             continue
         s_active = s_entries[-1] if s_entries else None
-        if s_active is not None and s_active.get("status") == "valid":
+        if (
+            s_active is not None
+            and s_active.get("status") == "valid"
+            and s_active.get("deliver_to") == expected_advice_port
+        ):
             allowed_digests.add(s_active["output_digest"])
 
     if missing_or_stale:
@@ -1589,6 +1597,11 @@ def _persist_stage_record(
         }
 
     state_snap = _load_state(store.db, run_id)
+    expected_deps = (
+        tuple(advisory_meta.get("depends_on", ()))
+        if is_advisory and advisory_meta is not None
+        else None
+    )
     _validate_predecessor_receipts(
         state_snap,
         run_id=run_id,
@@ -1596,6 +1609,7 @@ def _persist_stage_record(
         predecessor_digests=receipt["predecessor_digests"],
         expected_digests=expected_predecessors,
         is_advisory=is_advisory,
+        expected_depends_on=expected_deps,
     )
     snap_entries = list(state_snap["stages"].get(stage, []))
     snap_active = snap_entries[-1] if snap_entries else None
@@ -1644,6 +1658,7 @@ def _persist_stage_record(
             predecessor_digests=receipt["predecessor_digests"],
             expected_digests=expected_predecessors,
             is_advisory=is_advisory,
+            expected_depends_on=expected_deps,
         )
         entries = list(state["stages"].get(stage, []))
         prior_active = entries[-1] if entries else None
@@ -2232,6 +2247,8 @@ def invalidate_dependents(
 ) -> dict[str, Any]:
     """Invalidate only downstream dependent stage receipts, preserving unaffected upstream receipts."""
     run_id = _uuid_str(run_id, "run_id", code="stage_artifact_invalid")
+    if type(revised_stage) is not str or not revised_stage.strip():
+        _refuse("stage_route_invalid", f"Unknown revised_stage {revised_stage!r}.", exit_code=2)
     reason = _nonempty_str(reason, "reason", code="stage_artifact_invalid")
     state_snap = _load_state(store.db, run_id)
     if revised_stage not in ALL_STAGE_NAMES and revised_stage not in state_snap["stages"]:

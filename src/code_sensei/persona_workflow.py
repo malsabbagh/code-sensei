@@ -78,6 +78,7 @@ RESERVED_PERSONA_IDS = frozenset({
     "overlay",
 })
 _PERSONA_ID_RE = re.compile(r"^[a-z][a-z0-9_-]{1,63}$")
+_PROMPT_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 _OVERLAY_ALLOWED_KEYS = frozenset({"schema", "recipe", "overrides", "add"})
 _OVERRIDE_ALLOWED_KEYS = frozenset({"prompt", "prompt_version", "route", "qualified_skills"})
@@ -338,8 +339,13 @@ def _resolve_relative_prompt(raw_prompt: Any, *, overlay_dir: Path | None, label
     if raw.startswith(("/", "~", "-")) or any(ch in raw for ch in ("\\", "\x00", "\n", "\r")):
         _refuse("persona_overlay_invalid", f"{label} must be a safe relative POSIX path.", exit_code=2)
     posix = PurePosixPath(raw)
-    if posix.is_absolute() or any(part in ("", ".", "..") for part in raw.rstrip("/").split("/")):
-        _refuse("persona_overlay_invalid", f"{label} must not traverse directories or use absolute paths.", exit_code=2)
+    segments = raw.rstrip("/").split("/")
+    if posix.is_absolute() or any(part in ("", ".", "..") or not _PROMPT_SEGMENT_RE.fullmatch(part) for part in segments):
+        _refuse(
+            "persona_overlay_invalid",
+            f"{label} contains unsafe or unsupported path segment characters (allowed: [A-Za-z0-9._-]).",
+            exit_code=2,
+        )
     rel_posix = posix.as_posix().rstrip("/")
     if not rel_posix or rel_posix == ".":
         _refuse("persona_overlay_invalid", f"{label} must name a regular file.", exit_code=2)
