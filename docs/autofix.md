@@ -156,3 +156,51 @@ The [decision record](adr/0028-autofix-operation.md) describes compatibility
 and rollback. The [installed tests](../tests/test_autofix.py) exercise
 synthetic processes, interruption and private recovery. They do not qualify a
 live provider, hosted persistence, deployment or publication.
+
+## Contained executable checks (`sensei.autofix-oracle/2`)
+
+Alongside the existing data-only `sensei.autofix-oracle/1` (`json-fields`)
+and historical `autofix-offline-controls/1` procedures (both preserved
+unchanged), `sensei.autofix-oracle/2` adds `kind: "contained-checks"` for
+trusted, operator-frozen executable checks covering localized single- or
+multi-file repairs authorized in `request["files"]`. Unknown or unqualified
+kinds (such as `isolated-python`) continue to fail closed with
+`autofix_sandbox_unavailable`.
+
+### Contract and containment boundaries
+
+- **Strict check list:** 2–32 entries with unique `id` values. Index `0` is the
+  defect check (`before_exit_code != 0`, `expected_exit_code == 0`); indices
+  `>= 1` are regression checks (`before_exit_code == 0`,
+  `expected_exit_code == 0`). Each entry specifies `timeout_seconds` (`1..30`),
+  `max_output_bytes` (`1024..262144`) and optional `before_stdout_substring` /
+  `expected_stdout_substring`.
+- **Allowlisted argv:** only `["python3", "-I", ...]` (mapped directly to
+  `sys.executable` with no `shell=True`). Shell metacharacters, backslashes,
+  newlines, NUL bytes, absolute paths, `..` traversal, symlinks and protected
+  policy/workflow/CODEOWNERS paths are rejected in both `argv` and
+  `request["files"]` with `autofix_invalid_oracle`. No PR-defined check runner
+  is accepted.
+- **Materialization and cleanup:** each observation materializes the exact
+  `original` or `candidate` Git tree files into a fresh `0o700` temporary
+  directory outside both `store` and `repository` (no `.git`, no symlinks, no
+  hooks, modes restricted to `0o600`/`0o700`), runs each check via
+  `run_bounded(..., env=minimal_environment())`, and deletes the temporary
+  directory in `finally`.
+- **Proof and gates:** private observation proofs record per-check
+  `{id, exit_code, timed_out, output_limited, stdout_sha256, stderr_sha256, before_matched, expected_matched}`
+  and hash `process.py` in the `autofix-contained-checks/2` environment binding
+  (leaving `autofix-data-only/1` untouched for `sensei.autofix-oracle/1`).
+  All `#122` gates apply: already-passing baseline → `disputed`; baseline
+  regression failure → `inconclusive`/`unrelated_failure`; candidate regression
+  or unfixed defect → `failed`; replay executes zero extra checks;
+  `publication: null`; `independently_accepted: false`.
+- **Remaining live boundary:** the [executable check tests](../tests/test_autofix_executable.py)
+  verify `sensei.autofix-oracle/2` multi-file Python repairs and chain
+  installed-wheel `#122` → `#123` (hosted controller restart recovery with zero
+  extra provider calls) → `#124` (expected-head publisher with counting
+  synthetic GraphQL transport, moved-head refusal, lost-ack reconciliation and
+  zero duplicate commits). They do **not** run or authorize live hosted GitHub
+  Actions, a single-repository fine-grained PAT credential, or the live
+  ReviewSensei `#823` canary; those require separate explicit owner
+  authorization and secret provisioning outside chat without weakening any gate.

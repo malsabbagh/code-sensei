@@ -171,7 +171,12 @@ def _phase(check, *, read_only, candidate=None, previous=None):
     store.put_blob(check.raw, redaction_version="private-v1")
     if subject.diff is not None:
         store.put_blob(subject.diff, media_type="text/x-diff", redaction_version="private-v1")
-    proof = {"subject": intent, "observation": checks.observe(check.oracle, request, original, candidate)}
+    if check.oracle.get("schema") == "sensei.autofix-oracle/2":
+        observed = checks.observe(check.oracle, request, original, candidate,
+                                  exclude_roots=(store.root, check.repository))
+    else:
+        observed = checks.observe(check.oracle, request, original, candidate)
+    proof = {"subject": intent, "observation": observed}
     store.put_blob(canonical_bytes(proof), redaction_version="private-v1")
     receipt = _receipt(request, subject, previous, proof, check.oracle)
     if checks.frozen_oracle(check.oracle_path, request, check.repository)[1] != check.raw:

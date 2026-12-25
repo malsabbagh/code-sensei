@@ -449,6 +449,7 @@ include tests/test_artifact_io.py
 include tests/test_artifact_store.py
 include tests/test_authority.py
 include tests/test_autofix.py
+include tests/test_autofix_executable.py
 include tests/test_autofix_host.py
 include tests/test_autofix_preservation.py
 include tests/test_autofix_publish.py
