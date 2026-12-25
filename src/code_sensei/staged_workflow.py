@@ -30,6 +30,7 @@ from typing import Any, Callable
 from jsonschema import Draft202012Validator
 
 from .errors import CodeSenseiError
+from .sanitization import SanitizationSession
 from .validation import canonical_bytes, digest, loads, screen_sensitive
 
 STAGE_CONFIG_SCHEMA = "sensei.code.staged-workflow-config/1"
@@ -639,15 +640,36 @@ def _normalize_claims(items: Any, field: str, allowed_keys: frozenset[str], requ
     return out
 
 
-def _apply_sanitizer(stage: str, payload: dict[str, Any], sanitizer: Callable[[dict[str, Any]], dict[str, Any]] | None) -> tuple[dict[str, Any], dict[str, Any]]:
+def _apply_sanitizer(
+    stage: str,
+    payload: dict[str, Any],
+    sanitizer: SanitizationSession | Callable[[dict[str, Any]], dict[str, Any]] | None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
     _reject_floats_and_non_json(payload)
     _reject_forbidden_history(payload, label=f"{stage}.payload")
     if sanitizer is None:
         screen_sensitive(payload)
         return payload, {"applied": False, "id": "none", "version": "none"}
-    if not callable(sanitizer):
-        _refuse("stage_projection_invalid", "sanitizer must be callable when provided.", exit_code=2)
-    sanitized = sanitizer(copy.deepcopy(payload))
+    if isinstance(sanitizer, SanitizationSession):
+        sanitized = sanitizer.sanitize_structure(copy.deepcopy(payload), path_label=f"stage:{stage}")
+        report = sanitizer.report()
+        meta: dict[str, Any] = {
+            "applied": True,
+            "id": report["backend"],
+            "version": report["sanitizer_version"],
+            "report": report,
+        }
+    else:
+        if not callable(sanitizer):
+            _refuse("stage_projection_invalid", "sanitizer must be callable when provided.", exit_code=2)
+        sanitized = sanitizer(copy.deepcopy(payload))
+        sanitizer_id = getattr(sanitizer, "sanitizer_id", None) or getattr(sanitizer, "session_id", None) or getattr(sanitizer, "__name__", "custom")
+        sanitizer_version = getattr(sanitizer, "version", "1.0")
+        meta = {
+            "applied": True,
+            "id": str(sanitizer_id) if type(sanitizer_id) is str and sanitizer_id.strip() else "custom",
+            "version": str(sanitizer_version) if type(sanitizer_version) is str and sanitizer_version.strip() else "1.0",
+        }
     if type(sanitized) is not dict:
         _refuse("stage_projection_invalid", "sanitizer must return a JSON object.", exit_code=2)
     _reject_floats_and_non_json(sanitized)
@@ -662,13 +684,7 @@ def _apply_sanitizer(stage: str, payload: dict[str, Any], sanitizer: Callable[[d
     if sanitized.get("chat_history_included") is not False:
         _refuse("stage_projection_invalid", "chat_history_included must remain false after sanitization.", exit_code=2)
     screen_sensitive(sanitized)
-    sanitizer_id = getattr(sanitizer, "sanitizer_id", None) or getattr(sanitizer, "session_id", None) or getattr(sanitizer, "__name__", "custom")
-    sanitizer_version = getattr(sanitizer, "version", "1.0")
-    return sanitized, {
-        "applied": True,
-        "id": str(sanitizer_id) if type(sanitizer_id) is str and sanitizer_id.strip() else "custom",
-        "version": str(sanitizer_version) if type(sanitizer_version) is str and sanitizer_version.strip() else "1.0",
-    }
+    return sanitized, meta
 
 
 def _build_envelope(
@@ -973,7 +989,7 @@ def project_stage_input(
     stage: str,
     request: dict[str, Any],
     *,
-    sanitizer: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+    sanitizer: SanitizationSession | Callable[[dict[str, Any]], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Validate and project a JSON request dict into the outbound envelope for ``stage``."""
     if stage not in STAGES:
@@ -982,7 +998,8 @@ def project_stage_input(
         _refuse("stage_projection_invalid", "Projection request must be a JSON object.", exit_code=2)
     _reject_floats_and_non_json(request)
     _reject_forbidden_history(request, label=f"{stage} projection request")
-    screen_sensitive(request)
+    if sanitizer is None:
+        screen_sensitive(request)
     allowed = _PROJECT_ALLOWED_KWARGS[stage]
     extra = set(request) - allowed
     if extra:

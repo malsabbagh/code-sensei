@@ -1161,5 +1161,142 @@ class SessionSharingSanitizationTests(unittest.TestCase):
             self.assertIn("[REDACTED]", exported_c["items"][0]["content"])
 
 
+class StagedWorkflowSanitizationTests(unittest.TestCase):
+    def test_shared_sanitization_session_across_planner_coder_and_self_reviewer(self):
+        from code_sensei.staged_workflow import (
+            build_coder_input,
+            build_planner_input,
+            build_self_reviewer_input,
+            prepare_code_task,
+            record_implementation_plan,
+        )
+        from code_sensei.store import Store
+
+        base = "a" * 40
+        head = "b" * 40
+        skill = {"skill_id": "code-sensei-run", "version": "1.0.0", "sha256": "1" * 64}
+        run_id = "00000000-0000-4000-8000-000000000136"
+        with tempfile.TemporaryDirectory() as tmp, Store(Path(tmp) / "state") as store:
+            prep_res = prepare_code_task(
+                store,
+                task_input={
+                    "schema": "CodeTaskInput/v1",
+                    "run_id": run_id,
+                    "repository": "org/repo",
+                    "base_commit": base,
+                    "story_id": "STORY-136",
+                    "goal": "Sanitize outbound staged projections.",
+                    "acceptance_criteria": ["Zero raw synthetic secrets in stage envelopes."],
+                    "permitted_write_scope": ["src/app.py"],
+                    "read_scope": ["src/"],
+                    "qualified_skills": [skill],
+                },
+                operation_key="prep-136",
+            )
+            prepared = prep_res["artifact"]
+            plan_res = record_implementation_plan(
+                store,
+                run_id=run_id,
+                operation_key="plan-136",
+                prepared_task=prepared,
+                plan={
+                    "subject": {"repo": "org/repo", "base": base, "head": None},
+                    "prepared_task_digest": prepared["digest"],
+                    "base_commit": base,
+                    "summary": "Update src/app.py safely.",
+                    "steps": [
+                        {
+                            "step_id": "step-1",
+                            "order": 1,
+                            "description": "Edit src/app.py",
+                            "target_paths": ["src/app.py"],
+                            "verification_checks": ["unit-tests"],
+                        }
+                    ],
+                    "scope_summary": ["src/app.py"],
+                    "risks": [],
+                },
+                attempt_id="plan-attempt-1",
+                requested_route={"provider": "local-planner", "model": "planner-v1", "qualified": True},
+                qualified_skills=[skill],
+            )
+            plan = plan_res["artifact"]
+
+            session = SanitizationSession(task_scope="staged-136")
+            planner_env = build_planner_input(
+                prepared_task=prepared,
+                source_snippets=[
+                    {
+                        "path": "src/app.py",
+                        "content": f"# owner {SYNTH_EMAIL}\nTOKEN = '{SYNTH_GH}'\n",
+                    }
+                ],
+                qualified_skills=[skill],
+                sanitizer=session,
+            )
+            coder_env = build_coder_input(
+                prepared_task=prepared,
+                implementation_plan=plan,
+                selected_step_ids=["step-1"],
+                read_context=[
+                    {
+                        "path": "src/app.py",
+                        "content": f"CONTACT = '{SYNTH_EMAIL}'\nDB = '{SYNTH_CRED_URL}'\n",
+                    }
+                ],
+                writable_outputs=["src/app.py"],
+                qualified_skills=[skill],
+                attempt_id="attempt-1",
+                targeted_diagnostic={
+                    "diagnostic_id": "diag-1",
+                    "check_id": "unit-tests",
+                    "summary": f"Auth failed for {SYNTH_EMAIL} using {SYNTH_GH}",
+                    "path": "src/app.py",
+                    "line": 2,
+                    "excerpt": f"TOKEN = '{SYNTH_GH}'",
+                },
+                sanitizer=session,
+            )
+            reviewer_env = build_self_reviewer_input(
+                prepared_task=prepared,
+                actual_diff=(
+                    f"diff --git a/src/app.py b/src/app.py\n"
+                    f"+# owner {SYNTH_EMAIL}\n"
+                    f"+HOST = '{SYNTH_IPV4}'\n"
+                ),
+                candidate_commit=head,
+                claimed_outcomes=[
+                    {"criterion_id": "c1", "claim": f"Updated for {SYNTH_EMAIL}", "evidence_ref": "unit-tests"}
+                ],
+                claimed_effects=[{"effect": "local_edit", "target": "src/app.py", "status": "completed"}],
+                qualified_skills=[skill],
+                sanitizer=session,
+            )
+
+            envelopes = (planner_env, coder_env, reviewer_env)
+            combined = json.dumps(envelopes)
+            for secret in (SYNTH_EMAIL, SYNTH_GH, SYNTH_CRED_URL, SYNTH_IPV4):
+                self.assertNotIn(secret, combined)
+
+            # Same email placeholder is preserved consistently across all three stages.
+            planner_snippet = planner_env["payload"]["source_snippets"][0]["content"]
+            email_ph = planner_snippet.split("# owner ")[1].split("\n")[0]
+            self.assertRegex(email_ph, r"^<<CS_EMAIL_\d+>>$")
+            self.assertIn(email_ph, coder_env["payload"]["read_context"][0]["content"])
+            self.assertIn(email_ph, coder_env["payload"]["targeted_diagnostic"]["summary"])
+            self.assertIn(email_ph, reviewer_env["payload"]["actual_diff"])
+            self.assertIn(email_ph, reviewer_env["payload"]["claimed_outcomes"][0]["claim"])
+
+            # Report validates cleanly and never leaks raw values.
+            report = session.report()
+            validate_sanitization_report(report)
+            self.assertEqual(report["status"], "sanitized")
+            self.assertIn("stage:ImplementationPlanner", report["covered_paths"])
+            self.assertIn("stage:Coder", report["covered_paths"])
+            self.assertIn("stage:SelfReviewer", report["covered_paths"])
+            for secret in (SYNTH_EMAIL, SYNTH_GH, SYNTH_CRED_URL, SYNTH_IPV4):
+                self.assertNotIn(secret, json.dumps(report))
+
+
 if __name__ == "__main__":
     unittest.main()
