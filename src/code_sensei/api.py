@@ -656,6 +656,69 @@ class RunService:
         from .build_receipt import verify_build_receipt as _verify
         return _verify(receipt, observation, expected=expected, attestation=attestation)
 
+    def reconcile_delivery_integrity(
+        self,
+        *,
+        contract,
+        candidate,
+        observed_operations,
+        observed_checks,
+        claims,
+        operation_key,
+        repository,
+        build_receipt=None,
+        candidate_receipt=None,
+    ):
+        """Reconcile a delivery contract against trusted Git inventories and observations (#135)."""
+        from .delivery_integrity import reconcile_delivery_integrity as _reconcile
+        return _reconcile(
+            self._store,
+            contract=contract,
+            candidate=candidate,
+            observed_operations=observed_operations,
+            observed_checks=observed_checks,
+            claims=claims,
+            operation_key=operation_key,
+            repository=repository,
+            build_receipt=build_receipt,
+            candidate_receipt=candidate_receipt,
+        )
+
+    def inspect_delivery_integrity(self, *, operation_key):
+        """Read a retained IntegrityReceipt/v1 without re-running Git (#135)."""
+        from .delivery_integrity import inspect_delivery_integrity as _inspect
+        return _inspect(self._store, operation_key=operation_key)
+
+    def verify_delivery_integrity(self, receipt, *, expected_contract=None):
+        """Pure offline verification of an IntegrityReceipt/v1 with zero subprocesses (#135)."""
+        from .delivery_integrity import verify_delivery_integrity_receipt as _verify
+        return _verify(receipt, expected_contract=expected_contract)
+
+    def build_candidate_handoff(
+        self,
+        *,
+        integrity_receipt,
+        task_revision,
+        plan_revision=None,
+        build_receipt=None,
+        outstanding_gaps=(),
+    ):
+        """Build and persist a closed CandidateHandoff/v1 from a verified IntegrityReceipt/v1 (#135)."""
+        from .delivery_integrity import build_candidate_handoff as _handoff
+        return _handoff(
+            self._store,
+            integrity_receipt=integrity_receipt,
+            task_revision=task_revision,
+            plan_revision=plan_revision,
+            build_receipt=build_receipt,
+            outstanding_gaps=outstanding_gaps,
+        )
+
+    def inspect_candidate_handoff(self, *, handoff_digest):
+        """Read and verify a retained CandidateHandoff/v1 by digest (#135)."""
+        from .delivery_integrity import inspect_candidate_handoff as _inspect_handoff
+        return _inspect_handoff(self._store, handoff_digest=handoff_digest)
+
     def handoff_proof(self, run_id, *, spec_digest, artifact_sha256=None):
         """Read back a stopped handoff with the expected task and artifact identities."""
         from .artifact_handoff import handoff_proof

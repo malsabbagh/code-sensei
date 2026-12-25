@@ -42,6 +42,7 @@ include docs/adr/0029-autofix-verification.md
 include docs/adr/0030-autofix-host.md
 include docs/adr/0031-autofix-publish.md
 include docs/adr/0032-local-model-context-sanitization.md
+include docs/adr/0033-delivery-integrity-reconciliation.md
 include docs/adr/0034-staged-implementation-workflow.md
 include docs/antigravity-protocol.md
 include docs/architecture.md
@@ -55,6 +56,7 @@ include docs/claude-protocol.md
 include docs/configured-providers.md
 include docs/contracts.md
 include docs/cursor-protocol.md
+include docs/delivery-integrity.md
 include docs/examples/handoff-campaign/artifacts/plan.txt
 include docs/examples/handoff-campaign/campaign.json
 include docs/examples/handoff-campaign/evidence/a-cancel.json
@@ -126,6 +128,7 @@ include src/code_sensei/cli.py
 include src/code_sensei/command_sandbox.py
 include src/code_sensei/configured_handoff.py
 include src/code_sensei/contracts.py
+include src/code_sensei/delivery_integrity.py
 include src/code_sensei/docker_backend.py
 include src/code_sensei/errors.py
 include src/code_sensei/evidence.py
@@ -270,7 +273,9 @@ include src/code_sensei/resources/schemas/v2.13/sensei-review-1.0.schema.json
 include src/code_sensei/resources/schemas/v2.13/sensei-review-request-1.0.schema.json
 include src/code_sensei/resources/schemas/v2.13/sensei-task-1.0.schema.json
 include src/code_sensei/resources/schemas/v2.13/story-routing.schema.json
+include src/code_sensei/resources/schemas/v2.14/candidate-handoff.schema.json
 include src/code_sensei/resources/schemas/v2.14/implementation-plan-v1.schema.json
+include src/code_sensei/resources/schemas/v2.14/integrity-receipt.schema.json
 include src/code_sensei/resources/schemas/v2.14/local-sanitization.schema.json
 include src/code_sensei/resources/schemas/v2.14/prepared-task-v1.schema.json
 include src/code_sensei/resources/schemas/v2.14/repair-findings-v1.schema.json
@@ -467,6 +472,7 @@ include tests/test_cursor_driver.py
 include tests/test_cursor_protocol.py
 include tests/test_cursor_store.py
 include tests/test_cutover_history.py
+include tests/test_delivery_integrity.py
 include tests/test_distribution.py
 include tests/test_docker_backend.py
 include tests/test_evidence.py

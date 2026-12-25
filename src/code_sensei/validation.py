@@ -139,6 +139,28 @@ def load_json(path: str | Path, *, max_bytes: int = MAX_DOCUMENT_BYTES) -> dict[
     return loads(data, max_bytes=max_bytes)
 
 
+def load_json_list(path: str | Path, *, max_bytes: int = MAX_DOCUMENT_BYTES) -> list[Any]:
+    """Read a strict, bounded UTF-8 JSON array without floats or duplicate keys."""
+    limit = min(max_bytes, MAX_DOCUMENT_BYTES)
+    try:
+        with Path(path).open("rb") as handle:
+            raw = handle.read(limit + 1)
+    except OSError as exc:
+        raise CodeSenseiError("document_unreadable", "The requested JSON document cannot be read.") from exc
+    if len(raw) > limit:
+        raise _invalid("The JSON input exceeds its byte limit.", "document_too_large")
+    try:
+        value = json.loads(raw.decode("utf-8", errors="strict"), object_pairs_hook=_pairs, parse_float=_no_float, parse_constant=_no_float)
+    except CodeSenseiError:
+        raise
+    except (ValueError, UnicodeError, RecursionError) as exc:
+        raise _invalid("The input is not a bounded UTF-8 JSON document.", "invalid_json") from exc
+    if type(value) is not list:
+        raise _invalid("A JSON array root is required.")
+    _bounded(value)
+    return value
+
+
 def schema_names(*, version: str = "1.0") -> tuple[str, ...]:
     if version == "1.0":
         return SCHEMA_NAMES

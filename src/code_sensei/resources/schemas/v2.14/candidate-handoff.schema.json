@@ -1,0 +1,105 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:code-sensei:schema:v2.14:candidate-handoff",
+  "$comment": "Closed CandidateHandoff/v1 envelope (sensei.code.candidate-handoff/1.0). Carries exact candidate lineage and integrity/build digests without substituting QA or native review approval.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "subject",
+    "task_revision",
+    "plan_revision",
+    "integrity_status",
+    "integrity_status_admissible",
+    "integrity_receipt_digest",
+    "build_receipt_digest",
+    "build_lineage",
+    "outstanding_gaps",
+    "qa_passed",
+    "native_review_approved",
+    "delivery_authorized",
+    "publication",
+    "digest"
+  ],
+  "properties": {
+    "schema": {
+      "const": "sensei.code.candidate-handoff/1.0"
+    },
+    "subject": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["repo", "base", "head", "tree", "diff_sha256"],
+      "properties": {
+        "repo": { "type": "string", "minLength": 1 },
+        "base": { "type": "string", "pattern": "^[0-9a-f]{40}$" },
+        "head": { "type": "string", "pattern": "^[0-9a-f]{40}$" },
+        "tree": { "type": "string", "pattern": "^[0-9a-f]{40}$" },
+        "diff_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+      }
+    },
+    "task_revision": {
+      "type": "string",
+      "minLength": 1
+    },
+    "plan_revision": {
+      "type": ["string", "null"],
+      "minLength": 1
+    },
+    "integrity_status": {
+      "enum": ["verified_pass", "rejected", "held", "not_observable"]
+    },
+    "integrity_status_admissible": {
+      "type": "boolean"
+    },
+    "integrity_receipt_digest": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "build_receipt_digest": {
+      "type": ["string", "null"],
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "build_lineage": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": [
+        "receipt_id",
+        "operation_id",
+        "stage",
+        "scope",
+        "base_commit",
+        "commit",
+        "tree",
+        "diff_sha256",
+        "output_sha256",
+        "authenticated",
+        "matched"
+      ],
+      "properties": {
+        "receipt_id": { "type": "string", "minLength": 1 },
+        "operation_id": { "type": "string", "minLength": 1 },
+        "stage": { "enum": ["baseline", "pre_merge", "landed"] },
+        "scope": { "enum": ["story", "integrated_feature", "release"] },
+        "base_commit": { "type": "string", "pattern": "^[0-9a-f]{40}$" },
+        "commit": { "type": "string", "pattern": "^[0-9a-f]{40}$" },
+        "tree": { "type": "string", "pattern": "^[0-9a-f]{40}$" },
+        "diff_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "output_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "authenticated": { "type": "boolean" },
+        "matched": { "type": "boolean" }
+      }
+    },
+    "outstanding_gaps": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 }
+    },
+    "qa_passed": { "const": false },
+    "native_review_approved": { "const": false },
+    "delivery_authorized": { "const": false },
+    "publication": { "type": "null" },
+    "digest": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    }
+  }
+}
