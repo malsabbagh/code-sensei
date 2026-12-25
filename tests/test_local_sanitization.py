@@ -1126,6 +1126,40 @@ class SessionSharingSanitizationTests(unittest.TestCase):
                 )
             self.assertEqual(leak_ctx.exception.code, "sensitive_input")
 
+            # Caller-supplied explicit secrets must also be scrubbed in sanitize_and_continue mode.
+            custom_secret = "CustomOpaqueLiteral98765"
+            raw_c = f"payload carries {custom_secret} safely.".encode("utf-8")
+            grant_c = SessionShareGrant(
+                grant_id="share-136-secret",
+                source_identity=SourceIdentity("codex", "1.0.0", "sess-136", "b" * 64),
+                selected_content=(
+                    SelectedContent("c1", "handoff/c.md", hashlib.sha256(raw_c).hexdigest(), len(raw_c), "sanitized_context"),
+                ),
+                destination="dest-alpha",
+                owner="owner-alice",
+                created_at="2026-12-25T05:00:00Z",
+                expires_at="2026-12-26T05:00:00Z",
+                retention_policy="7d-delete",
+                mode="sanitized-handoff",
+            )
+            exported_c = export_selected(
+                policy=SharingPolicy(enabled=True, approved_destinations=frozenset({"dest-alpha"})),
+                grant=grant_c,
+                payloads={"c1": raw_c},
+                target_cli_name="claude-code",
+                target_cli_version="2.0.0",
+                requested_destination="dest-alpha",
+                requested_owner="owner-alice",
+                worker_id="worker-1",
+                ownership=SessionOwnershipRegistry(),
+                ledger=ledger,
+                now_utc=datetime(2026, 12, 25, 6, 0, 0, tzinfo=timezone.utc),
+                secrets=(custom_secret,),
+                sanitize_and_continue=True,
+            )
+            self.assertNotIn(custom_secret, exported_c["items"][0]["content"])
+            self.assertIn("[REDACTED]", exported_c["items"][0]["content"])
+
 
 if __name__ == "__main__":
     unittest.main()

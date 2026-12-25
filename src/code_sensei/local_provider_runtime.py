@@ -557,9 +557,19 @@ def run(store, provider, *, request, output=None, _run_id=None, _admit=None, _de
                 # A poisoned sink remains partial evidence, never byte closure.
                 closure = None
         code = getattr(exc, "code", "provider_local_io")
+        try:
+            sanitization_report = sanitization_session.report()
+        except CodeSenseiError:
+            sanitization_report = {
+                "schema": "sensei.local-sanitization/1.0",
+                "mode": "local-offline",
+                "status": "unavailable",
+                "continue_allowed": False,
+                "review_hold_introduced": True,
+            }
         record = _event(store, record, root, "failed" if claimed else "blocked", error=code,
                         remote_usage="unknown" if claimed else "not_sent", process=process, capture=closure,
-                        sanitization=sanitization_session.report())
+                        sanitization=sanitization_report)
         if code in {"sanitization_unavailable", "sanitization_restricted"} and not claimed:
             raise CodeSenseiError(code, exc.message, exit_code=3, effect_outcome="not_sent") from exc
         _fail(code, "The provider attempt stopped; inspect retained evidence without redispatch.", uncertain=claimed)

@@ -558,6 +558,8 @@ def export_selected(
                     text,
                     path_label=f"handoff:{item.artifact_id}:{item.relative_path}",
                 )
+                if secrets:
+                    sanitized = redact_secrets(sanitized, secrets=secrets)
                 # Defense-in-depth: never silently export a credential pattern
                 # that a minimal or custom sanitizer failed to remove.
                 screen_sensitive({"artifact_id": item.artifact_id, "text": sanitized})
