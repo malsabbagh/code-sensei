@@ -18,6 +18,7 @@ import uuid
 from .artifact_io import read_regular, _parent, _unchanged_directories
 from .errors import CodeSenseiError
 from .local_provider_artifacts import validate_response
+from .local_sanitizer import privacy_task
 from .local_provider_capture import PrivateCapture
 from .local_provider_contract import ProviderLimits
 from .local_provider_tasks import prepare_task, render_prompt, verify_task
@@ -200,6 +201,11 @@ def prepare(store, provider, *, request, _sanitization_session=None, _sanitizati
 
 
 def budget(store, provider, *, request):
+    with privacy_task():
+        return _budget(store, provider, request=request)
+
+
+def _budget(store, provider, *, request):
     config = _configuration(store, provider)
     _check_native_roots(store, config)
     sanitization_mode = _resolve_sanitization_mode(request)
@@ -324,6 +330,17 @@ def _execute_codex(config, prepared, *, workspace, output_dir, owner, mode, thre
 
 def run(store, provider, *, request, output=None, _run_id=None, _admit=None, _deadline_ms=None,
         _sanitization_backend=None, _sanitization_session=None, _sanitization_mode=None, _restriction_hook=None):
+    with privacy_task():
+        return _run(store, provider, request=request, output=output, _run_id=_run_id,
+                    _admit=_admit, _deadline_ms=_deadline_ms,
+                    _sanitization_backend=_sanitization_backend,
+                    _sanitization_session=_sanitization_session,
+                    _sanitization_mode=_sanitization_mode,
+                    _restriction_hook=_restriction_hook)
+
+
+def _run(store, provider, *, request, output=None, _run_id=None, _admit=None, _deadline_ms=None,
+         _sanitization_backend=None, _sanitization_session=None, _sanitization_mode=None, _restriction_hook=None):
     """Internal reserved runs supply a UUID, an idempotent gate and a UTC epoch-ms deadline together."""
     if any(value is not None for value in (_run_id, _admit, _deadline_ms)):
         try:

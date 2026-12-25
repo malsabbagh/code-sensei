@@ -10,6 +10,8 @@ from unittest.mock import patch
 
 from code_sensei.errors import CodeSenseiError
 from code_sensei.local_provider_tasks import prepare_task, render_prompt, validate_plan, verify_task
+from code_sensei.local_sanitizer import LocalSanitizer, active_sanitizer, privacy_task
+from code_sensei.sanitization import SanitizationSession, adapt_local_sanitizer
 from code_sensei.validation import digest
 
 
@@ -97,6 +99,46 @@ class ProviderTaskTests(unittest.TestCase):
         self.assertEqual(old["intent_digest"], new["intent_digest"])
         self.assertNotEqual(old["digest"], new["digest"])
         self.assertIn(b"unified diff", render_prompt(new))
+
+    def test_rendered_provider_prompt_projects_private_text(self):
+        plan = self.plan(task="Contact avery.person@example.invalid about this sample.")
+        prompt = render_prompt(plan)
+        self.assertNotIn(b"avery.person@example.invalid", prompt)
+        self.assertIn(b"[SENSEI_PRIVATE_", prompt)
+        self.assertIn("avery.person@example.invalid", plan["task"])
+
+    def test_local_sanitizer_task_isolation_consistency_and_adapter_interop(self):
+        sample = "avery.person@example.invalid"
+        with privacy_task():
+            first_a = active_sanitizer().text(f"First {sample}.").text
+            first_b = active_sanitizer().text(f"Second {sample}.").text
+            label_a = first_a.removeprefix("First ").removesuffix(".")
+            label_b = first_b.removeprefix("Second ").removesuffix(".")
+            self.assertEqual(label_a, label_b)
+            self.assertNotIn(sample, first_a)
+            removed = active_sanitizer().text("opaque-value", field_name="api_password")
+            self.assertEqual(removed.text, "[SENSEI_FIELD_REMOVED]")
+            self.assertEqual(removed.removed_fields, 1)
+        with privacy_task():
+            other = active_sanitizer().text(f"Other {sample}.").text
+            label_other = other.removeprefix("Other ").removesuffix(".")
+            self.assertNotEqual(label_a, label_other)
+
+        adapter = adapt_local_sanitizer(LocalSanitizer())
+        adapted_removed, adapted_findings = adapter.sanitize_text("opaque-value", field_name="api_password")
+        self.assertEqual(adapted_removed, "[SENSEI_FIELD_REMOVED]")
+        self.assertEqual(adapted_findings, [{"category": "SENSITIVE_FIELD", "whole_field": True, "count": 1}])
+
+        session = SanitizationSession(
+            task_scope="interop-test",
+            backend=adapter,
+        )
+        out_email = session.sanitize_text(f"Contact {sample}.", path_label="task")
+        self.assertNotIn(sample, out_email)
+        self.assertIn("[SENSEI_PRIVATE_", out_email)
+        out_field = session.sanitize_structure({"password": "synthetic-password-value"}, path_label="cfg")
+        self.assertNotIn("synthetic-password-value", out_field["password"])
+        self.assertGreaterEqual(session.report()["whole_field_replacements"], 1)
 
     def test_untracked_existing_output_and_symlink_targets_fail(self):
         (self.root / "new.py").write_text("Do not overwrite.\n")

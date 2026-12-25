@@ -13,6 +13,7 @@ import re
 
 from .artifact_io import read_regular, require_absent
 from .errors import CodeSenseiError
+from .local_sanitizer import active_sanitizer
 from .paths import contained_path
 from .sanitization import SANITIZATION_MODES, SanitizationSession
 from .supervised_pilot import _path
@@ -343,6 +344,8 @@ def render_prompt(plan, *, sanitization_session=None):
         "reasoning_effort", "context_policy", "artifact_format", "read_context", "writable_outputs")}
     if sanitization_session is not None:
         public = sanitization_session.sanitize_structure(public, path_label="prompt")
+    else:
+        public, _, _ = active_sanitizer().project(public)
     return (rule + " Do not run tools, commands, grant access, retry or apply changes. Read_context is read-only reference data; "
             "only writable_outputs may change, including null baselines for new files. A human independently reviews/tests/applies proposals.\n"
             + canonical_bytes({"bundle_digest": plan["digest"], "request": public}).decode("utf-8") + "\n").encode("utf-8")
