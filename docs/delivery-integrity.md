@@ -41,8 +41,9 @@ code-sensei --state-dir "$STATE" delivery-integrity handoff \
   --receipt receipt.json --task-revision task-r1 --plan-revision plan-r1 --json
 ```
 
-`delivery-integrity verify` exits `0` only when `status == "verified_pass"` and `3`
-otherwise.
+`delivery-integrity verify` exits `0` only when `status == "verified_pass"` and
+(when `--expected-contract` is supplied) `contract_matched == true`; otherwise it
+exits `3`.
 
 ## Semantics and statuses
 
@@ -56,7 +57,7 @@ otherwise.
 Supported `admitted_methods`: `prove-it-works`, `test-behavior-not-implementation`, and `tdd`.
 
 - Selecting a method or claiming it executed is never proof of execution.
-- `tdd` is restricted to `role == "code"` and requires an independently observed RED (failing) check on `base_commit`/`base_tree` and GREEN (passing) check on candidate `commit`/`tree`.
+- `tdd` is restricted to `role == "code"` and requires an independently observed RED (failing) check on `base_commit`/`base_tree` and GREEN (passing) check on candidate `commit`/`tree` with at least one shared `check_id` (`shared_check_id_match: true`).
 - `prove-it-works` and `test-behavior-not-implementation` require an independently observed passing behavioral check on the exact candidate `commit`/`tree`.
 
 ## Limits and invariants
@@ -73,7 +74,7 @@ Every `IntegrityReceipt/v1` preserves:
 - `total_detection_claimed: false`
 - `worker_prose_used_as_evidence: false`
 
-Every `CandidateHandoff/v1` preserves:
+Every `CandidateHandoff/v1` refuses `rejected` integrity receipts (`delivery_integrity_rejected`), records `integrity_status_admissible` (`true` only for `verified_pass`), keeps non-passing `held`/`not_observable` statuses explicit in `outstanding_gaps`, and preserves:
 
 - `qa_passed: false`
 - `native_review_approved: false`

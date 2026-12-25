@@ -322,6 +322,7 @@ class DeliveryIntegrityTests(unittest.TestCase):
             "diff_sha256": diff_sha,
         })
         self.assertEqual(handoff["integrity_receipt_digest"], receipt["digest"])
+        self.assertIs(handoff["integrity_status_admissible"], True)
         self.assertEqual(handoff["build_receipt_digest"], receipt["candidate_lineage"]["build_receipt_digest"])
         self.assertEqual(handoff["outstanding_gaps"], [])
         self.assertIs(handoff["qa_passed"], False)
@@ -346,6 +347,10 @@ class DeliveryIntegrityTests(unittest.TestCase):
         self.assertIn("missing_required_outcome", codes)
         self.assertIn("unsubstantiated_completion_claim", codes)
         self._assert_invariants(receipt)
+        with self.assertRaises(CodeSenseiError) as ctx:
+            build_candidate_handoff(self.store, integrity_receipt=receipt, task_revision="task-rejected")
+        self.assertEqual(ctx.exception.code, "delivery_integrity_rejected")
+        self.assertEqual(ctx.exception.exit_code, 3)
 
     def test_extra_committed_file_outside_scope_rejected(self) -> None:
         _implement_titles(self.repo)
@@ -630,6 +635,10 @@ class DeliveryIntegrityTests(unittest.TestCase):
         )
         self.assertEqual(held["status"], "held")
         self.assertIn("check:candidate:check-titles-behavior", held["unresolved_criteria"])
+        held_handoff = build_candidate_handoff(self.store, integrity_receipt=held, task_revision="task-held")
+        self.assertIs(held_handoff["integrity_status_admissible"], False)
+        self.assertIn("integrity_status:held", held_handoff["outstanding_gaps"])
+        self.assertIn("check:candidate:check-titles-behavior", held_handoff["outstanding_gaps"])
 
         # Unobservable required operation -> not_observable.
         chk = self.runner.run_titles_check(self.repo, commit, tree)
@@ -643,6 +652,10 @@ class DeliveryIntegrityTests(unittest.TestCase):
         )
         self.assertEqual(not_obs["status"], "not_observable")
         self.assertIn("operation:op-candidate-commit", not_obs["unresolved_criteria"])
+        not_obs_handoff = build_candidate_handoff(self.store, integrity_receipt=not_obs, task_revision="task-not-obs")
+        self.assertIs(not_obs_handoff["integrity_status_admissible"], False)
+        self.assertIn("integrity_status:not_observable", not_obs_handoff["outstanding_gaps"])
+        self.assertIn("operation:op-candidate-commit", not_obs_handoff["outstanding_gaps"])
 
     def test_pstack_methods_tdd_and_behavioral_checks(self) -> None:
         _implement_titles(self.repo)
@@ -670,8 +683,25 @@ class DeliveryIntegrityTests(unittest.TestCase):
         )
         self.assertEqual(no_red["status"], "rejected")
         self.assertIn("tdd_missing_red_on_base", {d["code"] for d in no_red["discrepancies"]})
+        self.assertIn("method:tdd", no_red["unresolved_criteria"])
 
-        # TDD with base RED + candidate GREEN -> verified_pass.
+        # TDD with unrelated base RED check_id and candidate GREEN check_id -> rejected.
+        unrelated_base_red = dict(base_red, check_id="unrelated-base-check")
+        mismatch_tdd = self._reconcile(
+            operation_key="op-tdd-check-id-mismatch",
+            contract=_base_contract(admitted_methods=["tdd"]),
+            candidate=_candidate_obj("malsabbagh/titles-fixture", self.base_commit, commit, tree, diff_sha),
+            observed_operations=[_op_commit(commit, tree)],
+            observed_checks=[unrelated_base_red, cand_chk],
+            claims={"claimed_methods_executed": ["tdd"]},
+        )
+        self.assertEqual(mismatch_tdd["status"], "rejected")
+        self.assertEqual(mismatch_tdd["method_reconciliation"]["tdd"]["status"], "rejected")
+        self.assertFalse(mismatch_tdd["method_reconciliation"]["tdd"]["shared_check_id_match"])
+        self.assertIn("tdd_check_id_mismatch", {d["code"] for d in mismatch_tdd["discrepancies"]})
+        self.assertIn("method:tdd", mismatch_tdd["unresolved_criteria"])
+
+        # TDD with base RED + candidate GREEN sharing check_id -> verified_pass.
         with_tdd = self._reconcile(
             operation_key="op-tdd-ok",
             contract=_base_contract(admitted_methods=["tdd", "prove-it-works", "test-behavior-not-implementation"]),
@@ -696,6 +726,7 @@ class DeliveryIntegrityTests(unittest.TestCase):
         )
         self.assertEqual(qa_tdd["status"], "rejected")
         self.assertIn("method_role_disallowed", {d["code"] for d in qa_tdd["discrepancies"]})
+        self.assertIn("method:tdd", qa_tdd["unresolved_criteria"])
 
     def test_store_replay_offline_verifier_zero_subprocesses_and_conflict(self) -> None:
         _implement_titles(self.repo)
@@ -814,6 +845,20 @@ class DeliveryIntegrityTests(unittest.TestCase):
         )
         self.assertEqual(code_ver, 0)
         self.assertTrue(ver_env["data"]["valid"])
+        self.assertTrue(ver_env["data"]["contract_matched"])
+
+        other_contract = _base_contract()
+        other_contract["contract_id"] = "cs-135-other-contract"
+        (inputs / "other-contract.json").write_text(json.dumps(other_contract), encoding="utf-8")
+        code_ver_bad, ver_bad_env = run_cli(
+            "delivery-integrity", "verify",
+            "--receipt", str(inputs / "receipt.json"),
+            "--expected-contract", str(inputs / "other-contract.json"),
+            "--json",
+        )
+        self.assertEqual(code_ver_bad, 3)
+        self.assertIs(ver_bad_env["data"]["valid"], False)
+        self.assertIs(ver_bad_env["data"]["contract_matched"], False)
 
         code_ho, ho_env = run_cli(
             "--state-dir", str(cli_state),
@@ -825,6 +870,7 @@ class DeliveryIntegrityTests(unittest.TestCase):
         )
         self.assertEqual(code_ho, 0)
         self.assertEqual(ho_env["data"]["integrity_receipt_digest"], receipt["digest"])
+        self.assertIs(ho_env["data"]["integrity_status_admissible"], True)
 
         # Confirm RunService API delegates cleanly too.
         service = RunService(cli_state)

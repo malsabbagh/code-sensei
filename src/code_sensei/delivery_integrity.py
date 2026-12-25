@@ -1030,6 +1030,7 @@ def _reconcile_methods(
             ok = True
             if not role_allowed:
                 ok = False
+                unresolved.add("method:tdd")
                 discrepancies.append(_discrepancy(
                     "method_role_disallowed",
                     "reject",
@@ -1040,6 +1041,7 @@ def _reconcile_methods(
                 ))
             if not base_red_ids:
                 ok = False
+                unresolved.add("method:tdd")
                 discrepancies.append(_discrepancy(
                     "tdd_missing_red_on_base",
                     "reject",
@@ -1050,6 +1052,7 @@ def _reconcile_methods(
                 ))
             if not cand_green_ids:
                 ok = False
+                unresolved.add("method:tdd")
                 discrepancies.append(_discrepancy(
                     "tdd_missing_green_on_candidate",
                     "reject",
@@ -1058,8 +1061,17 @@ def _reconcile_methods(
                     path=None,
                     detail="Method 'tdd' requires an independently observed GREEN (passing) check on candidate commit/tree.",
                 ))
-            if not ok:
+            if base_red_ids and cand_green_ids and not shared_red_green:
+                ok = False
                 unresolved.add("method:tdd")
+                discrepancies.append(_discrepancy(
+                    "tdd_check_id_mismatch",
+                    "reject",
+                    expected="shared_check_id_between_base_red_and_candidate_green",
+                    observed={"base_red_checks": base_red_ids, "candidate_green_checks": cand_green_ids},
+                    path=None,
+                    detail="Method 'tdd' requires at least one check_id observed RED on base and GREEN on candidate.",
+                ))
             results[method] = {
                 "selected": True,
                 "status": "satisfied" if ok else "rejected",
@@ -1176,7 +1188,13 @@ def reconcile_delivery_integrity(
                 exit_code=4,
             )
         saved = loads(store.get_blob(existing["receipt_blob_sha256"]))
-        verify_delivery_integrity_receipt(saved, expected_contract=norm_contract)
+        verified_replay = verify_delivery_integrity_receipt(saved, expected_contract=norm_contract)
+        if not verified_replay["valid"]:
+            _refuse(
+                "delivery_integrity_contract_mismatch",
+                "Retained integrity receipt contract_digest does not match the replay contract.",
+                exit_code=3,
+            )
         return saved
 
     git_inv = compute_git_diff_tree_inventory(
@@ -1646,7 +1664,13 @@ def reconcile_delivery_integrity(
                     exit_code=4,
                 )
             saved = loads(store.get_blob(prior_doc["receipt_blob_sha256"]))
-            verify_delivery_integrity_receipt(saved, expected_contract=norm_contract)
+            verified_replay = verify_delivery_integrity_receipt(saved, expected_contract=norm_contract)
+            if not verified_replay["valid"]:
+                _refuse(
+                    "delivery_integrity_contract_mismatch",
+                    "Retained integrity receipt contract_digest does not match the replay contract.",
+                    exit_code=3,
+                )
             return saved
         db.execute("INSERT INTO settings VALUES (?,?)", (op_setting_key, canonical_bytes(index_record).decode("utf-8")))
     return receipt
@@ -1694,19 +1718,16 @@ def verify_delivery_integrity_receipt(
         )
 
     contract_matched: bool | None = None
+    valid = True
     if expected_contract is not None:
         norm_contract = _normalize_contract(expected_contract)
         expected_digest = _sha256_canonical(norm_contract)
-        if receipt["contract_digest"] != expected_digest:
-            _refuse(
-                "delivery_integrity_contract_mismatch",
-                "Integrity receipt contract_digest does not match expected_contract.",
-                exit_code=3,
-            )
-        contract_matched = True
+        contract_matched = receipt["contract_digest"] == expected_digest
+        if not contract_matched:
+            valid = False
 
     return {
-        "valid": True,
+        "valid": valid,
         "schema": INTEGRITY_RECEIPT_SCHEMA,
         "operation_key": receipt["operation_key"],
         "digest": receipt["digest"],
@@ -1730,10 +1751,20 @@ def build_candidate_handoff(
 ) -> dict[str, Any]:
     """Build and persist a closed CandidateHandoff/v1 envelope from a verified IntegrityReceipt/v1."""
     verify_delivery_integrity_receipt(integrity_receipt)
+    integrity_status = integrity_receipt["status"]
+    if integrity_status == "rejected":
+        _refuse(
+            "delivery_integrity_rejected",
+            "Cannot build CandidateHandoff/v1 from a rejected IntegrityReceipt/v1.",
+            exit_code=3,
+        )
+    admissible = integrity_status == "verified_pass"
     task_rev = _nonempty_str(task_revision, "task_revision")
     plan_rev = _nonempty_str(plan_revision, "plan_revision") if plan_revision is not None else None
     gaps = {_nonempty_str(g, "outstanding_gaps") for g in outstanding_gaps}
     gaps.update(integrity_receipt["unresolved_criteria"])
+    if not admissible:
+        gaps.add(f"integrity_status:{integrity_status}")
 
     subj = integrity_receipt["subject"]
     carried_lineage = integrity_receipt["candidate_lineage"]
@@ -1788,7 +1819,8 @@ def build_candidate_handoff(
         },
         "task_revision": task_rev,
         "plan_revision": plan_rev,
-        "integrity_status": integrity_receipt["status"],
+        "integrity_status": integrity_status,
+        "integrity_status_admissible": admissible,
         "integrity_receipt_digest": integrity_receipt["digest"],
         "build_receipt_digest": br_digest,
         "build_lineage": br_lineage,

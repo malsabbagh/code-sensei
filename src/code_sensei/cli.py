@@ -10,7 +10,7 @@ import time
 
 from . import __version__
 from .errors import CodeSenseiError
-from .validation import canonical_bytes, load_json
+from .validation import canonical_bytes, load_json, load_json_list
 
 
 def _host_commands(parser):
@@ -408,7 +408,8 @@ def main(argv=None):
                 expected_contract=load_json(args.expected_contract) if args.expected_contract else None,
             )
             print(canonical_bytes(envelope(args.command, data=result)).decode() if json_output else json.dumps(result, indent=2))
-            return 0 if result["status"] == "verified_pass" else 3
+            ok = result["status"] == "verified_pass" and (args.expected_contract is None or result["contract_matched"] is True)
+            return 0 if ok else 3
         if args.command == "guide":
             from importlib import resources
             guides = json.loads(resources.files("code_sensei.resources").joinpath("docs/guides.json").read_text(encoding="utf-8"))
@@ -705,29 +706,11 @@ def main(argv=None):
                     missing = [name for name in required if not getattr(args, name)]
                     if missing:
                         raise CodeSenseiError("invalid_cli", f"delivery-integrity reconcile missing required argument(s): {', '.join(missing)}.")
-                    def _load_json_list(path):
-                        from .validation import MAX_DOCUMENT_BYTES, _no_float, _pairs
-                        try:
-                            with Path(path).open("rb") as handle:
-                                raw = handle.read(MAX_DOCUMENT_BYTES + 1)
-                        except OSError as exc:
-                            raise CodeSenseiError("document_unreadable", "The requested JSON document cannot be read.") from exc
-                        if len(raw) > MAX_DOCUMENT_BYTES:
-                            raise CodeSenseiError("document_too_large", "The JSON input exceeds its byte limit.")
-                        try:
-                            parsed = json.loads(raw.decode("utf-8", errors="strict"), object_pairs_hook=_pairs, parse_float=_no_float, parse_constant=_no_float)
-                        except CodeSenseiError:
-                            raise
-                        except (ValueError, UnicodeError, RecursionError) as exc:
-                            raise CodeSenseiError("invalid_json", "The input is not a bounded UTF-8 JSON document.") from exc
-                        if type(parsed) is not list:
-                            raise CodeSenseiError("invalid_document", "Expected a JSON array input.")
-                        return parsed
                     result = service.reconcile_delivery_integrity(
                         contract=load_json(args.contract),
                         candidate=load_json(args.candidate),
-                        observed_operations=_load_json_list(args.observed_operations),
-                        observed_checks=_load_json_list(args.observed_checks),
+                        observed_operations=load_json_list(args.observed_operations),
+                        observed_checks=load_json_list(args.observed_checks),
                         claims=load_json(args.claims),
                         operation_key=args.operation_key,
                         repository=args.repository,
