@@ -379,14 +379,28 @@ def _safe(method):
     return call
 
 
+def _effective_snapshot_hashes(effective):
+    """Return a sorted per-path SHA-256 map of effective workspace snapshots."""
+    return {
+        role: {
+            path: None if snap is None else snap["sha256"]
+            for path, snap in sorted(effective[role].items())
+        }
+        for role in ("read_context", "writable_outputs")
+    }
+
+
 def _effective_plan_digest(plan, effective):
-    """Compute a deterministic digest for the sanitized effective workspace plan."""
+    """Compute a deterministic digest binding the sanitized effective workspace bytes."""
     if effective is plan:
         return plan["digest"]
     from .local_provider_tasks import _intent
     unsigned = {k: v for k, v in effective.items() if k not in {"digest", "intent_digest"}}
     unsigned["intent_digest"] = _intent(unsigned)
-    return digest(unsigned)
+    return digest({
+        "plan": unsigned,
+        "effective_snapshot_sha256": _effective_snapshot_hashes(effective),
+    })
 
 
 def _effective_plan(plan, sanitization_session):

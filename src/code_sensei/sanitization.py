@@ -278,6 +278,7 @@ class _PlaceholderAllocator:
 
     def __init__(self) -> None:
         self._by_value: dict[str, str] = {}
+        self._whole_field_values: set[str] = set()
         self._counts: dict[str, int] = {}
         self.categories: set[str] = set()
         self.redaction_count: int = 0
@@ -297,9 +298,10 @@ class _PlaceholderAllocator:
             self._counts[cat] = next_index
             existing = f"<<CS_{cat}_{next_index}>>"
             self._by_value[raw_value] = existing
+            self.redaction_count += 1
         self.categories.add(cat)
-        self.redaction_count += 1
-        if whole_field:
+        if whole_field and raw_value not in self._whole_field_values:
+            self._whole_field_values.add(raw_value)
             self.whole_field_replacements += 1
         return existing
 
@@ -321,10 +323,8 @@ class _PlaceholderAllocator:
             placeholder = self._by_value[raw_value]
             if _is_placeholder(raw_value):
                 continue
-            occurrences = result.count(raw_value)
-            if occurrences:
+            if raw_value in result:
                 result = result.replace(raw_value, placeholder)
-                self.redaction_count += occurrences
         return result
 
 
@@ -583,12 +583,15 @@ class SanitizationSession:
             raise _unavailable("Sanitization input must be a string.")
         label = self._record_path(path_label)
 
+        # Always evaluate external local security restrictions BEFORE consulting
+        # the cache so a dynamic restriction hook can never be bypassed.
+        forced = self._apply_restriction(text=text, path_label=label, field_name=field_name)
+        if forced is not None:
+            return forced
+
         cache_key = (label, field_name, text)
         if cache_key in self._result_cache:
             return self._result_cache[cache_key]
-
-        # Always evaluate external local security restrictions first; stricter wins.
-        forced = self._apply_restriction(text=text, path_label=label, field_name=field_name)
 
         try:
             outcome = self._backend.sanitize_text(text, field_name=field_name)
@@ -625,9 +628,8 @@ class SanitizationSession:
             if not findings and sanitized != text:
                 self._allocator.record_external_finding("SENSITIVE_FIELD", whole_field=False)
 
-        final = forced if forced is not None else sanitized
-        self._result_cache[cache_key] = final
-        return final
+        self._result_cache[cache_key] = sanitized
+        return sanitized
 
     def sanitize_structure(
         self,
@@ -647,9 +649,11 @@ class SanitizationSession:
                 return value
             if type(value) is str:
                 return self.sanitize_text(value, path_label=label, field_name=_field_name)
-            # Non-string value under a sensitive key: whole-field replacement.
+            # Non-string value under a sensitive key: honor restriction hooks, then replace whole field.
             serialized = canonical_bytes(value).decode("utf-8")
-            self._apply_restriction(text=serialized, path_label=label, field_name=_field_name)
+            forced = self._apply_restriction(text=serialized, path_label=label, field_name=_field_name)
+            if forced is not None:
+                return forced
             return self._allocator.placeholder_for(serialized, "SENSITIVE_FIELD", whole_field=True)
 
         if value is None or type(value) is bool or type(value) is int:

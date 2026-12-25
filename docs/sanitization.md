@@ -31,6 +31,8 @@ handoff leaves the controller boundary (Issue #136,
   unisolatable dense secret blocks.
 - **Continue by default:** clean and sanitized contexts proceed with
   `continue_allowed: true` and `review_hold_introduced: false`.
+  Note: `sanitize-and-continue` is opt-in (`sanitization_mode="reject"` remains
+  the default for backward compatibility with legacy callers).
 - **Fail closed:** if the sanitizer backend or an external restriction hook is
   unavailable, raises an unexpected error, or returns an invalid shape, Code
   Sensei raises `CodeSenseiError("sanitization_unavailable", ..., exit_code=3,
@@ -64,7 +66,8 @@ Every session emits a closed strict-JSON report validated against
 - `continue_allowed`: `true`
 - `review_hold_introduced`: `false`
 - `redaction_count` and `whole_field_replacements`: non-negative integers
-- `categories_detected`, `covered_paths`, and `limitations`
+- `categories_detected`, `covered_paths`, and `limitations` (`covered_paths`
+  carries caller-supplied path labels and must not contain sensitive data)
 
 Standalone CLI check (never outputs the mapping):
 

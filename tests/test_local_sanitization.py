@@ -267,6 +267,41 @@ class LocalSanitizationCoreTests(unittest.TestCase):
         sanitized_email = session2.sanitize_text(f"owner {SYNTH_EMAIL}", path_label="author")
         self.assertNotIn(SYNTH_EMAIL, sanitized_email)
 
+        # 3. Dynamic restriction hook flipping allow -> block on 2nd identical text call
+        # must NEVER be bypassed by _result_cache.
+        state = {"block": False}
+
+        def dynamic_hook(*, text, path_label, field_name):
+            if state["block"]:
+                return {"action": "block", "reason": "policy-flip"}
+            return {"action": "allow"}
+
+        dyn_session = SanitizationSession(task_scope="dynamic-hook", restriction_hook=dynamic_hook)
+        first = dyn_session.sanitize_text(f"note {SYNTH_EMAIL}", path_label="p")
+        self.assertNotIn(SYNTH_EMAIL, first)
+        state["block"] = True
+        with self.assertRaises(CodeSenseiError) as flip_ctx:
+            dyn_session.sanitize_text(f"note {SYNTH_EMAIL}", path_label="p")
+        self.assertEqual(flip_ctx.exception.code, "sanitization_restricted")
+
+    def test_redaction_count_is_cache_invariant_for_distinct_values(self):
+        # Cache hit on same (path, text) and cache miss on different path both
+        # report the exact same distinct placeholder count and status.
+        s_hit = SanitizationSession(task_scope="cache-hit")
+        s_hit.sanitize_text(f"owner {SYNTH_EMAIL}", path_label="a")
+        s_hit.sanitize_text(f"owner {SYNTH_EMAIL}", path_label="a")
+
+        s_miss = SanitizationSession(task_scope="cache-miss")
+        s_miss.sanitize_text(f"owner {SYNTH_EMAIL}", path_label="a")
+        s_miss.sanitize_text(f"owner {SYNTH_EMAIL}", path_label="b")
+
+        r_hit, r_miss = s_hit.report(), s_miss.report()
+        validate_sanitization_report(r_hit)
+        validate_sanitization_report(r_miss)
+        self.assertEqual(r_hit["redaction_count"], 1)
+        self.assertEqual(r_miss["redaction_count"], 1)
+        self.assertEqual(r_hit["status"], r_miss["status"])
+
     def test_report_validator_rejects_floats_and_status_mismatch(self):
         session = SanitizationSession(task_scope="schema-check")
         report = session.report()
