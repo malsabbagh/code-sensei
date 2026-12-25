@@ -631,6 +631,42 @@ class SanitizationSession:
         self._result_cache[cache_key] = sanitized
         return sanitized
 
+    def rehydrate_text(self, text: str) -> str:
+        """Restore task-scoped placeholders using the strictly in-memory mapping.
+
+        Raises ``CodeSenseiError("sanitization_rehydration_failed", ...)`` if an
+        unmapped or ambiguous ``<<CS_...>>`` placeholder is present. Never logs,
+        returns, or exports the underlying mapping table.
+        """
+        if type(text) is not str:
+            raise _unavailable("Rehydration input must be a string.")
+        if "<<CS_" not in text:
+            return text
+        inverse: dict[str, str] = {}
+        for raw_value, placeholder in self._allocator._by_value.items():
+            existing = inverse.get(placeholder)
+            if existing is not None and existing != raw_value:
+                raise CodeSenseiError(
+                    "sanitization_rehydration_failed",
+                    "Ambiguous placeholder mapping prevented safe rehydration.",
+                    exit_code=3,
+                    effect_outcome="not_sent",
+                )
+            inverse[placeholder] = raw_value
+
+        def _replace(match: re.Match[str]) -> str:
+            token = match.group(0)
+            if token not in inverse:
+                raise CodeSenseiError(
+                    "sanitization_rehydration_failed",
+                    f"Unmapped sanitization placeholder {token!r} cannot be safely written back.",
+                    exit_code=3,
+                    effect_outcome="not_sent",
+                )
+            return inverse[token]
+
+        return _PLACEHOLDER_SEARCH_RE.sub(_replace, text)
+
     def sanitize_structure(
         self,
         value: Any,

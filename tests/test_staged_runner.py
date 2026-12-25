@@ -12,9 +12,12 @@ from pathlib import Path
 from unittest import mock
 
 from code_sensei.api import RunService
+from code_sensei.cli import main as cli_main
+from code_sensei.process import ProcessReceipt, ProcessResult
 from code_sensei.staged_runner import (
     _dispatch_claude_code,
     _dispatch_codex,
+    _remove_worktree,
     replay_staged_workflow,
     run_staged_workflow,
 )
@@ -22,6 +25,28 @@ from code_sensei.staged_workflow import STAGE_CONFIG_SCHEMA
 from code_sensei.store import Store
 from code_sensei.errors import CodeSenseiError
 from code_sensei.validation import canonical_bytes
+import io
+import os
+import stat
+from contextlib import redirect_stderr, redirect_stdout
+
+
+def _proc_result(stdout: str, *, exit_code: int = 0, stderr: str = "", timed_out: bool = False) -> ProcessResult:
+    return ProcessResult(
+        exit_code=exit_code,
+        stdout=stdout.encode("utf-8"),
+        stderr=stderr.encode("utf-8"),
+        timed_out=timed_out,
+        cancelled=False,
+        termination_confirmed=True,
+        group_termination_confirmed=True,
+        output_limited=False,
+        receipt=ProcessReceipt("inv-1", 100, 100, 99, 0, "0" * 64),
+        duration_ms=5,
+        output_bytes=len(stdout.encode("utf-8")),
+        lifetime_backend="test",
+        unaccounted_descendants=False,
+    )
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -280,6 +305,7 @@ class StagedRunnerTest(unittest.TestCase):
                 }
             raise AssertionError(stage)
 
+        out_wt = self.root / "cand-out"
         result = run_staged_workflow(
             self.store,
             repository=repo,
@@ -289,10 +315,16 @@ class StagedRunnerTest(unittest.TestCase):
             run_id=run_id,
             operation_key="op-live-1",
             max_repairs=1,
+            worktree_output=out_wt,
             stage_executor=executor,
         )
         # Strict JSON serializable (no floats anywhere).
         canonical_bytes(result)
+
+        # RS-2968C2: committed candidate file must have rehydrated email, not placeholder.
+        committed_calc = (out_wt / "src" / "calc.py").read_text(encoding="utf-8")
+        self.assertIn("owner@example.org", committed_calc)
+        self.assertNotIn("<<CS_EMAIL_1>>", committed_calc)
 
         self.assertTrue(result["verified_pass"])
         self.assertEqual(result["status"], "verified_pass")
@@ -370,6 +402,43 @@ class StagedRunnerTest(unittest.TestCase):
                 stage_executor=executor,
             )
         self.assertEqual(ctx_cfg.exception.code, "stage_replay_conflict")
+
+        # RS-BD3557: Reusing operation_key across a different run_id refuses.
+        with self.assertRaises(CodeSenseiError) as ctx_op:
+            run_staged_workflow(
+                self.store,
+                repository=repo,
+                base_commit=base,
+                config=_config(),
+                task=_task(),
+                run_id=str(uuid.uuid4()),
+                operation_key="op-live-1",
+                max_repairs=1,
+                stage_executor=executor,
+            )
+        self.assertEqual(ctx_op.exception.code, "stage_replay_conflict")
+
+        # RS-BD3557: Corrupt/missing run_blob_sha256 raises typed staged_workflow_corrupt.
+        bad_run_id = str(uuid.uuid4())
+        with self.store.transaction() as db:
+            db.execute(
+                "INSERT INTO settings VALUES (?,?)",
+                (
+                    f"staged-workflow-live-run:{bad_run_id}",
+                    json.dumps({
+                        "run_id": bad_run_id,
+                        "repo": "repo",
+                        "base_commit": base,
+                        "config_digest": result["config_digest"],
+                        "task_digest": result["task_digest"],
+                        "max_repairs": 1,
+                        "run_blob_sha256": "0" * 64,
+                    }),
+                ),
+            )
+        with self.assertRaises(CodeSenseiError) as ctx_corrupt:
+            replay_staged_workflow(self.store, run_id=bad_run_id)
+        self.assertEqual(ctx_corrupt.exception.code, "staged_workflow_corrupt")
 
     def test_negative_unauthorized_file_planner_and_coder(self) -> None:
         repo, base = _init_repo(self.root)
@@ -466,10 +535,10 @@ class StagedRunnerTest(unittest.TestCase):
                     "risks": [],
                 }
             if stage == "Coder":
-                # Leaves bug unfixed BUT falsely claims unit-calc passed and ac-add-sum completed!
+                # Leaves bug unfixed (non-empty diff) BUT falsely claims unit-calc passed and ac-add-sum completed!
                 return {
                     "summary": "Done and all tests passed!",
-                    "changes": [{"path": "src/calc.py", "content": "def add(a: int, b: int) -> int:\n    return a - b\n"}],
+                    "changes": [{"path": "src/calc.py", "content": "def add(a: int, b: int) -> int:\n    return a - b + 0\n"}],
                     "claimed_steps": ["s1"],
                     "claimed_outcomes": ["ac-add-sum"],
                     "claimed_effects": ["modify"],
@@ -594,7 +663,7 @@ class StagedRunnerTest(unittest.TestCase):
             if stage == "Coder":
                 return {
                     "summary": "Unfixed",
-                    "changes": [{"path": "src/calc.py", "content": "def add(a: int, b: int) -> int:\n    return a - b\n"}],
+                    "changes": [{"path": "src/calc.py", "content": "def add(a: int, b: int) -> int:\n    return a - b + 0\n"}],
                     "claimed_steps": ["s1"],
                     "claimed_outcomes": [],
                     "claimed_effects": ["modify"],
@@ -680,9 +749,9 @@ class StagedRunnerTest(unittest.TestCase):
                 "total_cost_usd": 0.0025,
             }),
         ]
-        completed = subprocess.CompletedProcess(args=["claude"], returncode=0, stdout="\n".join(lines), stderr="")
+        completed = _proc_result("\n".join(lines), exit_code=0)
         with mock.patch("code_sensei.staged_runner.shutil.which", return_value="/usr/bin/claude"):
-            with mock.patch("code_sensei.staged_runner.subprocess.run", return_value=completed) as run_mock:
+            with mock.patch("code_sensei.staged_runner.run_bounded", return_value=completed) as run_mock:
                 out = _dispatch_claude_code(
                     stage="SelfReviewer",
                     model="sonnet",
@@ -706,9 +775,9 @@ class StagedRunnerTest(unittest.TestCase):
             }),
             lines[1],
         ]
-        bad_completed = subprocess.CompletedProcess(args=["claude"], returncode=0, stdout="\n".join(bad_lines), stderr="")
+        bad_completed = _proc_result("\n".join(bad_lines), exit_code=0)
         with mock.patch("code_sensei.staged_runner.shutil.which", return_value="/usr/bin/claude"):
-            with mock.patch("code_sensei.staged_runner.subprocess.run", return_value=bad_completed):
+            with mock.patch("code_sensei.staged_runner.run_bounded", return_value=bad_completed):
                 with self.assertRaises(CodeSenseiError) as ctx:
                     _dispatch_claude_code(stage="SelfReviewer", model="sonnet", envelope={}, timeout_seconds=30)
         self.assertEqual(ctx.exception.code, "stage_provider_failed")
@@ -725,10 +794,10 @@ class StagedRunnerTest(unittest.TestCase):
                 json.dumps({"type": "thread.started", "thread_id": "thr-abc"}),
                 json.dumps({"type": "turn.completed", "usage": {"input_tokens": 200, "output_tokens": 30}}),
             ])
-            return subprocess.CompletedProcess(args=cmd, returncode=0, stdout=stdout, stderr="")
+            return _proc_result(stdout, exit_code=0)
 
         with mock.patch("code_sensei.staged_runner.shutil.which", return_value="/usr/bin/codex"):
-            with mock.patch("code_sensei.staged_runner.subprocess.run", side_effect=fake_run):
+            with mock.patch("code_sensei.staged_runner.run_bounded", side_effect=fake_run):
                 out = _dispatch_codex(
                     stage="SelfReviewer",
                     model="gpt-5.6-luna",
@@ -739,6 +808,253 @@ class StagedRunnerTest(unittest.TestCase):
         self.assertEqual(out["usage_cost"]["usage"]["input_tokens"], 200)
         self.assertEqual(out["usage_cost"]["total_cost_usd"], "unknown")
         canonical_bytes(out)
+
+    def test_real_subprocess_timeout_through_run_bounded(self) -> None:
+        # RS-2ABBA7: real short-lived sleeper script invoked through run_bounded.
+        sleeper = self.root / "sleeper.py"
+        sleeper.write_text(
+            "#!/usr/bin/env python3\nimport sys, time\nsys.stdin.read()\ntime.sleep(10)\n",
+            encoding="utf-8",
+        )
+        os.chmod(sleeper, stat.S_IRWXU)
+        with mock.patch("code_sensei.staged_runner.shutil.which", return_value=str(sleeper)):
+            with self.assertRaises(CodeSenseiError) as ctx_claude:
+                _dispatch_claude_code(stage="SelfReviewer", model="sonnet", envelope={}, timeout_seconds=1)
+            self.assertEqual(ctx_claude.exception.code, "stage_provider_failed")
+            self.assertEqual(ctx_claude.exception.effect_outcome, "unknown")
+
+            with self.assertRaises(CodeSenseiError) as ctx_codex:
+                _dispatch_codex(stage="SelfReviewer", model="gpt-5.6-luna", envelope={}, timeout_seconds=1)
+            self.assertEqual(ctx_codex.exception.code, "stage_provider_failed")
+            self.assertEqual(ctx_codex.exception.effect_outcome, "unknown")
+
+    def test_negative_empty_candidate_diff_refused(self) -> None:
+        # RS-716721
+        repo, base = _init_repo(self.root)
+
+        def executor(*, stage, route, envelope, attempt_id, output_schema):
+            if stage == "ImplementationPlanner":
+                return {
+                    "summary": "Plan",
+                    "steps": [{"step_id": "s1", "order": 1, "description": "No-op", "target_paths": ["src/calc.py"], "verification_checks": []}],
+                    "scope_summary": ["src/calc.py"],
+                    "risks": [],
+                }
+            return {
+                "summary": "Did nothing",
+                "changes": [],
+                "claimed_steps": ["s1"],
+                "claimed_outcomes": [],
+                "claimed_effects": [],
+                "claimed_checks": [],
+                "unresolved_work": [],
+            }
+
+        with self.assertRaises(CodeSenseiError) as ctx:
+            run_staged_workflow(
+                self.store,
+                repository=repo,
+                base_commit=base,
+                config=_config(),
+                task=_task(),
+                run_id=str(uuid.uuid4()),
+                operation_key="op-neg-empty",
+                stage_executor=executor,
+            )
+        self.assertEqual(ctx.exception.code, "stage_empty_candidate")
+
+    def test_negative_unmapped_placeholder_refuses_writeback(self) -> None:
+        # RS-2968C2
+        repo, base = _init_repo(self.root, with_secret=True)
+
+        def executor(*, stage, route, envelope, attempt_id, output_schema):
+            if stage == "ImplementationPlanner":
+                return {
+                    "summary": "Plan",
+                    "steps": [{"step_id": "s1", "order": 1, "description": "Fix", "target_paths": ["src/calc.py"], "verification_checks": []}],
+                    "scope_summary": ["src/calc.py"],
+                    "risks": [],
+                }
+            return {
+                "summary": "Leaks unmapped token",
+                "changes": [{"path": "src/calc.py", "content": "# bad: <<CS_EMAIL_99>>\ndef add(a, b): return a + b\n"}],
+                "claimed_steps": ["s1"],
+                "claimed_outcomes": [],
+                "claimed_effects": ["modify"],
+                "claimed_checks": [],
+                "unresolved_work": [],
+            }
+
+        with self.assertRaises(CodeSenseiError) as ctx:
+            run_staged_workflow(
+                self.store,
+                repository=repo,
+                base_commit=base,
+                config=_config(),
+                task=_task(),
+                run_id=str(uuid.uuid4()),
+                operation_key="op-neg-rehydrate",
+                stage_executor=executor,
+            )
+        self.assertEqual(ctx.exception.code, "stage_sanitization_rehydration_failed")
+
+    def test_negative_stage_executor_rejects_unvalidated_metadata(self) -> None:
+        # RS-9C8D6F
+        repo, base = _init_repo(self.root)
+
+        def bad_meta(*, stage, route, envelope, attempt_id, output_schema):
+            return {
+                "output": {
+                    "summary": "Plan",
+                    "steps": [{"step_id": "s1", "order": 1, "description": "Fix", "target_paths": ["src/calc.py"], "verification_checks": []}],
+                    "scope_summary": ["src/calc.py"],
+                    "risks": [],
+                },
+                "observed_route": {"provider": "claude-code", "model": "sonnet", "unexpected_secret": "boom"},
+                "usage_cost": "unknown",
+                "calls": 1,
+            }
+
+        with self.assertRaises(CodeSenseiError) as ctx:
+            run_staged_workflow(
+                self.store,
+                repository=repo,
+                base_commit=base,
+                config=_config(),
+                task=_task(),
+                run_id=str(uuid.uuid4()),
+                operation_key="op-neg-meta",
+                stage_executor=bad_meta,
+            )
+        self.assertEqual(ctx.exception.code, "stage_artifact_invalid")
+
+    def test_negative_remove_worktree_failure_raises_typed_error(self) -> None:
+        # RS-33EC91
+        repo, _ = _init_repo(self.root)
+        wt = self.root / "nonexistent-wt"
+        with mock.patch("code_sensei.staged_runner.git", side_effect=CodeSenseiError("git_worktree_cleanup_failed", "boom")):
+            with self.assertRaises(CodeSenseiError) as ctx:
+                _remove_worktree(repo, wt)
+        self.assertEqual(ctx.exception.code, "git_worktree_cleanup_failed")
+        self.assertEqual(ctx.exception.effect_outcome, "unknown")
+
+    def test_negative_partial_run_refuses_rerun_same_run_id(self) -> None:
+        # RS-707D64
+        repo, base = _init_repo(self.root)
+        run_id = str(uuid.uuid4())
+
+        def fail_on_review(*, stage, route, envelope, attempt_id, output_schema):
+            if stage == "ImplementationPlanner":
+                return {
+                    "summary": "Plan",
+                    "steps": [{"step_id": "s1", "order": 1, "description": "Fix", "target_paths": ["src/calc.py"], "verification_checks": []}],
+                    "scope_summary": ["src/calc.py"],
+                    "risks": [],
+                }
+            if stage == "Coder":
+                return {
+                    "summary": "Fix",
+                    "changes": [{"path": "src/calc.py", "content": "def add(a: int, b: int) -> int:\n    return a + b\n"}],
+                    "claimed_steps": ["s1"],
+                    "claimed_outcomes": ["ac-add-sum"],
+                    "claimed_effects": ["modify"],
+                    "claimed_checks": [],
+                    "unresolved_work": [],
+                }
+            raise CodeSenseiError("stage_provider_failed", "simulated stage 3 crash", effect_outcome="unknown")
+
+        with self.assertRaises(CodeSenseiError) as ctx1:
+            run_staged_workflow(
+                self.store,
+                repository=repo,
+                base_commit=base,
+                config=_config(),
+                task=_task(),
+                run_id=run_id,
+                operation_key="op-partial-1",
+                stage_executor=fail_on_review,
+            )
+        self.assertEqual(ctx1.exception.code, "stage_provider_failed")
+
+        # Re-invoking with the same run_id refuses cleanly instead of overwriting/redoing.
+        with self.assertRaises(CodeSenseiError) as ctx2:
+            run_staged_workflow(
+                self.store,
+                repository=repo,
+                base_commit=base,
+                config=_config(),
+                task=_task(),
+                run_id=run_id,
+                operation_key="op-partial-2",
+                stage_executor=fail_on_review,
+            )
+        self.assertEqual(ctx2.exception.code, "stage_replay_conflict")
+
+    def test_cli_staged_workflow_run_replay_and_available_routes_validation(self) -> None:
+        # RS-673BE9 & RS-3FDD60
+        repo, base = _init_repo(self.root)
+        state_dir = self.root / "cli-state"
+        cfg_file = self.root / "cfg.json"
+        task_file = self.root / "task.json"
+        bad_routes_file = self.root / "bad_routes.json"
+        routes_file = self.root / "routes.json"
+        cfg_file.write_text(json.dumps(_config()), encoding="utf-8")
+        task_file.write_text(json.dumps(_task()), encoding="utf-8")
+        bad_routes_file.write_text(json.dumps({"not_routes": []}), encoding="utf-8")
+        routes_file.write_text(json.dumps({"routes": [{"provider": "claude-code", "model": "sonnet"}]}), encoding="utf-8")
+        run_id = str(uuid.uuid4())
+
+        def _invoke(argv: list[str]) -> tuple[int, dict]:
+            out = io.StringIO()
+            err = io.StringIO()
+            with redirect_stdout(out), redirect_stderr(err):
+                rc = cli_main(argv)
+            return rc, json.loads(out.getvalue())
+
+        # Malformed --available-routes fails closed with invalid_cli (exit 2).
+        rc_bad, doc_bad = _invoke([
+            "--state-dir", str(state_dir), "staged-workflow", "run",
+            "--repository", str(repo), "--base-commit", base,
+            "--config", str(cfg_file), "--task", str(task_file),
+            "--available-routes", str(bad_routes_file),
+            "--run-id", run_id, "--key", "op-cli-bad", "--json",
+        ])
+        self.assertEqual(rc_bad, 2)
+        self.assertEqual(doc_bad["errors"][0]["code"], "invalid_cli")
+
+        # Valid --available-routes missing Coder override fails closed with stage_route_unavailable (exit 3).
+        rc_unavail, doc_unavail = _invoke([
+            "--state-dir", str(state_dir), "staged-workflow", "run",
+            "--repository", str(repo), "--base-commit", base,
+            "--config", str(cfg_file), "--task", str(task_file),
+            "--available-routes", str(routes_file),
+            "--run-id", run_id, "--key", "op-cli-unavail", "--json",
+        ])
+        self.assertEqual(rc_unavail, 3)
+        self.assertEqual(doc_unavail["errors"][0]["code"], "stage_route_unavailable")
+
+        # Non-verified_pass run returns exit code 3 with full envelope.
+        fake_res = {"verified_pass": False, "status": "held", "handoff": None}
+        with mock.patch("code_sensei.api.RunService.run_staged_workflow", return_value=fake_res):
+            rc_held, doc_held = _invoke([
+                "--state-dir", str(state_dir), "staged-workflow", "run",
+                "--repository", str(repo), "--base-commit", base,
+                "--config", str(cfg_file), "--task", str(task_file),
+                "--run-id", run_id, "--key", "op-cli-held", "--json",
+            ])
+        self.assertEqual(rc_held, 3)
+        self.assertEqual(doc_held["data"]["status"], "held")
+
+        # Replay returns exit 0 with replayed=True and new_model_calls=0.
+        fake_replay = {"replayed": True, "new_model_calls": 0, "verified_pass": True}
+        with mock.patch("code_sensei.api.RunService.replay_staged_workflow", return_value=fake_replay):
+            rc_rep, doc_rep = _invoke([
+                "--state-dir", str(state_dir), "staged-workflow", "replay",
+                "--run-id", run_id, "--json",
+            ])
+        self.assertEqual(rc_rep, 0)
+        self.assertTrue(doc_rep["data"]["replayed"])
+        self.assertEqual(doc_rep["data"]["new_model_calls"], 0)
 
     def test_api_run_service_exposes_run_and_replay(self) -> None:
         svc = RunService(self.root / "api-state")

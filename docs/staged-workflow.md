@@ -152,14 +152,22 @@ separately configured live stages inside isolated detached Git worktrees:
   outbound call (Planner, Coder, SelfReviewer, and repair passes) with
   `chat_history_included: false`.
 - **Built-in live dispatchers:**
-  - `claude-code`: invokes `claude --print --input-format text --output-format stream-json --verbose --json-schema <strict-schema> --model <model> --permission-mode dontAsk --tools "" --max-turns 3 --no-session-persistence --no-chrome --strict-mcp-config --mcp-config '{"mcpServers":{}}'`. Accepts `tools: ["StructuredOutput"]` in `system/init` (rejects any other tool), parses exact decimal cost strings without Python floats, and fails closed on non-zero exit, error result, missing `structured_output`, or schema violation.
-  - `codex`: invokes `codex exec --json --sandbox read-only --skip-git-repo-check --model <model> --output-schema <schema_file> --output-last-message <out_file> -`. Parses `thread.started` and `turn.completed`, keeps `observed_route: "unknown"` (Codex JSONL does not report model name), and validates strict JSON from `<out_file>`.
+  - `claude-code`: invokes `claude --print --input-format text --output-format stream-json --verbose --json-schema <strict-schema> --model <model> --permission-mode dontAsk --tools "" --max-turns 3 --no-session-persistence --no-chrome --strict-mcp-config --mcp-config '{"mcpServers":{}}'` via bounded `code_sensei.process.run_bounded` (`minimal_environment(runtime_parent=True)`). Accepts `tools: ["StructuredOutput"]` in `system/init` (rejects any other tool), parses exact decimal cost strings without Python floats, and fails closed on non-zero exit, timeout, error result, missing `structured_output`, or schema violation.
+  - `codex`: invokes `codex exec --json --sandbox read-only --skip-git-repo-check --model <model> --output-schema <schema_file> --output-last-message <out_file> -` via bounded `code_sensei.process.run_bounded` (`minimal_environment(runtime_parent=True)`). Parses `thread.started` and `turn.completed`, keeps `observed_route: "unknown"` (Codex JSONL does not report model name), and validates strict JSON from `<out_file>`.
   - Unsupported or unavailable routes fail closed with `stage_route_unavailable`
     (zero hidden fallback to `default_route`).
+- **Placeholder rehydration on write-back:** Before writing Coder `changes` into
+  the isolated candidate Git worktree, `SanitizationSession.rehydrate_text`
+  restores task-local placeholders from the strictly in-memory mapping so
+  placeholders (such as `<<CS_EMAIL_1>>`) are not committed verbatim. Any
+  unmapped or ambiguous `<<CS_...>>` placeholder fails closed with
+  `stage_sanitization_rehydration_failed`.
 - **Isolated worktree & `#138` reconciliation:** Coder writes only allowlisted
-  relative paths inside a detached worktree at `base_commit` (rejecting
-  absolute paths, traversal, `.git`, and symlinks). Independent checks execute
-  with `PYTHONDONTWRITEBYTECODE=1` and `observed_by="code-sensei-runner"`.
+  non-empty relative paths inside a detached worktree at `base_commit`
+  (rejecting empty candidate diffs, absolute paths, traversal, `.git`, and
+  symlinks). Worktree cleanup failures surface `git_worktree_cleanup_failed`
+  rather than silently deleting directories. Independent checks execute with
+  `PYTHONDONTWRITEBYTECODE=1` and `observed_by="code-sensei-runner"`.
   `reconcile_delivery_integrity` verifies the actual committed tree and
   independent checks before `build_candidate_handoff` freezes
   `CandidateHandoff/v1` (`qa_passed: false`, `native_review_approved: false`,
@@ -221,12 +229,21 @@ both `SelfReviewer` passes, and `Coder` repair attempt 1) executed live:
 
 ### Known Gaps & Boundaries
 
-- **Placeholder restoration on write-back:** `SanitizationSession` replaces PII
-  and secrets with placeholders (e.g., `<<CS_EMAIL_1>>`) prior to outbound calls.
-  Because `Coder` returns whole-file contents, the committed candidate file
-  retains the placeholder text rather than rehydrating original values from the
-  in-memory session map. Rehydration on write-back (with strict opt-in safety
-  checks) remains a follow-up item.
+- **Early macOS run observation vs current code:** The initial macOS runs
+  recorded above predated in-memory placeholder rehydration on write-back
+  (`SanitizationSession.rehydrate_text`), so that historical fixture diff
+  retained `<<CS_EMAIL_1>>`. Post-review live smoke on macOS using
+  `code_sensei.process.run_bounded` (`_provider_environment()` adding only
+  `USER`/`LOGNAME`/`TMPDIR` on top of `minimal_environment(runtime_parent=True)`
+  for Keychain auth) verified `verified_pass`, frozen handoff digest
+  `3305a05c67b12331c9e6fcd633cf5095fcf0d004845f298b6e49f413cefbb923`,
+  `replay` with `new_model_calls: 0`, original email restored in the committed
+  candidate file, and zero `<<CS_EMAIL_1>>` placeholder remaining.
+  (`ImplementationPlanner`: `claude-sonnet-5`, `total_cost_usd="0.04799325"`;
+  `Coder`: `codex/gpt-5.6-luna`, observed `"unknown"`, `input=24404`,
+  `output=439`, `reasoning=269`, `total_cost_usd="unknown"`;
+  `SelfReviewer`: `claude-haiku-4-5-20251001`,
+  `total_cost_usd="0.017717499999999997"`.)
 - **No independent authority:** Independent `ReviewSensei` and `QASensei`
   acceptance gates remain mandatory after `SelfReviewer` and `CandidateHandoff/v1`.
 - **Single-host macOS observation only:** Installed-wheel live runs above were
@@ -237,11 +254,11 @@ both `SelfReviewer` passes, and `Coder` repair attempt 1) executed live:
 
 This implementation delivers the versioned staged workflow contracts, strict
 allowlisted envelope projections, per-stage routing resolution without hidden
-fallback, task-scoped `SanitizationSession` integration, isolated live stage
-runner with bounded repair, `#138` reconciliation, frozen `CandidateHandoff/v1`
-replay, and durable keyed stage receipts. It does **not** complete:
+fallback, task-scoped `SanitizationSession` integration with in-memory
+rehydration, bounded-process live stage runner with bounded repair, `#138`
+reconciliation, frozen `CandidateHandoff/v1` replay, and durable keyed stage
+receipts. It does **not** complete:
 
-- Automatic placeholder rehydration when applying sanitized whole-file patches.
 - Cross-platform (Linux/Windows) live multi-stage vendor qualification.
 - Independent `ReviewSensei` and `QASensei` acceptance gates, which remain
   mandatory after `SelfReviewer`.

@@ -372,8 +372,12 @@ def main(argv=None):
                 if not args.config or not args.stage:
                     raise CodeSenseiError("invalid_cli", "staged-workflow resolve-route requires --config and --stage.", exit_code=2)
                 avail = load_json(args.available_routes) if args.available_routes else None
-                if isinstance(avail, dict) and "routes" in avail:
+                if isinstance(avail, dict):
+                    if "routes" not in avail or type(avail["routes"]) is not list:
+                        raise CodeSenseiError("invalid_cli", "--available-routes JSON object must contain a 'routes' list.", exit_code=2)
                     avail = avail["routes"]
+                elif avail is not None and type(avail) is not list:
+                    raise CodeSenseiError("invalid_cli", "--available-routes must be a JSON list or an object with a 'routes' list.", exit_code=2)
                 result = _resolve_stage_route(
                     load_json(args.config),
                     args.stage,
@@ -702,8 +706,12 @@ def main(argv=None):
                             exit_code=2,
                         )
                     avail = load_json(args.available_routes) if args.available_routes else None
-                    if isinstance(avail, dict) and "routes" in avail:
+                    if isinstance(avail, dict):
+                        if "routes" not in avail or type(avail["routes"]) is not list:
+                            raise CodeSenseiError("invalid_cli", "--available-routes JSON object must contain a 'routes' list.", exit_code=2)
                         avail = avail["routes"]
+                    elif avail is not None and type(avail) is not list:
+                        raise CodeSenseiError("invalid_cli", "--available-routes must be a JSON list or an object with a 'routes' list.", exit_code=2)
                     result = service.run_staged_workflow(
                         repository=args.repository,
                         base_commit=args.base_commit,

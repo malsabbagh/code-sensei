@@ -44,6 +44,7 @@ from .delivery_integrity import (
     reconcile_delivery_integrity,
 )
 from .errors import CodeSenseiError
+from .process import ProcessBoundaryError, minimal_environment, run_bounded
 from .sanitization import SANITIZATION_MODES, SanitizationSession
 from .staged_workflow import (
     STAGES,
@@ -64,6 +65,23 @@ from .workspace import git
 
 LIVE_RUN_SCHEMA = "sensei.code.staged-workflow-run/1.0"
 _LIVE_RUN_SETTING_PREFIX = "staged-workflow-live-run:"
+_LIVE_OP_SETTING_PREFIX = "staged-workflow-live-op:"
+_ALLOWED_OBSERVED_ROUTE_KEYS = frozenset({
+    "provider",
+    "model",
+    "harness",
+    "profile_id",
+    "route_id",
+    "tools",
+    "session_id",
+})
+_ALLOWED_USAGE_COST_KEYS = frozenset({
+    "provider",
+    "usage",
+    "total_cost_usd",
+    "thread_id",
+})
+_MAX_PROVIDER_OUTPUT_BYTES = 8 * 1024 * 1024
 _HEX40 = re.compile(r"^[0-9a-f]{40}$")
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
 _MAX_SOURCE_FILES = 64
@@ -269,6 +287,83 @@ def _sha256_text(text: str) -> str:
 
 def _live_run_key(run_id: str) -> str:
     return f"{_LIVE_RUN_SETTING_PREFIX}{run_id}"
+
+
+def _live_op_key(operation_key: str) -> str:
+    return f"{_LIVE_OP_SETTING_PREFIX}{operation_key}"
+
+
+def _validate_observed_route(value: Any, stage: str) -> dict[str, Any] | str:
+    if value == "unknown":
+        return "unknown"
+    if type(value) is not dict:
+        _refuse("stage_artifact_invalid", f"{stage} observed_route must be a closed object or 'unknown'.", exit_code=2)
+    extra = set(value) - _ALLOWED_OBSERVED_ROUTE_KEYS
+    if extra:
+        _refuse("stage_artifact_invalid", f"{stage} observed_route contains unexpected keys {sorted(extra)}.", exit_code=2)
+    if "provider" not in value or "model" not in value:
+        _refuse("stage_artifact_invalid", f"{stage} observed_route requires 'provider' and 'model'.", exit_code=2)
+    normalized: dict[str, Any] = {}
+    for key in ("provider", "model", "harness", "profile_id", "route_id", "session_id"):
+        if key in value:
+            item = value[key]
+            if type(item) is not str or not item.strip():
+                _refuse("stage_artifact_invalid", f"{stage} observed_route.{key} must be a non-empty string.", exit_code=2)
+            normalized[key] = item
+    if "tools" in value:
+        tools = value["tools"]
+        if type(tools) is not list or any(type(t) is not str for t in tools):
+            _refuse("stage_artifact_invalid", f"{stage} observed_route.tools must be a list of strings.", exit_code=2)
+        normalized["tools"] = list(tools)
+    canonical_bytes(normalized)
+    screen_sensitive(normalized)
+    return normalized
+
+
+def _validate_usage_cost(value: Any, stage: str) -> dict[str, Any] | str:
+    if value == "unknown":
+        return "unknown"
+    if type(value) is not dict:
+        _refuse("stage_artifact_invalid", f"{stage} usage_cost must be a closed object or 'unknown'.", exit_code=2)
+    extra = set(value) - _ALLOWED_USAGE_COST_KEYS
+    if extra:
+        _refuse("stage_artifact_invalid", f"{stage} usage_cost contains unexpected keys {sorted(extra)}.", exit_code=2)
+    normalized: dict[str, Any] = {}
+    if "provider" in value:
+        prov = value["provider"]
+        if type(prov) is not str or not prov.strip():
+            _refuse("stage_artifact_invalid", f"{stage} usage_cost.provider must be a non-empty string.", exit_code=2)
+        normalized["provider"] = prov
+    if "thread_id" in value:
+        tid = value["thread_id"]
+        if type(tid) is not str or not tid.strip():
+            _refuse("stage_artifact_invalid", f"{stage} usage_cost.thread_id must be a non-empty string.", exit_code=2)
+        normalized["thread_id"] = tid
+    if "total_cost_usd" in value:
+        cost = value["total_cost_usd"]
+        if cost != "unknown":
+            if type(cost) is not str or not cost.strip():
+                _refuse("stage_artifact_invalid", f"{stage} usage_cost.total_cost_usd must be a decimal string or 'unknown'.", exit_code=2)
+            try:
+                dec = Decimal(cost)
+            except InvalidOperation:
+                _refuse("stage_artifact_invalid", f"{stage} usage_cost.total_cost_usd must be a finite decimal string.", exit_code=2)
+            if not dec.is_finite() or dec < 0:
+                _refuse("stage_artifact_invalid", f"{stage} usage_cost.total_cost_usd must be non-negative and finite.", exit_code=2)
+        normalized["total_cost_usd"] = cost
+    if "usage" in value:
+        raw_usage = value["usage"]
+        if type(raw_usage) is not dict:
+            _refuse("stage_artifact_invalid", f"{stage} usage_cost.usage must be an object of non-negative integers.", exit_code=2)
+        clean_usage: dict[str, int] = {}
+        for k, v in sorted(raw_usage.items()):
+            if type(k) is not str or type(v) is not int or isinstance(v, bool) or v < 0:
+                _refuse("stage_artifact_invalid", f"{stage} usage_cost.usage values must be non-negative integers.", exit_code=2)
+            clean_usage[k] = v
+        normalized["usage"] = clean_usage
+    canonical_bytes(normalized)
+    screen_sensitive(normalized)
+    return normalized
 
 
 def _uuid_str(value: Any, field: str) -> str:
@@ -626,6 +721,15 @@ def _format_stage_prompt(stage: str, envelope: dict[str, Any]) -> str:
     )
 
 
+def _provider_environment() -> dict[str, str]:
+    """Start from minimal_environment and add only OS identity/temp vars needed for Keychain auth."""
+    env = minimal_environment(runtime_parent=True)
+    for key in ("USER", "LOGNAME", "TMPDIR"):
+        if key in os.environ:
+            env[key] = os.environ[key]
+    return env
+
+
 def _dispatch_claude_code(
     *,
     stage: str,
@@ -655,28 +759,50 @@ def _dispatch_claude_code(
         "--mcp-config", mcp_cfg,
     ]
     prompt = _format_stage_prompt(stage, envelope)
-    try:
-        proc = subprocess.run(
-            cmd,
-            input=prompt,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            timeout=timeout_seconds,
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        _refuse("stage_provider_failed", f"claude-code invocation failed for stage {stage!r}: {type(exc).__name__}.", effect_outcome="unknown")
+    stdin_bytes = prompt.encode("utf-8")
+    if len(stdin_bytes) > 1024 * 1024:
+        _refuse("stage_provider_failed", f"Prompt for stage {stage!r} exceeds bounded stdin limit.", exit_code=3)
+    with tempfile.TemporaryDirectory(prefix="cs-claude-stage-") as cwd_dir:
+        try:
+            proc = run_bounded(
+                cmd,
+                cwd=cwd_dir,
+                stdin=stdin_bytes,
+                timeout_seconds=timeout_seconds,
+                max_output_bytes=_MAX_PROVIDER_OUTPUT_BYTES,
+                env=_provider_environment(),
+            )
+        except ProcessBoundaryError as exc:
+            _refuse(
+                "stage_provider_failed",
+                f"claude-code invocation failed for stage {stage!r}: {exc.code}.",
+                exit_code=3,
+                effect_outcome="unknown",
+            )
+        except OSError as exc:
+            _refuse(
+                "stage_provider_failed",
+                f"claude-code invocation failed for stage {stage!r}: {type(exc).__name__}.",
+                exit_code=3,
+                effect_outcome="unknown",
+            )
 
-    if proc.returncode != 0:
-        _refuse("stage_provider_failed", f"claude-code exited {proc.returncode} for stage {stage!r}.", effect_outcome="unknown")
+    if proc.timed_out:
+        _refuse("stage_provider_failed", f"claude-code timed out for stage {stage!r}.", exit_code=3, effect_outcome="unknown")
+    if proc.cancelled:
+        _refuse("stage_provider_failed", f"claude-code was cancelled for stage {stage!r}.", exit_code=3, effect_outcome="unknown")
+    if proc.output_limited:
+        _refuse("stage_provider_failed", f"claude-code exceeded output limit for stage {stage!r}.", exit_code=3, effect_outcome="unknown")
+    if proc.exit_code != 0:
+        _refuse("stage_provider_failed", f"claude-code exited {proc.exit_code} for stage {stage!r}.", exit_code=3, effect_outcome="unknown")
 
+    stdout_text = proc.stdout.decode("utf-8", errors="replace")
     observed_model: str | None = None
     session_id: str | None = None
     init_tools: list[str] = []
     result_event: dict[str, Any] | None = None
 
-    for line in proc.stdout.splitlines():
+    for line in stdout_text.splitlines():
         text = line.strip()
         if not text:
             continue
@@ -769,26 +895,47 @@ def _dispatch_codex(
             "--output-last-message", str(out_file),
             "-",
         ]
+        stdin_bytes = prompt.encode("utf-8")
+        if len(stdin_bytes) > 1024 * 1024:
+            _refuse("stage_provider_failed", f"Prompt for stage {stage!r} exceeds bounded stdin limit.", exit_code=3)
         try:
-            proc = subprocess.run(
+            proc = run_bounded(
                 cmd,
-                input=prompt,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                timeout=timeout_seconds,
-                check=False,
+                cwd=tmp_dir,
+                stdin=stdin_bytes,
+                timeout_seconds=timeout_seconds,
+                max_output_bytes=_MAX_PROVIDER_OUTPUT_BYTES,
+                env=_provider_environment(),
             )
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            _refuse("stage_provider_failed", f"codex invocation failed for stage {stage!r}: {type(exc).__name__}.", effect_outcome="unknown")
+        except ProcessBoundaryError as exc:
+            _refuse(
+                "stage_provider_failed",
+                f"codex invocation failed for stage {stage!r}: {exc.code}.",
+                exit_code=3,
+                effect_outcome="unknown",
+            )
+        except OSError as exc:
+            _refuse(
+                "stage_provider_failed",
+                f"codex invocation failed for stage {stage!r}: {type(exc).__name__}.",
+                exit_code=3,
+                effect_outcome="unknown",
+            )
 
-        if proc.returncode != 0:
-            _refuse("stage_provider_failed", f"codex exited {proc.returncode} for stage {stage!r}.", effect_outcome="unknown")
+        if proc.timed_out:
+            _refuse("stage_provider_failed", f"codex timed out for stage {stage!r}.", exit_code=3, effect_outcome="unknown")
+        if proc.cancelled:
+            _refuse("stage_provider_failed", f"codex was cancelled for stage {stage!r}.", exit_code=3, effect_outcome="unknown")
+        if proc.output_limited:
+            _refuse("stage_provider_failed", f"codex exceeded output limit for stage {stage!r}.", exit_code=3, effect_outcome="unknown")
+        if proc.exit_code != 0:
+            _refuse("stage_provider_failed", f"codex exited {proc.exit_code} for stage {stage!r}.", exit_code=3, effect_outcome="unknown")
 
+        stdout_text = proc.stdout.decode("utf-8", errors="replace")
         thread_id: str | None = None
         turn_completed = False
         usage: dict[str, int] = {}
-        for line in proc.stdout.splitlines():
+        for line in stdout_text.splitlines():
             text = line.strip()
             if not text:
                 continue
@@ -851,6 +998,8 @@ def _invoke_stage(
             _refuse("sanitization_rejected", f"Outbound payload for stage {stage!r} contained sensitive data under reject mode.", exit_code=3)
 
     if stage_executor is not None:
+        # Internal/test seam only (never exposed via CLI). All returned fields
+        # are strictly validated and screened before entering receipts or disk.
         raw_result = stage_executor(
             stage=stage,
             route=copy.deepcopy(resolved_route),
@@ -862,15 +1011,18 @@ def _invoke_stage(
             _refuse("stage_artifact_invalid", f"stage_executor for {stage!r} must return a dict.", exit_code=2)
         if "output" in raw_result:
             output_raw = raw_result["output"]
-            observed_route = raw_result.get("observed_route", "unknown")
-            usage_cost = raw_result.get("usage_cost", "unknown")
+            observed_route = _validate_observed_route(raw_result.get("observed_route", "unknown"), stage)
+            usage_cost = _validate_usage_cost(raw_result.get("usage_cost", "unknown"), stage)
             calls = raw_result.get("calls", 1)
+            if type(calls) is not int or isinstance(calls, bool) or calls < 0:
+                _refuse("stage_artifact_invalid", f"stage_executor calls for {stage!r} must be a non-negative integer.", exit_code=2)
         else:
             output_raw = raw_result
             observed_route = "unknown"
             usage_cost = "unknown"
             calls = 1
         output = _normalize_and_validate_stage_output(stage, output_raw)
+        screen_sensitive(output)
         return {
             "output": output,
             "observed_route": observed_route,
@@ -923,6 +1075,7 @@ def _apply_coder_changes(
     *,
     permitted_write_scope: list[str],
     writable_outputs: list[str],
+    sanitizer: SanitizationSession,
 ) -> tuple[list[str], list[dict[str, str]]]:
     seen: set[str] = set()
     changed_paths: list[str] = []
@@ -946,10 +1099,20 @@ def _apply_coder_changes(
         else:
             if type(content) is not str:
                 _refuse("stage_artifact_invalid", f"Coder change content for {rel_path!r} must be string or null.", exit_code=2)
+            # Rehydrate task-scoped sanitization placeholders in memory before
+            # writing to disk; fail closed if any placeholder is unmapped or ambiguous.
+            try:
+                restored_content = sanitizer.rehydrate_text(content)
+            except CodeSenseiError as exc:
+                _refuse(
+                    "stage_sanitization_rehydration_failed",
+                    f"Cannot safely rehydrate sanitization placeholders for {rel_path!r}: {exc.code}.",
+                    exit_code=3,
+                )
             target.parent.mkdir(parents=True, exist_ok=True)
             # Re-verify no symlink was introduced along the created parent chain.
             _check_worktree_path_safe(worktree, rel_path)
-            data = content.encode("utf-8")
+            data = restored_content.encode("utf-8")
             target.write_bytes(data)
             changed_paths.append(rel_path)
             patch_refs.append({"ref_id": f"write:{rel_path}", "sha256": _sha256_bytes(data), "path": rel_path})
@@ -957,10 +1120,12 @@ def _apply_coder_changes(
 
 
 def _commit_candidate(worktree: Path, changed_paths: list[str], *, attempt: int) -> tuple[str, str]:
-    if changed_paths:
-        git(worktree, "add", "-A", "--", *changed_paths, failure_code="git_operation_failed")
-    # Ensure git has no leftover unstaged/untracked changes inside the candidate worktree.
+    if not changed_paths:
+        _refuse("stage_empty_candidate", "Coder produced no file changes; empty candidate diffs are refused.", exit_code=2)
+    git(worktree, "add", "-A", "--", *changed_paths, failure_code="git_operation_failed")
     staged = git(worktree, "diff", "--cached", "--name-only", failure_code="git_operation_failed")
+    if not staged:
+        _refuse("stage_empty_candidate", "Coder changes resulted in an empty diff; empty candidate commits are refused.", exit_code=2)
     commit_args = [
         "-c", "user.name=Code Sensei Runner",
         "-c", "user.email=code-sensei@local.invalid",
@@ -968,8 +1133,6 @@ def _commit_candidate(worktree: Path, changed_paths: list[str], *, attempt: int)
         "--no-gpg-sign",
         "-m", f"code-sensei staged candidate attempt {attempt}",
     ]
-    if not staged:
-        commit_args.insert(-2, "--allow-empty")
     git(worktree, *commit_args, failure_code="git_operation_failed")
     candidate_commit = git(worktree, "rev-parse", "HEAD", failure_code="git_operation_failed")
     candidate_tree = git(worktree, "rev-parse", "HEAD^{tree}", failure_code="git_operation_failed")
@@ -1065,14 +1228,23 @@ def _remove_worktree(repo_path: Path, wt_path: Path | None) -> None:
     if wt_path is None:
         return
     try:
-        git(repo_path, "worktree", "remove", "--force", str(wt_path), failure_code="git_operation_failed")
-    except CodeSenseiError:
-        if wt_path.exists():
-            shutil.rmtree(wt_path, ignore_errors=True)
+        git(repo_path, "worktree", "remove", "--force", str(wt_path), failure_code="git_worktree_cleanup_failed")
+    except CodeSenseiError as exc:
+        _refuse(
+            "git_worktree_cleanup_failed",
+            f"Failed to remove isolated worktree safely; preserve state for inspection ({exc.code}).",
+            exit_code=3,
+            effect_outcome="unknown",
+        )
     try:
-        git(repo_path, "worktree", "prune", failure_code="git_operation_failed")
-    except CodeSenseiError:
-        pass
+        git(repo_path, "worktree", "prune", failure_code="git_worktree_cleanup_failed")
+    except CodeSenseiError as exc:
+        _refuse(
+            "git_worktree_cleanup_failed",
+            f"Failed to prune isolated worktree metadata safely; preserve state for inspection ({exc.code}).",
+            exit_code=3,
+            effect_outcome="unknown",
+        )
 
 
 def _sanitizer_meta(session: SanitizationSession) -> dict[str, Any]:
@@ -1085,18 +1257,57 @@ def _sanitizer_meta(session: SanitizationSession) -> dict[str, Any]:
     }
 
 
+def _load_frozen_run_blob(store: Any, record: Any, run_id: str) -> dict[str, Any]:
+    if type(record) is not dict:
+        _refuse("staged_workflow_corrupt", f"Frozen index record for run {run_id!r} is malformed.", exit_code=70)
+    blob_sha = record.get("run_blob_sha256")
+    if type(blob_sha) is not str or not _HEX64.fullmatch(blob_sha):
+        _refuse("staged_workflow_corrupt", f"Frozen run {run_id!r} has an invalid run_blob_sha256.", exit_code=70)
+    try:
+        raw_blob = store.get_blob(blob_sha)
+    except (CodeSenseiError, KeyError, OSError, ValueError):
+        _refuse("staged_workflow_corrupt", f"Frozen run {run_id!r} blob is missing or unreadable.", exit_code=70)
+    try:
+        frozen = loads(raw_blob)
+    except (CodeSenseiError, ValueError):
+        _refuse("staged_workflow_corrupt", f"Frozen run {run_id!r} blob is invalid JSON.", exit_code=70)
+    if type(frozen) is not dict:
+        _refuse("staged_workflow_corrupt", f"Frozen run {run_id!r} blob must be a JSON object.", exit_code=70)
+    return frozen
+
+
 def _check_replay(
     store: Any,
     *,
     run_id: str,
+    operation_key: str,
     repo_label: str,
     base_commit: str,
     config_digest: str,
     task_digest: str,
     max_repairs: int,
 ) -> dict[str, Any] | None:
+    # Enforce operation_key uniqueness across run_ids.
+    existing_op = store.setting(_live_op_key(operation_key))
+    if existing_op is not None:
+        if type(existing_op) is not dict or existing_op.get("run_id") != run_id:
+            _refuse(
+                "stage_replay_conflict",
+                f"Operation key {operation_key!r} is already bound to a different run_id.",
+                exit_code=4,
+            )
+
     record = store.setting(_live_run_key(run_id))
     if record is None:
+        # Refuse re-running a run_id that already has partial/failed stage receipts
+        # instead of silently overwriting or redoing earlier stages.
+        existing_state = inspect_staged_workflow(store, run_id=run_id)
+        if existing_state["valid_stages"] or existing_state["invalidated_stages"]:
+            _refuse(
+                "stage_replay_conflict",
+                f"Run {run_id!r} already has partial or failed stage receipts; use a new run_id and operation_key.",
+                exit_code=4,
+            )
         return None
     if record.get("repo") != repo_label or record.get("base_commit") != base_commit:
         _refuse(
@@ -1114,7 +1325,7 @@ def _check_replay(
             f"Run {run_id!r} is already frozen with different config, task, or max_repairs.",
             exit_code=4,
         )
-    frozen = loads(store.get_blob(record["run_blob_sha256"]))
+    frozen = _load_frozen_run_blob(store, record, run_id)
     frozen["replayed"] = True
     frozen["new_model_calls"] = 0
     return frozen
@@ -1126,7 +1337,7 @@ def replay_staged_workflow(store: Any, *, run_id: str) -> dict[str, Any]:
     record = store.setting(_live_run_key(run_id))
     if record is None:
         _refuse("staged_workflow_not_found", f"No frozen staged workflow run found for {run_id!r}.", exit_code=3)
-    frozen = loads(store.get_blob(record["run_blob_sha256"]))
+    frozen = _load_frozen_run_blob(store, record, run_id)
     handoff = frozen.get("handoff")
     if type(handoff) is not dict or "digest" not in handoff:
         _refuse("staged_workflow_corrupt", f"Frozen run {run_id!r} is missing its CandidateHandoff/v1.", exit_code=70)
@@ -1181,6 +1392,7 @@ def run_staged_workflow(
     replayed = _check_replay(
         store,
         run_id=run_id,
+        operation_key=operation_key,
         repo_label=repo_label,
         base_commit=base_commit,
         config_digest=config_digest,
@@ -1202,6 +1414,23 @@ def run_staged_workflow(
 
     # Re-observe Git repository cleanly.
     repo_path, resolved_base, base_tree = _reobserve_git_repo(repository, base_commit)
+
+    # Claim operation_key -> run_id binding durably so concurrent/cross-run reuse refuses.
+    with store.transaction() as db:
+        prior_op = db.execute("SELECT document FROM settings WHERE name=?", (_live_op_key(operation_key),)).fetchone()
+        if prior_op is not None:
+            prior_op_doc = loads(prior_op[0])
+            if prior_op_doc.get("run_id") != run_id:
+                _refuse(
+                    "stage_replay_conflict",
+                    f"Operation key {operation_key!r} is already bound to a different run_id.",
+                    exit_code=4,
+                )
+        else:
+            db.execute(
+                "INSERT INTO settings VALUES (?,?)",
+                (_live_op_key(operation_key), canonical_bytes({"run_id": run_id, "operation_key": operation_key}).decode("utf-8")),
+            )
 
     # Prepare/reuse durable PreparedTask/v1.
     prep_record = prepare_code_task(
@@ -1316,6 +1545,7 @@ def run_staged_workflow(
     attempts_run = 0
     repairs_performed = 0
     repair_needed = False
+    completed_normally = False
 
     try:
         for attempt in range(max_repairs + 1):
@@ -1374,6 +1604,7 @@ def run_staged_workflow(
                 coder_wire["changes"],
                 permitted_write_scope=permitted_scope,
                 writable_outputs=writable_outputs,
+                sanitizer=sanitizer,
             )
             candidate_commit, candidate_tree = _commit_candidate(candidate_wt, changed_paths, attempt=attempt)
             diff_bytes = git(
@@ -1718,10 +1949,17 @@ def run_staged_workflow(
                     (_live_run_key(run_id), canonical_bytes(index_doc).decode("utf-8")),
                 )
 
+        completed_normally = True
         return result
     finally:
         # Clean up ephemeral temp worktree (preserve explicit worktree_output).
+        cleanup_error: CodeSenseiError | None = None
         if final_wt is not None and (worktree_output is None or final_wt.resolve() != Path(worktree_output).resolve()):
-            _remove_worktree(repo_path, final_wt)
+            try:
+                _remove_worktree(repo_path, final_wt)
+            except CodeSenseiError as exc:
+                cleanup_error = exc
         if final_wt_parent is not None:
             final_wt_parent.cleanup()
+        if cleanup_error is not None and completed_normally:
+            raise cleanup_error
