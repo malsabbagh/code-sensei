@@ -1121,6 +1121,70 @@ class DeliveryIntegrityTests(unittest.TestCase):
             inspect_candidate_handoff(self.store, handoff_digest="0" * 64)
         self.assertEqual(ctx.exception.code, "candidate_handoff_not_found")
 
+        # build_candidate_handoff refuses build_lineage.matched=False even with build_receipt=None.
+        with self.assertRaises(CodeSenseiError) as ctx:
+            build_candidate_handoff(self.store, integrity_receipt=unmatched_rcpt, task_revision="task-ok", build_receipt=None)
+        self.assertEqual(ctx.exception.code, "stale_or_swapped_receipt")
+
+    def test_verifier_hardening_and_untrusted_not_observable(self) -> None:
+        _implement_titles(self.repo)
+        commit, tree, diff_sha = _commit_all(self.repo, "hardening")
+        chk = self.runner.run_titles_check(self.repo, commit, tree)
+        receipt = self._reconcile(
+            operation_key="op-hardening-base",
+            candidate=_candidate_obj("malsabbagh/titles-fixture", self.base_commit, commit, tree, diff_sha),
+            observed_operations=[_op_commit(commit, tree)],
+            observed_checks=[chk],
+        )
+        from code_sensei.delivery_integrity import _seal_integrity_receipt
+
+        # (a) Tampered git_inventory.inventory_sha256 fails offline verification.
+        bad_inv_body = copy.deepcopy({k: v for k, v in receipt.items() if k != "digest"})
+        bad_inv_body["git_inventory"]["inventory_sha256"] = "f" * 64
+        bad_inv = _seal_integrity_receipt(bad_inv_body)
+        with self.assertRaises(CodeSenseiError) as ctx:
+            verify_delivery_integrity_receipt(bad_inv)
+        self.assertEqual(ctx.exception.code, "delivery_integrity_inventory_mismatch")
+
+        # (b) verified_pass with non-empty unresolved_criteria fails offline verification.
+        bad_unres_body = copy.deepcopy({k: v for k, v in receipt.items() if k != "digest"})
+        bad_unres_body["unresolved_criteria"] = ["outcome:missing"]
+        bad_unres = _seal_integrity_receipt(bad_unres_body)
+        with self.assertRaises(CodeSenseiError) as ctx:
+            verify_delivery_integrity_receipt(bad_unres)
+        self.assertEqual(ctx.exception.code, "delivery_integrity_status_mismatch")
+
+        # expected_reconcile_input_digest match / mismatch.
+        ok_ver = verify_delivery_integrity_receipt(receipt, expected_reconcile_input_digest=receipt["reconcile_input_digest"])
+        self.assertTrue(ok_ver["valid"])
+        self.assertTrue(ok_ver["reconcile_input_matched"])
+        bad_ver = verify_delivery_integrity_receipt(receipt, expected_reconcile_input_digest="a" * 64)
+        self.assertFalse(bad_ver["valid"])
+        self.assertFalse(bad_ver["reconcile_input_matched"])
+
+        # (c) Untrusted not_observable check cannot downgrade missing mandatory check from held.
+        contract_no_outcomes = _base_contract()
+        contract_no_outcomes["intended_outcome_ids"] = []
+        untrusted_no = self._reconcile(
+            operation_key="op-untrusted-not-obs",
+            contract=contract_no_outcomes,
+            candidate=_candidate_obj("malsabbagh/titles-fixture", self.base_commit, commit, tree, diff_sha),
+            observed_operations=[_op_commit(commit, tree)],
+            observed_checks=[{
+                "check_id": "check-titles-behavior",
+                "status": "not_observable",
+                "observed_by": "worker:prose",
+                "commit": commit,
+                "tree": tree,
+                "phase": "candidate",
+            }],
+            claims={},
+        )
+        codes = {d["code"] for d in untrusted_no["discrepancies"]}
+        self.assertIn("mandatory_check_skipped_or_absent", codes)
+        self.assertNotIn("mandatory_check_not_observable", codes)
+        self.assertIn("untrusted_check_observer", codes)
+
 
 if __name__ == "__main__":
     unittest.main()

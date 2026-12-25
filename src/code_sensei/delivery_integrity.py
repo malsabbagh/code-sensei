@@ -1724,6 +1724,7 @@ def verify_delivery_integrity_receipt(
     receipt: Any,
     *,
     expected_contract: dict[str, Any] | None = None,
+    expected_reconcile_input_digest: str | None = None,
 ) -> dict[str, Any]:
     """Pure offline verifier for IntegrityReceipt/v1.
 
@@ -1742,6 +1743,38 @@ def verify_delivery_integrity_receipt(
     if receipt["invariants"] != _REQUIRED_INVARIANTS:
         _refuse("delivery_integrity_invariant_violation", "Integrity receipt violates required role-separation invariants.", exit_code=3)
 
+    _hex(receipt["reconcile_input_digest"], _HEX64, "reconcile_input_digest", "delivery_integrity_receipt_invalid")
+
+    git_inv = receipt["git_inventory"]
+    expected_inv_sha = _sha256_canonical({
+        "base_commit": git_inv["base_commit"],
+        "base_tree": git_inv["base_tree"],
+        "candidate_commit": git_inv["candidate_commit"],
+        "candidate_tree": git_inv["candidate_tree"],
+        "diff_sha256": git_inv["diff_sha256"],
+        "entries": git_inv["entries"],
+        "no_renames_entries": git_inv["no_renames_entries"],
+    })
+    if git_inv["inventory_sha256"] != expected_inv_sha:
+        _refuse(
+            "delivery_integrity_inventory_mismatch",
+            "Integrity receipt git_inventory.inventory_sha256 does not match canonical inventory contents.",
+            exit_code=3,
+        )
+    subj = receipt["subject"]
+    if (
+        git_inv["base_commit"] != subj["base_commit"]
+        or git_inv["base_tree"] != subj["base_tree"]
+        or git_inv["candidate_commit"] != subj["commit"]
+        or git_inv["candidate_tree"] != subj["tree"]
+        or git_inv["diff_sha256"] != subj["diff_sha256"]
+    ):
+        _refuse(
+            "delivery_integrity_inventory_mismatch",
+            "Integrity receipt git_inventory does not match subject lineage fields.",
+            exit_code=3,
+        )
+
     expected_status = _compute_status(receipt["discrepancies"])
     if receipt["status"] != expected_status:
         _refuse(
@@ -1749,14 +1782,35 @@ def verify_delivery_integrity_receipt(
             f"Integrity receipt status {receipt['status']!r} contradicts discrepancies (expected {expected_status!r}).",
             exit_code=3,
         )
+    unresolved = receipt["unresolved_criteria"]
+    if receipt["status"] == "verified_pass" and unresolved:
+        _refuse(
+            "delivery_integrity_status_mismatch",
+            "Integrity receipt status 'verified_pass' cannot contain unresolved_criteria.",
+            exit_code=3,
+        )
+    for method_id, method_entry in receipt["method_reconciliation"].items():
+        if method_entry["selected"] and method_entry["status"] == "rejected":
+            if f"method:{method_id}" not in unresolved:
+                _refuse(
+                    "delivery_integrity_status_mismatch",
+                    f"Rejected method {method_id!r} must be listed in unresolved_criteria.",
+                    exit_code=3,
+                )
 
     contract_matched: bool | None = None
+    reconcile_input_matched: bool | None = None
     valid = True
     if expected_contract is not None:
         norm_contract = _normalize_contract(expected_contract)
         expected_digest = _sha256_canonical(norm_contract)
         contract_matched = receipt["contract_digest"] == expected_digest
         if not contract_matched:
+            valid = False
+    if expected_reconcile_input_digest is not None:
+        expected_input_sha = _hex(expected_reconcile_input_digest, _HEX64, "expected_reconcile_input_digest")
+        reconcile_input_matched = receipt["reconcile_input_digest"] == expected_input_sha
+        if not reconcile_input_matched:
             valid = False
 
     return {
@@ -1767,8 +1821,9 @@ def verify_delivery_integrity_receipt(
         "status": receipt["status"],
         "subject": dict(receipt["subject"]),
         "discrepancies_count": len(receipt["discrepancies"]),
-        "unresolved_criteria_count": len(receipt["unresolved_criteria"]),
+        "unresolved_criteria_count": len(unresolved),
         "contract_matched": contract_matched,
+        "reconcile_input_matched": reconcile_input_matched,
         "invariants": dict(receipt["invariants"]),
     }
 
@@ -1824,6 +1879,19 @@ def build_candidate_handoff(
     carried_lineage = integrity_receipt["candidate_lineage"]
     br_digest: str | None = carried_lineage["build_receipt_digest"]
     br_lineage: dict[str, Any] | None = carried_lineage["build_lineage"]
+
+    if br_lineage is not None and br_lineage.get("matched") is False:
+        _refuse(
+            "stale_or_swapped_receipt",
+            "Integrity receipt records build_lineage.matched=false; cannot emit CandidateHandoff/v1.",
+            exit_code=3,
+        )
+    if integrity_status == "verified_pass" and carried_lineage.get("matched") is False:
+        _refuse(
+            "stale_or_swapped_receipt",
+            "verified_pass integrity receipt records candidate_lineage.matched=false; cannot emit CandidateHandoff/v1.",
+            exit_code=3,
+        )
 
     if build_receipt is not None:
         _assert_no_floats(build_receipt, "build_receipt")
