@@ -7,6 +7,11 @@ handoffs leave the controller. [ADR0032](adr/0032-local-model-context-sanitizati
 records the in-memory mapping, fail-closed policy, external restriction hook
 composition, and candidate-evaluator limits.
 
+The [delivery integrity reconciler](delivery-integrity.md) emits closed
+`IntegrityReceipt/v1` and `CandidateHandoff/v1` records bound to trusted Git
+diff-tree/status inventories and independent observations without substituting
+QA or native review. See [ADR0033](adr/0033-delivery-integrity-reconciliation.md).
+
 The [existing-branch publisher](autofix-publish.md) consumes independently
 verified postimages and a fresh human confirmation. [ADR0031](adr/0031-autofix-publish.md)
 separates its one-write ledger, credentials and readback from the draft-PR publisher.

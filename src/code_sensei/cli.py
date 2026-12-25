@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+from pathlib import Path
 import sys
 import sqlite3
 import time
@@ -218,6 +219,22 @@ def parser():
     p.add_argument("--observation")
     p.add_argument("--expected")
     p.add_argument("--attestation")
+    p = command("delivery-integrity")
+    p.add_argument("action", choices=("reconcile", "inspect", "verify", "handoff"))
+    p.add_argument("--operation-key")
+    p.add_argument("--repository")
+    p.add_argument("--contract")
+    p.add_argument("--candidate")
+    p.add_argument("--observed-operations")
+    p.add_argument("--observed-checks")
+    p.add_argument("--claims")
+    p.add_argument("--build-receipt")
+    p.add_argument("--candidate-receipt")
+    p.add_argument("--receipt")
+    p.add_argument("--expected-contract")
+    p.add_argument("--task-revision")
+    p.add_argument("--plan-revision")
+    p.add_argument("--gap", dest="gaps", action="append", default=[])
     p = command("handoff-run")
     p.add_argument("--phase", choices=("producer", "consumer"), required=True)
     p.add_argument("--key", required=True)
@@ -382,6 +399,16 @@ def main(argv=None):
             )
             print(canonical_bytes(envelope(args.command, data=result)).decode() if json_output else json.dumps(result, indent=2))
             return 0 if result["source_qualified"] else 3
+        if args.command == "delivery-integrity" and args.action == "verify":
+            from .delivery_integrity import verify_delivery_integrity_receipt as _verify_integrity
+            if not args.receipt:
+                raise CodeSenseiError("invalid_cli", "delivery-integrity verify requires --receipt.")
+            result = _verify_integrity(
+                load_json(args.receipt),
+                expected_contract=load_json(args.expected_contract) if args.expected_contract else None,
+            )
+            print(canonical_bytes(envelope(args.command, data=result)).decode() if json_output else json.dumps(result, indent=2))
+            return 0 if result["status"] == "verified_pass" else 3
         if args.command == "guide":
             from importlib import resources
             guides = json.loads(resources.files("code_sensei.resources").joinpath("docs/guides.json").read_text(encoding="utf-8"))
@@ -516,7 +543,6 @@ def main(argv=None):
                 result = service.manager_handoff(args.phase, run_id=args.run_id, journal=args.journal,
                                                  operation_id=args.operation_id)
             elif cmd == "manager-handoff-live":
-                from pathlib import Path
                 live_profile = load_json(args.live_profile) if args.live_profile else None
                 freeze_packet = settle_packet = None
                 if args.phase in {"freeze", "settle"}:
@@ -673,6 +699,57 @@ def main(argv=None):
                     result = service.read_build_receipt(operation_id=args.operation_id, receipt_id=args.receipt_id)
                 else:
                     raise CodeSenseiError("invalid_cli", "Unsupported build-receipt action.")
+            elif cmd == "delivery-integrity":
+                if args.action == "reconcile":
+                    required = ("operation_key", "repository", "contract", "candidate", "observed_operations", "observed_checks", "claims")
+                    missing = [name for name in required if not getattr(args, name)]
+                    if missing:
+                        raise CodeSenseiError("invalid_cli", f"delivery-integrity reconcile missing required argument(s): {', '.join(missing)}.")
+                    def _load_json_list(path):
+                        from .validation import MAX_DOCUMENT_BYTES, _no_float, _pairs
+                        try:
+                            with Path(path).open("rb") as handle:
+                                raw = handle.read(MAX_DOCUMENT_BYTES + 1)
+                        except OSError as exc:
+                            raise CodeSenseiError("document_unreadable", "The requested JSON document cannot be read.") from exc
+                        if len(raw) > MAX_DOCUMENT_BYTES:
+                            raise CodeSenseiError("document_too_large", "The JSON input exceeds its byte limit.")
+                        try:
+                            parsed = json.loads(raw.decode("utf-8", errors="strict"), object_pairs_hook=_pairs, parse_float=_no_float, parse_constant=_no_float)
+                        except CodeSenseiError:
+                            raise
+                        except (ValueError, UnicodeError, RecursionError) as exc:
+                            raise CodeSenseiError("invalid_json", "The input is not a bounded UTF-8 JSON document.") from exc
+                        if type(parsed) is not list:
+                            raise CodeSenseiError("invalid_document", "Expected a JSON array input.")
+                        return parsed
+                    result = service.reconcile_delivery_integrity(
+                        contract=load_json(args.contract),
+                        candidate=load_json(args.candidate),
+                        observed_operations=_load_json_list(args.observed_operations),
+                        observed_checks=_load_json_list(args.observed_checks),
+                        claims=load_json(args.claims),
+                        operation_key=args.operation_key,
+                        repository=args.repository,
+                        build_receipt=load_json(args.build_receipt) if args.build_receipt else None,
+                        candidate_receipt=load_json(args.candidate_receipt) if args.candidate_receipt else None,
+                    )
+                elif args.action == "inspect":
+                    if not args.operation_key:
+                        raise CodeSenseiError("invalid_cli", "delivery-integrity inspect requires --operation-key.")
+                    result = service.inspect_delivery_integrity(operation_key=args.operation_key)
+                elif args.action == "handoff":
+                    if not args.receipt or not args.task_revision:
+                        raise CodeSenseiError("invalid_cli", "delivery-integrity handoff requires --receipt and --task-revision.")
+                    result = service.build_candidate_handoff(
+                        integrity_receipt=load_json(args.receipt),
+                        task_revision=args.task_revision,
+                        plan_revision=args.plan_revision,
+                        build_receipt=load_json(args.build_receipt) if args.build_receipt else None,
+                        outstanding_gaps=tuple(args.gaps or ()),
+                    )
+                else:
+                    raise CodeSenseiError("invalid_cli", "Unsupported delivery-integrity action.")
             elif cmd == "handoff-run":
                 result = service.configured_handoff(
                     phase=args.phase, key=args.key, artifact_sha256=args.artifact_sha256,
