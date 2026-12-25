@@ -30,6 +30,7 @@ from code_sensei.delivery_integrity import (
     build_candidate_handoff,
     compute_git_diff_tree_inventory,
     compute_working_inventory,
+    inspect_candidate_handoff,
     inspect_delivery_integrity,
     reconcile_delivery_integrity,
     verify_delivery_integrity_receipt,
@@ -869,16 +870,178 @@ class DeliveryIntegrityTests(unittest.TestCase):
             "--json",
         )
         self.assertEqual(code_ho, 0)
-        self.assertEqual(ho_env["data"]["integrity_receipt_digest"], receipt["digest"])
-        self.assertIs(ho_env["data"]["integrity_status_admissible"], True)
+        handoff_doc = ho_env["data"]
+        self.assertEqual(handoff_doc["integrity_receipt_digest"], receipt["digest"])
+        self.assertIs(handoff_doc["integrity_status_admissible"], True)
+
+        code_ih, ih_env = run_cli(
+            "--state-dir", str(cli_state),
+            "delivery-integrity", "inspect-handoff",
+            "--digest", handoff_doc["digest"],
+            "--json",
+        )
+        self.assertEqual(code_ih, 0)
+        self.assertEqual(ih_env["data"], handoff_doc)
 
         # Confirm RunService API delegates cleanly too.
         service = RunService(cli_state)
         try:
             self.assertEqual(service.inspect_delivery_integrity(operation_key="op-cli-1"), receipt)
+            self.assertEqual(service.inspect_candidate_handoff(handoff_digest=handoff_doc["digest"]), handoff_doc)
             self.assertTrue(service.verify_delivery_integrity(receipt)["valid"])
         finally:
             service.close()
+
+    def test_literal_scope_rejects_globs(self) -> None:
+        _implement_titles(self.repo)
+        commit, tree, diff_sha = _commit_all(self.repo, "glob scope test")
+        cand = _candidate_obj("malsabbagh/titles-fixture", self.base_commit, commit, tree, diff_sha)
+        for bad_pattern in ("src/*.py", "src/titles.?", "src/[t]itles.py", "**"):
+            with self.subTest(write_scope=bad_pattern), self.assertRaises(CodeSenseiError) as ctx:
+                self._reconcile(
+                    operation_key=f"op-glob-w-{hashlib.sha256(bad_pattern.encode()).hexdigest()[:8]}",
+                    contract=_base_contract(write_scope=[bad_pattern]),
+                    candidate=cand,
+                    observed_operations=[_op_commit(commit, tree)],
+                    observed_checks=[],
+                    claims={},
+                )
+            self.assertEqual(ctx.exception.code, "delivery_integrity_invalid")
+        with self.assertRaises(CodeSenseiError) as ctx:
+            self._reconcile(
+                operation_key="op-glob-runner",
+                contract=_base_contract(runner_outputs=[".runner-out/*.xml"]),
+                candidate=cand,
+                observed_operations=[_op_commit(commit, tree)],
+                observed_checks=[],
+                claims={},
+            )
+        self.assertEqual(ctx.exception.code, "delivery_integrity_invalid")
+
+    def test_diff_tree_bijection_check(self) -> None:
+        _implement_titles(self.repo)
+        # Copy helper.py to helper_copy.py and tweak helper.py so git -M -C detects C.
+        orig = (self.repo / "src" / "helper.py").read_text(encoding="utf-8")
+        (self.repo / "src" / "helper_copy.py").write_text(orig, encoding="utf-8")
+        (self.repo / "src" / "helper.py").write_text(orig + "# tweaked\n", encoding="utf-8")
+        commit, tree, _ = _commit_all(self.repo, "copy file")
+        inv = compute_git_diff_tree_inventory(self.repo, self.base_commit, commit)
+        self.assertTrue(any(e["change_kind"] == "copy" and e["new_path"] == "src/helper_copy.py" for e in inv["entries"]))
+
+        # Corrupt the --no-renames parse result to ensure bijection fails closed.
+        from code_sensei import delivery_integrity as di
+        real_parse = di._parse_diff_tree_raw_z
+
+        def _tampered_parse(raw: bytes, *, allow_rename_copy: bool):
+            parsed = real_parse(raw, allow_rename_copy=allow_rename_copy)
+            if not allow_rename_copy and parsed:
+                parsed[0]["new_oid"] = "f" * 40
+            return parsed
+
+        with mock.patch.object(di, "_parse_diff_tree_raw_z", side_effect=_tampered_parse):
+            with self.assertRaises(CodeSenseiError) as ctx:
+                compute_git_diff_tree_inventory(self.repo, self.base_commit, commit)
+        self.assertEqual(ctx.exception.code, "git_inventory_mismatch")
+
+    def test_candidate_and_candidate_receipt_validation_negatives(self) -> None:
+        _implement_titles(self.repo)
+        commit, tree, diff_sha = _commit_all(self.repo, "negatives")
+        # (a) Raw candidate missing tree or diff_sha256 rejected.
+        for missing_key in ("tree", "diff_sha256"):
+            bad_cand = _candidate_obj("malsabbagh/titles-fixture", self.base_commit, commit, tree, diff_sha)
+            del bad_cand[missing_key]
+            with self.subTest(missing=missing_key), self.assertRaises(CodeSenseiError) as ctx:
+                self._reconcile(
+                    operation_key=f"op-raw-missing-{missing_key}",
+                    candidate=bad_cand,
+                    observed_operations=[_op_commit(commit, tree)],
+                    observed_checks=[],
+                    claims={},
+                )
+            self.assertEqual(ctx.exception.code, "delivery_integrity_invalid")
+
+        # (b) v2 candidate with source_subject missing diff_sha256 rejected.
+        bad_v2 = {
+            "schema": "sensei.candidate/2.0",
+            "source_subject": {
+                "repository_id": "malsabbagh/titles-fixture",
+                "base_commit": self.base_commit,
+                "commit": commit,
+                "tree": tree,
+            },
+        }
+        with self.assertRaises(CodeSenseiError) as ctx:
+            self._reconcile(
+                operation_key="op-v2-missing-diff",
+                candidate=bad_v2,
+                observed_operations=[_op_commit(commit, tree)],
+                observed_checks=[],
+                claims={},
+            )
+        self.assertEqual(ctx.exception.code, "delivery_integrity_invalid")
+
+        # (c) Malformed candidate_receipt missing both candidate and source_subject rejected.
+        with self.assertRaises(CodeSenseiError) as ctx:
+            self._reconcile(
+                operation_key="op-malformed-cand-rcpt",
+                candidate=_candidate_obj("malsabbagh/titles-fixture", self.base_commit, commit, tree, diff_sha),
+                observed_operations=[_op_commit(commit, tree)],
+                observed_checks=[],
+                claims={},
+                candidate_receipt={"schema": "sensei.candidate/1.0", "receipt": {"sha256": "0" * 64}},
+            )
+        self.assertEqual(ctx.exception.code, "delivery_integrity_invalid")
+
+    def test_handoff_build_lineage_and_revision_validation(self) -> None:
+        _implement_titles(self.repo)
+        commit, tree, diff_sha = _commit_all(self.repo, "handoff lineage")
+        build_rcpt = _make_build_receipt(self.store, self.repo, self.base_commit, commit)
+        chk = self.runner.run_titles_check(self.repo, commit, tree)
+        receipt = self._reconcile(
+            operation_key="op-ho-lineage",
+            candidate=_candidate_obj("malsabbagh/titles-fixture", self.base_commit, commit, tree, diff_sha),
+            observed_operations=[_op_commit(commit, tree)],
+            observed_checks=[chk],
+            build_receipt=build_rcpt,
+        )
+        # Safe revision identifier checks.
+        for bad_rev in ("../escape", "task/v1", "task\nline", "-leading"):
+            with self.subTest(task_revision=bad_rev), self.assertRaises(CodeSenseiError) as ctx:
+                build_candidate_handoff(self.store, integrity_receipt=receipt, task_revision=bad_rev)
+            self.assertEqual(ctx.exception.code, "delivery_integrity_invalid")
+        with self.assertRaises(CodeSenseiError) as ctx:
+            build_candidate_handoff(self.store, integrity_receipt=receipt, task_revision="task-ok", plan_revision="plan/1")
+        self.assertEqual(ctx.exception.code, "delivery_integrity_invalid")
+
+        # Tampered build_receipt (authenticated flipped) conflicts with build_lineage.
+        flipped_br = copy.deepcopy(build_rcpt)
+        flipped_br["authenticated"] = not build_rcpt["authenticated"]
+        with self.assertRaises(CodeSenseiError) as ctx:
+            build_candidate_handoff(self.store, integrity_receipt=receipt, task_revision="task-ok", build_receipt=flipped_br)
+        self.assertEqual(ctx.exception.code, "stale_or_swapped_receipt")
+
+        # Integrity receipt carrying build_lineage.matched=False cannot be promoted to True.
+        from code_sensei.delivery_integrity import _seal_integrity_receipt
+        unmatched_body = {k: v for k, v in receipt.items() if k != "digest"}
+        unmatched_body = copy.deepcopy(unmatched_body)
+        unmatched_body["candidate_lineage"]["build_lineage"]["matched"] = False
+        unmatched_rcpt = _seal_integrity_receipt(unmatched_body)
+        with self.assertRaises(CodeSenseiError) as ctx:
+            build_candidate_handoff(self.store, integrity_receipt=unmatched_rcpt, task_revision="task-ok", build_receipt=build_rcpt)
+        self.assertEqual(ctx.exception.code, "stale_or_swapped_receipt")
+
+        # Valid handoff roundtrips cleanly via inspect_candidate_handoff.
+        handoff = build_candidate_handoff(
+            self.store,
+            integrity_receipt=receipt,
+            task_revision="task-r3",
+            plan_revision="plan-r2",
+            build_receipt=build_rcpt,
+        )
+        self.assertEqual(inspect_candidate_handoff(self.store, handoff_digest=handoff["digest"]), handoff)
+        with self.assertRaises(CodeSenseiError) as ctx:
+            inspect_candidate_handoff(self.store, handoff_digest="0" * 64)
+        self.assertEqual(ctx.exception.code, "candidate_handoff_not_found")
 
 
 if __name__ == "__main__":

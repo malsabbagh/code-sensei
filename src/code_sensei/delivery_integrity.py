@@ -19,7 +19,7 @@ Global invariants:
 """
 from __future__ import annotations
 
-import fnmatch
+from collections import Counter
 import functools
 import hashlib
 import json
@@ -89,6 +89,10 @@ _UNTRUSTED_OBSERVER_PREFIXES = (
 
 _HEX40 = re.compile(r"^[0-9a-f]{40}$")
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
+_SAFE_REVISION_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@+-]{0,127}$")
+_ZERO_OID = "0" * 40
+_ZERO_MODE = "000000"
+_GLOB_CHARS = frozenset("*?[]")
 _SETTING_OP_PREFIX = "delivery-integrity-op:"
 _SETTING_HANDOFF_PREFIX = "delivery-handoff:"
 
@@ -202,10 +206,19 @@ def _hex(value: Any, pattern: re.Pattern[str], field: str, code: str = "delivery
     return value
 
 
+def _safe_revision_id(value: Any, field: str) -> str:
+    text = _nonempty_str(value, field)
+    if ".." in text or not _SAFE_REVISION_ID.fullmatch(text):
+        _refuse("delivery_integrity_invalid", f"{field} must be a safe revision identifier without path separators, traversal, or control characters.")
+    return text
+
+
 def _normalize_relative_pattern(raw: Any, field: str) -> str:
     value = _nonempty_str(raw, field)
     if value.startswith("/") or value.startswith("~") or "\\" in value or "\0" in value:
         _refuse("delivery_integrity_invalid", f"{field} must be a relative POSIX path pattern.")
+    if any(ch in _GLOB_CHARS for ch in value):
+        _refuse("delivery_integrity_invalid", f"{field} must be a literal relative path or directory prefix; glob metacharacters are rejected.")
     trailing_slash = value.endswith("/")
     stripped = value.rstrip("/")
     if not stripped:
@@ -229,19 +242,6 @@ def _normalize_relative_path(raw: Any, field: str) -> str:
 def _path_matches_pattern(path: str, pattern: str) -> bool:
     if pattern.endswith("/"):
         return path.startswith(pattern)
-    if pattern == "**":
-        return True
-    if pattern.endswith("/**"):
-        prefix = pattern[:-3]
-        return path == prefix or path.startswith(prefix + "/")
-    if "*" in pattern or "?" in pattern or "[" in pattern:
-        if "**" not in pattern:
-            # Standard glob: match within segments unless pattern explicitly uses **
-            if "/" not in pattern:
-                return "/" not in path and fnmatch.fnmatchcase(path, pattern)
-            regex = re.escape(pattern).replace(r"\*", "[^/]*").replace(r"\?", "[^/]")
-            return re.fullmatch(regex, path) is not None
-        return fnmatch.fnmatchcase(path, pattern)
     return path == pattern
 
 
@@ -454,20 +454,28 @@ def compute_git_diff_tree_inventory(
     entries = _parse_diff_tree_raw_z(raw_mc, allow_rename_copy=True)
     no_renames_entries = _parse_diff_tree_raw_z(raw_nr, allow_rename_copy=False)
 
-    # Cross-check that every path in the rename/copy inventory is accounted for
-    # in the --no-renames inventory.
-    nr_paths = {item["path"] for item in no_renames_entries}
+    # Full bijection cross-check between -M -C output and --no-renames output
+    # across status, path, old/new modes, and old/new OIDs in both directions.
+    expected_nr: Counter[tuple[str, str, str, str, str, str]] = Counter()
     for entry in entries:
         if entry["change_kind"] == "rename":
-            if entry["old_path"] not in nr_paths or entry["new_path"] not in nr_paths:
-                _refuse("git_inventory_mismatch", "Rename entry missing from --no-renames cross-check.", exit_code=3)
+            expected_nr[("D", entry["old_path"], entry["old_mode"], _ZERO_MODE, entry["old_oid"], _ZERO_OID)] += 1
+            expected_nr[("A", entry["new_path"], _ZERO_MODE, entry["new_mode"], _ZERO_OID, entry["new_oid"])] += 1
         elif entry["change_kind"] == "copy":
-            if entry["new_path"] not in nr_paths:
-                _refuse("git_inventory_mismatch", "Copy target missing from --no-renames cross-check.", exit_code=3)
+            expected_nr[("A", entry["new_path"], _ZERO_MODE, entry["new_mode"], _ZERO_OID, entry["new_oid"])] += 1
         else:
-            expected_path = entry["new_path"] if entry["new_path"] is not None else entry["old_path"]
-            if expected_path not in nr_paths:
-                _refuse("git_inventory_mismatch", "Diff entry missing from --no-renames cross-check.", exit_code=3)
+            path = entry["new_path"] if entry["new_path"] is not None else entry["old_path"]
+            expected_nr[(entry["status"][0], path, entry["old_mode"], entry["new_mode"], entry["old_oid"], entry["new_oid"])] += 1
+    actual_nr: Counter[tuple[str, str, str, str, str, str]] = Counter(
+        (item["status"][0], item["path"], item["old_mode"], item["new_mode"], item["old_oid"], item["new_oid"])
+        for item in no_renames_entries
+    )
+    if expected_nr != actual_nr:
+        _refuse(
+            "git_inventory_mismatch",
+            "git diff-tree -M -C output does not bijectively match --no-renames output.",
+            exit_code=3,
+        )
 
     entries.sort(key=lambda e: (e["new_path"] or "", e["old_path"] or "", e["change_kind"], e["status"]))
     no_renames_entries.sort(key=lambda e: (e["path"], e["status"]))
@@ -725,8 +733,8 @@ def _normalize_candidate(candidate: Any) -> dict[str, Any]:
         "repository_id": _nonempty_str(repo_id, "candidate.repository_id"),
         "base_commit": _hex(candidate.get("base_commit"), _HEX40, "candidate.base_commit"),
         "commit": _hex(candidate.get("commit"), _HEX40, "candidate.commit"),
-        "tree": _hex(candidate["tree"], _HEX40, "candidate.tree") if candidate.get("tree") is not None else None,
-        "diff_sha256": _hex(candidate["diff_sha256"], _HEX64, "candidate.diff_sha256") if candidate.get("diff_sha256") is not None else None,
+        "tree": _hex(candidate.get("tree"), _HEX40, "candidate.tree"),
+        "diff_sha256": _hex(candidate.get("diff_sha256"), _HEX64, "candidate.diff_sha256"),
     }
 
 
@@ -1759,8 +1767,8 @@ def build_candidate_handoff(
             exit_code=3,
         )
     admissible = integrity_status == "verified_pass"
-    task_rev = _nonempty_str(task_revision, "task_revision")
-    plan_rev = _nonempty_str(plan_revision, "plan_revision") if plan_revision is not None else None
+    task_rev = _safe_revision_id(task_revision, "task_revision")
+    plan_rev = _safe_revision_id(plan_revision, "plan_revision") if plan_revision is not None else None
     gaps = {_nonempty_str(g, "outstanding_gaps") for g in outstanding_gaps}
     gaps.update(integrity_receipt["unresolved_criteria"])
     if not admissible:
@@ -1793,6 +1801,34 @@ def build_candidate_handoff(
                 "Supplied build_receipt digest conflicts with integrity receipt build_receipt_digest.",
                 exit_code=3,
             )
+        if br_lineage is not None:
+            if not br_lineage["matched"]:
+                _refuse(
+                    "stale_or_swapped_receipt",
+                    "Integrity receipt records build_lineage.matched=false; cannot promote build receipt in handoff.",
+                    exit_code=3,
+                )
+            for field in (
+                "receipt_id",
+                "operation_id",
+                "stage",
+                "scope",
+                "base_commit",
+                "commit",
+                "tree",
+                "diff_sha256",
+                "output_sha256",
+                "authenticated",
+            ):
+                if br_lineage[field] != validated_br[field]:
+                    _refuse(
+                        "stale_or_swapped_receipt",
+                        f"Supplied build_receipt.{field} conflicts with integrity receipt build_lineage.{field}.",
+                        exit_code=3,
+                    )
+            carried_matched = br_lineage["matched"]
+        else:
+            carried_matched = True
         br_digest = computed_br_digest
         br_lineage = {
             "receipt_id": validated_br["receipt_id"],
@@ -1805,7 +1841,7 @@ def build_candidate_handoff(
             "diff_sha256": validated_br["diff_sha256"],
             "output_sha256": validated_br["output_sha256"],
             "authenticated": validated_br["authenticated"],
-            "matched": True,
+            "matched": carried_matched,
         }
 
     body: dict[str, Any] = {
@@ -1846,4 +1882,51 @@ def build_candidate_handoff(
                 "integrity_status": handoff["integrity_status"],
             }
             db.execute("INSERT INTO settings VALUES (?,?)", (setting_key, canonical_bytes(record).decode("utf-8")))
+    return handoff
+
+
+def inspect_candidate_handoff(store: Any, *, handoff_digest: str) -> dict[str, Any]:
+    """Read and validate a retained CandidateHandoff/v1 without mutating state."""
+    expected_digest = _hex(handoff_digest, _HEX64, "handoff_digest")
+    record = store.setting(_SETTING_HANDOFF_PREFIX + expected_digest)
+    if record is None:
+        _refuse(
+            "candidate_handoff_not_found",
+            f"No candidate handoff found for digest {expected_digest!r}.",
+            exit_code=3,
+        )
+    handoff = loads(store.get_blob(record["blob_sha256"]))
+    _assert_no_floats(handoff, "handoff")
+    _validate_schema("candidate-handoff", handoff, "candidate_handoff_invalid")
+    body = {k: v for k, v in handoff.items() if k != "digest"}
+    recomputed = _sha256_canonical(body)
+    if handoff["digest"] != recomputed or handoff["digest"] != expected_digest:
+        _refuse(
+            "candidate_handoff_digest_mismatch",
+            "Retained candidate handoff digest does not match canonical contents.",
+            exit_code=3,
+        )
+    if (
+        handoff["qa_passed"] is not False
+        or handoff["native_review_approved"] is not False
+        or handoff["delivery_authorized"] is not False
+        or handoff["publication"] is not None
+    ):
+        _refuse(
+            "candidate_handoff_invariant_violation",
+            "Retained candidate handoff violates required role-separation invariants.",
+            exit_code=3,
+        )
+    if handoff["integrity_status"] == "rejected":
+        _refuse(
+            "delivery_integrity_rejected",
+            "Retained candidate handoff cannot carry a rejected integrity status.",
+            exit_code=3,
+        )
+    if handoff["integrity_status_admissible"] is not (handoff["integrity_status"] == "verified_pass"):
+        _refuse(
+            "candidate_handoff_invalid",
+            "Retained candidate handoff integrity_status_admissible contradicts integrity_status.",
+            exit_code=3,
+        )
     return handoff

@@ -220,7 +220,7 @@ def parser():
     p.add_argument("--expected")
     p.add_argument("--attestation")
     p = command("delivery-integrity")
-    p.add_argument("action", choices=("reconcile", "inspect", "verify", "handoff"))
+    p.add_argument("action", choices=("reconcile", "inspect", "verify", "handoff", "inspect-handoff"))
     p.add_argument("--operation-key")
     p.add_argument("--repository")
     p.add_argument("--contract")
@@ -234,6 +234,7 @@ def parser():
     p.add_argument("--expected-contract")
     p.add_argument("--task-revision")
     p.add_argument("--plan-revision")
+    p.add_argument("--digest")
     p.add_argument("--gap", dest="gaps", action="append", default=[])
     p = command("handoff-run")
     p.add_argument("--phase", choices=("producer", "consumer"), required=True)
@@ -731,6 +732,10 @@ def main(argv=None):
                         build_receipt=load_json(args.build_receipt) if args.build_receipt else None,
                         outstanding_gaps=tuple(args.gaps or ()),
                     )
+                elif args.action == "inspect-handoff":
+                    if not args.digest:
+                        raise CodeSenseiError("invalid_cli", "delivery-integrity inspect-handoff requires --digest.")
+                    result = service.inspect_candidate_handoff(handoff_digest=args.digest)
                 else:
                     raise CodeSenseiError("invalid_cli", "Unsupported delivery-integrity action.")
             elif cmd == "handoff-run":

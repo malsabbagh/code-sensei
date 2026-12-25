@@ -39,7 +39,16 @@ code-sensei delivery-integrity verify \
 # Emit a closed CandidateHandoff/v1 from a verified IntegrityReceipt/v1.
 code-sensei --state-dir "$STATE" delivery-integrity handoff \
   --receipt receipt.json --task-revision task-r1 --plan-revision plan-r1 --json
+
+# Read back and verify a retained CandidateHandoff/v1 by digest.
+code-sensei --state-dir "$STATE" delivery-integrity inspect-handoff \
+  --digest "$HANDOFF_DIGEST" --json
 ```
+
+`permitted_write_scope` and `permitted_runner_outputs` accept literal relative
+POSIX paths or trailing-slash directory prefixes only; glob metacharacters
+(`*`, `?`, `[`, `]`) are rejected. `task_revision` and `plan_revision` must be
+safe revision identifiers without path separators, `..`, or control characters.
 
 `delivery-integrity verify` exits `0` only when `status == "verified_pass"` and
 (when `--expected-contract` is supplied) `contract_matched == true`; otherwise it

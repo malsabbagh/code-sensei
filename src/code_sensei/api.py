@@ -714,6 +714,11 @@ class RunService:
             outstanding_gaps=outstanding_gaps,
         )
 
+    def inspect_candidate_handoff(self, *, handoff_digest):
+        """Read and verify a retained CandidateHandoff/v1 by digest (#135)."""
+        from .delivery_integrity import inspect_candidate_handoff as _inspect_handoff
+        return _inspect_handoff(self._store, handoff_digest=handoff_digest)
+
     def handoff_proof(self, run_id, *, spec_digest, artifact_sha256=None):
         """Read back a stopped handoff with the expected task and artifact identities."""
         from .artifact_handoff import handoff_proof
