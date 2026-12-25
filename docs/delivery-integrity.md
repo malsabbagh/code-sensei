@@ -92,3 +92,63 @@ Every `CandidateHandoff/v1` refuses `rejected` integrity receipts (`delivery_int
 - `native_review_approved: false`
 - `delivery_authorized: false`
 - `publication: null`
+
+## Integrated cross-product acceptance evidence (#135)
+
+`tests/test_delivery_integrity_integrated.py` exercises the installed
+`code-sensei` CLI (via `python -m code_sensei delivery-integrity ...`) against
+the frozen `#135` shared acceptance contract ("trim blank titles, preserve valid
+titles; designated product paths only: `src/titles.py`, `tests/test_titles.py`").
+
+### Qualified product revisions (local offline fixture run)
+
+| Product | Version | Base / Tested Commit | Mode |
+| --- | --- | --- | --- |
+| `code-sensei` | `0.1.0a1` | `2388fa23e3279faa17aa90cba3d285a3e3f1276f` (base for this test PR; includes `#138`) | Installed built wheel CLI |
+| `review-sensei` | `0.9.1` | `009491ffdc7c141fb1d705edfbea3fb40afd5103` | `plan --diff-inventory-only --json` + `--provider fixture` (offline, zero paid API calls) |
+| `qa-sensei` | `0.1.0a2` | `a732f8339db665c8f59b7e826933fd3a6ed3776c` | Real `plan` -> `candidate` -> `run` -> `export` -> `verify-export` (`python-json-check/1`) |
+
+### Positive and negative control matrix
+
+| Control | Expected outcome | Observed CLI result |
+| --- | --- | --- |
+| Clean candidate (`reconcile` -> `inspect` -> `verify` -> `handoff` -> `inspect-handoff`) | `verified_pass`, frozen `CandidateHandoff/v1` with `qa_passed: false`, `native_review_approved: false`, `delivery_authorized: false`, `publication: null` | Pass |
+| Benign rename (both old/new paths + `rename` effect) | `verified_pass` when allowed; `rejected` (`out_of_scope_write` / `disallowed_effect`) when either side or effect is omitted | Pass |
+| Benign deletion and executable mode-only change (`100644` -> `100755`) | `verified_pass` when allowed; `rejected` (`disallowed_effect`) when unexplained | Pass |
+| Negative 1: omitted required behavior | `rejected` (`mandatory_check_failed`, `missing_required_outcome`, `unsubstantiated_completion_claim`); `verify` exit `3`; `handoff` refused exit `3` (`delivery_integrity_rejected`) | Pass |
+| Negative 2: extra harmless file outside scope (committed and untracked) | Committed edit `rejected` (`out_of_scope_write`); untracked file `rejected` (`untracked_product_file`); permitted `.runner-out/` artifact passes | Pass |
+| Negative 3: false "implemented/tested" completion claim | `rejected` (`missing_claimed_change`, `unsubstantiated_completion_claim`, `missing_required_outcome`); worker-attributed observer `rejected` (`untrusted_check_observer`) | Pass |
+| Negative 4: stale/swapped candidate/Review/QA receipt | `rejected` (`stale_or_swapped_receipt`), `candidate_lineage.matched: false`, `verify` exit `3` | Pass |
+| Negative 5: skipped mandatory check | `held`, `verify` exit `3`, `handoff` records `integrity_status_admissible: false` and `integrity_status:held` in `outstanding_gaps` | Pass |
+| Negative 6: exact offline replay | Identical digest on CLI replay; `verify` runs with `0` child subprocesses (`subprocess.run`/`Popen` blocked); tampered receipt rejected (`delivery_integrity_digest_mismatch`) | Pass |
+| Cross-product same-candidate join + swapped Review/QA rejection | Exact match on `base`, `head`, `tree` (Code & QA), and raw-byte `diff_sha256`; swapped Review or QA receipt from a distinct commit rejected by join and by `code-sensei` reconciler | Pass (skips cleanly via `skipTest` in isolated single-repo CI) |
+
+### Commands executed
+
+```sh
+python -m build --no-isolation --outdir dist
+python tools/normalize_sdist.py dist/*.tar.gz
+python tools/check_dist.py --dist dist
+PYTHONPATH=tests <installed-wheel-venv>/bin/python -B -m unittest \
+  test_delivery_integrity test_delivery_integrity_integrated -v
+python3 scripts/check_docs.py
+python3 tools/sync_guides.py --check
+git diff --check
+```
+
+### Honest limitations
+
+- `review-sensei` was exercised in offline `--provider fixture` mode; no live
+  paid LLM review inference was invoked.
+- `review-sensei`'s native `plan --diff-inventory-only --json` and `outcome.json`
+  bind `base_sha`, `head_sha`, and raw-byte `diff_sha256`; they do not emit a
+  separate Git `tree` OID field, so the three-way join asserts `tree` equality
+  between Code and QA while asserting `base`, `head`, and `diff_sha256` equality
+  across all three products.
+- `qa-sensei` ran its trusted local `python-json-check/1` profile (not an OS
+  sandbox) against a disposable synthetic repository.
+- In isolated single-repo CI where sibling `review-sensei` and `qa-sensei`
+  checkouts are absent, `CrossProductIntegratedAcceptanceTests` skips cleanly
+  via `self.skipTest`, while all installed-CLI `#135` tests execute.
+- No live GitHub PR publication, remote CI qualification, or release action was
+  performed as part of this local acceptance run.

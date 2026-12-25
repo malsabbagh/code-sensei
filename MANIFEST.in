@@ -476,6 +476,7 @@ include tests/test_cursor_protocol.py
 include tests/test_cursor_store.py
 include tests/test_cutover_history.py
 include tests/test_delivery_integrity.py
+include tests/test_delivery_integrity_integrated.py
 include tests/test_distribution.py
 include tests/test_docker_backend.py
 include tests/test_evidence.py
