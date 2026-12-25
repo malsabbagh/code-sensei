@@ -1,0 +1,2026 @@
+"""Live staged standalone implementation runner.
+
+Extends ``staged_workflow.py`` (#137), ``sanitization.py`` (#140), and
+``delivery_integrity.py`` (#138) to execute separately configured live
+``ImplementationPlanner`` -> ``Coder`` (+ bounded repair loop) ->
+``SelfReviewer`` stages inside an isolated Git worktree, followed by
+deterministic `#138` reconciliation and frozen ``CandidateHandoff/v1`` emission.
+
+Guarantees:
+- Zero hidden fallback: unavailable or unqualified route overrides fail closed.
+- Zero growing chat history: every stage and repair call receives only declared
+  allowlisted projections with ``chat_history_included: false``.
+- One task-scoped ``SanitizationSession`` covers every outbound model call.
+- Worker proposals and claims are never verification evidence.
+- ``SelfReviewer`` never substitutes for independent ``ReviewSensei`` or
+  ``QASensei``.
+- Frozen ``CandidateHandoff/v1`` records replay idempotently with zero new
+  model calls and zero workspace or subprocess mutations.
+"""
+from __future__ import annotations
+
+import copy
+import hashlib
+import json
+import os
+import re
+import shutil
+import tempfile
+import uuid
+from decimal import Decimal, InvalidOperation
+from pathlib import Path, PurePosixPath
+from typing import Any, Callable, Mapping
+
+from jsonschema import Draft202012Validator
+
+from .delivery_integrity import (
+    ADMITTED_METHODS,
+    CONTRACT_SCHEMA,
+    PERMITTED_EFFECTS,
+    build_candidate_handoff,
+    compute_git_diff_tree_inventory,
+    inspect_candidate_handoff,
+    reconcile_delivery_integrity,
+)
+from .errors import CodeSenseiError
+from .process import ProcessBoundaryError, minimal_environment, run_bounded
+from .sanitization import SANITIZATION_MODES, SanitizationSession
+from .staged_workflow import (
+    STAGES,
+    build_coder_input,
+    build_planner_input,
+    build_self_reviewer_input,
+    inspect_staged_workflow,
+    prepare_code_task,
+    record_coder_proposal,
+    record_implementation_plan,
+    record_self_review_findings,
+    resolve_stage_route,
+    validate_stage_config,
+)
+from .store import key_check
+from .validation import canonical_bytes, digest, loads, screen_sensitive
+from .workspace import git
+
+LIVE_RUN_SCHEMA = "sensei.code.staged-workflow-run/1.0"
+_LIVE_RUN_SETTING_PREFIX = "staged-workflow-live-run:"
+_LIVE_OP_SETTING_PREFIX = "staged-workflow-live-op:"
+_ALLOWED_OBSERVED_ROUTE_KEYS = frozenset({
+    "provider",
+    "model",
+    "harness",
+    "profile_id",
+    "route_id",
+    "tools",
+    "session_id",
+})
+_ALLOWED_USAGE_COST_KEYS = frozenset({
+    "provider",
+    "usage",
+    "total_cost_usd",
+    "thread_id",
+})
+_MAX_PROVIDER_OUTPUT_BYTES = 8 * 1024 * 1024
+_MAX_CHECK_OUTPUT_BYTES = 4 * 1024 * 1024
+_HEX40 = re.compile(r"^[0-9a-f]{40}$")
+_HEX64 = re.compile(r"^[0-9a-f]{64}$")
+_PLACEHOLDER_TOKEN_RE = re.compile(r"<<CS_[A-Z0-9_]+_[1-9]\d*>>")
+_MAX_SOURCE_FILES = 64
+_MAX_SOURCE_FILE_BYTES = 64 * 1024
+_MAX_TOTAL_SOURCE_BYTES = 256 * 1024
+_DEFAULT_PROVIDER_TIMEOUT_SECONDS = 300
+_DEFAULT_CHECK_TIMEOUT_SECONDS = 120
+_TRUSTED_OBSERVER = "code-sensei-runner"
+_ALLOWED_CLAUDE_INIT_TOOLS = frozenset({"StructuredOutput"})
+_PSTACK_METHODS = frozenset({"prove-it-works", "test-behavior", "test-behavior-not-implementation", "tdd"})
+
+_STAGE_CAPABILITIES: dict[str, tuple[str, ...]] = {
+    "ImplementationPlanner": ("plan",),
+    "Coder": ("edit",),
+    "SelfReviewer": ("review",),
+}
+
+_TASK_RUNNER_KEYS = frozenset({
+    "schema",
+    "repository",
+    "story_id",
+    "story_revision",
+    "goal",
+    "non_goals",
+    "acceptance_criteria",
+    "permitted_write_scope",
+    "read_scope",
+    "permitted_effects",
+    "permitted_runner_outputs",
+    "data_restrictions",
+    "developer_checks",
+    "checks",
+    "constraints",
+    "method_version",
+    "limitations",
+    "qualified_skills",
+    "intended_outcome_ids",
+    "writable_outputs",
+    "required_operations",
+    "admitted_methods",
+    "delivery_contract",
+    "run_base_checks",
+})
+
+_PREPARED_TASK_KEYS = frozenset({
+    "schema",
+    "story_id",
+    "story_revision",
+    "goal",
+    "non_goals",
+    "acceptance_criteria",
+    "permitted_write_scope",
+    "read_scope",
+    "permitted_effects",
+    "data_restrictions",
+    "developer_checks",
+    "constraints",
+    "method_version",
+    "limitations",
+    "qualified_skills",
+})
+
+# Strict OpenAI/Claude-compatible structured-output schemas (every object closes
+# additionalProperties and lists all properties in required).
+PLANNER_OUTPUT_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["summary", "steps", "scope_summary", "risks"],
+    "properties": {
+        "summary": {"type": "string", "minLength": 1},
+        "steps": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["step_id", "order", "description", "target_paths", "verification_checks"],
+                "properties": {
+                    "step_id": {"type": "string", "minLength": 1},
+                    "order": {"type": "integer", "minimum": 1},
+                    "description": {"type": "string", "minLength": 1},
+                    "target_paths": {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1}},
+                    "verification_checks": {"type": "array", "items": {"type": "string", "minLength": 1}},
+                },
+            },
+        },
+        "scope_summary": {"type": "array", "items": {"type": "string", "minLength": 1}},
+        "risks": {"type": "array", "items": {"type": "string"}},
+    },
+}
+
+CODER_OUTPUT_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": [
+        "summary",
+        "changes",
+        "claimed_steps",
+        "claimed_outcomes",
+        "claimed_effects",
+        "claimed_checks",
+        "unresolved_work",
+    ],
+    "properties": {
+        "summary": {"type": "string", "minLength": 1},
+        "changes": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["path", "content"],
+                "properties": {
+                    "path": {"type": "string", "minLength": 1},
+                    "content": {"type": ["string", "null"]},
+                },
+            },
+        },
+        "claimed_steps": {"type": "array", "items": {"type": "string", "minLength": 1}},
+        "claimed_outcomes": {"type": "array", "items": {"type": "string", "minLength": 1}},
+        "claimed_effects": {"type": "array", "items": {"type": "string", "minLength": 1}},
+        "claimed_checks": {"type": "array", "items": {"type": "string", "minLength": 1}},
+        "unresolved_work": {"type": "array", "items": {"type": "string"}},
+    },
+}
+
+SELF_REVIEWER_OUTPUT_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["clean", "summary", "findings"],
+    "properties": {
+        "clean": {"type": "boolean"},
+        "summary": {"type": "string", "minLength": 1},
+        "findings": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["finding_id", "severity", "path", "line", "message", "step_id", "blocking"],
+                "properties": {
+                    "finding_id": {"type": "string", "minLength": 1},
+                    "severity": {"type": "string", "enum": ["critical", "high", "medium", "low", "info"]},
+                    "path": {"type": "string", "minLength": 1},
+                    "line": {"type": ["integer", "null"], "minimum": 1},
+                    "message": {"type": "string", "minLength": 1},
+                    "step_id": {"type": ["string", "null"]},
+                    "blocking": {"type": "boolean"},
+                },
+            },
+        },
+    },
+}
+
+STAGE_OUTPUT_SCHEMAS: dict[str, dict[str, Any]] = {
+    "ImplementationPlanner": PLANNER_OUTPUT_SCHEMA,
+    "Coder": CODER_OUTPUT_SCHEMA,
+    "SelfReviewer": SELF_REVIEWER_OUTPUT_SCHEMA,
+}
+
+_STAGE_SYSTEM_INSTRUCTIONS: dict[str, str] = {
+    "ImplementationPlanner": (
+        "You are ImplementationPlanner in Code Sensei's staged workflow. "
+        "Produce a concise, strictly scoped implementation plan inside permitted_write_scope only. "
+        "Every entry in steps[].target_paths and scope_summary MUST be a bare relative POSIX file path "
+        "(for example 'src/calc.py'), NOT prose or sentences. "
+        "Do NOT expand scope beyond permitted_write_scope. Return ONLY valid JSON matching the schema."
+    ),
+    "Coder": (
+        "You are Coder in Code Sensei's staged workflow. "
+        "Implement ONLY the selected_steps using complete UTF-8 file contents in changes "
+        "(use content=null to delete a file). Every changes[].path MUST be a bare relative POSIX file path "
+        "inside permitted_write_scope and writable_outputs. "
+        "If repair_findings or targeted_diagnostic is provided, fix those targeted issues cleanly. "
+        "Do NOT write prose sentences in claimed_steps, claimed_outcomes, claimed_effects, or claimed_checks. "
+        "Leave claimed_checks as [] because you run read-only and the runner executes checks independently; "
+        "leave claimed_outcomes as [] unless exact outcome IDs are explicitly listed; "
+        "use only bare effect names (e.g. 'modify', 'create', 'delete') in claimed_effects. "
+        "Your claims are never treated as verification evidence. "
+        "Return ONLY valid JSON matching the schema."
+    ),
+    "SelfReviewer": (
+        "You are SelfReviewer in Code Sensei's staged workflow. "
+        "Independently inspect actual_diff against goal, acceptance_criteria, non_goals, "
+        "permitted_write_scope, and constraints. Report concrete defects as blocking findings "
+        "(clean=false when any blocking finding exists; every findings[].path MUST be a bare relative "
+        "POSIX file path, not prose). Return clean=true with findings=[] (or only blocking=false findings) "
+        "only when no blocking defects remain. This self-review never substitutes for independent "
+        "ReviewSensei or QASensei. Return ONLY valid JSON matching the schema."
+    ),
+}
+
+
+def _refuse(code: str, message: str, *, exit_code: int = 3, effect_outcome: str = "not_sent") -> None:
+    raise CodeSenseiError(code, message, exit_code=exit_code, effect_outcome=effect_outcome)
+
+
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _sha256_text(text: str) -> str:
+    return _sha256_bytes(text.encode("utf-8"))
+
+
+def _live_run_key(run_id: str) -> str:
+    return f"{_LIVE_RUN_SETTING_PREFIX}{run_id}"
+
+
+def _live_op_key(operation_key: str) -> str:
+    return f"{_LIVE_OP_SETTING_PREFIX}{operation_key}"
+
+
+def _validate_observed_route(value: Any, stage: str) -> dict[str, Any] | str:
+    if value == "unknown":
+        return "unknown"
+    if type(value) is not dict:
+        _refuse("stage_artifact_invalid", f"{stage} observed_route must be a closed object or 'unknown'.", exit_code=2)
+    extra = set(value) - _ALLOWED_OBSERVED_ROUTE_KEYS
+    if extra:
+        _refuse("stage_artifact_invalid", f"{stage} observed_route contains unexpected keys {sorted(extra)}.", exit_code=2)
+    if "provider" not in value or "model" not in value:
+        _refuse("stage_artifact_invalid", f"{stage} observed_route requires 'provider' and 'model'.", exit_code=2)
+    normalized: dict[str, Any] = {}
+    for key in ("provider", "model", "harness", "profile_id", "route_id", "session_id"):
+        if key in value:
+            item = value[key]
+            if type(item) is not str or not item.strip():
+                _refuse("stage_artifact_invalid", f"{stage} observed_route.{key} must be a non-empty string.", exit_code=2)
+            normalized[key] = item
+    if "tools" in value:
+        tools = value["tools"]
+        if type(tools) is not list or any(type(t) is not str for t in tools):
+            _refuse("stage_artifact_invalid", f"{stage} observed_route.tools must be a list of strings.", exit_code=2)
+        normalized["tools"] = list(tools)
+    canonical_bytes(normalized)
+    screen_sensitive(normalized)
+    return normalized
+
+
+def _validate_usage_cost(value: Any, stage: str) -> dict[str, Any] | str:
+    if value == "unknown":
+        return "unknown"
+    if type(value) is not dict:
+        _refuse("stage_artifact_invalid", f"{stage} usage_cost must be a closed object or 'unknown'.", exit_code=2)
+    extra = set(value) - _ALLOWED_USAGE_COST_KEYS
+    if extra:
+        _refuse("stage_artifact_invalid", f"{stage} usage_cost contains unexpected keys {sorted(extra)}.", exit_code=2)
+    normalized: dict[str, Any] = {}
+    if "provider" in value:
+        prov = value["provider"]
+        if type(prov) is not str or not prov.strip():
+            _refuse("stage_artifact_invalid", f"{stage} usage_cost.provider must be a non-empty string.", exit_code=2)
+        normalized["provider"] = prov
+    if "thread_id" in value:
+        tid = value["thread_id"]
+        if type(tid) is not str or not tid.strip():
+            _refuse("stage_artifact_invalid", f"{stage} usage_cost.thread_id must be a non-empty string.", exit_code=2)
+        normalized["thread_id"] = tid
+    if "total_cost_usd" in value:
+        cost = value["total_cost_usd"]
+        if cost != "unknown":
+            if type(cost) is not str or not cost.strip():
+                _refuse("stage_artifact_invalid", f"{stage} usage_cost.total_cost_usd must be a decimal string or 'unknown'.", exit_code=2)
+            try:
+                dec = Decimal(cost)
+            except InvalidOperation:
+                _refuse("stage_artifact_invalid", f"{stage} usage_cost.total_cost_usd must be a finite decimal string.", exit_code=2)
+            if not dec.is_finite() or dec < 0:
+                _refuse("stage_artifact_invalid", f"{stage} usage_cost.total_cost_usd must be non-negative and finite.", exit_code=2)
+        normalized["total_cost_usd"] = cost
+    if "usage" in value:
+        raw_usage = value["usage"]
+        if type(raw_usage) is not dict:
+            _refuse("stage_artifact_invalid", f"{stage} usage_cost.usage must be an object of non-negative integers.", exit_code=2)
+        clean_usage: dict[str, int] = {}
+        for k, v in sorted(raw_usage.items()):
+            if type(k) is not str or type(v) is not int or isinstance(v, bool) or v < 0:
+                _refuse("stage_artifact_invalid", f"{stage} usage_cost.usage values must be non-negative integers.", exit_code=2)
+            clean_usage[k] = v
+        normalized["usage"] = clean_usage
+    canonical_bytes(normalized)
+    screen_sensitive(normalized)
+    return normalized
+
+
+def _uuid_str(value: Any, field: str) -> str:
+    if type(value) is not str or not value.strip():
+        _refuse("stage_artifact_invalid", f"{field} must be a canonical UUID string.", exit_code=2)
+    try:
+        parsed = str(uuid.UUID(value))
+    except ValueError:
+        _refuse("stage_artifact_invalid", f"{field} must be a canonical UUID string.", exit_code=2)
+    if parsed != value:
+        _refuse("stage_artifact_invalid", f"{field} must be a canonical UUID string.", exit_code=2)
+    return value
+
+
+def _validate_rel_path(raw: Any, field: str, *, reject_root: bool = True) -> str:
+    if type(raw) is not str or not raw.strip():
+        _refuse("stage_scope_violation", f"{field} must be a non-empty relative path.", exit_code=2)
+    if raw.startswith(("/", "~", "-")) or any(ch in raw for ch in ("\\", "\x00", "\n", "\r")):
+        _refuse("stage_scope_violation", f"Unsafe path in {field}: {raw!r}.", exit_code=2)
+    posix = PurePosixPath(raw)
+    if posix.is_absolute() or any(part in ("", ".", "..") for part in raw.rstrip("/").split("/")):
+        _refuse("stage_scope_violation", f"Path escapes repository root in {field}: {raw!r}.", exit_code=2)
+    if any(part.casefold() == ".git" for part in posix.parts):
+        _refuse("stage_scope_violation", f"Access to .git is forbidden in {field}: {raw!r}.", exit_code=2)
+    normalized = posix.as_posix().rstrip("/")
+    if not normalized or (reject_root and normalized == "."):
+        _refuse("stage_scope_violation", f"Empty or root path forbidden in {field}: {raw!r}.", exit_code=2)
+    return normalized
+
+
+def _path_in_scope(rel_path: str, scope: list[str]) -> bool:
+    for raw_prefix in scope:
+        prefix = raw_prefix.rstrip("/")
+        if rel_path == prefix or rel_path.startswith(prefix + "/"):
+            return True
+    return False
+
+
+def _validate_output_schema(stage: str, payload: Any) -> dict[str, Any]:
+    if type(payload) is not dict:
+        _refuse("stage_artifact_invalid", f"{stage} output must be a JSON object.", exit_code=2)
+    canonical_bytes(payload)
+    validator = Draft202012Validator(STAGE_OUTPUT_SCHEMAS[stage])
+    error = next(validator.iter_errors(payload), None)
+    if error is not None:
+        loc = ".".join(str(p) for p in error.absolute_path) or "<root>"
+        _refuse("stage_artifact_invalid", f"{stage} output violated schema at {loc}: {error.message}", exit_code=2)
+    return payload
+
+
+def _parse_json_no_floats_to_str(raw: str | bytes) -> Any:
+    """Parse JSON preserving decimal strings for floats while rejecting NaN/Infinity."""
+    def _reject_const(token: str) -> Any:
+        raise ValueError(f"Non-finite JSON constant {token!r}")
+
+    def _reject_dups(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for k, v in pairs:
+            if k in out:
+                raise ValueError(f"Duplicate JSON key {k!r}")
+            out[k] = v
+        return out
+
+    def _decimal_str(token: str) -> str:
+        try:
+            value = Decimal(token)
+        except InvalidOperation as exc:
+            raise ValueError("Invalid decimal number") from exc
+        if not value.is_finite():
+            raise ValueError("Non-finite decimal number")
+        return token
+
+    return json.loads(
+        raw,
+        parse_float=_decimal_str,
+        parse_constant=_reject_const,
+        object_pairs_hook=_reject_dups,
+    )
+
+
+def _sanitize_usage_dict(raw_usage: Any) -> dict[str, int]:
+    if type(raw_usage) is not dict:
+        return {}
+    out: dict[str, int] = {}
+    for key in sorted(raw_usage):
+        val = raw_usage[key]
+        if type(val) is int and not isinstance(val, bool) and val >= 0:
+            out[str(key)] = val
+    return out
+
+
+def _select_stage_method_refs(resolved_route: dict[str, Any], admitted_methods: list[str]) -> list[str]:
+    refs: list[str] = []
+    for skill in resolved_route.get("qualified_skills", []):
+        sid = skill.get("skill_id")
+        if type(sid) is str and sid in _PSTACK_METHODS and sid not in refs:
+            refs.append(sid)
+    for method in admitted_methods:
+        if method in _PSTACK_METHODS and method not in refs:
+            refs.append(method)
+    return refs
+
+
+def _normalize_checks(raw_checks: Any) -> list[dict[str, Any]]:
+    if raw_checks is None:
+        return []
+    if type(raw_checks) is not list:
+        _refuse("stage_projection_invalid", "task.checks must be a list.", exit_code=2)
+    seen: set[str] = set()
+    out: list[dict[str, Any]] = []
+    for idx, item in enumerate(raw_checks):
+        if type(item) is not dict:
+            _refuse("stage_projection_invalid", f"task.checks[{idx}] must be an object.", exit_code=2)
+        allowed = {"check_id", "command", "kind", "outcome_ids", "mandatory", "phase"}
+        extra = set(item) - allowed
+        if extra or "check_id" not in item or "command" not in item:
+            _refuse("stage_projection_invalid", f"Invalid task.checks[{idx}] keys (unexpected={sorted(extra)}).", exit_code=2)
+        cid = item["check_id"]
+        if type(cid) is not str or not cid.strip():
+            _refuse("stage_projection_invalid", f"task.checks[{idx}].check_id must be a non-empty string.", exit_code=2)
+        if cid in seen:
+            _refuse("stage_projection_invalid", f"Duplicate check_id {cid!r} in task.checks.", exit_code=2)
+        seen.add(cid)
+        cmd = item["command"]
+        if type(cmd) is not list or not cmd or any(type(part) is not str or not part for part in cmd):
+            _refuse("stage_projection_invalid", f"task.checks[{idx}].command must be a non-empty list of strings.", exit_code=2)
+        kind = item.get("kind", "behavioral")
+        if kind is not None and (type(kind) is not str or not kind.strip()):
+            _refuse("stage_projection_invalid", f"task.checks[{idx}].kind must be a non-empty string or null.", exit_code=2)
+        mandatory = item.get("mandatory", True)
+        if type(mandatory) is not bool:
+            _refuse("stage_projection_invalid", f"task.checks[{idx}].mandatory must be boolean.", exit_code=2)
+        phase = item.get("phase", "candidate")
+        if phase not in ("base", "candidate"):
+            _refuse("stage_projection_invalid", f"task.checks[{idx}].phase must be 'base' or 'candidate'.", exit_code=2)
+        outcome_ids = item.get("outcome_ids", [])
+        if type(outcome_ids) is not list or any(type(o) is not str or not o.strip() for o in outcome_ids):
+            _refuse("stage_projection_invalid", f"task.checks[{idx}].outcome_ids must be a list of strings.", exit_code=2)
+        out.append({
+            "check_id": cid,
+            "command": list(cmd),
+            "kind": kind,
+            "mandatory": mandatory,
+            "phase": phase,
+            "outcome_ids": sorted(set(outcome_ids)),
+        })
+    return out
+
+
+def _normalize_task(
+    task: Any,
+    *,
+    repository: str,
+    run_id: str,
+    base_commit: str,
+) -> tuple[dict[str, Any], dict[str, Any], list[dict[str, Any]], dict[str, Any], list[str], bool]:
+    if type(task) is not dict:
+        _refuse("stage_projection_invalid", "task must be a JSON object.", exit_code=2)
+    canonical_bytes(task)
+    extra = set(task) - _TASK_RUNNER_KEYS
+    if extra:
+        _refuse("stage_projection_invalid", f"Unexpected task field(s): {sorted(extra)}.", exit_code=2)
+
+    for req in ("story_id", "goal", "acceptance_criteria", "permitted_write_scope"):
+        if req not in task:
+            _refuse("stage_projection_invalid", f"task is missing required field {req!r}.", exit_code=2)
+
+    repo_label = task.get("repository") or Path(repository).name or repository
+    if type(repo_label) is not str or not repo_label.strip():
+        _refuse("stage_projection_invalid", "task.repository must be a non-empty string.", exit_code=2)
+
+    write_scope = sorted(set(
+        _validate_rel_path(p, "task.permitted_write_scope", reject_root=True)
+        for p in task["permitted_write_scope"]
+    ))
+    if not write_scope:
+        _refuse("stage_projection_invalid", "task.permitted_write_scope must not be empty.", exit_code=2)
+
+    raw_outputs = task.get("writable_outputs", write_scope)
+    if type(raw_outputs) is not list or not raw_outputs:
+        _refuse("stage_projection_invalid", "task.writable_outputs must be a non-empty list.", exit_code=2)
+    writable_outputs = sorted(set(_validate_rel_path(p, "task.writable_outputs", reject_root=True) for p in raw_outputs))
+    for wp in writable_outputs:
+        if not _path_in_scope(wp, write_scope):
+            _refuse("stage_scope_violation", f"writable_outputs path {wp!r} is outside permitted_write_scope.", exit_code=2)
+
+    checks = _normalize_checks(task.get("checks", []))
+    dev_checks = list(task.get("developer_checks", []))
+    if not dev_checks and checks:
+        dev_checks = [c["check_id"] for c in checks]
+
+    admitted_methods = list(task.get("admitted_methods", []))
+    for m in admitted_methods:
+        if type(m) is not str or m not in ADMITTED_METHODS:
+            _refuse("stage_projection_invalid", f"Unsupported admitted method {m!r}.", exit_code=2)
+    admitted_methods = sorted(set(admitted_methods))
+
+    permitted_effects = list(task.get("permitted_effects", ["create", "modify"]))
+    for eff in permitted_effects:
+        if type(eff) is not str or eff not in PERMITTED_EFFECTS:
+            _refuse("stage_projection_invalid", f"Unsupported permitted effect {eff!r}.", exit_code=2)
+    permitted_effects = sorted(set(permitted_effects))
+
+    outcome_ids = task.get("intended_outcome_ids")
+    if outcome_ids is None:
+        outcome_ids = [f"ac-{idx + 1}" for idx in range(len(task["acceptance_criteria"]))]
+    if type(outcome_ids) is not list or not outcome_ids or any(type(o) is not str or not o.strip() for o in outcome_ids):
+        _refuse("stage_projection_invalid", "task.intended_outcome_ids must be a non-empty list of strings.", exit_code=2)
+    outcome_ids = sorted(set(outcome_ids))
+
+    runner_outputs = list(task.get("permitted_runner_outputs", []))
+    required_ops = list(task.get("required_operations", []))
+
+    task_input: dict[str, Any] = {
+        "schema": "CodeTaskInput/v1",
+        "run_id": run_id,
+        "repository": repo_label,
+        "base_commit": base_commit,
+    }
+    for key in _PREPARED_TASK_KEYS:
+        if key in task and key not in {"schema"}:
+            task_input[key] = copy.deepcopy(task[key])
+    task_input["permitted_write_scope"] = write_scope
+    task_input["permitted_effects"] = permitted_effects
+    task_input["developer_checks"] = sorted(set(dev_checks))
+
+    if "delivery_contract" in task and task["delivery_contract"] is not None:
+        contract = copy.deepcopy(task["delivery_contract"])
+    else:
+        req_checks: list[dict[str, Any]] = []
+        for idx, chk in enumerate(checks):
+            chk_outcomes = list(chk["outcome_ids"])
+            if not chk_outcomes and idx == 0:
+                chk_outcomes = list(outcome_ids)
+            req_checks.append({
+                "check_id": chk["check_id"],
+                "kind": chk["kind"],
+                "mandatory": chk["mandatory"],
+                "phase": chk["phase"],
+                "outcome_ids": chk_outcomes,
+            })
+        if "tdd" in admitted_methods:
+            for chk in checks:
+                if chk["phase"] == "candidate" and chk["mandatory"]:
+                    req_checks.append({
+                        "check_id": chk["check_id"],
+                        "kind": chk["kind"],
+                        "mandatory": True,
+                        "phase": "base",
+                        "outcome_ids": [],
+                    })
+        contract = {
+            "schema": CONTRACT_SCHEMA,
+            "contract_id": f"staged-{run_id[:8]}",
+            "role": "code",
+            "permitted_write_scope": write_scope,
+            "permitted_effects": permitted_effects,
+            "permitted_runner_outputs": runner_outputs,
+            "intended_outcome_ids": outcome_ids,
+            "required_checks": req_checks,
+            "required_operations": required_ops,
+            "admitted_methods": admitted_methods,
+        }
+
+    run_base_checks = bool(task.get("run_base_checks", "tdd" in admitted_methods))
+    task_digest_payload = {
+        "task_input": task_input,
+        "checks": checks,
+        "contract": contract,
+        "writable_outputs": writable_outputs,
+        "run_base_checks": run_base_checks,
+    }
+    return task_input, contract, checks, task_digest_payload, writable_outputs, run_base_checks
+
+
+def _reobserve_git_repo(repository: str | Path, base_commit: str) -> tuple[Path, str, str]:
+    repo_path = Path(repository)
+    if not repo_path.is_absolute() or not repo_path.is_dir():
+        _refuse("git_source_invalid", "repository must be an existing absolute directory.", exit_code=3)
+    if not _HEX40.fullmatch(base_commit):
+        _refuse("git_source_invalid", "base_commit must be a 40-character lowercase SHA-1 hex string.", exit_code=2)
+    resolved_base = git(repo_path, "rev-parse", f"{base_commit}^{{commit}}", failure_code="git_source_mismatch")
+    if resolved_base != base_commit:
+        _refuse("stage_subject_mismatch", "base_commit did not resolve identically in repository.", exit_code=3)
+    base_tree = git(repo_path, "rev-parse", f"{base_commit}^{{tree}}", failure_code="git_source_mismatch")
+    if not _HEX40.fullmatch(base_tree):
+        _refuse("git_source_mismatch", "Invalid base_tree digest.", exit_code=3)
+    status_raw = git(
+        repo_path,
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "--untracked-files=all",
+        binary=True,
+        failure_code="git_source_mismatch",
+    )
+    if status_raw:
+        _refuse("git_dirty_workspace", "Source repository working tree must be clean before starting staged run.", exit_code=3)
+    return repo_path.resolve(strict=True), base_commit, base_tree
+
+
+def _read_pinned_source_snippets(
+    repo_path: Path,
+    base_commit: str,
+    allow_scopes: list[str],
+) -> list[dict[str, str]]:
+    """Read allowlisted UTF-8 regular files from ``base_commit`` via ``git show``."""
+    raw_tree = git(repo_path, "ls-tree", "-r", "-z", base_commit, binary=True, failure_code="git_source_mismatch")
+    snippets: list[dict[str, str]] = []
+    total_bytes = 0
+    for record in raw_tree.split(b"\0"):
+        if not record:
+            continue
+        if len(snippets) >= _MAX_SOURCE_FILES or total_bytes >= _MAX_TOTAL_SOURCE_BYTES:
+            break
+        try:
+            meta, raw_path = record.split(b"\t", 1)
+            mode, obj_type, _oid = meta.decode("ascii").split(" ")
+            rel_path = raw_path.decode("utf-8")
+        except (ValueError, UnicodeDecodeError):
+            continue
+        if obj_type != "blob" or mode not in ("100644", "100755"):
+            continue
+        if any(part.casefold() == ".git" for part in PurePosixPath(rel_path).parts):
+            continue
+        if allow_scopes and not _path_in_scope(rel_path, allow_scopes):
+            continue
+        content_bytes = git(repo_path, "show", f"{base_commit}:{rel_path}", binary=True, failure_code="git_source_mismatch")
+        if len(content_bytes) > _MAX_SOURCE_FILE_BYTES:
+            continue
+        if b"\0" in content_bytes:
+            continue
+        try:
+            text = content_bytes.decode("utf-8")
+        except UnicodeDecodeError:
+            continue
+        total_bytes += len(content_bytes)
+        if total_bytes > _MAX_TOTAL_SOURCE_BYTES:
+            break
+        snippets.append({
+            "path": rel_path,
+            "content": text,
+            "sha256": _sha256_text(text),
+        })
+    snippets.sort(key=lambda item: item["path"])
+    return snippets
+
+
+def _format_stage_prompt(stage: str, envelope: dict[str, Any]) -> str:
+    instruction = _STAGE_SYSTEM_INSTRUCTIONS[stage]
+    envelope_json = canonical_bytes(envelope).decode("utf-8")
+    return (
+        f"{instruction}\n\n"
+        f"STAGE_INPUT_ENVELOPE_JSON:\n{envelope_json}\n"
+    )
+
+
+def _provider_environment() -> dict[str, str]:
+    """Start from minimal_environment and add only OS identity/temp vars needed for Keychain auth."""
+    env = minimal_environment(runtime_parent=True)
+    for key in ("USER", "LOGNAME", "TMPDIR"):
+        if key in os.environ:
+            env[key] = os.environ[key]
+    return env
+
+
+def _dispatch_claude_code(
+    *,
+    stage: str,
+    model: str,
+    envelope: dict[str, Any],
+    timeout_seconds: int,
+) -> dict[str, Any]:
+    claude_bin = shutil.which("claude")
+    if not claude_bin:
+        _refuse("stage_route_unavailable", f"claude CLI not found on PATH for stage {stage!r} (no hidden fallback).")
+    schema_json = json.dumps(STAGE_OUTPUT_SCHEMAS[stage], separators=(",", ":"), sort_keys=True)
+    mcp_cfg = json.dumps({"mcpServers": {}}, separators=(",", ":"))
+    cmd = [
+        claude_bin,
+        "--print",
+        "--input-format", "text",
+        "--output-format", "stream-json",
+        "--verbose",
+        "--json-schema", schema_json,
+        "--model", model,
+        "--permission-mode", "dontAsk",
+        "--tools", "",
+        "--max-turns", "3",
+        "--no-session-persistence",
+        "--no-chrome",
+        "--strict-mcp-config",
+        "--mcp-config", mcp_cfg,
+    ]
+    prompt = _format_stage_prompt(stage, envelope)
+    stdin_bytes = prompt.encode("utf-8")
+    if len(stdin_bytes) > 1024 * 1024:
+        _refuse("stage_provider_failed", f"Prompt for stage {stage!r} exceeds bounded stdin limit.", exit_code=3)
+    with tempfile.TemporaryDirectory(prefix="cs-claude-stage-") as cwd_dir:
+        try:
+            proc = run_bounded(
+                cmd,
+                cwd=cwd_dir,
+                stdin=stdin_bytes,
+                timeout_seconds=timeout_seconds,
+                max_output_bytes=_MAX_PROVIDER_OUTPUT_BYTES,
+                env=_provider_environment(),
+            )
+        except ProcessBoundaryError as exc:
+            _refuse(
+                "stage_provider_failed",
+                f"claude-code invocation failed for stage {stage!r}: {exc.code}.",
+                exit_code=3,
+                effect_outcome="unknown",
+            )
+        except OSError as exc:
+            _refuse(
+                "stage_provider_failed",
+                f"claude-code invocation failed for stage {stage!r}: {type(exc).__name__}.",
+                exit_code=3,
+                effect_outcome="unknown",
+            )
+
+    if proc.timed_out:
+        _refuse("stage_provider_failed", f"claude-code timed out for stage {stage!r}.", exit_code=3, effect_outcome="unknown")
+    if proc.cancelled:
+        _refuse("stage_provider_failed", f"claude-code was cancelled for stage {stage!r}.", exit_code=3, effect_outcome="unknown")
+    if proc.output_limited:
+        _refuse("stage_provider_failed", f"claude-code exceeded output limit for stage {stage!r}.", exit_code=3, effect_outcome="unknown")
+    if proc.exit_code != 0:
+        _refuse("stage_provider_failed", f"claude-code exited {proc.exit_code} for stage {stage!r}.", exit_code=3, effect_outcome="unknown")
+
+    stdout_text = proc.stdout.decode("utf-8", errors="replace")
+    observed_model: str | None = None
+    session_id: str | None = None
+    init_tools: list[str] = []
+    result_event: dict[str, Any] | None = None
+
+    for line in stdout_text.splitlines():
+        text = line.strip()
+        if not text:
+            continue
+        try:
+            event = _parse_json_no_floats_to_str(text)
+        except ValueError:
+            _refuse("stage_provider_failed", f"claude-code emitted malformed JSONL for stage {stage!r}.", effect_outcome="unknown")
+        if type(event) is not dict:
+            continue
+        etype = event.get("type")
+        subtype = event.get("subtype")
+        if etype == "system" and subtype == "init":
+            raw_model = event.get("model")
+            if type(raw_model) is str and raw_model.strip():
+                observed_model = raw_model
+            raw_sid = event.get("session_id")
+            if type(raw_sid) is str and raw_sid.strip():
+                session_id = raw_sid
+            raw_tools = event.get("tools")
+            if type(raw_tools) is list:
+                init_tools = [t for t in raw_tools if type(t) is str]
+                unexpected = sorted(set(init_tools) - _ALLOWED_CLAUDE_INIT_TOOLS)
+                if unexpected:
+                    _refuse("stage_provider_failed", f"claude-code exposed unexpected tools {unexpected} for stage {stage!r}.", effect_outcome="unknown")
+        elif etype == "result":
+            result_event = event
+
+    if result_event is None:
+        _refuse("stage_provider_failed", f"claude-code returned no result event for stage {stage!r}.", effect_outcome="unknown")
+    if result_event.get("is_error") is True or result_event.get("subtype") != "success":
+        _refuse("stage_provider_failed", f"claude-code reported an error result for stage {stage!r}.", effect_outcome="unknown")
+
+    structured = result_event.get("structured_output")
+    if type(structured) is not dict:
+        _refuse("stage_artifact_invalid", f"claude-code returned missing or invalid structured_output for stage {stage!r}.", exit_code=2)
+    # Re-parse numeric strings if any? Structured output conforms to strict JSON schema without floats.
+    output = _validate_output_schema(stage, structured)
+
+    usage = _sanitize_usage_dict(result_event.get("usage"))
+    cost_raw = result_event.get("total_cost_usd")
+    cost_str = cost_raw if type(cost_raw) is str else (str(cost_raw) if type(cost_raw) is int else "unknown")
+    usage_cost: dict[str, Any] | str = (
+        {"provider": "claude-code", "usage": usage, "total_cost_usd": cost_str}
+        if (usage or cost_str != "unknown")
+        else "unknown"
+    )
+    observed_route: dict[str, Any] | str = (
+        {
+            "provider": "claude-code",
+            "model": observed_model,
+            "harness": "claude-cli",
+            "tools": init_tools,
+            **({"session_id": session_id} if session_id else {}),
+        }
+        if observed_model
+        else "unknown"
+    )
+    return {
+        "output": output,
+        "observed_route": observed_route,
+        "usage_cost": usage_cost,
+        "calls": 1,
+    }
+
+
+def _dispatch_codex(
+    *,
+    stage: str,
+    model: str,
+    envelope: dict[str, Any],
+    timeout_seconds: int,
+) -> dict[str, Any]:
+    codex_bin = shutil.which("codex")
+    if not codex_bin:
+        _refuse("stage_route_unavailable", f"codex CLI not found on PATH for stage {stage!r} (no hidden fallback).")
+    prompt = _format_stage_prompt(stage, envelope)
+    with tempfile.TemporaryDirectory(prefix="cs-codex-stage-") as tmp_dir:
+        tmp = Path(tmp_dir)
+        schema_file = tmp / "output.schema.json"
+        out_file = tmp / "last-message.json"
+        schema_file.write_bytes(canonical_bytes(STAGE_OUTPUT_SCHEMAS[stage]))
+        cmd = [
+            codex_bin,
+            "exec",
+            "--json",
+            "--sandbox", "read-only",
+            "--skip-git-repo-check",
+            "--model", model,
+            "--output-schema", str(schema_file),
+            "--output-last-message", str(out_file),
+            "-",
+        ]
+        stdin_bytes = prompt.encode("utf-8")
+        if len(stdin_bytes) > 1024 * 1024:
+            _refuse("stage_provider_failed", f"Prompt for stage {stage!r} exceeds bounded stdin limit.", exit_code=3)
+        try:
+            proc = run_bounded(
+                cmd,
+                cwd=tmp_dir,
+                stdin=stdin_bytes,
+                timeout_seconds=timeout_seconds,
+                max_output_bytes=_MAX_PROVIDER_OUTPUT_BYTES,
+                env=_provider_environment(),
+            )
+        except ProcessBoundaryError as exc:
+            _refuse(
+                "stage_provider_failed",
+                f"codex invocation failed for stage {stage!r}: {exc.code}.",
+                exit_code=3,
+                effect_outcome="unknown",
+            )
+        except OSError as exc:
+            _refuse(
+                "stage_provider_failed",
+                f"codex invocation failed for stage {stage!r}: {type(exc).__name__}.",
+                exit_code=3,
+                effect_outcome="unknown",
+            )
+
+        if proc.timed_out:
+            _refuse("stage_provider_failed", f"codex timed out for stage {stage!r}.", exit_code=3, effect_outcome="unknown")
+        if proc.cancelled:
+            _refuse("stage_provider_failed", f"codex was cancelled for stage {stage!r}.", exit_code=3, effect_outcome="unknown")
+        if proc.output_limited:
+            _refuse("stage_provider_failed", f"codex exceeded output limit for stage {stage!r}.", exit_code=3, effect_outcome="unknown")
+        if proc.exit_code != 0:
+            _refuse("stage_provider_failed", f"codex exited {proc.exit_code} for stage {stage!r}.", exit_code=3, effect_outcome="unknown")
+
+        stdout_text = proc.stdout.decode("utf-8", errors="replace")
+        thread_id: str | None = None
+        turn_completed = False
+        usage: dict[str, int] = {}
+        for line in stdout_text.splitlines():
+            text = line.strip()
+            if not text:
+                continue
+            try:
+                event = _parse_json_no_floats_to_str(text)
+            except ValueError:
+                _refuse("stage_provider_failed", f"codex emitted malformed JSONL for stage {stage!r}.", effect_outcome="unknown")
+            if type(event) is not dict:
+                continue
+            etype = event.get("type")
+            if etype == "thread.started":
+                raw_tid = event.get("thread_id")
+                if type(raw_tid) is str and raw_tid.strip():
+                    thread_id = raw_tid
+            elif etype in ("error", "turn.failed"):
+                _refuse("stage_provider_failed", f"codex reported {etype!r} for stage {stage!r}.", effect_outcome="unknown")
+            elif etype == "turn.completed":
+                turn_completed = True
+                usage = _sanitize_usage_dict(event.get("usage"))
+
+        if not turn_completed:
+            _refuse("stage_provider_failed", f"codex did not emit turn.completed for stage {stage!r}.", effect_outcome="unknown")
+        if not out_file.is_file():
+            _refuse("stage_artifact_invalid", f"codex did not write output message file for stage {stage!r}.", exit_code=2)
+        try:
+            structured = loads(out_file.read_bytes())
+        except CodeSenseiError:
+            _refuse("stage_artifact_invalid", f"codex output was not valid strict JSON for stage {stage!r}.", exit_code=2)
+
+    output = _validate_output_schema(stage, structured)
+    usage_cost: dict[str, Any] | str = (
+        {"provider": "codex", "usage": usage, "total_cost_usd": "unknown", **({"thread_id": thread_id} if thread_id else {})}
+        if (usage or thread_id)
+        else "unknown"
+    )
+    # Codex JSONL does not report the observed model name; always stay honest with "unknown".
+    return {
+        "output": output,
+        "observed_route": "unknown",
+        "usage_cost": usage_cost,
+        "calls": 1,
+    }
+
+
+def _invoke_stage(
+    *,
+    stage: str,
+    resolved_route: dict[str, Any],
+    envelope: dict[str, Any],
+    stage_executor: Callable[..., dict[str, Any]] | None,
+    sanitizer: SanitizationSession,
+    sanitization_mode: str,
+    attempt_id: str,
+    timeout_seconds: int,
+) -> dict[str, Any]:
+    # Enforce sanitize-mode=reject fail-closed before ANY outbound dispatch.
+    if sanitization_mode == "reject":
+        report = sanitizer.report()
+        if report["redaction_count"] > 0 or report["whole_field_replacements"] > 0:
+            _refuse("sanitization_rejected", f"Outbound payload for stage {stage!r} contained sensitive data under reject mode.", exit_code=3)
+
+    if stage_executor is not None:
+        # Internal/test seam only (never exposed via CLI). All returned fields
+        # are strictly validated and screened before entering receipts or disk.
+        raw_result = stage_executor(
+            stage=stage,
+            route=copy.deepcopy(resolved_route),
+            envelope=copy.deepcopy(envelope),
+            attempt_id=attempt_id,
+            output_schema=copy.deepcopy(STAGE_OUTPUT_SCHEMAS[stage]),
+        )
+        if type(raw_result) is not dict:
+            _refuse("stage_artifact_invalid", f"stage_executor for {stage!r} must return a dict.", exit_code=2)
+        if "output" in raw_result:
+            output_raw = raw_result["output"]
+            observed_route = _validate_observed_route(raw_result.get("observed_route", "unknown"), stage)
+            usage_cost = _validate_usage_cost(raw_result.get("usage_cost", "unknown"), stage)
+            calls = raw_result.get("calls", 1)
+            if type(calls) is not int or isinstance(calls, bool) or calls < 0:
+                _refuse("stage_artifact_invalid", f"stage_executor calls for {stage!r} must be a non-negative integer.", exit_code=2)
+        else:
+            output_raw = raw_result
+            observed_route = "unknown"
+            usage_cost = "unknown"
+            calls = 1
+        output = _normalize_and_validate_stage_output(stage, output_raw)
+        screen_sensitive(output)
+        return {
+            "output": output,
+            "observed_route": observed_route,
+            "usage_cost": usage_cost,
+            "calls": calls,
+        }
+
+    provider = resolved_route["provider"]
+    model = resolved_route["model"]
+    if provider == "claude-code":
+        return _dispatch_claude_code(stage=stage, model=model, envelope=envelope, timeout_seconds=timeout_seconds)
+    if provider == "codex":
+        return _dispatch_codex(stage=stage, model=model, envelope=envelope, timeout_seconds=timeout_seconds)
+    _refuse(
+        "stage_route_unavailable",
+        f"Provider {provider!r} for stage {stage!r} has no built-in live dispatcher (no hidden fallback).",
+    )
+    raise AssertionError("unreachable")
+
+
+def _normalize_and_validate_stage_output(stage: str, raw: Any) -> dict[str, Any]:
+    if stage == "Coder" and type(raw) is dict and type(raw.get("changes")) is dict:
+        converted = copy.deepcopy(raw)
+        changes_list = []
+        for path, content in sorted(raw["changes"].items()):
+            changes_list.append({"path": path, "content": content})
+        converted["changes"] = changes_list
+        raw = converted
+    return _validate_output_schema(stage, raw)
+
+
+def _check_worktree_path_safe(worktree: Path, rel_path: str) -> Path:
+    parts = PurePosixPath(rel_path).parts
+    cursor = worktree
+    for part in parts:
+        cursor = cursor / part
+        if cursor.is_symlink():
+            _refuse("stage_scope_violation", f"Refusing to traverse or overwrite symlink path {rel_path!r}.", exit_code=2)
+    resolved_wt = worktree.resolve(strict=True)
+    try:
+        cursor.resolve(strict=False).relative_to(resolved_wt)
+    except ValueError:
+        _refuse("stage_scope_violation", f"Path {rel_path!r} escapes isolated worktree.", exit_code=2)
+    return cursor
+
+
+def _apply_coder_changes(
+    worktree: Path,
+    changes: list[dict[str, Any]],
+    *,
+    permitted_write_scope: list[str],
+    writable_outputs: list[str],
+    sanitizer: SanitizationSession,
+) -> tuple[list[str], list[dict[str, str]], int]:
+    seen: set[str] = set()
+    changed_paths: list[str] = []
+    patch_refs: list[dict[str, str]] = []
+    rehydrated_count = 0
+    for entry in changes:
+        rel_path = _validate_rel_path(entry["path"], "coder.changes.path", reject_root=True)
+        if rel_path in seen:
+            _refuse("stage_artifact_invalid", f"Duplicate change entry for {rel_path!r}.", exit_code=2)
+        seen.add(rel_path)
+        if not _path_in_scope(rel_path, permitted_write_scope) or not _path_in_scope(rel_path, writable_outputs):
+            _refuse("stage_scope_violation", f"Coder attempted to modify unauthorized path {rel_path!r}.", exit_code=2)
+        target = _check_worktree_path_safe(worktree, rel_path)
+        content = entry["content"]
+        if content is None:
+            if target.exists():
+                if target.is_dir():
+                    _refuse("stage_scope_violation", f"Refusing to delete directory {rel_path!r}.", exit_code=2)
+                target.unlink()
+                changed_paths.append(rel_path)
+                patch_refs.append({"ref_id": f"delete:{rel_path}", "sha256": _sha256_text(""), "path": rel_path})
+        else:
+            if type(content) is not str:
+                _refuse("stage_artifact_invalid", f"Coder change content for {rel_path!r} must be string or null.", exit_code=2)
+            # Rehydrate task-scoped sanitization placeholders in memory before
+            # writing to disk; fail closed if any placeholder is unmapped or ambiguous.
+            token_count = len(_PLACEHOLDER_TOKEN_RE.findall(content)) if "<<CS_" in content else 0
+            try:
+                restored_content = sanitizer.rehydrate_text(content)
+            except CodeSenseiError as exc:
+                _refuse(
+                    "stage_sanitization_rehydration_failed",
+                    f"Cannot safely rehydrate sanitization placeholders for {rel_path!r}: {exc.code}.",
+                    exit_code=3,
+                )
+            rehydrated_count += token_count
+            target.parent.mkdir(parents=True, exist_ok=True)
+            # Re-verify no symlink was introduced along the created parent chain.
+            _check_worktree_path_safe(worktree, rel_path)
+            data = restored_content.encode("utf-8")
+            target.write_bytes(data)
+            changed_paths.append(rel_path)
+            patch_refs.append({"ref_id": f"write:{rel_path}", "sha256": _sha256_bytes(data), "path": rel_path})
+    return sorted(changed_paths), patch_refs, rehydrated_count
+
+
+def _commit_candidate(worktree: Path, changed_paths: list[str], *, attempt: int) -> tuple[str, str]:
+    if not changed_paths:
+        _refuse("stage_empty_candidate", "Coder produced no file changes; empty candidate diffs are refused.", exit_code=2)
+    git(worktree, "add", "-A", "--", *changed_paths, failure_code="git_operation_failed")
+    staged = git(worktree, "diff", "--cached", "--name-only", failure_code="git_operation_failed")
+    if not staged:
+        _refuse("stage_empty_candidate", "Coder changes resulted in an empty diff; empty candidate commits are refused.", exit_code=2)
+    commit_args = [
+        "-c", "user.name=Code Sensei Runner",
+        "-c", "user.email=code-sensei@local.invalid",
+        "commit",
+        "--no-gpg-sign",
+        "-m", f"code-sensei staged candidate attempt {attempt}",
+    ]
+    git(worktree, *commit_args, failure_code="git_operation_failed")
+    candidate_commit = git(worktree, "rev-parse", "HEAD", failure_code="git_operation_failed")
+    candidate_tree = git(worktree, "rev-parse", "HEAD^{tree}", failure_code="git_operation_failed")
+    if not (_HEX40.fullmatch(candidate_commit) and _HEX40.fullmatch(candidate_tree)):
+        _refuse("git_source_mismatch", "Failed to read candidate commit/tree digests.", exit_code=3)
+    return candidate_commit, candidate_tree
+
+
+def _run_independent_checks(
+    worktree: Path,
+    checks: list[dict[str, Any]],
+    *,
+    phase: str,
+    commit: str,
+    tree: str,
+    timeout_seconds: int = _DEFAULT_CHECK_TIMEOUT_SECONDS,
+) -> list[dict[str, Any]]:
+    env = minimal_environment(runtime_parent=True)
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env["LC_ALL"] = "C"
+    bounded_timeout = min(max(1, timeout_seconds), 3600)
+    observations: list[dict[str, Any]] = []
+    for chk in checks:
+        if chk["phase"] != "candidate" and phase == "candidate":
+            continue
+        if phase == "base" and not chk["mandatory"]:
+            continue
+        cmd = list(chk["command"])
+        resolved_bin = cmd[0] if os.path.isabs(cmd[0]) else shutil.which(cmd[0], path=env.get("PATH"))
+        if not resolved_bin:
+            observations.append({
+                "check_id": chk["check_id"],
+                "status": "not_observable",
+                "observed_by": _TRUSTED_OBSERVER,
+                "commit": commit,
+                "tree": tree,
+                "phase": phase,
+                "kind": chk["kind"],
+                "outcome_ids": list(chk["outcome_ids"]),
+                "exit_code": None,
+                "command": " ".join(cmd),
+                "evidence_digest": None,
+                "detail": "check_executable_not_found",
+            })
+            continue
+        argv = [resolved_bin, *cmd[1:]]
+        try:
+            proc = run_bounded(
+                argv,
+                cwd=worktree,
+                env=env,
+                timeout_seconds=bounded_timeout,
+                max_output_bytes=_MAX_CHECK_OUTPUT_BYTES,
+            )
+            exit_code = proc.exit_code
+            stdout_sha = _sha256_bytes(proc.stdout)
+            stderr_sha = _sha256_bytes(proc.stderr)
+            failed_boundary = proc.timed_out or proc.cancelled or proc.output_limited
+            passed = (not failed_boundary) and (exit_code == 0)
+            status = "passed" if passed else "failed"
+            evidence_digest = _sha256_bytes(canonical_bytes({
+                "check_id": chk["check_id"],
+                "phase": phase,
+                "commit": commit,
+                "tree": tree,
+                "command": cmd,
+                "exit_code": exit_code,
+                "timed_out": proc.timed_out,
+                "cancelled": proc.cancelled,
+                "output_limited": proc.output_limited,
+                "stdout_sha256": stdout_sha,
+                "stderr_sha256": stderr_sha,
+            }))
+            detail = (
+                f"executed=true passed={str(passed).lower()} "
+                f"timed_out={str(proc.timed_out).lower()} "
+                f"cancelled={str(proc.cancelled).lower()} "
+                f"output_limited={str(proc.output_limited).lower()} "
+                f"stdout_sha256={stdout_sha} stderr_sha256={stderr_sha}"
+            )
+            obs: dict[str, Any] = {
+                "check_id": chk["check_id"],
+                "status": status,
+                "observed_by": _TRUSTED_OBSERVER,
+                "commit": commit,
+                "tree": tree,
+                "phase": phase,
+                "kind": chk["kind"],
+                "outcome_ids": list(chk["outcome_ids"]),
+                "exit_code": exit_code,
+                "command": " ".join(cmd),
+                "evidence_digest": evidence_digest,
+                "detail": detail,
+            }
+            observations.append(obs)
+        except (OSError, ProcessBoundaryError) as exc:
+            err_tag = exc.code if isinstance(exc, ProcessBoundaryError) else type(exc).__name__
+            observations.append({
+                "check_id": chk["check_id"],
+                "status": "not_observable",
+                "observed_by": _TRUSTED_OBSERVER,
+                "commit": commit,
+                "tree": tree,
+                "phase": phase,
+                "kind": chk["kind"],
+                "outcome_ids": list(chk["outcome_ids"]),
+                "exit_code": None,
+                "command": " ".join(cmd),
+                "evidence_digest": None,
+                "detail": f"check_execution_error={err_tag}",
+            })
+    return observations
+
+
+def _add_worktree(repo_path: Path, wt_path: Path, commit: str) -> None:
+    if wt_path.exists():
+        shutil.rmtree(wt_path)
+    git(repo_path, "worktree", "add", "--detach", str(wt_path), commit, failure_code="git_operation_failed")
+
+
+def _remove_worktree(repo_path: Path, wt_path: Path | None) -> None:
+    if wt_path is None:
+        return
+    try:
+        git(repo_path, "worktree", "remove", "--force", str(wt_path), failure_code="git_worktree_cleanup_failed")
+    except CodeSenseiError as exc:
+        _refuse(
+            "git_worktree_cleanup_failed",
+            f"Failed to remove isolated worktree safely; preserve state for inspection ({exc.code}).",
+            exit_code=3,
+            effect_outcome="unknown",
+        )
+    try:
+        git(repo_path, "worktree", "prune", failure_code="git_worktree_cleanup_failed")
+    except CodeSenseiError as exc:
+        _refuse(
+            "git_worktree_cleanup_failed",
+            f"Failed to prune isolated worktree metadata safely; preserve state for inspection ({exc.code}).",
+            exit_code=3,
+            effect_outcome="unknown",
+        )
+
+
+def _sanitizer_meta(session: SanitizationSession) -> dict[str, Any]:
+    report = session.report()
+    return {
+        "applied": True,
+        "id": report["backend"],
+        "version": report["sanitizer_version"],
+        "report": report,
+    }
+
+
+def _load_frozen_run_blob(store: Any, record: Any, run_id: str) -> dict[str, Any]:
+    if type(record) is not dict:
+        _refuse("staged_workflow_corrupt", f"Frozen index record for run {run_id!r} is malformed.", exit_code=70)
+    blob_sha = record.get("run_blob_sha256")
+    if type(blob_sha) is not str or not _HEX64.fullmatch(blob_sha):
+        _refuse("staged_workflow_corrupt", f"Frozen run {run_id!r} has an invalid run_blob_sha256.", exit_code=70)
+    try:
+        raw_blob = store.get_blob(blob_sha)
+    except (CodeSenseiError, KeyError, OSError, ValueError):
+        _refuse("staged_workflow_corrupt", f"Frozen run {run_id!r} blob is missing or unreadable.", exit_code=70)
+    try:
+        frozen = loads(raw_blob)
+    except (CodeSenseiError, ValueError):
+        _refuse("staged_workflow_corrupt", f"Frozen run {run_id!r} blob is invalid JSON.", exit_code=70)
+    if type(frozen) is not dict:
+        _refuse("staged_workflow_corrupt", f"Frozen run {run_id!r} blob must be a JSON object.", exit_code=70)
+    return frozen
+
+
+def _check_replay(
+    store: Any,
+    *,
+    run_id: str,
+    operation_key: str,
+    repo_label: str,
+    base_commit: str,
+    config_digest: str,
+    task_digest: str,
+    max_repairs: int,
+) -> dict[str, Any] | None:
+    # Enforce operation_key uniqueness across run_ids.
+    existing_op = store.setting(_live_op_key(operation_key))
+    if existing_op is not None:
+        if type(existing_op) is not dict or existing_op.get("run_id") != run_id:
+            _refuse(
+                "stage_replay_conflict",
+                f"Operation key {operation_key!r} is already bound to a different run_id.",
+                exit_code=4,
+            )
+
+    record = store.setting(_live_run_key(run_id))
+    if record is None:
+        # Refuse re-running a run_id that already has partial/failed stage receipts
+        # instead of silently overwriting or redoing earlier stages.
+        existing_state = inspect_staged_workflow(store, run_id=run_id)
+        if existing_state["valid_stages"] or existing_state["invalidated_stages"]:
+            _refuse(
+                "stage_replay_conflict",
+                f"Run {run_id!r} already has partial or failed stage receipts; use a new run_id and operation_key.",
+                exit_code=4,
+            )
+        return None
+    if record.get("repo") != repo_label or record.get("base_commit") != base_commit:
+        _refuse(
+            "stage_subject_mismatch",
+            f"Run {run_id!r} is already frozen for a different repository or base_commit.",
+            exit_code=4,
+        )
+    if (
+        record.get("config_digest") != config_digest
+        or record.get("task_digest") != task_digest
+        or record.get("max_repairs") != max_repairs
+    ):
+        _refuse(
+            "stage_replay_conflict",
+            f"Run {run_id!r} is already frozen with different config, task, or max_repairs.",
+            exit_code=4,
+        )
+    frozen = _load_frozen_run_blob(store, record, run_id)
+    frozen["replayed"] = True
+    frozen["new_model_calls"] = 0
+    return frozen
+
+
+def replay_staged_workflow(store: Any, *, run_id: str) -> dict[str, Any]:
+    """Return a frozen staged workflow run and CandidateHandoff/v1 with zero new calls."""
+    run_id = _uuid_str(run_id, "run_id")
+    record = store.setting(_live_run_key(run_id))
+    if record is None:
+        _refuse("staged_workflow_not_found", f"No frozen staged workflow run found for {run_id!r}.", exit_code=3)
+    frozen = _load_frozen_run_blob(store, record, run_id)
+    handoff = frozen.get("handoff")
+    if type(handoff) is not dict or "digest" not in handoff:
+        _refuse("staged_workflow_corrupt", f"Frozen run {run_id!r} is missing its CandidateHandoff/v1.", exit_code=70)
+    verified_handoff = inspect_candidate_handoff(store, handoff_digest=handoff["digest"])
+    frozen["handoff"] = verified_handoff
+    frozen["stage_receipts"] = inspect_staged_workflow(store, run_id=run_id)["stages"]
+    frozen["replayed"] = True
+    frozen["new_model_calls"] = 0
+    return frozen
+
+
+def run_staged_workflow(
+    store: Any,
+    *,
+    repository: str | Path,
+    base_commit: str,
+    config: dict[str, Any],
+    task: dict[str, Any],
+    run_id: str,
+    operation_key: str,
+    max_repairs: int = 1,
+    worktree_output: str | Path | None = None,
+    stage_executor: Callable[..., dict[str, Any]] | None = None,
+    available_routes: Any = None,
+    sanitization_mode: str = "sanitize-and-continue",
+    timeout_seconds: int = _DEFAULT_PROVIDER_TIMEOUT_SECONDS,
+) -> dict[str, Any]:
+    """Execute the full live staged workflow with bounded repair and #138 reconciliation."""
+    run_id = _uuid_str(run_id, "run_id")
+    key_check(operation_key)
+    if type(max_repairs) is not int or isinstance(max_repairs, bool) or max_repairs < 0:
+        _refuse("stage_projection_invalid", "max_repairs must be a non-negative integer.", exit_code=2)
+    if sanitization_mode not in SANITIZATION_MODES:
+        _refuse("stage_projection_invalid", f"Unsupported sanitization_mode {sanitization_mode!r}.", exit_code=2)
+    if type(timeout_seconds) is not int or isinstance(timeout_seconds, bool) or timeout_seconds < 1:
+        _refuse("stage_projection_invalid", "timeout_seconds must be a positive integer.", exit_code=2)
+
+    norm_config = validate_stage_config(config)
+    config_digest = digest(norm_config, exclude_digest=False)
+
+    repo_str = str(repository)
+    task_input, contract, checks, task_digest_payload, writable_outputs, run_base_checks = _normalize_task(
+        task,
+        repository=repo_str,
+        run_id=run_id,
+        base_commit=base_commit,
+    )
+    repo_label = task_input["repository"]
+    task_digest = digest(task_digest_payload, exclude_digest=False)
+
+    # Idempotent replay check BEFORE any Git subprocess, worktree, or model call.
+    replayed = _check_replay(
+        store,
+        run_id=run_id,
+        operation_key=operation_key,
+        repo_label=repo_label,
+        base_commit=base_commit,
+        config_digest=config_digest,
+        task_digest=task_digest,
+        max_repairs=max_repairs,
+    )
+    if replayed is not None:
+        return replayed
+
+    # Resolve all three stage routes upfront with zero hidden fallback.
+    resolved_routes: dict[str, dict[str, Any]] = {}
+    for stage in STAGES:
+        resolved_routes[stage] = resolve_stage_route(
+            norm_config,
+            stage,
+            available_routes=available_routes,
+            required_capabilities=_STAGE_CAPABILITIES[stage],
+        )
+
+    # Re-observe Git repository cleanly.
+    repo_path, resolved_base, base_tree = _reobserve_git_repo(repository, base_commit)
+
+    # Claim operation_key -> run_id binding durably so concurrent/cross-run reuse refuses.
+    with store.transaction() as db:
+        prior_op = db.execute("SELECT document FROM settings WHERE name=?", (_live_op_key(operation_key),)).fetchone()
+        if prior_op is not None:
+            prior_op_doc = loads(prior_op[0])
+            if prior_op_doc.get("run_id") != run_id:
+                _refuse(
+                    "stage_replay_conflict",
+                    f"Operation key {operation_key!r} is already bound to a different run_id.",
+                    exit_code=4,
+                )
+        else:
+            db.execute(
+                "INSERT INTO settings VALUES (?,?)",
+                (_live_op_key(operation_key), canonical_bytes({"run_id": run_id, "operation_key": operation_key}).decode("utf-8")),
+            )
+
+    # Prepare/reuse durable PreparedTask/v1.
+    prep_record = prepare_code_task(
+        store,
+        task_input=task_input,
+        operation_key=f"{operation_key}:prepare",
+    )
+    prepared_task = prep_record["artifact"]
+    prep_digest = prepared_task["digest"]
+
+    # ONE task-scoped SanitizationSession shared across ALL outbound model calls.
+    sanitizer = SanitizationSession(task_scope=f"staged-run:{run_id}")
+
+    # Collect pinned allowlisted source excerpts from base_commit.
+    allow_read = sorted(set(prepared_task.get("read_scope", [])) | set(prepared_task["permitted_write_scope"]))
+    source_snippets = _read_pinned_source_snippets(repo_path, resolved_base, allow_read)
+
+    # Optional base-phase independent checks (e.g., RED checks for TDD).
+    base_checks: list[dict[str, Any]] = []
+    if run_base_checks and checks:
+        with tempfile.TemporaryDirectory(prefix="cs-staged-base-") as tmp_base:
+            base_wt = Path(tmp_base) / "wt"
+            try:
+                _add_worktree(repo_path, base_wt, resolved_base)
+                base_checks = _run_independent_checks(
+                    base_wt,
+                    checks,
+                    phase="base",
+                    commit=resolved_base,
+                    tree=base_tree,
+                    timeout_seconds=timeout_seconds,
+                )
+            finally:
+                _remove_worktree(repo_path, base_wt)
+
+    total_calls = 0
+
+    # --- Stage 1: ImplementationPlanner ---
+    planner_route = resolved_routes["ImplementationPlanner"]
+    planner_envelope = build_planner_input(
+        prepared_task=prepared_task,
+        source_snippets=source_snippets,
+        qualified_skills=planner_route["qualified_skills"],
+        prompt_version=planner_route["prompt_version"],
+        sanitizer=sanitizer,
+    )
+    planner_res = _invoke_stage(
+        stage="ImplementationPlanner",
+        resolved_route=planner_route,
+        envelope=planner_envelope,
+        stage_executor=stage_executor,
+        sanitizer=sanitizer,
+        sanitization_mode=sanitization_mode,
+        attempt_id=f"{operation_key}:plan:0",
+        timeout_seconds=timeout_seconds,
+    )
+    total_calls += planner_res["calls"]
+    plan_wire = planner_res["output"]
+
+    # Enforce strict scope containment BEFORE calling Coder.
+    permitted_scope = list(prepared_task["permitted_write_scope"])
+    for step in plan_wire["steps"]:
+        for tp in step["target_paths"]:
+            rel = _validate_rel_path(tp, "ImplementationPlan.steps.target_paths", reject_root=True)
+            if not _path_in_scope(rel, permitted_scope):
+                _refuse("stage_scope_violation", f"Planner step {step['step_id']!r} targets path {rel!r} outside permitted_write_scope.")
+    for sp in plan_wire["scope_summary"]:
+        rel = _validate_rel_path(sp, "ImplementationPlan.scope_summary", reject_root=True)
+        if not _path_in_scope(rel, permitted_scope):
+            _refuse("stage_scope_violation", f"Planner scope_summary path {rel!r} is outside permitted_write_scope.")
+
+    plan_doc = {
+        "subject": {"repo": repo_label, "base": resolved_base, "head": None},
+        "prepared_task_digest": prep_digest,
+        "base_commit": resolved_base,
+        "summary": plan_wire["summary"],
+        "steps": plan_wire["steps"],
+        "scope_summary": plan_wire["scope_summary"],
+        "risks": plan_wire["risks"],
+    }
+    plan_record = record_implementation_plan(
+        store,
+        run_id=run_id,
+        operation_key=f"{operation_key}:plan",
+        prepared_task=prepared_task,
+        plan=plan_doc,
+        attempt_id=f"{operation_key}:plan:0",
+        requested_route=planner_route["requested_route"],
+        observed_route=planner_res["observed_route"],
+        method_version=planner_route["method_version"],
+        prompt_version=planner_route["prompt_version"],
+        qualified_skills=planner_route["qualified_skills"],
+        input_digest=planner_envelope["request_digest"],
+        sanitizer=_sanitizer_meta(sanitizer),
+        calls=planner_res["calls"],
+        usage_cost=planner_res["usage_cost"],
+    )
+    plan_artifact = plan_record["artifact"]
+    plan_digest = plan_artifact["digest"]
+    selected_step_ids = [step["step_id"] for step in plan_artifact["steps"]]
+
+    # --- Stage 2 & Stage 3 bounded loop ---
+    coder_route = resolved_routes["Coder"]
+    reviewer_route = resolved_routes["SelfReviewer"]
+    coder_method_refs = _select_stage_method_refs(coder_route, contract["admitted_methods"])
+
+    prior_repair_findings: dict[str, Any] | None = None
+    targeted_diagnostic: dict[str, Any] | None = None
+    final_wt: Path | None = None
+    final_wt_parent: tempfile.TemporaryDirectory[str] | None = None
+    candidate_commit = ""
+    candidate_tree = ""
+    actual_diff_text = ""
+    diff_sha256 = ""
+    candidate_checks: list[dict[str, Any]] = []
+    proposal_artifact: dict[str, Any] | None = None
+    self_review_artifact: dict[str, Any] | None = None
+    coder_wire: dict[str, Any] = {}
+    attempts_run = 0
+    repairs_performed = 0
+    repair_needed = False
+    total_rehydrated = 0
+    completed_normally = False
+
+    try:
+        for attempt in range(max_repairs + 1):
+            attempts_run = attempt + 1
+            if attempt > 0:
+                repairs_performed += 1
+
+            # --- Stage 2: Coder ---
+            coder_attempt_id = f"{operation_key}:coder:{attempt}"
+            coder_envelope = build_coder_input(
+                prepared_task=prepared_task,
+                implementation_plan=plan_artifact,
+                selected_step_ids=selected_step_ids,
+                read_context=source_snippets,
+                writable_outputs=writable_outputs,
+                qualified_skills=coder_route["qualified_skills"],
+                attempt_id=coder_attempt_id,
+                repair_findings=prior_repair_findings,
+                targeted_diagnostic=targeted_diagnostic,
+                method_refs=coder_method_refs,
+                prompt_version=coder_route["prompt_version"],
+                sanitizer=sanitizer,
+            )
+            coder_res = _invoke_stage(
+                stage="Coder",
+                resolved_route=coder_route,
+                envelope=coder_envelope,
+                stage_executor=stage_executor,
+                sanitizer=sanitizer,
+                sanitization_mode=sanitization_mode,
+                attempt_id=coder_attempt_id,
+                timeout_seconds=timeout_seconds,
+            )
+            total_calls += coder_res["calls"]
+            coder_wire = coder_res["output"]
+
+            # Clean up previous attempt's isolated worktree before creating a fresh one.
+            if final_wt is not None:
+                _remove_worktree(repo_path, final_wt)
+                final_wt = None
+            if final_wt_parent is not None:
+                final_wt_parent.cleanup()
+                final_wt_parent = None
+
+            if worktree_output is not None and attempt == max_repairs:
+                candidate_wt = Path(worktree_output).resolve()
+            else:
+                final_wt_parent = tempfile.TemporaryDirectory(prefix=f"cs-staged-cand-{attempt}-")
+                candidate_wt = Path(final_wt_parent.name) / "wt"
+
+            _add_worktree(repo_path, candidate_wt, resolved_base)
+            final_wt = candidate_wt
+
+            changed_paths, patch_refs, attempt_rehydrated = _apply_coder_changes(
+                candidate_wt,
+                coder_wire["changes"],
+                permitted_write_scope=permitted_scope,
+                writable_outputs=writable_outputs,
+                sanitizer=sanitizer,
+            )
+            total_rehydrated += attempt_rehydrated
+            candidate_commit, candidate_tree = _commit_candidate(candidate_wt, changed_paths, attempt=attempt)
+            diff_bytes = git(
+                candidate_wt,
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--binary",
+                resolved_base,
+                candidate_commit,
+                "--",
+                binary=True,
+                failure_code="git_source_mismatch",
+            )
+            diff_sha256 = _sha256_bytes(diff_bytes)
+            actual_diff_text = diff_bytes.decode("utf-8", errors="replace")
+
+            # Run independent developer checks inside the candidate worktree.
+            candidate_checks = _run_independent_checks(
+                candidate_wt,
+                checks,
+                phase="candidate",
+                commit=candidate_commit,
+                tree=candidate_tree,
+                timeout_seconds=timeout_seconds,
+            )
+
+            # Record WorkerProposal/v1 (validates prior SelfReviewer receipt if present,
+            # then atomically invalidates it upon Coder revision).
+            proposal_doc = {
+                "subject": {"repo": repo_label, "base": resolved_base, "head": candidate_commit},
+                "plan_digest": plan_digest,
+                "selected_step_ids": selected_step_ids,
+                "base_commit": resolved_base,
+                "changed_paths": changed_paths,
+                "patch_refs": patch_refs,
+                "claimed_outcomes": list(coder_wire["claimed_outcomes"]),
+                "claimed_effects": list(coder_wire["claimed_effects"]),
+                "claims_are_evidence": False,
+                "summary": coder_wire["summary"],
+            }
+            preds = [prep_digest, plan_digest]
+            if prior_repair_findings is not None:
+                preds.append(prior_repair_findings["digest"])
+            proposal_record = record_coder_proposal(
+                store,
+                run_id=run_id,
+                operation_key=f"{operation_key}:coder:{attempt}",
+                prepared_task=prepared_task,
+                implementation_plan=plan_artifact,
+                proposal=proposal_doc,
+                attempt_id=coder_attempt_id,
+                requested_route=coder_route["requested_route"],
+                observed_route=coder_res["observed_route"],
+                method_version=coder_route["method_version"],
+                prompt_version=coder_route["prompt_version"],
+                qualified_skills=coder_route["qualified_skills"],
+                input_digest=coder_envelope["request_digest"],
+                predecessor_digests=preds,
+                sanitizer=_sanitizer_meta(sanitizer),
+                calls=coder_res["calls"],
+                usage_cost=coder_res["usage_cost"],
+            )
+            proposal_artifact = proposal_record["artifact"]
+
+            # --- Stage 3: SelfReviewer (zero prior transcript) ---
+            sr_attempt_id = f"{operation_key}:self-review:{attempt}"
+            sr_envelope = build_self_reviewer_input(
+                prepared_task=prepared_task,
+                actual_diff=actual_diff_text,
+                candidate_commit=candidate_commit,
+                claimed_outcomes=list(coder_wire["claimed_outcomes"]),
+                claimed_effects=list(coder_wire["claimed_effects"]),
+                qualified_skills=reviewer_route["qualified_skills"],
+                prompt_version=reviewer_route["prompt_version"],
+                sanitizer=sanitizer,
+            )
+            sr_res = _invoke_stage(
+                stage="SelfReviewer",
+                resolved_route=reviewer_route,
+                envelope=sr_envelope,
+                stage_executor=stage_executor,
+                sanitizer=sanitizer,
+                sanitization_mode=sanitization_mode,
+                attempt_id=sr_attempt_id,
+                timeout_seconds=timeout_seconds,
+            )
+            total_calls += sr_res["calls"]
+            sr_wire = sr_res["output"]
+
+            # Validate finding paths strictly to prevent malformed repair output.
+            for item in sr_wire["findings"]:
+                _validate_rel_path(item["path"], "RepairFindings.findings.path", reject_root=False)
+
+            findings_doc = {
+                "subject": {"repo": repo_label, "base": resolved_base, "head": candidate_commit},
+                "actual_diff_sha256": _sha256_text(actual_diff_text),
+                "candidate_commit": candidate_commit,
+                "findings": sr_wire["findings"],
+                "clean": sr_wire["clean"],
+                "summary": sr_wire["summary"],
+                "self_review_only": True,
+                "substitutes_for_review": False,
+                "substitutes_for_qa": False,
+                "delivery_authorized": False,
+                "publication": None,
+            }
+            sr_record = record_self_review_findings(
+                store,
+                run_id=run_id,
+                operation_key=f"{operation_key}:self-review:{attempt}",
+                prepared_task=prepared_task,
+                findings=findings_doc,
+                attempt_id=sr_attempt_id,
+                requested_route=reviewer_route["requested_route"],
+                observed_route=sr_res["observed_route"],
+                method_version=reviewer_route["method_version"],
+                prompt_version=reviewer_route["prompt_version"],
+                qualified_skills=reviewer_route["qualified_skills"],
+                input_digest=sr_envelope["request_digest"],
+                predecessor_digests=[prep_digest, proposal_artifact["digest"]],
+                sanitizer=_sanitizer_meta(sanitizer),
+                calls=sr_res["calls"],
+                usage_cost=sr_res["usage_cost"],
+            )
+            self_review_artifact = sr_record["artifact"]
+
+            repair_needed = (not self_review_artifact["clean"]) or any(
+                item["blocking"] for item in self_review_artifact["findings"]
+            )
+            if not repair_needed:
+                break
+
+            if attempt < max_repairs:
+                prior_repair_findings = self_review_artifact
+                failing_check = next((c for c in candidate_checks if c["status"] == "failed"), None)
+                if failing_check is not None:
+                    targeted_diagnostic = {
+                        "diagnostic_id": f"check-fail:{attempt}:{failing_check['check_id']}",
+                        "check_id": failing_check["check_id"],
+                        "summary": f"Independent check {failing_check['check_id']} failed with exit_code={failing_check['exit_code']}.",
+                    }
+                else:
+                    first_blocking = next(
+                        (f for f in self_review_artifact["findings"] if f["blocking"]),
+                        self_review_artifact["findings"][0] if self_review_artifact["findings"] else None,
+                    )
+                    targeted_diagnostic = (
+                        {
+                            "diagnostic_id": f"sr:{attempt}:{first_blocking['finding_id']}",
+                            "summary": first_blocking["message"],
+                            "path": first_blocking["path"],
+                            "line": first_blocking.get("line"),
+                        }
+                        if first_blocking is not None
+                        else None
+                    )
+
+        assert proposal_artifact is not None and self_review_artifact is not None
+        assert final_wt is not None
+
+        # Copy winning worktree to worktree_output if requested and we broke out early.
+        persisted_wt_path: str | None = None
+        if worktree_output is not None:
+            dest = Path(worktree_output).resolve()
+            if final_wt.resolve() != dest:
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                if dest.exists():
+                    _remove_worktree(repo_path, dest)
+                _add_worktree(repo_path, dest, candidate_commit)
+                _remove_worktree(repo_path, final_wt)
+                final_wt = dest
+            persisted_wt_path = str(dest)
+
+        # If SelfReviewer still requires repair after max_repairs, refuse to claim success.
+        if repair_needed:
+            return {
+                "schema": LIVE_RUN_SCHEMA,
+                "run_id": run_id,
+                "operation_key": operation_key,
+                "status": "held",
+                "verified_pass": False,
+                "replayed": False,
+                "new_model_calls": total_calls,
+                "total_model_calls": total_calls,
+                "subject": {
+                    "repo": repo_label,
+                    "base_commit": resolved_base,
+                    "base_tree": base_tree,
+                    "candidate_commit": candidate_commit,
+                    "candidate_tree": candidate_tree,
+                    "diff_sha256": diff_sha256,
+                },
+                "config_digest": config_digest,
+                "task_digest": task_digest,
+                "max_repairs": max_repairs,
+                "attempts": attempts_run,
+                "repairs_performed": repairs_performed,
+                "prepared_task_digest": prep_digest,
+                "plan_digest": plan_digest,
+                "proposal_digest": proposal_artifact["digest"],
+                "self_review_digest": self_review_artifact["digest"],
+                "stage_routes": resolved_routes,
+                "stage_receipts": inspect_staged_workflow(store, run_id=run_id)["stages"],
+                "observed_checks": base_checks + candidate_checks,
+                "base_checks": base_checks,
+                "candidate_checks": candidate_checks,
+                "sanitization": sanitizer.report(),
+                "rehydration": {
+                    "rehydrated_placeholders": total_rehydrated,
+                    "unmapped_placeholders": 0,
+                },
+                "integrity_receipt": None,
+                "handoff": None,
+                "worktree_output": persisted_wt_path,
+                "reason": "repair_exhausted",
+                "invariants": {
+                    "chat_history_included": False,
+                    "claims_are_evidence": False,
+                    "self_review_only": True,
+                    "substitutes_for_review": False,
+                    "substitutes_for_qa": False,
+                    "independently_reviewed": False,
+                    "independently_qa_verified": False,
+                    "publication_authorized": False,
+                    "delivery_authorized": False,
+                    "publication": None,
+                    "fallback_used": False,
+                },
+            }
+
+        # --- Stage 4: Deterministic Reconciliation via #138 ---
+        git_inv = compute_git_diff_tree_inventory(final_wt, resolved_base, candidate_commit)
+        candidate_spec = {
+            "repository_id": repo_label,
+            "base_commit": resolved_base,
+            "commit": candidate_commit,
+            "tree": git_inv["candidate_tree"],
+            "diff_sha256": git_inv["diff_sha256"],
+        }
+        observed_operations = [
+            {
+                "operation_id": "staged-commit",
+                "kind": "git_commit",
+                "status": "observed",
+                "observed_by": _TRUSTED_OBSERVER,
+                "commit": candidate_commit,
+                "tree": git_inv["candidate_tree"],
+                "paths": list(git_inv["touched_paths"]),
+            }
+        ]
+        claims = {
+            "claimed_changed_paths": list(proposal_artifact["changed_paths"]),
+            "claimed_completed_outcomes": list(coder_wire["claimed_outcomes"]),
+            "claimed_checks_passed": list(coder_wire["claimed_checks"]),
+            "claimed_methods_executed": [],
+            "claimed_done": not bool(coder_wire["unresolved_work"]),
+            "summary_prose": coder_wire["summary"],
+        }
+        all_checks = base_checks + candidate_checks
+        integrity_receipt = reconcile_delivery_integrity(
+            store,
+            contract=contract,
+            candidate=candidate_spec,
+            observed_operations=observed_operations,
+            observed_checks=all_checks,
+            claims=claims,
+            operation_key=f"{operation_key}:reconcile",
+            repository=final_wt,
+        )
+
+        handoff: dict[str, Any] | None = None
+        if integrity_receipt["status"] == "verified_pass":
+            handoff = build_candidate_handoff(
+                store,
+                integrity_receipt=integrity_receipt,
+                task_revision=f"rev-{prepared_task['story_revision']}",
+                plan_revision=f"plan-{plan_digest[:12]}",
+            )
+
+        result: dict[str, Any] = {
+            "schema": LIVE_RUN_SCHEMA,
+            "run_id": run_id,
+            "operation_key": operation_key,
+            "status": integrity_receipt["status"],
+            "verified_pass": integrity_receipt["status"] == "verified_pass",
+            "replayed": False,
+            "new_model_calls": total_calls,
+            "total_model_calls": total_calls,
+            "subject": {
+                "repo": repo_label,
+                "base_commit": resolved_base,
+                "base_tree": base_tree,
+                "candidate_commit": candidate_commit,
+                "candidate_tree": git_inv["candidate_tree"],
+                "diff_sha256": git_inv["diff_sha256"],
+            },
+            "config_digest": config_digest,
+            "task_digest": task_digest,
+            "max_repairs": max_repairs,
+            "attempts": attempts_run,
+            "repairs_performed": repairs_performed,
+            "prepared_task_digest": prep_digest,
+            "plan_digest": plan_digest,
+            "proposal_digest": proposal_artifact["digest"],
+            "self_review_digest": self_review_artifact["digest"],
+            "stage_routes": resolved_routes,
+            "stage_receipts": inspect_staged_workflow(store, run_id=run_id)["stages"],
+            "observed_checks": all_checks,
+            "base_checks": base_checks,
+            "candidate_checks": candidate_checks,
+            "sanitization": sanitizer.report(),
+            "rehydration": {
+                "rehydrated_placeholders": total_rehydrated,
+                "unmapped_placeholders": 0,
+            },
+            "integrity_receipt": integrity_receipt,
+            "handoff": handoff,
+            "worktree_output": persisted_wt_path,
+            "invariants": {
+                "chat_history_included": False,
+                "claims_are_evidence": False,
+                "self_review_only": True,
+                "substitutes_for_review": False,
+                "substitutes_for_qa": False,
+                "independently_reviewed": False,
+                "independently_qa_verified": False,
+                "publication_authorized": False,
+                "delivery_authorized": False,
+                "publication": None,
+                "fallback_used": False,
+            },
+        }
+        screen_sensitive(result)
+
+        # RS-088B48: Remove temporary worktrees BEFORE committing the durable
+        # replay index so a cleanup failure can never leave a verified_pass
+        # replay record behind after raising an exception.
+        if final_wt is not None and (worktree_output is None or final_wt.resolve() != Path(worktree_output).resolve()):
+            _remove_worktree(repo_path, final_wt)
+            final_wt = None
+        if final_wt_parent is not None:
+            final_wt_parent.cleanup()
+            final_wt_parent = None
+
+        if handoff is not None:
+            blob_sha = store.put_blob(canonical_bytes(result), media_type="application/json")["sha256"]
+            index_doc = {
+                "run_id": run_id,
+                "repo": repo_label,
+                "base_commit": resolved_base,
+                "config_digest": config_digest,
+                "task_digest": task_digest,
+                "max_repairs": max_repairs,
+                "handoff_digest": handoff["digest"],
+                "run_blob_sha256": blob_sha,
+            }
+            with store.transaction() as db:
+                db.execute(
+                    "INSERT INTO settings VALUES (?,?) ON CONFLICT(name) DO UPDATE SET document=excluded.document",
+                    (_live_run_key(run_id), canonical_bytes(index_doc).decode("utf-8")),
+                )
+
+        completed_normally = True
+        return result
+    finally:
+        # Clean up ephemeral temp worktree (preserve explicit worktree_output).
+        cleanup_error: CodeSenseiError | None = None
+        if final_wt is not None and (worktree_output is None or final_wt.resolve() != Path(worktree_output).resolve()):
+            try:
+                _remove_worktree(repo_path, final_wt)
+            except CodeSenseiError as exc:
+                cleanup_error = exc
+        if final_wt_parent is not None:
+            final_wt_parent.cleanup()
+        if cleanup_error is not None and completed_normally:
+            raise cleanup_error

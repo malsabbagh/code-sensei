@@ -194,7 +194,7 @@ def parser():
     p = command("staged-workflow")
     p.add_argument(
         "action",
-        choices=("prepare-task", "resolve-route", "project", "record-plan", "record-proposal", "record-self-review", "invalidate", "status"),
+        choices=("prepare-task", "resolve-route", "project", "record-plan", "record-proposal", "record-self-review", "invalidate", "status", "run", "replay"),
     )
     p.add_argument("--request")
     p.add_argument("--config")
@@ -205,6 +205,13 @@ def parser():
     p.add_argument("--run-id")
     p.add_argument("--revised-stage")
     p.add_argument("--reason")
+    p.add_argument("--repository")
+    p.add_argument("--base-commit")
+    p.add_argument("--task")
+    p.add_argument("--max-repairs", type=int, default=1)
+    p.add_argument("--worktree-output")
+    p.add_argument("--sanitization-mode", default="sanitize-and-continue", choices=("sanitize-and-continue", "reject"))
+    p.add_argument("--timeout-seconds", type=int, default=300)
     p = command("candidate-receipt")
     p.add_argument("--repository", required=True)
     p.add_argument("--candidate", required=True)
@@ -365,8 +372,12 @@ def main(argv=None):
                 if not args.config or not args.stage:
                     raise CodeSenseiError("invalid_cli", "staged-workflow resolve-route requires --config and --stage.", exit_code=2)
                 avail = load_json(args.available_routes) if args.available_routes else None
-                if isinstance(avail, dict) and "routes" in avail:
+                if isinstance(avail, dict):
+                    if "routes" not in avail or type(avail["routes"]) is not list:
+                        raise CodeSenseiError("invalid_cli", "--available-routes JSON object must contain a 'routes' list.", exit_code=2)
                     avail = avail["routes"]
+                elif avail is not None and type(avail) is not list:
+                    raise CodeSenseiError("invalid_cli", "--available-routes must be a JSON list or an object with a 'routes' list.", exit_code=2)
                 result = _resolve_stage_route(
                     load_json(args.config),
                     args.stage,
@@ -687,6 +698,37 @@ def main(argv=None):
                     if not args.run_id:
                         raise CodeSenseiError("invalid_cli", "staged-workflow status requires --run-id.", exit_code=2)
                     result = service.staged_workflow_status(run_id=args.run_id)
+                elif args.action == "run":
+                    if not all((args.repository, args.base_commit, args.config, args.task, args.run_id, args.key)):
+                        raise CodeSenseiError(
+                            "invalid_cli",
+                            "staged-workflow run requires --repository, --base-commit, --config, --task, --run-id, and --key.",
+                            exit_code=2,
+                        )
+                    avail = load_json(args.available_routes) if args.available_routes else None
+                    if isinstance(avail, dict):
+                        if "routes" not in avail or type(avail["routes"]) is not list:
+                            raise CodeSenseiError("invalid_cli", "--available-routes JSON object must contain a 'routes' list.", exit_code=2)
+                        avail = avail["routes"]
+                    elif avail is not None and type(avail) is not list:
+                        raise CodeSenseiError("invalid_cli", "--available-routes must be a JSON list or an object with a 'routes' list.", exit_code=2)
+                    result = service.run_staged_workflow(
+                        repository=args.repository,
+                        base_commit=args.base_commit,
+                        config=load_json(args.config),
+                        task=load_json(args.task),
+                        run_id=args.run_id,
+                        operation_key=args.key,
+                        max_repairs=args.max_repairs,
+                        worktree_output=args.worktree_output,
+                        available_routes=avail,
+                        sanitization_mode=args.sanitization_mode,
+                        timeout_seconds=args.timeout_seconds,
+                    )
+                elif args.action == "replay":
+                    if not args.run_id:
+                        raise CodeSenseiError("invalid_cli", "staged-workflow replay requires --run-id.", exit_code=2)
+                    result = service.replay_staged_workflow(run_id=args.run_id)
                 else:
                     raise CodeSenseiError("invalid_cli", f"Unsupported staged-workflow action: {args.action!r}.", exit_code=2)
             elif cmd == "candidate-receipt":
@@ -775,6 +817,8 @@ def main(argv=None):
             for requirement in result.get("blocker_details", []):
                 print(requirement["code"] + ": " + requirement.get("requirement", requirement.get("limitation", "")))
         else: print(f"{cmd}: {result.get('state', 'completed')}" + (f" ({result['run_id']})" if "run_id" in result else ""))
+        if cmd == "staged-workflow" and args.action == "run" and not result.get("verified_pass"):
+            return 3
         if cmd in {"run", "provider-operation", "supervised-pilot-run", "start", "advance", "retry", "resume", "cancel", "reconcile",
                    "verify", "publish", "handoff-rehearse", "candidate-receipt", "handoff-run"}:
             if result.get("state") == "cancel_pending": return 6

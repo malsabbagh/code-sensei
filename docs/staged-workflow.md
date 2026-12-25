@@ -131,18 +131,134 @@ code-sensei --state-dir "$STATE" staged-workflow record-proposal --request prop-
 code-sensei --state-dir "$STATE" staged-workflow record-self-review --request sr-rec.json --key op-sr --json
 code-sensei --state-dir "$STATE" staged-workflow invalidate --run-id "$RUN_ID" --revised-stage ImplementationPlanner --reason "Adjusted step scope" --json
 code-sensei --state-dir "$STATE" staged-workflow status --run-id "$RUN_ID" --json
+code-sensei --state-dir "$STATE" staged-workflow run --repository "$REPO" --base-commit "$BASE" --config stage-config.json --task task.json --run-id "$RUN_ID" --key op-live-1 --max-repairs 1 --json
+code-sensei --state-dir "$STATE" staged-workflow replay --run-id "$RUN_ID" --json
 ```
+
+## Live Staged Runner (`code_sensei.staged_runner`)
+
+`src/code_sensei/staged_runner.py` extends `staged_workflow.py` (#137),
+`sanitization.py` (#140), and `delivery_integrity.py` (#138) to execute
+separately configured live stages inside isolated detached Git worktrees:
+
+- **Idempotent replay:** Before invoking Git, creating worktrees, or calling
+  any provider, `run_staged_workflow` checks for a frozen `CandidateHandoff/v1`
+  matching `(repo, base_commit, config_digest, task_digest, max_repairs)`. Exact
+  matches replay immediately with `replayed: true` and `new_model_calls: 0`;
+  mutated subjects fail closed with `stage_subject_mismatch`, and mutated
+  config/task/`max_repairs` fail closed with `stage_replay_conflict`.
+- **Single task-scoped sanitizer:** Creates one
+  `SanitizationSession(task_scope=f"staged-run:{run_id}")` applied across every
+  outbound call (Planner, Coder, SelfReviewer, and repair passes) with
+  `chat_history_included: false`.
+- **Built-in live dispatchers:**
+  - `claude-code`: invokes `claude --print --input-format text --output-format stream-json --verbose --json-schema <strict-schema> --model <model> --permission-mode dontAsk --tools "" --max-turns 3 --no-session-persistence --no-chrome --strict-mcp-config --mcp-config '{"mcpServers":{}}'` via bounded `code_sensei.process.run_bounded` (`minimal_environment(runtime_parent=True)`). Accepts `tools: ["StructuredOutput"]` in `system/init` (rejects any other tool), parses exact decimal cost strings without Python floats, and fails closed on non-zero exit, timeout, error result, missing `structured_output`, or schema violation.
+  - `codex`: invokes `codex exec --json --sandbox read-only --skip-git-repo-check --model <model> --output-schema <schema_file> --output-last-message <out_file> -` via bounded `code_sensei.process.run_bounded` (`minimal_environment(runtime_parent=True)`). Parses `thread.started` and `turn.completed`, keeps `observed_route: "unknown"` (Codex JSONL does not report model name), and validates strict JSON from `<out_file>`.
+  - Unsupported or unavailable routes fail closed with `stage_route_unavailable`
+    (zero hidden fallback to `default_route`).
+- **Placeholder rehydration on write-back:** Before writing Coder `changes` into
+  the isolated candidate Git worktree, `SanitizationSession.rehydrate_text`
+  restores task-local placeholders from the strictly in-memory mapping so
+  placeholders (such as `<<CS_EMAIL_1>>`) are not committed verbatim. Any
+  unmapped or ambiguous `<<CS_...>>` placeholder fails closed with
+  `stage_sanitization_rehydration_failed`.
+- **Isolated worktree & `#138` reconciliation:** Coder writes only allowlisted
+  non-empty relative paths inside a detached worktree at `base_commit`
+  (rejecting empty candidate diffs, absolute paths, traversal, `.git`, and
+  symlinks). Worktree cleanup failures surface `git_worktree_cleanup_failed`
+  rather than silently deleting directories. Independent checks execute with
+  `PYTHONDONTWRITEBYTECODE=1` and `observed_by="code-sensei-runner"`.
+  `reconcile_delivery_integrity` verifies the actual committed tree and
+  independent checks before `build_candidate_handoff` freezes
+  `CandidateHandoff/v1` (`qa_passed: false`, `native_review_approved: false`,
+  `delivery_authorized: false`, `publication: null`).
+
+### Redacted Installed-Wheel Live Acceptance Evidence (macOS)
+
+Executed against the audited `code_sensei-0.1.0a1-py3-none-any.whl` installed
+into a disposable venv on a benign scoped Python fixture repo (synthetic email
+comment redacted before egress; no raw prompts, transcripts, session IDs, thread
+IDs, credentials, or local paths retained):
+
+#### 1. Full Live 3-Stage CLI Run + Replay (`code-sensei staged-workflow run` / `replay`)
+
+| Stage | Requested Route | Observed Route | Calls | Usage / Cost | Status |
+| --- | --- | --- | --- | --- | --- |
+| `ImplementationPlanner` | `claude-code/sonnet` | `claude-code/claude-sonnet-5` (`tools: ["StructuredOutput"]`) | 1 | `input=1`, `output=377`, `cache_create=3982`, `cache_read=9325`, `total_cost_usd="0.024963000000000003"` | `valid` |
+| `Coder` | `codex/gpt-5.6-luna` | `"unknown"` (Codex JSONL omits model) | 1 | `input=25390`, `cached=23040`, `output=481`, `reasoning=318`, `total_cost_usd="unknown"` | `valid` |
+| `SelfReviewer` | `claude-code/haiku` | `claude-code/claude-haiku-4-5-20251001` (`tools: ["StructuredOutput"]`) | 1 | `input=9`, `output=974`, `cache_create=3395`, `cache_read=6741`, `total_cost_usd="0.01128685"` | `valid` |
+
+- Sanitization: `status: "sanitized"`, `redaction_count: 1`, `categories_detected: ["EMAIL"]`.
+- Independent check: `unit-calc` (`passed`, `exit_code: 0`, `observed_by: "code-sensei-runner"`).
+- Reconciliation & handoff: `verified_pass`, frozen `CandidateHandoff/v1` digest
+  `e8a44c032ccb285d5701663113d365d96edf3b1d6abece3caa869722f8c2dfde`
+  (`qa_passed: false`, `native_review_approved: false`, `delivery_authorized: false`, `publication: null`).
+- Replay: `replayed: true`, `new_model_calls: 0`, matching handoff digest.
+
+#### 2. Live Bounded Repair-Loop Acceptance (`SelfReviewer` -> `Coder` Repair)
+
+In a separate run against the same fixture, `Coder` attempt 0 was intentionally
+seeded with a missing `low > high` `ValueError` guard (labeled honestly as
+`seeded-fixture/attempt-0-defect-seed`). All other calls (`ImplementationPlanner`,
+both `SelfReviewer` passes, and `Coder` repair attempt 1) executed live:
+
+| Stage / Attempt | Requested Route | Observed Route | Calls | Usage / Cost | Status |
+| --- | --- | --- | --- | --- | --- |
+| `ImplementationPlanner` (0) | `claude-code/sonnet` | `claude-code/claude-sonnet-5` | 1 | `input=5`, `output=1209`, `cache_create=4792`, `cache_read=36330`, `total_cost_usd="0.048572000000000004"` | `valid` |
+| `Coder` (0, seeded defect) | `codex/gpt-5.6-luna` | `seeded-fixture/attempt-0-defect-seed` | 1 | `"unknown"` | `valid` |
+| `SelfReviewer` (0) | `claude-code/haiku` | `claude-code/claude-haiku-4-5-20251001` | 1 | `input=9`, `output=1405`, `cache_create=3373`, `cache_read=6741`, `total_cost_usd="0.01339235"` | `invalidated` |
+| `Coder` (1, live repair) | `codex/gpt-5.6-luna` | `"unknown"` | 1 | `input=25656`, `output=437`, `reasoning=273`, `total_cost_usd="unknown"` | `valid` |
+| `SelfReviewer` (1) | `claude-code/haiku` | `claude-code/claude-haiku-4-5-20251001` | 1 | `input=9`, `output=1399`, `cache_create=3405`, `cache_read=6741`, `total_cost_usd="0.01343435"` | `valid` |
+
+- Live `SelfReviewer` attempt 0 detected the seeded defect as blocking and
+  triggered repair; its receipt was automatically invalidated once `Coder`
+  attempt 1 was recorded.
+- Reconciliation & handoff: `verified_pass`, frozen `CandidateHandoff/v1` digest
+  `7ce589657c7f0d80b5cb4134e62351b2bea4495c564f55741bb9bc32e1bebe16`; replay
+  returned `replayed: true`, `new_model_calls: 0`.
+
+#### 3. Early Live Refusals Observed & Resolved
+
+- Attempt 1 failed closed with `stage_scope_violation` when `ImplementationPlanner`
+  placed prose in `scope_summary`; tightened system instructions to require bare
+  relative POSIX paths.
+- Attempt 2 passed all 3 live stages and independent unit tests (`exit_code: 0`)
+  but `#138` rejected with `unsubstantiated_completion_claim` when `Coder` placed
+  prose (`"unit-calc not run"`) in `claimed_checks`/`claimed_outcomes`; tightened
+  Coder instructions so `claimed_checks` stays `[]` and claims contain bare IDs only.
+
+### Known Gaps & Boundaries
+
+- **Early macOS run observation vs current code:** The initial macOS runs
+  recorded above predated in-memory placeholder rehydration on write-back
+  (`SanitizationSession.rehydrate_text`), so that historical fixture diff
+  retained `<<CS_EMAIL_1>>`. Post-review live smoke on macOS using
+  `code_sensei.process.run_bounded` (`_provider_environment()` adding only
+  `USER`/`LOGNAME`/`TMPDIR` on top of `minimal_environment(runtime_parent=True)`
+  for Keychain auth) verified `verified_pass`, frozen handoff digest
+  `3305a05c67b12331c9e6fcd633cf5095fcf0d004845f298b6e49f413cefbb923`,
+  `replay` with `new_model_calls: 0`, original email restored in the committed
+  candidate file, and zero `<<CS_EMAIL_1>>` placeholder remaining.
+  (`ImplementationPlanner`: `claude-sonnet-5`, `total_cost_usd="0.04799325"`;
+  `Coder`: `codex/gpt-5.6-luna`, observed `"unknown"`, `input=24404`,
+  `output=439`, `reasoning=269`, `total_cost_usd="unknown"`;
+  `SelfReviewer`: `claude-haiku-4-5-20251001`,
+  `total_cost_usd="0.017717499999999997"`.)
+- **No independent authority:** Independent `ReviewSensei` and `QASensei`
+  acceptance gates remain mandatory after `SelfReviewer` and `CandidateHandoff/v1`.
+- **Single-host macOS observation only:** Installed-wheel live runs above were
+  executed on macOS only and do not constitute Linux/Windows or CI-pinned vendor
+  qualification.
 
 ## Remaining Story Coverage Under Epic #13
 
 This implementation delivers the versioned staged workflow contracts, strict
 allowlisted envelope projections, per-stage routing resolution without hidden
-fallback, pluggable outbound sanitizer hook, durable keyed stage receipts, and
-selective downstream invalidation. It does **not** complete:
+fallback, task-scoped `SanitizationSession` integration with in-memory
+rehydration, bounded-process live stage runner with bounded repair, `#138`
+reconciliation, frozen `CandidateHandoff/v1` replay, and durable keyed stage
+receipts. It does **not** complete:
 
-- Live multi-stage vendor executor qualification (running separate live
-  `ImplementationPlanner`, `Coder`, and `SelfReviewer` provider CLIs end-to-end).
-- Automated integration with Workstream 1's live `SanitizationSession` instance
-  (only the pluggable `sanitizer` callable boundary is wired here).
+- Cross-platform (Linux/Windows) live multi-stage vendor qualification.
 - Independent `ReviewSensei` and `QASensei` acceptance gates, which remain
   mandatory after `SelfReviewer`.

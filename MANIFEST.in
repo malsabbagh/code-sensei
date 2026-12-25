@@ -355,6 +355,7 @@ include src/code_sensei/runtime_qualification.py
 include src/code_sensei/sanitization.py
 include src/code_sensei/sensei_ports.py
 include src/code_sensei/session_sharing.py
+include src/code_sensei/staged_runner.py
 include src/code_sensei/staged_workflow.py
 include src/code_sensei/steps.py
 include src/code_sensei/store.py
@@ -557,6 +558,7 @@ include tests/test_scope.py
 include tests/test_sensei_ports.py
 include tests/test_session_sharing.py
 include tests/test_skills.py
+include tests/test_staged_runner.py
 include tests/test_staged_workflow.py
 include tests/test_steps.py
 include tests/test_store.py
