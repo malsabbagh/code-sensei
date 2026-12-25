@@ -6,6 +6,10 @@
   "properties": {
     "schema": {"const": "sensei.code.staged-workflow-config/1"},
     "default_route": {"$ref": "#/$defs/route"},
+    "named_routes": {
+      "type": "object",
+      "additionalProperties": {"$ref": "#/$defs/route"}
+    },
     "stage_overrides": {
       "type": "object",
       "properties": {

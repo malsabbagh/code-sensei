@@ -1,0 +1,60 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:code-sensei:schema:v2.14:advisory-output-v1",
+  "$comment": "Read-only advisory specialist output artifact; grants no write or verification authority.",
+  "type": "object",
+  "properties": {
+    "schema": {"const": "sensei.code.advisory-output/1.0"},
+    "artifact_id": {"type": "string", "minLength": 1},
+    "subject": {
+      "type": "object",
+      "properties": {
+        "repo": {"type": "string", "minLength": 1},
+        "base": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+        "head": {"type": ["string", "null"], "pattern": "^[0-9a-f]{40}$"}
+      },
+      "required": ["repo", "base", "head"],
+      "additionalProperties": false
+    },
+    "specialist_id": {"type": "string", "pattern": "^[a-z][a-z0-9_-]{1,63}$"},
+    "kind": {"const": "advisory/1"},
+    "status": {"enum": ["completed", "absent_optional"]},
+    "deliver_to": {"enum": ["ImplementationPlanner.advice", "Coder.advice", "SelfReviewer.advice"]},
+    "reads": {
+      "type": "array",
+      "minItems": 1,
+      "items": {"type": "string", "minLength": 1}
+    },
+    "summary": {"type": "string", "minLength": 1},
+    "notes": {"type": "array", "items": {"type": "string"}},
+    "risks": {"type": "array", "items": {"type": "string"}},
+    "constraints": {"type": "array", "items": {"type": "string"}},
+    "questions": {"type": "array", "items": {"type": "string"}},
+    "limitations": {"type": "array", "items": {"type": "string"}},
+    "advisory_only": {"const": true},
+    "workspace_mutated": {"const": false},
+    "scope_expanded": {"const": false},
+    "digest": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+  },
+  "required": [
+    "schema",
+    "artifact_id",
+    "subject",
+    "specialist_id",
+    "kind",
+    "status",
+    "deliver_to",
+    "reads",
+    "summary",
+    "notes",
+    "risks",
+    "constraints",
+    "questions",
+    "limitations",
+    "advisory_only",
+    "workspace_mutated",
+    "scope_expanded",
+    "digest"
+  ],
+  "additionalProperties": false
+}

@@ -194,15 +194,17 @@ def parser():
     p = command("staged-workflow")
     p.add_argument(
         "action",
-        choices=("prepare-task", "resolve-route", "project", "record-plan", "record-proposal", "record-self-review", "invalidate", "status", "run", "replay"),
+        choices=("prepare-task", "resolve-route", "project", "record-plan", "record-proposal", "record-self-review", "invalidate", "status", "explain", "run", "replay"),
     )
     p.add_argument("--request")
     p.add_argument("--config")
+    p.add_argument("--overlay")
     p.add_argument("--stage")
     p.add_argument("--available-routes")
     p.add_argument("--require-capability", dest="required_capabilities", action="append", default=[])
     p.add_argument("--key")
     p.add_argument("--run-id")
+    p.add_argument("--base-run-id")
     p.add_argument("--revised-stage")
     p.add_argument("--reason")
     p.add_argument("--repository")
@@ -366,9 +368,25 @@ def main(argv=None):
             result = capability_matrix()
             print(canonical_bytes(envelope(args.command, data=result)).decode() if json_output else json.dumps(result, indent=2))
             return 0
-        if args.command == "staged-workflow" and args.action in {"resolve-route", "project"}:
+        if args.command == "staged-workflow" and args.action in {"resolve-route", "project", "explain"}:
             from .staged_workflow import project_stage_input as _project_stage_input, resolve_stage_route as _resolve_stage_route
-            if args.action == "resolve-route":
+            if args.action == "explain":
+                if not args.config:
+                    raise CodeSenseiError("invalid_cli", "staged-workflow explain requires --config.", exit_code=2)
+                avail = load_json(args.available_routes) if args.available_routes else None
+                if isinstance(avail, dict):
+                    if "routes" not in avail or type(avail["routes"]) is not list:
+                        raise CodeSenseiError("invalid_cli", "--available-routes JSON object must contain a 'routes' list.", exit_code=2)
+                    avail = avail["routes"]
+                elif avail is not None and type(avail) is not list:
+                    raise CodeSenseiError("invalid_cli", "--available-routes must be a JSON list or an object with a 'routes' list.", exit_code=2)
+                from .persona_workflow import explain_staged_workflow as _explain_staged_workflow
+                result = _explain_staged_workflow(
+                    load_json(args.config),
+                    overlay=args.overlay,
+                    available_routes=avail,
+                )
+            elif args.action == "resolve-route":
                 if not args.config or not args.stage:
                     raise CodeSenseiError("invalid_cli", "staged-workflow resolve-route requires --config and --stage.", exit_code=2)
                 avail = load_json(args.available_routes) if args.available_routes else None
@@ -724,6 +742,8 @@ def main(argv=None):
                         available_routes=avail,
                         sanitization_mode=args.sanitization_mode,
                         timeout_seconds=args.timeout_seconds,
+                        overlay=args.overlay,
+                        base_run_id=args.base_run_id,
                     )
                 elif args.action == "replay":
                     if not args.run_id:

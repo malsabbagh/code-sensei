@@ -1,0 +1,1046 @@
+"""Tests for declarative persona workflow recipes, safe overlays, advisory ports, and stage reuse."""
+from __future__ import annotations
+
+import copy
+import hashlib
+import io
+import json
+import os
+import subprocess
+import tempfile
+import unittest
+import uuid
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+
+from code_sensei.api import RunService
+from code_sensei.cli import main as cli_main
+from code_sensei.errors import CodeSenseiError
+from code_sensei.persona_workflow import (
+    ADVISORY_INPUT_SCHEMA,
+    ADVISORY_KIND,
+    ADVISORY_OUTPUT_SCHEMA,
+    AVAILABLE_PORTS,
+    BUILTIN_STAGE_PROMPTS,
+    DEFAULT_RECIPE_ID,
+    DEFAULT_RECIPE_PACKAGED,
+    EFFECTIVE_WORKFLOW_SCHEMA,
+    MAX_OVERLAY_BYTES,
+    MAX_PROMPT_BYTES,
+    OVERLAY_SCHEMA,
+    explain_staged_workflow,
+    load_persona_overlay,
+    project_advisory_reads,
+    resolve_effective_workflow,
+    validate_persona_overlay,
+)
+from code_sensei.staged_runner import (
+    _STAGE_SYSTEM_INSTRUCTIONS,
+    replay_staged_workflow,
+    run_staged_workflow,
+)
+from code_sensei.staged_workflow import (
+    STAGE_CONFIG_SCHEMA,
+    build_advisory_input,
+    build_coder_input,
+    build_planner_input,
+    build_self_reviewer_input,
+    inspect_staged_workflow,
+    invalidate_dependents,
+    prepare_code_task,
+    record_advisory_output,
+    record_implementation_plan,
+    validate_stage_config,
+)
+from code_sensei.store import Store
+from code_sensei.validation import canonical_bytes
+
+BASE = "a" * 40
+HEAD1 = "b" * 40
+
+
+def _sha(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _git(repo: Path, *args: str) -> str:
+    proc = subprocess.run(
+        ["git", "-c", "user.name=Test", "-c", "user.email=test@local.invalid", "-C", str(repo), *args],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        check=True,
+    )
+    return proc.stdout.strip()
+
+
+def _init_repo(root: Path) -> tuple[Path, str]:
+    repo = root / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-b", "main")
+    (repo / "src").mkdir()
+    (repo / "tests").mkdir()
+    (repo / "src" / "calc.py").write_text(
+        "def add(a: int, b: int) -> int:\n    return a - b\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "test_calc.py").write_text(
+        "import unittest\n"
+        "from src.calc import add\n\n"
+        "class TestCalc(unittest.TestCase):\n"
+        "    def test_add(self):\n"
+        "        self.assertEqual(add(2, 3), 5)\n\n"
+        "if __name__ == '__main__':\n"
+        "    unittest.main()\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "base")
+    return repo, _git(repo, "rev-parse", "HEAD")
+
+
+def _config(*, include_named_routes: bool = True) -> dict:
+    cfg: dict = {
+        "schema": STAGE_CONFIG_SCHEMA,
+        "default_route": {
+            "provider": "claude-code",
+            "model": "sonnet",
+            "route_id": "default-claude",
+            "qualified": True,
+            "health": "healthy",
+            "capabilities": ["plan", "edit", "review", "structured_output"],
+        },
+        "stage_overrides": {
+            "ImplementationPlanner": {
+                "provider": "claude-code",
+                "model": "sonnet",
+                "route_id": "planner-claude",
+                "qualified": True,
+                "health": "healthy",
+                "capabilities": ["plan", "structured_output"],
+            },
+            "Coder": {
+                "provider": "codex",
+                "model": "gpt-5.6-luna",
+                "route_id": "coder-codex",
+                "qualified": True,
+                "health": "healthy",
+                "capabilities": ["edit", "structured_output"],
+            },
+            "SelfReviewer": {
+                "provider": "claude-code",
+                "model": "haiku",
+                "route_id": "reviewer-claude",
+                "qualified": True,
+                "health": "healthy",
+                "capabilities": ["review", "structured_output"],
+            },
+        },
+        "method_version": "1.0",
+        "prompt_versions": {
+            "ImplementationPlanner": "1.0",
+            "Coder": "1.0",
+            "SelfReviewer": "1.0",
+        },
+    }
+    if include_named_routes:
+        cfg["named_routes"] = {
+            "advisory_fast": {
+                "provider": "claude-code",
+                "model": "haiku",
+                "route_id": "named-advisory-haiku",
+                "qualified": True,
+                "health": "healthy",
+                "capabilities": ["structured_output"],
+            },
+            "reviewer_alt": {
+                "provider": "claude-code",
+                "model": "sonnet",
+                "route_id": "named-reviewer-sonnet",
+                "qualified": True,
+                "health": "healthy",
+                "capabilities": ["review", "structured_output"],
+            },
+            "no_structured": {
+                "provider": "claude-code",
+                "model": "haiku",
+                "route_id": "named-no-structured",
+                "qualified": True,
+                "health": "healthy",
+                "capabilities": ["review"],
+            },
+        }
+    return cfg
+
+
+def _task(python_bin: str = "python3") -> dict:
+    return {
+        "story_id": "STORY-146",
+        "story_revision": 1,
+        "goal": "Fix add(a, b) API function so it returns the sum while preserving signature.",
+        "non_goals": ["Do not modify test files"],
+        "acceptance_criteria": ["add(2, 3) returns 5", "Preserve public add(a, b) API signature"],
+        "permitted_write_scope": ["src/calc.py"],
+        "read_scope": ["src/", "tests/"],
+        "permitted_effects": ["modify"],
+        "intended_outcome_ids": ["ac-add-sum"],
+        "checks": [
+            {
+                "check_id": "unit-calc",
+                "command": [python_bin, "-B", "-m", "unittest", "tests/test_calc.py"],
+                "kind": "behavioral",
+                "outcome_ids": ["ac-add-sum"],
+                "mandatory": True,
+            }
+        ],
+    }
+
+
+def _run_cli(*args: str) -> tuple[int, dict]:
+    out = io.StringIO()
+    err = io.StringIO()
+    with redirect_stdout(out), redirect_stderr(err):
+        rc = cli_main(list(args))
+    return rc, json.loads(out.getvalue())
+
+
+class PersonaRecipeAndOverlayTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory(prefix="cs-test-persona-")
+        self.root = Path(self.tmp.name)
+        self.addCleanup(self.tmp.cleanup)
+
+    def test_single_source_of_truth_and_default_explain(self) -> None:
+        # staged_runner shares the exact canonical prompt dictionary.
+        self.assertIs(_STAGE_SYSTEM_INSTRUCTIONS, BUILTIN_STAGE_PROMPTS)
+        self.assertEqual(DEFAULT_RECIPE_PACKAGED["recipe"], DEFAULT_RECIPE_ID)
+
+        # Config without named_routes preserves exact normalized keys (golden digest).
+        minimal_cfg = _config(include_named_routes=False)
+        norm = validate_stage_config(minimal_cfg)
+        self.assertNotIn("named_routes", norm)
+
+        explained = explain_staged_workflow(minimal_cfg)
+        self.assertEqual(explained["schema"], EFFECTIVE_WORKFLOW_SCHEMA)
+        self.assertEqual(explained["recipe"], DEFAULT_RECIPE_ID)
+        self.assertFalse(explained["overlay_applied"])
+        self.assertIsNone(explained["overlay_sha256"])
+        self.assertEqual([s["id"] for s in explained["stages"]], ["ImplementationPlanner", "Coder", "SelfReviewer"])
+        self.assertEqual(explained["invariants"], {
+            "calls_performed": 0,
+            "workspace_mutated": False,
+            "dynamic_code_loaded": False,
+            "fallback_used": False,
+        })
+        for stage in explained["stages"]:
+            self.assertEqual(stage["prompt_sha256"], _sha(BUILTIN_STAGE_PROMPTS[stage["id"]]))
+            self.assertEqual(stage["prompt_source"], f"builtin:{stage['id']}")
+            self.assertNotIn("prompt_text", stage)
+        canonical_bytes(explained)
+
+    def test_safe_overlay_loader_and_security_rejections(self) -> None:
+        ov_dir = self.root / "ov"
+        prompts = ov_dir / "prompts"
+        prompts.mkdir(parents=True)
+        api_prompt = prompts / "api-compat.md"
+        api_prompt.write_text("Check public API compatibility strictly.", encoding="utf-8")
+        sr_prompt = prompts / "sr.md"
+        sr_prompt.write_text("Review diff for subtle regressions.", encoding="utf-8")
+
+        overlay_doc = {
+            "schema": OVERLAY_SCHEMA,
+            "recipe": DEFAULT_RECIPE_ID,
+            "overrides": {
+                "SelfReviewer": {
+                    "prompt": "prompts/sr.md",
+                    "prompt_version": "2.0",
+                    "route": "reviewer_alt",
+                }
+            },
+            "add": [
+                {
+                    "id": "api-compatibility",
+                    "before": "Coder",
+                    "kind": ADVISORY_KIND,
+                    "reads": ["prepared.acceptance", "plan.interface_steps"],
+                    "deliver_to": "Coder.advice",
+                    "prompt": "prompts/api-compat.md",
+                    "prompt_version": "1.1",
+                    "route": "advisory_fast",
+                    "role": "api_compatibility_advisor",
+                }
+            ],
+        }
+        ov_file = ov_dir / "overlay.json"
+        ov_file.write_text(json.dumps(overlay_doc), encoding="utf-8")
+
+        loaded = load_persona_overlay(ov_file)
+        self.assertEqual(loaded["overlay_sha256"], _sha(ov_file.read_text(encoding="utf-8")))
+        self.assertEqual(loaded["overrides"]["SelfReviewer"]["prompt_source"], "prompts/sr.md")
+        self.assertEqual(loaded["add"][0]["prompt_source"], "prompts/api-compat.md")
+        self.assertNotIn(str(self.root), json.dumps(loaded["overrides"]["SelfReviewer"]["prompt_source"]))
+
+        explained = explain_staged_workflow(_config(), overlay=ov_file)
+        self.assertTrue(explained["overlay_applied"])
+        self.assertEqual(explained["overlay_sha256"], loaded["overlay_sha256"])
+        self.assertEqual(
+            [s["id"] for s in explained["stages"]],
+            ["ImplementationPlanner", "api-compatibility", "Coder", "SelfReviewer"],
+        )
+        # Ensure no absolute host path or raw prompt leaked in explain output.
+        serialized = json.dumps(explained)
+        self.assertNotIn(str(self.root), serialized)
+        self.assertNotIn("Check public API compatibility", serialized)
+        self.assertNotIn("Review diff for subtle regressions", serialized)
+
+        coder_spec = next(s for s in explained["stages"] if s["id"] == "Coder")
+        self.assertIn("api-compatibility", coder_spec["depends_on"])
+        adv_spec = next(s for s in explained["stages"] if s["id"] == "api-compatibility")
+        self.assertEqual(adv_spec["depends_on"], ["PreparedTask", "ImplementationPlanner"])
+        self.assertEqual(adv_spec["route"]["source"], "named_route:advisory_fast")
+        self.assertEqual(adv_spec["allowed_effects"], ["read_only"])
+
+        # Reject symlink overlay file.
+        sym_ov = self.root / "sym-overlay.json"
+        sym_ov.symlink_to(ov_file)
+        with self.assertRaises(CodeSenseiError) as ctx:
+            load_persona_overlay(sym_ov)
+        self.assertEqual(ctx.exception.code, "persona_overlay_invalid")
+
+        # Reject symlink prompt file inside overlay_dir.
+        outside = self.root / "outside.md"
+        outside.write_text("escape attempt", encoding="utf-8")
+        sym_prompt = prompts / "sym.md"
+        sym_prompt.symlink_to(outside)
+        bad_sym_ov = copy.deepcopy(overlay_doc)
+        bad_sym_ov["add"][0]["prompt"] = "prompts/sym.md"
+        with self.assertRaises(CodeSenseiError) as ctx:
+            validate_persona_overlay(bad_sym_ov, overlay_dir=ov_dir)
+        self.assertEqual(ctx.exception.code, "persona_overlay_invalid")
+
+        # Reject intermediate directory symlink inside overlay_dir.
+        ext_dir = self.root / "ext_dir"
+        ext_dir.mkdir()
+        (ext_dir / "p.md").write_text("nested escape", encoding="utf-8")
+        (ov_dir / "linked_dir").symlink_to(ext_dir)
+        bad_dir_sym = copy.deepcopy(overlay_doc)
+        bad_dir_sym["add"][0]["prompt"] = "linked_dir/p.md"
+        with self.assertRaises(CodeSenseiError) as ctx:
+            validate_persona_overlay(bad_dir_sym, overlay_dir=ov_dir)
+        self.assertEqual(ctx.exception.code, "persona_overlay_invalid")
+
+        # Reject '..' traversal and absolute prompt paths.
+        for bad_path in ("../outside.md", str(outside), "/etc/passwd", "prompts/../api-compat.md"):
+            with self.subTest(bad_path=bad_path):
+                bad = copy.deepcopy(overlay_doc)
+                bad["add"][0]["prompt"] = bad_path
+                with self.assertRaises(CodeSenseiError) as ctx:
+                    validate_persona_overlay(bad, overlay_dir=ov_dir)
+                self.assertEqual(ctx.exception.code, "persona_overlay_invalid")
+
+        # Reject overlay file > 64 KiB and prompt file > 64 KiB.
+        big_ov = ov_dir / "big.json"
+        big_ov.write_text(json.dumps({"recipe": DEFAULT_RECIPE_ID}) + (" " * MAX_OVERLAY_BYTES), encoding="utf-8")
+        with self.assertRaises(CodeSenseiError) as ctx:
+            load_persona_overlay(big_ov)
+        self.assertEqual(ctx.exception.code, "persona_overlay_invalid")
+
+        big_prompt = prompts / "big.md"
+        big_prompt.write_text("x" * (MAX_PROMPT_BYTES + 1), encoding="utf-8")
+        bad_big_p = copy.deepcopy(overlay_doc)
+        bad_big_p["add"][0]["prompt"] = "prompts/big.md"
+        with self.assertRaises(CodeSenseiError) as ctx:
+            validate_persona_overlay(bad_big_p, overlay_dir=ov_dir)
+        self.assertEqual(ctx.exception.code, "persona_overlay_invalid")
+
+        # Reject directory as overlay.
+        with self.assertRaises(CodeSenseiError) as ctx:
+            load_persona_overlay(ov_dir)
+        self.assertEqual(ctx.exception.code, "persona_overlay_invalid")
+
+        # Reject non-UTF8 prompt.
+        bad_utf8 = prompts / "bad.md"
+        bad_utf8.write_bytes(b"\xff\xfe\x00")
+        bad_utf8_ov = copy.deepcopy(overlay_doc)
+        bad_utf8_ov["add"][0]["prompt"] = "prompts/bad.md"
+        with self.assertRaises(CodeSenseiError) as ctx:
+            validate_persona_overlay(bad_utf8_ov, overlay_dir=ov_dir)
+        self.assertEqual(ctx.exception.code, "persona_overlay_invalid")
+
+        # Reject credential in prompt.
+        cred_prompt = prompts / "cred.md"
+        cred_prompt.write_text("Use api_key=sk-1234567890abcdefghijklmnop", encoding="utf-8")
+        bad_cred_ov = copy.deepcopy(overlay_doc)
+        bad_cred_ov["add"][0]["prompt"] = "prompts/cred.md"
+        with self.assertRaises(CodeSenseiError) as ctx:
+            validate_persona_overlay(bad_cred_ov, overlay_dir=ov_dir)
+        self.assertEqual(ctx.exception.code, "sensitive_input")
+
+    def test_overlay_validation_negative_codes(self) -> None:
+        # Unsupported recipe.
+        with self.assertRaises(CodeSenseiError) as ctx:
+            validate_persona_overlay({"recipe": "code.other/9"})
+        self.assertEqual(ctx.exception.code, "persona_recipe_unsupported")
+        self.assertEqual(ctx.exception.exit_code, 2)
+
+        # Wrong schema.
+        with self.assertRaises(CodeSenseiError) as ctx:
+            validate_persona_overlay({"schema": "wrong/1", "recipe": DEFAULT_RECIPE_ID})
+        self.assertEqual(ctx.exception.code, "persona_overlay_invalid")
+
+        # Unknown top-level / nested key.
+        with self.assertRaises(CodeSenseiError) as ctx:
+            validate_persona_overlay({"recipe": DEFAULT_RECIPE_ID, "remove": ["SelfReviewer"]})
+        self.assertEqual(ctx.exception.code, "persona_overlay_invalid")
+
+        with self.assertRaises(CodeSenseiError) as ctx:
+            validate_persona_overlay({
+                "recipe": DEFAULT_RECIPE_ID,
+                "overrides": {"Coder": {"unknown_field": True}},
+            })
+        self.assertEqual(ctx.exception.code, "persona_overlay_invalid")
+
+        # Unsupported kind.
+        with self.assertRaises(CodeSenseiError) as ctx:
+            validate_persona_overlay({
+                "recipe": DEFAULT_RECIPE_ID,
+                "add": [{
+                    "id": "writer-bot",
+                    "before": "Coder",
+                    "kind": "mutator/1",
+                    "reads": ["prepared.task"],
+                    "deliver_to": "Coder.advice",
+                }],
+            })
+        self.assertEqual(ctx.exception.code, "persona_kind_unsupported")
+
+        # Reserved & invalid IDs & duplicates.
+        for bad_id in ("Coder", "all", "default", "repair", "overlay", "BadCase", "x"):
+            with self.subTest(bad_id=bad_id):
+                with self.assertRaises(CodeSenseiError) as ctx:
+                    validate_persona_overlay({
+                        "recipe": DEFAULT_RECIPE_ID,
+                        "add": [{
+                            "id": bad_id,
+                            "before": "Coder",
+                            "kind": ADVISORY_KIND,
+                            "reads": ["prepared.task"],
+                            "deliver_to": "Coder.advice",
+                        }],
+                    })
+                self.assertEqual(ctx.exception.code, "persona_overlay_invalid")
+
+        with self.assertRaises(CodeSenseiError) as ctx:
+            validate_persona_overlay({
+                "recipe": DEFAULT_RECIPE_ID,
+                "add": [
+                    {"id": "dup-spec", "before": "Coder", "kind": ADVISORY_KIND, "reads": ["prepared.task"], "deliver_to": "Coder.advice"},
+                    {"id": "dup-spec", "before": "SelfReviewer", "kind": ADVISORY_KIND, "reads": ["prepared.task"], "deliver_to": "SelfReviewer.advice"},
+                ],
+            })
+        self.assertEqual(ctx.exception.code, "persona_overlay_invalid")
+
+        # Unknown read port.
+        with self.assertRaises(CodeSenseiError) as ctx:
+            validate_persona_overlay({
+                "recipe": DEFAULT_RECIPE_ID,
+                "add": [{
+                    "id": "api-check",
+                    "before": "Coder",
+                    "kind": ADVISORY_KIND,
+                    "reads": ["nonexistent.port"],
+                    "deliver_to": "Coder.advice",
+                }],
+            })
+        self.assertEqual(ctx.exception.code, "persona_port_unknown")
+
+        # Forward port ref (reading coder.diff before Coder).
+        with self.assertRaises(CodeSenseiError) as ctx:
+            validate_persona_overlay({
+                "recipe": DEFAULT_RECIPE_ID,
+                "add": [{
+                    "id": "cyclic-check",
+                    "before": "Coder",
+                    "kind": ADVISORY_KIND,
+                    "reads": ["coder.diff"],
+                    "deliver_to": "Coder.advice",
+                }],
+            })
+        self.assertEqual(ctx.exception.code, "persona_port_order_invalid")
+
+        # Backward deliver_to (before Coder, delivering to ImplementationPlanner.advice).
+        with self.assertRaises(CodeSenseiError) as ctx:
+            validate_persona_overlay({
+                "recipe": DEFAULT_RECIPE_ID,
+                "add": [{
+                    "id": "back-deliver",
+                    "before": "Coder",
+                    "kind": ADVISORY_KIND,
+                    "reads": ["prepared.task"],
+                    "deliver_to": "ImplementationPlanner.advice",
+                }],
+            })
+        self.assertEqual(ctx.exception.code, "persona_port_order_invalid")
+
+        # Unknown named_routes reference.
+        with self.assertRaises(CodeSenseiError) as ctx:
+            resolve_effective_workflow(
+                _config(),
+                overlay={
+                    "recipe": DEFAULT_RECIPE_ID,
+                    "add": [{
+                        "id": "api-check",
+                        "before": "Coder",
+                        "kind": ADVISORY_KIND,
+                        "reads": ["prepared.acceptance"],
+                        "deliver_to": "Coder.advice",
+                        "route": "does_not_exist",
+                    }],
+                },
+            )
+        self.assertEqual(ctx.exception.code, "persona_route_unknown")
+
+        # Advisory route lacking structured_output capability fails closed (zero fallback).
+        with self.assertRaises(CodeSenseiError) as ctx:
+            resolve_effective_workflow(
+                _config(),
+                overlay={
+                    "recipe": DEFAULT_RECIPE_ID,
+                    "add": [{
+                        "id": "api-check",
+                        "before": "Coder",
+                        "kind": ADVISORY_KIND,
+                        "reads": ["prepared.acceptance"],
+                        "deliver_to": "Coder.advice",
+                        "route": "no_structured",
+                    }],
+                },
+            )
+        self.assertEqual(ctx.exception.code, "stage_route_unavailable")
+
+    def test_port_projector_sentinel_isolation_and_interface_filter(self) -> None:
+        store = Store(self.root / "state")
+        self.addCleanup(store.close)
+        run_id = str(uuid.uuid4())
+        prepared = prepare_code_task(
+            store,
+            task_input={
+                "schema": "CodeTaskInput/v1",
+                "run_id": run_id,
+                "repository": "org/repo",
+                "base_commit": BASE,
+                "story_id": "S-1",
+                "goal": "Update add API.",
+                "acceptance_criteria": ["add(2, 3) == 5"],
+                "permitted_write_scope": ["src/calc.py"],
+                "read_scope": ["src/"],
+                "developer_checks": ["unit-calc"],
+                "constraints": ["keep signature"],
+            },
+            operation_key="prep-1",
+        )["artifact"]
+        sentinel = "SENTINEL_RAW_TRANSCRIPT_777"
+        tainted_prep = {**prepared, "raw_transcript": sentinel}
+        tainted_plan = {
+            "steps": [
+                {
+                    "step_id": "s1",
+                    "order": 1,
+                    "description": "Preserve public API signature in calc.py",
+                    "target_paths": ["src/calc.py"],
+                    "verification_checks": ["unit-calc"],
+                },
+                {
+                    "step_id": "s2",
+                    "order": 2,
+                    "description": "Tidy whitespace comment",
+                    "target_paths": ["src/calc.py"],
+                    "verification_checks": [],
+                },
+            ],
+            "scope_summary": ["src/calc.py"],
+            "risks": ["check caller"],
+            "questions": ["any deprecations?"],
+            "chain_of_thought": sentinel,
+        }
+        tainted_prop = {
+            "plan_digest": "1" * 64,
+            "selected_step_ids": ["s1"],
+            "changed_paths": ["src/calc.py"],
+            "patch_refs": [{"ref_id": "write:src/calc.py", "sha256": "2" * 64, "path": "src/calc.py", "secret": sentinel}],
+            "summary": "Updated add",
+            "hidden": sentinel,
+        }
+
+        proj = project_advisory_reads(
+            list(AVAILABLE_PORTS),
+            prepared_task=tainted_prep,
+            source_snippets=[{"path": "src/calc.py", "content": "def add(a, b): return a - b\n"}],
+            implementation_plan=tainted_plan,
+            worker_proposal=tainted_prop,
+            actual_diff="diff --git a/src/calc.py b/src/calc.py\n+return a + b\n",
+            candidate_commit=HEAD1,
+            claimed_outcomes=["ac-1"],
+            claimed_effects=["modify"],
+            claimed_checks=[],
+        )
+        self.assertEqual(set(proj), set(AVAILABLE_PORTS))
+        self.assertNotIn(sentinel, json.dumps(proj))
+        self.assertEqual([s["step_id"] for s in proj["plan.interface_steps"]], ["s1"])
+        self.assertIs(proj["coder.claims"]["claims_are_evidence"], False)
+
+        # Default envelopes MUST NOT contain 'advice' key when advice is None.
+        p_env = build_planner_input(prepared_task=prepared, source_snippets=[], qualified_skills=[])
+        self.assertNotIn("advice", p_env["payload"])
+        plan_art = record_implementation_plan(
+            store,
+            run_id=run_id,
+            operation_key="plan-1",
+            prepared_task=prepared,
+            plan={
+                "subject": {"repo": "org/repo", "base": BASE, "head": None},
+                "prepared_task_digest": prepared["digest"],
+                "base_commit": BASE,
+                "summary": "Plan",
+                "steps": tainted_plan["steps"][:1],
+                "scope_summary": ["src/calc.py"],
+                "risks": [],
+            },
+            attempt_id="p-1",
+            requested_route={"provider": "claude-code", "model": "sonnet"},
+        )["artifact"]
+        c_env = build_coder_input(
+            prepared_task=prepared,
+            implementation_plan=plan_art,
+            selected_step_ids=["s1"],
+            read_context=[],
+            writable_outputs=["src/calc.py"],
+            qualified_skills=[],
+            attempt_id="c-1",
+        )
+        self.assertNotIn("advice", c_env["payload"])
+        sr_env = build_self_reviewer_input(
+            prepared_task=prepared,
+            actual_diff="+x\n",
+            candidate_commit=HEAD1,
+            claimed_outcomes=[],
+            claimed_effects=[],
+            qualified_skills=[],
+        )
+        self.assertNotIn("advice", sr_env["payload"])
+
+        # build_advisory_input + record_advisory_output + invalidate_dependents.
+        adv_env = build_advisory_input(
+            specialist_id="api-compatibility",
+            role="api_advisor",
+            before="Coder",
+            deliver_to="Coder.advice",
+            reads=["prepared.acceptance", "plan.interface_steps"],
+            projected_reads={
+                "prepared.acceptance": proj["prepared.acceptance"],
+                "plan.interface_steps": proj["plan.interface_steps"],
+            },
+            prepared_task=prepared,
+            qualified_skills=[],
+        )
+        self.assertEqual(adv_env["schema"], ADVISORY_INPUT_SCHEMA)
+        self.assertEqual(len(adv_env), 6)
+
+        adv_rec = record_advisory_output(
+            store,
+            run_id=run_id,
+            operation_key="adv-1",
+            specialist_id="api-compatibility",
+            prepared_task=prepared,
+            advisory={
+                "subject": {"repo": "org/repo", "base": BASE, "head": None},
+                "specialist_id": "api-compatibility",
+                "kind": ADVISORY_KIND,
+                "status": "completed",
+                "deliver_to": "Coder.advice",
+                "reads": ["prepared.acceptance", "plan.interface_steps"],
+                "summary": "Signature unchanged.",
+                "notes": ["Keep two int parameters."],
+                "risks": [],
+                "constraints": [],
+                "questions": [],
+                "limitations": [],
+                "advisory_only": True,
+                "workspace_mutated": False,
+                "scope_expanded": False,
+            },
+            attempt_id="adv-att-1",
+            requested_route={"provider": "claude-code", "model": "haiku"},
+            predecessor_digests=[prepared["digest"], plan_art["digest"]],
+            depends_on=["PreparedTask", "ImplementationPlanner"],
+        )
+        self.assertEqual(adv_rec["artifact"]["schema"], ADVISORY_OUTPUT_SCHEMA)
+        status = inspect_staged_workflow(store, run_id=run_id)
+        self.assertIn("api-compatibility", status["stages"])
+        self.assertEqual(status["stages"]["api-compatibility"]["status"], "valid")
+
+        # Coder envelope with advice binds artifact in upstream.
+        c_adv_env = build_coder_input(
+            prepared_task=prepared,
+            implementation_plan=plan_art,
+            selected_step_ids=["s1"],
+            read_context=[],
+            writable_outputs=["src/calc.py"],
+            qualified_skills=[],
+            attempt_id="c-2",
+            advice=[{
+                "specialist_id": "api-compatibility",
+                "status": "completed",
+                "artifact_id": adv_rec["artifact"]["artifact_id"],
+                "artifact_digest": adv_rec["artifact"]["digest"],
+                "summary": "Signature unchanged.",
+                "notes": ["Keep two int parameters."],
+                "risks": [],
+                "constraints": [],
+                "questions": [],
+                "limitations": [],
+            }],
+        )
+        self.assertIn("advice", c_adv_env["payload"])
+        self.assertIn(adv_rec["artifact"]["digest"], [u["artifact_digest"] for u in c_adv_env["upstream"]])
+
+        # Revising ImplementationPlanner invalidates dependent advisory stage.
+        inv = invalidate_dependents(store, run_id=run_id, revised_stage="ImplementationPlanner", reason="Replan")
+        self.assertIn("api-compatibility", inv["invalidated_stages"])
+
+
+class PersonaWorkflowRunnerTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory(prefix="cs-test-persona-run-")
+        self.root = Path(self.tmp.name)
+        self.store = Store(self.root / "state")
+        self.addCleanup(self.store.close)
+        self.addCleanup(self.tmp.cleanup)
+
+    def _write_overlay(self, api_prompt_text: str, sr_prompt_text: str, *, optional_adv: bool = False) -> Path:
+        ov_dir = self.root / "overlay"
+        prompts = ov_dir / "prompts"
+        prompts.mkdir(parents=True, exist_ok=True)
+        (prompts / "api-compat.md").write_text(api_prompt_text, encoding="utf-8")
+        (prompts / "sr.md").write_text(sr_prompt_text, encoding="utf-8")
+        ov_doc = {
+            "schema": OVERLAY_SCHEMA,
+            "recipe": DEFAULT_RECIPE_ID,
+            "overrides": {
+                "SelfReviewer": {
+                    "prompt": "prompts/sr.md",
+                    "prompt_version": "2.0",
+                    "route": "reviewer_alt",
+                }
+            },
+            "add": [
+                {
+                    "id": "api-compatibility",
+                    "before": "Coder",
+                    "kind": ADVISORY_KIND,
+                    "reads": ["prepared.acceptance", "plan.interface_steps"],
+                    "deliver_to": "Coder.advice",
+                    "prompt": "prompts/api-compat.md",
+                    "prompt_version": "1.0",
+                    "route": "advisory_fast",
+                    "optional": optional_adv,
+                }
+            ],
+        }
+        ov_file = ov_dir / "overlay.json"
+        ov_file.write_text(json.dumps(ov_doc), encoding="utf-8")
+        return ov_file
+
+    def _make_executor(self, seen_calls: list[dict], *, fail_adv: bool = False):
+        def executor(*, stage, route, envelope, attempt_id, output_schema):
+            seen_calls.append({"stage": stage, "route": route, "envelope": envelope, "attempt_id": attempt_id})
+            if stage == "ImplementationPlanner":
+                return {
+                    "output": {
+                        "summary": "Fix add function preserving API signature.",
+                        "steps": [{
+                            "step_id": "s1",
+                            "order": 1,
+                            "description": "Preserve public API signature for add(a, b) in src/calc.py",
+                            "target_paths": ["src/calc.py"],
+                            "verification_checks": ["unit-calc"],
+                        }],
+                        "scope_summary": ["src/calc.py"],
+                        "risks": [],
+                    },
+                    "observed_route": {"provider": "claude-code", "model": "claude-sonnet-test"},
+                    "usage_cost": {"provider": "claude-code", "total_cost_usd": "0.001"},
+                    "calls": 1,
+                }
+            if stage == "api-compatibility":
+                if fail_adv:
+                    raise CodeSenseiError("stage_provider_failed", "simulated advisory outage")
+                self.assertEqual(set(envelope["payload"]["projected_reads"]), {"prepared.acceptance", "plan.interface_steps"})
+                self.assertEqual(route["model"], "haiku")
+                return {
+                    "output": {
+                        "summary": "API signature add(a: int, b: int) -> int preserved.",
+                        "notes": ["Keep parameter names and types unchanged."],
+                        "risks": [],
+                        "constraints": ["Do not rename add()."],
+                        "questions": [],
+                        "limitations": [],
+                    },
+                    "observed_route": {"provider": "claude-code", "model": "claude-haiku-test"},
+                    "usage_cost": {"provider": "claude-code", "total_cost_usd": "0.0002"},
+                    "calls": 1,
+                }
+            if stage == "Coder":
+                return {
+                    "output": {
+                        "summary": "Fixed add to return a + b.",
+                        "changes": [{"path": "src/calc.py", "content": "def add(a: int, b: int) -> int:\n    return a + b\n"}],
+                        "claimed_steps": ["s1"],
+                        "claimed_outcomes": ["ac-add-sum"],
+                        "claimed_effects": ["modify"],
+                        "claimed_checks": [],
+                        "unresolved_work": [],
+                    },
+                    "observed_route": "unknown",
+                    "usage_cost": "unknown",
+                    "calls": 1,
+                }
+            if stage == "SelfReviewer":
+                self.assertNotIn("advice", envelope["payload"])
+                return {
+                    "output": {"clean": True, "summary": "No blocking defects.", "findings": []},
+                    "observed_route": {"provider": "claude-code", "model": "claude-sonnet-test"},
+                    "usage_cost": {"provider": "claude-code", "total_cost_usd": "0.0004"},
+                    "calls": 1,
+                }
+            raise AssertionError(f"Unexpected stage {stage!r}")
+
+        return executor
+
+    def test_overlay_delivery_selective_reuse_and_replay(self) -> None:
+        repo, base = _init_repo(self.root)
+        ov_file = self._write_overlay(
+            "Version 1 API compatibility prompt.",
+            "Version 1 SelfReviewer prompt.",
+        )
+
+        # Run 1: default workflow (no overlay) -> no 'advice' key anywhere.
+        default_calls: list[dict] = []
+        default_run_id = str(uuid.uuid4())
+        res_default = run_staged_workflow(
+            self.store,
+            repository=repo,
+            base_commit=base,
+            config=_config(),
+            task=_task(),
+            run_id=default_run_id,
+            operation_key="op-default-1",
+            stage_executor=self._make_executor(default_calls),
+        )
+        self.assertTrue(res_default["verified_pass"])
+        self.assertEqual(res_default["recipe"], DEFAULT_RECIPE_ID)
+        self.assertFalse(res_default["overlay_applied"])
+        self.assertIsNone(res_default["overlay_sha256"])
+        self.assertEqual(res_default["stage_order"], ["ImplementationPlanner", "Coder", "SelfReviewer"])
+        self.assertEqual(res_default["total_model_calls"], 3)
+        for call in default_calls:
+            self.assertNotIn("advice", call["envelope"]["payload"])
+        self.assertEqual(
+            res_default["stage_receipts"]["ImplementationPlanner"]["active_receipt"]["prompt_source"],
+            "builtin:ImplementationPlanner",
+        )
+
+        # Run 2: overlaid workflow with api-compatibility before Coder + SelfReviewer override.
+        ov_calls: list[dict] = []
+        ov_run_id = str(uuid.uuid4())
+        res_ov = run_staged_workflow(
+            self.store,
+            repository=repo,
+            base_commit=base,
+            config=_config(),
+            task=_task(),
+            run_id=ov_run_id,
+            operation_key="op-ov-1",
+            overlay=ov_file,
+            stage_executor=self._make_executor(ov_calls),
+        )
+        self.assertTrue(res_ov["verified_pass"])
+        self.assertTrue(res_ov["overlay_applied"])
+        self.assertEqual(res_ov["stage_order"], ["ImplementationPlanner", "api-compatibility", "Coder", "SelfReviewer"])
+        self.assertEqual([c["stage"] for c in ov_calls], ["ImplementationPlanner", "api-compatibility", "Coder", "SelfReviewer"])
+        self.assertEqual(res_ov["total_model_calls"], 4)
+        self.assertEqual(len(res_ov["advisory_outputs"]), 1)
+        # Advice delivered ONLY to Coder.
+        self.assertNotIn("advice", ov_calls[0]["envelope"]["payload"])
+        self.assertIn("advice", ov_calls[2]["envelope"]["payload"])
+        self.assertEqual(ov_calls[2]["envelope"]["payload"]["advice"][0]["specialist_id"], "api-compatibility")
+        self.assertNotIn("advice", ov_calls[3]["envelope"]["payload"])
+        self.assertEqual(ov_calls[3]["route"]["model"], "sonnet")
+        self.assertEqual(
+            res_ov["stage_receipts"]["SelfReviewer"]["active_receipt"]["prompt_source"],
+            "prompts/sr.md",
+        )
+        self.assertEqual(
+            res_ov["stage_receipts"]["api-compatibility"]["active_receipt"]["prompt_source"],
+            "prompts/api-compat.md",
+        )
+
+        # Run 3: mutate ONLY api-compatibility prompt -> reuse ImplementationPlanner, rerun api-compat/Coder/SelfReviewer.
+        ov_file = self._write_overlay(
+            "Version 2 API compatibility prompt (mutated!).",
+            "Version 1 SelfReviewer prompt.",
+        )
+        rerun_calls: list[dict] = []
+        rerun_id = str(uuid.uuid4())
+        res_rerun = run_staged_workflow(
+            self.store,
+            repository=repo,
+            base_commit=base,
+            config=_config(),
+            task=_task(),
+            run_id=rerun_id,
+            operation_key="op-ov-2",
+            overlay=ov_file,
+            base_run_id=ov_run_id,
+            stage_executor=self._make_executor(rerun_calls),
+        )
+        self.assertTrue(res_rerun["verified_pass"])
+        self.assertEqual(res_rerun["reuse_summary"]["reused_stages"], ["ImplementationPlanner"])
+        self.assertEqual(
+            res_rerun["reuse_summary"]["executed_stages"],
+            ["api-compatibility", "Coder", "SelfReviewer"],
+        )
+        self.assertEqual([c["stage"] for c in rerun_calls], ["api-compatibility", "Coder", "SelfReviewer"])
+        self.assertEqual(res_rerun["new_model_calls"], 3)
+
+        # Run 4: mutate ONLY SelfReviewer prompt -> reuse Planner + api-compat + Coder, rerun SelfReviewer only.
+        ov_file = self._write_overlay(
+            "Version 2 API compatibility prompt (mutated!).",
+            "Version 2 SelfReviewer prompt (mutated!).",
+        )
+        sr_only_calls: list[dict] = []
+        sr_only_id = str(uuid.uuid4())
+        res_sr_only = run_staged_workflow(
+            self.store,
+            repository=repo,
+            base_commit=base,
+            config=_config(),
+            task=_task(),
+            run_id=sr_only_id,
+            operation_key="op-ov-3",
+            overlay=ov_file,
+            base_run_id=rerun_id,
+            stage_executor=self._make_executor(sr_only_calls),
+        )
+        self.assertTrue(res_sr_only["verified_pass"])
+        self.assertEqual(
+            res_sr_only["reuse_summary"]["reused_stages"],
+            ["ImplementationPlanner", "api-compatibility", "Coder"],
+        )
+        self.assertEqual(res_sr_only["reuse_summary"]["executed_stages"], ["SelfReviewer"])
+        self.assertEqual([c["stage"] for c in sr_only_calls], ["SelfReviewer"])
+        self.assertEqual(res_sr_only["new_model_calls"], 1)
+
+        # Replay overlaid run with zero new model calls.
+        rep = replay_staged_workflow(self.store, run_id=sr_only_id)
+        self.assertTrue(rep["replayed"])
+        self.assertEqual(rep["new_model_calls"], 0)
+        self.assertEqual(rep["handoff"]["digest"], res_sr_only["handoff"]["digest"])
+
+        # Mismatched base_run_id subject fails closed.
+        with self.assertRaises(CodeSenseiError) as ctx_subj:
+            run_staged_workflow(
+                self.store,
+                repository=repo,
+                base_commit="f" * 40,
+                config=_config(),
+                task=_task(),
+                run_id=str(uuid.uuid4()),
+                operation_key="op-ov-bad-base",
+                overlay=ov_file,
+                base_run_id=ov_run_id,
+                stage_executor=self._make_executor([]),
+            )
+        self.assertEqual(ctx_subj.exception.code, "stage_subject_mismatch")
+
+    def test_optional_vs_mandatory_advisory_failure(self) -> None:
+        repo, base = _init_repo(self.root)
+        # Mandatory advisory failure fails closed.
+        mand_ov = self._write_overlay("Mandatory prompt.", "SR prompt.", optional_adv=False)
+        with self.assertRaises(CodeSenseiError) as ctx:
+            run_staged_workflow(
+                self.store,
+                repository=repo,
+                base_commit=base,
+                config=_config(),
+                task=_task(),
+                run_id=str(uuid.uuid4()),
+                operation_key="op-mand-fail",
+                overlay=mand_ov,
+                stage_executor=self._make_executor([], fail_adv=True),
+            )
+        self.assertEqual(ctx.exception.code, "stage_provider_failed")
+
+        # Optional advisory failure emits typed absent_optional and completes.
+        opt_ov = self._write_overlay("Optional prompt.", "SR prompt.", optional_adv=True)
+        opt_calls: list[dict] = []
+        res_opt = run_staged_workflow(
+            self.store,
+            repository=repo,
+            base_commit=base,
+            config=_config(),
+            task=_task(),
+            run_id=str(uuid.uuid4()),
+            operation_key="op-opt-absent",
+            overlay=opt_ov,
+            stage_executor=self._make_executor(opt_calls, fail_adv=True),
+        )
+        self.assertTrue(res_opt["verified_pass"])
+        self.assertEqual(res_opt["advisory_outputs"][0]["status"], "absent_optional")
+        coder_call = next(c for c in opt_calls if c["stage"] == "Coder")
+        self.assertEqual(coder_call["envelope"]["payload"]["advice"][0]["status"], "absent_optional")
+
+    def test_cli_explain_and_api_wiring(self) -> None:
+        cfg_file = self.root / "cfg.json"
+        cfg_file.write_text(json.dumps(_config()), encoding="utf-8")
+        ov_file = self._write_overlay("CLI prompt.", "CLI SR prompt.")
+
+        rc, out = _run_cli("staged-workflow", "explain", "--config", str(cfg_file), "--json")
+        self.assertEqual(rc, 0)
+        self.assertEqual(out["data"]["recipe"], DEFAULT_RECIPE_ID)
+        self.assertFalse(out["data"]["overlay_applied"])
+        self.assertEqual(out["data"]["invariants"]["calls_performed"], 0)
+
+        rc_ov, out_ov = _run_cli(
+            "staged-workflow", "explain",
+            "--config", str(cfg_file),
+            "--overlay", str(ov_file),
+            "--json",
+        )
+        self.assertEqual(rc_ov, 0)
+        self.assertTrue(out_ov["data"]["overlay_applied"])
+        self.assertEqual(
+            [s["id"] for s in out_ov["data"]["stages"]],
+            ["ImplementationPlanner", "api-compatibility", "Coder", "SelfReviewer"],
+        )
+        self.assertNotIn(str(self.root), json.dumps(out_ov))
+
+        # Negative CLI control: invalid overlay returns exit 2.
+        bad_ov = self.root / "bad.json"
+        bad_ov.write_text(json.dumps({"recipe": DEFAULT_RECIPE_ID, "bogus": 1}), encoding="utf-8")
+        rc_bad, out_bad = _run_cli(
+            "staged-workflow", "explain",
+            "--config", str(cfg_file),
+            "--overlay", str(bad_ov),
+            "--json",
+        )
+        self.assertEqual(rc_bad, 2)
+        self.assertEqual(out_bad["errors"][0]["code"], "persona_overlay_invalid")
+
+        with RunService(self.root / "svc-state") as svc:
+            svc_exp = svc.explain_staged_workflow(_config(), overlay=ov_file)
+            self.assertEqual(svc_exp["effective_workflow_digest"], out_ov["data"]["effective_workflow_digest"])
+
+
+if __name__ == "__main__":
+    unittest.main()

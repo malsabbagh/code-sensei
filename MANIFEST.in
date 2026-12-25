@@ -201,6 +201,7 @@ include src/code_sensei/muse_runtime.py
 include src/code_sensei/muse_successor.py
 include src/code_sensei/opaque_handoff.py
 include src/code_sensei/paths.py
+include src/code_sensei/persona_workflow.py
 include src/code_sensei/portable_candidate_v2.py
 include src/code_sensei/process.py
 include src/code_sensei/protocol_projections.py
@@ -275,10 +276,13 @@ include src/code_sensei/resources/schemas/v2.13/sensei-review-1.0.schema.json
 include src/code_sensei/resources/schemas/v2.13/sensei-review-request-1.0.schema.json
 include src/code_sensei/resources/schemas/v2.13/sensei-task-1.0.schema.json
 include src/code_sensei/resources/schemas/v2.13/story-routing.schema.json
+include src/code_sensei/resources/schemas/v2.14/advisory-output-v1.schema.json
 include src/code_sensei/resources/schemas/v2.14/candidate-handoff.schema.json
+include src/code_sensei/resources/schemas/v2.14/effective-workflow-v1.schema.json
 include src/code_sensei/resources/schemas/v2.14/implementation-plan-v1.schema.json
 include src/code_sensei/resources/schemas/v2.14/integrity-receipt.schema.json
 include src/code_sensei/resources/schemas/v2.14/local-sanitization.schema.json
+include src/code_sensei/resources/schemas/v2.14/persona-overlay-v1.schema.json
 include src/code_sensei/resources/schemas/v2.14/prepared-task-v1.schema.json
 include src/code_sensei/resources/schemas/v2.14/repair-findings-v1.schema.json
 include src/code_sensei/resources/schemas/v2.14/staged-workflow-config-v1.schema.json
@@ -540,6 +544,7 @@ include tests/test_ordered_cli.py
 include tests/test_ordered_operations.py
 include tests/test_ordered_store.py
 include tests/test_ordered_tasks.py
+include tests/test_persona_workflow.py
 include tests/test_portable_candidate_v2.py
 include tests/test_privacy.py
 include tests/test_provider_wire.py

@@ -262,3 +262,127 @@ receipts. It does **not** complete:
 - Cross-platform (Linux/Windows) live multi-stage vendor qualification.
 - Independent `ReviewSensei` and `QASensei` acceptance gates, which remain
   mandatory after `SelfReviewer`.
+
+## Extensible Persona Workflow Overlays (Epic #146: #147–#150)
+
+`src/code_sensei/persona_workflow.py` packages the built-in default recipe
+`code.implementation/1` (`ImplementationPlanner` -> `Coder` -> `SelfReviewer`)
+as the single source of truth for built-in prompts and port metadata, and adds
+declarative zero-code-loading overlays (`sensei.code.persona-overlay/1`):
+
+- **New v2.14 schemas:** `persona-overlay-v1.schema.json`,
+  `advisory-output-v1.schema.json`, `effective-workflow-v1.schema.json`, plus
+  optional `named_routes` in `staged-workflow-config-v1.schema.json`.
+- **Safe overlay loading:** Rejects symlinks (overlay, leaf, and intermediate
+  directories), `..` traversal, absolute prompt paths, non-regular files, and
+  files over 64 KiB. Public receipts and `explain` output retain only
+  config-relative `prompt_source` strings and SHA-256 digests (no host paths or
+  raw prompt text).
+- **Mandatory stage protection & port ordering:** Built-in stages cannot be
+  removed or reordered. Added specialists must use `kind: "advisory/1"` (read-only),
+  read only declared ports whose producer order strictly precedes `before`
+  (`prepared.*`, `source.snippets`, `plan.*`, `coder.*`), and deliver only to a
+  declared downstream `<Stage>.advice` port. Optional advisory failures emit
+  typed `status: "absent_optional"`; mandatory failures fail closed.
+- **Zero hidden fallback:** Explicit route objects and `named_routes` refs are
+  validated via `resolve_stage_route` (`required_capabilities=("structured_output",)`
+  for advisory specialists). Missing refs fail with `persona_route_unknown`;
+  unavailable/incapable routes fail with `stage_route_unavailable`.
+- **Default golden projection preservation:** When `advice is None`, no
+  `"advice"` key is added to built-in stage input envelopes.
+- **Selective stage reuse (`--base-run-id`):** Completed runs persist a frozen
+  per-stage cache (`staged-live-stage-cache:{run_id}`) keyed by semantic input
+  fingerprints (`stage_id`, recipe, `prompt_sha256`, `prompt_version`, resolved
+  route, `qualified_skills`, and semantic payload digest). Reruns matching
+  `(repository, base_commit)` reuse unaffected upstream stages with `0` new
+  model calls and re-execute only changed/dependent stages.
+
+### CLI Surface
+
+```sh
+code-sensei staged-workflow explain --config stage-config.json [--overlay overlay.json] [--available-routes routes.json] --json
+code-sensei --state-dir "$STATE" staged-workflow run --repository "$REPO" --base-commit "$BASE" --config stage-config.json [--overlay overlay.json] [--base-run-id "$BASE_RUN"] --task task.json --run-id "$RUN_ID" --key op-live-1 --json
+code-sensei --state-dir "$STATE" staged-workflow replay --run-id "$RUN_ID" --json
+```
+
+### Redacted Installed-Wheel Live #150 Qualification Evidence (macOS)
+
+Executed against the freshly built and audited candidate wheel installed into a
+clean disposable venv `site-packages` on a disposable real Git fixture repo
+(no host paths, raw prompts, transcripts, session IDs, thread IDs, or
+credentials retained):
+
+- **Candidate artifacts:**
+  - Wheel (`code_sensei-0.1.0a1-py3-none-any.whl`) SHA-256 (pre-doc rebuild):
+    `65eda27ae3de2c253e75a7167965c741fde8218ea17f52665755b6282188bf5c`
+  - Normalized sdist (`code_sensei-0.1.0a1.tar.gz`) SHA-256 (pre-doc rebuild):
+    `36fc9c0d7d302785324bca0248445356d4680b531875f17b2662d31dc707d892`
+- **1. Offline `explain` (zero calls, zero writes):**
+  - Default stage order: `["ImplementationPlanner", "Coder", "SelfReviewer"]`,
+    `effective_workflow_digest`: `6a742efd22dbbe238a59bf56d991720b212072571ef47b3f5121f300915e6fd8`.
+  - Overlay stage order: `["ImplementationPlanner", "api-compatibility", "Coder", "SelfReviewer"]`,
+    `overlay_sha256`: `ada4a5a4b8b2fc948a1cd3bdba470f632a663a660f540e090de66c3cde390435`,
+    `effective_workflow_digest`: `6b1b611d96ab91a072712430f4ea06eda37e224c969a10b50cdbf5477d32f625`.
+  - Invariants on both: `calls_performed: 0`, `workspace_mutated: false`,
+    `dynamic_code_loaded: false`, `fallback_used: false`.
+- **2. Built-in default `code.implementation/1` live repair run (`verified_pass: true`):**
+  - `attempts: 2`, `repairs_performed: 1`, `total_model_calls: 5` (live
+    `ImplementationPlanner` on `claude-sonnet-5`, `total_cost_usd="0.04706975000000001"`;
+    seeded attempt-0 `Coder` defect; live `SelfReviewer` on
+    `claude-haiku-4-5-20251001` catching defect and invalidated after repair;
+    live `Coder` repair on `codex/gpt-5.6-luna`, observed `"unknown"`,
+    `total_cost_usd="unknown"`; live `SelfReviewer` pass 2 on
+    `claude-haiku-4-5-20251001`, `total_cost_usd="0.017750000000000002"`).
+  - Frozen `CandidateHandoff/v1` digest:
+    `8feb9a17175867e617b138624d19d6f79903fd53aee5387443be73458e4dd076`.
+- **3. Extended live overlay run (4 separate live CLI calls, `verified_pass: true`):**
+
+| Stage | Requested Route | Observed Route | Calls | Usage / Cost | Prompt Source / SHA-256 Prefix |
+| --- | --- | --- | --- | --- | --- |
+| `ImplementationPlanner` | `claude-code/sonnet` | `claude-code/claude-sonnet-5` | 1 | `total_cost_usd="0.0359909"` | `builtin:ImplementationPlanner` (`b701d296...`) |
+| `api-compatibility` | `named_route:advisory_haiku` | `claude-code/claude-haiku-4-5-20251001` | 1 | `total_cost_usd="0.018930250000000003"` | `prompts/api-compat.md` (`04ad512e...`) |
+| `Coder` | `codex/gpt-5.6-luna` | `"unknown"` | 1 | `input=24861`, `output=268`, `reasoning=98`, `total_cost_usd="unknown"` | `builtin:Coder` (`25be3949...`) |
+| `SelfReviewer` | `named_route:reviewer_sonnet` | `claude-code/claude-sonnet-5` | 1 | `total_cost_usd="0.05059785"` | `prompts/self-reviewer-strict.md` (`350691da...`) |
+
+  - Advisory artifact `api-compatibility` (`status: "completed"`,
+    `deliver_to: "Coder.advice"`) digest:
+    `2e04551c43f48267212e3268c80806a0e7a58368d21c43a52e241e4d501e7e69`.
+  - Frozen `CandidateHandoff/v1` digest:
+    `1d68003fdb5a1141dd4ce27442c95f03122b0a7d9fe6b00f7daaec98e09819db`.
+- **4. Prompt-mutated `--base-run-id` selective reuse (`verified_pass: true`):**
+  - Mutated only `prompts/api-compat.md` (`04ad512e...` -> `deb292fd...`),
+    producing `effective_workflow_digest`:
+    `0cdff59bdb11f0826efa56a720ffeeec4fba2dc61d3cbe3fedec390cd8b3ec65`.
+  - `reused_stages: ["ImplementationPlanner"]` (`calls: 0`).
+  - `executed_stages: ["api-compatibility", "Coder", "SelfReviewer"]`
+    (`new_model_calls: 3`; `api-compatibility`: `claude-haiku-4-5-20251001`,
+    `total_cost_usd="0.018833250000000003"`; `Coder`: `codex/gpt-5.6-luna`,
+    observed `"unknown"`, `input=24879`, `output=374`, `reasoning=201`,
+    `total_cost_usd="unknown"`; `SelfReviewer`: `claude-sonnet-5`,
+    `total_cost_usd="0.038157750000000004"`).
+  - Frozen `CandidateHandoff/v1` digest:
+    `77f713867d57deb85141250240d3ceae8fcafe5bd607f404412e4ca2af8b0601`.
+  - Note: An initial rerun attempt failed closed with `stage_artifact_invalid`
+    when `claude-haiku-4-5-20251001` omitted `structured_output`; rerunning with
+    an explicit `StructuredOutput` reminder in the specialist prompt succeeded.
+- **5. Unchanged `replay`:** `replayed: true`, `new_model_calls: 0`, matching
+  handoff digest `77f713867d57deb85141250240d3ceae8fcafe5bd607f404412e4ca2af8b0601`.
+- **6. Negative controls on installed CLI:**
+  - Forward port reference: exit `2`, `persona_port_order_invalid`.
+  - Unknown overlay key: exit `2`, `persona_overlay_invalid`.
+  - Unsupported named route: exit `2`, `persona_route_unknown`.
+  - Unauthorized file in plan: exit `3`, `stage_scope_violation`.
+
+## Remaining Story Coverage Under Epic #13
+
+This implementation delivers the versioned staged workflow contracts, strict
+allowlisted envelope projections, per-stage routing resolution without hidden
+fallback, task-scoped `SanitizationSession` integration with in-memory
+rehydration, bounded-process live stage runner with bounded repair, `#138`
+reconciliation, frozen `CandidateHandoff/v1` replay, declarative persona overlays
+with advisory specialists and selective stage reuse (Epic #146: #147–#150), and
+durable keyed stage receipts. It does **not** complete:
+
+- Cross-platform (Linux/Windows) live multi-stage vendor qualification.
+- Independent `ReviewSensei` and `QASensei` acceptance gates, which remain
+  mandatory after `SelfReviewer`.

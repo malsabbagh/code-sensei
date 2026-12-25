@@ -43,19 +43,28 @@ from .delivery_integrity import (
     reconcile_delivery_integrity,
 )
 from .errors import CodeSenseiError
+from .persona_workflow import (
+    ADVISORY_KIND,
+    ADVISORY_OUTPUT_WIRE_SCHEMA,
+    BUILTIN_STAGE_PROMPTS,
+    DEFAULT_RECIPE_ID,
+    project_advisory_reads,
+    resolve_effective_workflow_runtime,
+)
 from .process import ProcessBoundaryError, minimal_environment, run_bounded
 from .sanitization import SANITIZATION_MODES, SanitizationSession
 from .staged_workflow import (
     STAGES,
+    build_advisory_input,
     build_coder_input,
     build_planner_input,
     build_self_reviewer_input,
     inspect_staged_workflow,
     prepare_code_task,
+    record_advisory_output,
     record_coder_proposal,
     record_implementation_plan,
     record_self_review_findings,
-    resolve_stage_route,
     validate_stage_config,
 )
 from .store import key_check
@@ -65,6 +74,7 @@ from .workspace import git
 LIVE_RUN_SCHEMA = "sensei.code.staged-workflow-run/1.0"
 _LIVE_RUN_SETTING_PREFIX = "staged-workflow-live-run:"
 _LIVE_OP_SETTING_PREFIX = "staged-workflow-live-op:"
+_LIVE_CACHE_SETTING_PREFIX = "staged-live-stage-cache:"
 _ALLOWED_OBSERVED_ROUTE_KEYS = frozenset({
     "provider",
     "model",
@@ -241,37 +251,8 @@ STAGE_OUTPUT_SCHEMAS: dict[str, dict[str, Any]] = {
     "SelfReviewer": SELF_REVIEWER_OUTPUT_SCHEMA,
 }
 
-_STAGE_SYSTEM_INSTRUCTIONS: dict[str, str] = {
-    "ImplementationPlanner": (
-        "You are ImplementationPlanner in Code Sensei's staged workflow. "
-        "Produce a concise, strictly scoped implementation plan inside permitted_write_scope only. "
-        "Every entry in steps[].target_paths and scope_summary MUST be a bare relative POSIX file path "
-        "(for example 'src/calc.py'), NOT prose or sentences. "
-        "Do NOT expand scope beyond permitted_write_scope. Return ONLY valid JSON matching the schema."
-    ),
-    "Coder": (
-        "You are Coder in Code Sensei's staged workflow. "
-        "Implement ONLY the selected_steps using complete UTF-8 file contents in changes "
-        "(use content=null to delete a file). Every changes[].path MUST be a bare relative POSIX file path "
-        "inside permitted_write_scope and writable_outputs. "
-        "If repair_findings or targeted_diagnostic is provided, fix those targeted issues cleanly. "
-        "Do NOT write prose sentences in claimed_steps, claimed_outcomes, claimed_effects, or claimed_checks. "
-        "Leave claimed_checks as [] because you run read-only and the runner executes checks independently; "
-        "leave claimed_outcomes as [] unless exact outcome IDs are explicitly listed; "
-        "use only bare effect names (e.g. 'modify', 'create', 'delete') in claimed_effects. "
-        "Your claims are never treated as verification evidence. "
-        "Return ONLY valid JSON matching the schema."
-    ),
-    "SelfReviewer": (
-        "You are SelfReviewer in Code Sensei's staged workflow. "
-        "Independently inspect actual_diff against goal, acceptance_criteria, non_goals, "
-        "permitted_write_scope, and constraints. Report concrete defects as blocking findings "
-        "(clean=false when any blocking finding exists; every findings[].path MUST be a bare relative "
-        "POSIX file path, not prose). Return clean=true with findings=[] (or only blocking=false findings) "
-        "only when no blocking defects remain. This self-review never substitutes for independent "
-        "ReviewSensei or QASensei. Return ONLY valid JSON matching the schema."
-    ),
-}
+# Single source of truth: packaged built-in prompts live in persona_workflow.py.
+_STAGE_SYSTEM_INSTRUCTIONS: dict[str, str] = BUILTIN_STAGE_PROMPTS
 
 
 def _refuse(code: str, message: str, *, exit_code: int = 3, effect_outcome: str = "not_sent") -> None:
@@ -292,6 +273,87 @@ def _live_run_key(run_id: str) -> str:
 
 def _live_op_key(operation_key: str) -> str:
     return f"{_LIVE_OP_SETTING_PREFIX}{operation_key}"
+
+
+def _live_cache_key(run_id: str) -> str:
+    return f"{_LIVE_CACHE_SETTING_PREFIX}{run_id}"
+
+
+def _stage_input_fingerprint(
+    *,
+    stage_id: str,
+    prompt_sha256: str,
+    prompt_version: str,
+    resolved_route: dict[str, Any],
+    qualified_skills: list[dict[str, str]],
+    envelope: dict[str, Any],
+) -> str:
+    """Compute a cross-run reusable fingerprint over semantic stage inputs.
+
+    Excludes ephemeral per-run identifiers (``run_id``-derived ``PreparedTask``
+    artifact IDs, ``attempt_id``, and ephemeral ``candidate_commit`` SHAs) while
+    binding ``subject`` ``(repo, base)``, ``prompt_sha256``, ``prompt_version``,
+    resolved route, pinned skills, and full semantic payload (including
+    ``actual_diff_sha256`` and ``advice`` when present).
+    """
+    req_route = resolved_route.get("requested_route", {}) if type(resolved_route.get("requested_route")) is dict else {}
+    payload = envelope["payload"]
+    if stage_id == "Coder":
+        semantic_payload = {k: v for k, v in payload.items() if k != "attempt_id"}
+    elif stage_id == "SelfReviewer":
+        semantic_payload = {k: v for k, v in payload.items() if k != "candidate_commit"}
+    else:
+        semantic_payload = payload
+    return digest({
+        "stage_id": stage_id,
+        "recipe": DEFAULT_RECIPE_ID,
+        "subject_repo": envelope["subject"]["repo"],
+        "subject_base": envelope["subject"]["base"],
+        "prompt_sha256": prompt_sha256,
+        "prompt_version": prompt_version,
+        "resolved_route": {
+            "provider": resolved_route["provider"],
+            "model": resolved_route["model"],
+            "route_id": resolved_route["route_id"],
+            "harness": req_route.get("harness"),
+            "profile_id": req_route.get("profile_id"),
+        },
+        "qualified_skills": qualified_skills,
+        "semantic_payload_digest": digest(semantic_payload, exclude_digest=False),
+    }, exclude_digest=False)
+
+
+def _load_stage_cache(store: Any, run_id: str) -> dict[str, dict[str, Any]]:
+    raw = store.setting(_live_cache_key(run_id))
+    if raw is None:
+        return {}
+    if type(raw) is not dict or raw.get("run_id") != run_id or type(raw.get("stages")) is not dict:
+        _refuse("staged_workflow_corrupt", f"Stage cache for base_run_id {run_id!r} is malformed.", exit_code=70)
+    return copy.deepcopy(raw["stages"])
+
+
+def _save_stage_cache(store: Any, run_id: str, cache_stages: dict[str, dict[str, Any]]) -> None:
+    doc = {"run_id": run_id, "recipe": DEFAULT_RECIPE_ID, "stages": cache_stages}
+    with store.transaction() as db:
+        db.execute(
+            "INSERT INTO settings VALUES (?,?) ON CONFLICT(name) DO UPDATE SET document=excluded.document",
+            (_live_cache_key(run_id), canonical_bytes(doc).decode("utf-8")),
+        )
+
+
+def _advice_entry_from_artifact(artifact: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "specialist_id": artifact["specialist_id"],
+        "status": artifact["status"],
+        "artifact_id": artifact["artifact_id"],
+        "artifact_digest": artifact["digest"],
+        "summary": artifact["summary"],
+        "notes": list(artifact["notes"]),
+        "risks": list(artifact["risks"]),
+        "constraints": list(artifact["constraints"]),
+        "questions": list(artifact["questions"]),
+        "limitations": list(artifact["limitations"]),
+    }
 
 
 def _validate_observed_route(value: Any, stage: str) -> dict[str, Any] | str:
@@ -403,11 +465,12 @@ def _path_in_scope(rel_path: str, scope: list[str]) -> bool:
     return False
 
 
-def _validate_output_schema(stage: str, payload: Any) -> dict[str, Any]:
+def _validate_output_schema(stage: str, payload: Any, *, output_schema: dict[str, Any] | None = None) -> dict[str, Any]:
     if type(payload) is not dict:
         _refuse("stage_artifact_invalid", f"{stage} output must be a JSON object.", exit_code=2)
     canonical_bytes(payload)
-    validator = Draft202012Validator(STAGE_OUTPUT_SCHEMAS[stage])
+    schema = output_schema if output_schema is not None else STAGE_OUTPUT_SCHEMAS[stage]
+    validator = Draft202012Validator(schema)
     error = next(validator.iter_errors(payload), None)
     if error is not None:
         loc = ".".join(str(p) for p in error.absolute_path) or "<root>"
@@ -713,8 +776,8 @@ def _read_pinned_source_snippets(
     return snippets
 
 
-def _format_stage_prompt(stage: str, envelope: dict[str, Any]) -> str:
-    instruction = _STAGE_SYSTEM_INSTRUCTIONS[stage]
+def _format_stage_prompt(stage: str, envelope: dict[str, Any], *, system_instruction: str | None = None) -> str:
+    instruction = system_instruction if system_instruction is not None else _STAGE_SYSTEM_INSTRUCTIONS[stage]
     envelope_json = canonical_bytes(envelope).decode("utf-8")
     return (
         f"{instruction}\n\n"
@@ -737,11 +800,14 @@ def _dispatch_claude_code(
     model: str,
     envelope: dict[str, Any],
     timeout_seconds: int,
+    output_schema: dict[str, Any] | None = None,
+    system_instruction: str | None = None,
 ) -> dict[str, Any]:
     claude_bin = shutil.which("claude")
     if not claude_bin:
         _refuse("stage_route_unavailable", f"claude CLI not found on PATH for stage {stage!r} (no hidden fallback).")
-    schema_json = json.dumps(STAGE_OUTPUT_SCHEMAS[stage], separators=(",", ":"), sort_keys=True)
+    wire_schema = output_schema if output_schema is not None else STAGE_OUTPUT_SCHEMAS[stage]
+    schema_json = json.dumps(wire_schema, separators=(",", ":"), sort_keys=True)
     mcp_cfg = json.dumps({"mcpServers": {}}, separators=(",", ":"))
     cmd = [
         claude_bin,
@@ -759,7 +825,7 @@ def _dispatch_claude_code(
         "--strict-mcp-config",
         "--mcp-config", mcp_cfg,
     ]
-    prompt = _format_stage_prompt(stage, envelope)
+    prompt = _format_stage_prompt(stage, envelope, system_instruction=system_instruction)
     stdin_bytes = prompt.encode("utf-8")
     if len(stdin_bytes) > 1024 * 1024:
         _refuse("stage_provider_failed", f"Prompt for stage {stage!r} exceeds bounded stdin limit.", exit_code=3)
@@ -840,7 +906,7 @@ def _dispatch_claude_code(
     if type(structured) is not dict:
         _refuse("stage_artifact_invalid", f"claude-code returned missing or invalid structured_output for stage {stage!r}.", exit_code=2)
     # Re-parse numeric strings if any? Structured output conforms to strict JSON schema without floats.
-    output = _validate_output_schema(stage, structured)
+    output = _validate_output_schema(stage, structured, output_schema=wire_schema)
 
     usage = _sanitize_usage_dict(result_event.get("usage"))
     cost_raw = result_event.get("total_cost_usd")
@@ -875,16 +941,19 @@ def _dispatch_codex(
     model: str,
     envelope: dict[str, Any],
     timeout_seconds: int,
+    output_schema: dict[str, Any] | None = None,
+    system_instruction: str | None = None,
 ) -> dict[str, Any]:
     codex_bin = shutil.which("codex")
     if not codex_bin:
         _refuse("stage_route_unavailable", f"codex CLI not found on PATH for stage {stage!r} (no hidden fallback).")
-    prompt = _format_stage_prompt(stage, envelope)
+    wire_schema = output_schema if output_schema is not None else STAGE_OUTPUT_SCHEMAS[stage]
+    prompt = _format_stage_prompt(stage, envelope, system_instruction=system_instruction)
     with tempfile.TemporaryDirectory(prefix="cs-codex-stage-") as tmp_dir:
         tmp = Path(tmp_dir)
         schema_file = tmp / "output.schema.json"
         out_file = tmp / "last-message.json"
-        schema_file.write_bytes(canonical_bytes(STAGE_OUTPUT_SCHEMAS[stage]))
+        schema_file.write_bytes(canonical_bytes(wire_schema))
         cmd = [
             codex_bin,
             "exec",
@@ -966,7 +1035,7 @@ def _dispatch_codex(
         except CodeSenseiError:
             _refuse("stage_artifact_invalid", f"codex output was not valid strict JSON for stage {stage!r}.", exit_code=2)
 
-    output = _validate_output_schema(stage, structured)
+    output = _validate_output_schema(stage, structured, output_schema=wire_schema)
     usage_cost: dict[str, Any] | str = (
         {"provider": "codex", "usage": usage, "total_cost_usd": "unknown", **({"thread_id": thread_id} if thread_id else {})}
         if (usage or thread_id)
@@ -991,6 +1060,8 @@ def _invoke_stage(
     sanitization_mode: str,
     attempt_id: str,
     timeout_seconds: int,
+    output_schema: dict[str, Any] | None = None,
+    system_instruction: str | None = None,
 ) -> dict[str, Any]:
     # Enforce sanitize-mode=reject fail-closed before ANY outbound dispatch.
     if sanitization_mode == "reject":
@@ -998,6 +1069,7 @@ def _invoke_stage(
         if report["redaction_count"] > 0 or report["whole_field_replacements"] > 0:
             _refuse("sanitization_rejected", f"Outbound payload for stage {stage!r} contained sensitive data under reject mode.", exit_code=3)
 
+    wire_schema = output_schema if output_schema is not None else STAGE_OUTPUT_SCHEMAS[stage]
     if stage_executor is not None:
         # Internal/test seam only (never exposed via CLI). All returned fields
         # are strictly validated and screened before entering receipts or disk.
@@ -1006,7 +1078,7 @@ def _invoke_stage(
             route=copy.deepcopy(resolved_route),
             envelope=copy.deepcopy(envelope),
             attempt_id=attempt_id,
-            output_schema=copy.deepcopy(STAGE_OUTPUT_SCHEMAS[stage]),
+            output_schema=copy.deepcopy(wire_schema),
         )
         if type(raw_result) is not dict:
             _refuse("stage_artifact_invalid", f"stage_executor for {stage!r} must return a dict.", exit_code=2)
@@ -1022,7 +1094,7 @@ def _invoke_stage(
             observed_route = "unknown"
             usage_cost = "unknown"
             calls = 1
-        output = _normalize_and_validate_stage_output(stage, output_raw)
+        output = _normalize_and_validate_stage_output(stage, output_raw, output_schema=wire_schema)
         screen_sensitive(output)
         return {
             "output": output,
@@ -1033,10 +1105,29 @@ def _invoke_stage(
 
     provider = resolved_route["provider"]
     model = resolved_route["model"]
+    extra_kwargs: dict[str, Any] = {}
+    if stage not in STAGE_OUTPUT_SCHEMAS or wire_schema != STAGE_OUTPUT_SCHEMAS[stage]:
+        extra_kwargs["output_schema"] = wire_schema
+    if system_instruction is not None and (
+        stage not in _STAGE_SYSTEM_INSTRUCTIONS or system_instruction != _STAGE_SYSTEM_INSTRUCTIONS[stage]
+    ):
+        extra_kwargs["system_instruction"] = system_instruction
     if provider == "claude-code":
-        return _dispatch_claude_code(stage=stage, model=model, envelope=envelope, timeout_seconds=timeout_seconds)
+        return _dispatch_claude_code(
+            stage=stage,
+            model=model,
+            envelope=envelope,
+            timeout_seconds=timeout_seconds,
+            **extra_kwargs,
+        )
     if provider == "codex":
-        return _dispatch_codex(stage=stage, model=model, envelope=envelope, timeout_seconds=timeout_seconds)
+        return _dispatch_codex(
+            stage=stage,
+            model=model,
+            envelope=envelope,
+            timeout_seconds=timeout_seconds,
+            **extra_kwargs,
+        )
     _refuse(
         "stage_route_unavailable",
         f"Provider {provider!r} for stage {stage!r} has no built-in live dispatcher (no hidden fallback).",
@@ -1044,7 +1135,12 @@ def _invoke_stage(
     raise AssertionError("unreachable")
 
 
-def _normalize_and_validate_stage_output(stage: str, raw: Any) -> dict[str, Any]:
+def _normalize_and_validate_stage_output(
+    stage: str,
+    raw: Any,
+    *,
+    output_schema: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     if stage == "Coder" and type(raw) is dict and type(raw.get("changes")) is dict:
         converted = copy.deepcopy(raw)
         changes_list = []
@@ -1052,7 +1148,7 @@ def _normalize_and_validate_stage_output(stage: str, raw: Any) -> dict[str, Any]
             changes_list.append({"path": path, "content": content})
         converted["changes"] = changes_list
         raw = converted
-    return _validate_output_schema(stage, raw)
+    return _validate_output_schema(stage, raw, output_schema=output_schema)
 
 
 def _check_worktree_path_safe(worktree: Path, rel_path: str) -> Path:
@@ -1319,6 +1415,8 @@ def _check_replay(
     config_digest: str,
     task_digest: str,
     max_repairs: int,
+    overlay_sha256: str | None = None,
+    effective_workflow_digest: str | None = None,
 ) -> dict[str, Any] | None:
     # Enforce operation_key uniqueness across run_ids.
     existing_op = store.setting(_live_op_key(operation_key))
@@ -1358,6 +1456,18 @@ def _check_replay(
             f"Run {run_id!r} is already frozen with different config, task, or max_repairs.",
             exit_code=4,
         )
+    if "overlay_sha256" in record and record.get("overlay_sha256") != overlay_sha256:
+        _refuse(
+            "stage_replay_conflict",
+            f"Run {run_id!r} is already frozen with a different persona overlay.",
+            exit_code=4,
+        )
+    if "effective_workflow_digest" in record and record.get("effective_workflow_digest") != effective_workflow_digest:
+        _refuse(
+            "stage_replay_conflict",
+            f"Run {run_id!r} is already frozen with a different effective workflow digest.",
+            exit_code=4,
+        )
     frozen = _load_frozen_run_blob(store, record, run_id)
     frozen["replayed"] = True
     frozen["new_model_calls"] = 0
@@ -1382,6 +1492,259 @@ def replay_staged_workflow(store: Any, *, run_id: str) -> dict[str, Any]:
     return frozen
 
 
+def _execute_advisory_stage(
+    store: Any,
+    *,
+    stage_spec: dict[str, Any],
+    runtime_info: dict[str, Any],
+    run_id: str,
+    operation_key: str,
+    attempt: int,
+    prepared_task: dict[str, Any],
+    source_snippets: list[dict[str, Any]],
+    implementation_plan: dict[str, Any] | None,
+    worker_proposal: dict[str, Any] | None,
+    actual_diff: str | None,
+    candidate_commit: str | None,
+    claimed_outcomes: list[Any] | None,
+    claimed_effects: list[Any] | None,
+    claimed_checks: list[Any] | None,
+    repo_label: str,
+    resolved_base: str,
+    prep_digest: str,
+    sanitizer: SanitizationSession,
+    sanitization_mode: str,
+    stage_executor: Callable[..., dict[str, Any]] | None,
+    timeout_seconds: int,
+    base_cache: dict[str, dict[str, Any]],
+    upstream_invalidated: set[str],
+    cache_stages: dict[str, dict[str, Any]],
+    reused_stages: list[str],
+    executed_stages: list[str],
+) -> tuple[dict[str, Any], int]:
+    """Execute or reuse one read-only ``advisory/1`` specialist stage."""
+    sid = stage_spec["id"]
+    adv_route = runtime_info["resolved_route"]
+    projected_reads = project_advisory_reads(
+        stage_spec["reads"],
+        prepared_task=prepared_task,
+        source_snippets=source_snippets,
+        implementation_plan=implementation_plan,
+        worker_proposal=worker_proposal,
+        actual_diff=actual_diff,
+        candidate_commit=candidate_commit,
+        claimed_outcomes=claimed_outcomes,
+        claimed_effects=claimed_effects,
+        claimed_checks=claimed_checks,
+    )
+    upstream_refs: list[dict[str, str]] = []
+    pred_digests: list[str] = [prep_digest]
+    if "ImplementationPlanner" in stage_spec["depends_on"] and implementation_plan is not None:
+        upstream_refs.append({
+            "artifact_id": implementation_plan["artifact_id"],
+            "artifact_digest": implementation_plan["digest"],
+            "projection_digest": digest(
+                {k: v for k, v in projected_reads.items() if k.startswith("plan.")},
+                exclude_digest=False,
+            ),
+        })
+        pred_digests.append(implementation_plan["digest"])
+    if "Coder" in stage_spec["depends_on"] and worker_proposal is not None:
+        upstream_refs.append({
+            "artifact_id": worker_proposal["artifact_id"],
+            "artifact_digest": worker_proposal["digest"],
+            "projection_digest": digest(
+                {k: v for k, v in projected_reads.items() if k.startswith("coder.")},
+                exclude_digest=False,
+            ),
+        })
+        pred_digests.append(worker_proposal["digest"])
+
+    adv_envelope = build_advisory_input(
+        specialist_id=sid,
+        role=stage_spec["role"],
+        before=stage_spec["before"],
+        deliver_to=stage_spec["deliver_to"],
+        reads=stage_spec["reads"],
+        projected_reads=projected_reads,
+        prepared_task=prepared_task,
+        qualified_skills=adv_route["qualified_skills"],
+        upstream_artifacts=upstream_refs,
+        candidate_commit=candidate_commit if "Coder" in stage_spec["depends_on"] else None,
+        prompt_version=runtime_info["prompt_version"],
+        sanitizer=sanitizer,
+    )
+    fp = _stage_input_fingerprint(
+        stage_id=sid,
+        prompt_sha256=runtime_info["prompt_sha256"],
+        prompt_version=runtime_info["prompt_version"],
+        resolved_route=adv_route,
+        qualified_skills=adv_route["qualified_skills"],
+        envelope=adv_envelope,
+    )
+    attempt_id = f"{operation_key}:advisory:{sid}:{attempt}"
+    op_key = f"{operation_key}:advisory:{sid}:{attempt}"
+
+    can_reuse = (
+        attempt == 0
+        and sid in base_cache
+        and not any(dep in upstream_invalidated for dep in stage_spec["depends_on"])
+        and base_cache[sid].get("input_fingerprint") == fp
+    )
+    if can_reuse:
+        cached = base_cache[sid]
+        adv_wire = loads(store.get_blob(cached["output_wire_blob_sha"]))
+        adv_status = cached.get("advisory_status", "completed")
+        adv_doc = {
+            "subject": {
+                "repo": repo_label,
+                "base": resolved_base,
+                "head": candidate_commit if "Coder" in stage_spec["depends_on"] else None,
+            },
+            "specialist_id": sid,
+            "kind": ADVISORY_KIND,
+            "status": adv_status,
+            "deliver_to": stage_spec["deliver_to"],
+            "reads": list(stage_spec["reads"]),
+            "summary": adv_wire["summary"],
+            "notes": list(adv_wire["notes"]),
+            "risks": list(adv_wire["risks"]),
+            "constraints": list(adv_wire["constraints"]),
+            "questions": list(adv_wire["questions"]),
+            "limitations": list(adv_wire["limitations"]),
+            "advisory_only": True,
+            "workspace_mutated": False,
+            "scope_expanded": False,
+        }
+        rec = record_advisory_output(
+            store,
+            run_id=run_id,
+            operation_key=op_key,
+            specialist_id=sid,
+            prepared_task=prepared_task,
+            advisory=adv_doc,
+            attempt_id=attempt_id,
+            requested_route=adv_route["requested_route"],
+            observed_route=cached.get("observed_route", "unknown"),
+            method_version=adv_route["method_version"],
+            prompt_version=runtime_info["prompt_version"],
+            prompt_source=runtime_info["prompt_source"],
+            prompt_sha256=runtime_info["prompt_sha256"],
+            qualified_skills=adv_route["qualified_skills"],
+            input_digest=adv_envelope["request_digest"],
+            predecessor_digests=pred_digests,
+            depends_on=stage_spec["depends_on"],
+            sanitizer=_sanitizer_meta(sanitizer),
+            calls=0,
+            usage_cost=cached.get("usage_cost", "unknown"),
+            limitations=[f"Reused from base_run_id (fingerprint={fp[:12]})."],
+        )
+        if sid not in reused_stages:
+            reused_stages.append(sid)
+        cache_stages[sid] = copy.deepcopy(cached)
+        return rec["artifact"], 0
+
+    try:
+        adv_res = _invoke_stage(
+            stage=sid,
+            resolved_route=adv_route,
+            envelope=adv_envelope,
+            stage_executor=stage_executor,
+            sanitizer=sanitizer,
+            sanitization_mode=sanitization_mode,
+            attempt_id=attempt_id,
+            timeout_seconds=timeout_seconds,
+            output_schema=ADVISORY_OUTPUT_WIRE_SCHEMA,
+            system_instruction=runtime_info["prompt_text"],
+        )
+        adv_wire = adv_res["output"]
+        adv_status = "completed"
+        adv_calls = adv_res["calls"]
+        obs_route = adv_res["observed_route"]
+        usage_cost = adv_res["usage_cost"]
+        extra_lims: list[str] = []
+    except CodeSenseiError as exc:
+        if stage_spec["optional"] and exc.code in {"stage_provider_failed", "stage_route_unavailable"}:
+            adv_wire = {
+                "summary": f"Optional advisory specialist {sid} was absent ({exc.code}).",
+                "notes": [],
+                "risks": [],
+                "constraints": [],
+                "questions": [],
+                "limitations": [f"Optional advisory invocation failed cleanly with code={exc.code}."],
+            }
+            adv_status = "absent_optional"
+            adv_calls = 0
+            obs_route = "unknown"
+            usage_cost = "unknown"
+            extra_lims = [f"Optional advisory specialist absent ({exc.code})."]
+        else:
+            raise
+
+    adv_doc = {
+        "subject": {
+            "repo": repo_label,
+            "base": resolved_base,
+            "head": candidate_commit if "Coder" in stage_spec["depends_on"] else None,
+        },
+        "specialist_id": sid,
+        "kind": ADVISORY_KIND,
+        "status": adv_status,
+        "deliver_to": stage_spec["deliver_to"],
+        "reads": list(stage_spec["reads"]),
+        "summary": adv_wire["summary"],
+        "notes": list(adv_wire["notes"]),
+        "risks": list(adv_wire["risks"]),
+        "constraints": list(adv_wire["constraints"]),
+        "questions": list(adv_wire["questions"]),
+        "limitations": list(adv_wire["limitations"]),
+        "advisory_only": True,
+        "workspace_mutated": False,
+        "scope_expanded": False,
+    }
+    rec = record_advisory_output(
+        store,
+        run_id=run_id,
+        operation_key=op_key,
+        specialist_id=sid,
+        prepared_task=prepared_task,
+        advisory=adv_doc,
+        attempt_id=attempt_id,
+        requested_route=adv_route["requested_route"],
+        observed_route=obs_route,
+        method_version=adv_route["method_version"],
+        prompt_version=runtime_info["prompt_version"],
+        prompt_source=runtime_info["prompt_source"],
+        prompt_sha256=runtime_info["prompt_sha256"],
+        qualified_skills=adv_route["qualified_skills"],
+        input_digest=adv_envelope["request_digest"],
+        predecessor_digests=pred_digests,
+        depends_on=stage_spec["depends_on"],
+        sanitizer=_sanitizer_meta(sanitizer),
+        calls=adv_calls,
+        usage_cost=usage_cost,
+        limitations=extra_lims,
+    )
+    if sid not in executed_stages:
+        executed_stages.append(sid)
+    upstream_invalidated.add(sid)
+    wire_blob_sha = store.put_blob(canonical_bytes(adv_wire), media_type="application/json")["sha256"]
+    cache_stages[sid] = {
+        "stage_id": sid,
+        "kind": ADVISORY_KIND,
+        "advisory_status": adv_status,
+        "input_fingerprint": fp,
+        "output_digest": rec["artifact"]["digest"],
+        "output_wire_blob_sha": wire_blob_sha,
+        "observed_route": obs_route,
+        "usage_cost": usage_cost,
+        "prompt_source": runtime_info["prompt_source"],
+        "prompt_sha256": runtime_info["prompt_sha256"],
+        "prompt_version": runtime_info["prompt_version"],
+    }
+    return rec["artifact"], adv_calls
+
+
 def run_staged_workflow(
     store: Any,
     *,
@@ -1397,10 +1760,15 @@ def run_staged_workflow(
     available_routes: Any = None,
     sanitization_mode: str = "sanitize-and-continue",
     timeout_seconds: int = _DEFAULT_PROVIDER_TIMEOUT_SECONDS,
+    overlay: dict[str, Any] | str | Path | None = None,
+    overlay_dir: str | Path | None = None,
+    base_run_id: str | None = None,
 ) -> dict[str, Any]:
-    """Execute the full live staged workflow with bounded repair and #138 reconciliation."""
+    """Execute the full live staged workflow with optional overlay, stage reuse, bounded repair, and #138 reconciliation."""
     run_id = _uuid_str(run_id, "run_id")
     key_check(operation_key)
+    if base_run_id is not None:
+        base_run_id = _uuid_str(base_run_id, "base_run_id")
     if type(max_repairs) is not int or isinstance(max_repairs, bool) or max_repairs < 0:
         _refuse("stage_projection_invalid", "max_repairs must be a non-negative integer.", exit_code=2)
     if sanitization_mode not in SANITIZATION_MODES:
@@ -1410,6 +1778,23 @@ def run_staged_workflow(
 
     norm_config = validate_stage_config(config)
     config_digest = digest(norm_config, exclude_digest=False)
+
+    # Resolve effective workflow (default or overlaid) upfront BEFORE any Git
+    # worktree or model call — zero hidden fallback guaranteed.
+    effective_wf, runtime_map = resolve_effective_workflow_runtime(
+        norm_config,
+        overlay=overlay,
+        overlay_dir=overlay_dir,
+        available_routes=available_routes,
+    )
+    overlay_applied = bool(effective_wf["overlay_applied"])
+    overlay_sha256 = effective_wf["overlay_sha256"]
+    effective_workflow_digest = effective_wf["effective_workflow_digest"]
+    stage_order = [s["id"] for s in effective_wf["stages"]]
+    stage_spec_by_id = {s["id"]: s for s in effective_wf["stages"]}
+    resolved_routes: dict[str, dict[str, Any]] = {
+        s["id"]: runtime_map[s["id"]]["resolved_route"] for s in effective_wf["stages"]
+    }
 
     repo_str = str(repository)
     task_input, contract, checks, task_digest_payload, writable_outputs, run_base_checks = _normalize_task(
@@ -1431,19 +1816,26 @@ def run_staged_workflow(
         config_digest=config_digest,
         task_digest=task_digest,
         max_repairs=max_repairs,
+        overlay_sha256=overlay_sha256,
+        effective_workflow_digest=effective_workflow_digest,
     )
     if replayed is not None:
         return replayed
 
-    # Resolve all three stage routes upfront with zero hidden fallback.
-    resolved_routes: dict[str, dict[str, Any]] = {}
-    for stage in STAGES:
-        resolved_routes[stage] = resolve_stage_route(
-            norm_config,
-            stage,
-            available_routes=available_routes,
-            required_capabilities=_STAGE_CAPABILITIES[stage],
-        )
+    # Validate base_run_id (if supplied) strictly against (repo_label, base_commit)
+    # BEFORE any Git subprocess.
+    base_cache: dict[str, dict[str, Any]] = {}
+    if base_run_id is not None:
+        base_record = store.setting(_live_run_key(base_run_id))
+        if base_record is None:
+            _refuse("staged_workflow_not_found", f"No frozen base run found for base_run_id {base_run_id!r}.", exit_code=3)
+        if base_record.get("repo") != repo_label or base_record.get("base_commit") != base_commit:
+            _refuse(
+                "stage_subject_mismatch",
+                f"base_run_id {base_run_id!r} belongs to a different repository or base_commit.",
+                exit_code=4,
+            )
+        base_cache = _load_stage_cache(store, base_run_id)
 
     # Re-observe Git repository cleanly.
     repo_path, resolved_base, base_tree = _reobserve_git_repo(repository, base_commit)
@@ -1500,28 +1892,129 @@ def run_staged_workflow(
                 _remove_worktree(repo_path, base_wt)
 
     total_calls = 0
+    reused_stages: list[str] = []
+    executed_stages: list[str] = []
+    upstream_invalidated: set[str] = set()
+    cache_stages: dict[str, dict[str, Any]] = {}
+    advisory_outputs: list[dict[str, Any]] = []
+    advice_by_consumer: dict[str, list[dict[str, Any]]] = {
+        "ImplementationPlanner.advice": [],
+        "Coder.advice": [],
+        "SelfReviewer.advice": [],
+    }
+    has_advisory_for_consumer: dict[str, bool] = {
+        "ImplementationPlanner.advice": any(
+            s["kind"] == ADVISORY_KIND and s["deliver_to"] == "ImplementationPlanner.advice"
+            for s in effective_wf["stages"]
+        ),
+        "Coder.advice": any(
+            s["kind"] == ADVISORY_KIND and s["deliver_to"] == "Coder.advice"
+            for s in effective_wf["stages"]
+        ),
+        "SelfReviewer.advice": any(
+            s["kind"] == ADVISORY_KIND and s["deliver_to"] == "SelfReviewer.advice"
+            for s in effective_wf["stages"]
+        ),
+    }
+
+    advisories_before: dict[str, list[dict[str, Any]]] = {name: [] for name in STAGES}
+    for s in effective_wf["stages"]:
+        if s["kind"] == ADVISORY_KIND:
+            advisories_before[s["before"]].append(s)
+
+    # --- Advisory stages before ImplementationPlanner ---
+    for adv_spec in advisories_before["ImplementationPlanner"]:
+        adv_art, adv_calls = _execute_advisory_stage(
+            store,
+            stage_spec=adv_spec,
+            runtime_info=runtime_map[adv_spec["id"]],
+            run_id=run_id,
+            operation_key=operation_key,
+            attempt=0,
+            prepared_task=prepared_task,
+            source_snippets=source_snippets,
+            implementation_plan=None,
+            worker_proposal=None,
+            actual_diff=None,
+            candidate_commit=None,
+            claimed_outcomes=None,
+            claimed_effects=None,
+            claimed_checks=None,
+            repo_label=repo_label,
+            resolved_base=resolved_base,
+            prep_digest=prep_digest,
+            sanitizer=sanitizer,
+            sanitization_mode=sanitization_mode,
+            stage_executor=stage_executor,
+            timeout_seconds=timeout_seconds,
+            base_cache=base_cache,
+            upstream_invalidated=upstream_invalidated,
+            cache_stages=cache_stages,
+            reused_stages=reused_stages,
+            executed_stages=executed_stages,
+        )
+        total_calls += adv_calls
+        advisory_outputs.append(adv_art)
+        advice_by_consumer[adv_spec["deliver_to"]].append(_advice_entry_from_artifact(adv_art))
 
     # --- Stage 1: ImplementationPlanner ---
+    planner_spec = stage_spec_by_id["ImplementationPlanner"]
+    planner_runtime = runtime_map["ImplementationPlanner"]
     planner_route = resolved_routes["ImplementationPlanner"]
+    planner_advice = (
+        advice_by_consumer["ImplementationPlanner.advice"]
+        if has_advisory_for_consumer["ImplementationPlanner.advice"]
+        else None
+    )
     planner_envelope = build_planner_input(
         prepared_task=prepared_task,
         source_snippets=source_snippets,
         qualified_skills=planner_route["qualified_skills"],
-        prompt_version=planner_route["prompt_version"],
+        prompt_version=planner_runtime["prompt_version"],
+        advice=planner_advice,
         sanitizer=sanitizer,
     )
-    planner_res = _invoke_stage(
-        stage="ImplementationPlanner",
+    planner_fp = _stage_input_fingerprint(
+        stage_id="ImplementationPlanner",
+        prompt_sha256=planner_runtime["prompt_sha256"],
+        prompt_version=planner_runtime["prompt_version"],
         resolved_route=planner_route,
+        qualified_skills=planner_route["qualified_skills"],
         envelope=planner_envelope,
-        stage_executor=stage_executor,
-        sanitizer=sanitizer,
-        sanitization_mode=sanitization_mode,
-        attempt_id=f"{operation_key}:plan:0",
-        timeout_seconds=timeout_seconds,
     )
-    total_calls += planner_res["calls"]
-    plan_wire = planner_res["output"]
+    planner_can_reuse = (
+        "ImplementationPlanner" in base_cache
+        and not any(dep in upstream_invalidated for dep in planner_spec["depends_on"])
+        and base_cache["ImplementationPlanner"].get("input_fingerprint") == planner_fp
+    )
+    if planner_can_reuse:
+        cached_plan = base_cache["ImplementationPlanner"]
+        plan_wire = loads(store.get_blob(cached_plan["output_wire_blob_sha"]))
+        planner_obs = cached_plan.get("observed_route", "unknown")
+        planner_cost = cached_plan.get("usage_cost", "unknown")
+        planner_calls = 0
+        planner_lims: list[str] = [f"Reused from base_run_id (fingerprint={planner_fp[:12]})."]
+        reused_stages.append("ImplementationPlanner")
+    else:
+        planner_res = _invoke_stage(
+            stage="ImplementationPlanner",
+            resolved_route=planner_route,
+            envelope=planner_envelope,
+            stage_executor=stage_executor,
+            sanitizer=sanitizer,
+            sanitization_mode=sanitization_mode,
+            attempt_id=f"{operation_key}:plan:0",
+            timeout_seconds=timeout_seconds,
+            system_instruction=planner_runtime["prompt_text"],
+        )
+        planner_calls = planner_res["calls"]
+        total_calls += planner_calls
+        plan_wire = planner_res["output"]
+        planner_obs = planner_res["observed_route"]
+        planner_cost = planner_res["usage_cost"]
+        planner_lims = []
+        executed_stages.append("ImplementationPlanner")
+        upstream_invalidated.add("ImplementationPlanner")
 
     # Enforce strict scope containment BEFORE calling Coder.
     permitted_scope = list(prepared_task["permitted_write_scope"])
@@ -1552,21 +2045,76 @@ def run_staged_workflow(
         plan=plan_doc,
         attempt_id=f"{operation_key}:plan:0",
         requested_route=planner_route["requested_route"],
-        observed_route=planner_res["observed_route"],
+        observed_route=planner_obs,
         method_version=planner_route["method_version"],
-        prompt_version=planner_route["prompt_version"],
+        prompt_version=planner_runtime["prompt_version"],
+        prompt_source=planner_runtime["prompt_source"],
+        prompt_sha256=planner_runtime["prompt_sha256"],
         qualified_skills=planner_route["qualified_skills"],
         input_digest=planner_envelope["request_digest"],
         sanitizer=_sanitizer_meta(sanitizer),
-        calls=planner_res["calls"],
-        usage_cost=planner_res["usage_cost"],
+        calls=planner_calls,
+        usage_cost=planner_cost,
+        limitations=planner_lims,
     )
     plan_artifact = plan_record["artifact"]
     plan_digest = plan_artifact["digest"]
     selected_step_ids = [step["step_id"] for step in plan_artifact["steps"]]
+    plan_wire_blob = store.put_blob(canonical_bytes(plan_wire), media_type="application/json")["sha256"]
+    cache_stages["ImplementationPlanner"] = {
+        "stage_id": "ImplementationPlanner",
+        "kind": "builtin",
+        "input_fingerprint": planner_fp,
+        "output_digest": plan_digest,
+        "output_wire_blob_sha": plan_wire_blob,
+        "observed_route": planner_obs,
+        "usage_cost": planner_cost,
+        "prompt_source": planner_runtime["prompt_source"],
+        "prompt_sha256": planner_runtime["prompt_sha256"],
+        "prompt_version": planner_runtime["prompt_version"],
+    }
+
+    # --- Advisory stages before Coder ---
+    for adv_spec in advisories_before["Coder"]:
+        adv_art, adv_calls = _execute_advisory_stage(
+            store,
+            stage_spec=adv_spec,
+            runtime_info=runtime_map[adv_spec["id"]],
+            run_id=run_id,
+            operation_key=operation_key,
+            attempt=0,
+            prepared_task=prepared_task,
+            source_snippets=source_snippets,
+            implementation_plan=plan_artifact,
+            worker_proposal=None,
+            actual_diff=None,
+            candidate_commit=None,
+            claimed_outcomes=None,
+            claimed_effects=None,
+            claimed_checks=None,
+            repo_label=repo_label,
+            resolved_base=resolved_base,
+            prep_digest=prep_digest,
+            sanitizer=sanitizer,
+            sanitization_mode=sanitization_mode,
+            stage_executor=stage_executor,
+            timeout_seconds=timeout_seconds,
+            base_cache=base_cache,
+            upstream_invalidated=upstream_invalidated,
+            cache_stages=cache_stages,
+            reused_stages=reused_stages,
+            executed_stages=executed_stages,
+        )
+        total_calls += adv_calls
+        advisory_outputs.append(adv_art)
+        advice_by_consumer[adv_spec["deliver_to"]].append(_advice_entry_from_artifact(adv_art))
 
     # --- Stage 2 & Stage 3 bounded loop ---
+    coder_spec = stage_spec_by_id["Coder"]
+    coder_runtime = runtime_map["Coder"]
     coder_route = resolved_routes["Coder"]
+    reviewer_spec = stage_spec_by_id["SelfReviewer"]
+    reviewer_runtime = runtime_map["SelfReviewer"]
     reviewer_route = resolved_routes["SelfReviewer"]
     coder_method_refs = _select_stage_method_refs(coder_route, contract["admitted_methods"])
 
@@ -1596,6 +2144,11 @@ def run_staged_workflow(
 
             # --- Stage 2: Coder ---
             coder_attempt_id = f"{operation_key}:coder:{attempt}"
+            coder_advice = (
+                advice_by_consumer["Coder.advice"]
+                if has_advisory_for_consumer["Coder.advice"]
+                else None
+            )
             coder_envelope = build_coder_input(
                 prepared_task=prepared_task,
                 implementation_plan=plan_artifact,
@@ -1607,21 +2160,55 @@ def run_staged_workflow(
                 repair_findings=prior_repair_findings,
                 targeted_diagnostic=targeted_diagnostic,
                 method_refs=coder_method_refs,
-                prompt_version=coder_route["prompt_version"],
+                prompt_version=coder_runtime["prompt_version"],
+                advice=coder_advice,
                 sanitizer=sanitizer,
             )
-            coder_res = _invoke_stage(
-                stage="Coder",
+            coder_fp = _stage_input_fingerprint(
+                stage_id="Coder",
+                prompt_sha256=coder_runtime["prompt_sha256"],
+                prompt_version=coder_runtime["prompt_version"],
                 resolved_route=coder_route,
+                qualified_skills=coder_route["qualified_skills"],
                 envelope=coder_envelope,
-                stage_executor=stage_executor,
-                sanitizer=sanitizer,
-                sanitization_mode=sanitization_mode,
-                attempt_id=coder_attempt_id,
-                timeout_seconds=timeout_seconds,
             )
-            total_calls += coder_res["calls"]
-            coder_wire = coder_res["output"]
+            coder_can_reuse = (
+                attempt == 0
+                and "Coder" in base_cache
+                and not any(dep in upstream_invalidated for dep in coder_spec["depends_on"])
+                and base_cache["Coder"].get("input_fingerprint") == coder_fp
+                and "changes_blob_sha" in base_cache["Coder"]
+            )
+            if coder_can_reuse:
+                cached_coder = base_cache["Coder"]
+                coder_wire = loads(store.get_blob(cached_coder["output_wire_blob_sha"]))
+                coder_obs = cached_coder.get("observed_route", "unknown")
+                coder_cost = cached_coder.get("usage_cost", "unknown")
+                coder_calls = 0
+                coder_lims: list[str] = [f"Reused from base_run_id (fingerprint={coder_fp[:12]})."]
+                if "Coder" not in reused_stages:
+                    reused_stages.append("Coder")
+            else:
+                coder_res = _invoke_stage(
+                    stage="Coder",
+                    resolved_route=coder_route,
+                    envelope=coder_envelope,
+                    stage_executor=stage_executor,
+                    sanitizer=sanitizer,
+                    sanitization_mode=sanitization_mode,
+                    attempt_id=coder_attempt_id,
+                    timeout_seconds=timeout_seconds,
+                    system_instruction=coder_runtime["prompt_text"],
+                )
+                coder_calls = coder_res["calls"]
+                total_calls += coder_calls
+                coder_wire = coder_res["output"]
+                coder_obs = coder_res["observed_route"]
+                coder_cost = coder_res["usage_cost"]
+                coder_lims = []
+                if "Coder" not in executed_stages:
+                    executed_stages.append("Coder")
+                upstream_invalidated.add("Coder")
 
             # Clean up previous attempt's isolated worktree before creating a fresh one.
             if final_wt is not None:
@@ -1700,20 +2287,88 @@ def run_staged_workflow(
                 proposal=proposal_doc,
                 attempt_id=coder_attempt_id,
                 requested_route=coder_route["requested_route"],
-                observed_route=coder_res["observed_route"],
+                observed_route=coder_obs,
                 method_version=coder_route["method_version"],
-                prompt_version=coder_route["prompt_version"],
+                prompt_version=coder_runtime["prompt_version"],
+                prompt_source=coder_runtime["prompt_source"],
+                prompt_sha256=coder_runtime["prompt_sha256"],
                 qualified_skills=coder_route["qualified_skills"],
                 input_digest=coder_envelope["request_digest"],
                 predecessor_digests=preds,
                 sanitizer=_sanitizer_meta(sanitizer),
-                calls=coder_res["calls"],
-                usage_cost=coder_res["usage_cost"],
+                calls=coder_calls,
+                usage_cost=coder_cost,
+                limitations=coder_lims,
             )
             proposal_artifact = proposal_record["artifact"]
+            coder_wire_blob = store.put_blob(canonical_bytes(coder_wire), media_type="application/json")["sha256"]
+            coder_changes_blob = store.put_blob(canonical_bytes({"changes": coder_wire["changes"]}), media_type="application/json")["sha256"]
+            coder_diff_blob = store.put_blob(diff_bytes, media_type="text/plain")["sha256"]
+            cache_stages["Coder"] = {
+                "stage_id": "Coder",
+                "kind": "builtin",
+                "input_fingerprint": coder_fp,
+                "output_digest": proposal_artifact["digest"],
+                "output_wire_blob_sha": coder_wire_blob,
+                "changes_blob_sha": coder_changes_blob,
+                "diff_blob_sha": coder_diff_blob,
+                "candidate_commit": candidate_commit,
+                "candidate_tree": candidate_tree,
+                "changed_paths": changed_paths,
+                "observed_route": coder_obs,
+                "usage_cost": coder_cost,
+                "prompt_source": coder_runtime["prompt_source"],
+                "prompt_sha256": coder_runtime["prompt_sha256"],
+                "prompt_version": coder_runtime["prompt_version"],
+            }
+
+            # --- Advisory stages before SelfReviewer ---
+            for adv_spec in advisories_before["SelfReviewer"]:
+                adv_art, adv_calls = _execute_advisory_stage(
+                    store,
+                    stage_spec=adv_spec,
+                    runtime_info=runtime_map[adv_spec["id"]],
+                    run_id=run_id,
+                    operation_key=operation_key,
+                    attempt=attempt,
+                    prepared_task=prepared_task,
+                    source_snippets=source_snippets,
+                    implementation_plan=plan_artifact,
+                    worker_proposal=proposal_artifact,
+                    actual_diff=actual_diff_text,
+                    candidate_commit=candidate_commit,
+                    claimed_outcomes=list(coder_wire["claimed_outcomes"]),
+                    claimed_effects=list(coder_wire["claimed_effects"]),
+                    claimed_checks=list(coder_wire["claimed_checks"]),
+                    repo_label=repo_label,
+                    resolved_base=resolved_base,
+                    prep_digest=prep_digest,
+                    sanitizer=sanitizer,
+                    sanitization_mode=sanitization_mode,
+                    stage_executor=stage_executor,
+                    timeout_seconds=timeout_seconds,
+                    base_cache=base_cache,
+                    upstream_invalidated=upstream_invalidated,
+                    cache_stages=cache_stages,
+                    reused_stages=reused_stages,
+                    executed_stages=executed_stages,
+                )
+                total_calls += adv_calls
+                advisory_outputs.append(adv_art)
+                if attempt > 0:
+                    advice_by_consumer[adv_spec["deliver_to"]] = [
+                        item for item in advice_by_consumer[adv_spec["deliver_to"]]
+                        if item["specialist_id"] != adv_spec["id"]
+                    ]
+                advice_by_consumer[adv_spec["deliver_to"]].append(_advice_entry_from_artifact(adv_art))
 
             # --- Stage 3: SelfReviewer (zero prior transcript) ---
             sr_attempt_id = f"{operation_key}:self-review:{attempt}"
+            sr_advice = (
+                advice_by_consumer["SelfReviewer.advice"]
+                if has_advisory_for_consumer["SelfReviewer.advice"]
+                else None
+            )
             sr_envelope = build_self_reviewer_input(
                 prepared_task=prepared_task,
                 actual_diff=actual_diff_text,
@@ -1721,21 +2376,54 @@ def run_staged_workflow(
                 claimed_outcomes=list(coder_wire["claimed_outcomes"]),
                 claimed_effects=list(coder_wire["claimed_effects"]),
                 qualified_skills=reviewer_route["qualified_skills"],
-                prompt_version=reviewer_route["prompt_version"],
+                prompt_version=reviewer_runtime["prompt_version"],
+                advice=sr_advice,
                 sanitizer=sanitizer,
             )
-            sr_res = _invoke_stage(
-                stage="SelfReviewer",
+            sr_fp = _stage_input_fingerprint(
+                stage_id="SelfReviewer",
+                prompt_sha256=reviewer_runtime["prompt_sha256"],
+                prompt_version=reviewer_runtime["prompt_version"],
                 resolved_route=reviewer_route,
+                qualified_skills=reviewer_route["qualified_skills"],
                 envelope=sr_envelope,
-                stage_executor=stage_executor,
-                sanitizer=sanitizer,
-                sanitization_mode=sanitization_mode,
-                attempt_id=sr_attempt_id,
-                timeout_seconds=timeout_seconds,
             )
-            total_calls += sr_res["calls"]
-            sr_wire = sr_res["output"]
+            sr_can_reuse = (
+                attempt == 0
+                and "SelfReviewer" in base_cache
+                and not any(dep in upstream_invalidated for dep in reviewer_spec["depends_on"])
+                and base_cache["SelfReviewer"].get("input_fingerprint") == sr_fp
+            )
+            if sr_can_reuse:
+                cached_sr = base_cache["SelfReviewer"]
+                sr_wire = loads(store.get_blob(cached_sr["output_wire_blob_sha"]))
+                sr_obs = cached_sr.get("observed_route", "unknown")
+                sr_cost = cached_sr.get("usage_cost", "unknown")
+                sr_calls = 0
+                sr_lims: list[str] = [f"Reused from base_run_id (fingerprint={sr_fp[:12]})."]
+                if "SelfReviewer" not in reused_stages:
+                    reused_stages.append("SelfReviewer")
+            else:
+                sr_res = _invoke_stage(
+                    stage="SelfReviewer",
+                    resolved_route=reviewer_route,
+                    envelope=sr_envelope,
+                    stage_executor=stage_executor,
+                    sanitizer=sanitizer,
+                    sanitization_mode=sanitization_mode,
+                    attempt_id=sr_attempt_id,
+                    timeout_seconds=timeout_seconds,
+                    system_instruction=reviewer_runtime["prompt_text"],
+                )
+                sr_calls = sr_res["calls"]
+                total_calls += sr_calls
+                sr_wire = sr_res["output"]
+                sr_obs = sr_res["observed_route"]
+                sr_cost = sr_res["usage_cost"]
+                sr_lims = []
+                if "SelfReviewer" not in executed_stages:
+                    executed_stages.append("SelfReviewer")
+                upstream_invalidated.add("SelfReviewer")
 
             # Validate finding paths strictly to prevent malformed repair output.
             for item in sr_wire["findings"]:
@@ -1762,17 +2450,33 @@ def run_staged_workflow(
                 findings=findings_doc,
                 attempt_id=sr_attempt_id,
                 requested_route=reviewer_route["requested_route"],
-                observed_route=sr_res["observed_route"],
+                observed_route=sr_obs,
                 method_version=reviewer_route["method_version"],
-                prompt_version=reviewer_route["prompt_version"],
+                prompt_version=reviewer_runtime["prompt_version"],
+                prompt_source=reviewer_runtime["prompt_source"],
+                prompt_sha256=reviewer_runtime["prompt_sha256"],
                 qualified_skills=reviewer_route["qualified_skills"],
                 input_digest=sr_envelope["request_digest"],
                 predecessor_digests=[prep_digest, proposal_artifact["digest"]],
                 sanitizer=_sanitizer_meta(sanitizer),
-                calls=sr_res["calls"],
-                usage_cost=sr_res["usage_cost"],
+                calls=sr_calls,
+                usage_cost=sr_cost,
+                limitations=sr_lims,
             )
             self_review_artifact = sr_record["artifact"]
+            sr_wire_blob = store.put_blob(canonical_bytes(sr_wire), media_type="application/json")["sha256"]
+            cache_stages["SelfReviewer"] = {
+                "stage_id": "SelfReviewer",
+                "kind": "builtin",
+                "input_fingerprint": sr_fp,
+                "output_digest": self_review_artifact["digest"],
+                "output_wire_blob_sha": sr_wire_blob,
+                "observed_route": sr_obs,
+                "usage_cost": sr_cost,
+                "prompt_source": reviewer_runtime["prompt_source"],
+                "prompt_sha256": reviewer_runtime["prompt_sha256"],
+                "prompt_version": reviewer_runtime["prompt_version"],
+            }
 
             repair_needed = (not self_review_artifact["clean"]) or any(
                 item["blocking"] for item in self_review_artifact["findings"]
@@ -1842,6 +2546,17 @@ def run_staged_workflow(
                 },
                 "config_digest": config_digest,
                 "task_digest": task_digest,
+                "recipe": DEFAULT_RECIPE_ID,
+                "overlay_applied": overlay_applied,
+                "overlay_sha256": overlay_sha256,
+                "effective_workflow_digest": effective_workflow_digest,
+                "stage_order": stage_order,
+                "advisory_outputs": advisory_outputs,
+                "reuse_summary": {
+                    "base_run_id": base_run_id,
+                    "reused_stages": reused_stages,
+                    "executed_stages": executed_stages,
+                },
                 "max_repairs": max_repairs,
                 "attempts": attempts_run,
                 "repairs_performed": repairs_performed,
@@ -1946,6 +2661,17 @@ def run_staged_workflow(
             },
             "config_digest": config_digest,
             "task_digest": task_digest,
+            "recipe": DEFAULT_RECIPE_ID,
+            "overlay_applied": overlay_applied,
+            "overlay_sha256": overlay_sha256,
+            "effective_workflow_digest": effective_workflow_digest,
+            "stage_order": stage_order,
+            "advisory_outputs": advisory_outputs,
+            "reuse_summary": {
+                "base_run_id": base_run_id,
+                "reused_stages": reused_stages,
+                "executed_stages": executed_stages,
+            },
             "max_repairs": max_repairs,
             "attempts": attempts_run,
             "repairs_performed": repairs_performed,
@@ -1993,6 +2719,7 @@ def run_staged_workflow(
             final_wt_parent = None
 
         if handoff is not None:
+            _save_stage_cache(store, run_id, cache_stages)
             blob_sha = store.put_blob(canonical_bytes(result), media_type="application/json")["sha256"]
             index_doc = {
                 "run_id": run_id,
@@ -2001,6 +2728,8 @@ def run_staged_workflow(
                 "config_digest": config_digest,
                 "task_digest": task_digest,
                 "max_repairs": max_repairs,
+                "overlay_sha256": overlay_sha256,
+                "effective_workflow_digest": effective_workflow_digest,
                 "handoff_digest": handoff["digest"],
                 "run_blob_sha256": blob_sha,
             }
