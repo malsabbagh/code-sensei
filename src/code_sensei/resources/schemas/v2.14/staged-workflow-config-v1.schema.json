@@ -6,6 +6,14 @@
   "properties": {
     "schema": {"const": "sensei.code.staged-workflow-config/1"},
     "default_route": {"$ref": "#/$defs/route"},
+    "named_routes": {
+      "type": "object",
+      "maxProperties": 64,
+      "propertyNames": {
+        "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.:/-]{0,63}$"
+      },
+      "additionalProperties": {"$ref": "#/$defs/route"}
+    },
     "stage_overrides": {
       "type": "object",
       "properties": {

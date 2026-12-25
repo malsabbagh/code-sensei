@@ -636,6 +636,16 @@ class RunService:
         from .staged_workflow import inspect_staged_workflow
         return inspect_staged_workflow(self._store, run_id=run_id)
 
+    def explain_staged_workflow(self, config, *, overlay=None, overlay_dir=None, available_routes=None):
+        """Inspect the resolved effective staged workflow offline (zero calls, zero writes)."""
+        from .persona_workflow import explain_staged_workflow as _explain
+        return _explain(
+            config,
+            overlay=overlay,
+            overlay_dir=overlay_dir,
+            available_routes=available_routes,
+        )
+
     def run_staged_workflow(
         self,
         *,
@@ -651,6 +661,9 @@ class RunService:
         available_routes=None,
         sanitization_mode="sanitize-and-continue",
         timeout_seconds=300,
+        overlay=None,
+        overlay_dir=None,
+        base_run_id=None,
     ):
         """Execute the staged ImplementationPlanner -> Coder -> SelfReviewer workflow."""
         from .staged_runner import run_staged_workflow as _run
@@ -668,6 +681,9 @@ class RunService:
             available_routes=available_routes,
             sanitization_mode=sanitization_mode,
             timeout_seconds=timeout_seconds,
+            overlay=overlay,
+            overlay_dir=overlay_dir,
+            base_run_id=base_run_id,
         )
 
     def replay_staged_workflow(self, *, run_id):
