@@ -182,6 +182,10 @@ def parser():
     p.add_argument("--run-id")
     command("story-routing-policy")
     command("execution-modes")
+    p = command("sanitize-context")
+    p.add_argument("--input", required=True, help="JSON context file to sanitize locally offline.")
+    p.add_argument("--task-scope", help="Optional task scope identifier for placeholder scoping.")
+    p.add_argument("--path-label", default="cli-context", help="Path label recorded in covered_paths.")
     p = command("story-routing")
     p.add_argument("phase", choices=("select", "begin-attempt", "record-outcome", "reconcile", "freeze", "read"))
     p.add_argument("--request")
@@ -355,6 +359,15 @@ def main(argv=None):
                 if not args.stage or not args.request:
                     raise CodeSenseiError("invalid_cli", "staged-workflow project requires --stage and --request.", exit_code=2)
                 result = _project_stage_input(args.stage, load_json(args.request))
+            print(canonical_bytes(envelope(args.command, data=result)).decode() if json_output else json.dumps(result, indent=2))
+            return 0
+        if args.command == "sanitize-context":
+            from .sanitization import sanitize_context_payload
+            result = sanitize_context_payload(
+                load_json(args.input),
+                task_scope=args.task_scope,
+                path_label=args.path_label,
+            )
             print(canonical_bytes(envelope(args.command, data=result)).decode() if json_output else json.dumps(result, indent=2))
             return 0
         if args.command == "build-receipt" and args.action == "verify":

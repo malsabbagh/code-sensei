@@ -78,6 +78,23 @@ class RunService:
         from .local_provider_runtime import prepare
         return prepare(self._store, provider, request=request)
 
+    def sanitize_context(self, payload, *, task_scope=None, path_label="cli-context",
+                         backend=None, restriction_hook=None):
+        """Locally sanitize outbound model context and return ``{sanitized, report}``.
+
+        ``backend`` and ``restriction_hook`` execute trusted in-process Python
+        code and must come from operator configuration, never untrusted task or
+        worker inputs.
+        """
+        from .sanitization import sanitize_context_payload
+        return sanitize_context_payload(
+            payload,
+            task_scope=task_scope,
+            path_label=path_label,
+            backend=backend,
+            restriction_hook=restriction_hook,
+        )
+
     def autofix_capabilities(self):
         from .autofix import capabilities
         return capabilities(self._store)

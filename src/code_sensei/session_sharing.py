@@ -36,6 +36,7 @@ except ImportError:  # pragma: no cover - Windows fallback
 
 from .execution_modes import base_disclosure, redact_secrets, refuse
 from .paths import safe_relative
+from .sanitization import SanitizationSession, sanitize_outbound_call
 from .validation import digest, screen_sensitive
 
 ShareMode = Literal["native-continuation", "sanitized-handoff"]
@@ -401,6 +402,23 @@ class SharingPolicy:
     approved_destinations: frozenset[str] = field(default_factory=frozenset)
 
 
+def sanitize_handoff_context(
+    payloads: Mapping[str, Any],
+    *,
+    task_scope: str | None = None,
+    backend: Any = None,
+    restriction_hook: Any = None,
+    session: SanitizationSession | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Pseudonymize cross-CLI handoff payloads locally and return ``(sanitized, report)``."""
+    active = session or SanitizationSession(
+        task_scope=task_scope or "session-handoff",
+        backend=backend,
+        restriction_hook=restriction_hook,
+    )
+    return sanitize_outbound_call(payloads, session=active, call_label="session-handoff")
+
+
 def export_selected(
     *,
     policy: SharingPolicy,
@@ -415,6 +433,10 @@ def export_selected(
     ledger: SharingLedger,
     now_utc: datetime | None = None,
     secrets: Sequence[str | bytes] = (),
+    sanitize_and_continue: bool = False,
+    sanitization_session: SanitizationSession | None = None,
+    sanitization_backend: Any = None,
+    restriction_hook: Any = None,
 ) -> dict[str, Any]:
     """Validate and authorize a scoped export/handoff; zero implicit sharing.
 
@@ -479,6 +501,11 @@ def export_selected(
 
     # Strict separation: same-CLI native continuation vs sanitized cross-CLI handoff.
     if grant.mode == "native-continuation":
+        if sanitize_and_continue:
+            refuse(
+                "execution_native_continuation_unsupported",
+                "Local sanitize-and-continue applies to sanitized-handoff payloads, not opaque native_session blobs.",
+            )
         if target_cli_name != grant.source_identity.cli_name or target_cli_version != grant.source_identity.cli_version:
             refuse(
                 "execution_native_continuation_unsupported",
@@ -490,6 +517,14 @@ def export_selected(
                 "execution_native_continuation_unsupported",
                 "Sanitized cross-CLI handoff forbids native_session payloads; select sanitized artifacts/context only.",
             )
+
+    active_sanitizer: SanitizationSession | None = None
+    if sanitize_and_continue:
+        active_sanitizer = sanitization_session or SanitizationSession(
+            task_scope=f"handoff:{grant.grant_id}",
+            backend=sanitization_backend,
+            restriction_hook=restriction_hook,
+        )
 
     # Claim exclusive ownership BEFORE decoding/screening payloads so concurrent
     # callers cannot stage or redact content while another worker owns the session.
@@ -518,8 +553,19 @@ def export_selected(
             if actual_sha != item.sha256:
                 refuse("execution_sharing_unauthorized", "Selected artifact SHA-256 digest does not match the grant.")
             text = raw.decode("utf-8", "strict")
-            screen_sensitive({"artifact_id": item.artifact_id, "text": text})
-            sanitized = redact_secrets(text, secrets=secrets)
+            if active_sanitizer is not None:
+                sanitized = active_sanitizer.sanitize_text(
+                    text,
+                    path_label=f"handoff:{item.artifact_id}:{item.relative_path}",
+                )
+                if secrets:
+                    sanitized = redact_secrets(sanitized, secrets=secrets)
+                # Defense-in-depth: never silently export a credential pattern
+                # that a minimal or custom sanitizer failed to remove.
+                screen_sensitive({"artifact_id": item.artifact_id, "text": sanitized})
+            else:
+                screen_sensitive({"artifact_id": item.artifact_id, "text": text})
+                sanitized = redact_secrets(text, secrets=secrets)
             exported_items.append({
                 "artifact_id": item.artifact_id,
                 "relative_path": item.relative_path,
@@ -543,7 +589,7 @@ def export_selected(
         timestamp=now_iso,
     )
 
-    return {
+    result = {
         "kind": "authorized_session_export",
         "grant_id": grant.grant_id,
         "mode": grant.mode,
@@ -566,3 +612,6 @@ def export_selected(
         "items": exported_items,
         **base_disclosure(),
     }
+    if active_sanitizer is not None:
+        result["sanitization"] = active_sanitizer.report()
+    return result
