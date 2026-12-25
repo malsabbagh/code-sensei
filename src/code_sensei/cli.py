@@ -578,15 +578,15 @@ def main(argv=None):
                     schemas = {
                         "record-plan": (
                             frozenset({"run_id", "prepared_task", "plan", "attempt_id", "requested_route"}),
-                            frozenset({"operation_key", "observed_route", "method_version", "prompt_version", "qualified_skills", "input_digest", "sanitizer", "calls", "usage_cost", "limitations"}),
+                            frozenset({"operation_key", "observed_route", "method_version", "prompt_version", "qualified_skills", "sanitizer", "calls", "usage_cost", "limitations"}),
                         ),
                         "record-proposal": (
                             frozenset({"run_id", "prepared_task", "implementation_plan", "proposal", "attempt_id", "requested_route"}),
-                            frozenset({"operation_key", "observed_route", "method_version", "prompt_version", "qualified_skills", "input_digest", "predecessor_digests", "sanitizer", "calls", "usage_cost", "limitations"}),
+                            frozenset({"operation_key", "observed_route", "method_version", "prompt_version", "qualified_skills", "predecessor_digests", "sanitizer", "calls", "usage_cost", "limitations"}),
                         ),
                         "record-self-review": (
                             frozenset({"run_id", "prepared_task", "findings", "attempt_id", "requested_route"}),
-                            frozenset({"operation_key", "observed_route", "method_version", "prompt_version", "qualified_skills", "input_digest", "predecessor_digests", "sanitizer", "calls", "usage_cost", "limitations"}),
+                            frozenset({"operation_key", "observed_route", "method_version", "prompt_version", "qualified_skills", "predecessor_digests", "sanitizer", "calls", "usage_cost", "limitations"}),
                         ),
                     }
                     required_keys, optional_keys = schemas[args.action]
@@ -618,7 +618,6 @@ def main(argv=None):
                         "method_version": req.get("method_version", "1.0"),
                         "prompt_version": req.get("prompt_version", "1.0"),
                         "qualified_skills": req.get("qualified_skills", ()),
-                        "input_digest": req.get("input_digest"),
                         "sanitizer": req.get("sanitizer"),
                         "calls": req.get("calls", 1),
                         "usage_cost": req.get("usage_cost", "unknown"),

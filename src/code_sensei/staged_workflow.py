@@ -1226,6 +1226,36 @@ def _apply_invalidation_blobs(
         entry["status"] = "invalidated"
 
 
+def _receipt_identity(receipt: dict[str, Any]) -> str:
+    """Digest the full semantic receipt identity used for reaffirmation vs revision checks."""
+    return digest({
+        "output_digest": receipt["output_digest"],
+        "artifact_id": receipt["artifact_id"],
+        "requested_route": receipt["requested_route"],
+        "observed_route": receipt["observed_route"],
+        "qualified_skills": receipt["qualified_skills"],
+        "method_version": receipt["method_version"],
+        "prompt_version": receipt["prompt_version"],
+    }, exclude_digest=False)
+
+
+def _needs_dependent_invalidation(
+    store: Any,
+    prior_active: dict[str, Any] | None,
+    receipt: dict[str, Any],
+) -> bool:
+    """Return True if a new record revises the active artifact or its receipt identity."""
+    if prior_active is None:
+        return False
+    if (
+        prior_active.get("output_digest") != receipt["output_digest"]
+        or prior_active.get("artifact_id") != receipt["artifact_id"]
+    ):
+        return True
+    prior_receipt = loads(store.get_blob(prior_active["receipt_blob_sha"]))
+    return _receipt_identity(prior_receipt) != _receipt_identity(receipt)
+
+
 def _persist_stage_record(
     store: Any,
     *,
@@ -1267,10 +1297,7 @@ def _persist_stage_record(
     )
     snap_entries = list(state_snap["stages"].get(stage, []))
     snap_active = snap_entries[-1] if snap_entries else None
-    needs_invalidation = snap_active is not None and (
-        snap_active.get("output_digest") != receipt["output_digest"]
-        or snap_active.get("artifact_id") != receipt["artifact_id"]
-    )
+    needs_invalidation = _needs_dependent_invalidation(store, snap_active, receipt)
     replacements: dict[tuple[str, int], tuple[str, str]] = {}
     if needs_invalidation:
         replacements, _ = _prepare_invalidation_blobs(
@@ -1316,10 +1343,7 @@ def _persist_stage_record(
         )
         entries = list(state["stages"].get(stage, []))
         prior_active = entries[-1] if entries else None
-        if prior_active is not None and (
-            prior_active.get("output_digest") != receipt["output_digest"]
-            or prior_active.get("artifact_id") != receipt["artifact_id"]
-        ):
+        if _needs_dependent_invalidation(store, prior_active, receipt):
             if not needs_invalidation:
                 _refuse(
                     "operation_key_conflict",
@@ -1423,7 +1447,10 @@ def prepare_code_task(
     limitations = _nonempty_str_list(task_input.get("limitations", []), "limitations", allow_empty=True)
     limitations.append(_NO_LIVE_QUAL_LIMITATION)
 
-    task_input_digest = digest(task_input, exclude_digest=False)
+    normalized_task_input = copy.deepcopy(task_input)
+    if "qualified_skills" in normalized_task_input:
+        normalized_task_input["qualified_skills"] = skills
+    task_input_digest = digest(normalized_task_input, exclude_digest=False)
     body = {
         "schema": PREPARED_TASK_SCHEMA,
         "artifact_id": f"prepared-task:{run_id}:{task_input_digest[:12]}",
@@ -1464,7 +1491,7 @@ def prepare_code_task(
         usage_cost="unknown",
         limitations=limitations,
     )
-    req_digest = digest({"stage": "PreparedTask", "task_input": task_input}, exclude_digest=False)
+    req_digest = digest({"stage": "PreparedTask", "task_input": normalized_task_input}, exclude_digest=False)
     return _persist_stage_record(
         store,
         run_id=run_id,
@@ -1535,7 +1562,8 @@ def record_implementation_plan(
             _refuse("stage_scope_violation", f"Plan scope_summary path {rel!r} expands outside permitted_write_scope.")
 
     skills = _normalize_skills(qualified_skills, code="stage_artifact_invalid")
-    lims = list(limitations) + [_NO_LIVE_QUAL_LIMITATION]
+    caller_lims = _nonempty_str_list(list(limitations), "limitations", allow_empty=True, code="stage_artifact_invalid")
+    lims = caller_lims + [_NO_LIVE_QUAL_LIMITATION]
     in_digest = input_digest if input_digest is not None else digest({"prepared_task_digest": prep_digest, "prompt_version": prompt_version, "qualified_skills": skills}, exclude_digest=False)
     receipt = _make_receipt(
         stage="ImplementationPlanner",
@@ -1632,7 +1660,8 @@ def record_coder_proposal(
 
     skills = _normalize_skills(qualified_skills, code="stage_artifact_invalid")
     preds = list(predecessor_digests) if predecessor_digests is not None else [prep_digest, plan_digest]
-    lims = list(limitations) + ["WorkerProposal claims are never treated as verification evidence.", _NO_LIVE_QUAL_LIMITATION]
+    caller_lims = _nonempty_str_list(list(limitations), "limitations", allow_empty=True, code="stage_artifact_invalid")
+    lims = caller_lims + ["WorkerProposal claims are never treated as verification evidence.", _NO_LIVE_QUAL_LIMITATION]
     in_digest = input_digest if input_digest is not None else digest({"plan_digest": plan_digest, "selected_step_ids": artifact["selected_step_ids"], "attempt_id": attempt_id}, exclude_digest=False)
     receipt = _make_receipt(
         stage="Coder",
@@ -1724,7 +1753,8 @@ def record_self_review_findings(
 
     skills = _normalize_skills(qualified_skills, code="stage_artifact_invalid")
     preds = list(predecessor_digests) if predecessor_digests is not None else [prep_digest]
-    lims = list(limitations) + [_NON_SUBSTITUTION_LIMITATION, _NO_LIVE_QUAL_LIMITATION]
+    caller_lims = _nonempty_str_list(list(limitations), "limitations", allow_empty=True, code="stage_artifact_invalid")
+    lims = caller_lims + [_NON_SUBSTITUTION_LIMITATION, _NO_LIVE_QUAL_LIMITATION]
     in_digest = input_digest if input_digest is not None else digest({
         "prepared_task_digest": prep_digest,
         "actual_diff_sha256": artifact["actual_diff_sha256"],

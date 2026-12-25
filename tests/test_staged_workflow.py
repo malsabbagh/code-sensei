@@ -817,8 +817,25 @@ class StagedWorkflowEndToEndTests(unittest.TestCase):
         self.assertTrue(sr2_replay["replayed"])
         self.assertEqual(sr2_replay["invocations_performed"], 0)
 
-        # RS-132F7B(a) / RS-1FF056: re-recording an identical upstream artifact (same artifact_id &
-        # output_digest) under a fresh operation key does NOT spuriously invalidate valid dependents.
+        # RS-00F3FF: replay is stable across qualified_skills list ordering.
+        reordered = _task_input(self.run_id)
+        reordered["qualified_skills"] = [
+            _skill("code-sensei-run", "1.0.0", SKILL_SHA),
+            _skill("code-sensei-handoff", "1.0.0", SKILL2_SHA),
+        ]
+        reordered_rev = _task_input(self.run_id)
+        reordered_rev["qualified_skills"] = list(reversed(reordered["qualified_skills"]))
+        r_run = str(uuid.uuid4())
+        reordered["run_id"] = r_run
+        reordered_rev["run_id"] = r_run
+        r1 = prepare_code_task(self.store, task_input=reordered, operation_key="k-prep-order")
+        r2 = prepare_code_task(self.store, task_input=reordered_rev, operation_key="k-prep-order")
+        self.assertTrue(r2["replayed"])
+        self.assertEqual(r1["artifact"]["digest"], r2["artifact"]["digest"])
+
+        # RS-132F7B(a) / RS-6D652F: unmocked reaffirmation of identical plan content
+        # (same artifact_id, output_digest, and receipt identity) under a fresh operation key
+        # does NOT spuriously invalidate valid dependents.
         reaffirmed_plan = record_implementation_plan(
             self.store,
             run_id=self.run_id,
@@ -835,7 +852,46 @@ class StagedWorkflowEndToEndTests(unittest.TestCase):
         self.assertEqual(status_reaffirmed["stages"]["Coder"]["status"], "valid")
         self.assertEqual(status_reaffirmed["stages"]["SelfReviewer"]["status"], "valid")
 
-        # RS-1FF056: changing artifact_id alone triggers dependent invalidation even if output_digest were unchanged.
+        # RS-C9D6F8: changing receipt identity (prompt_version or requested_route) on a
+        # re-recorded identical artifact invalidates valid dependents.
+        record_implementation_plan(
+            self.store,
+            run_id=self.run_id,
+            operation_key="k-plan-1-prompt-bump",
+            prepared_task=prepared,
+            plan=_raw_plan(prepared),
+            attempt_id="plan-1-prompt-bump",
+            requested_route={"provider": "local-planner", "model": "planner-v2"},
+            prompt_version="2.0",
+            qualified_skills=[_skill("code-sensei-prepare")],
+        )
+        status_prompt_bump = inspect_staged_workflow(self.store, run_id=self.run_id)
+        self.assertEqual(status_prompt_bump["stages"]["Coder"]["status"], "invalidated")
+        self.assertEqual(status_prompt_bump["stages"]["SelfReviewer"]["status"], "invalidated")
+
+        # Re-record valid Coder + SelfReviewer before route-change check.
+        record_coder_proposal(
+            self.store,
+            run_id=self.run_id,
+            operation_key="k-coder-after-prompt-bump",
+            prepared_task=prepared,
+            implementation_plan=plan,
+            proposal=_raw_proposal(prepared, plan),
+            attempt_id="coder-after-prompt-bump",
+            requested_route={"provider": "local-default", "model": "default-v1"},
+        )
+        record_self_review_findings(
+            self.store,
+            run_id=self.run_id,
+            operation_key="k-sr-after-prompt-bump",
+            prepared_task=prepared,
+            findings=_raw_self_review(prepared, head=HEAD2, diff_text=DIFF2, findings=[], clean=True),
+            attempt_id="sr-after-prompt-bump",
+            requested_route={"provider": "local-reviewer", "model": "reviewer-v1"},
+        )
+
+        # RS-1FF056 / RS-6D652F: defensive guard test (mocked _seal_artifact simulates an
+        # otherwise unreachable SHA-256 collision where artifact_id changes while output_digest stays equal).
         from unittest import mock as _mock
         renamed_plan_raw = _raw_plan(prepared)
         renamed_plan_raw["artifact_id"] = "plan-custom-renamed-id"
@@ -848,6 +904,7 @@ class StagedWorkflowEndToEndTests(unittest.TestCase):
                 plan=renamed_plan_raw,
                 attempt_id="plan-1-renamed",
                 requested_route={"provider": "local-planner", "model": "planner-v2"},
+                prompt_version="2.0",
                 qualified_skills=[_skill("code-sensei-prepare")],
             )
         status_renamed = inspect_staged_workflow(self.store, run_id=self.run_id)
@@ -924,7 +981,7 @@ class StagedWorkflowEndToEndTests(unittest.TestCase):
         self.assertEqual(status["stages"]["ImplementationPlanner"]["status"], "valid")
         self.assertEqual(status["stages"]["Coder"]["status"], "invalidated")
         self.assertEqual(status["stages"]["SelfReviewer"]["status"], "invalidated")
-        self.assertEqual(status["stages"]["Coder"]["invalidated_count"], 3)
+        self.assertEqual(status["stages"]["Coder"]["invalidated_count"], 4)
         self.assertEqual(
             status["stages"]["Coder"]["active_receipt"]["invalidation"]["revised_artifact_id"],
             "plan-custom-renamed-id",
@@ -1095,6 +1152,26 @@ class StagedWorkflowEndToEndTests(unittest.TestCase):
         )
         self.assertEqual(rc_extra, 2)
         self.assertEqual(err_extra["errors"][0]["code"], "stage_artifact_invalid")
+
+        # RS-D2564E: CLI rejects untrusted input_digest override
+        plan_digest_override = base / "plan-digest-override.json"
+        plan_digest_override.write_text(json.dumps({
+            "run_id": run_id,
+            "operation_key": "cli-plan-override",
+            "prepared_task": prepared,
+            "plan": _raw_plan(prepared),
+            "attempt_id": "cli-plan-override",
+            "requested_route": {"provider": "local-planner", "model": "planner-v2"},
+            "input_digest": "0" * 64,
+        }), encoding="utf-8")
+        rc_ov, err_ov = _run_cli(
+            "--state-dir", str(state),
+            "staged-workflow", "record-plan",
+            "--request", str(plan_digest_override),
+            "--json",
+        )
+        self.assertEqual(rc_ov, 2)
+        self.assertEqual(err_ov["errors"][0]["code"], "stage_artifact_invalid")
 
         rc, plan_out = _run_cli("--state-dir", str(state), "staged-workflow", "record-plan", "--request", str(plan_req_path), "--json")
         self.assertEqual(rc, 0)

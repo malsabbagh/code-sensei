@@ -10,11 +10,14 @@ CodeTaskInput/v1 -> PreparedTask/v1
                  -> SelfReviewer          (SelfReviewInput/v1         -> RepairFindings/v1)
 ```
 
-> **Scope & Honesty Boundary:** This module (`code_sensei.staged_workflow`) is a
-> target contract and durable orchestration layer. It does **not** claim live
-> multi-agent vendor qualification, does **not** enable hidden fallback across
-> providers or models, and does **not** substitute for independent `ReviewSensei`
-> or `QASensei` verification.
+> **Scope & Honesty Boundary:** This module (`code_sensei.staged_workflow`)
+> records **offline contract and orchestration metadata only** (matching
+> `story_routing` and `requirement_handoff`, with caller trust bounded by OS
+> access to `--state-dir`). It does **not** mutate Git worktrees, does **not**
+> dispatch live executors, does **not** claim live multi-agent vendor
+> qualification, does **not** enable hidden fallback across providers or models,
+> and confers **no** execution, review, QA, or publication authority. Independent
+> `ReviewSensei` and `QASensei` verification remain mandatory.
 
 ## Schemas (`src/code_sensei/resources/schemas/v2.14/`)
 
