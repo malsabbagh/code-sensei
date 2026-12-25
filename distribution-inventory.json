@@ -738,6 +738,7 @@
     "tests/test_cursor_store.py",
     "tests/test_cutover_history.py",
     "tests/test_delivery_integrity.py",
+    "tests/test_delivery_integrity_integrated.py",
     "tests/test_distribution.py",
     "tests/test_docker_backend.py",
     "tests/test_evidence.py",
