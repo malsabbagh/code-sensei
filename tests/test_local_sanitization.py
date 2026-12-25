@@ -16,7 +16,8 @@ from unittest.mock import patch
 
 from code_sensei import local_provider_runtime as owner
 from code_sensei.api import RunService
-from code_sensei.autofix import sanitize_repair_context
+from code_sensei.autofix import propose as autofix_propose, sanitize_repair_context
+from code_sensei.autofix_contract import operation_key as autofix_operation_key
 from code_sensei.cli import main as cli_main
 from code_sensei.errors import CodeSenseiError
 from code_sensei.local_provider_tasks import prepare_task, render_prompt, verify_task
@@ -27,6 +28,7 @@ from code_sensei.sanitization import (
     REPORT_SCHEMA,
     SANITIZER_VERSION,
     SanitizationSession,
+    adapt_local_sanitizer,
     sanitize_context_payload,
     sanitize_outbound_call,
     validate_sanitization_report,
@@ -308,6 +310,113 @@ class LocalSanitizationCoreTests(unittest.TestCase):
             helper_res = sanitize_context_payload({"ip": SYNTH_IPV4}, path_label="helper")
             self.assertNotIn(SYNTH_IPV4, json.dumps(helper_res))
 
+    def test_custom_backend_finding_counts_and_strict_whole_field(self):
+        class CountingBackend:
+            name = "counting-backend/1.0"
+
+            def sanitize_text(self, text, *, field_name=None):
+                return text.replace("TOK", "<<CS_CUSTOM_1>>"), [
+                    {"category": "SECRET", "count": 3, "whole_field": "yes"},  # non-bool ignored
+                    {"category": "SENSITIVE_FIELD", "count": 2, "whole_field": True},
+                ]
+
+        session = SanitizationSession(task_scope="counts-test", backend=CountingBackend())
+        session.sanitize_text("TOK TOK TOK", path_label="p")
+        report = session.report()
+        validate_sanitization_report(report)
+        self.assertEqual(report["redaction_count"], 5)
+        self.assertEqual(report["whole_field_replacements"], 2)
+
+        for bad_count in (True, -1, 1.5, "2"):
+            class BadCountBackend:
+                name = "bad-count/1.0"
+
+                def sanitize_text(self, text, *, field_name=None):
+                    return text, [{"category": "SECRET", "count": bad_count}]
+
+            bad_session = SanitizationSession(task_scope="bad-count", backend=BadCountBackend())
+            with self.assertRaises(CodeSenseiError) as ctx:
+                bad_session.sanitize_text("hello", path_label="p")
+            self.assertEqual(ctx.exception.code, "sanitization_unavailable")
+
+    def test_sanitize_context_payload_handles_bytes_safely(self):
+        res = sanitize_context_payload(
+            {"note": f"owner {SYNTH_EMAIL}".encode("utf-8"), "items": [b"ok", SYNTH_IPV4.encode("utf-8")]},
+            path_label="bytes-ctx",
+        )
+        encoded = json.dumps(res)
+        self.assertNotIn(SYNTH_EMAIL, encoded)
+        self.assertNotIn(SYNTH_IPV4, encoded)
+        validate_sanitization_report(res["report"])
+
+        with self.assertRaises(CodeSenseiError) as ctx:
+            sanitize_context_payload({"bad": b"\xff\xfe"}, path_label="bad-bytes")
+        self.assertEqual(ctx.exception.code, "sanitization_unavailable")
+
+    def test_luhn_credit_card_detection(self):
+        # Standard synthetic Luhn-valid Visa/MC test numbers vs non-Luhn and epoch ms.
+        visa_sep = "4111-1111-1111-1111"
+        visa_raw = "4242424242424242"
+        amex_sep = "3782 822463 10005"
+        non_luhn = "4111-1111-1111-1112"
+        epoch_ms = "1798180000000"
+        session = SanitizationSession(task_scope="luhn-test")
+        text = f"v1={visa_sep} v2={visa_raw} a={amex_sep} bad={non_luhn} ts={epoch_ms}"
+        out = session.sanitize_text(text, path_label="cards")
+        report = session.report()
+        validate_sanitization_report(report)
+        self.assertNotIn(visa_sep, out)
+        self.assertNotIn(visa_raw, out)
+        self.assertNotIn(amex_sep, out)
+        self.assertIn(non_luhn, out)
+        self.assertIn(epoch_ms, out)
+        self.assertIn("CREDIT_CARD", report["categories_detected"])
+        self.assertEqual(report["redaction_count"], 3)
+
+    def test_adapt_local_sanitizer_daybreak_interop(self):
+        class FakeTextResult:
+            def __init__(self, text, replacements=0, removed_fields=0):
+                self.text = text
+                self.replacements = replacements
+                self.removed_fields = removed_fields
+
+        class DaybreakTextSanitizer:
+            schema = "sensei-local-sanitizer/1"
+
+            def text(self, value, field_name=None):
+                if SYNTH_EMAIL in value:
+                    return FakeTextResult(value.replace(SYNTH_EMAIL, "<E1>"), replacements=1, removed_fields=0)
+                return FakeTextResult(value, replacements=0, removed_fields=0)
+
+            def check_restriction(self, *, text, path_label, field_name):
+                if "BLOCK_ME" in text:
+                    return {"action": "block", "reason": "daybreak"}
+                return {"action": "allow"}
+
+        class DaybreakProjectSanitizer:
+            name = "daybreak-project/1"
+
+            def project(self, value):
+                return {"text": value.replace("TOK", "<P1>"), "replacements": ["TOK"], "removed_fields": ["f1"]}
+
+        backend1 = adapt_local_sanitizer(DaybreakTextSanitizer())
+        s1 = SanitizationSession(task_scope="daybreak-text", backend=backend1)
+        self.assertEqual(s1.sanitize_text(f"mail {SYNTH_EMAIL}", path_label="p"), "mail <E1>")
+        self.assertEqual(s1.report()["redaction_count"], 1)
+        with self.assertRaises(CodeSenseiError) as ctx:
+            s1.sanitize_text("BLOCK_ME", path_label="p")
+        self.assertEqual(ctx.exception.code, "sanitization_restricted")
+
+        backend2 = adapt_local_sanitizer(DaybreakProjectSanitizer())
+        s2 = SanitizationSession(task_scope="daybreak-proj", backend=backend2)
+        self.assertEqual(s2.sanitize_text("x=TOK", path_label="p"), "x=<P1>")
+        self.assertEqual(s2.report()["redaction_count"], 2)
+        self.assertEqual(s2.report()["whole_field_replacements"], 1)
+
+        with self.assertRaises(CodeSenseiError) as bad:
+            adapt_local_sanitizer(object())
+        self.assertEqual(bad.exception.code, "sanitization_unavailable")
+
 
 @unittest.skipUnless(os.name == "posix" and shutil.which("git", path=os.defpath), "POSIX Git required")
 class LocalSanitizationIntegrationTests(unittest.TestCase):
@@ -504,6 +613,331 @@ class LocalSanitizationIntegrationTests(unittest.TestCase):
         ).fetchone()[0]
         self.assertEqual(claims, 0)
 
+    def test_runtime_invalid_sanitization_mode_makes_zero_reservations_or_claims(self):
+        self.configure("codex")
+        req = {
+            "repository": str(self.repo),
+            "base_commit": self.base,
+            "task": "Create new.py.",
+            "read_paths": ["reference.txt"],
+            "writable_paths": ["new.py"],
+            "sanitization_mode": "sanitize-and-typo",
+        }
+        with patch.object(owner, "_process") as proc:
+            for call in (
+                lambda: owner.run(self.service._store, "codex", request=req),
+                lambda: owner.run_once(self.service._store, "codex", request=req, output=None, key="bad-mode-key"),
+            ):
+                with self.assertRaises(CodeSenseiError) as ctx:
+                    call()
+                self.assertEqual(ctx.exception.code, "provider_task_invalid")
+                self.assertEqual(ctx.exception.effect_outcome, "not_sent")
+            proc.assert_not_called()
+        self.assertIsNone(self.service._store.setting("configured-provider-operation:bad-mode-key"))
+        claims = self.service._store.db.execute(
+            "SELECT count(*) FROM settings WHERE name LIKE 'configured-provider-claim:%'"
+        ).fetchone()[0]
+        self.assertEqual(claims, 0)
+
+    def test_runtime_reject_mode_does_not_invoke_sanitization_backend(self):
+        self.configure("codex")
+        # Commit a clean file so reject mode passes screen_sensitive.
+        (self.repo / "clean.txt").write_text("public clean text\n", encoding="utf-8")
+        self.git("add", "clean.txt")
+        self.git("commit", "-m", "Clean file")
+        clean_base = self.git("rev-parse", "HEAD")
+
+        class SpyBackend:
+            name = "spy-backend/1.0"
+
+            def __init__(self):
+                self.calls = 0
+
+            def sanitize_text(self, text, *, field_name=None):
+                self.calls += 1
+                return text, []
+
+        spy = SpyBackend()
+
+        def fake_process(config, prepared, invocation, *, output_chunk, cancelled, spawned):
+            observed = 0
+
+            def emit(stream, data):
+                nonlocal observed
+                observed += len(data)
+                output_chunk(stream, data)
+
+            receipt = ProcessReceipt("synthetic-reject", 100, 100, 101, 1234567, self.sha)
+            spawned(receipt)
+            response = {"bundle_digest": prepared["bundle_digest"], "changes": {"new.py": "ok = True\n"}}
+            emit("stdout", wire({"type": "thread.started", "thread_id": "s"}, {"type": "turn.completed"}))
+            res_file = Path(prepared["result_file"])
+            res_file.write_bytes(canonical_bytes(response))
+            res_file.chmod(0o600)
+            return {
+                "receipt": receipt.to_dict(), "root_exit_code": 0, "root_exit_observed": True,
+                "group_termination_confirmed": True, "descendant_cessation": "unknown",
+                "timed_out": False, "cancelled": False, "output_limited": False,
+                "observed_output_bytes": observed, "termination_confirmed": False,
+            }
+
+        req = {
+            "repository": str(self.repo),
+            "base_commit": clean_base,
+            "task": "Create new.py.",
+            "read_paths": ["clean.txt"],
+            "writable_paths": ["new.py"],
+            "sanitization_mode": "reject",
+        }
+        with patch.object(owner, "_process", side_effect=fake_process):
+            result = owner.run(self.service._store, "codex", request=req, _sanitization_backend=spy)
+        self.assertEqual(result["state"], "proposal_ready")
+        self.assertEqual(spy.calls, 0)
+
+    def test_runtime_sanitizes_once_even_with_non_idempotent_backend(self):
+        self.configure("codex")
+
+        class NonIdempotentBackend:
+            name = "non-idempotent/1.0"
+
+            def __init__(self):
+                self.calls = {}
+
+            def sanitize_text(self, text, *, field_name=None):
+                self.calls[text] = self.calls.get(text, 0) + 1
+                count = sum(self.calls.values())
+                out = text.replace(SYNTH_EMAIL, f"<<NONIDEM_{count}>>")
+                return out, ([{"category": "EMAIL", "count": 1}] if out != text else [])
+
+        backend = NonIdempotentBackend()
+
+        def fake_process(config, prepared, invocation, *, output_chunk, cancelled, spawned):
+            observed = 0
+
+            def emit(stream, data):
+                nonlocal observed
+                observed += len(data)
+                output_chunk(stream, data)
+
+            receipt = ProcessReceipt("synthetic-nonidem", 100, 100, 101, 1234567, self.sha)
+            spawned(receipt)
+            response = {"bundle_digest": prepared["bundle_digest"], "changes": {"new.py": "ok = True\n"}}
+            emit("stdout", wire({"type": "thread.started", "thread_id": "s"}, {"type": "turn.completed"}))
+            res_file = Path(prepared["result_file"])
+            res_file.write_bytes(canonical_bytes(response))
+            res_file.chmod(0o600)
+            return {
+                "receipt": receipt.to_dict(), "root_exit_code": 0, "root_exit_observed": True,
+                "group_termination_confirmed": True, "descendant_cessation": "unknown",
+                "timed_out": False, "cancelled": False, "output_limited": False,
+                "observed_output_bytes": observed, "termination_confirmed": False,
+            }
+
+        req = {
+            "repository": str(self.repo),
+            "base_commit": self.base,
+            "task": f"Handle {SYNTH_EMAIL}.",
+            "read_paths": ["reference.txt"],
+            "writable_paths": ["new.py"],
+            "sanitization_mode": "sanitize-and-continue",
+        }
+        with patch.object(owner, "_process", side_effect=fake_process):
+            result = owner.run(self.service._store, "codex", request=req, _sanitization_backend=backend)
+        self.assertEqual(result["state"], "proposal_ready")
+        # Each unique source string (task + reference.txt) was sanitized exactly once.
+        self.assertTrue(all(c == 1 for c in backend.calls.values()), backend.calls)
+        self.assertEqual(result["sanitization"]["redaction_count"], 2)
+
+    def test_run_once_creates_session_from_request_sanitization_mode(self):
+        self.configure("codex")
+
+        def fake_process(config, prepared, invocation, *, output_chunk, cancelled, spawned):
+            for secret in (SYNTH_EMAIL, SYNTH_CRED_URL, SYNTH_GH, SYNTH_IPV4):
+                self.assertNotIn(secret.encode(), invocation["stdin"])
+            observed = 0
+
+            def emit(stream, data):
+                nonlocal observed
+                observed += len(data)
+                output_chunk(stream, data)
+
+            receipt = ProcessReceipt("synthetic-run-once", 100, 100, 101, 1234567, self.sha)
+            spawned(receipt)
+            response = {"bundle_digest": prepared["bundle_digest"], "changes": {"new.py": "ok = True\n"}}
+            emit("stdout", wire({"type": "thread.started", "thread_id": "s"}, {"type": "turn.completed"}))
+            res_file = Path(prepared["result_file"])
+            res_file.write_bytes(canonical_bytes(response))
+            res_file.chmod(0o600)
+            return {
+                "receipt": receipt.to_dict(), "root_exit_code": 0, "root_exit_observed": True,
+                "group_termination_confirmed": True, "descendant_cessation": "unknown",
+                "timed_out": False, "cancelled": False, "output_limited": False,
+                "observed_output_bytes": observed, "termination_confirmed": False,
+            }
+
+        req = {
+            "repository": str(self.repo),
+            "base_commit": self.base,
+            "task": f"Create new.py for {SYNTH_EMAIL}.",
+            "read_paths": ["reference.txt"],
+            "writable_paths": ["new.py"],
+            "sanitization_mode": "sanitize-and-continue",
+        }
+        with patch.object(owner, "_process", side_effect=fake_process):
+            result = owner.run_once(self.service._store, "codex", request=req, output=None, key="once-136")
+        self.assertEqual(result["state"], "proposal_ready")
+        validate_sanitization_report(result["sanitization"])
+        self.assertEqual(result["sanitization"]["status"], "sanitized")
+
+    def test_workspace_binds_original_and_effective_plan_digests(self):
+        # Build a raw plan containing sensitive text via _observe_raw_plan + sealing,
+        # then sanitize at workspace staging time to prove original vs effective digest binding.
+        from code_sensei.local_provider_tasks import _intent, _observe_raw_plan
+        from code_sensei.validation import digest as json_digest
+        raw_plan = _observe_raw_plan(
+            self.repo,
+            base_commit=self.base,
+            task="Prepare workspace.",
+            provider="codex",
+            model="synthetic-model",
+            reasoning_effort="high",
+            read_paths=["reference.txt"],
+            writable_paths=["new.py"],
+        )
+        raw_plan["intent_digest"] = _intent(raw_plan)
+        raw_plan["digest"] = json_digest(raw_plan)
+
+        session = SanitizationSession(task_scope="ws-digests")
+        ws = self.root / "ws-digests"
+        ctrl = self.root / "ctrl-digests"
+        ws.mkdir(mode=0o700)
+        ctrl.mkdir(mode=0o700)
+        receipt = prepare_owned_workspace(raw_plan, workspace=ws, control_root=ctrl, sanitization_session=session)
+        self.assertEqual(receipt["plan_digest"], raw_plan["digest"])
+        self.assertEqual(receipt["original_plan_digest"], raw_plan["digest"])
+        self.assertNotEqual(receipt["effective_plan_digest"], raw_plan["digest"])
+        self.assertIsNone(verify_owned_workspace(raw_plan, workspace=ws, receipt=receipt, sanitization_session=session))
+
+        tampered = {**receipt, "effective_plan_digest": "0" * 64}
+        tampered["digest"] = json_digest(tampered)
+        with self.assertRaises(CodeSenseiError) as ctx:
+            verify_owned_workspace(raw_plan, workspace=ws, receipt=tampered, sanitization_session=session)
+        self.assertEqual(ctx.exception.code, "provider_workspace_invalid")
+
+        ws_text = (ws / "reference.txt").read_text(encoding="utf-8")
+        for secret in (SYNTH_EMAIL, SYNTH_CRED_URL, SYNTH_GH, SYNTH_IPV4):
+            self.assertNotIn(secret, ws_text)
+        self.assertEqual((self.repo / "reference.txt").read_text(encoding="utf-8"), self.source_content)
+
+    def test_autofix_propose_sanitizes_sensitive_source_and_continues(self):
+        cfg_view = self.configure("codex")
+        # Create a 2-commit repo where head contains a synthetic secret in the target file.
+        repo2 = self.root / "autofix-repo"
+        repo2.mkdir()
+        def git2(*args, binary=False):
+            out = subprocess.run(
+                ["git", "-c", "core.hooksPath=" + os.devnull, "-c", "commit.gpgsign=false", "-C", str(repo2), *args],
+                capture_output=True, check=True, timeout=15,
+            ).stdout
+            return out if binary else out.decode().strip()
+
+        git2("init", "-b", "main")
+        git2("config", "user.name", "Synthetic Operator")
+        git2("config", "user.email", "synthetic@example.invalid")
+        (repo2 / "rules.txt").write_text("No secrets.\n", encoding="utf-8")
+        (repo2 / "stock.py").write_text("def f():\n    return 1\n", encoding="utf-8")
+        git2("add", ".")
+        git2("commit", "-m", "Base")
+        base_sha = git2("rev-parse", "HEAD")
+        sensitive_body = f"TOKEN = '{SYNTH_GH}'\nOWNER = '{SYNTH_EMAIL}'\ndef f():\n    return 2\n"
+        (repo2 / "stock.py").write_text(sensitive_body, encoding="utf-8")
+        git2("add", "stock.py")
+        git2("commit", "-m", "Head with synthetic secret")
+        head_sha = git2("rev-parse", "HEAD")
+        tree_sha = git2("rev-parse", "HEAD^{tree}")
+        diff = git2(
+            "diff", "--no-ext-diff", "--no-textconv", "--binary", "--full-index", "--no-renames",
+            "--no-color", "--src-prefix=a/", "--dst-prefix=b/", "--diff-algorithm=myers",
+            "--no-indent-heuristic", "-U3", base_sha, head_sha, "--", binary=True,
+        )
+        req_body = {
+            "schema": "sensei.autofix-request/1",
+            "repository": "example/autofix-demo",
+            "repository_id": 1,
+            "pull_request": 7,
+            "head_repository_id": 1,
+            "head_ref": "fix/demo",
+            "review_id": 1,
+            "actor_id": 1,
+            "source_kind": "cli",
+            "source_id": None,
+            "source_sha256": "1" * 64,
+            "base_sha": base_sha,
+            "merge_base_sha": base_sha,
+            "head_sha": head_sha,
+            "tree_sha": tree_sha,
+            "result_sha256": "2" * 64,
+            "finding_id": "3" * 64,
+            "evidence_sha256": "4" * 64,
+            "diff_sha256": hashlib.sha256(diff).hexdigest(),
+            "policy_sha256": "5" * 64,
+            "oracle_sha256": "6" * 64,
+            "configuration_sha256": cfg_view["configuration_digest"],
+            "expires_at": 4102444800,
+            "behavior": "Return 3 from f().",
+            "files": [
+                {"path": "rules.txt", "access": "read", "mode": "100644", "blob_sha": git2("rev-parse", "HEAD:rules.txt")},
+                {"path": "stock.py", "access": "write", "mode": "100644", "blob_sha": git2("rev-parse", "HEAD:stock.py")},
+            ],
+            "provider": "codex",
+            "model": "synthetic-model",
+            "effects": ["propose"],
+        }
+        req = {**req_body, "operation_key": autofix_operation_key(req_body)}
+
+        def fake_process(config, prepared, invocation, *, output_chunk, cancelled, spawned):
+            for secret in (SYNTH_GH, SYNTH_EMAIL):
+                self.assertNotIn(secret.encode(), invocation["stdin"])
+                ws_text = (Path(prepared["workspace"]) / "stock.py").read_bytes()
+                self.assertNotIn(secret.encode(), ws_text)
+            observed = 0
+
+            def emit(stream, data):
+                nonlocal observed
+                observed += len(data)
+                output_chunk(stream, data)
+
+            receipt = ProcessReceipt("synthetic-autofix", 100, 100, 101, 1234567, self.sha)
+            spawned(receipt)
+            response = {"bundle_digest": prepared["bundle_digest"], "changes": {"stock.py": "def f():\n    return 3\n"}}
+            emit("stdout", wire({"type": "thread.started", "thread_id": "af"}, {"type": "turn.completed"}))
+            res_file = Path(prepared["result_file"])
+            res_file.write_bytes(canonical_bytes(response))
+            res_file.chmod(0o600)
+            return {
+                "receipt": receipt.to_dict(), "root_exit_code": 0, "root_exit_observed": True,
+                "group_termination_confirmed": True, "descendant_cessation": "unknown",
+                "timed_out": False, "cancelled": False, "output_limited": False,
+                "observed_output_bytes": observed, "termination_confirmed": False,
+            }
+
+        with patch.object(owner, "_process", side_effect=fake_process):
+            result = autofix_propose(self.service._store, req, repository=str(repo2))
+        self.assertEqual(result["state"], "proposal_ready", result)
+        # Closed 11-key sensei.autofix-result/1 contract preserved.
+        self.assertEqual(
+            set(result),
+            {
+                "schema", "state", "reason", "operation_key", "request_sha256",
+                "configuration_sha256", "run_id", "plan_sha256", "patch_sha256",
+                "proposal_sha256", "provenance",
+            },
+        )
+        run_record = self.service._store.setting("provider-run:" + result["run_id"])
+        validate_sanitization_report(run_record["sanitization"])
+        self.assertEqual(run_record["sanitization"]["status"], "sanitized")
+        self.assertEqual((repo2 / "stock.py").read_text(encoding="utf-8"), sensitive_body)
+
     def test_workspace_direct_sanitization_leaves_source_untouched(self):
         session = SanitizationSession(task_scope="ws-direct")
         plan = prepare_task(
@@ -630,6 +1064,32 @@ class SessionSharingSanitizationTests(unittest.TestCase):
                     sanitize_and_continue=True,
                 )
             self.assertEqual(ctx.exception.code, "execution_native_continuation_unsupported")
+
+            # Defense-in-depth: if a minimal custom sanitizer misses a credential
+            # caught by screen_sensitive, export_selected must still refuse.
+            class NoopBackend:
+                name = "noop-minimal/1.0"
+
+                def sanitize_text(self, text, *, field_name=None):
+                    return text, []
+
+            with self.assertRaises(CodeSenseiError) as leak_ctx:
+                export_selected(
+                    policy=SharingPolicy(enabled=True, approved_destinations=frozenset({"dest-alpha"})),
+                    grant=grant,
+                    payloads={"a1": raw_a, "a2": raw_b},
+                    target_cli_name="claude-code",
+                    target_cli_version="2.0.0",
+                    requested_destination="dest-alpha",
+                    requested_owner="owner-alice",
+                    worker_id="worker-1",
+                    ownership=SessionOwnershipRegistry(),
+                    ledger=ledger,
+                    now_utc=datetime(2026, 12, 25, 6, 0, 0, tzinfo=timezone.utc),
+                    sanitize_and_continue=True,
+                    sanitization_backend=NoopBackend(),
+                )
+            self.assertEqual(leak_ctx.exception.code, "sensitive_input")
 
 
 if __name__ == "__main__":

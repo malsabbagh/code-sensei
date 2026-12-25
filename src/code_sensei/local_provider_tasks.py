@@ -131,11 +131,10 @@ def _intent(plan):
         "backend", "model", "reasoning_effort", "context_policy", "read_context", "writable_outputs")})
 
 
-def prepare_task(repository, *, base_commit, task, provider, model, reasoning_effort,
-                 writable_paths, read_paths=(), backend=None, context_policy="include",
-                 artifact_format="file-replacements/1", sanitization_mode="reject",
-                 sanitization_session=None):
-    """Observe clean selected Git text and explicit outputs; perform no writes."""
+def _observe_raw_plan(repository, *, base_commit, task, provider, model, reasoning_effort,
+                      writable_paths, read_paths=(), backend=None, context_policy="include",
+                      artifact_format="file-replacements/1"):
+    """Observe clean selected Git text and explicit outputs without screening or writes."""
     if os.name != "posix":
         _fail("provider_task_observer_unsupported", "The current owned Git observer supports POSIX hosts.")
     if type(base_commit) is not str or not re.fullmatch(r"[a-f0-9]{40}", base_commit):
@@ -149,8 +148,6 @@ def prepare_task(repository, *, base_commit, task, provider, model, reasoning_ef
         _fail("provider_task_invalid", "Select an explicit context policy.")
     if type(artifact_format) is not str or artifact_format not in ARTIFACT_FORMATS:
         _fail("provider_task_artifact_unsupported", "Select a versioned proposal representation.")
-    if type(sanitization_mode) is not str or sanitization_mode not in SANITIZATION_MODES:
-        _fail("provider_task_invalid", "Select a supported sanitization mode.")
     reads, writes = _scope(read_paths, writable_paths)
     from .workspace import git
     observed = _repository(repository)
@@ -163,12 +160,63 @@ def prepare_task(repository, *, base_commit, task, provider, model, reasoning_ef
         _fail("provider_task_snapshot_limit", "Combined snapshots exceed their finite limit.")
     if _repository(root) != observed:
         _fail("provider_task_base_changed", "Repository identity changed during snapshot observation.")
+    return {"format": FORMAT, "repository_identity": observed["identity"], "base_commit": base_commit,
+        "base_tree": git(root, "rev-parse", base_commit + "^{tree}"), "task": task, "provider": provider,
+        "backend": backend, "model": model, "reasoning_effort": reasoning_effort, "context_policy": context_policy,
+        "artifact_format": artifact_format, "read_context": before, "writable_outputs": outputs,
+        "snapshot_provenance": "observed-selected-git", "manual_application_required": True,
+        "automatic_retry_allowed": False}
+
+
+def _provenance(plan):
+    """Non-sanitized repository provenance used to verify a sanitized plan without re-running backends."""
+    def role_provenance(entries):
+        return {
+            path: None if snap is None else {"git_blob": snap["git_blob"], "git_mode": snap["git_mode"]}
+            for path, snap in entries.items()
+        }
+    return {
+        "repository_identity": plan["repository_identity"],
+        "base_commit": plan["base_commit"],
+        "base_tree": plan["base_tree"],
+        "provider": plan["provider"],
+        "backend": plan["backend"],
+        "model": plan["model"],
+        "reasoning_effort": plan["reasoning_effort"],
+        "context_policy": plan["context_policy"],
+        "artifact_format": plan["artifact_format"],
+        "read_context": role_provenance(plan["read_context"]),
+        "writable_outputs": role_provenance(plan["writable_outputs"]),
+    }
+
+
+def prepare_task(repository, *, base_commit, task, provider, model, reasoning_effort,
+                 writable_paths, read_paths=(), backend=None, context_policy="include",
+                 artifact_format="file-replacements/1", sanitization_mode="reject",
+                 sanitization_session=None):
+    """Observe clean selected Git text and explicit outputs; perform no writes."""
+    if type(sanitization_mode) is not str or sanitization_mode not in SANITIZATION_MODES:
+        _fail("provider_task_invalid", "Select a supported sanitization mode.")
+    plan = _observe_raw_plan(
+        repository,
+        base_commit=base_commit,
+        task=task,
+        provider=provider,
+        model=model,
+        reasoning_effort=reasoning_effort,
+        writable_paths=writable_paths,
+        read_paths=read_paths,
+        backend=backend,
+        context_policy=context_policy,
+        artifact_format=artifact_format,
+    )
     if sanitization_mode == "sanitize-and-continue":
         session = sanitization_session or SanitizationSession(
             task_scope=f"prepare:{provider}:{base_commit}"
         )
-        task = session.sanitize_text(task, path_label="task")
-        for role, group in (("read_context", before), ("writable_outputs", outputs)):
+        plan["task"] = session.sanitize_text(plan["task"], path_label="task")
+        for role in ("read_context", "writable_outputs"):
+            group = plan[role]
             for rel_path in sorted(group):
                 snapshot = group[rel_path]
                 if snapshot is None:
@@ -186,15 +234,9 @@ def prepare_task(repository, *, base_commit, task, provider, model, reasoning_ef
                         "sha256": hashlib.sha256(raw).hexdigest(),
                         "bytes": len(raw),
                     }
-        if sum(x["bytes"] for x in [*before.values(), *outputs.values()] if x is not None) > MAX_SNAPSHOT_BYTES:
+        if sum(x["bytes"] for x in [*plan["read_context"].values(), *plan["writable_outputs"].values()] if x is not None) > MAX_SNAPSHOT_BYTES:
             _fail("provider_task_snapshot_limit", "Combined sanitized snapshots exceed their finite limit.")
-    plan = {"format": FORMAT, "repository_identity": observed["identity"], "base_commit": base_commit,
-        "base_tree": git(root, "rev-parse", base_commit + "^{tree}"), "task": task, "provider": provider,
-        "backend": backend, "model": model, "reasoning_effort": reasoning_effort, "context_policy": context_policy,
-        "artifact_format": artifact_format, "read_context": before, "writable_outputs": outputs,
-        "snapshot_provenance": "observed-selected-git", "manual_application_required": True,
-        "automatic_retry_allowed": False}
-    if sanitization_mode == "reject":
+    else:
         screen_sensitive({k: v for k, v in plan.items() if k != "repository_identity"})
     plan["intent_digest"] = _intent(plan)
     plan["digest"] = digest(plan)
@@ -254,8 +296,33 @@ def validate_plan(plan):
 
 
 def verify_task(plan, *, repository, sanitization_mode="reject", sanitization_session=None):
-    """Reobserve the owner-selected repository instead of trusting sealed JSON."""
+    """Reobserve the owner-selected repository instead of trusting sealed JSON.
+
+    In ``sanitize-and-continue`` mode, verifies exact repository provenance
+    (commit, tree, identity, file roles, git blobs, and modes) without re-running
+    the sanitizer backend, preventing double-counting or mutation on non-idempotent
+    custom backends.
+    """
     validate_plan(plan)
+    if type(sanitization_mode) is not str or sanitization_mode not in SANITIZATION_MODES:
+        _fail("provider_task_invalid", "Select a supported sanitization mode.")
+    if sanitization_mode == "sanitize-and-continue":
+        raw = _observe_raw_plan(
+            repository,
+            base_commit=plan["base_commit"],
+            task=plan["task"],
+            provider=plan["provider"],
+            backend=plan["backend"],
+            model=plan["model"],
+            reasoning_effort=plan["reasoning_effort"],
+            writable_paths=list(plan["writable_outputs"]),
+            read_paths=list(plan["read_context"]),
+            context_policy=plan["context_policy"],
+            artifact_format=plan["artifact_format"],
+        )
+        if canonical_bytes(_provenance(raw)) != canonical_bytes(_provenance(plan)):
+            _fail("provider_task_plan_changed", "The actual repository/snapshots differ from the reviewed plan.")
+        return plan
     fresh = prepare_task(repository, base_commit=plan["base_commit"], task=plan["task"], provider=plan["provider"],
         backend=plan["backend"], model=plan["model"], reasoning_effort=plan["reasoning_effort"],
         writable_paths=list(plan["writable_outputs"]), read_paths=list(plan["read_context"]),

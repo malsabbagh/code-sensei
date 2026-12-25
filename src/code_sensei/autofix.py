@@ -323,7 +323,13 @@ def propose(store, request, *, repository):
             if any(len(path) > 1024 for path in native["writable_paths"]):
                 _fail("autofix_native_path_unsupported")
             session = SanitizationSession(task_scope=f"autofix:{key}")
-            plan = owner.prepare(store, provider, request=native, _sanitization_session=session)
+            plan = owner.prepare(
+                store,
+                provider,
+                request=native,
+                _sanitization_session=session,
+                _sanitization_mode="sanitize-and-continue",
+            )
             check_plan(request, plan)
             if len(render_prompt(plan)) > 1048576:
                 _fail("provider_prompt_too_large")
@@ -333,7 +339,8 @@ def propose(store, request, *, repository):
             owner.run_once(store, provider, request=native, key=key, output=None,
                            expected_plan_digest=plan["digest"], expected_configuration_digest=config["digest"],
                            _autofix=_Binding(request, repository, request_digest(request)),
-                           _sanitization_session=session)
+                           _sanitization_session=session,
+                           _sanitization_mode="sanitize-and-continue")
     except CodeSenseiError as exc:
         if preflight and exc.effect_outcome == "not_sent":
             return _result(request, "refused", exc.code)

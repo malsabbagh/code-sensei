@@ -46,6 +46,7 @@ handoff leaves the controller boundary (Issue #136,
 | `SECRET` | Well-known API keys/tokens (GitHub, OpenAI/Anthropic/Stripe-like, AWS access keys, Google API keys, Slack tokens, JWTs) and inline secret assignments | `<<CS_SECRET_N>>` |
 | `SENSITIVE_FIELD` | Sensitive object keys (non-empty) and unisolatable dense base64/token blocks | `<<CS_SENSITIVE_FIELD_N>>` |
 | `EMAIL` | Email addresses | `<<CS_EMAIL_N>>` |
+| `CREDIT_CARD` | Luhn-valid payment card numbers (with separators or standard PAN length/prefix) | `<<CS_CREDIT_CARD_N>>` |
 | `PHONE` | US and international E.164 phone numbers | `<<CS_PHONE_N>>` |
 | `SSN` | US Social Security Number format | `<<CS_SSN_N>>` |
 | `IPV4` | Dotted-quad IPv4 addresses | `<<CS_IPV4_N>>` |
@@ -81,26 +82,39 @@ code-sensei sanitize-context --input context.json --json
 - **`local_provider_workspace.py`:** `prepare_owned_workspace(...)` and
   `verify_owned_workspace(...)` accept optional `sanitization_session=None` so
   disposable harness-visible files carry sanitized bytes while the source
-  repository remains untouched.
-- **`local_provider_runtime.py`:** `run(...)` always creates a task-scoped
-  `SanitizationSession`, sanitizes outbound prompt and owned workspace bytes
-  before dispatch, and records the non-sensitive `sanitization` report on the
-  run record.
-- **`autofix.py`:** exposes `sanitize_repair_context(...)` and passes a
-  task-scoped `SanitizationSession` to the configured provider owner while
-  preserving original repository bytes for tree verification and keeping the
-  closed `sensei.autofix-result/1` envelope unchanged.
+  repository remains untouched. Receipts bind `original_plan_digest` (and
+  backward-compatible `plan_digest`) alongside `effective_plan_digest` so
+  provenance between the approved original plan and sanitized workspace bytes
+  is independently verifiable.
+- **`local_provider_runtime.py`:** validates `sanitization_mode` strictly
+  before any reservation or claim, runs `sanitize-and-continue` once during
+  `prepare(...)` (never double-sanitizing in `render_prompt` / workspace staging
+  or invoking caller backends in `reject` mode), verifies raw repository
+  provenance in `verify_task(...)` without re-calling backends, and records the
+  non-sensitive `sanitization` report on the run record. Provider
+  `adapter_configuration` is not rewritten by this layer (out of scope).
+- **`autofix.py`:** exposes `sanitize_repair_context(...)` and passes
+  `_sanitization_mode="sanitize-and-continue"` plus a task-scoped
+  `SanitizationSession` to `owner.prepare` / `owner.run_once` while preserving
+  original repository bytes for tree verification and keeping the closed
+  `sensei.autofix-result/1` envelope unchanged.
 - **`session_sharing.py`:** provides `sanitize_handoff_context(...)` and opt-in
   `sanitize_and_continue=True` on `export_selected(...)` for cross-CLI
-  `sanitized-handoff` exports.
+  `sanitized-handoff` exports, keeping a defense-in-depth `screen_sensitive`
+  check after sanitization so missed credentials are never exported.
 
-## External Local Security Restrictions (e.g. Daybreak)
+## External Local Security Restrictions & `sensei-local-sanitizer/1` Interop
 
 `SanitizationSession` accepts a pluggable local `SanitizerBackend` protocol
 (`name`, `sanitize_text(text, *, field_name=None)`, and optional
-`check_restriction(...)`) as well as a standalone `restriction_hook`. When
-composed with Daybreak or another independently applied local security
-restriction:
+`check_restriction(...)`) as well as a standalone `restriction_hook`.
+
+For interoperability with Daybreak's `sensei-local-sanitizer/1` contract
+(exposing `.text(value, field_name=...)` returning `.text`/`.replacements`/`.removed_fields`,
+or `.project(value)`), use `adapt_local_sanitizer(sanitizer)` to wrap the
+external sanitizer as a `SanitizerBackend` without duplicating or bypassing its
+external security restriction. When composed with Daybreak or another
+independently applied local security restriction:
 
 - **Stricter action always wins:** `"block"` refuses dispatch with
   `sanitization_restricted` (`exit_code=3`, `effect_outcome="not_sent"`);

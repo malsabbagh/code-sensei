@@ -80,7 +80,12 @@ class RunService:
 
     def sanitize_context(self, payload, *, task_scope=None, path_label="cli-context",
                          backend=None, restriction_hook=None):
-        """Locally sanitize outbound model context and return ``{sanitized, report}``."""
+        """Locally sanitize outbound model context and return ``{sanitized, report}``.
+
+        ``backend`` and ``restriction_hook`` execute trusted in-process Python
+        code and must come from operator configuration, never untrusted task or
+        worker inputs.
+        """
         from .sanitization import sanitize_context_payload
         return sanitize_context_payload(
             payload,

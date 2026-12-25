@@ -29,8 +29,9 @@ _BRANCH = "code-sensei-snapshot"
 _MAX_ENTRIES = 1024
 _MAX_INVENTORY_BYTES = 4 * 1048576
 _clock = time.monotonic
-_FIELDS = {"format", "plan_digest", "intent_digest", "source_base_commit", "source_base_tree",
-           "workspace", "control_root", "git", "head", "tree", "files", "inventory", "digest"}
+_FIELDS = {"format", "plan_digest", "original_plan_digest", "effective_plan_digest", "intent_digest",
+           "source_base_commit", "source_base_tree", "workspace", "control_root", "git", "head",
+           "tree", "files", "inventory", "digest"}
 _OPTIONS = ("-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
             "-c", "core.attributesFile=/dev/null", "-c", "core.excludesFile=/dev/null",
             "-c", "core.autocrlf=false", "-c", "core.safecrlf=false",
@@ -300,7 +301,8 @@ def _tree_bytes(plan):
     return b"".join(rows)
 
 
-def _observe(plan, workspace, control, work_fd, control_fd, executable, *, deadline):
+def _observe(plan, workspace, control, work_fd, control_fd, executable, *, deadline,
+             original_plan_digest=None, effective_plan_digest=None):
     before = _inventory(work_fd)
     files = _files(plan, workspace, before)
     git = _GitOwner(executable, workspace, control, work_fd, deadline=deadline)
@@ -313,7 +315,11 @@ def _observe(plan, workspace, control, work_fd, control_fd, executable, *, deadl
             or git("ls-tree", "-r", "-z", "--full-tree", "HEAD") != _tree_bytes(plan)
             or canonical_bytes(before) != canonical_bytes(_inventory(work_fd))):
         _fail()
-    return {"format": _FORMAT, "plan_digest": plan["digest"], "intent_digest": plan["intent_digest"],
+    orig_digest = plan["digest"] if original_plan_digest is None else original_plan_digest
+    eff_digest = orig_digest if effective_plan_digest is None else effective_plan_digest
+    return {"format": _FORMAT, "plan_digest": orig_digest,
+            "original_plan_digest": orig_digest, "effective_plan_digest": eff_digest,
+            "intent_digest": plan["intent_digest"],
             "source_base_commit": plan["base_commit"], "source_base_tree": plan["base_tree"],
             "workspace": {"path": str(workspace), "identity": _identity(os.fstat(work_fd), timestamps=True)},
             "control_root": {"path": str(control), "identity": _identity(os.fstat(control_fd))},
@@ -373,12 +379,22 @@ def _safe(method):
     return call
 
 
+def _effective_plan_digest(plan, effective):
+    """Compute a deterministic digest for the sanitized effective workspace plan."""
+    if effective is plan:
+        return plan["digest"]
+    from .local_provider_tasks import _intent
+    unsigned = {k: v for k, v in effective.items() if k not in {"digest", "intent_digest"}}
+    unsigned["intent_digest"] = _intent(unsigned)
+    return digest(unsigned)
+
+
 def _effective_plan(plan, sanitization_session):
     """Return a plan view whose workspace-visible snapshot bytes are sanitized.
 
     Leaves ``plan["digest"]`` and ``plan["intent_digest"]`` intact so receipts
-    remain bound to the approved plan while disposable workspace files carry
-    sanitized bytes. Clean inputs return the exact input plan unchanged.
+    remain bound to the approved original plan while ``effective_plan_digest``
+    binds the sanitized workspace bytes independently.
     """
     if sanitization_session is None:
         return plan
@@ -417,6 +433,7 @@ def prepare_owned_workspace(plan, *, workspace, control_root, remaining_seconds=
     """Materialize only selected snapshots in an existing empty private directory."""
     validate_plan(plan)
     effective = _effective_plan(plan, sanitization_session)
+    eff_digest = _effective_plan_digest(plan, effective)
     if type(remaining_seconds) not in (int, float) or not 0 < remaining_seconds <= 1440:
         _fail()
     deadline = _clock() + min(120, remaining_seconds)
@@ -468,7 +485,8 @@ def prepare_owned_workspace(plan, *, workspace, control_root, remaining_seconds=
                 or _identity(os.fstat(work_fd), timestamps=True) != git.root_state):
             _fail()
         _freeze(workspace, work_fd, initial)
-        receipt = _observe(effective, workspace, control, work_fd, control_fd, executable, deadline=deadline)
+        receipt = _observe(effective, workspace, control, work_fd, control_fd, executable, deadline=deadline,
+                           original_plan_digest=plan["digest"], effective_plan_digest=eff_digest)
         receipt["digest"] = digest(receipt)
         canonical_bytes(receipt)
         return receipt
@@ -479,6 +497,7 @@ def verify_owned_workspace(plan, *, workspace, receipt, remaining_seconds=120, s
     """Recheck the exact current snapshot and closed Git metadata before dispatch."""
     validate_plan(plan)
     effective = _effective_plan(plan, sanitization_session)
+    eff_digest = _effective_plan_digest(plan, effective)
     if type(remaining_seconds) not in (int, float) or not 0 < remaining_seconds <= 1440:
         _fail()
     deadline = _clock() + min(120, remaining_seconds)
@@ -487,7 +506,10 @@ def verify_owned_workspace(plan, *, workspace, receipt, remaining_seconds=120, s
         _fail()
     workspace, control = _path(workspace), _path(receipt["control_root"]["path"])
     executable = _git_identity()
-    if (receipt["plan_digest"] != effective["digest"] or receipt["intent_digest"] != effective["intent_digest"]
+    if (receipt["plan_digest"] != plan["digest"]
+            or receipt["original_plan_digest"] != plan["digest"]
+            or receipt["effective_plan_digest"] != eff_digest
+            or receipt["intent_digest"] != plan["intent_digest"]
             or receipt["source_base_commit"] != effective["base_commit"] or receipt["source_base_tree"] != effective["base_tree"]
             or receipt["workspace"]["path"] != str(workspace)
             or canonical_bytes(executable) != canonical_bytes(receipt["git"])):
@@ -498,7 +520,8 @@ def verify_owned_workspace(plan, *, workspace, receipt, remaining_seconds=120, s
                 or canonical_bytes(_identity(os.fstat(work_fd), timestamps=True)) != canonical_bytes(receipt["workspace"]["identity"])
                 or canonical_bytes(_identity(os.fstat(control_fd))) != canonical_bytes(receipt["control_root"]["identity"])):
             _fail()
-        fresh = _observe(effective, workspace, control, work_fd, control_fd, executable, deadline=deadline)
+        fresh = _observe(effective, workspace, control, work_fd, control_fd, executable, deadline=deadline,
+                         original_plan_digest=plan["digest"], effective_plan_digest=eff_digest)
         fresh["digest"] = digest(fresh)
         if canonical_bytes(fresh) != canonical_bytes(receipt):
             _fail()

@@ -157,6 +157,7 @@ _PHONE_US_RE = re.compile(
     r"(?<![A-Za-z0-9_])(?:\+?1[-.\s]?)?(?:\(\d{3}\)|\d{3})[-.\s]\d{3}[-.\s]\d{4}(?![A-Za-z0-9_])"
 )
 _PHONE_E164_RE = re.compile(r"(?<![A-Za-z0-9_])\+[1-9]\d{6,14}(?![A-Za-z0-9_])")
+_CARD_CANDIDATE_RE = re.compile(r"(?<![A-Za-z0-9_])(?:\d(?:[ -]?\d){12,18})(?![A-Za-z0-9_])")
 _IPV4_RE = re.compile(
     r"(?<![A-Za-z0-9_.])(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?![A-Za-z0-9_])(?!\.\d)"
 )
@@ -171,8 +172,40 @@ _VALID_CATEGORIES = frozenset({
     "CRED_URL",
     "AUTH",
     "PRIVATE_KEY",
+    "CREDIT_CARD",
     "SENSITIVE_FIELD",
 })
+
+
+def _luhn_valid(digits: str) -> bool:
+    """Return True if ``digits`` passes the Luhn mod-10 checksum."""
+    if not digits.isdigit() or not 13 <= len(digits) <= 19:
+        return False
+    if len(set(digits)) == 1:
+        return False
+    total = 0
+    for idx, ch in enumerate(reversed(digits)):
+        num = ord(ch) - 48
+        if idx % 2 == 1:
+            num *= 2
+            if num > 9:
+                num -= 9
+        total += num
+    return total % 10 == 0
+
+
+def _looks_like_card_number(raw: str) -> bool:
+    """Check card-number shape (avoiding epoch-ms false positives) plus Luhn."""
+    digits = re.sub(r"[ -]", "", raw)
+    if not 13 <= len(digits) <= 19:
+        return False
+    has_separator = ("-" in raw) or (" " in raw)
+    # Require separators or standard card length/IIN prefix to avoid 13-digit epoch timestamps.
+    if not has_separator and len(digits) not in {15, 16} and digits[0] not in "3456":
+        return False
+    if not has_separator and len(digits) == 13 and digits.startswith(("16", "17", "18", "19")):
+        return False
+    return _luhn_valid(digits)
 
 
 def _unavailable(message: str = "Local sanitization failed or is unavailable; outbound text was not sent.") -> CodeSenseiError:
@@ -399,7 +432,13 @@ class _BuiltinOfflineBackend:
             else m.group(0),
             result,
         )
-        # 6. Personal data (email, SSN, phone, IPv4).
+        # 6. Personal data (credit card via Luhn, email, SSN, phone, IPv4).
+        result = _CARD_CANDIDATE_RE.sub(
+            lambda m: self._replace_span(m, "CREDIT_CARD")
+            if _looks_like_card_number(m.group(0))
+            else m.group(0),
+            result,
+        )
         result = _EMAIL_RE.sub(lambda m: self._replace_span(m, "EMAIL"), result)
         result = _SSN_RE.sub(lambda m: self._replace_span(m, "SSN"), result)
         result = _PHONE_US_RE.sub(lambda m: self._replace_span(m, "PHONE"), result)
@@ -479,6 +518,9 @@ class SanitizationSession:
         self._restriction_hook = restriction_hook
         self._covered_paths: set[str] = set()
         self._limitations = list(DEFAULT_LIMITATIONS if limitations is None else limitations)
+        # In-memory cache keyed by (path_label, field_name, raw_text) so repeated
+        # internal passes do not double-count or mutate non-idempotent custom backends.
+        self._result_cache: dict[tuple[str, str | None, str], str] = {}
 
     def __repr__(self) -> str:
         return (
@@ -541,6 +583,10 @@ class SanitizationSession:
             raise _unavailable("Sanitization input must be a string.")
         label = self._record_path(path_label)
 
+        cache_key = (label, field_name, text)
+        if cache_key in self._result_cache:
+            return self._result_cache[cache_key]
+
         # Always evaluate external local security restrictions first; stricter wins.
         forced = self._apply_restriction(text=text, path_label=label, field_name=field_name)
 
@@ -569,15 +615,19 @@ class SanitizationSession:
                 category = item.get("category", "SENSITIVE_FIELD")
                 if type(category) is not str:
                     category = "SENSITIVE_FIELD"
-                whole_field = bool(item.get("whole_field", False))
-                self._allocator.record_external_finding(category, whole_field=whole_field)
+                whole_field = item.get("whole_field") is True
+                count = item.get("count", 1)
+                if type(count) is not int or count < 0:
+                    raise _unavailable("Sanitizer backend returned an invalid finding count.")
+                for _ in range(count):
+                    self._allocator.record_external_finding(category, whole_field=whole_field)
             # If a custom backend did not report findings but altered text, still account for it.
             if not findings and sanitized != text:
                 self._allocator.record_external_finding("SENSITIVE_FIELD", whole_field=False)
 
-        if forced is not None:
-            return forced
-        return sanitized
+        final = forced if forced is not None else sanitized
+        self._result_cache[cache_key] = final
+        return final
 
     def sanitize_structure(
         self,
@@ -685,6 +735,131 @@ def sanitize_outbound_call(
     return sanitized, session.report()
 
 
+class _DaybreakLocalSanitizerAdapter:
+    """Adapter exposing a Daybreak ``sensei-local-sanitizer/1`` object as ``SanitizerBackend``."""
+
+    def __init__(self, sanitizer: Any, *, name: str | None = None) -> None:
+        text_fn = getattr(sanitizer, "text", None)
+        project_fn = getattr(sanitizer, "project", None)
+        if not callable(text_fn) and not callable(project_fn):
+            raise _unavailable(
+                "Local sanitizer does not expose a compatible sensei-local-sanitizer/1 text() or project() method."
+            )
+        self._sanitizer = sanitizer
+        self._text_fn = text_fn if callable(text_fn) else None
+        self._project_fn = project_fn if callable(project_fn) else None
+        derived_name = getattr(sanitizer, "name", None) or getattr(sanitizer, "schema", None)
+        self.name = (
+            name
+            if type(name) is str and name.strip()
+            else derived_name
+            if type(derived_name) is str and derived_name.strip()
+            else "sensei-local-sanitizer/1"
+        )
+        restriction = getattr(sanitizer, "check_restriction", None)
+        if restriction is not None:
+            if not callable(restriction):
+                raise _unavailable("Wrapped local sanitizer check_restriction attribute is not callable.")
+            self.check_restriction = restriction  # type: ignore[assignment]
+
+    def _count_value(self, value: Any) -> int:
+        if type(value) is int and value >= 0:
+            return value
+        if type(value) in (list, tuple, set, dict):
+            return len(value)
+        return 0
+
+    def sanitize_text(
+        self,
+        text: str,
+        *,
+        field_name: str | None = None,
+    ) -> tuple[str, list[dict[str, Any]]]:
+        if type(text) is not str:
+            raise _unavailable("Sanitizer adapter expects text strings.")
+        try:
+            if self._text_fn is not None:
+                try:
+                    outcome = self._text_fn(text, field_name=field_name)
+                except TypeError:
+                    outcome = self._text_fn(text)
+            else:
+                assert self._project_fn is not None
+                outcome = self._project_fn(text)
+        except CodeSenseiError as exc:
+            if exc.code in {"sanitization_unavailable", "sanitization_restricted"}:
+                raise
+            raise _unavailable() from exc
+        except Exception as exc:
+            raise _unavailable() from exc
+
+        if type(outcome) is str:
+            findings = (
+                [{"category": "SENSITIVE_FIELD", "whole_field": False, "count": 1}]
+                if outcome != text
+                else []
+            )
+            return outcome, findings
+
+        if type(outcome) is dict:
+            sanitized = outcome.get("text")
+            replacements = self._count_value(outcome.get("replacements", 0))
+            removed = self._count_value(outcome.get("removed_fields", 0))
+        else:
+            sanitized = getattr(outcome, "text", None)
+            replacements = self._count_value(getattr(outcome, "replacements", 0))
+            removed = self._count_value(getattr(outcome, "removed_fields", 0))
+
+        if type(sanitized) is not str:
+            raise _unavailable("Wrapped sensei-local-sanitizer/1 returned an invalid text result.")
+
+        findings_out: list[dict[str, Any]] = []
+        if replacements > 0:
+            findings_out.append({
+                "category": "SENSITIVE_FIELD",
+                "whole_field": False,
+                "count": replacements,
+            })
+        if removed > 0:
+            findings_out.append({
+                "category": "SENSITIVE_FIELD",
+                "whole_field": True,
+                "count": removed,
+            })
+        return sanitized, findings_out
+
+
+def adapt_local_sanitizer(sanitizer: Any, *, name: str | None = None) -> SanitizerBackend:
+    """Adapt a Daybreak ``sensei-local-sanitizer/1`` instance to ``SanitizerBackend``.
+
+    Never duplicates or bypasses external local security restrictions; if the
+    wrapped sanitizer provides ``check_restriction``, it is preserved directly.
+    """
+    return _DaybreakLocalSanitizerAdapter(sanitizer, name=name)
+
+
+def _decode_bytes_for_json(value: Any, _depth: int = 0) -> Any:
+    if _depth > 64:
+        raise _unavailable("Structure exceeds sanitization nesting limit.")
+    if type(value) is bytes:
+        try:
+            return value.decode("utf-8", errors="strict")
+        except UnicodeError as exc:
+            raise _unavailable("Binary bytes must be valid UTF-8 before JSON context sanitization.") from exc
+    if type(value) is list:
+        return [_decode_bytes_for_json(item, _depth + 1) for item in value]
+    if type(value) is tuple:
+        return [_decode_bytes_for_json(item, _depth + 1) for item in value]
+    if type(value) is dict:
+        out: dict[Any, Any] = {}
+        for k, v in value.items():
+            if type(k) is not str:
+                raise _unavailable("Object keys must be strings during context sanitization.")
+            out[k] = _decode_bytes_for_json(v, _depth + 1)
+        return out
+    return value
+
+
 def sanitize_context_payload(
     payload: Any,
     *,
@@ -700,5 +875,7 @@ def sanitize_context_payload(
         backend=backend,
         restriction_hook=restriction_hook,
     )
-    sanitized = session.sanitize_structure(payload, path_label=path_label)
+    decoded = _decode_bytes_for_json(payload)
+    sanitized = session.sanitize_structure(decoded, path_label=path_label)
+    canonical_bytes(sanitized)
     return {"sanitized": sanitized, "report": session.report()}
