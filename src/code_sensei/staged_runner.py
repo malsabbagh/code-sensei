@@ -25,7 +25,6 @@ import json
 import os
 import re
 import shutil
-import subprocess
 import tempfile
 import uuid
 from decimal import Decimal, InvalidOperation
@@ -82,6 +81,7 @@ _ALLOWED_USAGE_COST_KEYS = frozenset({
     "thread_id",
 })
 _MAX_PROVIDER_OUTPUT_BYTES = 8 * 1024 * 1024
+_MAX_CHECK_OUTPUT_BYTES = 4 * 1024 * 1024
 _HEX40 = re.compile(r"^[0-9a-f]{40}$")
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
 _PLACEHOLDER_TOKEN_RE = re.compile(r"<<CS_[A-Z0-9_]+_[1-9]\d*>>")
@@ -1152,31 +1152,50 @@ def _run_independent_checks(
     phase: str,
     commit: str,
     tree: str,
+    timeout_seconds: int = _DEFAULT_CHECK_TIMEOUT_SECONDS,
 ) -> list[dict[str, Any]]:
-    env = dict(os.environ)
+    env = minimal_environment(runtime_parent=True)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     env["LC_ALL"] = "C"
+    bounded_timeout = min(max(1, timeout_seconds), 3600)
     observations: list[dict[str, Any]] = []
     for chk in checks:
         if chk["phase"] != "candidate" and phase == "candidate":
             continue
         if phase == "base" and not chk["mandatory"]:
             continue
-        cmd = chk["command"]
+        cmd = list(chk["command"])
+        resolved_bin = cmd[0] if os.path.isabs(cmd[0]) else shutil.which(cmd[0], path=env.get("PATH"))
+        if not resolved_bin:
+            observations.append({
+                "check_id": chk["check_id"],
+                "status": "not_observable",
+                "observed_by": _TRUSTED_OBSERVER,
+                "commit": commit,
+                "tree": tree,
+                "phase": phase,
+                "kind": chk["kind"],
+                "outcome_ids": list(chk["outcome_ids"]),
+                "exit_code": None,
+                "command": " ".join(cmd),
+                "evidence_digest": None,
+                "detail": "check_executable_not_found",
+            })
+            continue
+        argv = [resolved_bin, *cmd[1:]]
         try:
-            proc = subprocess.run(
-                cmd,
-                cwd=str(worktree),
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
+            proc = run_bounded(
+                argv,
+                cwd=worktree,
                 env=env,
-                timeout=_DEFAULT_CHECK_TIMEOUT_SECONDS,
-                check=False,
+                timeout_seconds=bounded_timeout,
+                max_output_bytes=_MAX_CHECK_OUTPUT_BYTES,
             )
-            exit_code = proc.returncode
+            exit_code = proc.exit_code
             stdout_sha = _sha256_bytes(proc.stdout)
             stderr_sha = _sha256_bytes(proc.stderr)
-            passed = exit_code == 0
+            failed_boundary = proc.timed_out or proc.cancelled or proc.output_limited
+            passed = (not failed_boundary) and (exit_code == 0)
             status = "passed" if passed else "failed"
             evidence_digest = _sha256_bytes(canonical_bytes({
                 "check_id": chk["check_id"],
@@ -1185,10 +1204,19 @@ def _run_independent_checks(
                 "tree": tree,
                 "command": cmd,
                 "exit_code": exit_code,
+                "timed_out": proc.timed_out,
+                "cancelled": proc.cancelled,
+                "output_limited": proc.output_limited,
                 "stdout_sha256": stdout_sha,
                 "stderr_sha256": stderr_sha,
             }))
-            detail = f"executed=true passed={str(passed).lower()} stdout_sha256={stdout_sha} stderr_sha256={stderr_sha}"
+            detail = (
+                f"executed=true passed={str(passed).lower()} "
+                f"timed_out={str(proc.timed_out).lower()} "
+                f"cancelled={str(proc.cancelled).lower()} "
+                f"output_limited={str(proc.output_limited).lower()} "
+                f"stdout_sha256={stdout_sha} stderr_sha256={stderr_sha}"
+            )
             obs: dict[str, Any] = {
                 "check_id": chk["check_id"],
                 "status": status,
@@ -1204,7 +1232,8 @@ def _run_independent_checks(
                 "detail": detail,
             }
             observations.append(obs)
-        except (OSError, subprocess.TimeoutExpired) as exc:
+        except (OSError, ProcessBoundaryError) as exc:
+            err_tag = exc.code if isinstance(exc, ProcessBoundaryError) else type(exc).__name__
             observations.append({
                 "check_id": chk["check_id"],
                 "status": "not_observable",
@@ -1217,7 +1246,7 @@ def _run_independent_checks(
                 "exit_code": None,
                 "command": " ".join(cmd),
                 "evidence_digest": None,
-                "detail": f"check_execution_error={type(exc).__name__}",
+                "detail": f"check_execution_error={err_tag}",
             })
     return observations
 
@@ -1459,7 +1488,14 @@ def run_staged_workflow(
             base_wt = Path(tmp_base) / "wt"
             try:
                 _add_worktree(repo_path, base_wt, resolved_base)
-                base_checks = _run_independent_checks(base_wt, checks, phase="base", commit=resolved_base, tree=base_tree)
+                base_checks = _run_independent_checks(
+                    base_wt,
+                    checks,
+                    phase="base",
+                    commit=resolved_base,
+                    tree=base_tree,
+                    timeout_seconds=timeout_seconds,
+                )
             finally:
                 _remove_worktree(repo_path, base_wt)
 
@@ -1635,6 +1671,7 @@ def run_staged_workflow(
                 phase="candidate",
                 commit=candidate_commit,
                 tree=candidate_tree,
+                timeout_seconds=timeout_seconds,
             )
 
             # Record WorkerProposal/v1 (validates prior SelfReviewer receipt if present,

@@ -18,6 +18,7 @@ from code_sensei.staged_runner import (
     _dispatch_claude_code,
     _dispatch_codex,
     _remove_worktree,
+    _run_independent_checks,
     replay_staged_workflow,
     run_staged_workflow,
 )
@@ -1174,6 +1175,44 @@ class StagedRunnerTest(unittest.TestCase):
         self.assertTrue(doc_e2e_rep["data"]["replayed"])
         self.assertEqual(doc_e2e_rep["data"]["new_model_calls"], 0)
         self.assertEqual(doc_e2e_rep["data"]["handoff"]["digest"], doc_e2e["data"]["handoff"]["digest"])
+
+    def test_independent_checks_use_minimal_env_and_respect_timeout(self) -> None:
+        # RS-48CBCB: secret env vars must not leak into checks, and timeout_seconds must apply.
+        repo, base = _init_repo(self.root)
+        tree = _git(repo, "rev-parse", f"{base}^{{tree}}")
+        checks = [
+            {
+                "check_id": "env-isolation",
+                "command": ["python3", "-B", "-c", "import os, sys; sys.exit(0 if 'CS_TEST_SECRET_ENV' not in os.environ else 9)"],
+                "kind": "behavioral",
+                "mandatory": True,
+                "phase": "candidate",
+                "outcome_ids": [],
+            },
+            {
+                "check_id": "check-timeout",
+                "command": ["python3", "-B", "-c", "import time; time.sleep(10)"],
+                "kind": "behavioral",
+                "mandatory": True,
+                "phase": "candidate",
+                "outcome_ids": [],
+            },
+        ]
+        with mock.patch.dict(os.environ, {"CS_TEST_SECRET_ENV": "must-not-leak"}):
+            obs = _run_independent_checks(
+                repo,
+                checks,
+                phase="candidate",
+                commit=base,
+                tree=tree,
+                timeout_seconds=1,
+            )
+        by_id = {o["check_id"]: o for o in obs}
+        self.assertEqual(by_id["env-isolation"]["status"], "passed")
+        self.assertEqual(by_id["env-isolation"]["exit_code"], 0)
+        self.assertEqual(by_id["check-timeout"]["status"], "failed")
+        self.assertIn("timed_out=true", by_id["check-timeout"]["detail"])
+        self.assertNotEqual(by_id["check-timeout"]["exit_code"], 0)
 
     def test_api_run_service_exposes_run_and_replay(self) -> None:
         svc = RunService(self.root / "api-state")
