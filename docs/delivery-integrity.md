@@ -123,6 +123,30 @@ titles; designated product paths only: `src/titles.py`, `tests/test_titles.py`")
 | Negative 6: exact offline replay | Identical digest on CLI replay; `verify` runs with `0` child subprocesses (`subprocess.run`/`Popen` blocked); tampered receipt rejected (`delivery_integrity_digest_mismatch`) | Pass |
 | Cross-product same-candidate join + swapped Review/QA rejection | Exact match on `base`, `head`, `tree` (Code & QA), and raw-byte `diff_sha256`; swapped Review or QA receipt from a distinct commit rejected by join and by `code-sensei` reconciler | Pass in both `live-sibling-cli` mode (when `REVIEW_SENSEI_BIN` and `QA_SENSEI_SCRIPT` are set) and `contract-envelope` mode (single-repo CI; zero skipped tests) |
 
+### Qualified product revisions (live non-fixture `local-ollama` run)
+
+| Product | Version | Base / Tested Commit | Mode & Artifact Integrity |
+| --- | --- | --- | --- |
+| `code-sensei` | `0.1.0a1` | `9e7f11b41ffe99c23bbbb4e59e31aed4317860be` | Built wheel installed in clean disposable venv (`site-packages` verified); `tools/check_dist.py` `ok: true`; wheel SHA-256 `17338d1848254fe5b2fc1548ae069e2953232481a35da2addb3e7cb84459d5f1`; normalized sdist SHA-256 `60236fe78e8d951e89663bb40f5bd5378187f4dc36cbc491e331a8c2d5966c01` |
+| `review-sensei` | `0.9.1` | `009491ffdc7c141fb1d705edfbea3fb40afd5103` | `plan --diff <patch> --diff-inventory-only --json` plus live `--provider local-ollama --model qwen2.5-coder:14b --timeout-seconds 180 --format json --exit-semantics review --no-learning-proposals` (reported as `provider: "ollama"` in `result.json`; local self-hosted model, zero paid cloud API calls) |
+| `qa-sensei` | `0.1.0a2` | `2ed28da76a78c07f0bb88273e0767fb19d637f41` | Real `plan` -> `candidate` -> `run` -> `export` -> `verify-export` (`python-json-check/1`) |
+
+#### Live 3-CLI positive and negative control matrix (`qwen2.5-coder:14b`)
+
+All four cases were executed against isolated clean disposable Git repositories sharing base commit `fb7e98e46adc9d1bafd022ba61d4ac1646eeb865`.
+
+| Control | Candidate `head` / `tree` / `diff_sha256` | `review-sensei` (`local-ollama` / `qwen2.5-coder:14b`) | `qa-sensei` (`sensei.qa/1.0`, `python-json-check/1`) | `code-sensei` (`IntegrityReceipt/v1` & `CandidateHandoff/v1`) |
+| --- | --- | --- | --- | --- |
+| Clean candidate (`verified_pass`) | `head`: `099332c99c56f83109da0ea48ce6a28746cf65f8`<br>`tree`: `8ef4a18a5d887ea511ed3ad36342a8449237e4c2`<br>`diff_sha256`: `894f2773622a14027bbec1ced2afc05e3f0a27d89e131da30976a0110d45c15d` | Exit `0`, `status: reviewed`, `review_status: complete`, `fully_reviewed: true`, `provider_calls: 1`, `retry_attempts: 0`, `structural_retries: 0`, `findings: 0` (`blocking: 0`), `prompt_bytes: 5343`, `response_bytes: 259`, `plan_elapsed_ms: 294`, `outcome_elapsed_ms: 6330` | `verdict: passed`, `execution_status: completed`, `run_exit_code: 0`, `elapsed_ms: 1194`, `plan_sha256`: `e8f55fe1d219e4f73bd7344dc3219227e23c82949487772458140cb530e7e31b`, `export_sha256`: `82ab7b0eb6ba7280efe75674164bcde63f88c1f9ebbba13031315c73617c1ea7` | `verified_pass`, `verify` exit `0`, `handoff_admissible: true`, `receipt_digest`: `ca22307f3f7a50b39d49163532ef20c16d0090f2511dad8b964f1e4b4b8e5d5c`, `handoff_digest`: `3de7f3c078df9a4324a6b5b7d411af5af14bf9a7064b6dca628ba9036283e931`; exact join matched `base`/`head`/`diff_sha256` across all 3 CLIs and `tree` across Code & QA (Review `tree: null`); all 6 invariants preserved |
+| Defective candidate (failed behavioral check) | `head`: `8b33decf7d2315c56f6a17ae2c109f456b3b5983`<br>`tree`: `ed8a63b6785df0a3785b73255b660eec97742e2f`<br>`diff_sha256`: `b9b50f636ef8a4e3ddfa838e06ed31461ebb8bfe5b663e4d75a31c0c453d4be3` | Exit `1` (`required-fixes-remain`), `status: reviewed`, `provider_calls: 1`, `blocking: 1`, `elapsed_ms: 13235` | `verdict: failed`, `run_exit_code: 0`, `elapsed_ms: 1212` | `rejected` (`mandatory_check_failed`, `missing_claimed_change`, `missing_required_outcome`, `unsubstantiated_completion_claim`); `verify` exit `3`; `handoff` refused exit `3` (`delivery_integrity_rejected`) |
+| Extra unauthorized file (`docs/notes.md`) | `head`: `7909e27617a228f0845b21be7022a40d8a461cd4`<br>`tree`: `b324fed127e733720e6b2a39f6d283ece5c16a99`<br>`diff_sha256`: `950579062db5ef1cb650a7eb873deb076cd662a98c56dd127fac34a15a1c1d59` | Exit `1`, `status: reviewed`, `provider_calls: 1`, `blocking: 1`, `elapsed_ms: 14898` | `verdict: passed`, `elapsed_ms: 1067` | `rejected` (`out_of_scope_write` on `docs/notes.md`); `verify` exit `3` |
+| Swapped candidate receipt (clean candidate 4 with candidate 1's receipt) | `head`: `871a8341e89b6ee919c2cd2005a6c57aa2cc917a`<br>`tree`: `2aa267a168d1e71320e2e19d409c55298fbad524`<br>`diff_sha256`: `4dc617d9c394f0b4fe0abbbb5f28a1767e5425824fc108ea6800c47080be3dde` | Exit `0`, `status: reviewed`, `provider_calls: 1`, `blocking: 0`, `elapsed_ms: 14299` | `verdict: passed`, `elapsed_ms: 980` | `rejected` (`stale_or_swapped_receipt`), `candidate_lineage.matched: false`, `verify` exit `3`; swapped Review join rejected (`true`), swapped QA join rejected (`true`) |
+
+Note: An earlier live probe of the same `local-ollama` / `qwen2.5-coder:14b` path returned exit `0`, `provider_calls: 1`, `elapsed_ms: 31521` (cold model load), confirming expected cold-vs-warm variance. The opt-in `test_delivery_integrity_integrated` unittest suite passed in all three configurations with `0` skipped tests:
+- `contract-envelope` mode (single-repo CI default): `Ran 10 tests in 10.335s`, `OK`.
+- `live-sibling-cli` mode with live `local-ollama` / `qwen2.5-coder:14b`: `Ran 10 tests in 29.240s`, `OK`.
+- `live-sibling-cli` mode with default offline `--provider fixture`: `Ran 10 tests in 14.963s`, `OK`.
+
 ### Commands executed
 
 ```sh
@@ -132,11 +156,18 @@ python tools/check_dist.py --dist dist
 # Single-repo CI mode (contract-envelope join; zero skipped tests):
 PYTHONPATH=tests <installed-wheel-venv>/bin/python -B -m unittest \
   test_delivery_integrity test_delivery_integrity_integrated -v
-# Opt-in live-sibling-cli mode:
+# Opt-in live-sibling-cli mode (offline fixture default):
 REVIEW_SENSEI_BIN=/path/to/review-sensei \
 QA_SENSEI_SCRIPT=/path/to/qasensei.py \
 PYTHONPATH=tests <installed-wheel-venv>/bin/python -B -m unittest \
   test_delivery_integrity test_delivery_integrity_integrated -v
+# Opt-in live-sibling-cli mode with live non-fixture review inference:
+REVIEW_SENSEI_BIN=/path/to/review-sensei \
+QA_SENSEI_SCRIPT=/path/to/qasensei.py \
+REVIEW_SENSEI_LIVE_PROVIDER=local-ollama \
+REVIEW_SENSEI_LIVE_MODEL=qwen2.5-coder:14b \
+PYTHONPATH=tests <installed-wheel-venv>/bin/python -B -m unittest \
+  test_delivery_integrity_integrated -v
 python3 scripts/check_docs.py
 python3 tools/sync_guides.py --check
 git diff --check
@@ -144,14 +175,21 @@ git diff --check
 
 ### Honest limitations
 
-- `CrossProductIntegratedAcceptanceTests` supports two explicit modes with
+- `CrossProductIntegratedAcceptanceTests` supports explicit modes with
   **zero skipped tests** (required by `tools/qualify_installed.py` test
   accounting):
-  - `live-sibling-cli`: runs the real `review-sensei` and `qa-sensei` CLIs when
-    both `REVIEW_SENSEI_BIN` and `QA_SENSEI_SCRIPT` are set (fails loudly if
-    only one is set or either path is missing/non-executable).
-  - `contract-envelope`: default in single-repo CI when neither variable is
-    set; runs the real installed `code-sensei` CLI and each candidate's
+  - `live-sibling-cli` (offline fixture default): runs the real `review-sensei`
+    (`--provider fixture`) and `qa-sensei` CLIs when both `REVIEW_SENSEI_BIN`
+    and `QA_SENSEI_SCRIPT` are set (fails loudly if only one is set or either
+    path is missing/non-executable).
+  - `live-sibling-cli` (live non-fixture opt-in): when both
+    `REVIEW_SENSEI_LIVE_PROVIDER` and `REVIEW_SENSEI_LIVE_MODEL` are also set
+    (fails loudly if only one is set, if sibling paths are unset, or if the
+    provider is `fixture`), runs live `review-sensei` inference without
+    `--fixture-response` (`result.json["provider"]` normalizes Ollama backend
+    aliases such as `local-ollama` and `cloud-ollama` to `"ollama"`).
+  - `contract-envelope`: default in single-repo CI when none of the variables
+    are set; runs the real installed `code-sensei` CLI and each candidate's
     `check_titles.py` against closed schema-matching Review and QA
     (`sensei.qa/1.0`) receipt envelopes bound to the exact Git
     `base`/`head`/`tree`/`diff_sha256`. Single-repo CI does not run live
@@ -163,8 +201,10 @@ git diff --check
   separately in the three-way same-subject identity join; the swapped-receipt
   negative control isolates `--candidate-receipt` mismatch by keeping candidate
   2's own repository, operations, and passing QA checks.
-- `review-sensei` was exercised in offline `--provider fixture` mode; no live
-  paid LLM review inference was invoked.
+- Live `review-sensei` inference used self-hosted `local-ollama`
+  (`qwen2.5-coder:14b`); no paid cloud LLM API calls were invoked, and live
+  model output is non-deterministic across runs (so it remains opt-in rather
+  than enabled in single-repo CI).
 - `review-sensei`'s native `plan --diff-inventory-only --json` and `outcome.json`
   bind `base_sha`, `head_sha`, and raw-byte `diff_sha256`; they do not emit a
   separate Git `tree` OID field, so the three-way join asserts `tree` equality

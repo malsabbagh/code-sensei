@@ -21,10 +21,12 @@ only designated product paths may change"):
         ``QA_SENSEI_SCRIPT`` are set (fails loudly if only one is set or either
         path is missing/non-executable). Runs the actual installed
         ``code-sensei``, ``review-sensei`` (``plan --diff-inventory-only
-        --json`` + ``--provider fixture`` offline mode — zero live API calls,
-        zero mutation of sibling repos), and ``qa-sensei`` (``plan`` ->
-        ``candidate`` -> ``run`` -> ``export`` -> ``verify-export``) CLIs
-        against isolated clean repos ``repo-cand1`` and ``repo-cand2``.
+        --json`` plus either ``--provider fixture`` offline mode by default or
+        live non-fixture inference when both ``REVIEW_SENSEI_LIVE_PROVIDER``
+        and ``REVIEW_SENSEI_LIVE_MODEL`` are set — zero mutation of sibling
+        repos), and ``qa-sensei`` (``plan`` -> ``candidate`` -> ``run`` ->
+        ``export`` -> ``verify-export``) CLIs against isolated clean repos
+        ``repo-cand1`` and ``repo-cand2``.
       * ``contract-envelope``: default when neither env var is set (standard
         single-repo CI). Runs the real installed ``code-sensei`` CLI and
         executes each candidate repo's ``check_titles.py``, joining against
@@ -52,6 +54,21 @@ CANDIDATE_HANDOFF_SCHEMA = "sensei.code.candidate-handoff/1.0"
 
 REVIEW_SENSEI_ENV = "REVIEW_SENSEI_BIN"
 QA_SENSEI_ENV = "QA_SENSEI_SCRIPT"
+REVIEW_SENSEI_LIVE_PROVIDER_ENV = "REVIEW_SENSEI_LIVE_PROVIDER"
+REVIEW_SENSEI_LIVE_MODEL_ENV = "REVIEW_SENSEI_LIVE_MODEL"
+
+_OLLAMA_PROVIDER_ALIASES = frozenset(
+    {
+        "ollama",
+        "local",
+        "local-ollama",
+        "local_ollama",
+        "cloud",
+        "cloud-ollama",
+        "cloud_ollama",
+        "ollama-cloud",
+    }
+)
 
 REPO_ID = "malsabbagh/titles-integrated-fixture"
 
@@ -980,10 +997,29 @@ class CrossProductIntegratedAcceptanceTests(unittest.TestCase):
     def setUp(self) -> None:
         raw_rs = os.environ.get(REVIEW_SENSEI_ENV, "").strip()
         raw_qs = os.environ.get(QA_SENSEI_ENV, "").strip()
+        raw_live_provider = os.environ.get(REVIEW_SENSEI_LIVE_PROVIDER_ENV, "").strip()
+        raw_live_model = os.environ.get(REVIEW_SENSEI_LIVE_MODEL_ENV, "").strip()
         if bool(raw_rs) != bool(raw_qs):
             self.fail(
                 f"Misconfigured cross-product environment: set both {REVIEW_SENSEI_ENV} "
                 f"and {QA_SENSEI_ENV}, or neither for contract-envelope mode."
+            )
+        if bool(raw_live_provider) != bool(raw_live_model):
+            self.fail(
+                f"Misconfigured live review environment: set both "
+                f"{REVIEW_SENSEI_LIVE_PROVIDER_ENV} and {REVIEW_SENSEI_LIVE_MODEL_ENV}, "
+                f"or neither for offline fixture mode."
+            )
+        if (raw_live_provider or raw_live_model) and not (raw_rs and raw_qs):
+            self.fail(
+                f"Misconfigured live review environment: {REVIEW_SENSEI_LIVE_PROVIDER_ENV} "
+                f"and {REVIEW_SENSEI_LIVE_MODEL_ENV} require both {REVIEW_SENSEI_ENV} and "
+                f"{QA_SENSEI_ENV}."
+            )
+        if raw_live_provider.lower() == "fixture":
+            self.fail(
+                f"Misconfigured live review environment: {REVIEW_SENSEI_LIVE_PROVIDER_ENV} "
+                f"must name a non-fixture provider; unset both live vars for fixture mode."
             )
         if raw_rs and raw_qs:
             rs_bin = Path(raw_rs)
@@ -998,10 +1034,14 @@ class CrossProductIntegratedAcceptanceTests(unittest.TestCase):
             self.mode = "live-sibling-cli"
             self.review_sensei_bin: Path | None = rs_bin
             self.qa_sensei_script: Path | None = qs_script
+            self.live_provider: str | None = raw_live_provider or None
+            self.live_model: str | None = raw_live_model or None
         else:
             self.mode = "contract-envelope"
             self.review_sensei_bin = None
             self.qa_sensei_script = None
+            self.live_provider = None
+            self.live_model = None
         self.tmp = tempfile.TemporaryDirectory(prefix="cs-135-xprod-")
         self.root = Path(self.tmp.name).resolve()
         self.state_dir = self.root / "code-state"
@@ -1049,11 +1089,6 @@ class CrossProductIntegratedAcceptanceTests(unittest.TestCase):
         diff_p.write_bytes(diff_bytes)
         cfg_p = rdir / ".reviewsensei.yml"
         cfg_p.write_text("schema: 1\n", encoding="utf-8")
-        resp_p = rdir / "fixture-response.json"
-        resp_p.write_text(
-            json.dumps({"summary": "Offline fixture review: no findings.", "comments": []}),
-            encoding="utf-8",
-        )
         result_p = rdir / "result.json"
         outcome_p = rdir / "outcome.json"
 
@@ -1075,27 +1110,53 @@ class CrossProductIntegratedAcceptanceTests(unittest.TestCase):
         review_plan = json.loads(plan_proc.stdout)
         self.assertEqual(review_plan.get("diff_sha256"), expected_diff_sha)
 
-        rev_proc = subprocess.run(
+        rev_cmd = [
+            str(self.review_sensei_bin),
+            "--diff", str(diff_p),
+            "--config", str(cfg_p),
+            "--base-sha", base,
+            "--head-sha", head,
+        ]
+        if self.live_provider is not None and self.live_model is not None:
+            rev_cmd.extend(
+                [
+                    "--provider", self.live_provider,
+                    "--model", self.live_model,
+                    "--timeout-seconds", "180",
+                ]
+            )
+            rev_timeout = 240
+        else:
+            resp_p = rdir / "fixture-response.json"
+            resp_p.write_text(
+                json.dumps({"summary": "Offline fixture review: no findings.", "comments": []}),
+                encoding="utf-8",
+            )
+            rev_cmd.extend(
+                [
+                    "--provider", "fixture",
+                    "--model", "fixture-v1",
+                    "--fixture-response", str(resp_p),
+                ]
+            )
+            rev_timeout = 60
+        rev_cmd.extend(
             [
-                str(self.review_sensei_bin),
-                "--diff", str(diff_p),
-                "--config", str(cfg_p),
-                "--base-sha", base,
-                "--head-sha", head,
-                "--provider", "fixture",
-                "--model", "fixture-v1",
-                "--fixture-response", str(resp_p),
                 "--format", "json",
                 "--exit-semantics", "review",
                 "--no-learning-proposals",
                 "--output", str(result_p),
                 "--outcome", str(outcome_p),
-            ],
+            ]
+        )
+
+        rev_proc = subprocess.run(
+            rev_cmd,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
-            timeout=60,
+            timeout=rev_timeout,
         )
         self.assertEqual(rev_proc.returncode, 0, f"review-sensei failed: {rev_proc.stderr}")
         review_result = json.loads(result_p.read_text(encoding="utf-8"))
@@ -1221,17 +1282,30 @@ class CrossProductIntegratedAcceptanceTests(unittest.TestCase):
         repo1, base1, head1, tree1, diff1_bytes, diff1_sha = self._prepare_candidate_repo("cand1")
         qa_observer = "qa-sensei/v1" if self.mode == "live-sibling-cli" else "qa-contract-envelope/v1"
 
-        # 1. ReviewSensei (live offline fixture CLI when env vars set; contract envelope otherwise).
+        # 1. ReviewSensei (live non-fixture CLI when live env vars are set;
+        # offline fixture CLI when only sibling paths are set; contract envelope otherwise).
         review_plan_1, review_result_1, review_outcome_1 = self._run_review_sensei_fixture(
             "cand1", base1, head1, diff1_bytes
         )
-        expected_provider = "fixture" if self.mode == "live-sibling-cli" else "contract-envelope"
-        expected_calls = 1 if self.mode == "live-sibling-cli" else 0
-        self.assertEqual(review_result_1["provider"], expected_provider)
+        if self.mode == "contract-envelope":
+            self.assertEqual(review_result_1["provider"], "contract-envelope")
+            self.assertEqual(review_outcome_1["provider_calls"], 0)
+        elif self.live_provider is not None:
+            expected_result_provider = (
+                "ollama"
+                if self.live_provider.lower() in _OLLAMA_PROVIDER_ALIASES
+                else self.live_provider
+            )
+            self.assertNotEqual(review_result_1["provider"], "fixture")
+            self.assertEqual(review_result_1["provider"], expected_result_provider)
+            self.assertEqual(review_result_1.get("model"), self.live_model)
+            self.assertGreaterEqual(review_outcome_1["provider_calls"], 1)
+        else:
+            self.assertEqual(review_result_1["provider"], "fixture")
+            self.assertEqual(review_outcome_1["provider_calls"], 1)
         self.assertEqual(review_result_1["review_status"], "complete")
         self.assertTrue(review_result_1["coverage"]["fully_reviewed"])
         self.assertEqual(review_outcome_1["status"], "reviewed")
-        self.assertEqual(review_outcome_1["provider_calls"], expected_calls)
 
         # 2. QA-Sensei (real CLI pipeline when env vars set; real check_titles.py + sensei.qa/1.0 envelope otherwise).
         qa_export_1, _, qa_export_1_sha = self._run_qa_sensei_pipeline("cand1", repo1, base1, head1, tree1, diff1_sha)
