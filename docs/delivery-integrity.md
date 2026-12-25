@@ -147,7 +147,16 @@ git diff --check
 - `CrossProductIntegratedAcceptanceTests` is an **opt-in local/integration
   suite** gated strictly on the `REVIEW_SENSEI_BIN` and `QA_SENSEI_SCRIPT`
   environment variables; single-repo CI does not set those variables and skips
-  that test class while running all 9 installed-CLI `#135` tests.
+  that test class while running all 9 installed-CLI `#135` tests. If either
+  variable is set to a missing or non-executable path, the suite fails loudly
+  rather than silently skipping.
+- Each candidate in `CrossProductIntegratedAcceptanceTests` is materialized in
+  its own clean Git repository (verified empty `git status --porcelain` before
+  QA-Sensei runs). `code-sensei` reconciles a real `sensei.candidate/1.0`
+  candidate receipt envelope, while `qa-sensei`'s `export.json` is verified
+  separately in the three-way same-subject identity join; the swapped-receipt
+  negative control isolates `--candidate-receipt` mismatch by keeping candidate
+  2's own repository, operations, and passing QA checks.
 - `review-sensei` was exercised in offline `--provider fixture` mode; no live
   paid LLM review inference was invoked.
 - `review-sensei`'s native `plan --diff-inventory-only --json` and `outcome.json`

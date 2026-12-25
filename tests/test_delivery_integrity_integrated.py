@@ -960,7 +960,8 @@ class DeliveryIntegrityIntegratedCLITests(unittest.TestCase):
 class CrossProductIntegratedAcceptanceTests(unittest.TestCase):
     """Opt-in same-candidate cross-product join using real Code, Review, and QA CLIs.
 
-    Gated strictly on ``REVIEW_SENSEI_BIN`` and ``QA_SENSEI_SCRIPT`` env vars.
+    Gated strictly on ``REVIEW_SENSEI_BIN`` and ``QA_SENSEI_SCRIPT`` env vars:
+    skips cleanly when unset; fails loudly if set to a missing/non-executable path.
     """
 
     def setUp(self) -> None:
@@ -972,18 +973,17 @@ class CrossProductIntegratedAcceptanceTests(unittest.TestCase):
             )
         rs_bin = Path(raw_rs)
         qs_script = Path(raw_qs)
-        missing = []
+        problems = []
         if not rs_bin.is_file() or not os.access(rs_bin, os.X_OK):
-            missing.append(f"{REVIEW_SENSEI_ENV} is not an executable file")
+            problems.append(f"{REVIEW_SENSEI_ENV} is not an executable file: {rs_bin}")
         if not qs_script.is_file():
-            missing.append(f"{QA_SENSEI_ENV} is not a file")
-        if missing:
-            self.skipTest(f"Opt-in cross-product suite unavailable: {'; '.join(missing)}")
+            problems.append(f"{QA_SENSEI_ENV} is not a file: {qs_script}")
+        if problems:
+            self.fail(f"Misconfigured opt-in cross-product environment: {'; '.join(problems)}")
         self.review_sensei_bin = rs_bin
         self.qa_sensei_script = qs_script
         self.tmp = tempfile.TemporaryDirectory(prefix="cs-135-xprod-")
         self.root = Path(self.tmp.name).resolve()
-        self.repo, self.base_commit, self.base_tree = _init_titles_repo(self.root, include_qa_checker=True)
         self.state_dir = self.root / "code-state"
         self.work = self.root / "artifacts"
         self.work.mkdir()
@@ -991,6 +991,19 @@ class CrossProductIntegratedAcceptanceTests(unittest.TestCase):
     def tearDown(self) -> None:
         if hasattr(self, "tmp"):
             self.tmp.cleanup()
+
+    def _prepare_candidate_repo(self, tag: str, *, suffix: str = "") -> tuple[Path, str, str, str, bytes, str]:
+        """Materialize an isolated clean Git repository for one candidate commit."""
+        repo_root = self.work / f"repo-{tag}"
+        repo, base_commit, _ = _init_titles_repo(repo_root, include_qa_checker=True)
+        _implement_titles(repo, suffix=suffix)
+        head, tree, diff_bytes, diff_sha = _commit_all(repo, base_commit, f"trim blank titles ({tag})")
+        self.assertEqual(
+            _git_text(repo, "status", "--porcelain"),
+            "",
+            f"candidate repository for {tag} must be clean before QA/Code checks",
+        )
+        return repo, base_commit, head, tree, diff_bytes, diff_sha
 
     def _run_review_sensei_fixture(self, tag: str, base: str, head: str, diff_bytes: bytes) -> tuple[dict, dict, dict]:
         rdir = self.work / f"review-{tag}"
@@ -1055,13 +1068,18 @@ class CrossProductIntegratedAcceptanceTests(unittest.TestCase):
         self.assertEqual(review_outcome.get("head_sha"), head)
         return review_plan, review_result, review_outcome
 
-    def _run_qa_sensei_pipeline(self, tag: str, base: str, head: str) -> tuple[dict, bytes, str]:
+    def _run_qa_sensei_pipeline(self, tag: str, repo: Path, base: str, head: str) -> tuple[dict, bytes, str]:
+        self.assertEqual(
+            _git_text(repo, "status", "--porcelain"),
+            "",
+            f"QA-Sensei input repository for {tag} must be clean before running checks",
+        )
         qdir = self.work / f"qa-{tag}"
         qdir.mkdir()
         spec = {
             "version": 1,
             "workflow_id": "cs-135-titles-qa",
-            "repository": str(self.repo),
+            "repository": str(repo),
             "candidate_commit": head,
             "checks": [
                 {
@@ -1123,50 +1141,51 @@ class CrossProductIntegratedAcceptanceTests(unittest.TestCase):
         return json.loads(export_raw.decode("utf-8")), export_raw, export_sha
 
     def test_cross_product_same_candidate_join_and_swapped_receipt_rejection(self) -> None:
-        _implement_titles(self.repo)
-        head, tree, diff_bytes, diff_sha = _commit_all(self.repo, self.base_commit, "trim blank titles")
+        # Each candidate gets its own isolated clean Git repository.
+        repo1, base1, head1, tree1, diff1_bytes, diff1_sha = self._prepare_candidate_repo("cand1")
 
         # 1. ReviewSensei (offline fixture mode; zero paid API calls).
-        review_plan, review_result, review_outcome = self._run_review_sensei_fixture(
-            "cand1", self.base_commit, head, diff_bytes
+        review_plan_1, review_result_1, review_outcome_1 = self._run_review_sensei_fixture(
+            "cand1", base1, head1, diff1_bytes
         )
-        self.assertEqual(review_result["provider"], "fixture")
-        self.assertEqual(review_result["review_status"], "complete")
-        self.assertTrue(review_result["coverage"]["fully_reviewed"])
-        self.assertEqual(review_outcome["status"], "reviewed")
-        self.assertEqual(review_outcome["provider_calls"], 1)
+        self.assertEqual(review_result_1["provider"], "fixture")
+        self.assertEqual(review_result_1["review_status"], "complete")
+        self.assertTrue(review_result_1["coverage"]["fully_reviewed"])
+        self.assertEqual(review_outcome_1["status"], "reviewed")
+        self.assertEqual(review_outcome_1["provider_calls"], 1)
 
         # 2. QA-Sensei (real plan -> candidate -> run -> export -> verify-export).
-        qa_export, _, qa_export_sha = self._run_qa_sensei_pipeline("cand1", self.base_commit, head)
-        self.assertEqual(qa_export["schema"], "sensei.qa/1.0")
-        self.assertEqual(qa_export["verdict"], "passed")
-        self.assertEqual(qa_export["execution_status"], "completed")
+        qa_export_1, _, qa_export_1_sha = self._run_qa_sensei_pipeline("cand1", repo1, base1, head1)
+        self.assertEqual(qa_export_1["schema"], "sensei.qa/1.0")
+        self.assertEqual(qa_export_1["verdict"], "passed")
+        self.assertEqual(qa_export_1["execution_status"], "completed")
 
-        # 3. Code-Sensei (real installed CLI reconcile -> verify -> handoff -> inspect-handoff).
-        cdir = self.work / "code-cand1"
+        # 3. Code-Sensei (real installed CLI reconcile -> verify -> handoff -> inspect-handoff)
+        # using a real Code candidate receipt envelope (NOT QA's export).
+        cdir1 = self.work / "code-cand1"
         contract = _contract()
-        contract_p = _write_json(cdir / "contract.json", contract)
-        candidate_p = _write_json(cdir / "candidate.json", _candidate_doc(self.base_commit, head, tree, diff_sha))
-        ops_p = _write_json(cdir / "ops.json", [_op_commit(head, tree)])
-        checks_p = _write_json(
-            cdir / "checks.json",
+        contract_p = _write_json(cdir1 / "contract.json", contract)
+        candidate1_p = _write_json(cdir1 / "candidate.json", _candidate_doc(base1, head1, tree1, diff1_sha))
+        ops1_p = _write_json(cdir1 / "ops.json", [_op_commit(head1, tree1)])
+        checks1_p = _write_json(
+            cdir1 / "checks.json",
             [
                 {
                     "check_id": "check-titles-behavior",
-                    "status": "pass" if qa_export["verdict"] == "passed" else "fail",
+                    "status": "pass" if qa_export_1["verdict"] == "passed" else "fail",
                     "observed_by": "qa-sensei/v1",
-                    "commit": qa_export["candidate"]["commit"],
-                    "tree": qa_export["candidate"]["tree"],
+                    "commit": qa_export_1["candidate"]["commit"],
+                    "tree": qa_export_1["candidate"]["tree"],
                     "phase": "candidate",
                     "kind": "behavioral",
                     "outcome_ids": ["trim-blank-titles", "preserve-valid-titles"],
                     "exit_code": 0,
-                    "evidence_digest": qa_export_sha,
+                    "evidence_digest": qa_export_1_sha,
                 }
             ],
         )
         claims_p = _write_json(
-            cdir / "claims.json",
+            cdir1 / "claims.json",
             {
                 "claimed_changed_paths": ["src/titles.py", "tests/test_titles.py"],
                 "claimed_completed_outcomes": ["trim-blank-titles", "preserve-valid-titles"],
@@ -1174,33 +1193,36 @@ class CrossProductIntegratedAcceptanceTests(unittest.TestCase):
                 "claimed_done": True,
             },
         )
-        qa_export_p = _write_json(cdir / "qa-export.json", qa_export)
+        cand1_receipt_p = _write_json(
+            cdir1 / "candidate-receipt.json",
+            _candidate_receipt_envelope(repo1, base1, head1, tree1, diff1_sha),
+        )
 
         rc, rec_env, err = _run_cs_cli(
             "--state-dir", str(self.state_dir),
             "delivery-integrity", "reconcile",
             "--operation-key", "op-xprod-cand1",
-            "--repository", str(self.repo),
+            "--repository", str(repo1),
             "--contract", str(contract_p),
-            "--candidate", str(candidate_p),
-            "--observed-operations", str(ops_p),
-            "--observed-checks", str(checks_p),
+            "--candidate", str(candidate1_p),
+            "--observed-operations", str(ops1_p),
+            "--observed-checks", str(checks1_p),
             "--claims", str(claims_p),
-            "--candidate-receipt", str(qa_export_p),
+            "--candidate-receipt", str(cand1_receipt_p),
             "--json",
         )
         self.assertEqual(rc, 0, f"code-sensei reconcile failed: {err} {rec_env}")
-        code_receipt = rec_env["data"]
-        self.assertEqual(code_receipt["status"], "verified_pass")
-        self.assertTrue(code_receipt["candidate_lineage"]["matched"])
-        self.assertIs(code_receipt["invariants"]["independent_review_substituted"], False)
-        self.assertIs(code_receipt["invariants"]["independent_qa_substituted"], False)
-        self.assertIs(code_receipt["invariants"]["delivery_authorized"], False)
-        receipt_p = _write_json(cdir / "receipt.json", code_receipt)
+        code_receipt_1 = rec_env["data"]
+        self.assertEqual(code_receipt_1["status"], "verified_pass")
+        self.assertTrue(code_receipt_1["candidate_lineage"]["matched"])
+        self.assertIs(code_receipt_1["invariants"]["independent_review_substituted"], False)
+        self.assertIs(code_receipt_1["invariants"]["independent_qa_substituted"], False)
+        self.assertIs(code_receipt_1["invariants"]["delivery_authorized"], False)
+        receipt1_p = _write_json(cdir1 / "receipt.json", code_receipt_1)
 
         rc_v, ver_env, err_v = _run_cs_cli(
             "delivery-integrity", "verify",
-            "--receipt", str(receipt_p),
+            "--receipt", str(receipt1_p),
             "--expected-contract", str(contract_p),
             "--json",
         )
@@ -1210,28 +1232,29 @@ class CrossProductIntegratedAcceptanceTests(unittest.TestCase):
         rc_h, ho_env, err_h = _run_cs_cli(
             "--state-dir", str(self.state_dir),
             "delivery-integrity", "handoff",
-            "--receipt", str(receipt_p),
+            "--receipt", str(receipt1_p),
             "--task-revision", "task-xprod-r1",
             "--plan-revision", "plan-xprod-r1",
             "--json",
         )
         self.assertEqual(rc_h, 0, err_h)
-        code_handoff = ho_env["data"]
-        self.assertIs(code_handoff["integrity_status_admissible"], True)
-        self.assertIs(code_handoff["qa_passed"], False)
-        self.assertIs(code_handoff["native_review_approved"], False)
-        self.assertIs(code_handoff["delivery_authorized"], False)
+        code_handoff_1 = ho_env["data"]
+        self.assertIs(code_handoff_1["integrity_status_admissible"], True)
+        self.assertIs(code_handoff_1["qa_passed"], False)
+        self.assertIs(code_handoff_1["native_review_approved"], False)
+        self.assertIs(code_handoff_1["delivery_authorized"], False)
 
-        # Exact same-subject identity join across all 3 products.
+        # Exact same-subject identity join across all 3 products (Code receipt,
+        # Review plan/outcome, and QA export verified separately).
         matrix = _join_cross_product_identity(
-            expected_base=self.base_commit,
-            expected_head=head,
-            expected_tree=tree,
-            expected_diff_sha256=diff_sha,
-            code_handoff=code_handoff,
-            review_plan=review_plan,
-            review_outcome=review_outcome,
-            qa_export=qa_export,
+            expected_base=base1,
+            expected_head=head1,
+            expected_tree=tree1,
+            expected_diff_sha256=diff1_sha,
+            code_handoff=code_handoff_1,
+            review_plan=review_plan_1,
+            review_outcome=review_outcome_1,
+            qa_export=qa_export_1,
         )
         self.assertEqual(matrix["code"]["head"], matrix["review"]["head"])
         self.assertEqual(matrix["code"]["head"], matrix["qa"]["head"])
@@ -1239,66 +1262,90 @@ class CrossProductIntegratedAcceptanceTests(unittest.TestCase):
         self.assertEqual(matrix["code"]["diff_sha256"], matrix["review"]["diff_sha256"])
         self.assertEqual(matrix["code"]["diff_sha256"], matrix["qa"]["diff_sha256"])
 
-        # Negative controls: create a second distinct candidate commit and verify
-        # swapped Review and QA receipts are rejected both by the identity join
-        # and by Code-Sensei's delivery-integrity reconciler.
-        _implement_titles(self.repo, suffix="  # cand2")
-        head2, tree2, diff2_bytes, diff2_sha = _commit_all(self.repo, self.base_commit, "candidate 2")
-        review_plan_2, _, review_outcome_2 = self._run_review_sensei_fixture(
-            "cand2", self.base_commit, head2, diff2_bytes
+        # Negative controls: materialize candidate 2 in its own clean repo.
+        repo2, base2, head2, tree2, diff2_bytes, diff2_sha = self._prepare_candidate_repo(
+            "cand2", suffix="  # cand2"
         )
-        qa_export_2, _, qa_export_2_sha = self._run_qa_sensei_pipeline("cand2", self.base_commit, head2)
+        self.assertNotEqual(head1, head2)
+        self.assertNotEqual(tree1, tree2)
+        self.assertNotEqual(diff1_sha, diff2_sha)
 
+        review_plan_2, _, review_outcome_2 = self._run_review_sensei_fixture(
+            "cand2", base2, head2, diff2_bytes
+        )
+        qa_export_2, _, qa_export_2_sha = self._run_qa_sensei_pipeline("cand2", repo2, base2, head2)
+        self.assertNotEqual(qa_export_1_sha, qa_export_2_sha)
+
+        # Swapped Review receipt rejected by same-subject identity join.
         with self.assertRaisesRegex(AssertionError, "review.head_sha"):
             _join_cross_product_identity(
-                expected_base=self.base_commit,
-                expected_head=head,
-                expected_tree=tree,
-                expected_diff_sha256=diff_sha,
-                code_handoff=code_handoff,
+                expected_base=base1,
+                expected_head=head1,
+                expected_tree=tree1,
+                expected_diff_sha256=diff1_sha,
+                code_handoff=code_handoff_1,
                 review_plan=review_plan_2,
                 review_outcome=review_outcome_2,
-                qa_export=qa_export,
+                qa_export=qa_export_1,
             )
 
+        # Swapped QA export rejected by same-subject identity join.
         with self.assertRaisesRegex(AssertionError, "qa.commit"):
             _join_cross_product_identity(
-                expected_base=self.base_commit,
-                expected_head=head,
-                expected_tree=tree,
-                expected_diff_sha256=diff_sha,
-                code_handoff=code_handoff,
-                review_plan=review_plan,
-                review_outcome=review_outcome,
+                expected_base=base1,
+                expected_head=head1,
+                expected_tree=tree1,
+                expected_diff_sha256=diff1_sha,
+                code_handoff=code_handoff_1,
+                review_plan=review_plan_1,
+                review_outcome=review_outcome_1,
                 qa_export=qa_export_2,
             )
 
-        # Code-Sensei rejects swapped QA receipt (cand1 QA export presented for cand2).
+        # Isolated swapped-receipt negative control in Code-Sensei:
+        # pass candidate 2's own repo, ops, and passing QA checks, swapping ONLY
+        # --candidate-receipt to candidate 1's receipt envelope.
         cdir2 = self.work / "code-swapped"
-        cand2_p = _write_json(cdir2 / "candidate.json", _candidate_doc(self.base_commit, head2, tree2, diff2_sha))
+        cand2_p = _write_json(cdir2 / "candidate.json", _candidate_doc(base2, head2, tree2, diff2_sha))
         ops2_p = _write_json(cdir2 / "ops.json", [_op_commit(head2, tree2)])
-        # Pass cand1's QA export & check against cand2.
+        checks2_p = _write_json(
+            cdir2 / "checks.json",
+            [
+                {
+                    "check_id": "check-titles-behavior",
+                    "status": "pass" if qa_export_2["verdict"] == "passed" else "fail",
+                    "observed_by": "qa-sensei/v1",
+                    "commit": qa_export_2["candidate"]["commit"],
+                    "tree": qa_export_2["candidate"]["tree"],
+                    "phase": "candidate",
+                    "kind": "behavioral",
+                    "outcome_ids": ["trim-blank-titles", "preserve-valid-titles"],
+                    "exit_code": 0,
+                    "evidence_digest": qa_export_2_sha,
+                }
+            ],
+        )
         rc_sw, sw_env, err_sw = _run_cs_cli(
             "--state-dir", str(self.state_dir),
             "delivery-integrity", "reconcile",
-            "--operation-key", "op-xprod-swapped-qa",
-            "--repository", str(self.repo),
+            "--operation-key", "op-xprod-swapped-candidate-receipt",
+            "--repository", str(repo2),
             "--contract", str(contract_p),
             "--candidate", str(cand2_p),
             "--observed-operations", str(ops2_p),
-            "--observed-checks", str(checks_p),
+            "--observed-checks", str(checks2_p),
             "--claims", str(claims_p),
-            "--candidate-receipt", str(qa_export_p),
+            "--candidate-receipt", str(cand1_receipt_p),
             "--json",
         )
         self.assertEqual(rc_sw, 0, err_sw)
         swapped_rcpt = sw_env["data"]
         self.assertEqual(swapped_rcpt["status"], "rejected")
         self.assertFalse(swapped_rcpt["candidate_lineage"]["matched"])
-        self.assertIn("stale_or_swapped_receipt", {d["code"] for d in swapped_rcpt["discrepancies"]})
-
-        # Sanity: cand2's own QA export is distinct from cand1's.
-        self.assertNotEqual(qa_export_sha, qa_export_2_sha)
+        self.assertEqual(
+            {d["code"] for d in swapped_rcpt["discrepancies"]},
+            {"stale_or_swapped_receipt"},
+        )
 
 
 if __name__ == "__main__":
