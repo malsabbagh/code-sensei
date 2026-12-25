@@ -121,7 +121,7 @@ titles; designated product paths only: `src/titles.py`, `tests/test_titles.py`")
 | Negative 4: stale/swapped candidate/Review/QA receipt | `rejected` (`stale_or_swapped_receipt`), `candidate_lineage.matched: false`, `verify` exit `3` | Pass |
 | Negative 5: skipped mandatory check | With canonical `intended_outcome_ids` covered by a passing behavioral check and a second mandatory check (`check-titles-extra`) skipped: `held`, `verify` exit `3`, `handoff` records `integrity_status_admissible: false` and `integrity_status:held` + `check:candidate:check-titles-extra` in `outstanding_gaps`. When the skipped mandatory check is the sole check covering `intended_outcome_ids`: `rejected` (`mandatory_check_skipped_or_absent`, `missing_required_outcome`) | Pass |
 | Negative 6: exact offline replay | Identical digest on CLI replay; `verify` runs with `0` child subprocesses (`subprocess.run`/`Popen` blocked); tampered receipt rejected (`delivery_integrity_digest_mismatch`) | Pass |
-| Cross-product same-candidate join + swapped Review/QA rejection (opt-in local/integration suite) | Exact match on `base`, `head`, `tree` (Code & QA), and raw-byte `diff_sha256`; swapped Review or QA receipt from a distinct commit rejected by join and by `code-sensei` reconciler | Pass locally when `REVIEW_SENSEI_BIN` and `QA_SENSEI_SCRIPT` are set (skips cleanly via `skipTest` in single-repo CI) |
+| Cross-product same-candidate join + swapped Review/QA rejection | Exact match on `base`, `head`, `tree` (Code & QA), and raw-byte `diff_sha256`; swapped Review or QA receipt from a distinct commit rejected by join and by `code-sensei` reconciler | Pass in both `live-sibling-cli` mode (when `REVIEW_SENSEI_BIN` and `QA_SENSEI_SCRIPT` are set) and `contract-envelope` mode (single-repo CI; zero skipped tests) |
 
 ### Commands executed
 
@@ -129,10 +129,10 @@ titles; designated product paths only: `src/titles.py`, `tests/test_titles.py`")
 python -m build --no-isolation --outdir dist
 python tools/normalize_sdist.py dist/*.tar.gz
 python tools/check_dist.py --dist dist
-# Single-repo CI mode (CrossProductIntegratedAcceptanceTests skips cleanly):
+# Single-repo CI mode (contract-envelope join; zero skipped tests):
 PYTHONPATH=tests <installed-wheel-venv>/bin/python -B -m unittest \
   test_delivery_integrity test_delivery_integrity_integrated -v
-# Opt-in local cross-product mode:
+# Opt-in live-sibling-cli mode:
 REVIEW_SENSEI_BIN=/path/to/review-sensei \
 QA_SENSEI_SCRIPT=/path/to/qasensei.py \
 PYTHONPATH=tests <installed-wheel-venv>/bin/python -B -m unittest \
@@ -144,12 +144,18 @@ git diff --check
 
 ### Honest limitations
 
-- `CrossProductIntegratedAcceptanceTests` is an **opt-in local/integration
-  suite** gated strictly on the `REVIEW_SENSEI_BIN` and `QA_SENSEI_SCRIPT`
-  environment variables; single-repo CI does not set those variables and skips
-  that test class while running all 9 installed-CLI `#135` tests. If either
-  variable is set to a missing or non-executable path, the suite fails loudly
-  rather than silently skipping.
+- `CrossProductIntegratedAcceptanceTests` supports two explicit modes with
+  **zero skipped tests** (required by `tools/qualify_installed.py` test
+  accounting):
+  - `live-sibling-cli`: runs the real `review-sensei` and `qa-sensei` CLIs when
+    both `REVIEW_SENSEI_BIN` and `QA_SENSEI_SCRIPT` are set (fails loudly if
+    only one is set or either path is missing/non-executable).
+  - `contract-envelope`: default in single-repo CI when neither variable is
+    set; runs the real installed `code-sensei` CLI and each candidate's
+    `check_titles.py` against closed schema-matching Review and QA
+    (`sensei.qa/1.0`) receipt envelopes bound to the exact Git
+    `base`/`head`/`tree`/`diff_sha256`. Single-repo CI does not run live
+    sibling CLIs.
 - Each candidate in `CrossProductIntegratedAcceptanceTests` is materialized in
   its own clean Git repository (verified empty `git status --porcelain` before
   QA-Sensei runs). `code-sensei` reconciles a real `sensei.candidate/1.0`

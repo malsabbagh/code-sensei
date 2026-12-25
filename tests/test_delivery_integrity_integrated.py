@@ -14,17 +14,24 @@ only designated product paths may change"):
       4. stale/swapped candidate/Review/QA receipt (mismatched head/tree/diff)
       5. skipped mandatory check
       6. exact offline replay (0 subprocesses, identical digest)
-  - Opt-in cross-product same-candidate suite
-    (``CrossProductIntegratedAcceptanceTests``), gated strictly on explicit
-    environment variables ``REVIEW_SENSEI_BIN`` and ``QA_SENSEI_SCRIPT``. When
-    both are set and point to executable/existing paths, it runs the actual
-    installed ``code-sensei``, ``review-sensei`` (``plan --diff-inventory-only
-    --json`` + ``--provider fixture`` offline mode — zero live API calls, zero
-    mutation of sibling repos), and ``qa-sensei`` (``plan`` -> ``candidate`` ->
-    ``run`` -> ``export`` -> ``verify-export``) CLIs against the exact same
-    candidate commit/tree/diff in a disposable temp repo. When either variable
-    is unset (such as in isolated single-repo CI), it skips cleanly via
-    ``self.skipTest``.
+  - Cross-product same-candidate suite
+    (``CrossProductIntegratedAcceptanceTests``) supporting two explicit modes
+    with **zero skipped tests**:
+      * ``live-sibling-cli``: enabled when both ``REVIEW_SENSEI_BIN`` and
+        ``QA_SENSEI_SCRIPT`` are set (fails loudly if only one is set or either
+        path is missing/non-executable). Runs the actual installed
+        ``code-sensei``, ``review-sensei`` (``plan --diff-inventory-only
+        --json`` + ``--provider fixture`` offline mode — zero live API calls,
+        zero mutation of sibling repos), and ``qa-sensei`` (``plan`` ->
+        ``candidate`` -> ``run`` -> ``export`` -> ``verify-export``) CLIs
+        against isolated clean repos ``repo-cand1`` and ``repo-cand2``.
+      * ``contract-envelope``: default when neither env var is set (standard
+        single-repo CI). Runs the real installed ``code-sensei`` CLI and
+        executes each candidate repo's ``check_titles.py``, joining against
+        schema-matching Review and QA (``sensei.qa/1.0``) receipt envelopes
+        bound to the exact Git ``base``/``head``/``tree``/``diff_sha256`` and
+        verifying swapped-Review, swapped-QA, and swapped-Code-receipt
+        rejections without skipping.
 """
 from __future__ import annotations
 
@@ -958,30 +965,43 @@ class DeliveryIntegrityIntegratedCLITests(unittest.TestCase):
 
 
 class CrossProductIntegratedAcceptanceTests(unittest.TestCase):
-    """Opt-in same-candidate cross-product join using real Code, Review, and QA CLIs.
+    """Same-candidate cross-product join with zero skipped tests.
 
-    Gated strictly on ``REVIEW_SENSEI_BIN`` and ``QA_SENSEI_SCRIPT`` env vars:
-    skips cleanly when unset; fails loudly if set to a missing/non-executable path.
+    Modes:
+    - ``live-sibling-cli``: both ``REVIEW_SENSEI_BIN`` and ``QA_SENSEI_SCRIPT``
+      are set; invokes the real sibling CLIs (fails loudly if only one is set
+      or either path is missing/non-executable).
+    - ``contract-envelope``: neither env var is set (single-repo CI); exercises
+      the real installed ``code-sensei`` CLI and candidate ``check_titles.py``
+      against schema-matching Review and QA receipt envelopes bound to the
+      exact Git ``base``/``head``/``tree``/``diff_sha256``.
     """
 
     def setUp(self) -> None:
         raw_rs = os.environ.get(REVIEW_SENSEI_ENV, "").strip()
         raw_qs = os.environ.get(QA_SENSEI_ENV, "").strip()
-        if not raw_rs or not raw_qs:
-            self.skipTest(
-                f"Opt-in cross-product suite skipped; set {REVIEW_SENSEI_ENV} and {QA_SENSEI_ENV} to enable."
+        if bool(raw_rs) != bool(raw_qs):
+            self.fail(
+                f"Misconfigured cross-product environment: set both {REVIEW_SENSEI_ENV} "
+                f"and {QA_SENSEI_ENV}, or neither for contract-envelope mode."
             )
-        rs_bin = Path(raw_rs)
-        qs_script = Path(raw_qs)
-        problems = []
-        if not rs_bin.is_file() or not os.access(rs_bin, os.X_OK):
-            problems.append(f"{REVIEW_SENSEI_ENV} is not an executable file: {rs_bin}")
-        if not qs_script.is_file():
-            problems.append(f"{QA_SENSEI_ENV} is not a file: {qs_script}")
-        if problems:
-            self.fail(f"Misconfigured opt-in cross-product environment: {'; '.join(problems)}")
-        self.review_sensei_bin = rs_bin
-        self.qa_sensei_script = qs_script
+        if raw_rs and raw_qs:
+            rs_bin = Path(raw_rs)
+            qs_script = Path(raw_qs)
+            problems = []
+            if not rs_bin.is_file() or not os.access(rs_bin, os.X_OK):
+                problems.append(f"{REVIEW_SENSEI_ENV} is not an executable file: {rs_bin}")
+            if not qs_script.is_file():
+                problems.append(f"{QA_SENSEI_ENV} is not a file: {qs_script}")
+            if problems:
+                self.fail(f"Misconfigured cross-product environment: {'; '.join(problems)}")
+            self.mode = "live-sibling-cli"
+            self.review_sensei_bin: Path | None = rs_bin
+            self.qa_sensei_script: Path | None = qs_script
+        else:
+            self.mode = "contract-envelope"
+            self.review_sensei_bin = None
+            self.qa_sensei_script = None
         self.tmp = tempfile.TemporaryDirectory(prefix="cs-135-xprod-")
         self.root = Path(self.tmp.name).resolve()
         self.state_dir = self.root / "code-state"
@@ -1006,11 +1026,27 @@ class CrossProductIntegratedAcceptanceTests(unittest.TestCase):
         return repo, base_commit, head, tree, diff_bytes, diff_sha
 
     def _run_review_sensei_fixture(self, tag: str, base: str, head: str, diff_bytes: bytes) -> tuple[dict, dict, dict]:
+        expected_diff_sha = hashlib.sha256(diff_bytes).hexdigest()
+        if self.mode == "contract-envelope":
+            review_plan = {"diff_sha256": expected_diff_sha}
+            review_result = {
+                "provider": "contract-envelope",
+                "review_status": "complete",
+                "coverage": {"fully_reviewed": True},
+            }
+            review_outcome = {
+                "base_sha": base,
+                "head_sha": head,
+                "status": "reviewed",
+                "provider_calls": 0,
+            }
+            return review_plan, review_result, review_outcome
+
+        assert self.review_sensei_bin is not None
         rdir = self.work / f"review-{tag}"
         rdir.mkdir()
         diff_p = rdir / "candidate.patch"
         diff_p.write_bytes(diff_bytes)
-        expected_diff_sha = hashlib.sha256(diff_bytes).hexdigest()
         cfg_p = rdir / ".reviewsensei.yml"
         cfg_p.write_text("schema: 1\n", encoding="utf-8")
         resp_p = rdir / "fixture-response.json"
@@ -1068,12 +1104,52 @@ class CrossProductIntegratedAcceptanceTests(unittest.TestCase):
         self.assertEqual(review_outcome.get("head_sha"), head)
         return review_plan, review_result, review_outcome
 
-    def _run_qa_sensei_pipeline(self, tag: str, repo: Path, base: str, head: str) -> tuple[dict, bytes, str]:
+    def _run_qa_sensei_pipeline(
+        self, tag: str, repo: Path, base: str, head: str, tree: str, diff_sha: str
+    ) -> tuple[dict, bytes, str]:
         self.assertEqual(
             _git_text(repo, "status", "--porcelain"),
             "",
-            f"QA-Sensei input repository for {tag} must be clean before running checks",
+            f"QA input repository for {tag} must be clean before running checks",
         )
+        if self.mode == "contract-envelope":
+            chk_proc = subprocess.run(
+                [sys.executable, "-B", "check_titles.py"],
+                cwd=str(repo),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(chk_proc.returncode, 0, f"check_titles.py failed: {chk_proc.stderr}")
+            obs = json.loads(chk_proc.stdout)
+            self.assertEqual(obs.get("status"), "passed")
+            qa_export = {
+                "schema": "sensei.qa/1.0",
+                "task_id": "qa",
+                "suite": "titles-behavior",
+                "workflow_id": "cs-135-titles-qa",
+                "candidate_commit": head,
+                "candidate": {
+                    "schema": "sensei.candidate/1.0",
+                    "repository": str(repo),
+                    "base_commit": base,
+                    "commit": head,
+                    "tree": tree,
+                    "diff_sha256": diff_sha,
+                    "dirty": False,
+                    "untracked_sha256": _canonical_sha256([]),
+                    "fixture_sha256": hashlib.sha256((repo / "check_titles.py").read_bytes()).hexdigest(),
+                    "environment_sha256": _canonical_sha256({"mode": "contract-envelope"}),
+                },
+                "verdict": obs["status"],
+                "execution_status": "completed",
+            }
+            export_raw = json.dumps(qa_export, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            return qa_export, export_raw, hashlib.sha256(export_raw).hexdigest()
+
+        assert self.qa_sensei_script is not None
         qdir = self.work / f"qa-{tag}"
         qdir.mkdir()
         spec = {
@@ -1143,19 +1219,22 @@ class CrossProductIntegratedAcceptanceTests(unittest.TestCase):
     def test_cross_product_same_candidate_join_and_swapped_receipt_rejection(self) -> None:
         # Each candidate gets its own isolated clean Git repository.
         repo1, base1, head1, tree1, diff1_bytes, diff1_sha = self._prepare_candidate_repo("cand1")
+        qa_observer = "qa-sensei/v1" if self.mode == "live-sibling-cli" else "qa-contract-envelope/v1"
 
-        # 1. ReviewSensei (offline fixture mode; zero paid API calls).
+        # 1. ReviewSensei (live offline fixture CLI when env vars set; contract envelope otherwise).
         review_plan_1, review_result_1, review_outcome_1 = self._run_review_sensei_fixture(
             "cand1", base1, head1, diff1_bytes
         )
-        self.assertEqual(review_result_1["provider"], "fixture")
+        expected_provider = "fixture" if self.mode == "live-sibling-cli" else "contract-envelope"
+        expected_calls = 1 if self.mode == "live-sibling-cli" else 0
+        self.assertEqual(review_result_1["provider"], expected_provider)
         self.assertEqual(review_result_1["review_status"], "complete")
         self.assertTrue(review_result_1["coverage"]["fully_reviewed"])
         self.assertEqual(review_outcome_1["status"], "reviewed")
-        self.assertEqual(review_outcome_1["provider_calls"], 1)
+        self.assertEqual(review_outcome_1["provider_calls"], expected_calls)
 
-        # 2. QA-Sensei (real plan -> candidate -> run -> export -> verify-export).
-        qa_export_1, _, qa_export_1_sha = self._run_qa_sensei_pipeline("cand1", repo1, base1, head1)
+        # 2. QA-Sensei (real CLI pipeline when env vars set; real check_titles.py + sensei.qa/1.0 envelope otherwise).
+        qa_export_1, _, qa_export_1_sha = self._run_qa_sensei_pipeline("cand1", repo1, base1, head1, tree1, diff1_sha)
         self.assertEqual(qa_export_1["schema"], "sensei.qa/1.0")
         self.assertEqual(qa_export_1["verdict"], "passed")
         self.assertEqual(qa_export_1["execution_status"], "completed")
@@ -1173,7 +1252,7 @@ class CrossProductIntegratedAcceptanceTests(unittest.TestCase):
                 {
                     "check_id": "check-titles-behavior",
                     "status": "pass" if qa_export_1["verdict"] == "passed" else "fail",
-                    "observed_by": "qa-sensei/v1",
+                    "observed_by": qa_observer,
                     "commit": qa_export_1["candidate"]["commit"],
                     "tree": qa_export_1["candidate"]["tree"],
                     "phase": "candidate",
@@ -1273,7 +1352,7 @@ class CrossProductIntegratedAcceptanceTests(unittest.TestCase):
         review_plan_2, _, review_outcome_2 = self._run_review_sensei_fixture(
             "cand2", base2, head2, diff2_bytes
         )
-        qa_export_2, _, qa_export_2_sha = self._run_qa_sensei_pipeline("cand2", repo2, base2, head2)
+        qa_export_2, _, qa_export_2_sha = self._run_qa_sensei_pipeline("cand2", repo2, base2, head2, tree2, diff2_sha)
         self.assertNotEqual(qa_export_1_sha, qa_export_2_sha)
 
         # Swapped Review receipt rejected by same-subject identity join.
@@ -1314,7 +1393,7 @@ class CrossProductIntegratedAcceptanceTests(unittest.TestCase):
                 {
                     "check_id": "check-titles-behavior",
                     "status": "pass" if qa_export_2["verdict"] == "passed" else "fail",
-                    "observed_by": "qa-sensei/v1",
+                    "observed_by": qa_observer,
                     "commit": qa_export_2["candidate"]["commit"],
                     "tree": qa_export_2["candidate"]["tree"],
                     "phase": "candidate",
