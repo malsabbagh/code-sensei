@@ -323,13 +323,18 @@ def _stage_input_fingerprint(
     }, exclude_digest=False)
 
 
-def _load_stage_cache(store: Any, run_id: str) -> dict[str, dict[str, Any]]:
+def _load_stage_cache(store: Any, run_id: str) -> tuple[dict[str, dict[str, Any]], bool]:
     raw = store.setting(_live_cache_key(run_id))
     if raw is None:
-        return {}
+        return {}, False
     if type(raw) is not dict or raw.get("run_id") != run_id or type(raw.get("stages")) is not dict:
         _refuse("staged_workflow_corrupt", f"Stage cache for base_run_id {run_id!r} is malformed.", exit_code=70)
-    return copy.deepcopy(raw["stages"])
+    if raw.get("recipe") != DEFAULT_RECIPE_ID:
+        _refuse("staged_workflow_corrupt", f"Stage cache for base_run_id {run_id!r} has an unsupported recipe.", exit_code=70)
+    verified = raw.get("base_verified_pass", False)
+    if type(verified) is not bool:
+        _refuse("staged_workflow_corrupt", f"Stage cache for base_run_id {run_id!r} has an invalid base_verified_pass flag.", exit_code=70)
+    return copy.deepcopy(raw["stages"]), verified
 
 
 def _save_stage_cache(
@@ -339,12 +344,14 @@ def _save_stage_cache(
     *,
     repo: str,
     base_commit: str,
+    base_verified_pass: bool = False,
 ) -> None:
     doc = {
         "run_id": run_id,
         "recipe": DEFAULT_RECIPE_ID,
         "repo": repo,
         "base_commit": base_commit,
+        "base_verified_pass": bool(base_verified_pass),
         "stages": cache_stages,
     }
     with store.transaction() as db:
@@ -1555,6 +1562,7 @@ def _execute_advisory_stage(
     stage_executor: Callable[..., dict[str, Any]] | None,
     timeout_seconds: int,
     base_cache: dict[str, dict[str, Any]],
+    base_verified_pass: bool,
     upstream_invalidated: set[str],
     cache_stages: dict[str, dict[str, Any]],
     reused_stages: list[str],
@@ -1623,9 +1631,11 @@ def _execute_advisory_stage(
     attempt_id = f"{operation_key}:advisory:{sid}:{attempt}"
     op_key = f"{operation_key}:advisory:{sid}:{attempt}"
 
+    requires_verified_base = "Coder" in stage_spec["depends_on"]
     can_reuse = (
         attempt == 0
         and sid in base_cache
+        and (not requires_verified_base or base_verified_pass)
         and not any(dep in upstream_invalidated for dep in stage_spec["depends_on"])
         and base_cache[sid].get("input_fingerprint") == fp
         and base_cache[sid].get("prompt_sha256") == runtime_info["prompt_sha256"]
@@ -1633,6 +1643,13 @@ def _execute_advisory_stage(
     if can_reuse:
         cached = base_cache[sid]
         adv_wire = loads(store.get_blob(cached["output_wire_blob_sha"]))
+        expected_wire_sha = cached.get("output_wire_sha256")
+        if expected_wire_sha is not None and digest(adv_wire, exclude_digest=False) != expected_wire_sha:
+            _refuse(
+                "staged_workflow_corrupt",
+                f"Cached advisory stage {sid!r} wire payload failed integrity verification.",
+                exit_code=70,
+            )
         adv_status = cached.get("advisory_status", "completed")
         adv_doc = {
             "subject": {
@@ -1655,6 +1672,22 @@ def _execute_advisory_stage(
             "workspace_mutated": False,
             "scope_expanded": False,
         }
+        # RS-546FE0: verify cached output_digest against the exact saved subject.head on ALL advisory reuse paths.
+        verify_doc = copy.deepcopy(adv_doc)
+        if "cached_head" in cached:
+            verify_doc["subject"]["head"] = cached["cached_head"]
+        verify_base = {
+            "schema": "sensei.code.advisory-output/1.0",
+            **verify_doc,
+        }
+        verify_id = f"advisory:{sid}:{digest(verify_base, exclude_digest=False)[:12]}"
+        verify_digest = digest({**verify_base, "artifact_id": verify_id}, exclude_digest=True)
+        if verify_digest != cached.get("output_digest"):
+            _refuse(
+                "staged_workflow_corrupt",
+                f"Cached advisory stage {sid!r} output_digest failed integrity verification.",
+                exit_code=70,
+            )
         rec = record_advisory_output(
             store,
             run_id=run_id,
@@ -1678,13 +1711,6 @@ def _execute_advisory_stage(
             usage_cost=cached.get("usage_cost", "unknown"),
             limitations=[f"Reused from base_run_id (fingerprint={fp[:12]})."],
         )
-        # RS-DB2611: verify reconstructed artifact digest matches cached digest when subject.head is deterministic.
-        if "Coder" not in stage_spec["depends_on"] and rec["artifact"]["digest"] != cached.get("output_digest"):
-            _refuse(
-                "staged_workflow_corrupt",
-                f"Cached advisory stage {sid!r} output_digest failed integrity verification.",
-                exit_code=70,
-            )
         if sid not in reused_stages:
             reused_stages.append(sid)
         cache_stages[sid] = copy.deepcopy(cached)
@@ -1779,8 +1805,10 @@ def _execute_advisory_stage(
         "stage_id": sid,
         "kind": ADVISORY_KIND,
         "advisory_status": adv_status,
+        "cached_head": adv_doc["subject"]["head"],
         "input_fingerprint": fp,
         "output_digest": rec["artifact"]["digest"],
+        "output_wire_sha256": digest(adv_wire, exclude_digest=False),
         "output_wire_blob_sha": wire_blob_sha,
         "observed_route": obs_route,
         "usage_cost": usage_cost,
@@ -1869,37 +1897,38 @@ def run_staged_workflow(
         return replayed
 
     # Validate base_run_id (if supplied) strictly against (repo_label, base_commit)
-    # BEFORE any Git subprocess. Accept either a frozen replayable run OR a
-    # stage-cache record from a held/rejected/interrupted run so upstream stages
-    # remain reusable; fail closed if both exist with disagreeing subjects.
+    # BEFORE any Git subprocess. Require non-empty string repo and base_commit on
+    # every present record so None == None can never pass.
     base_cache: dict[str, dict[str, Any]] = {}
+    base_verified_pass = False
     if base_run_id is not None:
         base_record = store.setting(_live_run_key(base_run_id))
         cache_record = store.setting(_live_cache_key(base_run_id))
         if base_record is None and cache_record is None:
             _refuse("staged_workflow_not_found", f"No frozen base run or stage cache found for base_run_id {base_run_id!r}.", exit_code=3)
-        if base_record is not None and type(base_record) is not dict:
-            _refuse("staged_workflow_corrupt", f"Base run record for {base_run_id!r} is malformed.", exit_code=70)
-        if cache_record is not None and type(cache_record) is not dict:
-            _refuse("staged_workflow_corrupt", f"Stage cache record for {base_run_id!r} is malformed.", exit_code=70)
-        if (
-            base_record is not None
-            and cache_record is not None
-            and (
-                base_record.get("repo") != cache_record.get("repo")
-                or base_record.get("base_commit") != cache_record.get("base_commit")
-            )
-        ):
+
+        def _check_subject_fields(rec: Any, label: str) -> tuple[str, str]:
+            if type(rec) is not dict:
+                _refuse("staged_workflow_corrupt", f"{label} for {base_run_id!r} is malformed.", exit_code=70)
+            r_repo = rec.get("repo")
+            r_base = rec.get("base_commit")
+            if type(r_repo) is not str or not r_repo.strip() or type(r_base) is not str or not _HEX40.fullmatch(r_base):
+                _refuse("staged_workflow_corrupt", f"{label} for {base_run_id!r} has missing or invalid subject fields.", exit_code=70)
+            return r_repo, r_base
+
+        base_subject = _check_subject_fields(base_record, "Base run record") if base_record is not None else None
+        cache_subject = _check_subject_fields(cache_record, "Stage cache record") if cache_record is not None else None
+        if base_subject is not None and cache_subject is not None and base_subject != cache_subject:
             _refuse("staged_workflow_corrupt", f"Base run record and stage cache disagree on subject for {base_run_id!r}.", exit_code=70)
-        subject_record = base_record if base_record is not None else cache_record
-        assert subject_record is not None
-        if subject_record.get("repo") != repo_label or subject_record.get("base_commit") != base_commit:
+        stored_repo, stored_base = base_subject if base_subject is not None else cache_subject  # type: ignore[misc]
+        if stored_repo != repo_label or stored_base != base_commit:
             _refuse(
                 "stage_subject_mismatch",
                 f"base_run_id {base_run_id!r} belongs to a different repository or base_commit.",
                 exit_code=4,
             )
-        base_cache = _load_stage_cache(store, base_run_id)
+        base_cache, cache_verified = _load_stage_cache(store, base_run_id)
+        base_verified_pass = bool(base_record is not None and cache_verified)
 
     # Re-observe Git repository cleanly.
     repo_path, resolved_base, base_tree = _reobserve_git_repo(repository, base_commit)
@@ -2012,13 +2041,22 @@ def run_staged_workflow(
             stage_executor=stage_executor,
             timeout_seconds=timeout_seconds,
             base_cache=base_cache,
+            base_verified_pass=base_verified_pass,
             upstream_invalidated=upstream_invalidated,
             cache_stages=cache_stages,
             reused_stages=reused_stages,
             executed_stages=executed_stages,
         )
         total_calls += adv_calls
+        advisory_outputs = [
+            item for item in advisory_outputs
+            if item["specialist_id"] != adv_spec["id"]
+        ]
         advisory_outputs.append(adv_art)
+        advice_by_consumer[adv_spec["deliver_to"]] = [
+            item for item in advice_by_consumer[adv_spec["deliver_to"]]
+            if item["specialist_id"] != adv_spec["id"]
+        ]
         advice_by_consumer[adv_spec["deliver_to"]].append(_advice_entry_from_artifact(adv_art))
         _save_stage_cache(store, run_id, cache_stages, repo=repo_label, base_commit=resolved_base)
 
@@ -2166,13 +2204,22 @@ def run_staged_workflow(
             stage_executor=stage_executor,
             timeout_seconds=timeout_seconds,
             base_cache=base_cache,
+            base_verified_pass=base_verified_pass,
             upstream_invalidated=upstream_invalidated,
             cache_stages=cache_stages,
             reused_stages=reused_stages,
             executed_stages=executed_stages,
         )
         total_calls += adv_calls
+        advisory_outputs = [
+            item for item in advisory_outputs
+            if item["specialist_id"] != adv_spec["id"]
+        ]
         advisory_outputs.append(adv_art)
+        advice_by_consumer[adv_spec["deliver_to"]] = [
+            item for item in advice_by_consumer[adv_spec["deliver_to"]]
+            if item["specialist_id"] != adv_spec["id"]
+        ]
         advice_by_consumer[adv_spec["deliver_to"]].append(_advice_entry_from_artifact(adv_art))
         _save_stage_cache(store, run_id, cache_stages, repo=repo_label, base_commit=resolved_base)
 
@@ -2241,6 +2288,7 @@ def run_staged_workflow(
             )
             coder_can_reuse = (
                 attempt == 0
+                and base_verified_pass
                 and "Coder" in base_cache
                 and not any(dep in upstream_invalidated for dep in coder_spec["depends_on"])
                 and base_cache["Coder"].get("input_fingerprint") == coder_fp
@@ -2416,6 +2464,7 @@ def run_staged_workflow(
                     stage_executor=stage_executor,
                     timeout_seconds=timeout_seconds,
                     base_cache=base_cache,
+                    base_verified_pass=base_verified_pass,
                     upstream_invalidated=upstream_invalidated,
                     cache_stages=cache_stages,
                     reused_stages=reused_stages,
@@ -2427,11 +2476,10 @@ def run_staged_workflow(
                     if item["specialist_id"] != adv_spec["id"]
                 ]
                 advisory_outputs.append(adv_art)
-                if attempt > 0:
-                    advice_by_consumer[adv_spec["deliver_to"]] = [
-                        item for item in advice_by_consumer[adv_spec["deliver_to"]]
-                        if item["specialist_id"] != adv_spec["id"]
-                    ]
+                advice_by_consumer[adv_spec["deliver_to"]] = [
+                    item for item in advice_by_consumer[adv_spec["deliver_to"]]
+                    if item["specialist_id"] != adv_spec["id"]
+                ]
                 advice_by_consumer[adv_spec["deliver_to"]].append(_advice_entry_from_artifact(adv_art))
                 _save_stage_cache(store, run_id, cache_stages, repo=repo_label, base_commit=resolved_base)
 
@@ -2463,6 +2511,7 @@ def run_staged_workflow(
             )
             sr_can_reuse = (
                 attempt == 0
+                and base_verified_pass
                 and "SelfReviewer" in base_cache
                 and not any(dep in upstream_invalidated for dep in reviewer_spec["depends_on"])
                 and base_cache["SelfReviewer"].get("input_fingerprint") == sr_fp
@@ -2797,8 +2846,16 @@ def run_staged_workflow(
         # Persist stage cache unconditionally (including rejected/held runs where
         # handoff is None) so subsequent --base-run-id runs reuse unaffected upstream
         # stages without re-calling them. Only verified_pass runs with a handoff
-        # are committed to the replayable run index.
-        _save_stage_cache(store, run_id, cache_stages, repo=repo_label, base_commit=resolved_base)
+        # mark base_verified_pass=True and enter the replayable run index.
+        is_verified = handoff is not None and integrity_receipt["status"] == "verified_pass"
+        _save_stage_cache(
+            store,
+            run_id,
+            cache_stages,
+            repo=repo_label,
+            base_commit=resolved_base,
+            base_verified_pass=is_verified,
+        )
         if handoff is not None:
             blob_sha = store.put_blob(canonical_bytes(result), media_type="application/json")["sha256"]
             index_doc = {

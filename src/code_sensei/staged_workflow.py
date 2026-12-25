@@ -717,9 +717,17 @@ def _apply_sanitizer(
     stage: str,
     payload: dict[str, Any],
     sanitizer: SanitizationSession | Callable[[dict[str, Any]], dict[str, Any]] | None,
+    *,
+    is_advisory: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     _reject_floats_and_non_json(payload)
     _reject_forbidden_history(payload, label=f"{stage}.payload")
+    if is_advisory:
+        allowed_keys = _ADVISORY_PAYLOAD_ALLOWED_KEYS
+    elif stage in _PAYLOAD_ALLOWED_KEYS:
+        allowed_keys = _PAYLOAD_ALLOWED_KEYS[stage]
+    else:
+        _refuse("stage_route_invalid", f"Unknown stage {stage!r} for outbound sanitization.", exit_code=2)
     if sanitizer is None:
         screen_sensitive(payload)
         return payload, {"applied": False, "id": "none", "version": "none"}
@@ -747,7 +755,7 @@ def _apply_sanitizer(
         _refuse("stage_projection_invalid", "sanitizer must return a JSON object.", exit_code=2)
     _reject_floats_and_non_json(sanitized)
     _reject_forbidden_history(sanitized, label=f"{stage}.sanitized_payload")
-    extra_keys = set(sanitized) - _PAYLOAD_ALLOWED_KEYS.get(stage, _ADVISORY_PAYLOAD_ALLOWED_KEYS)
+    extra_keys = set(sanitized) - allowed_keys
     if extra_keys:
         _refuse(
             "stage_projection_invalid",
@@ -817,8 +825,9 @@ def _build_envelope(
     payload: dict[str, Any],
     sanitizer: Callable[[dict[str, Any]], dict[str, Any]] | None,
     schema_override: str | None = None,
+    is_advisory: bool = False,
 ) -> dict[str, Any]:
-    sanitized_payload, _ = _apply_sanitizer(stage, payload, sanitizer)
+    sanitized_payload, _ = _apply_sanitizer(stage, payload, sanitizer, is_advisory=is_advisory)
     body = {
         "schema": schema_override if schema_override is not None else _STAGE_INPUT_SCHEMAS[stage],
         "stage": stage,
@@ -1139,7 +1148,12 @@ def build_advisory_input(
     sanitizer: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     **unexpected: Any,
 ) -> dict[str, Any]:
-    """Build a closed 6-key ``sensei.code.advisory-input/1.0`` outbound envelope."""
+    """Build a closed 6-key ``sensei.code.advisory-input/1.0`` outbound envelope.
+
+    Programmatic specialist projector used by ``persona_workflow`` and
+    ``staged_runner``. ``project_stage_input`` retains its closed built-in
+    ``STAGES`` contract.
+    """
     _reject_extra_kwargs(specialist_id, unexpected)
     sid = _nonempty_str(specialist_id, "specialist_id")
     role_str = _nonempty_str(role, "role")
@@ -1195,6 +1209,7 @@ def build_advisory_input(
         payload=payload,
         sanitizer=sanitizer,
         schema_override=ADVISORY_INPUT_SCHEMA,
+        is_advisory=True,
     )
 
 
@@ -1356,19 +1371,37 @@ def _validate_predecessor_receipts(
 ) -> None:
     """Bind ``predecessor_digests`` to currently valid active upstream receipt(s)."""
     if is_advisory:
+        if not expected_depends_on:
+            _refuse(
+                "stage_artifact_invalid",
+                f"Advisory stage {stage!r} must declare non-empty depends_on stages.",
+                exit_code=2,
+            )
         allowed_digests: set[str] = set()
-        allowed_sources = set(expected_depends_on) if expected_depends_on is not None else set(state["stages"])
-        for name in allowed_sources:
+        missing_deps: list[str] = []
+        for name in expected_depends_on:
             entries = state["stages"].get(name, [])
             active = entries[-1] if entries else None
-            if active is not None and active.get("status") == "valid":
-                allowed_digests.add(active["output_digest"])
+            if active is None or active.get("status") != "valid":
+                _refuse(
+                    "stage_subject_mismatch",
+                    f"Declared advisory dependency {name!r} for {stage!r} has no valid active receipt on run {run_id!r}.",
+                )
+            active_digest = active["output_digest"]
+            allowed_digests.add(active_digest)
+            if active_digest not in predecessor_digests:
+                missing_deps.append(name)
         for exp in expected_digests:
             if exp not in predecessor_digests:
                 _refuse(
                     "stage_subject_mismatch",
                     f"Advisory stage {stage!r} predecessor_digests missing expected upstream digest {exp!r}.",
                 )
+        if missing_deps:
+            _refuse(
+                "stage_subject_mismatch",
+                f"Advisory stage {stage!r} predecessor_digests missing active digest for declared depends_on {missing_deps}.",
+            )
         unexpected = [d for d in predecessor_digests if d not in allowed_digests]
         if unexpected:
             _refuse(
@@ -2183,6 +2216,16 @@ def record_advisory_output(
         _refuse("stage_subject_mismatch", f"Advisory output for {sid!r} subject does not match PreparedTask/v1 subject.")
 
     skills = _normalize_skills(qualified_skills, code="stage_artifact_invalid")
+    if type(depends_on) not in (list, tuple) or not depends_on:
+        _refuse("stage_artifact_invalid", "advisory depends_on must be a non-empty list of stage names.", exit_code=2)
+    dep_list: list[str] = []
+    seen_deps: set[str] = set()
+    for dep in depends_on:
+        dep_name = _nonempty_str(dep, "depends_on[]", code="stage_artifact_invalid")
+        if dep_name in seen_deps:
+            _refuse("stage_artifact_invalid", f"Duplicate stage {dep_name!r} in advisory depends_on.", exit_code=2)
+        seen_deps.add(dep_name)
+        dep_list.append(dep_name)
     preds = list(predecessor_digests) if predecessor_digests is not None else [prep_digest]
     caller_lims = _nonempty_str_list(list(limitations), "limitations", allow_empty=True, code="stage_artifact_invalid")
     lims = caller_lims + ["Advisory specialist output is read-only and grants no write or verification authority."]
@@ -2233,7 +2276,7 @@ def record_advisory_output(
         advisory_meta={
             "kind": "advisory/1",
             "deliver_to": artifact["deliver_to"],
-            "depends_on": list(depends_on),
+            "depends_on": dep_list,
         },
     )
 
@@ -2320,6 +2363,8 @@ def inspect_staged_workflow(store: Any, *, run_id: str) -> dict[str, Any]:
             stage_info["kind"] = entries[-1].get("kind", "advisory/1")
             if "deliver_to" in entries[-1]:
                 stage_info["deliver_to"] = entries[-1]["deliver_to"]
+            if "depends_on" in entries[-1]:
+                stage_info["depends_on"] = list(entries[-1]["depends_on"])
         stages_out[name] = stage_info
     return {
         "schema": STATUS_SCHEMA,

@@ -749,6 +749,10 @@ class PersonaRecipeAndOverlayTests(unittest.TestCase):
         status = inspect_staged_workflow(store, run_id=run_id)
         self.assertIn("api-compatibility", status["stages"])
         self.assertEqual(status["stages"]["api-compatibility"]["status"], "valid")
+        self.assertEqual(
+            status["stages"]["api-compatibility"]["depends_on"],
+            ["PreparedTask", "ImplementationPlanner"],
+        )
 
         # Coder envelope with advice binds artifact in upstream.
         c_adv_env = build_coder_input(
@@ -809,6 +813,24 @@ class PersonaRecipeAndOverlayTests(unittest.TestCase):
                 expected_depends_on=("PreparedTask",),
             )
         self.assertEqual(ctx_adv_dep.exception.code, "stage_subject_mismatch")
+
+        # RS-2026CE / RS-0B76A3 / RS-71AA7C: advisory requires non-empty depends_on;
+        # _apply_sanitizer rejects unknown stage names.
+        with self.assertRaises(CodeSenseiError) as ctx_empty_dep:
+            _validate_predecessor_receipts(
+                cur_state,
+                run_id=run_id,
+                stage="early-advisor",
+                predecessor_digests=[prepared["digest"]],
+                expected_digests=(prepared["digest"],),
+                is_advisory=True,
+                expected_depends_on=(),
+            )
+        self.assertEqual(ctx_empty_dep.exception.code, "stage_artifact_invalid")
+        from code_sensei.staged_workflow import _apply_sanitizer
+        with self.assertRaises(CodeSenseiError) as ctx_unk_stage:
+            _apply_sanitizer("bogus-stage", {"chat_history_included": False}, None)
+        self.assertEqual(ctx_unk_stage.exception.code, "stage_route_invalid")
 
         # Revising ImplementationPlanner invalidates dependent advisory stage.
         inv = invalidate_dependents(store, run_id=run_id, revised_stage="ImplementationPlanner", reason="Replan")
@@ -1159,6 +1181,59 @@ class PersonaWorkflowRunnerTests(unittest.TestCase):
         with self.assertRaises(CodeSenseiError) as ctx_rep:
             replay_staged_workflow(self.store, run_id=held_run_id)
         self.assertEqual(ctx_rep.exception.code, "staged_workflow_not_found")
+
+        # RS-FB5BF6: With the SAME overlay on a held base run (base_verified_pass=False),
+        # ImplementationPlanner and Planner-scoped api-compatibility are reused,
+        # while Coder and SelfReviewer MUST NOT be reused.
+        same_ov_calls: list[dict] = []
+        same_ov_res = run_staged_workflow(
+            self.store,
+            repository=repo,
+            base_commit=base,
+            config=_config(),
+            task=_task(),
+            run_id=str(uuid.uuid4()),
+            operation_key="op-same-ov-from-held",
+            max_repairs=0,
+            overlay=ov_file,
+            base_run_id=held_run_id,
+            stage_executor=self._make_executor(same_ov_calls),
+        )
+        self.assertTrue(same_ov_res["verified_pass"])
+        self.assertEqual(same_ov_res["reuse_summary"]["reused_stages"], ["ImplementationPlanner", "api-compatibility"])
+        self.assertEqual([c["stage"] for c in same_ov_calls], ["Coder", "SelfReviewer"])
+        self.assertEqual(same_ov_res["new_model_calls"], 2)
+
+        # RS-0FE9C3: None repo/base_commit in base cache fails closed with staged_workflow_corrupt.
+        null_subj_id = str(uuid.uuid4())
+        with self.store.transaction() as db:
+            db.execute(
+                "INSERT INTO settings VALUES (?,?)",
+                (
+                    f"staged-live-stage-cache:{null_subj_id}",
+                    canonical_bytes({
+                        "run_id": null_subj_id,
+                        "recipe": DEFAULT_RECIPE_ID,
+                        "repo": None,
+                        "base_commit": None,
+                        "base_verified_pass": False,
+                        "stages": {},
+                    }).decode("utf-8"),
+                ),
+            )
+        with self.assertRaises(CodeSenseiError) as ctx_null:
+            run_staged_workflow(
+                self.store,
+                repository=repo,
+                base_commit=base,
+                config=_config(),
+                task=_task(),
+                run_id=str(uuid.uuid4()),
+                operation_key="op-null-subj",
+                base_run_id=null_subj_id,
+                stage_executor=self._make_executor([]),
+            )
+        self.assertEqual(ctx_null.exception.code, "staged_workflow_corrupt")
 
         # Subsequent run using held_run_id as base_run_id reuses ImplementationPlanner with 0 calls.
         ov_file = self._write_overlay("Cache test prompt v2 (mutated!).", "SR prompt v1.")
