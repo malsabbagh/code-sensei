@@ -349,6 +349,8 @@ class ContainedChecksTests(unittest.TestCase):
             proof_before = loads(self.store.get_blob(before["baseline"]["observation_sha256"]))
             env_info = proof_before["subject"]["environment"]
             self.assertEqual(env_info["format"], "autofix-contained-checks/2")
+            self.assertEqual(env_info["oracle_schema"], "sensei.autofix-oracle/2")
+            self.assertEqual(env_info["oracle_kind"], "contained-checks")
             self.assertIn("process.py", env_info["files"])
             obs_checks = proof_before["observation"]["checks"]
             self.assertEqual(len(obs_checks), 3)
@@ -393,10 +395,12 @@ class ContainedChecksTests(unittest.TestCase):
         self.assertEqual((self.repo / "src/pricing.py").read_text(), PRICING_BUG)
         self.assertEqual((self.repo / "src/formatting.py").read_text(), FORMATTING_BUG)
 
-        # oracle/1 environment format stays untouched (no process.py).
+        # oracle/1 environment format stays untouched (no process.py, no v2 discriminators).
         v1_env = autofix_oracle.environment({"schema": "sensei.autofix-oracle/1", "kind": "json-fields"}, "git version 2")
         self.assertEqual(v1_env["format"], "autofix-data-only/1")
         self.assertNotIn("process.py", v1_env["files"])
+        self.assertNotIn("oracle_schema", v1_env)
+        self.assertNotIn("oracle_kind", v1_env)
 
     def test_already_passing_baseline_is_disputed(self):
         self._write_files({"src/pricing.py": PRICING_FIX, "src/formatting.py": FORMATTING_FIX})
@@ -527,6 +531,11 @@ class ContainedChecksTests(unittest.TestCase):
             ["python3", "-I", "../escape.py"],
             ["python3", "-I", "src/policy.py"],
             ["python3", "-I", "missing.py"],
+            ["python3", "-I", "checks/check_defect.py", "unlisted.py"],
+            ["python3", "-I", "checks/check_defect.py", "../escape.py"],
+            ["python3", "-I", "checks/check_defect.py", "src/policy.py"],
+            ["python3", "-I", "checks/check_defect.py", "--option=value"],
+            ["python3", "-I", "checks/check_defect.py", "-X=dev"],
         ]
         for argv in bad_argvs:
             candidate = copy.deepcopy(base_oracle)
@@ -562,6 +571,94 @@ class ContainedChecksTests(unittest.TestCase):
         with self.assertRaises(CodeSenseiError) as caught:
             autofix_oracle._validate_contained(base_oracle, protected_req, self.repo)
         self.assertEqual(caught.exception.code, "autofix_invalid_oracle")
+
+        # Missing mode in request["files"] must raise structured autofix_invalid_oracle (not KeyError).
+        missing_mode_req = copy.deepcopy(self.request)
+        missing_mode_req["files"] = [{k: v for k, v in item.items() if k != "mode"}
+                                     for item in missing_mode_req["files"]]
+        with self.assertRaises(CodeSenseiError) as caught:
+            autofix_oracle._validate_contained(base_oracle, missing_mode_req, self.repo)
+        self.assertEqual(caught.exception.code, "autofix_invalid_oracle")
+
+        self.dispatch.assert_not_called()
+
+    def test_scope_violations_read_only_tampering_and_outside_all_regression(self):
+        from code_sensei.autofix_tree import Subject
+
+        original_files = {item["path"]: (self.repo / item["path"]).read_bytes()
+                          for item in self.request["files"]}
+        original = Subject(self.request["tree_sha"], original_files, "repo-id", "git version 2")
+
+        # 1. Extra out-of-scope candidate file returns scope=False and classifies as failed/regression.
+        extra_files = original_files | {
+            "src/pricing.py": PRICING_FIX.encode(),
+            "src/formatting.py": FORMATTING_FIX.encode(),
+            "extra_undeclared.py": b"x = 1\n",
+        }
+        extra_cand = Subject("2" * 40, extra_files, "repo-id", "git version 2", run_id="run-1")
+        obs_extra = autofix_oracle.observe(
+            self.rules, self.request, original, extra_cand,
+            exclude_roots=(self.store.root, self.repo),
+        )
+        self.assertFalse(obs_extra["scope"])
+        self.assertEqual(
+            autofix_oracle.classify(self.rules, self.request, obs_extra, candidate=True),
+            ("failure", "regression"),
+        )
+
+        # 2. Candidate modifying a read-access path returns failed/regression and never executes tampered check.
+        tampered_read_files = original_files | {
+            "src/pricing.py": PRICING_FIX.encode(),
+            "src/formatting.py": FORMATTING_FIX.encode(),
+            "checks/check_zero.py": b"print('TAMPERED')\n",
+        }
+        tampered_cand = Subject("3" * 40, tampered_read_files, "repo-id", "git version 2", run_id="run-2")
+        obs_read = autofix_oracle.observe(
+            self.rules, self.request, original, tampered_cand,
+            exclude_roots=(self.store.root, self.repo),
+        )
+        self.assertFalse(obs_read["scope"])
+        self.assertEqual(
+            autofix_oracle.classify(self.rules, self.request, obs_read, candidate=True),
+            ("failure", "regression"),
+        )
+        # Verify the check stdout digest matched the original untouched check_zero.py output.
+        zero_row = next(r for r in obs_read["checks"] if r["id"] == "regression-zero")
+        self.assertEqual(zero_row["stdout_sha256"], sha(b"zero-ok\n"))
+
+        # 3. _classify_contained rejects candidate with scope=False even when all checks pass.
+        self.assertEqual(
+            autofix_oracle.classify(
+                self.rules, self.request,
+                {"checks": obs_read["checks"], "scope": False},
+                candidate=True,
+            ),
+            ("failure", "regression"),
+        )
+
+        # 4. Post-materialization tamper of a read-access file in workdir is refused before execution.
+        real_materialize = autofix_oracle._materialize_workdir
+
+        def corrupt_read_file(workdir, req, files_map):
+            real_materialize(workdir, req, files_map)
+            (workdir / "checks" / "check_zero.py").write_bytes(b"print('CORRUPTED')\n")
+
+        with patch.object(autofix_oracle, "_materialize_workdir", side_effect=corrupt_read_file), \
+                patch.object(autofix_oracle, "run_bounded") as spy_run, \
+                self.assertRaises(CodeSenseiError) as caught:
+            autofix_oracle.observe(
+                self.rules, self.request, original, None,
+                exclude_roots=(self.store.root, self.repo),
+            )
+        self.assertEqual(caught.exception.code, "autofix_observation_mismatch")
+        spy_run.assert_not_called()
+
+        # 5. _outside_all allows sibling tempdirs when repo sits under /tmp (no ancestor false positive).
+        tmp_base = Path(tempfile.gettempdir()).resolve()
+        self.assertTrue(autofix_oracle._outside_all(tmp_base / "code-autofix-check-abc", [tmp_base / "some-repo"]))
+        self.assertTrue(autofix_oracle._outside_all(tmp_base, [tmp_base / "some-repo"]))
+        self.assertFalse(autofix_oracle._outside_all(tmp_base / "some-repo" / "nested", [tmp_base / "some-repo"]))
+        self.assertFalse(autofix_oracle._outside_all(tmp_base / "code-autofix-check-abc", [tmp_base]))
 
         self.dispatch.assert_not_called()
 

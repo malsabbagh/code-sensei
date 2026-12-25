@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import sys
 import tempfile
 
@@ -124,10 +125,8 @@ def _validate_argv(argv, allowed, repository):
             refuse("autofix_invalid_oracle")
         if arg.startswith("/") or _PROTECTED.search(arg) or any(part == ".." for part in arg.split("/")):
             refuse("autofix_invalid_oracle")
-        if "=" in arg:
-            rhs = arg.split("=", 1)[1]
-            if rhs.startswith("/") or any(part == ".." for part in rhs.split("/")) or _PROTECTED.search(rhs):
-                refuse("autofix_invalid_oracle")
+        if arg.startswith("-") and "=" in arg:
+            refuse("autofix_invalid_oracle")
     pos = 2
     while pos < len(argv) and argv[pos] in _CHECK_FLAGS:
         pos += 1
@@ -151,10 +150,14 @@ def _validate_argv(argv, allowed, repository):
         _no_repo_symlink(repository, token)
         rest = argv[pos + 1:]
     for extra in rest:
-        if extra in allowed:
-            _no_repo_symlink(repository, extra)
-        elif (Path(repository) / extra).is_symlink():
+        if extra.startswith("-"):
+            if "=" in extra:
+                refuse("autofix_invalid_oracle")
+            continue
+        _check_relpath(extra)
+        if extra not in allowed:
             refuse("autofix_invalid_oracle")
+        _no_repo_symlink(repository, extra)
 
 
 def _validate_contained(oracle, request, repository):
@@ -166,12 +169,12 @@ def _validate_contained(oracle, request, repository):
         refuse("autofix_invalid_oracle")
     allowed = {}
     for item in files:
-        if type(item) is not dict or "path" not in item or "access" not in item:
+        if type(item) is not dict or "path" not in item or "access" not in item or "mode" not in item:
             refuse("autofix_invalid_oracle")
         path = item["path"]
         _check_relpath(path)
         _no_repo_symlink(repository, path)
-        if item["access"] not in ("read", "write") or path in allowed:
+        if item["access"] not in ("read", "write") or item["mode"] not in ("100644", "100755") or path in allowed:
             refuse("autofix_invalid_oracle")
         allowed[path] = item["access"]
     if not any(access == "write" for access in allowed.values()):
@@ -230,12 +233,19 @@ def environment(oracle, git_version):
     # Bind implementation and dependencies without emitting local usernames,
     # checkout paths, selected environment variables or installed package paths.
     names = ("autofix_verify.py", "autofix_oracle.py", "autofix_tree.py", "validation.py")
-    fmt = "autofix-data-only/1"
     if oracle.get("schema") == "sensei.autofix-oracle/2":
         names = (*names, "process.py")
-        fmt = "autofix-contained-checks/2"
+        return {
+            "format": "autofix-contained-checks/2",
+            "oracle_schema": oracle["schema"],
+            "oracle_kind": oracle["kind"],
+            "python": list(sys.version_info[:3]),
+            "implementation": sys.implementation.name, "git": git_version,
+            "files": {name: _sha(Path(__file__).with_name(name).read_bytes()) for name in names},
+            "historical": oracle.get("environment"),
+        }
     return {
-        "format": fmt, "python": list(sys.version_info[:3]),
+        "format": "autofix-data-only/1", "python": list(sys.version_info[:3]),
         "implementation": sys.implementation.name, "git": git_version,
         "files": {name: _sha(Path(__file__).with_name(name).read_bytes()) for name in names},
         "historical": oracle.get("environment"),
@@ -271,10 +281,7 @@ def _expected_bytes(data, field, expected, *, before):
 
 def _outside_all(candidate, excluded):
     resolved = candidate.resolve()
-    for root in excluded:
-        if resolved.is_relative_to(root) or root.is_relative_to(resolved):
-            return False
-    return True
+    return not any(resolved.is_relative_to(root) for root in excluded)
 
 
 def _make_workdir(exclude_roots):
@@ -293,14 +300,76 @@ def _make_workdir(exclude_roots):
     refuse("autofix_unsafe_verification")
 
 
-def _materialize_workdir(workdir, request, subject):
-    modes = {item["path"]: item["mode"] for item in request["files"]}
+def _check_script_paths(oracle, allowed):
+    paths = set()
+    for check in oracle["checks"]:
+        argv = check["argv"]
+        pos = 2
+        while pos < len(argv) and argv[pos] in _CHECK_FLAGS:
+            pos += 1
+        if pos < len(argv):
+            token = argv[pos]
+            if token in ("-c", "-m"):
+                rest = argv[pos + 2:]
+            else:
+                if token in allowed:
+                    paths.add(token)
+                rest = argv[pos + 1:]
+            for extra in rest:
+                if not extra.startswith("-") and extra in allowed:
+                    paths.add(extra)
+    return paths
+
+
+def _read_workdir_file(workdir, rel):
+    _check_relpath(rel)
+    parts = rel.split("/")
+    root_fd = os.open(workdir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    opened_fds = []
+    try:
+        dir_fd = root_fd
+        for part in parts[:-1]:
+            next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+            opened_fds.append(next_fd)
+            dir_fd = next_fd
+        fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                refuse("autofix_observation_mismatch")
+            chunks = []
+            total = 0
+            while True:
+                chunk = os.read(fd, 65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > 16 * 1024 * 1024:
+                    refuse("autofix_observation_mismatch")
+                chunks.append(chunk)
+            return b"".join(chunks)
+        finally:
+            os.close(fd)
+    except OSError:
+        refuse("autofix_observation_mismatch")
+    finally:
+        for fd in reversed(opened_fds):
+            os.close(fd)
+        os.close(root_fd)
+
+
+def _materialize_workdir(workdir, request, files_map):
+    modes = {}
+    for item in request["files"]:
+        if type(item) is not dict or "path" not in item or "mode" not in item or item["mode"] not in ("100644", "100755"):
+            refuse("autofix_invalid_oracle")
+        modes[item["path"]] = item["mode"]
     root_fd = os.open(workdir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        for rel in sorted(subject.files):
+        for rel in sorted(modes):
+            if rel not in files_map:
+                continue
             _check_relpath(rel)
-            if rel not in modes:
-                refuse("autofix_invalid_oracle")
             parts = rel.split("/")
             dir_fd = root_fd
             opened_fds = []
@@ -317,7 +386,7 @@ def _materialize_workdir(workdir, request, subject):
                 fd = os.open(parts[-1], os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW,
                              file_mode, dir_fd=dir_fd)
                 try:
-                    data = subject.files[rel]
+                    data = files_map[rel]
                     offset = 0
                     while offset < len(data):
                         written = os.write(fd, data[offset:])
@@ -337,20 +406,51 @@ def _observe_contained(oracle, request, original, candidate, exclude_roots):
     subject = candidate or original
     if subject is None:
         refuse("autofix_observation_mismatch")
-    allowed = {item["path"]: item["access"] for item in request["files"]}
+    allowed = {}
+    for item in request["files"]:
+        if (type(item) is not dict or "path" not in item or "access" not in item or "mode" not in item
+                or item["access"] not in ("read", "write") or item["mode"] not in ("100644", "100755")):
+            refuse("autofix_invalid_oracle")
+        allowed[item["path"]] = item["access"]
+    declared = set(allowed)
     scope = True
     if candidate is not None:
-        if set(candidate.files) != set(original.files):
+        if original is None or set(candidate.files) != declared or set(original.files) != declared:
             scope = False
         else:
-            changed = {p for p in original.files if candidate.files[p] != original.files[p]}
+            changed = {p for p in declared if candidate.files[p] != original.files[p]}
             scope = bool(changed) and all(allowed.get(p) == "write" and not _PROTECTED.search(p)
                                           for p in changed)
+    # Never materialize candidate-modified read-only files or extra undeclared paths.
+    files_to_write = {}
+    for rel in declared:
+        if allowed[rel] == "read":
+            if original is not None and rel in original.files:
+                files_to_write[rel] = original.files[rel]
+            elif rel in subject.files:
+                files_to_write[rel] = subject.files[rel]
+        elif rel in subject.files:
+            files_to_write[rel] = subject.files[rel]
+    script_paths = _check_script_paths(oracle, allowed)
     workdir = _make_workdir(exclude_roots)
     try:
-        _materialize_workdir(workdir, request, subject)
+        _materialize_workdir(workdir, request, files_to_write)
         if (workdir / ".git").exists() or (workdir / ".git").is_symlink():
             refuse("autofix_unsafe_verification")
+        # Re-read every read-access file and allowlisted argv script path directly
+        # from the materialized workdir (O_NOFOLLOW, regular file) before executing.
+        verify_paths = {rel for rel, access in allowed.items() if access == "read"} | script_paths
+        for rel in sorted(verify_paths):
+            if rel not in files_to_write:
+                continue
+            expected_bytes = (
+                original.files[rel]
+                if allowed[rel] == "read" and original is not None and rel in original.files
+                else files_to_write[rel]
+            )
+            actual_bytes = _read_workdir_file(workdir, rel)
+            if _sha(actual_bytes) != _sha(expected_bytes):
+                refuse("autofix_observation_mismatch")
         results = []
         env = minimal_environment()
         for check in oracle["checks"]:
@@ -446,14 +546,14 @@ def _classify_contained(oracle, observed, *, candidate):
                 row["exit_code"] == check["expected_exit_code"]
             ):
                 refuse("autofix_observation_mismatch")
+    if candidate and not observed["scope"]:
+        return "failure", "regression"
     target, *regressions = observed["checks"]
     if not all(row["expected_matched"] for row in regressions):
         return ("failure", "regression") if candidate else ("inconclusive", "unrelated_failure")
     if target["before_matched"]:
         return "failure", "expected_failure"
     if target["expected_matched"]:
-        if not observed["scope"]:
-            return "failure", "regression"
         return "pass", "expected_behavior"
     return ("failure", "regression") if candidate else ("inconclusive", "unrelated_failure")
 
