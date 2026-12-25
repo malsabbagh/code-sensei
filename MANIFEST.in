@@ -73,6 +73,7 @@ include docs/executor-support-matrix.md
 include docs/fixture-walkthrough.md
 include docs/handoff-campaign-report.md
 include docs/handoff-campaign.md
+include docs/local-privacy.md
 include docs/muse-shutdown.md
 include docs/operations.md
 include docs/ordered-tasks.md
@@ -177,6 +178,7 @@ include src/code_sensei/local_provider_controls.py
 include src/code_sensei/local_provider_runtime.py
 include src/code_sensei/local_provider_tasks.py
 include src/code_sensei/local_provider_workspace.py
+include src/code_sensei/local_sanitizer.py
 include src/code_sensei/maintenance.py
 include src/code_sensei/manager_handoff.py
 include src/code_sensei/muse_capture_recovery.py

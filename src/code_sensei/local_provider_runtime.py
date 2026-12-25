@@ -18,6 +18,7 @@ import uuid
 from .artifact_io import read_regular, _parent, _unchanged_directories
 from .errors import CodeSenseiError
 from .local_provider_artifacts import validate_response
+from .local_sanitizer import privacy_task
 from .local_provider_capture import PrivateCapture
 from .local_provider_contract import ProviderLimits
 from .local_provider_tasks import prepare_task, render_prompt, verify_task
@@ -211,7 +212,8 @@ def budget(store, provider, *, request):
         _sanitization_session=session if sanitization_mode == "sanitize-and-continue" else None,
         _sanitization_mode=sanitization_mode,
     )
-    prompt = render_prompt(plan)
+    with privacy_task():
+        prompt = render_prompt(plan)
     limits = ProviderLimits.from_dict(config["limits"])
     if len(prompt) > 1048576:
         _fail("provider_prompt_too_large", "The bounded native stdin packet exceeds one MiB; select less context.")
@@ -360,7 +362,8 @@ def run(store, provider, *, request, output=None, _run_id=None, _admit=None, _de
     if _admit is not None:
         _admit(config, plan)
     # In sanitize-and-continue mode, plan is already sanitized once by prepare().
-    prompt = render_prompt(plan)
+    with privacy_task():
+        prompt = render_prompt(plan)
     if len(prompt) > 1048576:
         _fail("provider_prompt_too_large", "The explicit stdin packet exceeds one MiB; select less context.")
     limits = ProviderLimits.from_dict(config["limits"])
