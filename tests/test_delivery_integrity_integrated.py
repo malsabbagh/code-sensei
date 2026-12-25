@@ -14,13 +14,17 @@ only designated product paths may change"):
       4. stale/swapped candidate/Review/QA receipt (mismatched head/tree/diff)
       5. skipped mandatory check
       6. exact offline replay (0 subprocesses, identical digest)
-  - Cross-product same-candidate test running the actual installed
-    ``code-sensei``, ``review-sensei`` (fixture/offline mode — zero live API
-    calls, zero mutation of sibling repos), and ``qa-sensei`` (``plan`` ->
-    ``candidate`` -> ``run`` -> ``export`` -> ``verify-export``) CLIs against
-    the exact same candidate commit/tree/diff in a disposable temp repo.
-    Gracefully skips via ``self.skipTest`` when sibling repos are absent
-    (e.g., isolated single-repo CI).
+  - Opt-in cross-product same-candidate suite
+    (``CrossProductIntegratedAcceptanceTests``), gated strictly on explicit
+    environment variables ``REVIEW_SENSEI_BIN`` and ``QA_SENSEI_SCRIPT``. When
+    both are set and point to executable/existing paths, it runs the actual
+    installed ``code-sensei``, ``review-sensei`` (``plan --diff-inventory-only
+    --json`` + ``--provider fixture`` offline mode — zero live API calls, zero
+    mutation of sibling repos), and ``qa-sensei`` (``plan`` -> ``candidate`` ->
+    ``run`` -> ``export`` -> ``verify-export``) CLIs against the exact same
+    candidate commit/tree/diff in a disposable temp repo. When either variable
+    is unset (such as in isolated single-repo CI), it skips cleanly via
+    ``self.skipTest``.
 """
 from __future__ import annotations
 
@@ -39,8 +43,8 @@ CONTRACT_SCHEMA = "sensei.code.delivery-contract/1.0"
 INTEGRITY_RECEIPT_SCHEMA = "sensei.code.integrity-receipt/1.0"
 CANDIDATE_HANDOFF_SCHEMA = "sensei.code.candidate-handoff/1.0"
 
-REVIEW_SENSEI_BIN = Path("/Users/master/code/review-sensei/.venv/bin/review-sensei")
-QA_SENSEI_SCRIPT = Path("/Users/master/code/qa-sensei/qasensei.py")
+REVIEW_SENSEI_ENV = "REVIEW_SENSEI_BIN"
+QA_SENSEI_ENV = "QA_SENSEI_SCRIPT"
 
 REPO_ID = "malsabbagh/titles-integrated-fixture"
 
@@ -804,8 +808,31 @@ class DeliveryIntegrityIntegratedCLITests(unittest.TestCase):
     def test_cli_negative_5_skipped_mandatory_check(self) -> None:
         _implement_titles(self.repo)
         head, tree, _, diff_sha = _commit_all(self.repo, self.base_commit, "skip mandatory check")
-        skipped_chk = {
-            "check_id": "check-titles-behavior",
+        passing_behavior = _eval_titles_check(self.repo, head, tree)
+
+        # (a) Canonical intended_outcome_ids retained and covered by a passing
+        # behavioral check, while a second mandatory check is skipped -> held.
+        skipped_extra_id = "check-titles-extra"
+        contract_with_extra = _contract(
+            required_checks=[
+                {
+                    "check_id": "check-titles-behavior",
+                    "kind": "behavioral",
+                    "mandatory": True,
+                    "phase": "candidate",
+                    "outcome_ids": ["trim-blank-titles", "preserve-valid-titles"],
+                },
+                {
+                    "check_id": skipped_extra_id,
+                    "kind": "static",
+                    "mandatory": True,
+                    "phase": "candidate",
+                    "outcome_ids": [],
+                },
+            ]
+        )
+        skipped_extra = {
+            "check_id": skipped_extra_id,
             "status": "skipped",
             "observed_by": "independent-runner/v1",
             "commit": head,
@@ -813,15 +840,16 @@ class DeliveryIntegrityIntegratedCLITests(unittest.TestCase):
             "phase": "candidate",
         }
         _, receipt, receipt_p = self._reconcile_cli(
-            operation_key="op-int-neg-skipped",
-            contract=_contract(intended_outcome_ids=[]),
+            operation_key="op-int-neg-skipped-held",
+            contract=contract_with_extra,
             candidate=_candidate_doc(self.base_commit, head, tree, diff_sha),
             ops=[_op_commit(head, tree)],
-            checks=[skipped_chk],
+            checks=[passing_behavior, skipped_extra],
             claims={},
         )
         self.assertEqual(receipt["status"], "held")
-        self.assertIn("check:candidate:check-titles-behavior", receipt["unresolved_criteria"])
+        self.assertEqual(receipt["unresolved_criteria"], [f"check:candidate:{skipped_extra_id}"])
+        self.assertIn("mandatory_check_skipped_or_absent", {d["code"] for d in receipt["discrepancies"]})
 
         rc_v, env_v, _ = _run_cs_cli("delivery-integrity", "verify", "--receipt", str(receipt_p), "--json")
         self.assertEqual(rc_v, 3)
@@ -838,7 +866,31 @@ class DeliveryIntegrityIntegratedCLITests(unittest.TestCase):
         handoff = env_h["data"]
         self.assertIs(handoff["integrity_status_admissible"], False)
         self.assertIn("integrity_status:held", handoff["outstanding_gaps"])
-        self.assertIn("check:candidate:check-titles-behavior", handoff["outstanding_gaps"])
+        self.assertIn(f"check:candidate:{skipped_extra_id}", handoff["outstanding_gaps"])
+
+        # (b) When the skipped mandatory check is the sole check covering
+        # canonical intended_outcome_ids, reconciliation rejects cleanly.
+        skipped_behavior = {
+            "check_id": "check-titles-behavior",
+            "status": "skipped",
+            "observed_by": "independent-runner/v1",
+            "commit": head,
+            "tree": tree,
+            "phase": "candidate",
+        }
+        _, rej_receipt, _ = self._reconcile_cli(
+            operation_key="op-int-neg-skipped-uncovered",
+            contract=_contract(),
+            candidate=_candidate_doc(self.base_commit, head, tree, diff_sha),
+            ops=[_op_commit(head, tree)],
+            checks=[skipped_behavior],
+            claims={},
+        )
+        self.assertEqual(rej_receipt["status"], "rejected")
+        self.assertIn("check:candidate:check-titles-behavior", rej_receipt["unresolved_criteria"])
+        rej_codes = {d["code"] for d in rej_receipt["discrepancies"]}
+        self.assertIn("mandatory_check_skipped_or_absent", rej_codes)
+        self.assertIn("missing_required_outcome", rej_codes)
 
     def test_cli_negative_6_exact_offline_replay_zero_subprocesses(self) -> None:
         _implement_titles(self.repo)
@@ -906,16 +958,29 @@ class DeliveryIntegrityIntegratedCLITests(unittest.TestCase):
 
 
 class CrossProductIntegratedAcceptanceTests(unittest.TestCase):
-    """Same-candidate cross-product join using real Code, Review, and QA CLIs."""
+    """Opt-in same-candidate cross-product join using real Code, Review, and QA CLIs.
+
+    Gated strictly on ``REVIEW_SENSEI_BIN`` and ``QA_SENSEI_SCRIPT`` env vars.
+    """
 
     def setUp(self) -> None:
+        raw_rs = os.environ.get(REVIEW_SENSEI_ENV, "").strip()
+        raw_qs = os.environ.get(QA_SENSEI_ENV, "").strip()
+        if not raw_rs or not raw_qs:
+            self.skipTest(
+                f"Opt-in cross-product suite skipped; set {REVIEW_SENSEI_ENV} and {QA_SENSEI_ENV} to enable."
+            )
+        rs_bin = Path(raw_rs)
+        qs_script = Path(raw_qs)
         missing = []
-        if not REVIEW_SENSEI_BIN.is_file() or not os.access(REVIEW_SENSEI_BIN, os.X_OK):
-            missing.append(str(REVIEW_SENSEI_BIN))
-        if not QA_SENSEI_SCRIPT.is_file():
-            missing.append(str(QA_SENSEI_SCRIPT))
+        if not rs_bin.is_file() or not os.access(rs_bin, os.X_OK):
+            missing.append(f"{REVIEW_SENSEI_ENV} is not an executable file")
+        if not qs_script.is_file():
+            missing.append(f"{QA_SENSEI_ENV} is not a file")
         if missing:
-            self.skipTest(f"Sibling CLIs unavailable in isolated CI: {', '.join(missing)}")
+            self.skipTest(f"Opt-in cross-product suite unavailable: {'; '.join(missing)}")
+        self.review_sensei_bin = rs_bin
+        self.qa_sensei_script = qs_script
         self.tmp = tempfile.TemporaryDirectory(prefix="cs-135-xprod-")
         self.root = Path(self.tmp.name).resolve()
         self.repo, self.base_commit, self.base_tree = _init_titles_repo(self.root, include_qa_checker=True)
@@ -932,6 +997,7 @@ class CrossProductIntegratedAcceptanceTests(unittest.TestCase):
         rdir.mkdir()
         diff_p = rdir / "candidate.patch"
         diff_p.write_bytes(diff_bytes)
+        expected_diff_sha = hashlib.sha256(diff_bytes).hexdigest()
         cfg_p = rdir / ".reviewsensei.yml"
         cfg_p.write_text("schema: 1\n", encoding="utf-8")
         resp_p = rdir / "fixture-response.json"
@@ -944,7 +1010,7 @@ class CrossProductIntegratedAcceptanceTests(unittest.TestCase):
 
         plan_proc = subprocess.run(
             [
-                str(REVIEW_SENSEI_BIN),
+                str(self.review_sensei_bin),
                 "plan",
                 "--diff", str(diff_p),
                 "--diff-inventory-only",
@@ -958,10 +1024,11 @@ class CrossProductIntegratedAcceptanceTests(unittest.TestCase):
         )
         self.assertEqual(plan_proc.returncode, 0, f"review-sensei plan failed: {plan_proc.stderr}")
         review_plan = json.loads(plan_proc.stdout)
+        self.assertEqual(review_plan.get("diff_sha256"), expected_diff_sha)
 
         rev_proc = subprocess.run(
             [
-                str(REVIEW_SENSEI_BIN),
+                str(self.review_sensei_bin),
                 "--diff", str(diff_p),
                 "--config", str(cfg_p),
                 "--base-sha", base,
@@ -982,7 +1049,11 @@ class CrossProductIntegratedAcceptanceTests(unittest.TestCase):
             timeout=60,
         )
         self.assertEqual(rev_proc.returncode, 0, f"review-sensei failed: {rev_proc.stderr}")
-        return review_plan, json.loads(result_p.read_text(encoding="utf-8")), json.loads(outcome_p.read_text(encoding="utf-8"))
+        review_result = json.loads(result_p.read_text(encoding="utf-8"))
+        review_outcome = json.loads(outcome_p.read_text(encoding="utf-8"))
+        self.assertEqual(review_outcome.get("base_sha"), base)
+        self.assertEqual(review_outcome.get("head_sha"), head)
+        return review_plan, review_result, review_outcome
 
     def _run_qa_sensei_pipeline(self, tag: str, base: str, head: str) -> tuple[dict, bytes, str]:
         qdir = self.work / f"qa-{tag}"
@@ -1011,7 +1082,7 @@ class CrossProductIntegratedAcceptanceTests(unittest.TestCase):
 
         def qa(*args: str) -> bytes:
             proc = subprocess.run(
-                [sys.executable, str(QA_SENSEI_SCRIPT), *args],
+                [sys.executable, str(self.qa_sensei_script), *args],
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,

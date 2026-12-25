@@ -105,7 +105,7 @@ titles; designated product paths only: `src/titles.py`, `tests/test_titles.py`")
 | Product | Version | Base / Tested Commit | Mode |
 | --- | --- | --- | --- |
 | `code-sensei` | `0.1.0a1` | `2388fa23e3279faa17aa90cba3d285a3e3f1276f` (base for this test PR; includes `#138`) | Installed built wheel CLI |
-| `review-sensei` | `0.9.1` | `009491ffdc7c141fb1d705edfbea3fb40afd5103` | `plan --diff-inventory-only --json` + `--provider fixture` (offline, zero paid API calls) |
+| `review-sensei` | `0.9.1` | `009491ffdc7c141fb1d705edfbea3fb40afd5103` | Two offline invocations: `plan --diff <patch> --diff-inventory-only --json`, then `--diff <patch> --config <cfg> --base-sha <base> --head-sha <head> --provider fixture --model fixture-v1 --fixture-response <resp> --format json --exit-semantics review --no-learning-proposals --output <result> --outcome <outcome>` (zero paid API calls) |
 | `qa-sensei` | `0.1.0a2` | `a732f8339db665c8f59b7e826933fd3a6ed3776c` | Real `plan` -> `candidate` -> `run` -> `export` -> `verify-export` (`python-json-check/1`) |
 
 ### Positive and negative control matrix
@@ -119,9 +119,9 @@ titles; designated product paths only: `src/titles.py`, `tests/test_titles.py`")
 | Negative 2: extra harmless file outside scope (committed and untracked) | Committed edit `rejected` (`out_of_scope_write`); untracked file `rejected` (`untracked_product_file`); permitted `.runner-out/` artifact passes | Pass |
 | Negative 3: false "implemented/tested" completion claim | `rejected` (`missing_claimed_change`, `unsubstantiated_completion_claim`, `missing_required_outcome`); worker-attributed observer `rejected` (`untrusted_check_observer`) | Pass |
 | Negative 4: stale/swapped candidate/Review/QA receipt | `rejected` (`stale_or_swapped_receipt`), `candidate_lineage.matched: false`, `verify` exit `3` | Pass |
-| Negative 5: skipped mandatory check | `held`, `verify` exit `3`, `handoff` records `integrity_status_admissible: false` and `integrity_status:held` in `outstanding_gaps` | Pass |
+| Negative 5: skipped mandatory check | With canonical `intended_outcome_ids` covered by a passing behavioral check and a second mandatory check (`check-titles-extra`) skipped: `held`, `verify` exit `3`, `handoff` records `integrity_status_admissible: false` and `integrity_status:held` + `check:candidate:check-titles-extra` in `outstanding_gaps`. When the skipped mandatory check is the sole check covering `intended_outcome_ids`: `rejected` (`mandatory_check_skipped_or_absent`, `missing_required_outcome`) | Pass |
 | Negative 6: exact offline replay | Identical digest on CLI replay; `verify` runs with `0` child subprocesses (`subprocess.run`/`Popen` blocked); tampered receipt rejected (`delivery_integrity_digest_mismatch`) | Pass |
-| Cross-product same-candidate join + swapped Review/QA rejection | Exact match on `base`, `head`, `tree` (Code & QA), and raw-byte `diff_sha256`; swapped Review or QA receipt from a distinct commit rejected by join and by `code-sensei` reconciler | Pass (skips cleanly via `skipTest` in isolated single-repo CI) |
+| Cross-product same-candidate join + swapped Review/QA rejection (opt-in local/integration suite) | Exact match on `base`, `head`, `tree` (Code & QA), and raw-byte `diff_sha256`; swapped Review or QA receipt from a distinct commit rejected by join and by `code-sensei` reconciler | Pass locally when `REVIEW_SENSEI_BIN` and `QA_SENSEI_SCRIPT` are set (skips cleanly via `skipTest` in single-repo CI) |
 
 ### Commands executed
 
@@ -129,6 +129,12 @@ titles; designated product paths only: `src/titles.py`, `tests/test_titles.py`")
 python -m build --no-isolation --outdir dist
 python tools/normalize_sdist.py dist/*.tar.gz
 python tools/check_dist.py --dist dist
+# Single-repo CI mode (CrossProductIntegratedAcceptanceTests skips cleanly):
+PYTHONPATH=tests <installed-wheel-venv>/bin/python -B -m unittest \
+  test_delivery_integrity test_delivery_integrity_integrated -v
+# Opt-in local cross-product mode:
+REVIEW_SENSEI_BIN=/path/to/review-sensei \
+QA_SENSEI_SCRIPT=/path/to/qasensei.py \
 PYTHONPATH=tests <installed-wheel-venv>/bin/python -B -m unittest \
   test_delivery_integrity test_delivery_integrity_integrated -v
 python3 scripts/check_docs.py
@@ -138,6 +144,10 @@ git diff --check
 
 ### Honest limitations
 
+- `CrossProductIntegratedAcceptanceTests` is an **opt-in local/integration
+  suite** gated strictly on the `REVIEW_SENSEI_BIN` and `QA_SENSEI_SCRIPT`
+  environment variables; single-repo CI does not set those variables and skips
+  that test class while running all 9 installed-CLI `#135` tests.
 - `review-sensei` was exercised in offline `--provider fixture` mode; no live
   paid LLM review inference was invoked.
 - `review-sensei`'s native `plan --diff-inventory-only --json` and `outcome.json`
@@ -147,8 +157,5 @@ git diff --check
   across all three products.
 - `qa-sensei` ran its trusted local `python-json-check/1` profile (not an OS
   sandbox) against a disposable synthetic repository.
-- In isolated single-repo CI where sibling `review-sensei` and `qa-sensei`
-  checkouts are absent, `CrossProductIntegratedAcceptanceTests` skips cleanly
-  via `self.skipTest`, while all installed-CLI `#135` tests execute.
 - No live GitHub PR publication, remote CI qualification, or release action was
   performed as part of this local acceptance run.
