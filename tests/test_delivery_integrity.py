@@ -37,6 +37,7 @@ from code_sensei.delivery_integrity import (
 )
 from code_sensei.errors import CodeSenseiError
 from code_sensei.store import Store
+from code_sensei.validation import canonical_bytes
 
 
 def _git(repo: Path, *args: str, check: bool = True) -> str:
@@ -275,20 +276,21 @@ class DeliveryIntegrityTests(unittest.TestCase):
         _implement_titles(self.repo)
         commit, tree, diff_sha = _commit_all(self.repo, "trim blank titles")
         build_rcpt = _make_build_receipt(self.store, self.repo, self.base_commit, commit)
+        cand_doc = {
+            "schema": "sensei.candidate/1.0",
+            "repository": str(self.repo.resolve()),
+            "base_commit": self.base_commit,
+            "commit": commit,
+            "tree": tree,
+            "diff_sha256": diff_sha,
+            "dirty": False,
+            "untracked_sha256": hashlib.sha256(b"[]").hexdigest(),
+            "fixture_sha256": "0" * 64,
+            "environment_sha256": "1" * 64,
+        }
         cand_rcpt = {
-            "candidate": {
-                "schema": "sensei.candidate/1.0",
-                "repository": str(self.repo.resolve()),
-                "base_commit": self.base_commit,
-                "commit": commit,
-                "tree": tree,
-                "diff_sha256": diff_sha,
-                "dirty": False,
-                "untracked_sha256": hashlib.sha256(b"[]").hexdigest(),
-                "fixture_sha256": "0" * 64,
-                "environment_sha256": "1" * 64,
-            },
-            "receipt": {"sha256": hashlib.sha256(b"cand-rcpt-v1").hexdigest()},
+            "candidate": cand_doc,
+            "receipt": {"sha256": hashlib.sha256(canonical_bytes(cand_doc)).hexdigest()},
         }
         chk = self.runner.run_titles_check(self.repo, commit, tree)
         receipt = self._reconcile(
@@ -702,6 +704,35 @@ class DeliveryIntegrityTests(unittest.TestCase):
         self.assertIn("tdd_check_id_mismatch", {d["code"] for d in mismatch_tdd["discrepancies"]})
         self.assertIn("method:tdd", mismatch_tdd["unresolved_criteria"])
 
+        # TDD with shared check_id but disagreeing kind -> rejected.
+        kind_mismatch_red = dict(base_red, kind="static")
+        kind_mismatch = self._reconcile(
+            operation_key="op-tdd-kind-mismatch",
+            contract=_base_contract(admitted_methods=["tdd"]),
+            candidate=_candidate_obj("malsabbagh/titles-fixture", self.base_commit, commit, tree, diff_sha),
+            observed_operations=[_op_commit(commit, tree)],
+            observed_checks=[kind_mismatch_red, cand_chk],
+            claims={"claimed_methods_executed": ["tdd"]},
+        )
+        self.assertEqual(kind_mismatch["status"], "rejected")
+        self.assertIn("tdd_check_id_mismatch", {d["code"] for d in kind_mismatch["discrepancies"]})
+        self.assertIn("method:tdd", kind_mismatch["unresolved_criteria"])
+
+        # TDD with shared check_id but disagreeing command -> rejected.
+        cmd_mismatch_red = dict(base_red, command="pytest tests/test_a.py")
+        cmd_mismatch_green = dict(cand_chk, command="pytest tests/test_b.py")
+        cmd_mismatch = self._reconcile(
+            operation_key="op-tdd-cmd-mismatch",
+            contract=_base_contract(admitted_methods=["tdd"]),
+            candidate=_candidate_obj("malsabbagh/titles-fixture", self.base_commit, commit, tree, diff_sha),
+            observed_operations=[_op_commit(commit, tree)],
+            observed_checks=[cmd_mismatch_red, cmd_mismatch_green],
+            claims={"claimed_methods_executed": ["tdd"]},
+        )
+        self.assertEqual(cmd_mismatch["status"], "rejected")
+        self.assertIn("tdd_check_id_mismatch", {d["code"] for d in cmd_mismatch["discrepancies"]})
+        self.assertIn("method:tdd", cmd_mismatch["unresolved_criteria"])
+
         # TDD with base RED + candidate GREEN sharing check_id -> verified_pass.
         with_tdd = self._reconcile(
             operation_key="op-tdd-ok",
@@ -992,6 +1023,33 @@ class DeliveryIntegrityTests(unittest.TestCase):
             )
         self.assertEqual(ctx.exception.code, "delivery_integrity_invalid")
 
+        # (d) candidate_receipt with unbound/mismatched receipt.sha256 rejected as stale_or_swapped_receipt.
+        unbound_rcpt = self._reconcile(
+            operation_key="op-unbound-cand-rcpt-sha",
+            candidate=_candidate_obj("malsabbagh/titles-fixture", self.base_commit, commit, tree, diff_sha),
+            observed_operations=[_op_commit(commit, tree)],
+            observed_checks=[self.runner.run_titles_check(self.repo, commit, tree)],
+            claims={},
+            candidate_receipt={
+                "candidate": {
+                    "schema": "sensei.candidate/1.0",
+                    "repository": str(self.repo.resolve()),
+                    "base_commit": self.base_commit,
+                    "commit": commit,
+                    "tree": tree,
+                    "diff_sha256": diff_sha,
+                    "dirty": False,
+                    "untracked_sha256": hashlib.sha256(b"[]").hexdigest(),
+                    "fixture_sha256": "0" * 64,
+                    "environment_sha256": "1" * 64,
+                },
+                "receipt": {"sha256": "9" * 64},
+            },
+        )
+        self.assertEqual(unbound_rcpt["status"], "rejected")
+        self.assertFalse(unbound_rcpt["candidate_lineage"]["matched"])
+        self.assertIn("stale_or_swapped_receipt", {d["code"] for d in unbound_rcpt["discrepancies"]})
+
     def test_handoff_build_lineage_and_revision_validation(self) -> None:
         _implement_titles(self.repo)
         commit, tree, diff_sha = _commit_all(self.repo, "handoff lineage")
@@ -1020,12 +1078,32 @@ class DeliveryIntegrityTests(unittest.TestCase):
             build_candidate_handoff(self.store, integrity_receipt=receipt, task_revision="task-ok", build_receipt=flipped_br)
         self.assertEqual(ctx.exception.code, "stale_or_swapped_receipt")
 
-        # Integrity receipt carrying build_lineage.matched=False cannot be promoted to True.
+        # Hand-minted unpersisted integrity receipt must be refused by build_candidate_handoff.
         from code_sensei.delivery_integrity import _seal_integrity_receipt
-        unmatched_body = {k: v for k, v in receipt.items() if k != "digest"}
-        unmatched_body = copy.deepcopy(unmatched_body)
+        forged_body = copy.deepcopy({k: v for k, v in receipt.items() if k != "digest"})
+        forged_body["operation_key"] = "op-never-persisted"
+        forged_rcpt = _seal_integrity_receipt(forged_body)
+        with self.assertRaises(CodeSenseiError) as ctx:
+            build_candidate_handoff(self.store, integrity_receipt=forged_rcpt, task_revision="task-ok")
+        self.assertEqual(ctx.exception.code, "delivery_integrity_not_found")
+        self.assertEqual(ctx.exception.exit_code, 3)
+
+        # Integrity receipt carrying build_lineage.matched=False cannot be promoted to True.
+        unmatched_body = copy.deepcopy({k: v for k, v in receipt.items() if k != "digest"})
+        unmatched_body["operation_key"] = "op-persisted-unmatched"
         unmatched_body["candidate_lineage"]["build_lineage"]["matched"] = False
         unmatched_rcpt = _seal_integrity_receipt(unmatched_body)
+        unmatched_blob = self.store.put_blob(canonical_bytes(unmatched_rcpt), media_type="application/json")
+        self.store.set_setting(
+            "delivery-integrity-op:op-persisted-unmatched",
+            {
+                "operation_key": "op-persisted-unmatched",
+                "request_digest": "0" * 64,
+                "receipt_blob_sha256": unmatched_blob["sha256"],
+                "receipt_digest": unmatched_rcpt["digest"],
+                "status": unmatched_rcpt["status"],
+            },
+        )
         with self.assertRaises(CodeSenseiError) as ctx:
             build_candidate_handoff(self.store, integrity_receipt=unmatched_rcpt, task_revision="task-ok", build_receipt=build_rcpt)
         self.assertEqual(ctx.exception.code, "stale_or_swapped_receipt")

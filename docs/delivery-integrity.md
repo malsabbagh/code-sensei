@@ -72,7 +72,10 @@ Supported `admitted_methods`: `prove-it-works`, `test-behavior-not-implementatio
 ## Limits and invariants
 
 This reconciler does not claim total detection of semantic defects. It enforces
-structural, lineage, scope, and observation reconciliation only.
+structural, lineage, scope, and observation reconciliation only. Standalone
+reconciliation trusts the OS-authorized caller's `repository` path and
+`--state-dir` (matching `candidate_receipt.py` and `build_receipt.py`) and does
+not replace execution-fence admission.
 
 Every `IntegrityReceipt/v1` preserves:
 

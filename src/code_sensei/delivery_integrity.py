@@ -936,10 +936,17 @@ def _reconcile_candidate_receipt(
         _refuse("delivery_integrity_invalid", "candidate_receipt must be a JSON object.")
     _assert_no_floats(candidate_receipt, "candidate_receipt")
 
-    if isinstance(candidate_receipt.get("receipt"), dict) and _HEX64.fullmatch(
-        str(candidate_receipt["receipt"].get("sha256", ""))
-    ):
-        rcpt_sha = candidate_receipt["receipt"]["sha256"]
+    raw_receipt = candidate_receipt.get("receipt")
+    receipt_digest_mismatch = False
+    if isinstance(raw_receipt, dict) and "sha256" in raw_receipt:
+        declared_sha = raw_receipt.get("sha256")
+        rcpt_sha = declared_sha if type(declared_sha) is str and _HEX64.fullmatch(declared_sha) else _sha256_canonical(candidate_receipt)
+        without_receipt = {k: v for k, v in candidate_receipt.items() if k != "receipt"}
+        valid_digests = {_sha256_canonical(without_receipt)}
+        if isinstance(candidate_receipt.get("candidate"), dict):
+            valid_digests.add(_sha256_canonical(candidate_receipt["candidate"]))
+        if type(declared_sha) is not str or not _HEX64.fullmatch(declared_sha) or declared_sha not in valid_digests:
+            receipt_digest_mismatch = True
     else:
         rcpt_sha = _sha256_canonical(candidate_receipt)
 
@@ -973,6 +980,12 @@ def _reconcile_candidate_receipt(
     else:
         _refuse("delivery_integrity_invalid", "candidate_receipt must contain a candidate or v2 source_subject.")
 
+    if receipt_digest_mismatch:
+        mismatches["receipt.sha256"] = {
+            "expected": "canonical_sha256_of_candidate_or_envelope",
+            "observed": raw_receipt.get("sha256") if isinstance(raw_receipt, dict) else None,
+        }
+
     if mismatches:
         discrepancies.append(_discrepancy(
             "stale_or_swapped_receipt",
@@ -998,26 +1011,38 @@ def _reconcile_methods(
     role = contract["role"]
     results: dict[str, dict[str, Any]] = {}
 
-    base_red_ids = sorted({
-        c["check_id"]
+    base_red_checks = [
+        c
         for c in trusted_base_checks
         if c["status"] in _CHECK_FAIL_STATUSES or (c["exit_code"] is not None and c["exit_code"] != 0)
-    })
-    cand_green_ids = sorted({
-        c["check_id"]
+    ]
+    cand_green_checks = [
+        c
         for c in trusted_candidate_checks
         if c["status"] in _CHECK_PASS_STATUSES and (c["exit_code"] is None or c["exit_code"] == 0)
-    })
+    ]
+    base_red_ids = sorted({c["check_id"] for c in base_red_checks})
+    cand_green_ids = sorted({c["check_id"] for c in cand_green_checks})
     behavioral_ids = sorted({
         c["check_id"]
-        for c in trusted_candidate_checks
-        if (
-            c["status"] in _CHECK_PASS_STATUSES
-            and (c["exit_code"] is None or c["exit_code"] == 0)
-            and c["kind"] in _BEHAVIORAL_CHECK_KINDS
-        )
+        for c in cand_green_checks
+        if c["kind"] in _BEHAVIORAL_CHECK_KINDS
     })
-    shared_red_green = bool(set(base_red_ids) & set(cand_green_ids))
+
+    def _tdd_pair_matches(base_chk: dict[str, Any], cand_chk: dict[str, Any]) -> bool:
+        if base_chk["check_id"] != cand_chk["check_id"]:
+            return False
+        if base_chk["kind"] is not None and cand_chk["kind"] is not None and base_chk["kind"] != cand_chk["kind"]:
+            return False
+        if base_chk["command"] is not None and cand_chk["command"] is not None and base_chk["command"] != cand_chk["command"]:
+            return False
+        return True
+
+    shared_red_green = any(
+        _tdd_pair_matches(base_chk, cand_chk)
+        for base_chk in base_red_checks
+        for cand_chk in cand_green_checks
+    )
 
     for method in ADMITTED_METHODS:
         selected = method in admitted
@@ -1075,10 +1100,10 @@ def _reconcile_methods(
                 discrepancies.append(_discrepancy(
                     "tdd_check_id_mismatch",
                     "reject",
-                    expected="shared_check_id_between_base_red_and_candidate_green",
+                    expected="shared_check_id_with_matching_kind_and_command",
                     observed={"base_red_checks": base_red_ids, "candidate_green_checks": cand_green_ids},
                     path=None,
-                    detail="Method 'tdd' requires at least one check_id observed RED on base and GREEN on candidate.",
+                    detail="Method 'tdd' requires at least one check_id observed RED on base and GREEN on candidate with matching kind and command when supplied.",
                 ))
             results[method] = {
                 "selected": True,
@@ -1759,6 +1784,27 @@ def build_candidate_handoff(
 ) -> dict[str, Any]:
     """Build and persist a closed CandidateHandoff/v1 envelope from a verified IntegrityReceipt/v1."""
     verify_delivery_integrity_receipt(integrity_receipt)
+    stored = store.setting(_SETTING_OP_PREFIX + integrity_receipt["operation_key"])
+    if stored is None or stored.get("receipt_digest") != integrity_receipt["digest"]:
+        _refuse(
+            "delivery_integrity_not_found",
+            f"Integrity receipt for operation_key {integrity_receipt['operation_key']!r} is not persisted in store.",
+            exit_code=3,
+        )
+    try:
+        stored_bytes = store.get_blob(stored["receipt_blob_sha256"])
+    except (CodeSenseiError, KeyError):
+        _refuse(
+            "delivery_integrity_not_found",
+            f"Retained integrity receipt blob for operation_key {integrity_receipt['operation_key']!r} is missing.",
+            exit_code=3,
+        )
+    if stored_bytes != canonical_bytes(integrity_receipt):
+        _refuse(
+            "delivery_integrity_not_found",
+            f"Supplied integrity receipt does not match the persisted receipt for operation_key {integrity_receipt['operation_key']!r}.",
+            exit_code=3,
+        )
     integrity_status = integrity_receipt["status"]
     if integrity_status == "rejected":
         _refuse(
