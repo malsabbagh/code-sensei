@@ -636,6 +636,45 @@ class RunService:
         from .staged_workflow import inspect_staged_workflow
         return inspect_staged_workflow(self._store, run_id=run_id)
 
+    def run_staged_workflow(
+        self,
+        *,
+        repository,
+        base_commit,
+        config,
+        task,
+        run_id,
+        operation_key,
+        max_repairs=1,
+        worktree_output=None,
+        stage_executor=None,
+        available_routes=None,
+        sanitization_mode="sanitize-and-continue",
+        timeout_seconds=300,
+    ):
+        """Execute the staged ImplementationPlanner -> Coder -> SelfReviewer workflow."""
+        from .staged_runner import run_staged_workflow as _run
+        return _run(
+            self._store,
+            repository=repository,
+            base_commit=base_commit,
+            config=config,
+            task=task,
+            run_id=run_id,
+            operation_key=operation_key,
+            max_repairs=max_repairs,
+            worktree_output=worktree_output,
+            stage_executor=stage_executor,
+            available_routes=available_routes,
+            sanitization_mode=sanitization_mode,
+            timeout_seconds=timeout_seconds,
+        )
+
+    def replay_staged_workflow(self, *, run_id):
+        """Replay a frozen staged workflow CandidateHandoff/v1 with zero new model calls."""
+        from .staged_runner import replay_staged_workflow as _replay
+        return _replay(self._store, run_id=run_id)
+
     def candidate_receipt(self, *, repository, candidate, run_id=None, local_review_digest=None):
         from .candidate_receipt import receipt
         return receipt(self._store, repository=repository, candidate=candidate, run_id=run_id,
