@@ -817,9 +817,9 @@ class StagedWorkflowEndToEndTests(unittest.TestCase):
         self.assertTrue(sr2_replay["replayed"])
         self.assertEqual(sr2_replay["invocations_performed"], 0)
 
-        # RS-132F7B(a): re-recording an identical upstream artifact (same artifact_id & output_digest)
-        # under a new operation key does NOT spuriously invalidate valid dependents.
-        record_implementation_plan(
+        # RS-132F7B(a) / RS-1FF056: re-recording an identical upstream artifact (same artifact_id &
+        # output_digest) under a fresh operation key does NOT spuriously invalidate valid dependents.
+        reaffirmed_plan = record_implementation_plan(
             self.store,
             run_id=self.run_id,
             operation_key="k-plan-1-reaffirm",
@@ -829,9 +829,54 @@ class StagedWorkflowEndToEndTests(unittest.TestCase):
             requested_route={"provider": "local-planner", "model": "planner-v2"},
             qualified_skills=[_skill("code-sensei-prepare")],
         )
+        self.assertEqual(reaffirmed_plan["artifact"]["artifact_id"], plan["artifact_id"])
+        self.assertEqual(reaffirmed_plan["artifact"]["digest"], plan["digest"])
         status_reaffirmed = inspect_staged_workflow(self.store, run_id=self.run_id)
         self.assertEqual(status_reaffirmed["stages"]["Coder"]["status"], "valid")
         self.assertEqual(status_reaffirmed["stages"]["SelfReviewer"]["status"], "valid")
+
+        # RS-1FF056: changing artifact_id alone triggers dependent invalidation even if output_digest were unchanged.
+        from unittest import mock as _mock
+        renamed_plan_raw = _raw_plan(prepared)
+        renamed_plan_raw["artifact_id"] = "plan-custom-renamed-id"
+        with _mock.patch("code_sensei.staged_workflow._seal_artifact", side_effect=lambda raw, **_: {**copy.deepcopy(raw), "schema": IMPLEMENTATION_PLAN_SCHEMA, "artifact_id": "plan-custom-renamed-id", "digest": plan["digest"]}):
+            record_implementation_plan(
+                self.store,
+                run_id=self.run_id,
+                operation_key="k-plan-1-renamed",
+                prepared_task=prepared,
+                plan=renamed_plan_raw,
+                attempt_id="plan-1-renamed",
+                requested_route={"provider": "local-planner", "model": "planner-v2"},
+                qualified_skills=[_skill("code-sensei-prepare")],
+            )
+        status_renamed = inspect_staged_workflow(self.store, run_id=self.run_id)
+        self.assertEqual(status_renamed["stages"]["Coder"]["status"], "invalidated")
+        self.assertEqual(status_renamed["stages"]["SelfReviewer"]["status"], "invalidated")
+        self.assertEqual(
+            status_renamed["stages"]["Coder"]["active_receipt"]["invalidation"]["revised_artifact_id"],
+            "plan-custom-renamed-id",
+        )
+        # Re-record valid Coder + SelfReviewer on the active plan digest for subsequent checks.
+        record_coder_proposal(
+            self.store,
+            run_id=self.run_id,
+            operation_key="k-coder-after-rename",
+            prepared_task=prepared,
+            implementation_plan=plan,
+            proposal=_raw_proposal(prepared, plan),
+            attempt_id="coder-after-rename",
+            requested_route={"provider": "local-default", "model": "default-v1"},
+        )
+        record_self_review_findings(
+            self.store,
+            run_id=self.run_id,
+            operation_key="k-sr-after-rename",
+            prepared_task=prepared,
+            findings=_raw_self_review(prepared, head=HEAD2, diff_text=DIFF2, findings=[], clean=True),
+            attempt_id="sr-after-rename",
+            requested_route={"provider": "local-reviewer", "model": "reviewer-v1"},
+        )
 
         # RS-132F7B(b) / RS-0C70BA: stale or mismatched explicit predecessor_digests fail closed
         stale_digest = "f" * 64
@@ -879,10 +924,10 @@ class StagedWorkflowEndToEndTests(unittest.TestCase):
         self.assertEqual(status["stages"]["ImplementationPlanner"]["status"], "valid")
         self.assertEqual(status["stages"]["Coder"]["status"], "invalidated")
         self.assertEqual(status["stages"]["SelfReviewer"]["status"], "invalidated")
-        self.assertEqual(status["stages"]["Coder"]["invalidated_count"], 2)
+        self.assertEqual(status["stages"]["Coder"]["invalidated_count"], 3)
         self.assertEqual(
             status["stages"]["Coder"]["active_receipt"]["invalidation"]["revised_artifact_id"],
-            plan["artifact_id"],
+            "plan-custom-renamed-id",
         )
         self.assertEqual(
             status["stages"]["Coder"]["active_receipt"]["invalidation"]["revised_output_digest"],
@@ -1019,6 +1064,38 @@ class StagedWorkflowEndToEndTests(unittest.TestCase):
             "attempt_id": "cli-plan-1",
             "requested_route": {"provider": "local-planner", "model": "planner-v2"},
         }), encoding="utf-8")
+
+        # RS-BC0BA2: mismatched --key vs request operation_key refuses cleanly
+        rc_mismatch, err_mismatch = _run_cli(
+            "--state-dir", str(state),
+            "staged-workflow", "record-plan",
+            "--request", str(plan_req_path),
+            "--key", "different-key",
+            "--json",
+        )
+        self.assertEqual(rc_mismatch, 3)
+        self.assertEqual(err_mismatch["errors"][0]["code"], "operation_key_conflict")
+
+        # RS-BC0BA2: unexpected field in request fails with stage_artifact_invalid (exit 2)
+        plan_extra_path = base / "plan-extra.json"
+        plan_extra_path.write_text(json.dumps({
+            "run_id": run_id,
+            "operation_key": "cli-plan-extra",
+            "prepared_task": prepared,
+            "plan": _raw_plan(prepared),
+            "attempt_id": "cli-plan-extra",
+            "requested_route": {"provider": "local-planner", "model": "planner-v2"},
+            "unexpected_field": True,
+        }), encoding="utf-8")
+        rc_extra, err_extra = _run_cli(
+            "--state-dir", str(state),
+            "staged-workflow", "record-plan",
+            "--request", str(plan_extra_path),
+            "--json",
+        )
+        self.assertEqual(rc_extra, 2)
+        self.assertEqual(err_extra["errors"][0]["code"], "stage_artifact_invalid")
+
         rc, plan_out = _run_cli("--state-dir", str(state), "staged-workflow", "record-plan", "--request", str(plan_req_path), "--json")
         self.assertEqual(rc, 0)
         plan = plan_out["data"]["artifact"]

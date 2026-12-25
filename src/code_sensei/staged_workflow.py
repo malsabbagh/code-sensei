@@ -1107,41 +1107,13 @@ def _make_receipt(
     }
 
 
-def _put_blob_in_tx(store: Any, db: Any, data: bytes, *, media_type: str = "application/json", redaction_version: str = "1") -> str:
-    """Write a content-addressed blob file and register it within an active SQLite transaction."""
-    import os
-    import tempfile
-
-    sha = hashlib.sha256(data).hexdigest()
-    target = store.blob_root / sha
-    if target.exists() or target.is_symlink():
-        store.get_blob(sha, registered=False)
-    else:
-        fd, temporary = tempfile.mkstemp(prefix=".blob-", dir=store.blob_root)
-        try:
-            with os.fdopen(fd, "wb") as output:
-                output.write(data)
-                output.flush()
-                os.fsync(output.fileno())
-            os.replace(temporary, target)
-            dfd = os.open(store.blob_root, os.O_RDONLY)
-            try:
-                os.fsync(dfd)
-            finally:
-                os.close(dfd)
-        finally:
-            if os.path.exists(temporary):
-                os.unlink(temporary)
-    db.execute("INSERT OR IGNORE INTO blobs VALUES (?,?,?,?)", (sha, len(data), media_type, redaction_version))
-    return sha
-
-
 def _validate_predecessor_receipts(
     state: dict[str, Any],
     *,
     run_id: str,
     stage: str,
     predecessor_digests: list[str],
+    expected_digests: tuple[str, ...] = (),
 ) -> None:
     """Bind ``predecessor_digests`` to currently valid active upstream receipt(s)."""
     required_stages = _REQUIRED_UPSTREAMS[stage]
@@ -1153,6 +1125,13 @@ def _validate_predecessor_receipts(
                 f"Stage {stage!r} cannot declare predecessor_digests.",
             )
         return
+
+    for exp in expected_digests:
+        if exp not in predecessor_digests:
+            _refuse(
+                "stage_subject_mismatch",
+                f"Stage {stage!r} predecessor_digests must include referenced upstream digest {exp!r}.",
+            )
 
     allowed_digests: set[str] = set()
     missing_or_stale: list[str] = []
@@ -1188,6 +1167,65 @@ def _validate_predecessor_receipts(
         )
 
 
+def _prepare_invalidation_blobs(
+    store: Any,
+    state: dict[str, Any],
+    *,
+    stages: tuple[str, ...],
+    revised_stage: str,
+    reason: str,
+    revised_artifact_id: str | None = None,
+    revised_output_digest: str | None = None,
+) -> tuple[dict[tuple[str, int], tuple[str, str]], list[str]]:
+    """Pre-write invalidated receipt blobs via ``store.put_blob`` before a SQLite write tx."""
+    replacements: dict[tuple[str, int], tuple[str, str]] = {}
+    invalidated: list[str] = []
+    ts = _now()
+    for dep in stages:
+        entries = state["stages"].get(dep, [])
+        changed = False
+        for idx, entry in enumerate(entries):
+            if entry.get("status") == "valid":
+                old_sha = entry["receipt_blob_sha"]
+                prior_receipt = loads(store.get_blob(old_sha))
+                updated_receipt = {
+                    **prior_receipt,
+                    "status": "invalidated",
+                    "invalidation": {
+                        "revised_stage": revised_stage,
+                        "revised_artifact_id": revised_artifact_id,
+                        "revised_output_digest": revised_output_digest,
+                        "reason": reason,
+                        "invalidated_at": ts,
+                    },
+                }
+                new_sha = store.put_blob(canonical_bytes(updated_receipt), media_type="application/json")["sha256"]
+                replacements[(dep, idx)] = (old_sha, new_sha)
+                changed = True
+        if changed:
+            invalidated.append(dep)
+    return replacements, invalidated
+
+
+def _apply_invalidation_blobs(
+    state: dict[str, Any],
+    replacements: dict[tuple[str, int], tuple[str, str]],
+) -> None:
+    """Apply pre-written invalidation receipt blobs with optimistic concurrency checks."""
+    for (dep, idx), (old_sha, new_sha) in replacements.items():
+        entries = state["stages"].get(dep, [])
+        if idx >= len(entries) or entries[idx].get("status") != "valid" or entries[idx].get("receipt_blob_sha") != old_sha:
+            _refuse(
+                "operation_key_conflict",
+                f"Stage {dep!r} changed concurrently during invalidation; retry after inspecting status.",
+                exit_code=4,
+            )
+    for (dep, idx), (_, new_sha) in replacements.items():
+        entry = state["stages"][dep][idx]
+        entry["receipt_blob_sha"] = new_sha
+        entry["status"] = "invalidated"
+
+
 def _persist_stage_record(
     store: Any,
     *,
@@ -1197,9 +1235,57 @@ def _persist_stage_record(
     request_digest: str,
     artifact: dict[str, Any],
     receipt: dict[str, Any],
+    expected_predecessors: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     _nonempty_str(operation_key, "operation_key", code="stage_artifact_invalid")
     op_setting = _op_key(run_id, stage, operation_key)
+
+    # Fast replay/conflict check and predecessor validation before writing any new blobs.
+    prior_snap = store.db.execute("SELECT document FROM settings WHERE name=?", (op_setting,)).fetchone()
+    if prior_snap is not None:
+        meta = loads(prior_snap[0])
+        if meta.get("request_digest") != request_digest:
+            _refuse(
+                "operation_key_conflict",
+                f"Operation key {operation_key!r} for stage {stage!r} on run {run_id!r} was already bound to different inputs.",
+                exit_code=4,
+            )
+        return {
+            "artifact": loads(store.get_blob(meta["artifact_blob_sha"])),
+            "receipt": loads(store.get_blob(meta["receipt_blob_sha"])),
+            "replayed": True,
+            "invocations_performed": 0,
+        }
+
+    state_snap = _load_state(store.db, run_id)
+    _validate_predecessor_receipts(
+        state_snap,
+        run_id=run_id,
+        stage=stage,
+        predecessor_digests=receipt["predecessor_digests"],
+        expected_digests=expected_predecessors,
+    )
+    snap_entries = list(state_snap["stages"].get(stage, []))
+    snap_active = snap_entries[-1] if snap_entries else None
+    needs_invalidation = snap_active is not None and (
+        snap_active.get("output_digest") != receipt["output_digest"]
+        or snap_active.get("artifact_id") != receipt["artifact_id"]
+    )
+    replacements: dict[tuple[str, int], tuple[str, str]] = {}
+    if needs_invalidation:
+        replacements, _ = _prepare_invalidation_blobs(
+            store,
+            state_snap,
+            stages=_DEPENDENTS[stage],
+            revised_stage=stage,
+            revised_artifact_id=artifact["artifact_id"],
+            revised_output_digest=receipt["output_digest"],
+            reason=f"Upstream stage {stage} revised to artifact {artifact['artifact_id']}.",
+        )
+
+    # Write immutable content-addressed blobs outside the SQLite write transaction.
+    artifact_blob_sha = store.put_blob(canonical_bytes(artifact), media_type="application/json")["sha256"]
+    receipt_blob_sha = store.put_blob(canonical_bytes(receipt), media_type="application/json")["sha256"]
 
     with store.transaction() as db:
         prior = db.execute("SELECT document FROM settings WHERE name=?", (op_setting,)).fetchone()
@@ -1226,28 +1312,31 @@ def _persist_stage_record(
             run_id=run_id,
             stage=stage,
             predecessor_digests=receipt["predecessor_digests"],
+            expected_digests=expected_predecessors,
         )
-
         entries = list(state["stages"].get(stage, []))
-        # Revising an upstream stage artifact invalidates only currently valid dependent receipts.
         prior_active = entries[-1] if entries else None
         if prior_active is not None and (
             prior_active.get("output_digest") != receipt["output_digest"]
             or prior_active.get("artifact_id") != receipt["artifact_id"]
         ):
-            _invalidate_stages_in_state(
-                store,
-                db,
-                state,
-                stages=_DEPENDENTS[stage],
-                revised_stage=stage,
-                revised_artifact_id=artifact["artifact_id"],
-                revised_output_digest=receipt["output_digest"],
-                reason=f"Upstream stage {stage} revised to artifact {artifact['artifact_id']}.",
-            )
+            if not needs_invalidation:
+                _refuse(
+                    "operation_key_conflict",
+                    f"Stage {stage!r} changed concurrently; retry after inspecting status.",
+                    exit_code=4,
+                )
+            _apply_invalidation_blobs(state, replacements)
+            # Also guard against a dependent entry appended concurrently after our snapshot.
+            for dep in _DEPENDENTS[stage]:
+                dep_entries = state["stages"].get(dep, [])
+                if any(entry.get("status") == "valid" for entry in dep_entries):
+                    _refuse(
+                        "operation_key_conflict",
+                        f"Dependent stage {dep!r} changed concurrently during invalidation; retry after inspecting status.",
+                        exit_code=4,
+                    )
 
-        artifact_blob_sha = _put_blob_in_tx(store, db, canonical_bytes(artifact), media_type="application/json")
-        receipt_blob_sha = _put_blob_in_tx(store, db, canonical_bytes(receipt), media_type="application/json")
         entries.append({
             "operation_id": operation_key,
             "artifact_id": artifact["artifact_id"],
@@ -1276,45 +1365,6 @@ def _persist_stage_record(
         "replayed": False,
         "invocations_performed": receipt["calls"],
     }
-
-
-def _invalidate_stages_in_state(
-    store: Any,
-    db: Any,
-    state: dict[str, Any],
-    *,
-    stages: tuple[str, ...],
-    revised_stage: str,
-    reason: str,
-    revised_artifact_id: str | None = None,
-    revised_output_digest: str | None = None,
-) -> list[str]:
-    invalidated: list[str] = []
-    ts = _now()
-    for dep in stages:
-        entries = state["stages"].get(dep, [])
-        changed = False
-        for entry in entries:
-            if entry.get("status") == "valid":
-                prior_receipt = loads(store.get_blob(entry["receipt_blob_sha"]))
-                updated_receipt = {
-                    **prior_receipt,
-                    "status": "invalidated",
-                    "invalidation": {
-                        "revised_stage": revised_stage,
-                        "revised_artifact_id": revised_artifact_id,
-                        "revised_output_digest": revised_output_digest,
-                        "reason": reason,
-                        "invalidated_at": ts,
-                    },
-                }
-                new_sha = _put_blob_in_tx(store, db, canonical_bytes(updated_receipt), media_type="application/json")
-                entry["receipt_blob_sha"] = new_sha
-                entry["status"] = "invalidated"
-                changed = True
-        if changed:
-            invalidated.append(dep)
-    return invalidated
 
 
 def _seal_artifact(raw: dict[str, Any], *, prefix: str, schema: str) -> dict[str, Any]:
@@ -1521,6 +1571,7 @@ def record_implementation_plan(
         request_digest=req_digest,
         artifact=artifact,
         receipt=receipt,
+        expected_predecessors=(prep_digest,),
     )
 
 
@@ -1618,6 +1669,7 @@ def record_coder_proposal(
         request_digest=req_digest,
         artifact=artifact,
         receipt=receipt,
+        expected_predecessors=(prep_digest, plan_digest),
     )
 
 
@@ -1712,6 +1764,7 @@ def record_self_review_findings(
         request_digest=req_digest,
         artifact=artifact,
         receipt=receipt,
+        expected_predecessors=(prep_digest,),
     )
 
 
@@ -1727,20 +1780,29 @@ def invalidate_dependents(
     if revised_stage not in ALL_STAGE_NAMES:
         _refuse("stage_route_invalid", f"Unknown revised_stage {revised_stage!r}.", exit_code=2)
     reason = _nonempty_str(reason, "reason", code="stage_artifact_invalid")
+    state_snap = _load_state(store.db, run_id)
+    revised_entries_snap = state_snap["stages"].get(revised_stage, [])
+    revised_active_snap = revised_entries_snap[-1] if revised_entries_snap else None
+    replacements, invalidated = _prepare_invalidation_blobs(
+        store,
+        state_snap,
+        stages=_DEPENDENTS[revised_stage],
+        revised_stage=revised_stage,
+        revised_artifact_id=revised_active_snap.get("artifact_id") if revised_active_snap else None,
+        revised_output_digest=revised_active_snap.get("output_digest") if revised_active_snap else None,
+        reason=reason,
+    )
     with store.transaction() as db:
         state = _load_state(db, run_id)
-        revised_entries = state["stages"].get(revised_stage, [])
-        revised_active = revised_entries[-1] if revised_entries else None
-        invalidated = _invalidate_stages_in_state(
-            store,
-            db,
-            state,
-            stages=_DEPENDENTS[revised_stage],
-            revised_stage=revised_stage,
-            revised_artifact_id=revised_active.get("artifact_id") if revised_active else None,
-            revised_output_digest=revised_active.get("output_digest") if revised_active else None,
-            reason=reason,
-        )
+        _apply_invalidation_blobs(state, replacements)
+        for dep in _DEPENDENTS[revised_stage]:
+            dep_entries = state["stages"].get(dep, [])
+            if any(entry.get("status") == "valid" for entry in dep_entries):
+                _refuse(
+                    "operation_key_conflict",
+                    f"Dependent stage {dep!r} changed concurrently during invalidation; retry after inspecting status.",
+                    exit_code=4,
+                )
         _save_state(db, run_id, state)
         preserved = [
             name for name in ALL_STAGE_NAMES
