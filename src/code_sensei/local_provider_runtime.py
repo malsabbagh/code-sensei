@@ -22,6 +22,7 @@ from .local_provider_capture import PrivateCapture
 from .local_provider_contract import ProviderLimits
 from .local_provider_tasks import prepare_task, render_prompt, verify_task
 from .process import ProcessBoundaryError, fingerprint, minimal_environment, run_bounded
+from .sanitization import SANITIZATION_MODES, SanitizationSession
 from .store import identifier, key_check, now
 from .supervised_pilot import _destination, _write
 from .validation import canonical_bytes, digest, loads, screen_sensitive
@@ -165,36 +166,42 @@ def _check_executables(config):
         _fail("provider_executable_unavailable", "The selected runtime closure is unavailable.")
 
 
-def prepare(store, provider, *, request):
+def prepare(store, provider, *, request, _sanitization_session=None):
     """Observe explicit source roles. No output, claim or provider subprocess."""
     config = _configuration(store, provider)
     if type(request) is not dict:
         _fail("provider_task_invalid", "Supply a scoped repository task request.")
     required = {"repository", "base_commit", "task", "writable_paths"}
-    optional = {"read_paths", "artifact_format"}
+    optional = {"read_paths", "artifact_format", "sanitization_mode"}
     if not required <= set(request) or set(request) - required - optional:
         _fail("provider_task_invalid", "Declare repository, base, task and writable paths; reference paths remain read-only.")
+    sanitization_mode = request.get("sanitization_mode", "reject")
+    if type(sanitization_mode) is not str or sanitization_mode not in SANITIZATION_MODES:
+        _fail("provider_task_invalid", "Select a supported sanitization mode.")
     inner = config["adapter_configuration"]
     plan = prepare_task(request["repository"], base_commit=request["base_commit"], task=request["task"],
         provider=provider, backend=inner.get("backend"), model=inner["model"],
         reasoning_effort=inner.get("effort"), context_policy=inner["context"],
         writable_paths=request["writable_paths"], read_paths=request.get("read_paths", []),
-        artifact_format=request.get("artifact_format", "file-replacements/1"))
+        artifact_format=request.get("artifact_format", "file-replacements/1"),
+        sanitization_mode=sanitization_mode, sanitization_session=_sanitization_session)
     return plan
 
 
 def budget(store, provider, *, request):
     config = _configuration(store, provider)
     _check_native_roots(store, config)
-    plan = prepare(store, provider, request=request)
-    prompt = render_prompt(plan)
+    session = SanitizationSession(task_scope=f"budget:{provider}")
+    plan = prepare(store, provider, request=request, _sanitization_session=session)
+    prompt = render_prompt(plan, sanitization_session=session)
     limits = ProviderLimits.from_dict(config["limits"])
     if len(prompt) > 1048576:
         _fail("provider_prompt_too_large", "The bounded native stdin packet exceeds one MiB; select less context.")
     return {"provider": provider, "model_free": True, "controller_submissions": 0,
             "plan_digest": plan["digest"], "intent_digest": plan["intent_digest"],
             "prompt_bytes": len(prompt), "limits": limits.to_dict(),
-            "response_fit_guaranteed": False, "input_echo_contract": "unknown"}
+            "response_fit_guaranteed": False, "input_echo_contract": "unknown",
+            "sanitization": session.report()}
 
 
 def _event(store, record, root, state, **values):
@@ -297,7 +304,8 @@ def _execute_codex(config, prepared, *, workspace, output_dir, owner, mode, thre
     return owner()
 
 
-def run(store, provider, *, request, output=None, _run_id=None, _admit=None, _deadline_ms=None):
+def run(store, provider, *, request, output=None, _run_id=None, _admit=None, _deadline_ms=None,
+        _sanitization_backend=None, _sanitization_session=None, _restriction_hook=None):
     """Internal reserved runs supply a UUID, an idempotent gate and a UTC epoch-ms deadline together."""
     if any(value is not None for value in (_run_id, _admit, _deadline_ms)):
         try:
@@ -313,10 +321,17 @@ def run(store, provider, *, request, output=None, _run_id=None, _admit=None, _de
         _fail("provider_platform_unsupported", "The configured process owner currently supports macOS and Linux.")
     config = _configuration(store, provider)
     native_binding = _check_native_roots(store, config)
-    plan = prepare(store, provider, request=request)
+    run_id, attempt = _run_id or identifier(), identifier()
+    sanitization_mode = request.get("sanitization_mode", "reject") if type(request) is dict else "reject"
+    sanitization_session = _sanitization_session or SanitizationSession(
+        task_scope=f"provider-run:{provider}:{run_id}",
+        backend=_sanitization_backend,
+        restriction_hook=_restriction_hook,
+    )
+    plan = prepare(store, provider, request=request, _sanitization_session=sanitization_session)
     if _admit is not None:
         _admit(config, plan)
-    prompt = render_prompt(plan)
+    prompt = render_prompt(plan, sanitization_session=sanitization_session)
     if len(prompt) > 1048576:
         _fail("provider_prompt_too_large", "The explicit stdin packet exceeds one MiB; select less context.")
     limits = ProviderLimits.from_dict(config["limits"])
@@ -324,7 +339,6 @@ def run(store, provider, *, request, output=None, _run_id=None, _admit=None, _de
     # Budget or artifact-format changes do not create fresh dispatch authority.
     if store.setting("configured-provider-claim:" + plan["intent_digest"]) is not None:
         _fail("provider_already_submitted", "This logical task already has a claim; inspect the prior run.")
-    run_id, attempt = _run_id or identifier(), identifier()
     if output is None:
         parent = store.root / "provider-output"
         parent.mkdir(mode=0o700, exist_ok=True)
@@ -362,7 +376,7 @@ def run(store, provider, *, request, output=None, _run_id=None, _admit=None, _de
         "controller_submissions": 0, "remote_usage": "not_sent", "native_internal_retries": "unknown",
         "descendant_cessation": "unknown", "automatic_retry_allowed": False, "patch_applied": False,
         "acceptance_allowed": False, "production_dispatch_allowed": False, "experimental": True,
-        "limits": limits.to_dict()}
+        "limits": limits.to_dict(), "sanitization": sanitization_session.report()}
     if native_binding is not None:
         record["native_root_binding"] = native_binding
     if config["format"] == "configured-provider-profile/5":
@@ -381,41 +395,48 @@ def run(store, provider, *, request, output=None, _run_id=None, _admit=None, _de
     workspace_bytes = None
     workspace_observation = {}
     try:
-        verify_task(plan, repository=request["repository"])
+        verify_task(plan, repository=request["repository"],
+                    sanitization_mode=sanitization_mode, sanitization_session=sanitization_session)
         _check_executables(config)
         _check_native_roots(store, config, native_binding)
         if provider == "codex":
             from .local_provider_workspace import prepare_owned_workspace, verify_owned_workspace
             workspace_receipt = prepare_owned_workspace(plan, workspace=workspace, control_root=control,
-                remaining_seconds=(prepared["absolute_deadline"] - time.time()*1000)/1000)
+                remaining_seconds=(prepared["absolute_deadline"] - time.time()*1000)/1000,
+                sanitization_session=sanitization_session)
             workspace_bytes = canonical_bytes(workspace_receipt)
             _write(control, "workspace.json", workspace_bytes)
             verify_owned_workspace(plan, workspace=workspace, receipt=workspace_receipt,
-                remaining_seconds=(prepared["absolute_deadline"] - time.time()*1000)/1000)
+                remaining_seconds=(prepared["absolute_deadline"] - time.time()*1000)/1000,
+                sanitization_session=sanitization_session)
             # Bind the selected-file Git snapshot separately from the source base.
             # No native trust exemption or source repository setting is changed.
             workspace_observation["workspace_snapshot"] = {"format": workspace_receipt["format"],
                 "digest": workspace_receipt["digest"], "head": workspace_receipt["head"],
                 "tree": workspace_receipt["tree"], "source_base_commit": plan["base_commit"]}
-            verify_task(plan, repository=request["repository"])
+            verify_task(plan, repository=request["repository"],
+                        sanitization_mode=sanitization_mode, sanitization_session=sanitization_session)
         if time.time()*1000 >= prepared["absolute_deadline"]:
             _fail("provider_deadline_expired", "The local deadline expired during preparation; no provider submission was claimed.")
         if _admit is not None:
             _admit(config, plan)
         _claim(store, record, plan)
         claimed = True
-        record = _event(store, record, root, "starting", controller_submissions=1, remote_usage="unknown", **workspace_observation)
+        record = _event(store, record, root, "starting", controller_submissions=1, remote_usage="unknown",
+                        sanitization=sanitization_session.report(), **workspace_observation)
 
         def spawned(receipt):
             nonlocal record
             _check_executables(config)
             _check_native_roots(store, config, native_binding)
-            verify_task(plan, repository=request["repository"])
+            verify_task(plan, repository=request["repository"],
+                        sanitization_mode=sanitization_mode, sanitization_session=sanitization_session)
             read_regular(control, "prompt.txt", max_bytes=len(prompt), expected_sha256=hashlib.sha256(prompt).hexdigest(),
                          private=True, expected_mode=0o400)
             if workspace_receipt is not None:
                 verify_owned_workspace(plan, workspace=workspace, receipt=workspace_receipt,
-                    remaining_seconds=(prepared["absolute_deadline"] - time.time()*1000)/1000)
+                    remaining_seconds=(prepared["absolute_deadline"] - time.time()*1000)/1000,
+                    sanitization_session=sanitization_session)
                 read_regular(control, "workspace.json", max_bytes=len(workspace_bytes),
                     expected_sha256=hashlib.sha256(workspace_bytes).hexdigest(), private=True, expected_mode=0o400)
             if time.time()*1000 >= prepared["absolute_deadline"]:
@@ -510,7 +531,10 @@ def run(store, provider, *, request, output=None, _run_id=None, _admit=None, _de
                 closure = None
         code = getattr(exc, "code", "provider_local_io")
         record = _event(store, record, root, "failed" if claimed else "blocked", error=code,
-                        remote_usage="unknown" if claimed else "not_sent", process=process, capture=closure)
+                        remote_usage="unknown" if claimed else "not_sent", process=process, capture=closure,
+                        sanitization=sanitization_session.report())
+        if code in {"sanitization_unavailable", "sanitization_restricted"} and not claimed:
+            raise CodeSenseiError(code, exc.message, exit_code=3, effect_outcome="not_sent") from exc
         _fail(code, "The provider attempt stopped; inspect retained evidence without redispatch.", uncertain=claimed)
     except KeyboardInterrupt:
         _event(store, record, root, "interrupted", remote_usage="unknown" if claimed else "not_sent")
@@ -651,7 +675,8 @@ def read_operation(store, provider, *, request, output, key,
 
 
 def run_once(store, provider, *, request, output, key,
-             expected_plan_digest=None, expected_configuration_digest=None, handoff_digest=None, _autofix=None):
+             expected_plan_digest=None, expected_configuration_digest=None, handoff_digest=None, _autofix=None,
+             _sanitization_session=None, _sanitization_backend=None, _restriction_hook=None):
     """Reserve an ordinary implementation handle before the first external effect."""
     expected = (expected_plan_digest, expected_configuration_digest)
     subject = None if _autofix is None else _autofix.request_sha256
@@ -661,7 +686,14 @@ def run_once(store, provider, *, request, output, key,
         return _reserved_result(store, previous, key, payload, provider, retain=_autofix is None,
                                 expected=expected, handoff_digest=handoff_digest, autofix_digest=subject)
     config = _configuration(store, provider)
-    plan = prepare(store, provider, request=request)
+    sanitization_session = _sanitization_session
+    if sanitization_session is None and type(request) is dict and request.get("sanitization_mode") == "sanitize-and-continue":
+        sanitization_session = SanitizationSession(
+            task_scope=f"operation:{key}",
+            backend=_sanitization_backend,
+            restriction_hook=_restriction_hook,
+        )
+    plan = prepare(store, provider, request=request, _sanitization_session=sanitization_session)
     with store.transaction() as db:
         previous = store.setting(name)
         if previous is None:
@@ -693,4 +725,7 @@ def run_once(store, provider, *, request, output, key,
             _autofix.admit(store, reservation, current_plan)
 
     return run(store, provider, request=request, output=output, _run_id=reservation["run_id"],
-               _deadline_ms=reservation["deadline_ms"], _admit=admit)
+               _deadline_ms=reservation["deadline_ms"], _admit=admit,
+               _sanitization_backend=_sanitization_backend,
+               _sanitization_session=sanitization_session,
+               _restriction_hook=_restriction_hook)

@@ -18,6 +18,7 @@ from .autofix_source import check_plan, repository_path, source, task
 from .errors import CodeSenseiError
 from .local_provider_tasks import render_prompt, verify_task
 from .provider_evidence import lifetime_observation, validated_proposal
+from .sanitization import SanitizationSession, sanitize_outbound_call
 from .validation import canonical_bytes, digest, screen_sensitive
 from .workspace import isolated_git
 
@@ -286,6 +287,16 @@ def read(store, request, *, repository, patch_output=None):
         return _result(request, "held", "autofix_history_conflict")
 
 
+def sanitize_repair_context(context, *, task_scope, session=None, backend=None, restriction_hook=None):
+    """Sanitize outbound autofix repair context without mutating source trees."""
+    active = session or SanitizationSession(
+        task_scope=task_scope,
+        backend=backend,
+        restriction_hook=restriction_hook,
+    )
+    return sanitize_outbound_call(context, session=active, call_label="autofix-repair")
+
+
 def propose(store, request, *, repository):
     """Reserve the original plan once. All duplicate or uncertain paths only read."""
     validate_request(request)
@@ -311,7 +322,8 @@ def propose(store, request, *, repository):
             native = task(request, repository)
             if any(len(path) > 1024 for path in native["writable_paths"]):
                 _fail("autofix_native_path_unsupported")
-            plan = owner.prepare(store, provider, request=native)
+            session = SanitizationSession(task_scope=f"autofix:{key}")
+            plan = owner.prepare(store, provider, request=native, _sanitization_session=session)
             check_plan(request, plan)
             if len(render_prompt(plan)) > 1048576:
                 _fail("provider_prompt_too_large")
@@ -320,7 +332,8 @@ def propose(store, request, *, repository):
             preflight = False
             owner.run_once(store, provider, request=native, key=key, output=None,
                            expected_plan_digest=plan["digest"], expected_configuration_digest=config["digest"],
-                           _autofix=_Binding(request, repository, request_digest(request)))
+                           _autofix=_Binding(request, repository, request_digest(request)),
+                           _sanitization_session=session)
     except CodeSenseiError as exc:
         if preflight and exc.effect_outcome == "not_sent":
             return _result(request, "refused", exc.code)

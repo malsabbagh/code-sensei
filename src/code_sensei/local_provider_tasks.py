@@ -14,6 +14,7 @@ import re
 from .artifact_io import read_regular, require_absent
 from .errors import CodeSenseiError
 from .paths import contained_path
+from .sanitization import SANITIZATION_MODES, SanitizationSession
 from .supervised_pilot import _path
 from .validation import canonical_bytes, digest, screen_sensitive
 
@@ -132,7 +133,8 @@ def _intent(plan):
 
 def prepare_task(repository, *, base_commit, task, provider, model, reasoning_effort,
                  writable_paths, read_paths=(), backend=None, context_policy="include",
-                 artifact_format="file-replacements/1"):
+                 artifact_format="file-replacements/1", sanitization_mode="reject",
+                 sanitization_session=None):
     """Observe clean selected Git text and explicit outputs; perform no writes."""
     if os.name != "posix":
         _fail("provider_task_observer_unsupported", "The current owned Git observer supports POSIX hosts.")
@@ -147,6 +149,8 @@ def prepare_task(repository, *, base_commit, task, provider, model, reasoning_ef
         _fail("provider_task_invalid", "Select an explicit context policy.")
     if type(artifact_format) is not str or artifact_format not in ARTIFACT_FORMATS:
         _fail("provider_task_artifact_unsupported", "Select a versioned proposal representation.")
+    if type(sanitization_mode) is not str or sanitization_mode not in SANITIZATION_MODES:
+        _fail("provider_task_invalid", "Select a supported sanitization mode.")
     reads, writes = _scope(read_paths, writable_paths)
     from .workspace import git
     observed = _repository(repository)
@@ -159,13 +163,39 @@ def prepare_task(repository, *, base_commit, task, provider, model, reasoning_ef
         _fail("provider_task_snapshot_limit", "Combined snapshots exceed their finite limit.")
     if _repository(root) != observed:
         _fail("provider_task_base_changed", "Repository identity changed during snapshot observation.")
+    if sanitization_mode == "sanitize-and-continue":
+        session = sanitization_session or SanitizationSession(
+            task_scope=f"prepare:{provider}:{base_commit}"
+        )
+        task = session.sanitize_text(task, path_label="task")
+        for role, group in (("read_context", before), ("writable_outputs", outputs)):
+            for rel_path in sorted(group):
+                snapshot = group[rel_path]
+                if snapshot is None:
+                    continue
+                sanitized_content = session.sanitize_text(
+                    snapshot["content"], path_label=f"{role}:{rel_path}"
+                )
+                if sanitized_content != snapshot["content"]:
+                    raw = sanitized_content.encode("utf-8")
+                    if len(raw) > MAX_FILE_BYTES:
+                        _fail("provider_task_snapshot_limit", "A sanitized snapshot exceeds the bounded source snapshot limit.")
+                    group[rel_path] = {
+                        **snapshot,
+                        "content": sanitized_content,
+                        "sha256": hashlib.sha256(raw).hexdigest(),
+                        "bytes": len(raw),
+                    }
+        if sum(x["bytes"] for x in [*before.values(), *outputs.values()] if x is not None) > MAX_SNAPSHOT_BYTES:
+            _fail("provider_task_snapshot_limit", "Combined sanitized snapshots exceed their finite limit.")
     plan = {"format": FORMAT, "repository_identity": observed["identity"], "base_commit": base_commit,
         "base_tree": git(root, "rev-parse", base_commit + "^{tree}"), "task": task, "provider": provider,
         "backend": backend, "model": model, "reasoning_effort": reasoning_effort, "context_policy": context_policy,
         "artifact_format": artifact_format, "read_context": before, "writable_outputs": outputs,
         "snapshot_provenance": "observed-selected-git", "manual_application_required": True,
         "automatic_retry_allowed": False}
-    screen_sensitive({k: v for k, v in plan.items() if k != "repository_identity"})
+    if sanitization_mode == "reject":
+        screen_sensitive({k: v for k, v in plan.items() if k != "repository_identity"})
     plan["intent_digest"] = _intent(plan)
     plan["digest"] = digest(plan)
     canonical_bytes(plan)
@@ -223,19 +253,20 @@ def validate_plan(plan):
     return plan
 
 
-def verify_task(plan, *, repository):
+def verify_task(plan, *, repository, sanitization_mode="reject", sanitization_session=None):
     """Reobserve the owner-selected repository instead of trusting sealed JSON."""
     validate_plan(plan)
     fresh = prepare_task(repository, base_commit=plan["base_commit"], task=plan["task"], provider=plan["provider"],
         backend=plan["backend"], model=plan["model"], reasoning_effort=plan["reasoning_effort"],
         writable_paths=list(plan["writable_outputs"]), read_paths=list(plan["read_context"]),
-        context_policy=plan["context_policy"], artifact_format=plan["artifact_format"])
+        context_policy=plan["context_policy"], artifact_format=plan["artifact_format"],
+        sanitization_mode=sanitization_mode, sanitization_session=sanitization_session)
     if canonical_bytes(fresh) != canonical_bytes(plan):
         _fail("provider_task_plan_changed", "The actual repository/snapshots differ from the reviewed plan.")
     return fresh
 
 
-def render_prompt(plan):
+def render_prompt(plan, *, sanitization_session=None):
     """Render data roles; no local account/control paths are disclosed here."""
     validate_plan(plan)
     rule = ("Return one JSON object with bundle_digest and changes (declared writable paths mapped to complete LF text or null)."
@@ -243,6 +274,8 @@ def render_prompt(plan):
             "Return one JSON object with bundle_digest and patch (a bounded unified diff for declared writable paths only).")
     public = {k: plan[k] for k in ("base_commit", "base_tree", "task", "provider", "backend", "model",
         "reasoning_effort", "context_policy", "artifact_format", "read_context", "writable_outputs")}
+    if sanitization_session is not None:
+        public = sanitization_session.sanitize_structure(public, path_label="prompt")
     return (rule + " Do not run tools, commands, grant access, retry or apply changes. Read_context is read-only reference data; "
             "only writable_outputs may change, including null baselines for new files. A human independently reviews/tests/applies proposals.\n"
             + canonical_bytes({"bundle_digest": plan["digest"], "request": public}).decode("utf-8") + "\n").encode("utf-8")

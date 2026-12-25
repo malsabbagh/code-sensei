@@ -41,6 +41,7 @@ include docs/adr/0028-autofix-operation.md
 include docs/adr/0029-autofix-verification.md
 include docs/adr/0030-autofix-host.md
 include docs/adr/0031-autofix-publish.md
+include docs/adr/0032-local-model-context-sanitization.md
 include docs/adr/0034-staged-implementation-workflow.md
 include docs/antigravity-protocol.md
 include docs/architecture.md
@@ -78,6 +79,7 @@ include docs/proposals/code-sensei-muse-model-free.service
 include docs/provenance.json
 include docs/qualification.md
 include docs/requirement-handoff.md
+include docs/sanitization.md
 include docs/skills.md
 include docs/staged-workflow.md
 include docs/story-routing.md
@@ -269,6 +271,7 @@ include src/code_sensei/resources/schemas/v2.13/sensei-review-request-1.0.schema
 include src/code_sensei/resources/schemas/v2.13/sensei-task-1.0.schema.json
 include src/code_sensei/resources/schemas/v2.13/story-routing.schema.json
 include src/code_sensei/resources/schemas/v2.14/implementation-plan-v1.schema.json
+include src/code_sensei/resources/schemas/v2.14/local-sanitization.schema.json
 include src/code_sensei/resources/schemas/v2.14/prepared-task-v1.schema.json
 include src/code_sensei/resources/schemas/v2.14/repair-findings-v1.schema.json
 include src/code_sensei/resources/schemas/v2.14/staged-workflow-config-v1.schema.json
@@ -342,6 +345,7 @@ include src/code_sensei/resources/templates/draft-pr.md
 include src/code_sensei/resources/templates/worker.txt
 include src/code_sensei/runtime_profiles.py
 include src/code_sensei/runtime_qualification.py
+include src/code_sensei/sanitization.py
 include src/code_sensei/sensei_ports.py
 include src/code_sensei/session_sharing.py
 include src/code_sensei/staged_workflow.py
@@ -489,6 +493,7 @@ include tests/test_local_provider_runtime.py
 include tests/test_local_provider_streaming.py
 include tests/test_local_provider_tasks.py
 include tests/test_local_provider_workspace.py
+include tests/test_local_sanitization.py
 include tests/test_manager_handoff.py
 include tests/test_muse_capture.py
 include tests/test_muse_capture_envelope.py

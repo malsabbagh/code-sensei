@@ -1,0 +1,636 @@
+"""Tests for Issue #136 per-call local offline sanitize-and-continue."""
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from datetime import datetime, timezone
+from unittest.mock import patch
+
+from code_sensei import local_provider_runtime as owner
+from code_sensei.api import RunService
+from code_sensei.autofix import sanitize_repair_context
+from code_sensei.cli import main as cli_main
+from code_sensei.errors import CodeSenseiError
+from code_sensei.local_provider_tasks import prepare_task, render_prompt, verify_task
+from code_sensei.local_provider_workspace import prepare_owned_workspace, verify_owned_workspace
+from code_sensei.process import ProcessReceipt
+from code_sensei.sanitization import (
+    DEFAULT_BACKEND_NAME,
+    REPORT_SCHEMA,
+    SANITIZER_VERSION,
+    SanitizationSession,
+    sanitize_context_payload,
+    sanitize_outbound_call,
+    validate_sanitization_report,
+)
+from code_sensei.session_sharing import (
+    SelectedContent,
+    SessionOwnershipRegistry,
+    SessionShareGrant,
+    SharingLedger,
+    SharingPolicy,
+    SourceIdentity,
+    export_selected,
+    sanitize_handoff_context,
+)
+from code_sensei.validation import canonical_bytes
+from test_local_provider_adapters import configuration, wire
+
+# Synthetic-only test fixtures (never real credentials or personal data).
+SYNTH_EMAIL = "alex.rivera@example.invalid"
+SYNTH_PHONE = "555-867-5309"
+SYNTH_E164 = "+15558675309"
+SYNTH_SSN = "123-45-6789"
+SYNTH_IPV4 = "192.0.2.42"
+SYNTH_GH = "ghp_SyntheticTokenValueForTestingOnly123456"
+SYNTH_SK = "sk-SyntheticKeyValueForTestingOnly12345678"
+SYNTH_BEARER = "SyntheticBearerTokenValue1234567890"
+SYNTH_CRED_URL = "https://svc_user:SyntPass99@db.example.invalid:5432/app"
+SYNTH_PW = "SyntPW_Value_9988"
+SYNTH_API_KEY = "SyntApiKey_Value_7766"
+SYNTH_DENSE_BLOCK = (
+    "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789+/==AbCdEfGhIjKlMnOpQrStUvWxYz0123456789+/=="
+    "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789+/==AbCdEfGhIjKlMnOpQrStUvWxYz0123456789+/=="
+)
+SYNTH_PEM = (
+    "-----BEGIN RSA PRIVATE KEY-----\n"
+    "MIIEowIBAAKCAQEA0SyntheticKeyMaterialOnlyLineOne1234567890\n"
+    "MIIEowIBAAKCAQEA0SyntheticKeyMaterialOnlyLineTwo1234567890\n"
+    "-----END RSA PRIVATE KEY-----"
+)
+SYNTH_PEM_UNCLOSED = (
+    "-----BEGIN OPENSSH PRIVATE KEY-----\n"
+    "b3BlbnNzaC1rZXktdjEAAAAACSyntheticTruncatedKeyBody"
+)
+
+
+class LocalSanitizationCoreTests(unittest.TestCase):
+    def test_clean_input_is_byte_identical_and_reports_clean(self):
+        sha1 = "a" * 40
+        sha256 = "b" * 64
+        text = f"def add(a: int, b: int) -> int:\n    # commit {sha1}\n    # digest {sha256}\n    return a + b\n"
+        session = SanitizationSession(task_scope="clean-task")
+        out = session.sanitize_text(text, path_label="source:math.py")
+        self.assertEqual(out, text)
+        report = session.report()
+        validate_sanitization_report(report)
+        self.assertEqual(report["schema"], REPORT_SCHEMA)
+        self.assertEqual(report["sanitizer_version"], SANITIZER_VERSION)
+        self.assertEqual(report["mode"], "local-offline")
+        self.assertEqual(report["backend"], DEFAULT_BACKEND_NAME)
+        self.assertEqual(report["status"], "clean")
+        self.assertTrue(report["continue_allowed"])
+        self.assertFalse(report["review_hold_introduced"])
+        self.assertEqual(report["redaction_count"], 0)
+        self.assertEqual(report["whole_field_replacements"], 0)
+        self.assertEqual(report["categories_detected"], [])
+        self.assertEqual(report["covered_paths"], ["source:math.py"])
+        self.assertTrue(report["limitations"])
+        canonical_bytes(report)  # strict JSON, no floats
+
+    def test_synthetic_secrets_and_pii_are_pseudonymized_consistently(self):
+        session = SanitizationSession(task_scope="pii-secret-task")
+        parts = {
+            "persona": f"Contact {SYNTH_EMAIL} or {SYNTH_PHONE} ({SYNTH_E164}) from {SYNTH_IPV4}.",
+            "guidance": f"Never embed {SYNTH_GH} or {SYNTH_SK} or {SYNTH_CRED_URL}.",
+            "story_context": f"User SSN {SYNTH_SSN} matches {SYNTH_EMAIL}.",
+            "source_excerpts": f"Authorization: Bearer {SYNTH_BEARER}\npassword={SYNTH_PW}\napi_key: \"{SYNTH_API_KEY}\"\n",
+            "diff": f"- old = '{SYNTH_CRED_URL}'\n+ new = '{SYNTH_IPV4}'\n",
+            "test_output": f"FAIL auth header Bearer {SYNTH_BEARER} for {SYNTH_EMAIL}\n",
+            "retry_diagnostics": f"retry saw {SYNTH_GH} and {SYNTH_SK} again\n",
+            "tool_results": f"host={SYNTH_IPV4} phone={SYNTH_PHONE}\n",
+            "fetched_evidence": f"ref={SYNTH_SSN} pw={SYNTH_PW}\n",
+        }
+        sanitized, report = sanitize_outbound_call(parts, session=session, call_label="attempt-1")
+        validate_sanitization_report(report)
+        combined = json.dumps(sanitized)
+
+        for secret in (
+            SYNTH_EMAIL,
+            SYNTH_PHONE,
+            SYNTH_E164,
+            SYNTH_SSN,
+            SYNTH_IPV4,
+            SYNTH_GH,
+            SYNTH_SK,
+            SYNTH_BEARER,
+            SYNTH_CRED_URL,
+            SYNTH_PW,
+            SYNTH_API_KEY,
+        ):
+            self.assertNotIn(secret, combined)
+            self.assertNotIn(secret, json.dumps(report))
+            self.assertNotIn(secret, repr(session))
+            self.assertNotIn(secret, str(session))
+
+        # Repeated values map to identical opaque placeholders across calls/sections.
+        email_ph = sanitized["persona"].split("Contact ")[1].split(" or ")[0]
+        self.assertRegex(email_ph, r"^<<CS_EMAIL_\d+>>$")
+        self.assertIn(email_ph, sanitized["story_context"])
+        self.assertIn(email_ph, sanitized["test_output"])
+
+        ip_ph = sanitized["persona"].split("from ")[1].rstrip(".")
+        self.assertRegex(ip_ph, r"^<<CS_IPV4_\d+>>$")
+        self.assertIn(ip_ph, sanitized["diff"])
+        self.assertIn(ip_ph, sanitized["tool_results"])
+
+        # Re-sanitizing an already-sanitized output is idempotent (no double-wrapping).
+        resanitized, report_after = sanitize_outbound_call(sanitized, session=session, call_label="attempt-2")
+        self.assertEqual(resanitized, sanitized)
+        self.assertEqual(report_after["redaction_count"], report["redaction_count"])
+
+        self.assertEqual(report["status"], "sanitized")
+        self.assertTrue(report["continue_allowed"])
+        self.assertFalse(report["review_hold_introduced"])
+        for cat in ("EMAIL", "PHONE", "SSN", "IPV4", "CRED_URL", "AUTH", "SECRET"):
+            self.assertIn(cat, report["categories_detected"])
+        for key in parts:
+            self.assertIn(f"attempt-1:{key}", report["covered_paths"])
+
+    def test_whole_field_and_whole_section_replacements(self):
+        session = SanitizationSession(task_scope="whole-field-task")
+        payload = {
+            "password": "opaque-password-value",
+            "secret": "opaque-secret-value",
+            "api_key": "opaque-apikey-value",
+            "access_token": "opaque-access-value",
+            "client_secret": "opaque-client-value",
+            "token": "opaque-token-value",
+            "authorization": "Bearer opaque-header-value",
+            "cookie": "session=opaque-cookie-value",
+            "private_key": SYNTH_PEM,
+            "ssn": SYNTH_SSN,
+            "credit_card": {"pan": "4111-1111-1111-1111", "cvv": "999"},
+            "tax_id": "99-1234567",
+            "truncated_key": SYNTH_PEM_UNCLOSED,
+            "dense_blob": SYNTH_DENSE_BLOCK,
+            "normal_field": "safe-value",
+            "empty_password": "",
+            "password_copy": None,
+        }
+        payload["password"] = "opaque-password-value"
+        sanitized = session.sanitize_structure(payload, path_label="config")
+        report = session.report()
+        validate_sanitization_report(report)
+
+        self.assertEqual(sanitized["normal_field"], "safe-value")
+        self.assertEqual(sanitized["empty_password"], "")
+        self.assertIsNone(sanitized["password_copy"])
+        self.assertGreaterEqual(report["whole_field_replacements"], 13)
+        self.assertIn("PRIVATE_KEY", report["categories_detected"])
+        self.assertIn("SENSITIVE_FIELD", report["categories_detected"])
+
+        serialized = json.dumps(sanitized)
+        for leak in (
+            "opaque-password-value",
+            "opaque-secret-value",
+            "opaque-apikey-value",
+            "opaque-access-value",
+            "opaque-client-value",
+            "opaque-token-value",
+            "opaque-header-value",
+            "opaque-cookie-value",
+            "MIIEowIBAAKCAQEA0SyntheticKeyMaterialOnlyLineOne1234567890",
+            "b3BlbnNzaC1rZXktdjEAAAAACSyntheticTruncatedKeyBody",
+            "4111-1111-1111-1111",
+            "99-1234567",
+            SYNTH_DENSE_BLOCK,
+        ):
+            self.assertNotIn(leak, serialized)
+            self.assertNotIn(leak, repr(session))
+
+    def test_fail_closed_when_backend_raises_or_returns_invalid_shape(self):
+        class BrokenBackend:
+            name = "broken-backend/1.0"
+
+            def sanitize_text(self, text, *, field_name=None):
+                raise RuntimeError(f"leaked raw {text}")
+
+        class InvalidShapeBackend:
+            name = "invalid-shape/1.0"
+
+            def sanitize_text(self, text, *, field_name=None):
+                return text  # not a (str, list) tuple
+
+        for backend in (BrokenBackend(), InvalidShapeBackend()):
+            session = SanitizationSession(task_scope="fail-closed", backend=backend)
+            with self.assertRaises(CodeSenseiError) as ctx:
+                session.sanitize_text(f"secret {SYNTH_GH}", path_label="prompt")
+            self.assertEqual(ctx.exception.code, "sanitization_unavailable")
+            self.assertEqual(ctx.exception.exit_code, 3)
+            self.assertEqual(ctx.exception.effect_outcome, "not_sent")
+            self.assertNotIn(SYNTH_GH, ctx.exception.message)
+
+    def test_external_restriction_hook_stricter_action_wins(self):
+        # 1. Block cannot be bypassed even when local backend finds nothing.
+        def block_hook(*, text, path_label, field_name):
+            if "RESTRICTED_MARKER" in text:
+                return {"action": "block", "reason": "daybreak-policy"}
+            return {"action": "allow"}
+
+        session = SanitizationSession(task_scope="daybreak-block", restriction_hook=block_hook)
+        with self.assertRaises(CodeSenseiError) as ctx:
+            session.sanitize_text("clean RESTRICTED_MARKER text", path_label="source")
+        self.assertEqual(ctx.exception.code, "sanitization_restricted")
+        self.assertEqual(ctx.exception.exit_code, 3)
+        self.assertEqual(ctx.exception.effect_outcome, "not_sent")
+
+        # 2. Redact replaces whole field even if local backend sees clean text.
+        class DaybreakBackend:
+            name = "daybreak-adapter/1.0"
+
+            def sanitize_text(self, text, *, field_name=None):
+                return text.replace(SYNTH_EMAIL, "<<CS_EMAIL_1>>"), (
+                    [{"category": "EMAIL", "whole_field": False}] if SYNTH_EMAIL in text else []
+                )
+
+            def check_restriction(self, *, text, path_label, field_name):
+                if "INTERNAL_ONLY" in text:
+                    return {"action": "redact", "category": "SENSITIVE_FIELD"}
+                return {"action": "allow"}
+
+        session2 = SanitizationSession(task_scope="daybreak-redact", backend=DaybreakBackend())
+        redacted = session2.sanitize_text("INTERNAL_ONLY payload", path_label="excerpt")
+        self.assertRegex(redacted, r"^<<CS_SENSITIVE_FIELD_\d+>>$")
+        self.assertNotIn("INTERNAL_ONLY", redacted)
+        # "allow" does not restore locally sanitized values.
+        sanitized_email = session2.sanitize_text(f"owner {SYNTH_EMAIL}", path_label="author")
+        self.assertNotIn(SYNTH_EMAIL, sanitized_email)
+
+    def test_report_validator_rejects_floats_and_status_mismatch(self):
+        session = SanitizationSession(task_scope="schema-check")
+        report = session.report()
+        validate_sanitization_report(report)
+        bad_float = {**report, "redaction_count": 1.0}
+        with self.assertRaises(CodeSenseiError):
+            validate_sanitization_report(bad_float)
+        bad_status = {**report, "status": "sanitized"}
+        with self.assertRaises(CodeSenseiError):
+            validate_sanitization_report(bad_status)
+
+    def test_cli_and_api_sanitize_context_never_emit_mapping(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ctx_path = root / "context.json"
+            ctx_path.write_text(
+                json.dumps({"owner_email": SYNTH_EMAIL, "api_key": SYNTH_API_KEY, "note": f"call {SYNTH_PHONE}"}),
+                encoding="utf-8",
+            )
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = cli_main(["sanitize-context", "--input", str(ctx_path), "--json"])
+            self.assertEqual(rc, 0)
+            envelope = json.loads(buf.getvalue())
+            self.assertTrue(envelope["ok"])
+            data = envelope["data"]
+            self.assertEqual(set(data), {"sanitized", "report"})
+            validate_sanitization_report(data["report"])
+            raw_out = buf.getvalue()
+            for secret in (SYNTH_EMAIL, SYNTH_API_KEY, SYNTH_PHONE):
+                self.assertNotIn(secret, raw_out)
+
+            # Also verify RunService.sanitize_context returns the same contract.
+            with RunService(root / "state") as svc:
+                api_res = svc.sanitize_context({"email": SYNTH_EMAIL}, task_scope="api-test")
+            self.assertEqual(set(api_res), {"sanitized", "report"})
+            self.assertNotIn(SYNTH_EMAIL, json.dumps(api_res))
+            validate_sanitization_report(api_res["report"])
+
+            # Direct helper smoke test.
+            helper_res = sanitize_context_payload({"ip": SYNTH_IPV4}, path_label="helper")
+            self.assertNotIn(SYNTH_IPV4, json.dumps(helper_res))
+
+
+@unittest.skipUnless(os.name == "posix" and shutil.which("git", path=os.defpath), "POSIX Git required")
+class LocalSanitizationIntegrationTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name).resolve()
+        self.repo = self.root / "repo"
+        self.repo.mkdir()
+        self.env = patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"})
+        self.env.start()
+        os.environ.pop("CODEX_HOME", None)
+        for args in (
+            ("init", "-b", "main"),
+            ("config", "user.name", "Synthetic Operator"),
+            ("config", "user.email", "synthetic@example.invalid"),
+            ("config", "commit.gpgsign", "false"),
+        ):
+            self.git(*args)
+        self.source_content = (
+            f"# owner: {SYNTH_EMAIL}\n"
+            f"DB_URL = \"{SYNTH_CRED_URL}\"\n"
+            f"TOKEN = \"{SYNTH_GH}\"\n"
+            f"HOST = \"{SYNTH_IPV4}\"\n"
+        )
+        (self.repo / "reference.txt").write_text(self.source_content, encoding="utf-8")
+        self.git("add", ".")
+        self.git("commit", "-m", "Synthetic baseline with fake PII and secrets")
+        self.base = self.git("rev-parse", "HEAD")
+        self.exe = self.root / "inert-not-an-executable"
+        self.exe.write_bytes(b"Synthetic descriptor bytes; never executed")
+        self.exe.chmod(0o700)
+        self.sha = hashlib.sha256(self.exe.read_bytes()).hexdigest()
+        self.service = RunService(self.root / "state")
+
+    def tearDown(self):
+        self.service.close()
+        self.env.stop()
+        self.temp.cleanup()
+
+    def git(self, *args):
+        return subprocess.run(
+            ["git", "-c", "core.hooksPath=" + os.devnull, "-C", str(self.repo), *args],
+            capture_output=True,
+            check=True,
+            timeout=15,
+        ).stdout.decode().strip()
+
+    def configure(self, provider="codex"):
+        cfg = configuration(provider)
+        cfg["adapter_configuration"]["executable"] = {"path": str(self.exe), "sha256": self.sha, "version": "synthetic"}
+        return self.service.configure_provider(provider, cfg)
+
+    def test_prepare_task_default_rejects_but_sanitize_and_continue_preserves_source(self):
+        # Default mode remains backward-compatible: rejects recognizable credentials.
+        with self.assertRaises(CodeSenseiError) as ctx:
+            prepare_task(
+                self.repo,
+                base_commit=self.base,
+                task="Inspect reference.",
+                provider="codex",
+                model="synthetic-model",
+                reasoning_effort="high",
+                read_paths=["reference.txt"],
+                writable_paths=["new.py"],
+            )
+        self.assertEqual(ctx.exception.code, "sensitive_input")
+
+        session = SanitizationSession(task_scope="task-136")
+        plan = prepare_task(
+            self.repo,
+            base_commit=self.base,
+            task=f"Notify {SYNTH_EMAIL} and avoid {SYNTH_GH}.",
+            provider="codex",
+            model="synthetic-model",
+            reasoning_effort="high",
+            read_paths=["reference.txt"],
+            writable_paths=["new.py"],
+            sanitization_mode="sanitize-and-continue",
+            sanitization_session=session,
+        )
+        verify_task(
+            plan,
+            repository=self.repo,
+            sanitization_mode="sanitize-and-continue",
+            sanitization_session=session,
+        )
+        prompt = render_prompt(plan, sanitization_session=session).decode("utf-8")
+        for secret in (SYNTH_EMAIL, SYNTH_CRED_URL, SYNTH_GH, SYNTH_IPV4):
+            self.assertNotIn(secret, json.dumps(plan))
+            self.assertNotIn(secret, prompt)
+        # Source repo remains completely untouched.
+        self.assertEqual((self.repo / "reference.txt").read_text(encoding="utf-8"), self.source_content)
+
+    def test_runtime_and_workspace_sanitize_all_outbound_artifacts_and_continue(self):
+        self.configure("codex")
+        captured_workspace_bytes: list[bytes] = []
+
+        def fake_process(config, prepared, invocation, *, output_chunk, cancelled, spawned):
+            ws = Path(prepared["workspace"])
+            ref_bytes = (ws / "reference.txt").read_bytes()
+            captured_workspace_bytes.append(ref_bytes)
+            for secret in (SYNTH_EMAIL, SYNTH_CRED_URL, SYNTH_GH, SYNTH_IPV4):
+                self.assertNotIn(secret.encode(), invocation["stdin"])
+                self.assertNotIn(secret.encode(), ref_bytes)
+            observed = 0
+
+            def emit(stream, data):
+                nonlocal observed
+                observed += len(data)
+                output_chunk(stream, data)
+
+            receipt = ProcessReceipt("synthetic-invocation", 100, 100, 101, 1234567, self.sha)
+            spawned(receipt)
+            response = {"bundle_digest": prepared["bundle_digest"], "changes": {"new.py": "answer = 42\n"}}
+            emit(
+                "stdout",
+                wire(
+                    {"type": "thread.started", "thread_id": "synthetic-session"},
+                    {"type": "turn.completed", "usage": {"input_tokens": 5}},
+                ),
+            )
+            res_file = Path(prepared["result_file"])
+            res_file.write_bytes(canonical_bytes(response))
+            res_file.chmod(0o600)
+            return {
+                "receipt": receipt.to_dict(),
+                "root_exit_code": 0,
+                "root_exit_observed": True,
+                "group_termination_confirmed": True,
+                "descendant_cessation": "unknown",
+                "timed_out": False,
+                "cancelled": False,
+                "output_limited": False,
+                "observed_output_bytes": observed,
+                "termination_confirmed": False,
+            }
+
+        request = {
+            "repository": str(self.repo),
+            "base_commit": self.base,
+            "task": f"Create new.py for {SYNTH_EMAIL} without leaking {SYNTH_GH}.",
+            "read_paths": ["reference.txt"],
+            "writable_paths": ["new.py"],
+            "sanitization_mode": "sanitize-and-continue",
+        }
+        with patch.object(owner, "_process", side_effect=fake_process):
+            result = owner.run(self.service._store, "codex", request=request)
+
+        self.assertEqual(result["state"], "proposal_ready")
+        self.assertEqual(len(captured_workspace_bytes), 1)
+        report = result["sanitization"]
+        validate_sanitization_report(report)
+        self.assertEqual(report["sanitizer_version"], SANITIZER_VERSION)
+        self.assertEqual(report["status"], "sanitized")
+        self.assertTrue(report["continue_allowed"])
+        self.assertFalse(report["review_hold_introduced"])
+
+        # Scan all files written under run output root for zero leaks.
+        out_root = Path(result["output"])
+        for path in out_root.rglob("*"):
+            if path.is_file() and ".git" not in path.parts:
+                data = path.read_text(encoding="utf-8", errors="ignore")
+                for secret in (SYNTH_EMAIL, SYNTH_CRED_URL, SYNTH_GH, SYNTH_IPV4):
+                    self.assertNotIn(secret, data, f"Leaked synthetic value in {path.relative_to(out_root)}")
+
+        # Original source repository untouched.
+        self.assertEqual((self.repo / "reference.txt").read_text(encoding="utf-8"), self.source_content)
+
+    def test_runtime_fails_closed_with_zero_provider_calls_on_sanitizer_error(self):
+        self.configure("codex")
+
+        class ExplodingBackend:
+            name = "exploding/1.0"
+
+            def sanitize_text(self, text, *, field_name=None):
+                raise RuntimeError("sanitizer unavailable")
+
+        request = {
+            "repository": str(self.repo),
+            "base_commit": self.base,
+            "task": "Create new.py.",
+            "read_paths": ["reference.txt"],
+            "writable_paths": ["new.py"],
+            "sanitization_mode": "sanitize-and-continue",
+        }
+        with patch.object(owner, "_process") as proc, self.assertRaises(CodeSenseiError) as ctx:
+            owner.run(self.service._store, "codex", request=request, _sanitization_backend=ExplodingBackend())
+        self.assertEqual(ctx.exception.code, "sanitization_unavailable")
+        self.assertEqual(ctx.exception.exit_code, 3)
+        self.assertEqual(ctx.exception.effect_outcome, "not_sent")
+        proc.assert_not_called()
+        claims = self.service._store.db.execute(
+            "SELECT count(*) FROM settings WHERE name LIKE 'configured-provider-claim:%'"
+        ).fetchone()[0]
+        self.assertEqual(claims, 0)
+
+    def test_workspace_direct_sanitization_leaves_source_untouched(self):
+        session = SanitizationSession(task_scope="ws-direct")
+        plan = prepare_task(
+            self.repo,
+            base_commit=self.base,
+            task="Prepare workspace.",
+            provider="codex",
+            model="synthetic-model",
+            reasoning_effort="high",
+            read_paths=["reference.txt"],
+            writable_paths=["new.py"],
+            sanitization_mode="sanitize-and-continue",
+            sanitization_session=session,
+        )
+        ws = self.root / "ws"
+        ctrl = self.root / "ctrl"
+        ws.mkdir(mode=0o700)
+        ctrl.mkdir(mode=0o700)
+        receipt = prepare_owned_workspace(plan, workspace=ws, control_root=ctrl, sanitization_session=session)
+        self.assertIsNone(verify_owned_workspace(plan, workspace=ws, receipt=receipt, sanitization_session=session))
+        ws_text = (ws / "reference.txt").read_text(encoding="utf-8")
+        for secret in (SYNTH_EMAIL, SYNTH_CRED_URL, SYNTH_GH, SYNTH_IPV4):
+            self.assertNotIn(secret, ws_text)
+        self.assertEqual((self.repo / "reference.txt").read_text(encoding="utf-8"), self.source_content)
+
+    def test_autofix_repair_context_sanitization(self):
+        context = {
+            "behavior": f"Fix login error for {SYNTH_EMAIL}",
+            "findings": [{"message": f"Hardcoded token {SYNTH_GH}"}],
+            "diff": f"+api_key = '{SYNTH_API_KEY}'\n",
+            "test_output": f"Failed connecting to {SYNTH_CRED_URL} from {SYNTH_IPV4}",
+            "retry_diagnostics": f"Bearer {SYNTH_BEARER}",
+        }
+        sanitized, report = sanitize_repair_context(context, task_scope="autofix-unit")
+        validate_sanitization_report(report)
+        self.assertEqual(report["status"], "sanitized")
+        serialized = json.dumps(sanitized)
+        for secret in (SYNTH_EMAIL, SYNTH_GH, SYNTH_API_KEY, SYNTH_CRED_URL, SYNTH_IPV4, SYNTH_BEARER):
+            self.assertNotIn(secret, serialized)
+
+
+class SessionSharingSanitizationTests(unittest.TestCase):
+    def test_cross_cli_handoff_sanitize_and_continue(self):
+        raw_a = f"First artifact mentions {SYNTH_EMAIL} and {SYNTH_GH}.".encode("utf-8")
+        raw_b = f"Second artifact repeats {SYNTH_EMAIL} and {SYNTH_IPV4}.".encode("utf-8")
+        sanitized_map, helper_report = sanitize_handoff_context(
+            {"a": raw_a, "b": raw_b},
+            task_scope="handoff-helper",
+        )
+        validate_sanitization_report(helper_report)
+        self.assertEqual(helper_report["status"], "sanitized")
+        self.assertNotIn(SYNTH_EMAIL.encode(), sanitized_map["a"])
+        self.assertNotIn(SYNTH_GH.encode(), sanitized_map["a"])
+        self.assertNotIn(SYNTH_IPV4.encode(), sanitized_map["b"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = SharingLedger(ledger_path=Path(tmp) / "ledger.json")
+            grant = SessionShareGrant(
+                grant_id="share-136",
+                source_identity=SourceIdentity("codex", "1.0.0", "sess-136", "a" * 64),
+                selected_content=(
+                    SelectedContent("a1", "handoff/a.md", hashlib.sha256(raw_a).hexdigest(), len(raw_a), "sanitized_context"),
+                    SelectedContent("a2", "handoff/b.md", hashlib.sha256(raw_b).hexdigest(), len(raw_b), "sanitized_context"),
+                ),
+                destination="dest-alpha",
+                owner="owner-alice",
+                created_at="2026-12-25T05:00:00Z",
+                expires_at="2026-12-26T05:00:00Z",
+                retention_policy="7d-delete",
+                mode="sanitized-handoff",
+            )
+            exported = export_selected(
+                policy=SharingPolicy(enabled=True, approved_destinations=frozenset({"dest-alpha"})),
+                grant=grant,
+                payloads={"a1": raw_a, "a2": raw_b},
+                target_cli_name="claude-code",
+                target_cli_version="2.0.0",
+                requested_destination="dest-alpha",
+                requested_owner="owner-alice",
+                worker_id="worker-1",
+                ownership=SessionOwnershipRegistry(),
+                ledger=ledger,
+                now_utc=datetime(2026, 12, 25, 6, 0, 0, tzinfo=timezone.utc),
+                sanitize_and_continue=True,
+            )
+            validate_sanitization_report(exported["sanitization"])
+            self.assertEqual(exported["sanitization"]["status"], "sanitized")
+            items_text = json.dumps(exported["items"])
+            for secret in (SYNTH_EMAIL, SYNTH_GH, SYNTH_IPV4):
+                self.assertNotIn(secret, items_text)
+                self.assertNotIn(secret, json.dumps([e.to_dict() for e in ledger.entries()]))
+            # Consistent placeholder across both handoff items.
+            email_ph = exported["items"][0]["content"].split("mentions ")[1].split(" and ")[0]
+            self.assertRegex(email_ph, r"^<<CS_EMAIL_\d+>>$")
+            self.assertIn(email_ph, exported["items"][1]["content"])
+
+            # native-continuation refuses sanitize_and_continue=True.
+            native_grant = SessionShareGrant(
+                grant_id="share-136-native",
+                source_identity=SourceIdentity("codex", "1.0.0", "sess-136", "a" * 64),
+                selected_content=(
+                    SelectedContent("n1", "handoff/n.json", hashlib.sha256(raw_a).hexdigest(), len(raw_a), "native_session"),
+                ),
+                destination="dest-alpha",
+                owner="owner-alice",
+                created_at="2026-12-25T05:00:00Z",
+                expires_at="2026-12-26T05:00:00Z",
+                retention_policy="7d-delete",
+                mode="native-continuation",
+            )
+            with self.assertRaises(CodeSenseiError) as ctx:
+                export_selected(
+                    policy=SharingPolicy(enabled=True, approved_destinations=frozenset({"dest-alpha"})),
+                    grant=native_grant,
+                    payloads={"n1": raw_a},
+                    target_cli_name="codex",
+                    target_cli_version="1.0.0",
+                    requested_destination="dest-alpha",
+                    requested_owner="owner-alice",
+                    worker_id="worker-1",
+                    ownership=SessionOwnershipRegistry(),
+                    ledger=ledger,
+                    now_utc=datetime(2026, 12, 25, 6, 0, 0, tzinfo=timezone.utc),
+                    sanitize_and_continue=True,
+                )
+            self.assertEqual(ctx.exception.code, "execution_native_continuation_unsupported")
+
+
+if __name__ == "__main__":
+    unittest.main()

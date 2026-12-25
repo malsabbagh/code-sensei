@@ -1,5 +1,12 @@
 # Architecture
 
+The [local outbound sanitizer](sanitization.md) replaces recognizable
+credentials and personal data per call with task-scoped opaque placeholders
+before prompts, disposable harness workspaces, autofix contexts, or cross-CLI
+handoffs leave the controller. [ADR0032](adr/0032-local-model-context-sanitization.md)
+records the in-memory mapping, fail-closed policy, external restriction hook
+composition, and candidate-evaluator limits.
+
 The [existing-branch publisher](autofix-publish.md) consumes independently
 verified postimages and a fresh human confirmation. [ADR0031](adr/0031-autofix-publish.md)
 separates its one-write ledger, credentials and readback from the draft-PR publisher.
