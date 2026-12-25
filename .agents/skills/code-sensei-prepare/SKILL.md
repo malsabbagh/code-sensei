@@ -77,6 +77,15 @@ Prerequisites and scope:
 6. **Persist selection only when authorized.** Run `story-routing select --request REQ --json`. Retain `selection_reason`, `routes_snapshot_sha256`, `eligibility_inputs_sha256`, and `selection_sha256`. On `no_qualified_route` (exit `3`), the refusal is persisted with `dispatches_attempted: 0`; inspect it with `story-routing read --run-id RUN --json`.
 7. **Return the decision.** Report available routes, disqualification reasons, exact constraints, missing inputs, and one safe next action. Never dispatch, escalate, or fall back during preparation.
 
+## Staged workflow alignment (`ImplementationPlanner` -> `Coder` -> `SelfReviewer`)
+
+When preparing work under the staged workflow (`code-sensei staged-workflow`, see `docs/staged-workflow.md`):
+- Normalize `CodeTaskInput/v1` into durable keyed `PreparedTask/v1` with `staged-workflow prepare-task --request TASK --key KEY --json`.
+- Configure `default_route`, explicit per-stage `stage_overrides`, and pinned `qualified_skills` (`[{skill_id, version, sha256}]`).
+- Resolve each stage route with `staged-workflow resolve-route --config CFG --stage STAGE --json`. If an explicit override is unavailable, unqualified, or lacks required capabilities, fail closed (`stage_route_unavailable`) with **no hidden fallback** to `default_route`.
+- Keep every outbound stage projection closed (`sensei.code.<stage>-input/1.0`) with `chat_history_included: false`; reject `chat_history`, `messages`, `conversation_history`, `prior_turns`, and undeclared fields (`stage_projection_invalid`).
+- Note that staged routing/preparation is a contract and orchestration surface and does not claim live multi-agent vendor qualification.
+
 ## Stop conditions
 
 Stop immediately and report a hold if:

@@ -1,0 +1,64 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:code-sensei:schema:v2.14:repair-findings-v1",
+  "$comment": "Internal SelfReviewer findings; never substitutes for independent ReviewSensei or QASensei.",
+  "type": "object",
+  "properties": {
+    "schema": {"const": "sensei.code.repair-findings/1.0"},
+    "artifact_id": {"type": "string", "minLength": 1},
+    "subject": {
+      "type": "object",
+      "properties": {
+        "repo": {"type": "string", "minLength": 1},
+        "base": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+        "head": {"type": "string", "pattern": "^[0-9a-f]{40}$"}
+      },
+      "required": ["repo", "base", "head"],
+      "additionalProperties": false
+    },
+    "actual_diff_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "candidate_commit": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "finding_id": {"type": "string", "minLength": 1},
+          "severity": {"enum": ["critical", "high", "medium", "low", "info"]},
+          "path": {"type": "string", "minLength": 1},
+          "line": {"type": ["integer", "null"], "minimum": 1},
+          "message": {"type": "string", "minLength": 1},
+          "step_id": {"type": ["string", "null"], "minLength": 1},
+          "blocking": {"type": "boolean"}
+        },
+        "required": ["finding_id", "severity", "path", "message", "blocking"],
+        "additionalProperties": false
+      }
+    },
+    "clean": {"type": "boolean"},
+    "summary": {"type": "string", "minLength": 1},
+    "self_review_only": {"const": true},
+    "substitutes_for_review": {"const": false},
+    "substitutes_for_qa": {"const": false},
+    "delivery_authorized": {"const": false},
+    "publication": {"type": "null"},
+    "digest": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+  },
+  "required": [
+    "schema",
+    "artifact_id",
+    "subject",
+    "actual_diff_sha256",
+    "candidate_commit",
+    "findings",
+    "clean",
+    "summary",
+    "self_review_only",
+    "substitutes_for_review",
+    "substitutes_for_qa",
+    "delivery_authorized",
+    "publication",
+    "digest"
+  ],
+  "additionalProperties": false
+}

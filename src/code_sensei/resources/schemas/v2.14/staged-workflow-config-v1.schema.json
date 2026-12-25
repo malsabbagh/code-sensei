@@ -1,0 +1,74 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:code-sensei:schema:v2.14:staged-workflow-config-v1",
+  "$comment": "Staged standalone implementation workflow routing and skill config.",
+  "type": "object",
+  "properties": {
+    "schema": {"const": "sensei.code.staged-workflow-config/1"},
+    "default_route": {"$ref": "#/$defs/route"},
+    "stage_overrides": {
+      "type": "object",
+      "properties": {
+        "ImplementationPlanner": {"$ref": "#/$defs/route"},
+        "Coder": {"$ref": "#/$defs/route"},
+        "SelfReviewer": {"$ref": "#/$defs/route"}
+      },
+      "additionalProperties": false
+    },
+    "qualified_skills": {
+      "type": "object",
+      "properties": {
+        "ImplementationPlanner": {"$ref": "#/$defs/skill_list"},
+        "Coder": {"$ref": "#/$defs/skill_list"},
+        "SelfReviewer": {"$ref": "#/$defs/skill_list"}
+      },
+      "additionalProperties": false
+    },
+    "method_version": {"type": "string", "minLength": 1},
+    "prompt_versions": {
+      "type": "object",
+      "properties": {
+        "ImplementationPlanner": {"type": "string", "minLength": 1},
+        "Coder": {"type": "string", "minLength": 1},
+        "SelfReviewer": {"type": "string", "minLength": 1}
+      },
+      "additionalProperties": false
+    }
+  },
+  "required": ["schema", "default_route"],
+  "additionalProperties": false,
+  "$defs": {
+    "route": {
+      "type": "object",
+      "properties": {
+        "provider": {"type": "string", "minLength": 1},
+        "model": {"type": "string", "minLength": 1},
+        "route_id": {"type": "string", "minLength": 1},
+        "harness": {"type": "string", "minLength": 1},
+        "profile_id": {"type": "string", "minLength": 1},
+        "route_mode": {"enum": ["deterministic_local", "live_provider"]},
+        "qualified": {"type": "boolean"},
+        "health": {"enum": ["healthy", "degraded", "unavailable"]},
+        "capabilities": {
+          "type": "array",
+          "items": {"type": "string", "minLength": 1}
+        }
+      },
+      "required": ["provider", "model"],
+      "additionalProperties": false
+    },
+    "skill_list": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "skill_id": {"type": "string", "minLength": 1},
+          "version": {"type": "string", "minLength": 1},
+          "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+        },
+        "required": ["skill_id", "version", "sha256"],
+        "additionalProperties": false
+      }
+    }
+  }
+}

@@ -75,6 +75,14 @@ Prerequisites:
 6. **Settle only with genuine retained review (`requirement-handoff settle`).**
    - `settle` requires retained `sensei.review/1.0` blobs in `--state-dir` matching the exact frozen candidate and `settlement_target == "journal:<story_id>:review_candidate"`. Never fabricate review blobs.
 
+## Staged workflow non-substitution invariant
+
+When handing off output produced via the staged workflow (`code-sensei staged-workflow`, see `docs/staged-workflow.md`):
+- `WorkerProposal/v1` always has `claims_are_evidence: false` and cannot substitute for committed Git state or developer checks.
+- `RepairFindings/v1` produced by `SelfReviewer` always has `self_review_only: true`, `substitutes_for_review: false`, `substitutes_for_qa: false`, `delivery_authorized: false`, and `publication: null`.
+- A clean `RepairFindings/v1` never substitutes for independent `ReviewSensei` or `QASensei`, and never authorizes delivery or publication.
+- Check `staged-workflow status --run-id RUN --json` before freezing to confirm `ImplementationPlanner`, `Coder`, and `SelfReviewer` receipts are `valid` (not `invalidated` by an upstream revision).
+
 ## Stop conditions
 
 Stop immediately and report a hold if:

@@ -569,6 +569,56 @@ class RunService:
         from .story_routing import route_story
         return route_story(self._store, phase, request=request, run_id=run_id)
 
+    def prepare_code_task(self, *, task_input, operation_key):
+        """Record PreparedTask/v1 metadata offline (no worktree mutation or live dispatch).
+
+        Matches ``story_routing`` and ``requirement_handoff``: trust is bounded by
+        OS access to ``--state-dir`` and grants no execution, review, QA, or
+        publication authority.
+        """
+        from .staged_workflow import prepare_code_task
+        return prepare_code_task(self._store, task_input=task_input, operation_key=operation_key)
+
+    def resolve_stage_route(self, config, stage, *, available_routes=None, required_capabilities=()):
+        """Resolve an exact stage route offline without hidden fallback or dispatch authority."""
+        from .staged_workflow import resolve_stage_route
+        return resolve_stage_route(
+            config,
+            stage,
+            available_routes=available_routes,
+            required_capabilities=required_capabilities,
+        )
+
+    def project_stage_input(self, stage, request, *, sanitizer=None):
+        """Project allowlisted fields into an offline outbound envelope (no live dispatch)."""
+        from .staged_workflow import project_stage_input
+        return project_stage_input(stage, request, sanitizer=sanitizer)
+
+    def record_implementation_plan(self, **kwargs):
+        """Record offline ImplementationPlan/v1 contract metadata (no worktree edit or authority)."""
+        from .staged_workflow import record_implementation_plan
+        return record_implementation_plan(self._store, **kwargs)
+
+    def record_coder_proposal(self, **kwargs):
+        """Record offline WorkerProposal/v1 contract metadata (claims are never evidence)."""
+        from .staged_workflow import record_coder_proposal
+        return record_coder_proposal(self._store, **kwargs)
+
+    def record_self_review_findings(self, **kwargs):
+        """Record offline RepairFindings/v1 metadata (never replaces ReviewSensei or QASensei)."""
+        from .staged_workflow import record_self_review_findings
+        return record_self_review_findings(self._store, **kwargs)
+
+    def invalidate_staged_dependents(self, *, run_id, revised_stage, reason):
+        """Invalidate dependent offline stage receipts after an upstream revision."""
+        from .staged_workflow import invalidate_dependents
+        return invalidate_dependents(self._store, run_id=run_id, revised_stage=revised_stage, reason=reason)
+
+    def staged_workflow_status(self, *, run_id):
+        """Inspect offline staged workflow receipts and invariants without mutating state."""
+        from .staged_workflow import inspect_staged_workflow
+        return inspect_staged_workflow(self._store, run_id=run_id)
+
     def candidate_receipt(self, *, repository, candidate, run_id=None, local_review_digest=None):
         from .candidate_receipt import receipt
         return receipt(self._store, repository=repository, candidate=candidate, run_id=run_id,

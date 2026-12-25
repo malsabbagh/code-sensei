@@ -1,0 +1,53 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:code-sensei:schema:v2.14:implementation-plan-v1",
+  "$comment": "Scoped ordered implementation plan produced by ImplementationPlanner.",
+  "type": "object",
+  "properties": {
+    "schema": {"const": "sensei.code.implementation-plan/1.0"},
+    "artifact_id": {"type": "string", "minLength": 1},
+    "subject": {
+      "type": "object",
+      "properties": {
+        "repo": {"type": "string", "minLength": 1},
+        "base": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+        "head": {"type": "null"}
+      },
+      "required": ["repo", "base", "head"],
+      "additionalProperties": false
+    },
+    "prepared_task_digest": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "base_commit": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+    "summary": {"type": "string", "minLength": 1},
+    "steps": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "properties": {
+          "step_id": {"type": "string", "minLength": 1},
+          "order": {"type": "integer", "minimum": 1},
+          "description": {"type": "string", "minLength": 1},
+          "target_paths": {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1}},
+          "verification_checks": {"type": "array", "items": {"type": "string", "minLength": 1}}
+        },
+        "required": ["step_id", "order", "description", "target_paths", "verification_checks"],
+        "additionalProperties": false
+      }
+    },
+    "scope_summary": {"type": "array", "items": {"type": "string", "minLength": 1}},
+    "risks": {"type": "array", "items": {"type": "string"}},
+    "digest": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+  },
+  "required": [
+    "schema",
+    "artifact_id",
+    "subject",
+    "prepared_task_digest",
+    "base_commit",
+    "summary",
+    "steps",
+    "digest"
+  ],
+  "additionalProperties": false
+}

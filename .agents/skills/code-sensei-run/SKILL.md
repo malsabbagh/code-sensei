@@ -90,6 +90,16 @@ See [references/recovery.md](references/recovery.md) for the exact reconciliatio
 4. Only when `reconcile` confirmed a known terminal process and cancellation is separately authorized, `cancel` exits `0` with `status: "observation_only"`.
 5. Only after known cessation and explicit user authorization may a fresh attempt be started with a new `--key`.
 
+## Staged workflow execution & repair (`ImplementationPlanner` -> `Coder` -> `SelfReviewer`)
+
+When running under the staged workflow (`code-sensei staged-workflow`, see `docs/staged-workflow.md`):
+- Build a fresh, versioned six-key outbound envelope (`sensei.code.<stage>-input/1.0`) for **every** stage call—including repair/retry passes—using `staged-workflow project --stage STAGE --request REQ --json`.
+- Never carry growing chat history across calls or retries: `chat_history`, `messages`, `conversation_history`, `prior_turns`, and undeclared fields are rejected (`stage_projection_invalid`), and `chat_history_included: false` is bound on every payload and receipt.
+- Pass only declared upstream field projections, pinned `qualified_skills`, and (on a bounded `Coder` repair pass) the projected `RepairFindings/v1` and targeted diagnostic.
+- Record stage artifacts durably with `staged-workflow record-plan`, `record-proposal` (`claims_are_evidence: false`), and `record-self-review` (`self_review_only: true`, `substitutes_for_review: false`, `substitutes_for_qa: false`).
+- On an upstream revision (for example revising `ImplementationPlan/v1`), use `staged-workflow invalidate` so only dependent downstream receipts (`Coder`, `SelfReviewer`) are invalidated while unaffected upstream receipts stay valid.
+- Never fall back to another route if a stage override is unavailable (`stage_route_unavailable`).
+
 ## Stop conditions
 
 Stop immediately and report a hold if:

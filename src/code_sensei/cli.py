@@ -186,6 +186,20 @@ def parser():
     p.add_argument("phase", choices=("select", "begin-attempt", "record-outcome", "reconcile", "freeze", "read"))
     p.add_argument("--request")
     p.add_argument("--run-id")
+    p = command("staged-workflow")
+    p.add_argument(
+        "action",
+        choices=("prepare-task", "resolve-route", "project", "record-plan", "record-proposal", "record-self-review", "invalidate", "status"),
+    )
+    p.add_argument("--request")
+    p.add_argument("--config")
+    p.add_argument("--stage")
+    p.add_argument("--available-routes")
+    p.add_argument("--require-capability", dest="required_capabilities", action="append", default=[])
+    p.add_argument("--key")
+    p.add_argument("--run-id")
+    p.add_argument("--revised-stage")
+    p.add_argument("--reason")
     p = command("candidate-receipt")
     p.add_argument("--repository", required=True)
     p.add_argument("--candidate", required=True)
@@ -321,6 +335,26 @@ def main(argv=None):
         if args.command == "execution-modes":
             from .execution_modes import capability_matrix
             result = capability_matrix()
+            print(canonical_bytes(envelope(args.command, data=result)).decode() if json_output else json.dumps(result, indent=2))
+            return 0
+        if args.command == "staged-workflow" and args.action in {"resolve-route", "project"}:
+            from .staged_workflow import project_stage_input as _project_stage_input, resolve_stage_route as _resolve_stage_route
+            if args.action == "resolve-route":
+                if not args.config or not args.stage:
+                    raise CodeSenseiError("invalid_cli", "staged-workflow resolve-route requires --config and --stage.", exit_code=2)
+                avail = load_json(args.available_routes) if args.available_routes else None
+                if isinstance(avail, dict) and "routes" in avail:
+                    avail = avail["routes"]
+                result = _resolve_stage_route(
+                    load_json(args.config),
+                    args.stage,
+                    available_routes=avail,
+                    required_capabilities=tuple(args.required_capabilities),
+                )
+            else:
+                if not args.stage or not args.request:
+                    raise CodeSenseiError("invalid_cli", "staged-workflow project requires --stage and --request.", exit_code=2)
+                result = _project_stage_input(args.stage, load_json(args.request))
             print(canonical_bytes(envelope(args.command, data=result)).decode() if json_output else json.dumps(result, indent=2))
             return 0
         if args.command == "build-receipt" and args.action == "verify":
@@ -530,6 +564,90 @@ def main(argv=None):
                     request=load_json(args.request) if args.request else None,
                     run_id=args.run_id,
                 )
+            elif cmd == "staged-workflow":
+                if args.action == "prepare-task":
+                    if not args.request or not args.key:
+                        raise CodeSenseiError("invalid_cli", "staged-workflow prepare-task requires --request and --key.", exit_code=2)
+                    result = service.prepare_code_task(task_input=load_json(args.request), operation_key=args.key)
+                elif args.action in {"record-plan", "record-proposal", "record-self-review"}:
+                    if not args.request:
+                        raise CodeSenseiError("invalid_cli", f"staged-workflow {args.action} requires --request.", exit_code=2)
+                    req = load_json(args.request)
+                    if type(req) is not dict:
+                        raise CodeSenseiError("stage_artifact_invalid", f"{args.action} request must be a JSON object.", exit_code=2)
+                    schemas = {
+                        "record-plan": (
+                            frozenset({"run_id", "prepared_task", "plan", "attempt_id", "requested_route"}),
+                            frozenset({"operation_key", "observed_route", "method_version", "prompt_version", "qualified_skills", "sanitizer", "calls", "usage_cost", "limitations"}),
+                        ),
+                        "record-proposal": (
+                            frozenset({"run_id", "prepared_task", "implementation_plan", "proposal", "attempt_id", "requested_route"}),
+                            frozenset({"operation_key", "observed_route", "method_version", "prompt_version", "qualified_skills", "predecessor_digests", "sanitizer", "calls", "usage_cost", "limitations"}),
+                        ),
+                        "record-self-review": (
+                            frozenset({"run_id", "prepared_task", "findings", "attempt_id", "requested_route"}),
+                            frozenset({"operation_key", "observed_route", "method_version", "prompt_version", "qualified_skills", "predecessor_digests", "sanitizer", "calls", "usage_cost", "limitations"}),
+                        ),
+                    }
+                    required_keys, optional_keys = schemas[args.action]
+                    missing = sorted(required_keys - set(req))
+                    unexpected = sorted(set(req) - (required_keys | optional_keys))
+                    if missing or unexpected:
+                        raise CodeSenseiError(
+                            "stage_artifact_invalid",
+                            f"Invalid {args.action} request keys (missing={missing}, unexpected={unexpected}).",
+                            exit_code=2,
+                        )
+                    has_req_key = "operation_key" in req
+                    if args.key is not None and has_req_key and args.key != req["operation_key"]:
+                        raise CodeSenseiError(
+                            "operation_key_conflict",
+                            f"--key ({args.key!r}) conflicts with request operation_key ({req['operation_key']!r}).",
+                            exit_code=3,
+                        )
+                    op_key = req["operation_key"] if has_req_key else args.key
+                    if not op_key:
+                        raise CodeSenseiError("stage_artifact_invalid", f"{args.action} requires operation_key in request or --key.", exit_code=2)
+                    common = {
+                        "run_id": req["run_id"],
+                        "operation_key": op_key,
+                        "prepared_task": req["prepared_task"],
+                        "attempt_id": req["attempt_id"],
+                        "requested_route": req["requested_route"],
+                        "observed_route": req.get("observed_route", "unknown"),
+                        "method_version": req.get("method_version", "1.0"),
+                        "prompt_version": req.get("prompt_version", "1.0"),
+                        "qualified_skills": req.get("qualified_skills", ()),
+                        "sanitizer": req.get("sanitizer"),
+                        "calls": req.get("calls", 1),
+                        "usage_cost": req.get("usage_cost", "unknown"),
+                        "limitations": req.get("limitations", ()),
+                    }
+                    if args.action == "record-plan":
+                        result = service.record_implementation_plan(plan=req["plan"], **common)
+                    elif args.action == "record-proposal":
+                        result = service.record_coder_proposal(
+                            implementation_plan=req["implementation_plan"],
+                            proposal=req["proposal"],
+                            predecessor_digests=req.get("predecessor_digests"),
+                            **common,
+                        )
+                    else:
+                        result = service.record_self_review_findings(
+                            findings=req["findings"],
+                            predecessor_digests=req.get("predecessor_digests"),
+                            **common,
+                        )
+                elif args.action == "invalidate":
+                    if not args.run_id or not args.revised_stage or not args.reason:
+                        raise CodeSenseiError("invalid_cli", "staged-workflow invalidate requires --run-id, --revised-stage, and --reason.", exit_code=2)
+                    result = service.invalidate_staged_dependents(run_id=args.run_id, revised_stage=args.revised_stage, reason=args.reason)
+                elif args.action == "status":
+                    if not args.run_id:
+                        raise CodeSenseiError("invalid_cli", "staged-workflow status requires --run-id.", exit_code=2)
+                    result = service.staged_workflow_status(run_id=args.run_id)
+                else:
+                    raise CodeSenseiError("invalid_cli", f"Unsupported staged-workflow action: {args.action!r}.", exit_code=2)
             elif cmd == "candidate-receipt":
                 result = service.candidate_receipt(repository=args.repository, candidate=load_json(args.candidate),
                                                    run_id=args.run_id, local_review_digest=args.local_review_digest)

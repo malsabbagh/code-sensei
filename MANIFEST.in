@@ -41,6 +41,7 @@ include docs/adr/0028-autofix-operation.md
 include docs/adr/0029-autofix-verification.md
 include docs/adr/0030-autofix-host.md
 include docs/adr/0031-autofix-publish.md
+include docs/adr/0034-staged-implementation-workflow.md
 include docs/antigravity-protocol.md
 include docs/architecture.md
 include docs/artifact-handoff.md
@@ -78,6 +79,7 @@ include docs/provenance.json
 include docs/qualification.md
 include docs/requirement-handoff.md
 include docs/skills.md
+include docs/staged-workflow.md
 include docs/story-routing.md
 include packages/npm/cli/LICENSE
 include packages/npm/cli/README.md
@@ -266,6 +268,11 @@ include src/code_sensei/resources/schemas/v2.13/sensei-review-1.0.schema.json
 include src/code_sensei/resources/schemas/v2.13/sensei-review-request-1.0.schema.json
 include src/code_sensei/resources/schemas/v2.13/sensei-task-1.0.schema.json
 include src/code_sensei/resources/schemas/v2.13/story-routing.schema.json
+include src/code_sensei/resources/schemas/v2.14/implementation-plan-v1.schema.json
+include src/code_sensei/resources/schemas/v2.14/prepared-task-v1.schema.json
+include src/code_sensei/resources/schemas/v2.14/repair-findings-v1.schema.json
+include src/code_sensei/resources/schemas/v2.14/staged-workflow-config-v1.schema.json
+include src/code_sensei/resources/schemas/v2.14/worker-proposal-v1.schema.json
 include src/code_sensei/resources/schemas/v2.2/capabilities-view.schema.json
 include src/code_sensei/resources/schemas/v2.2/check-binding.schema.json
 include src/code_sensei/resources/schemas/v2.2/evidence.schema.json
@@ -337,6 +344,7 @@ include src/code_sensei/runtime_profiles.py
 include src/code_sensei/runtime_qualification.py
 include src/code_sensei/sensei_ports.py
 include src/code_sensei/session_sharing.py
+include src/code_sensei/staged_workflow.py
 include src/code_sensei/steps.py
 include src/code_sensei/store.py
 include src/code_sensei/story_routing.py
@@ -534,6 +542,7 @@ include tests/test_scope.py
 include tests/test_sensei_ports.py
 include tests/test_session_sharing.py
 include tests/test_skills.py
+include tests/test_staged_workflow.py
 include tests/test_steps.py
 include tests/test_store.py
 include tests/test_store_migration.py

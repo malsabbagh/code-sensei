@@ -1,0 +1,1890 @@
+"""Configurable staged standalone implementation workflow contracts and durable orchestration.
+
+Refines standalone implementation into separately configurable stages:
+``CodeTaskInput/v1`` -> ``PreparedTask/v1`` -> ``ImplementationPlanner`` ->
+``Coder`` -> ``SelfReviewer``.
+
+Target contract/orchestration layer only:
+- Does NOT claim live multi-agent vendor qualification.
+- Does NOT enable hidden fallback when a resolved stage route is unavailable or unqualified.
+- Does NOT accumulate growing chat history across calls or repair/retry attempts.
+- ``WorkerProposal/v1`` claims are never evidence (``claims_are_evidence: False``).
+- ``RepairFindings/v1`` is internal repair guidance only and never substitutes for
+  independent ``ReviewSensei`` or ``QASensei`` verification.
+- Persists durably in ``Store`` via ``put_blob`` + ``settings`` without altering
+  SQLite ``user_version=13``.
+"""
+from __future__ import annotations
+
+import copy
+import functools
+import hashlib
+import json
+import re
+import uuid
+from datetime import datetime, timezone
+from importlib import resources
+from pathlib import PurePosixPath
+from typing import Any, Callable
+
+from jsonschema import Draft202012Validator
+
+from .errors import CodeSenseiError
+from .validation import canonical_bytes, digest, loads, screen_sensitive
+
+STAGE_CONFIG_SCHEMA = "sensei.code.staged-workflow-config/1"
+STATUS_SCHEMA = "sensei.code.staged-workflow-status/1"
+CODE_TASK_INPUT_SCHEMAS = frozenset({"sensei.code.code-task-input/1", "CodeTaskInput/v1"})
+PREPARED_TASK_SCHEMA = "sensei.code.prepared-task/1.0"
+PLANNER_INPUT_SCHEMA = "sensei.code.implementation-planner-input/1.0"
+IMPLEMENTATION_PLAN_SCHEMA = "sensei.code.implementation-plan/1.0"
+CODER_INPUT_SCHEMA = "sensei.code.coder-input/1.0"
+WORKER_PROPOSAL_SCHEMA = "sensei.code.worker-proposal/1.0"
+SELF_REVIEWER_INPUT_SCHEMA = "sensei.code.self-reviewer-input/1.0"
+REPAIR_FINDINGS_SCHEMA = "sensei.code.repair-findings/1.0"
+
+STAGES = ("ImplementationPlanner", "Coder", "SelfReviewer")
+ALL_STAGE_NAMES = ("PreparedTask", *STAGES)
+
+_STAGE_INPUT_SCHEMAS = {
+    "ImplementationPlanner": PLANNER_INPUT_SCHEMA,
+    "Coder": CODER_INPUT_SCHEMA,
+    "SelfReviewer": SELF_REVIEWER_INPUT_SCHEMA,
+}
+_STAGE_OUTPUT_SCHEMAS = {
+    "PreparedTask": PREPARED_TASK_SCHEMA,
+    "ImplementationPlanner": IMPLEMENTATION_PLAN_SCHEMA,
+    "Coder": WORKER_PROPOSAL_SCHEMA,
+    "SelfReviewer": REPAIR_FINDINGS_SCHEMA,
+}
+_DEPENDENTS: dict[str, tuple[str, ...]] = {
+    "PreparedTask": ("ImplementationPlanner", "Coder", "SelfReviewer"),
+    "ImplementationPlanner": ("Coder", "SelfReviewer"),
+    "Coder": ("SelfReviewer",),
+    "SelfReviewer": (),
+}
+_REQUIRED_UPSTREAMS: dict[str, tuple[str, ...]] = {
+    "PreparedTask": (),
+    "ImplementationPlanner": ("PreparedTask",),
+    "Coder": ("PreparedTask", "ImplementationPlanner"),
+    "SelfReviewer": ("PreparedTask",),
+}
+_OPTIONAL_UPSTREAMS: dict[str, tuple[str, ...]] = {
+    "PreparedTask": (),
+    "ImplementationPlanner": (),
+    "Coder": ("SelfReviewer",),
+    "SelfReviewer": ("ImplementationPlanner", "Coder"),
+}
+
+_HEX40 = re.compile(r"^[0-9a-f]{40}$")
+_HEX64 = re.compile(r"^[0-9a-f]{64}$")
+_HEALTH_VALUES = frozenset({"healthy", "degraded", "unavailable"})
+_ROUTE_MODES = frozenset({"deterministic_local", "live_provider"})
+_FORBIDDEN_HISTORY_KEYS = frozenset({
+    "chat_history",
+    "messages",
+    "conversation_history",
+    "prior_turns",
+})
+_SETTING_STATE_PREFIX = "staged-workflow-v1:"
+_SETTING_OP_PREFIX = "staged-workflow-op:"
+
+_NON_SUBSTITUTION_LIMITATION = (
+    "SelfReviewer findings are internal repair guidance only and do not substitute "
+    "for independent ReviewSensei or QASensei."
+)
+_NO_LIVE_QUAL_LIMITATION = (
+    "Staged workflow records contract/orchestration evidence only and does not claim "
+    "live multi-agent vendor qualification."
+)
+
+_TASK_INPUT_REQUIRED = frozenset({
+    "run_id",
+    "repository",
+    "base_commit",
+    "story_id",
+    "goal",
+    "acceptance_criteria",
+    "permitted_write_scope",
+})
+_TASK_INPUT_OPTIONAL = frozenset({
+    "schema",
+    "story_revision",
+    "non_goals",
+    "read_scope",
+    "permitted_effects",
+    "data_restrictions",
+    "developer_checks",
+    "constraints",
+    "method_version",
+    "requested_route",
+    "observed_route",
+    "qualified_skills",
+    "sanitizer",
+    "limitations",
+})
+
+_SNIPPET_REQUIRED = frozenset({"path", "content"})
+_SNIPPET_OPTIONAL = frozenset({"sha256"})
+_SKILL_KEYS = frozenset({"skill_id", "version", "sha256"})
+_DIAGNOSTIC_KEYS = frozenset({"diagnostic_id", "check_id", "summary", "path", "line", "excerpt"})
+_CLAIMED_OUTCOME_KEYS = frozenset({"criterion_id", "claim", "evidence_ref"})
+_CLAIMED_EFFECT_KEYS = frozenset({"effect", "target", "status"})
+
+_PLAN_PREP_FIELDS = (
+    "goal",
+    "non_goals",
+    "acceptance_criteria",
+    "permitted_write_scope",
+    "read_scope",
+    "constraints",
+    "developer_checks",
+)
+_CODER_PREP_FIELDS = (
+    "goal",
+    "acceptance_criteria",
+    "permitted_write_scope",
+)
+_SELF_REVIEW_PREP_FIELDS = (
+    "goal",
+    "non_goals",
+    "acceptance_criteria",
+    "permitted_write_scope",
+    "permitted_effects",
+    "data_restrictions",
+    "developer_checks",
+    "constraints",
+)
+_STEP_ALLOWED_KEYS = ("step_id", "order", "description", "target_paths", "verification_checks")
+_FINDING_ALLOWED_KEYS = ("finding_id", "severity", "path", "line", "message", "step_id", "blocking")
+
+_ENVELOPE_REQUIRED_KEYS = frozenset({
+    "schema",
+    "stage",
+    "subject",
+    "request_digest",
+    "upstream",
+    "payload",
+})
+
+_PROJECT_ALLOWED_KWARGS = {
+    "ImplementationPlanner": frozenset({
+        "prepared_task",
+        "source_snippets",
+        "qualified_skills",
+        "prompt_version",
+    }),
+    "Coder": frozenset({
+        "prepared_task",
+        "implementation_plan",
+        "selected_step_ids",
+        "read_context",
+        "writable_outputs",
+        "qualified_skills",
+        "attempt_id",
+        "repair_findings",
+        "targeted_diagnostic",
+        "method_refs",
+        "prompt_version",
+    }),
+    "SelfReviewer": frozenset({
+        "prepared_task",
+        "actual_diff",
+        "candidate_commit",
+        "claimed_outcomes",
+        "claimed_effects",
+        "qualified_skills",
+        "prompt_version",
+    }),
+}
+
+_PAYLOAD_ALLOWED_KEYS = {
+    "ImplementationPlanner": frozenset({
+        "prompt_version",
+        "qualified_skills",
+        "chat_history_included",
+        *_PLAN_PREP_FIELDS,
+        "source_snippets",
+    }),
+    "Coder": frozenset({
+        "prompt_version",
+        "qualified_skills",
+        "chat_history_included",
+        "attempt_id",
+        *_CODER_PREP_FIELDS,
+        "selected_steps",
+        "read_context",
+        "writable_outputs",
+        "method_refs",
+        "repair_findings",
+        "targeted_diagnostic",
+    }),
+    "SelfReviewer": frozenset({
+        "prompt_version",
+        "qualified_skills",
+        "chat_history_included",
+        "goal",
+        "non_goals",
+        "acceptance_criteria",
+        "permitted_write_scope",
+        "permitted_effects",
+        "data_restrictions",
+        "developer_checks",
+        "constraints",
+        "actual_diff",
+        "actual_diff_sha256",
+        "candidate_commit",
+        "claimed_outcomes",
+        "claimed_effects",
+    }),
+}
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def _refuse(code: str, message: str, exit_code: int = 3) -> None:
+    raise CodeSenseiError(code, message, exit_code=exit_code)
+
+
+def _sha256_text(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _reject_floats_and_non_json(value: Any) -> None:
+    canonical_bytes(value)
+
+
+def _reject_forbidden_history(value: Any, *, label: str) -> None:
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if type(key) is str and key in _FORBIDDEN_HISTORY_KEYS:
+                _refuse(
+                    "stage_projection_invalid",
+                    f"Forbidden chat-history field {key!r} is rejected in {label}.",
+                    exit_code=2,
+                )
+            _reject_forbidden_history(item, label=label)
+    elif isinstance(value, list):
+        for item in value:
+            _reject_forbidden_history(item, label=label)
+
+
+def _nonempty_str(value: Any, field: str, *, code: str = "stage_projection_invalid") -> str:
+    if type(value) is not str or not value.strip():
+        _refuse(code, f"{field} must be a non-empty string.", exit_code=2)
+    return value
+
+
+def _hex(value: Any, pattern: re.Pattern[str], field: str, *, code: str = "stage_projection_invalid") -> str:
+    if type(value) is not str or not pattern.fullmatch(value):
+        _refuse(code, f"{field} has an invalid digest format.", exit_code=2)
+    return value
+
+
+def _uuid_str(value: Any, field: str, *, code: str = "stage_projection_invalid") -> str:
+    text = _nonempty_str(value, field, code=code)
+    try:
+        parsed = str(uuid.UUID(text))
+    except ValueError:
+        _refuse(code, f"{field} must be a canonical UUID string.", exit_code=2)
+    if parsed != text:
+        _refuse(code, f"{field} must be a canonical UUID string.", exit_code=2)
+    return text
+
+
+def _str_list(value: Any, field: str, *, allow_empty: bool = False, code: str = "stage_projection_invalid") -> list[str]:
+    if type(value) is not list or (not allow_empty and not value):
+        _refuse(code, f"{field} must be a list of strings.", exit_code=2)
+    out: list[str] = []
+    for item in value:
+        if type(item) is not str or (not item.strip() and not allow_empty):
+            _refuse(code, f"{field} must contain non-empty strings.", exit_code=2)
+        out.append(item)
+    return out
+
+
+def _nonempty_str_list(value: Any, field: str, *, allow_empty: bool = False, code: str = "stage_projection_invalid") -> list[str]:
+    if type(value) is not list or (not allow_empty and not value):
+        _refuse(code, f"{field} must be a list of non-empty strings.", exit_code=2)
+    for item in value:
+        if type(item) is not str or not item.strip():
+            _refuse(code, f"{field} must contain only non-empty strings.", exit_code=2)
+    return list(value)
+
+
+def _norm_rel(path: Any, field: str, *, reject_root: bool = False, code: str = "stage_projection_invalid") -> str:
+    raw = _nonempty_str(path, field, code=code)
+    if raw.startswith(("/", "-")) or any(ch in raw for ch in ("\\", "\x00", "\n", "\r")):
+        _refuse(code, f"Unsafe relative path in {field}: {raw!r}.", exit_code=2)
+    posix = PurePosixPath(raw)
+    if posix.is_absolute() or ".." in posix.parts:
+        _refuse(code, f"Path escapes repository root in {field}: {raw!r}.", exit_code=2)
+    normalized = posix.as_posix().rstrip("/")
+    if not normalized or (reject_root and normalized == "."):
+        _refuse(code, f"Empty or overbroad path is not allowed in {field}: {raw!r}.", exit_code=2)
+    return normalized
+
+
+def _path_allowed(rel_path: str, allowed_prefixes: list[str]) -> bool:
+    return any(p and p != "." and (rel_path == p or rel_path.startswith(p + "/")) for p in allowed_prefixes)
+
+
+def _check_keys(obj: Any, required: frozenset[str], optional: frozenset[str], label: str, *, code: str = "stage_projection_invalid") -> dict[str, Any]:
+    if type(obj) is not dict:
+        _refuse(code, f"{label} must be a JSON object.", exit_code=2)
+    _reject_forbidden_history(obj, label=label)
+    missing = required - set(obj)
+    extra = set(obj) - (required | optional)
+    if missing or extra:
+        _refuse(code, f"Invalid {label} keys (missing={sorted(missing)}, unexpected={sorted(extra)}).", exit_code=2)
+    return obj
+
+
+@functools.lru_cache(maxsize=None)
+def _load_schema(filename: str) -> dict[str, Any]:
+    raw = resources.files("code_sensei.resources").joinpath("schemas", "v2.14", filename).read_text(encoding="utf-8")
+    doc = json.loads(raw)
+    Draft202012Validator.check_schema(doc)
+    return doc
+
+
+def _validate_schema(filename: str, document: dict[str, Any], *, code: str = "stage_artifact_invalid") -> dict[str, Any]:
+    _reject_floats_and_non_json(document)
+    validator = Draft202012Validator(_load_schema(filename))
+    error = next(validator.iter_errors(document), None)
+    if error is not None:
+        location = ".".join(str(p) for p in error.absolute_schema_path)
+        _refuse(code, f"Document failed schema {filename} at {location}.", exit_code=2)
+    return document
+
+
+def _normalize_skills(skills: Any, field: str = "qualified_skills", *, code: str = "stage_projection_invalid") -> list[dict[str, str]]:
+    if type(skills) not in (list, tuple):
+        _refuse(code, f"{field} must be a list or tuple of skill descriptors.", exit_code=2)
+    seen: set[str] = set()
+    normalized: list[dict[str, str]] = []
+    for idx, item in enumerate(skills):
+        obj = _check_keys(item, _SKILL_KEYS, frozenset(), f"{field}[{idx}]", code=code)
+        skill_id = _nonempty_str(obj["skill_id"], f"{field}[{idx}].skill_id", code=code)
+        if skill_id in seen:
+            _refuse(code, f"Duplicate skill_id {skill_id!r} in {field}.", exit_code=2)
+        seen.add(skill_id)
+        normalized.append({
+            "skill_id": skill_id,
+            "version": _nonempty_str(obj["version"], f"{field}[{idx}].version", code=code),
+            "sha256": _hex(obj["sha256"], _HEX64, f"{field}[{idx}].sha256", code=code),
+        })
+    return sorted(normalized, key=lambda entry: entry["skill_id"])
+
+
+def _normalize_route(raw: Any, label: str) -> dict[str, Any]:
+    if type(raw) is not dict:
+        _refuse("stage_route_invalid", f"{label} must be a JSON object.", exit_code=2)
+    _reject_forbidden_history(raw, label=label)
+    allowed = frozenset({"provider", "model", "route_id", "harness", "profile_id", "route_mode", "qualified", "health", "capabilities"})
+    extra = set(raw) - allowed
+    if extra or "provider" not in raw or "model" not in raw:
+        _refuse("stage_route_invalid", f"Invalid {label} keys (unexpected={sorted(extra)}).", exit_code=2)
+    route_mode = raw.get("route_mode", "deterministic_local")
+    if route_mode not in _ROUTE_MODES:
+        _refuse("stage_route_invalid", f"{label}.route_mode is unsupported.", exit_code=2)
+    qualified = raw.get("qualified", True)
+    if type(qualified) is not bool:
+        _refuse("stage_route_invalid", f"{label}.qualified must be a boolean.", exit_code=2)
+    health = raw.get("health", "healthy")
+    if health not in _HEALTH_VALUES:
+        _refuse("stage_route_invalid", f"{label}.health is unsupported.", exit_code=2)
+    caps = _nonempty_str_list(raw.get("capabilities", []), f"{label}.capabilities", allow_empty=True, code="stage_route_invalid")
+    provider = _nonempty_str(raw["provider"], f"{label}.provider", code="stage_route_invalid")
+    model = _nonempty_str(raw["model"], f"{label}.model", code="stage_route_invalid")
+    out: dict[str, Any] = {
+        "provider": provider,
+        "model": model,
+        "route_id": _nonempty_str(raw["route_id"], f"{label}.route_id", code="stage_route_invalid") if "route_id" in raw else f"{provider}/{model}",
+        "route_mode": route_mode,
+        "qualified": qualified,
+        "health": health,
+        "capabilities": sorted(set(caps)),
+    }
+    if "harness" in raw:
+        out["harness"] = _nonempty_str(raw["harness"], f"{label}.harness", code="stage_route_invalid")
+    if "profile_id" in raw:
+        out["profile_id"] = _nonempty_str(raw["profile_id"], f"{label}.profile_id", code="stage_route_invalid")
+    return out
+
+
+def validate_stage_config(config: dict[str, Any]) -> dict[str, Any]:
+    """Validate and normalize a staged workflow routing and skill configuration."""
+    if type(config) is not dict:
+        _refuse("stage_route_invalid", "Stage config must be a JSON object.", exit_code=2)
+    _reject_floats_and_non_json(config)
+    _reject_forbidden_history(config, label="stage_config")
+    screen_sensitive(config)
+    _validate_schema("staged-workflow-config-v1.schema.json", config, code="stage_route_invalid")
+
+    default_route = _normalize_route(config["default_route"], "default_route")
+    overrides: dict[str, dict[str, Any]] = {}
+    for stage, route in config.get("stage_overrides", {}).items():
+        if stage not in STAGES:
+            _refuse("stage_route_invalid", f"Unknown stage override {stage!r}.", exit_code=2)
+        overrides[stage] = _normalize_route(route, f"stage_overrides.{stage}")
+    skills: dict[str, list[dict[str, str]]] = {}
+    for stage, skill_list in config.get("qualified_skills", {}).items():
+        if stage not in STAGES:
+            _refuse("stage_route_invalid", f"Unknown qualified_skills stage {stage!r}.", exit_code=2)
+        skills[stage] = _normalize_skills(skill_list, f"qualified_skills.{stage}", code="stage_route_invalid")
+    prompt_versions = {}
+    for stage, ver in config.get("prompt_versions", {}).items():
+        if stage not in STAGES:
+            _refuse("stage_route_invalid", f"Unknown prompt_versions stage {stage!r}.", exit_code=2)
+        prompt_versions[stage] = _nonempty_str(ver, f"prompt_versions.{stage}", code="stage_route_invalid")
+
+    normalized: dict[str, Any] = {
+        "schema": STAGE_CONFIG_SCHEMA,
+        "default_route": default_route,
+        "stage_overrides": overrides,
+        "qualified_skills": skills,
+        "method_version": _nonempty_str(config.get("method_version", "1.0"), "method_version", code="stage_route_invalid"),
+        "prompt_versions": prompt_versions,
+    }
+    return normalized
+
+
+def _match_available_route(route: dict[str, Any], available_routes: Any) -> tuple[bool, dict[str, Any] | None]:
+    target_key = f"{route['provider']}/{route['model']}"
+    for candidate in available_routes:
+        if type(candidate) is str:
+            if candidate == target_key or candidate == route.get("route_id"):
+                return True, None
+        elif type(candidate) is dict:
+            if candidate.get("provider") != route["provider"] or candidate.get("model") != route["model"]:
+                continue
+            if "route_id" in candidate and "route_id" in route and candidate["route_id"] != route["route_id"]:
+                # Allow matching explicit route_id when configured directly.
+                if route["route_id"] != target_key:
+                    continue
+            if "harness" in route and "harness" in candidate and candidate["harness"] != route["harness"]:
+                continue
+            return True, candidate
+    return False, None
+
+
+def resolve_stage_route(
+    config: dict[str, Any],
+    stage: str,
+    *,
+    available_routes: Any = None,
+    required_capabilities: tuple[str, ...] | list[str] = (),
+) -> dict[str, Any]:
+    """Resolve the exact route for a stage with zero hidden fallback.
+
+    An explicit ``stage_overrides[stage]`` that is unavailable, unqualified, or
+    missing required capabilities fails closed with ``stage_route_unavailable``;
+    it never falls back to ``default_route``.
+    """
+    normalized = validate_stage_config(config)
+    if stage not in STAGES:
+        _refuse("stage_route_invalid", f"Unsupported stage {stage!r}; expected one of {list(STAGES)}.", exit_code=2)
+    req_caps = set(_nonempty_str_list(list(required_capabilities), "required_capabilities", allow_empty=True, code="stage_route_invalid"))
+
+    if stage in normalized["stage_overrides"]:
+        route = copy.deepcopy(normalized["stage_overrides"][stage])
+        source = "stage_override"
+    else:
+        route = copy.deepcopy(normalized["default_route"])
+        source = "default_route"
+
+    if not route["qualified"]:
+        _refuse("stage_route_unavailable", f"Resolved {source} for stage {stage!r} is not qualified (no hidden fallback).")
+    if route["health"] == "unavailable":
+        _refuse("stage_route_unavailable", f"Resolved {source} for stage {stage!r} is unavailable (no hidden fallback).")
+
+    effective_caps = set(route["capabilities"])
+    if available_routes is not None:
+        matched, entry = _match_available_route(route, available_routes)
+        if not matched:
+            _refuse("stage_route_unavailable", f"Resolved {source} ({route['provider']}/{route['model']}) for stage {stage!r} is not available (no hidden fallback).")
+        if entry is not None:
+            if entry.get("qualified") is False:
+                _refuse("stage_route_unavailable", f"Available route entry for stage {stage!r} is unqualified (no hidden fallback).")
+            if entry.get("health") == "unavailable":
+                _refuse("stage_route_unavailable", f"Available route entry for stage {stage!r} is unavailable (no hidden fallback).")
+            if "capabilities" in entry:
+                avail_caps = set(_nonempty_str_list(entry["capabilities"], "available_route.capabilities", allow_empty=True, code="stage_route_invalid"))
+                effective_caps = (effective_caps & avail_caps) if effective_caps else avail_caps
+
+    missing_caps = sorted(req_caps - effective_caps)
+    if missing_caps:
+        _refuse(
+            "stage_route_unavailable",
+            f"Resolved {source} for stage {stage!r} lacks required capabilities {missing_caps} (no hidden fallback).",
+        )
+
+    requested_route: dict[str, Any] = {
+        "provider": route["provider"],
+        "model": route["model"],
+        "route_id": route["route_id"],
+        "source": source,
+    }
+    if "harness" in route:
+        requested_route["harness"] = route["harness"]
+    if "profile_id" in route:
+        requested_route["profile_id"] = route["profile_id"]
+
+    return {
+        "stage": stage,
+        "provider": route["provider"],
+        "model": route["model"],
+        "route_id": route["route_id"],
+        "route_mode": route["route_mode"],
+        "qualified": True,
+        "health": route["health"],
+        "capabilities": sorted(effective_caps),
+        "source": source,
+        "fallback_used": False,
+        "qualified_skills": copy.deepcopy(normalized["qualified_skills"].get(stage, [])),
+        "method_version": normalized["method_version"],
+        "prompt_version": normalized["prompt_versions"].get(stage, "1.0"),
+        "requested_route": requested_route,
+    }
+
+
+def _extract_subject(artifact: dict[str, Any], label: str) -> dict[str, Any]:
+    subject = artifact.get("subject")
+    if type(subject) is not dict or "repo" not in subject or "base" not in subject:
+        _refuse("stage_subject_mismatch", f"{label} is missing a valid subject object.", exit_code=2)
+    repo = _nonempty_str(subject["repo"], f"{label}.subject.repo", code="stage_subject_mismatch")
+    base = _hex(subject["base"], _HEX40, f"{label}.subject.base", code="stage_subject_mismatch")
+    head = subject.get("head")
+    if head is not None:
+        head = _hex(head, _HEX40, f"{label}.subject.head", code="stage_subject_mismatch")
+    return {"repo": repo, "base": base, "head": head}
+
+
+def _verify_upstream_header(artifact: Any, expected_schema: str, label: str) -> tuple[str, str, dict[str, Any]]:
+    if type(artifact) is not dict:
+        _refuse("stage_projection_invalid", f"{label} must be a JSON object.", exit_code=2)
+    if artifact.get("schema") != expected_schema:
+        _refuse("stage_projection_invalid", f"{label} must have schema {expected_schema!r}.", exit_code=2)
+    artifact_id = _nonempty_str(artifact.get("artifact_id"), f"{label}.artifact_id")
+    artifact_digest = _hex(artifact.get("digest"), _HEX64, f"{label}.digest")
+    subject = _extract_subject(artifact, label)
+    return artifact_id, artifact_digest, subject
+
+
+def _normalize_snippets(items: Any, field: str) -> list[dict[str, str]]:
+    if type(items) not in (list, tuple):
+        _refuse("stage_projection_invalid", f"{field} must be a list of snippet objects.", exit_code=2)
+    normalized: list[dict[str, str]] = []
+    for idx, item in enumerate(items):
+        obj = _check_keys(item, _SNIPPET_REQUIRED, _SNIPPET_OPTIONAL, f"{field}[{idx}]")
+        rel = _norm_rel(obj["path"], f"{field}[{idx}].path")
+        content = obj["content"]
+        if type(content) is not str:
+            _refuse("stage_projection_invalid", f"{field}[{idx}].content must be a string.", exit_code=2)
+        computed = _sha256_text(content)
+        if "sha256" in obj:
+            given = _hex(obj["sha256"], _HEX64, f"{field}[{idx}].sha256")
+            if given != computed:
+                _refuse("stage_projection_invalid", f"{field}[{idx}].sha256 does not match snippet content.", exit_code=2)
+        normalized.append({"path": rel, "content": content, "sha256": computed})
+    return normalized
+
+
+def _normalize_diagnostic(value: Any) -> dict[str, Any] | str | None:
+    if value is None:
+        return None
+    if type(value) is str:
+        if not value.strip():
+            _refuse("stage_projection_invalid", "targeted_diagnostic string must be non-empty.", exit_code=2)
+        return value
+    obj = _check_keys(value, frozenset({"summary"}), _DIAGNOSTIC_KEYS - {"summary"}, "targeted_diagnostic")
+    out: dict[str, Any] = {"summary": _nonempty_str(obj["summary"], "targeted_diagnostic.summary")}
+    if "diagnostic_id" in obj:
+        out["diagnostic_id"] = _nonempty_str(obj["diagnostic_id"], "targeted_diagnostic.diagnostic_id")
+    if "check_id" in obj:
+        out["check_id"] = _nonempty_str(obj["check_id"], "targeted_diagnostic.check_id")
+    if "path" in obj:
+        out["path"] = _norm_rel(obj["path"], "targeted_diagnostic.path")
+    if "line" in obj:
+        if obj["line"] is not None and (type(obj["line"]) is not int or obj["line"] < 1):
+            _refuse("stage_projection_invalid", "targeted_diagnostic.line must be a positive integer or null.", exit_code=2)
+        out["line"] = obj["line"]
+    if "excerpt" in obj:
+        if type(obj["excerpt"]) is not str:
+            _refuse("stage_projection_invalid", "targeted_diagnostic.excerpt must be a string.", exit_code=2)
+        out["excerpt"] = obj["excerpt"]
+    return out
+
+
+def _normalize_claims(items: Any, field: str, allowed_keys: frozenset[str], required_key: str) -> list[dict[str, str] | str]:
+    if type(items) not in (list, tuple):
+        _refuse("stage_projection_invalid", f"{field} must be a list or tuple.", exit_code=2)
+    out: list[dict[str, str] | str] = []
+    for idx, item in enumerate(items):
+        if type(item) is str:
+            out.append(item)
+        elif type(item) is dict:
+            obj = _check_keys(item, frozenset({required_key}), allowed_keys - {required_key}, f"{field}[{idx}]")
+            entry: dict[str, str] = {}
+            for key in sorted(obj):
+                if type(obj[key]) is not str or not obj[key].strip():
+                    _refuse("stage_projection_invalid", f"{field}[{idx}].{key} must be a non-empty string.", exit_code=2)
+                entry[key] = obj[key]
+            out.append(entry)
+        else:
+            _refuse("stage_projection_invalid", f"{field}[{idx}] must be a string or object.", exit_code=2)
+    return out
+
+
+def _apply_sanitizer(stage: str, payload: dict[str, Any], sanitizer: Callable[[dict[str, Any]], dict[str, Any]] | None) -> tuple[dict[str, Any], dict[str, Any]]:
+    _reject_floats_and_non_json(payload)
+    _reject_forbidden_history(payload, label=f"{stage}.payload")
+    if sanitizer is None:
+        screen_sensitive(payload)
+        return payload, {"applied": False, "id": "none", "version": "none"}
+    if not callable(sanitizer):
+        _refuse("stage_projection_invalid", "sanitizer must be callable when provided.", exit_code=2)
+    sanitized = sanitizer(copy.deepcopy(payload))
+    if type(sanitized) is not dict:
+        _refuse("stage_projection_invalid", "sanitizer must return a JSON object.", exit_code=2)
+    _reject_floats_and_non_json(sanitized)
+    _reject_forbidden_history(sanitized, label=f"{stage}.sanitized_payload")
+    extra_keys = set(sanitized) - _PAYLOAD_ALLOWED_KEYS[stage]
+    if extra_keys:
+        _refuse(
+            "stage_projection_invalid",
+            f"Sanitizer introduced undeclared field(s) {sorted(extra_keys)} for stage {stage!r}.",
+            exit_code=2,
+        )
+    if sanitized.get("chat_history_included") is not False:
+        _refuse("stage_projection_invalid", "chat_history_included must remain false after sanitization.", exit_code=2)
+    screen_sensitive(sanitized)
+    sanitizer_id = getattr(sanitizer, "sanitizer_id", None) or getattr(sanitizer, "session_id", None) or getattr(sanitizer, "__name__", "custom")
+    sanitizer_version = getattr(sanitizer, "version", "1.0")
+    return sanitized, {
+        "applied": True,
+        "id": str(sanitizer_id) if type(sanitizer_id) is str and sanitizer_id.strip() else "custom",
+        "version": str(sanitizer_version) if type(sanitizer_version) is str and sanitizer_version.strip() else "1.0",
+    }
+
+
+def _build_envelope(
+    *,
+    stage: str,
+    subject: dict[str, Any],
+    upstream: list[dict[str, str]],
+    payload: dict[str, Any],
+    sanitizer: Callable[[dict[str, Any]], dict[str, Any]] | None,
+) -> dict[str, Any]:
+    sanitized_payload, _ = _apply_sanitizer(stage, payload, sanitizer)
+    body = {
+        "schema": _STAGE_INPUT_SCHEMAS[stage],
+        "stage": stage,
+        "subject": subject,
+        "upstream": upstream,
+        "payload": sanitized_payload,
+    }
+    envelope = {**body, "request_digest": digest(body, exclude_digest=False)}
+    if set(envelope) != _ENVELOPE_REQUIRED_KEYS:
+        _refuse("stage_projection_invalid", "Outbound envelope keys do not match the closed contract.", exit_code=2)
+    return envelope
+
+
+def _reject_extra_kwargs(stage: str, unexpected: dict[str, Any]) -> None:
+    if unexpected:
+        _reject_forbidden_history(unexpected, label=f"{stage} kwargs")
+        _refuse(
+            "stage_projection_invalid",
+            f"Unexpected field(s) {sorted(unexpected)} for stage {stage!r}.",
+            exit_code=2,
+        )
+
+
+def _project_prepared_fields(prepared_task: dict[str, Any], fields: tuple[str, ...]) -> dict[str, Any]:
+    """Copy strictly allowlisted fields from PreparedTask/v1, dropping any undeclared keys."""
+    projected: dict[str, Any] = {}
+    for field in fields:
+        if field not in prepared_task:
+            _refuse("stage_projection_invalid", f"prepared_task is missing required field {field!r}.", exit_code=2)
+        value = prepared_task[field]
+        if field in ("permitted_write_scope", "read_scope"):
+            projected[field] = [_norm_rel(p, f"prepared_task.{field}", reject_root=(field == "permitted_write_scope")) for p in value]
+        elif field in ("acceptance_criteria",):
+            projected[field] = _nonempty_str_list(value, f"prepared_task.{field}")
+        elif field in ("permitted_effects", "data_restrictions", "developer_checks", "constraints"):
+            projected[field] = _nonempty_str_list(value, f"prepared_task.{field}", allow_empty=True)
+        elif field == "non_goals":
+            projected[field] = _str_list(value, f"prepared_task.{field}", allow_empty=True)
+        else:
+            projected[field] = _nonempty_str(value, f"prepared_task.{field}")
+    return projected
+
+
+def build_planner_input(
+    *,
+    prepared_task: dict[str, Any],
+    source_snippets: list[dict[str, Any]],
+    qualified_skills: list[dict[str, Any]] | tuple[dict[str, Any], ...],
+    prompt_version: str = "1.0",
+    sanitizer: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+    **unexpected: Any,
+) -> dict[str, Any]:
+    """Build a closed, sentinel-isolated outbound envelope for ImplementationPlanner."""
+    _reject_extra_kwargs("ImplementationPlanner", unexpected)
+    prep_id, prep_digest, subject = _verify_upstream_header(prepared_task, PREPARED_TASK_SCHEMA, "prepared_task")
+    prep_proj = _project_prepared_fields(prepared_task, _PLAN_PREP_FIELDS)
+    snippets = _normalize_snippets(source_snippets, "source_snippets")
+    skills = _normalize_skills(qualified_skills)
+    pver = _nonempty_str(prompt_version, "prompt_version")
+
+    upstream = [{
+        "artifact_id": prep_id,
+        "artifact_digest": prep_digest,
+        "projection_digest": digest(prep_proj, exclude_digest=False),
+    }]
+    payload = {
+        "prompt_version": pver,
+        "qualified_skills": skills,
+        "chat_history_included": False,
+        **prep_proj,
+        "source_snippets": snippets,
+    }
+    return _build_envelope(
+        stage="ImplementationPlanner",
+        subject={"repo": subject["repo"], "base": subject["base"], "head": None},
+        upstream=upstream,
+        payload=payload,
+        sanitizer=sanitizer,
+    )
+
+
+def _project_plan_steps(plan: dict[str, Any], selected_step_ids: list[str]) -> list[dict[str, Any]]:
+    raw_steps = plan.get("steps")
+    if type(raw_steps) is not list or not raw_steps:
+        _refuse("stage_projection_invalid", "implementation_plan.steps must be a non-empty list.", exit_code=2)
+    by_id: dict[str, dict[str, Any]] = {}
+    for idx, step in enumerate(raw_steps):
+        if type(step) is not dict:
+            _refuse("stage_projection_invalid", f"implementation_plan.steps[{idx}] must be an object.", exit_code=2)
+        sid = _nonempty_str(step.get("step_id"), f"implementation_plan.steps[{idx}].step_id")
+        if sid in by_id:
+            _refuse("stage_projection_invalid", f"Duplicate step_id {sid!r} in implementation_plan.", exit_code=2)
+        by_id[sid] = {
+            "step_id": sid,
+            "order": step.get("order"),
+            "description": _nonempty_str(step.get("description"), f"implementation_plan.steps[{idx}].description"),
+            "target_paths": [_norm_rel(p, f"implementation_plan.steps[{idx}].target_paths", reject_root=True) for p in _nonempty_str_list(step.get("target_paths"), f"implementation_plan.steps[{idx}].target_paths")],
+            "verification_checks": _nonempty_str_list(step.get("verification_checks", []), f"implementation_plan.steps[{idx}].verification_checks", allow_empty=True),
+        }
+        if type(by_id[sid]["order"]) is not int or by_id[sid]["order"] < 1:
+            _refuse("stage_projection_invalid", f"implementation_plan.steps[{idx}].order must be an integer >= 1.", exit_code=2)
+
+    missing = [sid for sid in selected_step_ids if sid not in by_id]
+    if missing:
+        _refuse("stage_projection_invalid", f"selected_step_ids not found in implementation_plan: {missing}.", exit_code=2)
+    return [copy.deepcopy(by_id[sid]) for sid in selected_step_ids]
+
+
+def _project_repair_findings(repair_findings: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+    subject = _extract_subject(repair_findings, "repair_findings")
+    diff_sha = _hex(repair_findings.get("actual_diff_sha256"), _HEX64, "repair_findings.actual_diff_sha256")
+    cand = _hex(repair_findings.get("candidate_commit"), _HEX40, "repair_findings.candidate_commit")
+    raw_items = repair_findings.get("findings")
+    if type(raw_items) is not list:
+        _refuse("stage_projection_invalid", "repair_findings.findings must be a list.", exit_code=2)
+    projected_items: list[dict[str, Any]] = []
+    for idx, item in enumerate(raw_items):
+        if type(item) is not dict:
+            _refuse("stage_projection_invalid", f"repair_findings.findings[{idx}] must be an object.", exit_code=2)
+        entry: dict[str, Any] = {
+            "finding_id": _nonempty_str(item.get("finding_id"), f"repair_findings.findings[{idx}].finding_id"),
+            "severity": _nonempty_str(item.get("severity"), f"repair_findings.findings[{idx}].severity"),
+            "path": _norm_rel(item.get("path"), f"repair_findings.findings[{idx}].path"),
+            "message": _nonempty_str(item.get("message"), f"repair_findings.findings[{idx}].message"),
+            "blocking": item.get("blocking"),
+        }
+        if type(entry["blocking"]) is not bool:
+            _refuse("stage_projection_invalid", f"repair_findings.findings[{idx}].blocking must be boolean.", exit_code=2)
+        if "line" in item:
+            if item["line"] is not None and (type(item["line"]) is not int or item["line"] < 1):
+                _refuse("stage_projection_invalid", f"repair_findings.findings[{idx}].line must be a positive integer or null.", exit_code=2)
+            entry["line"] = item["line"]
+        if "step_id" in item:
+            if item["step_id"] is not None:
+                entry["step_id"] = _nonempty_str(item["step_id"], f"repair_findings.findings[{idx}].step_id")
+            else:
+                entry["step_id"] = None
+        projected_items.append(entry)
+    return subject, {
+        "actual_diff_sha256": diff_sha,
+        "candidate_commit": cand,
+        "findings": projected_items,
+    }
+
+
+def build_coder_input(
+    *,
+    prepared_task: dict[str, Any],
+    implementation_plan: dict[str, Any],
+    selected_step_ids: list[str] | tuple[str, ...],
+    read_context: list[dict[str, Any]],
+    writable_outputs: list[str] | tuple[str, ...],
+    qualified_skills: list[dict[str, Any]] | tuple[dict[str, Any], ...],
+    attempt_id: str,
+    repair_findings: dict[str, Any] | None = None,
+    targeted_diagnostic: dict[str, Any] | str | None = None,
+    method_refs: list[str] | tuple[str, ...] = (),
+    prompt_version: str = "1.0",
+    sanitizer: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+    **unexpected: Any,
+) -> dict[str, Any]:
+    """Build a closed, sentinel-isolated outbound envelope for Coder (initial or repair pass)."""
+    _reject_extra_kwargs("Coder", unexpected)
+    prep_id, prep_digest, prep_subject = _verify_upstream_header(prepared_task, PREPARED_TASK_SCHEMA, "prepared_task")
+    plan_id, plan_digest, plan_subject = _verify_upstream_header(implementation_plan, IMPLEMENTATION_PLAN_SCHEMA, "implementation_plan")
+    if (plan_subject["repo"], plan_subject["base"]) != (prep_subject["repo"], prep_subject["base"]):
+        _refuse("stage_subject_mismatch", "implementation_plan subject does not match prepared_task subject.")
+    if implementation_plan.get("prepared_task_digest") != prep_digest:
+        _refuse("stage_subject_mismatch", "implementation_plan.prepared_task_digest does not match prepared_task.digest.")
+
+    prep_proj = _project_prepared_fields(prepared_task, _CODER_PREP_FIELDS)
+    permitted = prep_proj["permitted_write_scope"]
+    step_ids = _nonempty_str_list(list(selected_step_ids), "selected_step_ids")
+    if len(set(step_ids)) != len(step_ids):
+        _refuse("stage_projection_invalid", "selected_step_ids must be unique.", exit_code=2)
+    selected_steps = _project_plan_steps(implementation_plan, step_ids)
+    for step in selected_steps:
+        for tp in step["target_paths"]:
+            if not _path_allowed(tp, permitted):
+                _refuse("stage_scope_violation", f"Selected step target path {tp!r} is outside permitted_write_scope.")
+
+    norm_outputs = [_norm_rel(p, "writable_outputs", reject_root=True) for p in _nonempty_str_list(list(writable_outputs), "writable_outputs")]
+    for wp in norm_outputs:
+        if not _path_allowed(wp, permitted):
+            _refuse("stage_scope_violation", f"writable_outputs path {wp!r} is outside permitted_write_scope.")
+
+    ctx = _normalize_snippets(read_context, "read_context")
+    skills = _normalize_skills(qualified_skills)
+    refs = _nonempty_str_list(list(method_refs), "method_refs", allow_empty=True)
+    att_id = _nonempty_str(attempt_id, "attempt_id")
+    pver = _nonempty_str(prompt_version, "prompt_version")
+    diag = _normalize_diagnostic(targeted_diagnostic)
+
+    upstream = [
+        {
+            "artifact_id": prep_id,
+            "artifact_digest": prep_digest,
+            "projection_digest": digest(prep_proj, exclude_digest=False),
+        },
+        {
+            "artifact_id": plan_id,
+            "artifact_digest": plan_digest,
+            "projection_digest": digest({"selected_steps": selected_steps}, exclude_digest=False),
+        },
+    ]
+
+    rf_proj: dict[str, Any] | None = None
+    if repair_findings is not None:
+        rf_id, rf_digest, _ = _verify_upstream_header(repair_findings, REPAIR_FINDINGS_SCHEMA, "repair_findings")
+        rf_subject, rf_proj = _project_repair_findings(repair_findings)
+        if (rf_subject["repo"], rf_subject["base"]) != (prep_subject["repo"], prep_subject["base"]):
+            _refuse("stage_subject_mismatch", "repair_findings subject does not match prepared_task subject.")
+        upstream.append({
+            "artifact_id": rf_id,
+            "artifact_digest": rf_digest,
+            "projection_digest": digest(rf_proj, exclude_digest=False),
+        })
+
+    payload: dict[str, Any] = {
+        "prompt_version": pver,
+        "qualified_skills": skills,
+        "chat_history_included": False,
+        "attempt_id": att_id,
+        **prep_proj,
+        "selected_steps": selected_steps,
+        "read_context": ctx,
+        "writable_outputs": sorted(set(norm_outputs)),
+        "method_refs": refs,
+        "repair_findings": rf_proj,
+        "targeted_diagnostic": diag,
+    }
+    return _build_envelope(
+        stage="Coder",
+        subject={"repo": prep_subject["repo"], "base": prep_subject["base"], "head": None},
+        upstream=upstream,
+        payload=payload,
+        sanitizer=sanitizer,
+    )
+
+
+def build_self_reviewer_input(
+    *,
+    prepared_task: dict[str, Any],
+    actual_diff: str,
+    candidate_commit: str,
+    claimed_outcomes: list[dict[str, str] | str] | tuple[dict[str, str] | str, ...],
+    claimed_effects: list[dict[str, str] | str] | tuple[dict[str, str] | str, ...],
+    qualified_skills: list[dict[str, Any]] | tuple[dict[str, Any], ...],
+    prompt_version: str = "1.0",
+    sanitizer: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+    **unexpected: Any,
+) -> dict[str, Any]:
+    """Build a closed, sentinel-isolated outbound envelope for SelfReviewer."""
+    _reject_extra_kwargs("SelfReviewer", unexpected)
+    prep_id, prep_digest, prep_subject = _verify_upstream_header(prepared_task, PREPARED_TASK_SCHEMA, "prepared_task")
+    prep_proj = _project_prepared_fields(prepared_task, _SELF_REVIEW_PREP_FIELDS)
+    if type(actual_diff) is not str:
+        _refuse("stage_projection_invalid", "actual_diff must be a string.", exit_code=2)
+    cand = _hex(candidate_commit, _HEX40, "candidate_commit")
+    outcomes = _normalize_claims(claimed_outcomes, "claimed_outcomes", _CLAIMED_OUTCOME_KEYS, "claim")
+    effects = _normalize_claims(claimed_effects, "claimed_effects", _CLAIMED_EFFECT_KEYS, "effect")
+    skills = _normalize_skills(qualified_skills)
+    pver = _nonempty_str(prompt_version, "prompt_version")
+
+    upstream = [{
+        "artifact_id": prep_id,
+        "artifact_digest": prep_digest,
+        "projection_digest": digest(prep_proj, exclude_digest=False),
+    }]
+    payload: dict[str, Any] = {
+        "prompt_version": pver,
+        "qualified_skills": skills,
+        "chat_history_included": False,
+        **prep_proj,
+        "actual_diff": actual_diff,
+        "actual_diff_sha256": _sha256_text(actual_diff),
+        "candidate_commit": cand,
+        "claimed_outcomes": outcomes,
+        "claimed_effects": effects,
+    }
+    return _build_envelope(
+        stage="SelfReviewer",
+        subject={"repo": prep_subject["repo"], "base": prep_subject["base"], "head": cand},
+        upstream=upstream,
+        payload=payload,
+        sanitizer=sanitizer,
+    )
+
+
+def project_stage_input(
+    stage: str,
+    request: dict[str, Any],
+    *,
+    sanitizer: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Validate and project a JSON request dict into the outbound envelope for ``stage``."""
+    if stage not in STAGES:
+        _refuse("stage_route_invalid", f"Unsupported stage {stage!r}; expected one of {list(STAGES)}.", exit_code=2)
+    if type(request) is not dict:
+        _refuse("stage_projection_invalid", "Projection request must be a JSON object.", exit_code=2)
+    _reject_floats_and_non_json(request)
+    _reject_forbidden_history(request, label=f"{stage} projection request")
+    screen_sensitive(request)
+    allowed = _PROJECT_ALLOWED_KWARGS[stage]
+    extra = set(request) - allowed
+    if extra:
+        _refuse("stage_projection_invalid", f"Undeclared field(s) {sorted(extra)} in {stage!r} projection request.", exit_code=2)
+    if stage == "ImplementationPlanner":
+        for key in ("prepared_task", "source_snippets", "qualified_skills"):
+            if key not in request:
+                _refuse("stage_projection_invalid", f"Missing required field {key!r} for {stage!r}.", exit_code=2)
+        return build_planner_input(sanitizer=sanitizer, **request)
+    if stage == "Coder":
+        for key in ("prepared_task", "implementation_plan", "selected_step_ids", "read_context", "writable_outputs", "qualified_skills", "attempt_id"):
+            if key not in request:
+                _refuse("stage_projection_invalid", f"Missing required field {key!r} for {stage!r}.", exit_code=2)
+        return build_coder_input(sanitizer=sanitizer, **request)
+    for key in ("prepared_task", "actual_diff", "candidate_commit", "claimed_outcomes", "claimed_effects", "qualified_skills"):
+        if key not in request:
+            _refuse("stage_projection_invalid", f"Missing required field {key!r} for {stage!r}.", exit_code=2)
+    return build_self_reviewer_input(sanitizer=sanitizer, **request)
+
+
+def _state_key(run_id: str) -> str:
+    return f"{_SETTING_STATE_PREFIX}{run_id}"
+
+
+def _op_key(run_id: str, stage: str, operation_key: str) -> str:
+    token = hashlib.sha256(f"{run_id}\x00{stage}\x00{operation_key}".encode("utf-8")).hexdigest()
+    return f"{_SETTING_OP_PREFIX}{token}"
+
+
+def _load_state(db: Any, run_id: str) -> dict[str, Any]:
+    row = db.execute("SELECT document FROM settings WHERE name=?", (_state_key(run_id),)).fetchone()
+    if row is None:
+        return {"run_id": run_id, "stages": {name: [] for name in ALL_STAGE_NAMES}}
+    doc = loads(row[0])
+    if doc.get("run_id") != run_id or type(doc.get("stages")) is not dict:
+        _refuse("staged_workflow_corrupt", "Persisted staged workflow index failed integrity checks.", exit_code=70)
+    return doc
+
+
+def _save_state(db: Any, run_id: str, state: dict[str, Any]) -> None:
+    db.execute(
+        "INSERT INTO settings VALUES (?,?) ON CONFLICT(name) DO UPDATE SET document=excluded.document",
+        (_state_key(run_id), canonical_bytes(state).decode("utf-8")),
+    )
+
+
+def _normalize_route_or_unknown(value: Any, label: str, *, allow_unknown: bool) -> dict[str, Any] | str:
+    if allow_unknown and value == "unknown":
+        return "unknown"
+    if type(value) is not dict:
+        _refuse("stage_artifact_invalid", f"{label} must be a JSON object" + (" or 'unknown'." if allow_unknown else "."), exit_code=2)
+    _reject_floats_and_non_json(value)
+    _reject_forbidden_history(value, label=label)
+    screen_sensitive(value)
+    return copy.deepcopy(value)
+
+
+def _normalize_usage_cost(value: Any) -> dict[str, Any] | str:
+    if value == "unknown":
+        return "unknown"
+    if type(value) is not dict:
+        _refuse("stage_artifact_invalid", "usage_cost must be a JSON object or 'unknown'.", exit_code=2)
+    _reject_floats_and_non_json(value)
+    return copy.deepcopy(value)
+
+
+def _normalize_sanitizer_meta(value: Any) -> dict[str, Any]:
+    if value is None:
+        return {"applied": False, "id": "none", "version": "none"}
+    if type(value) is dict:
+        _reject_floats_and_non_json(value)
+        return copy.deepcopy(value)
+    if type(value) is str and value.strip():
+        return {"applied": True, "id": value, "version": "1.0"}
+    _refuse("stage_artifact_invalid", "sanitizer metadata must be an object, string, or null.", exit_code=2)
+
+
+def _make_receipt(
+    *,
+    stage: str,
+    schema: str,
+    artifact_id: str,
+    operation_key: str,
+    attempt_id: str,
+    requested_route: Any,
+    observed_route: Any,
+    method_version: str,
+    prompt_version: str,
+    qualified_skills: list[dict[str, str]],
+    input_digest: str,
+    output_digest: str,
+    predecessor_digests: list[str],
+    sanitizer_meta: dict[str, Any],
+    calls: int,
+    usage_cost: Any,
+    limitations: list[str],
+) -> dict[str, Any]:
+    if type(calls) is not int or calls < 0:
+        _refuse("stage_artifact_invalid", "calls must be a non-negative integer.", exit_code=2)
+    return {
+        "stage": stage,
+        "schema": schema,
+        "artifact_id": artifact_id,
+        "operation_id": operation_key,
+        "attempt_id": _nonempty_str(attempt_id, "attempt_id", code="stage_artifact_invalid"),
+        "requested_route": _normalize_route_or_unknown(requested_route, "requested_route", allow_unknown=True),
+        "observed_route": _normalize_route_or_unknown(observed_route, "observed_route", allow_unknown=True),
+        "method_version": _nonempty_str(method_version, "method_version", code="stage_artifact_invalid"),
+        "prompt_version": _nonempty_str(prompt_version, "prompt_version", code="stage_artifact_invalid"),
+        "qualified_skills": qualified_skills,
+        "input_digest": _hex(input_digest, _HEX64, "input_digest", code="stage_artifact_invalid"),
+        "output_digest": _hex(output_digest, _HEX64, "output_digest", code="stage_artifact_invalid"),
+        "predecessor_digests": [_hex(d, _HEX64, "predecessor_digests[]", code="stage_artifact_invalid") for d in predecessor_digests],
+        "sanitizer": sanitizer_meta,
+        "calls": calls,
+        "usage_cost": _normalize_usage_cost(usage_cost),
+        "status": "valid",
+        "limitations": list(dict.fromkeys(limitations)),
+        "chat_history_included": False,
+        "invalidation": None,
+        "recorded_at": _now(),
+    }
+
+
+def _validate_predecessor_receipts(
+    state: dict[str, Any],
+    *,
+    run_id: str,
+    stage: str,
+    predecessor_digests: list[str],
+    expected_digests: tuple[str, ...] = (),
+) -> None:
+    """Bind ``predecessor_digests`` to currently valid active upstream receipt(s)."""
+    required_stages = _REQUIRED_UPSTREAMS[stage]
+    optional_stages = _OPTIONAL_UPSTREAMS[stage]
+    if not required_stages and not optional_stages:
+        if predecessor_digests:
+            _refuse(
+                "stage_subject_mismatch",
+                f"Stage {stage!r} cannot declare predecessor_digests.",
+            )
+        return
+
+    for exp in expected_digests:
+        if exp not in predecessor_digests:
+            _refuse(
+                "stage_subject_mismatch",
+                f"Stage {stage!r} predecessor_digests must include referenced upstream digest {exp!r}.",
+            )
+
+    allowed_digests: set[str] = set()
+    missing_or_stale: list[str] = []
+    for req_stage in required_stages:
+        up_entries = state["stages"].get(req_stage, [])
+        active = up_entries[-1] if up_entries else None
+        if active is None or active.get("status") != "valid":
+            _refuse(
+                "stage_subject_mismatch",
+                f"Required upstream stage {req_stage!r} has no currently valid active receipt on run {run_id!r}.",
+            )
+        active_digest = active["output_digest"]
+        allowed_digests.add(active_digest)
+        if active_digest not in predecessor_digests:
+            missing_or_stale.append(req_stage)
+
+    for opt_stage in optional_stages:
+        up_entries = state["stages"].get(opt_stage, [])
+        active = up_entries[-1] if up_entries else None
+        if active is not None and active.get("status") == "valid":
+            allowed_digests.add(active["output_digest"])
+
+    if missing_or_stale:
+        _refuse(
+            "stage_subject_mismatch",
+            f"Stage {stage!r} predecessor_digests missing currently valid active digest for {missing_or_stale}.",
+        )
+    unexpected = [d for d in predecessor_digests if d not in allowed_digests]
+    if unexpected:
+        _refuse(
+            "stage_subject_mismatch",
+            f"Stage {stage!r} predecessor_digests contains stale or mismatched digest(s) {unexpected}.",
+        )
+
+
+def _prepare_invalidation_blobs(
+    store: Any,
+    state: dict[str, Any],
+    *,
+    stages: tuple[str, ...],
+    revised_stage: str,
+    reason: str,
+    revised_artifact_id: str | None = None,
+    revised_output_digest: str | None = None,
+) -> tuple[dict[tuple[str, int], tuple[str, str]], list[str]]:
+    """Pre-write invalidated receipt blobs via ``store.put_blob`` before a SQLite write tx."""
+    replacements: dict[tuple[str, int], tuple[str, str]] = {}
+    invalidated: list[str] = []
+    ts = _now()
+    for dep in stages:
+        entries = state["stages"].get(dep, [])
+        changed = False
+        for idx, entry in enumerate(entries):
+            if entry.get("status") == "valid":
+                old_sha = entry["receipt_blob_sha"]
+                prior_receipt = loads(store.get_blob(old_sha))
+                updated_receipt = {
+                    **prior_receipt,
+                    "status": "invalidated",
+                    "invalidation": {
+                        "revised_stage": revised_stage,
+                        "revised_artifact_id": revised_artifact_id,
+                        "revised_output_digest": revised_output_digest,
+                        "reason": reason,
+                        "invalidated_at": ts,
+                    },
+                }
+                new_sha = store.put_blob(canonical_bytes(updated_receipt), media_type="application/json")["sha256"]
+                replacements[(dep, idx)] = (old_sha, new_sha)
+                changed = True
+        if changed:
+            invalidated.append(dep)
+    return replacements, invalidated
+
+
+def _apply_invalidation_blobs(
+    state: dict[str, Any],
+    replacements: dict[tuple[str, int], tuple[str, str]],
+) -> None:
+    """Apply pre-written invalidation receipt blobs with optimistic concurrency checks."""
+    for (dep, idx), (old_sha, new_sha) in replacements.items():
+        entries = state["stages"].get(dep, [])
+        if idx >= len(entries) or entries[idx].get("status") != "valid" or entries[idx].get("receipt_blob_sha") != old_sha:
+            _refuse(
+                "operation_key_conflict",
+                f"Stage {dep!r} changed concurrently during invalidation; retry after inspecting status.",
+                exit_code=4,
+            )
+    for (dep, idx), (_, new_sha) in replacements.items():
+        entry = state["stages"][dep][idx]
+        entry["receipt_blob_sha"] = new_sha
+        entry["status"] = "invalidated"
+
+
+def _receipt_identity(receipt: dict[str, Any]) -> str:
+    """Digest the full semantic receipt identity used for reaffirmation vs revision checks."""
+    return digest({
+        "output_digest": receipt["output_digest"],
+        "artifact_id": receipt["artifact_id"],
+        "requested_route": receipt["requested_route"],
+        "observed_route": receipt["observed_route"],
+        "qualified_skills": receipt["qualified_skills"],
+        "method_version": receipt["method_version"],
+        "prompt_version": receipt["prompt_version"],
+    }, exclude_digest=False)
+
+
+def _needs_dependent_invalidation(
+    store: Any,
+    prior_active: dict[str, Any] | None,
+    receipt: dict[str, Any],
+) -> bool:
+    """Return True if a new record revises the active artifact or its receipt identity."""
+    if prior_active is None:
+        return False
+    if (
+        prior_active.get("output_digest") != receipt["output_digest"]
+        or prior_active.get("artifact_id") != receipt["artifact_id"]
+    ):
+        return True
+    prior_receipt = loads(store.get_blob(prior_active["receipt_blob_sha"]))
+    return _receipt_identity(prior_receipt) != _receipt_identity(receipt)
+
+
+def _persist_stage_record(
+    store: Any,
+    *,
+    run_id: str,
+    stage: str,
+    operation_key: str,
+    request_digest: str,
+    artifact: dict[str, Any],
+    receipt: dict[str, Any],
+    expected_predecessors: tuple[str, ...] = (),
+) -> dict[str, Any]:
+    _nonempty_str(operation_key, "operation_key", code="stage_artifact_invalid")
+    op_setting = _op_key(run_id, stage, operation_key)
+
+    # Fast replay/conflict check and predecessor validation before writing any new blobs.
+    prior_snap = store.db.execute("SELECT document FROM settings WHERE name=?", (op_setting,)).fetchone()
+    if prior_snap is not None:
+        meta = loads(prior_snap[0])
+        if meta.get("request_digest") != request_digest:
+            _refuse(
+                "operation_key_conflict",
+                f"Operation key {operation_key!r} for stage {stage!r} on run {run_id!r} was already bound to different inputs.",
+                exit_code=4,
+            )
+        return {
+            "artifact": loads(store.get_blob(meta["artifact_blob_sha"])),
+            "receipt": loads(store.get_blob(meta["receipt_blob_sha"])),
+            "replayed": True,
+            "invocations_performed": 0,
+        }
+
+    state_snap = _load_state(store.db, run_id)
+    _validate_predecessor_receipts(
+        state_snap,
+        run_id=run_id,
+        stage=stage,
+        predecessor_digests=receipt["predecessor_digests"],
+        expected_digests=expected_predecessors,
+    )
+    snap_entries = list(state_snap["stages"].get(stage, []))
+    snap_active = snap_entries[-1] if snap_entries else None
+    needs_invalidation = _needs_dependent_invalidation(store, snap_active, receipt)
+    replacements: dict[tuple[str, int], tuple[str, str]] = {}
+    if needs_invalidation:
+        replacements, _ = _prepare_invalidation_blobs(
+            store,
+            state_snap,
+            stages=_DEPENDENTS[stage],
+            revised_stage=stage,
+            revised_artifact_id=artifact["artifact_id"],
+            revised_output_digest=receipt["output_digest"],
+            reason=f"Upstream stage {stage} revised to artifact {artifact['artifact_id']}.",
+        )
+
+    # Write immutable content-addressed blobs outside the SQLite write transaction.
+    artifact_blob_sha = store.put_blob(canonical_bytes(artifact), media_type="application/json")["sha256"]
+    receipt_blob_sha = store.put_blob(canonical_bytes(receipt), media_type="application/json")["sha256"]
+
+    with store.transaction() as db:
+        prior = db.execute("SELECT document FROM settings WHERE name=?", (op_setting,)).fetchone()
+        if prior is not None:
+            meta = loads(prior[0])
+            if meta.get("request_digest") != request_digest:
+                _refuse(
+                    "operation_key_conflict",
+                    f"Operation key {operation_key!r} for stage {stage!r} on run {run_id!r} was already bound to different inputs.",
+                    exit_code=4,
+                )
+            retained_artifact = loads(store.get_blob(meta["artifact_blob_sha"]))
+            retained_receipt = loads(store.get_blob(meta["receipt_blob_sha"]))
+            return {
+                "artifact": retained_artifact,
+                "receipt": retained_receipt,
+                "replayed": True,
+                "invocations_performed": 0,
+            }
+
+        state = _load_state(db, run_id)
+        _validate_predecessor_receipts(
+            state,
+            run_id=run_id,
+            stage=stage,
+            predecessor_digests=receipt["predecessor_digests"],
+            expected_digests=expected_predecessors,
+        )
+        entries = list(state["stages"].get(stage, []))
+        prior_active = entries[-1] if entries else None
+        if _needs_dependent_invalidation(store, prior_active, receipt):
+            if not needs_invalidation:
+                _refuse(
+                    "operation_key_conflict",
+                    f"Stage {stage!r} changed concurrently; retry after inspecting status.",
+                    exit_code=4,
+                )
+            _apply_invalidation_blobs(state, replacements)
+            # Also guard against a dependent entry appended concurrently after our snapshot.
+            for dep in _DEPENDENTS[stage]:
+                dep_entries = state["stages"].get(dep, [])
+                if any(entry.get("status") == "valid" for entry in dep_entries):
+                    _refuse(
+                        "operation_key_conflict",
+                        f"Dependent stage {dep!r} changed concurrently during invalidation; retry after inspecting status.",
+                        exit_code=4,
+                    )
+
+        entries.append({
+            "operation_id": operation_key,
+            "artifact_id": artifact["artifact_id"],
+            "output_digest": receipt["output_digest"],
+            "artifact_blob_sha": artifact_blob_sha,
+            "receipt_blob_sha": receipt_blob_sha,
+            "status": "valid",
+        })
+        state["stages"][stage] = entries
+        db.execute(
+            "INSERT INTO settings VALUES (?,?)",
+            (op_setting, canonical_bytes({
+                "run_id": run_id,
+                "stage": stage,
+                "operation_key": operation_key,
+                "request_digest": request_digest,
+                "artifact_blob_sha": artifact_blob_sha,
+                "receipt_blob_sha": receipt_blob_sha,
+            }).decode("utf-8")),
+        )
+        _save_state(db, run_id, state)
+
+    return {
+        "artifact": artifact,
+        "receipt": receipt,
+        "replayed": False,
+        "invocations_performed": receipt["calls"],
+    }
+
+
+def _seal_artifact(raw: dict[str, Any], *, prefix: str, schema: str) -> dict[str, Any]:
+    doc = copy.deepcopy(raw)
+    doc.setdefault("schema", schema)
+    supplied_digest = doc.pop("digest", None)
+    supplied_id = doc.pop("artifact_id", None)
+    # Compute digest over normalized body; artifact_id is part of the digest once assigned.
+    if supplied_id is None:
+        base_sha = digest(doc, exclude_digest=False)
+        doc["artifact_id"] = f"{prefix}:{base_sha[:12]}"
+    else:
+        doc["artifact_id"] = _nonempty_str(supplied_id, "artifact_id", code="stage_artifact_invalid")
+    computed = digest(doc, exclude_digest=True)
+    if supplied_digest is not None:
+        if _hex(supplied_digest, _HEX64, "digest", code="stage_artifact_invalid") != computed:
+            _refuse("digest_mismatch", f"{prefix} digest does not match canonical artifact content.", exit_code=2)
+    doc["digest"] = computed
+    return doc
+
+
+def prepare_code_task(
+    store: Any,
+    *,
+    task_input: dict[str, Any],
+    operation_key: str,
+) -> dict[str, Any]:
+    """Normalize ``CodeTaskInput/v1`` into durable keyed ``PreparedTask/v1``."""
+    _check_keys(task_input, _TASK_INPUT_REQUIRED, _TASK_INPUT_OPTIONAL, "CodeTaskInput/v1")
+    _reject_floats_and_non_json(task_input)
+    screen_sensitive(task_input)
+    if "schema" in task_input and task_input["schema"] not in CODE_TASK_INPUT_SCHEMAS:
+        _refuse("stage_projection_invalid", f"Unsupported CodeTaskInput schema {task_input['schema']!r}.", exit_code=2)
+
+    run_id = _uuid_str(task_input["run_id"], "run_id")
+    repo = _nonempty_str(task_input["repository"], "repository")
+    base_commit = _hex(task_input["base_commit"], _HEX40, "base_commit")
+    story_id = _nonempty_str(task_input["story_id"], "story_id")
+    story_revision = task_input.get("story_revision", 1)
+    if type(story_revision) is not int or story_revision < 1:
+        _refuse("stage_projection_invalid", "story_revision must be an integer >= 1.", exit_code=2)
+    goal = _nonempty_str(task_input["goal"], "goal")
+    non_goals = _str_list(task_input.get("non_goals", []), "non_goals", allow_empty=True)
+    acceptance_criteria = _nonempty_str_list(task_input["acceptance_criteria"], "acceptance_criteria")
+    permitted_write_scope = sorted(set(_norm_rel(p, "permitted_write_scope", reject_root=True) for p in _nonempty_str_list(task_input["permitted_write_scope"], "permitted_write_scope")))
+    read_scope = sorted(set(_norm_rel(p, "read_scope") for p in _nonempty_str_list(task_input.get("read_scope", []), "read_scope", allow_empty=True)))
+    permitted_effects = sorted(set(_nonempty_str_list(task_input.get("permitted_effects", []), "permitted_effects", allow_empty=True)))
+    data_restrictions = sorted(set(_nonempty_str_list(task_input.get("data_restrictions", []), "data_restrictions", allow_empty=True)))
+    developer_checks = sorted(set(_nonempty_str_list(task_input.get("developer_checks", []), "developer_checks", allow_empty=True)))
+    constraints = _nonempty_str_list(task_input.get("constraints", []), "constraints", allow_empty=True)
+    skills = _normalize_skills(task_input.get("qualified_skills", []), "qualified_skills")
+    method_version = _nonempty_str(task_input.get("method_version", "1.0"), "method_version")
+    requested_route = task_input.get("requested_route", {"provider": "unknown", "model": "unknown"})
+    observed_route = task_input.get("observed_route", "unknown")
+    sanitizer_meta = _normalize_sanitizer_meta(task_input.get("sanitizer"))
+    limitations = _nonempty_str_list(task_input.get("limitations", []), "limitations", allow_empty=True)
+    limitations.append(_NO_LIVE_QUAL_LIMITATION)
+
+    normalized_task_input = copy.deepcopy(task_input)
+    if "qualified_skills" in normalized_task_input:
+        normalized_task_input["qualified_skills"] = skills
+    task_input_digest = digest(normalized_task_input, exclude_digest=False)
+    body = {
+        "schema": PREPARED_TASK_SCHEMA,
+        "artifact_id": f"prepared-task:{run_id}:{task_input_digest[:12]}",
+        "run_id": run_id,
+        "subject": {"repo": repo, "base": base_commit, "head": None},
+        "story_id": story_id,
+        "story_revision": story_revision,
+        "goal": goal,
+        "non_goals": non_goals,
+        "acceptance_criteria": acceptance_criteria,
+        "permitted_write_scope": permitted_write_scope,
+        "read_scope": read_scope,
+        "permitted_effects": permitted_effects,
+        "data_restrictions": data_restrictions,
+        "developer_checks": developer_checks,
+        "constraints": constraints,
+        "task_input_digest": task_input_digest,
+    }
+    artifact = {**body, "digest": digest(body, exclude_digest=True)}
+    _validate_schema("prepared-task-v1.schema.json", artifact)
+
+    receipt = _make_receipt(
+        stage="PreparedTask",
+        schema=PREPARED_TASK_SCHEMA,
+        artifact_id=artifact["artifact_id"],
+        operation_key=operation_key,
+        attempt_id=f"prepare:{operation_key}",
+        requested_route=requested_route,
+        observed_route=observed_route,
+        method_version=method_version,
+        prompt_version="1.0",
+        qualified_skills=skills,
+        input_digest=task_input_digest,
+        output_digest=artifact["digest"],
+        predecessor_digests=[],
+        sanitizer_meta=sanitizer_meta,
+        calls=0,
+        usage_cost="unknown",
+        limitations=limitations,
+    )
+    req_digest = digest({"stage": "PreparedTask", "task_input": normalized_task_input}, exclude_digest=False)
+    return _persist_stage_record(
+        store,
+        run_id=run_id,
+        stage="PreparedTask",
+        operation_key=operation_key,
+        request_digest=req_digest,
+        artifact=artifact,
+        receipt=receipt,
+    )
+
+
+def record_implementation_plan(
+    store: Any,
+    *,
+    run_id: str,
+    operation_key: str,
+    prepared_task: dict[str, Any],
+    plan: dict[str, Any],
+    attempt_id: str,
+    requested_route: dict[str, Any] | str,
+    observed_route: dict[str, Any] | str = "unknown",
+    method_version: str = "1.0",
+    prompt_version: str = "1.0",
+    qualified_skills: list[dict[str, Any]] | tuple[dict[str, Any], ...] = (),
+    input_digest: str | None = None,
+    sanitizer: dict[str, Any] | str | None = None,
+    calls: int = 1,
+    usage_cost: dict[str, Any] | str = "unknown",
+    limitations: list[str] | tuple[str, ...] = (),
+) -> dict[str, Any]:
+    """Validate and durably record an ``ImplementationPlan/v1`` artifact and receipt."""
+    run_id = _uuid_str(run_id, "run_id", code="stage_artifact_invalid")
+    _, prep_digest, prep_subject = _verify_upstream_header(prepared_task, PREPARED_TASK_SCHEMA, "prepared_task")
+    permitted = [_norm_rel(p, "prepared_task.permitted_write_scope", reject_root=True) for p in _nonempty_str_list(prepared_task.get("permitted_write_scope"), "prepared_task.permitted_write_scope")]
+
+    if type(plan) is not dict:
+        _refuse("stage_artifact_invalid", "plan must be a JSON object.", exit_code=2)
+    _reject_floats_and_non_json(plan)
+    _reject_forbidden_history(plan, label="ImplementationPlan/v1")
+    screen_sensitive(plan)
+    artifact = _seal_artifact(plan, prefix="plan", schema=IMPLEMENTATION_PLAN_SCHEMA)
+    _validate_schema("implementation-plan-v1.schema.json", artifact)
+
+    plan_subject = _extract_subject(artifact, "ImplementationPlan/v1")
+    if plan_subject != {"repo": prep_subject["repo"], "base": prep_subject["base"], "head": None}:
+        _refuse("stage_subject_mismatch", "ImplementationPlan/v1 subject does not match PreparedTask/v1 subject.")
+    if artifact["prepared_task_digest"] != prep_digest:
+        _refuse("stage_subject_mismatch", "ImplementationPlan/v1.prepared_task_digest does not match PreparedTask/v1.digest.")
+    if artifact["base_commit"] != prep_subject["base"]:
+        _refuse("stage_subject_mismatch", "ImplementationPlan/v1.base_commit does not match PreparedTask/v1.subject.base.")
+
+    seen_step_ids: set[str] = set()
+    prev_order = 0
+    for step in artifact["steps"]:
+        if step["step_id"] in seen_step_ids:
+            _refuse("stage_artifact_invalid", f"Duplicate step_id {step['step_id']!r} in ImplementationPlan/v1.", exit_code=2)
+        seen_step_ids.add(step["step_id"])
+        if step["order"] <= prev_order:
+            _refuse("stage_artifact_invalid", "ImplementationPlan/v1 steps must be strictly ordered by ascending integer 'order'.", exit_code=2)
+        prev_order = step["order"]
+        for tp in step["target_paths"]:
+            rel = _norm_rel(tp, "step.target_paths", reject_root=True, code="stage_scope_violation")
+            if not _path_allowed(rel, permitted):
+                _refuse("stage_scope_violation", f"Plan step {step['step_id']!r} target_path {rel!r} expands outside permitted_write_scope.")
+    for sp in artifact.get("scope_summary", []):
+        rel = _norm_rel(sp, "scope_summary", reject_root=True, code="stage_scope_violation")
+        if not _path_allowed(rel, permitted):
+            _refuse("stage_scope_violation", f"Plan scope_summary path {rel!r} expands outside permitted_write_scope.")
+
+    skills = _normalize_skills(qualified_skills, code="stage_artifact_invalid")
+    caller_lims = _nonempty_str_list(list(limitations), "limitations", allow_empty=True, code="stage_artifact_invalid")
+    lims = caller_lims + [_NO_LIVE_QUAL_LIMITATION]
+    in_digest = input_digest if input_digest is not None else digest({"prepared_task_digest": prep_digest, "prompt_version": prompt_version, "qualified_skills": skills}, exclude_digest=False)
+    receipt = _make_receipt(
+        stage="ImplementationPlanner",
+        schema=IMPLEMENTATION_PLAN_SCHEMA,
+        artifact_id=artifact["artifact_id"],
+        operation_key=operation_key,
+        attempt_id=attempt_id,
+        requested_route=requested_route,
+        observed_route=observed_route,
+        method_version=method_version,
+        prompt_version=prompt_version,
+        qualified_skills=skills,
+        input_digest=in_digest,
+        output_digest=artifact["digest"],
+        predecessor_digests=[prep_digest],
+        sanitizer_meta=_normalize_sanitizer_meta(sanitizer),
+        calls=calls,
+        usage_cost=usage_cost,
+        limitations=lims,
+    )
+    req_digest = digest({
+        "stage": "ImplementationPlanner",
+        "prepared_task_digest": prep_digest,
+        "artifact_digest": artifact["digest"],
+        "attempt_id": attempt_id,
+        "input_digest": in_digest,
+    }, exclude_digest=False)
+    return _persist_stage_record(
+        store,
+        run_id=run_id,
+        stage="ImplementationPlanner",
+        operation_key=operation_key,
+        request_digest=req_digest,
+        artifact=artifact,
+        receipt=receipt,
+        expected_predecessors=(prep_digest,),
+    )
+
+
+def record_coder_proposal(
+    store: Any,
+    *,
+    run_id: str,
+    operation_key: str,
+    prepared_task: dict[str, Any],
+    implementation_plan: dict[str, Any],
+    proposal: dict[str, Any],
+    attempt_id: str,
+    requested_route: dict[str, Any] | str,
+    observed_route: dict[str, Any] | str = "unknown",
+    method_version: str = "1.0",
+    prompt_version: str = "1.0",
+    qualified_skills: list[dict[str, Any]] | tuple[dict[str, Any], ...] = (),
+    input_digest: str | None = None,
+    predecessor_digests: list[str] | tuple[str, ...] | None = None,
+    sanitizer: dict[str, Any] | str | None = None,
+    calls: int = 1,
+    usage_cost: dict[str, Any] | str = "unknown",
+    limitations: list[str] | tuple[str, ...] = (),
+) -> dict[str, Any]:
+    """Validate and durably record a ``WorkerProposal/v1`` artifact and receipt."""
+    run_id = _uuid_str(run_id, "run_id", code="stage_artifact_invalid")
+    _, prep_digest, prep_subject = _verify_upstream_header(prepared_task, PREPARED_TASK_SCHEMA, "prepared_task")
+    _, plan_digest, plan_subject = _verify_upstream_header(implementation_plan, IMPLEMENTATION_PLAN_SCHEMA, "implementation_plan")
+    if (plan_subject["repo"], plan_subject["base"]) != (prep_subject["repo"], prep_subject["base"]):
+        _refuse("stage_subject_mismatch", "implementation_plan subject does not match prepared_task subject.")
+    permitted = [_norm_rel(p, "prepared_task.permitted_write_scope", reject_root=True) for p in _nonempty_str_list(prepared_task.get("permitted_write_scope"), "prepared_task.permitted_write_scope")]
+    plan_step_ids = {s["step_id"] for s in implementation_plan.get("steps", []) if type(s) is dict and "step_id" in s}
+
+    if type(proposal) is not dict:
+        _refuse("stage_artifact_invalid", "proposal must be a JSON object.", exit_code=2)
+    _reject_floats_and_non_json(proposal)
+    _reject_forbidden_history(proposal, label="WorkerProposal/v1")
+    screen_sensitive(proposal)
+    if proposal.get("claims_are_evidence") is not False:
+        _refuse("stage_invariant_violation", "WorkerProposal/v1 must set claims_are_evidence=false.")
+    artifact = _seal_artifact(proposal, prefix="proposal", schema=WORKER_PROPOSAL_SCHEMA)
+    _validate_schema("worker-proposal-v1.schema.json", artifact)
+
+    prop_subject = _extract_subject(artifact, "WorkerProposal/v1")
+    if (prop_subject["repo"], prop_subject["base"]) != (prep_subject["repo"], prep_subject["base"]):
+        _refuse("stage_subject_mismatch", "WorkerProposal/v1 subject does not match PreparedTask/v1 subject.")
+    if artifact["plan_digest"] != plan_digest:
+        _refuse("stage_subject_mismatch", "WorkerProposal/v1.plan_digest does not match ImplementationPlan/v1.digest.")
+    if artifact["base_commit"] != prep_subject["base"]:
+        _refuse("stage_subject_mismatch", "WorkerProposal/v1.base_commit does not match PreparedTask/v1.subject.base.")
+    unknown_steps = sorted(set(artifact["selected_step_ids"]) - plan_step_ids)
+    if unknown_steps:
+        _refuse("stage_subject_mismatch", f"WorkerProposal/v1 references unknown plan step(s): {unknown_steps}.")
+    for cp in artifact["changed_paths"]:
+        rel = _norm_rel(cp, "changed_paths", reject_root=True, code="stage_scope_violation")
+        if not _path_allowed(rel, permitted):
+            _refuse("stage_scope_violation", f"WorkerProposal/v1 changed path {rel!r} is outside permitted_write_scope.")
+
+    skills = _normalize_skills(qualified_skills, code="stage_artifact_invalid")
+    preds = list(predecessor_digests) if predecessor_digests is not None else [prep_digest, plan_digest]
+    caller_lims = _nonempty_str_list(list(limitations), "limitations", allow_empty=True, code="stage_artifact_invalid")
+    lims = caller_lims + ["WorkerProposal claims are never treated as verification evidence.", _NO_LIVE_QUAL_LIMITATION]
+    in_digest = input_digest if input_digest is not None else digest({"plan_digest": plan_digest, "selected_step_ids": artifact["selected_step_ids"], "attempt_id": attempt_id}, exclude_digest=False)
+    receipt = _make_receipt(
+        stage="Coder",
+        schema=WORKER_PROPOSAL_SCHEMA,
+        artifact_id=artifact["artifact_id"],
+        operation_key=operation_key,
+        attempt_id=attempt_id,
+        requested_route=requested_route,
+        observed_route=observed_route,
+        method_version=method_version,
+        prompt_version=prompt_version,
+        qualified_skills=skills,
+        input_digest=in_digest,
+        output_digest=artifact["digest"],
+        predecessor_digests=preds,
+        sanitizer_meta=_normalize_sanitizer_meta(sanitizer),
+        calls=calls,
+        usage_cost=usage_cost,
+        limitations=lims,
+    )
+    req_digest = digest({
+        "stage": "Coder",
+        "prepared_task_digest": prep_digest,
+        "plan_digest": plan_digest,
+        "artifact_digest": artifact["digest"],
+        "attempt_id": attempt_id,
+        "input_digest": in_digest,
+    }, exclude_digest=False)
+    return _persist_stage_record(
+        store,
+        run_id=run_id,
+        stage="Coder",
+        operation_key=operation_key,
+        request_digest=req_digest,
+        artifact=artifact,
+        receipt=receipt,
+        expected_predecessors=(prep_digest, plan_digest),
+    )
+
+
+def record_self_review_findings(
+    store: Any,
+    *,
+    run_id: str,
+    operation_key: str,
+    prepared_task: dict[str, Any],
+    findings: dict[str, Any],
+    attempt_id: str,
+    requested_route: dict[str, Any] | str,
+    observed_route: dict[str, Any] | str = "unknown",
+    method_version: str = "1.0",
+    prompt_version: str = "1.0",
+    qualified_skills: list[dict[str, Any]] | tuple[dict[str, Any], ...] = (),
+    input_digest: str | None = None,
+    predecessor_digests: list[str] | tuple[str, ...] | None = None,
+    sanitizer: dict[str, Any] | str | None = None,
+    calls: int = 1,
+    usage_cost: dict[str, Any] | str = "unknown",
+    limitations: list[str] | tuple[str, ...] = (),
+) -> dict[str, Any]:
+    """Validate and durably record a ``RepairFindings/v1`` artifact and receipt."""
+    run_id = _uuid_str(run_id, "run_id", code="stage_artifact_invalid")
+    _, prep_digest, prep_subject = _verify_upstream_header(prepared_task, PREPARED_TASK_SCHEMA, "prepared_task")
+
+    if type(findings) is not dict:
+        _refuse("stage_artifact_invalid", "findings must be a JSON object.", exit_code=2)
+    _reject_floats_and_non_json(findings)
+    _reject_forbidden_history(findings, label="RepairFindings/v1")
+    screen_sensitive(findings)
+    for key, expected in (
+        ("self_review_only", True),
+        ("substitutes_for_review", False),
+        ("substitutes_for_qa", False),
+        ("delivery_authorized", False),
+        ("publication", None),
+    ):
+        if key not in findings or findings[key] is not expected:
+            _refuse("stage_invariant_violation", f"RepairFindings/v1 must set {key}={expected!r}.")
+    artifact = _seal_artifact(findings, prefix="self-review", schema=REPAIR_FINDINGS_SCHEMA)
+    _validate_schema("repair-findings-v1.schema.json", artifact)
+
+    rf_subject = _extract_subject(artifact, "RepairFindings/v1")
+    if (rf_subject["repo"], rf_subject["base"]) != (prep_subject["repo"], prep_subject["base"]):
+        _refuse("stage_subject_mismatch", "RepairFindings/v1 subject does not match PreparedTask/v1 subject.")
+    if rf_subject["head"] != artifact["candidate_commit"]:
+        _refuse("stage_subject_mismatch", "RepairFindings/v1 subject.head must equal candidate_commit.")
+    if artifact["clean"] is True and any(item["blocking"] for item in artifact["findings"]):
+        _refuse("stage_invariant_violation", "RepairFindings/v1 cannot be marked clean when blocking findings exist.")
+
+    skills = _normalize_skills(qualified_skills, code="stage_artifact_invalid")
+    preds = list(predecessor_digests) if predecessor_digests is not None else [prep_digest]
+    caller_lims = _nonempty_str_list(list(limitations), "limitations", allow_empty=True, code="stage_artifact_invalid")
+    lims = caller_lims + [_NON_SUBSTITUTION_LIMITATION, _NO_LIVE_QUAL_LIMITATION]
+    in_digest = input_digest if input_digest is not None else digest({
+        "prepared_task_digest": prep_digest,
+        "actual_diff_sha256": artifact["actual_diff_sha256"],
+        "candidate_commit": artifact["candidate_commit"],
+    }, exclude_digest=False)
+    receipt = _make_receipt(
+        stage="SelfReviewer",
+        schema=REPAIR_FINDINGS_SCHEMA,
+        artifact_id=artifact["artifact_id"],
+        operation_key=operation_key,
+        attempt_id=attempt_id,
+        requested_route=requested_route,
+        observed_route=observed_route,
+        method_version=method_version,
+        prompt_version=prompt_version,
+        qualified_skills=skills,
+        input_digest=in_digest,
+        output_digest=artifact["digest"],
+        predecessor_digests=preds,
+        sanitizer_meta=_normalize_sanitizer_meta(sanitizer),
+        calls=calls,
+        usage_cost=usage_cost,
+        limitations=lims,
+    )
+    req_digest = digest({
+        "stage": "SelfReviewer",
+        "prepared_task_digest": prep_digest,
+        "artifact_digest": artifact["digest"],
+        "attempt_id": attempt_id,
+        "input_digest": in_digest,
+    }, exclude_digest=False)
+    return _persist_stage_record(
+        store,
+        run_id=run_id,
+        stage="SelfReviewer",
+        operation_key=operation_key,
+        request_digest=req_digest,
+        artifact=artifact,
+        receipt=receipt,
+        expected_predecessors=(prep_digest,),
+    )
+
+
+def invalidate_dependents(
+    store: Any,
+    *,
+    run_id: str,
+    revised_stage: str,
+    reason: str,
+) -> dict[str, Any]:
+    """Invalidate only downstream dependent stage receipts, preserving unaffected upstream receipts."""
+    run_id = _uuid_str(run_id, "run_id", code="stage_artifact_invalid")
+    if revised_stage not in ALL_STAGE_NAMES:
+        _refuse("stage_route_invalid", f"Unknown revised_stage {revised_stage!r}.", exit_code=2)
+    reason = _nonempty_str(reason, "reason", code="stage_artifact_invalid")
+    state_snap = _load_state(store.db, run_id)
+    revised_entries_snap = state_snap["stages"].get(revised_stage, [])
+    revised_active_snap = revised_entries_snap[-1] if revised_entries_snap else None
+    replacements, invalidated = _prepare_invalidation_blobs(
+        store,
+        state_snap,
+        stages=_DEPENDENTS[revised_stage],
+        revised_stage=revised_stage,
+        revised_artifact_id=revised_active_snap.get("artifact_id") if revised_active_snap else None,
+        revised_output_digest=revised_active_snap.get("output_digest") if revised_active_snap else None,
+        reason=reason,
+    )
+    with store.transaction() as db:
+        state = _load_state(db, run_id)
+        _apply_invalidation_blobs(state, replacements)
+        for dep in _DEPENDENTS[revised_stage]:
+            dep_entries = state["stages"].get(dep, [])
+            if any(entry.get("status") == "valid" for entry in dep_entries):
+                _refuse(
+                    "operation_key_conflict",
+                    f"Dependent stage {dep!r} changed concurrently during invalidation; retry after inspecting status.",
+                    exit_code=4,
+                )
+        _save_state(db, run_id, state)
+        preserved = [
+            name for name in ALL_STAGE_NAMES
+            if name not in invalidated and state["stages"].get(name) and state["stages"][name][-1].get("status") == "valid"
+        ]
+    return {
+        "run_id": run_id,
+        "revised_stage": revised_stage,
+        "reason": reason,
+        "invalidated_stages": invalidated,
+        "preserved_valid_stages": preserved,
+    }
+
+
+def inspect_staged_workflow(store: Any, *, run_id: str) -> dict[str, Any]:
+    """Return full per-stage status, active vs invalidated receipts, and core invariants."""
+    run_id = _uuid_str(run_id, "run_id", code="stage_artifact_invalid")
+    state = _load_state(store.db, run_id)
+    stages_out: dict[str, Any] = {}
+    valid_stages: list[str] = []
+    invalidated_stages: list[str] = []
+    for name in ALL_STAGE_NAMES:
+        entries = state["stages"].get(name, [])
+        receipts = [loads(store.get_blob(e["receipt_blob_sha"])) for e in entries]
+        active = receipts[-1] if receipts else None
+        status = active["status"] if active is not None else "missing"
+        if status == "valid":
+            valid_stages.append(name)
+        elif status == "invalidated":
+            invalidated_stages.append(name)
+        stages_out[name] = {
+            "status": status,
+            "active_artifact_digest": active["output_digest"] if active is not None else None,
+            "active_receipt": active,
+            "valid_count": sum(1 for r in receipts if r["status"] == "valid"),
+            "invalidated_count": sum(1 for r in receipts if r["status"] == "invalidated"),
+            "receipts": receipts,
+        }
+    return {
+        "schema": STATUS_SCHEMA,
+        "run_id": run_id,
+        "stages": stages_out,
+        "valid_stages": valid_stages,
+        "invalidated_stages": invalidated_stages,
+        "invariants": {
+            "chat_history_included": False,
+            "claims_are_evidence": False,
+            "self_review_only": True,
+            "substitutes_for_review": False,
+            "substitutes_for_qa": False,
+            "delivery_authorized": False,
+            "publication": None,
+            "live_multi_agent_qualified": False,
+        },
+    }
