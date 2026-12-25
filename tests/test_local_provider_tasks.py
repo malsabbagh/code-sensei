@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 from code_sensei.errors import CodeSenseiError
 from code_sensei.local_provider_tasks import prepare_task, render_prompt, validate_plan, verify_task
-from code_sensei.local_sanitizer import LocalSanitizer, active_sanitizer, privacy_task
+from code_sensei.local_sanitizer import LocalSanitizer, Projection, active_sanitizer, current_sanitizer, privacy_task
 from code_sensei.sanitization import SanitizationSession, adapt_local_sanitizer
 from code_sensei.validation import digest
 
@@ -139,6 +139,47 @@ class ProviderTaskTests(unittest.TestCase):
         out_field = session.sanitize_structure({"password": "synthetic-password-value"}, path_label="cfg")
         self.assertNotIn("synthetic-password-value", out_field["password"])
         self.assertGreaterEqual(session.report()["whole_field_replacements"], 1)
+
+    def test_render_prompt_ephemeral_fallback_delegation_and_unicode_error(self):
+        sample = "avery.person@example.invalid"
+        plan = self.plan(task=f"Contact {sample} about this sample.")
+
+        def extract_payload(raw_prompt: bytes) -> dict:
+            return json.loads(raw_prompt.decode("utf-8").splitlines()[1])
+
+        # Unwrapped direct calls use ephemeral sanitizers and do not leak labels.
+        self.assertIsNone(current_sanitizer())
+        payload_1 = extract_payload(render_prompt(plan))
+        payload_2 = extract_payload(render_prompt(plan))
+        self.assertIsNone(current_sanitizer())
+        self.assertEqual(payload_1["bundle_digest"], plan["digest"])
+        self.assertEqual(payload_2["bundle_digest"], plan["digest"])
+        self.assertNotIn(sample, payload_1["request"]["task"])
+        self.assertNotIn(sample, payload_2["request"]["task"])
+        self.assertNotEqual(payload_1["request"]["task"], payload_2["request"]["task"])
+
+        # Calls inside one privacy_task() share labels and reset on exit.
+        with privacy_task():
+            wrapped_1 = extract_payload(render_prompt(plan))
+            wrapped_2 = extract_payload(render_prompt(plan))
+            self.assertIsNotNone(current_sanitizer())
+        self.assertIsNone(current_sanitizer())
+        self.assertEqual(wrapped_1["request"]["task"], wrapped_2["request"]["task"])
+        self.assertEqual(wrapped_1["bundle_digest"], plan["digest"])
+
+        # Explicit SanitizationSession delegation bypasses active_sanitizer().
+        session = SanitizationSession(task_scope="explicit-delegation-test")
+        delegated = extract_payload(render_prompt(plan, sanitization_session=session))
+        self.assertEqual(delegated["bundle_digest"], plan["digest"])
+        self.assertNotIn(sample, delegated["request"]["task"])
+        self.assertNotIn("[SENSEI_PRIVATE_", delegated["request"]["task"])
+        self.assertGreaterEqual(session.report()["redaction_count"], 1)
+
+        # Invalid UTF-8 surrogate falls back to whole-field removal.
+        self.assertEqual(
+            LocalSanitizer().text("\ud800"),
+            Projection("[SENSEI_FIELD_REMOVED]", 0, 1),
+        )
 
     def test_untracked_existing_output_and_symlink_targets_fail(self):
         (self.root / "new.py").write_text("Do not overwrite.\n")

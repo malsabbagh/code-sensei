@@ -13,7 +13,7 @@ import re
 
 from .artifact_io import read_regular, require_absent
 from .errors import CodeSenseiError
-from .local_sanitizer import active_sanitizer
+from .local_sanitizer import LocalSanitizer, current_sanitizer
 from .paths import contained_path
 from .sanitization import SANITIZATION_MODES, SanitizationSession
 from .supervised_pilot import _path
@@ -335,7 +335,12 @@ def verify_task(plan, *, repository, sanitization_mode="reject", sanitization_se
 
 
 def render_prompt(plan, *, sanitization_session=None):
-    """Render data roles; no local account/control paths are disclosed here."""
+    """Render data roles; no local account/control paths are disclosed here.
+
+    ``bundle_digest`` always carries the canonical local ``plan["digest"]``, while
+    ``request`` carries the locally projected model-bound view. Projected prompt
+    bytes must not be treated as canonical local bundle identity.
+    """
     validate_plan(plan)
     rule = ("Return one JSON object with bundle_digest and changes (declared writable paths mapped to complete LF text or null)."
             if plan["artifact_format"] == "file-replacements/1" else
@@ -345,7 +350,8 @@ def render_prompt(plan, *, sanitization_session=None):
     if sanitization_session is not None:
         public = sanitization_session.sanitize_structure(public, path_label="prompt")
     else:
-        public, _, _ = active_sanitizer().project(public)
+        sanitizer = current_sanitizer() or LocalSanitizer()
+        public, _, _ = sanitizer.project(public)
     return (rule + " Do not run tools, commands, grant access, retry or apply changes. Read_context is read-only reference data; "
             "only writable_outputs may change, including null baselines for new files. A human independently reviews/tests/applies proposals.\n"
             + canonical_bytes({"bundle_digest": plan["digest"], "request": public}).decode("utf-8") + "\n").encode("utf-8")

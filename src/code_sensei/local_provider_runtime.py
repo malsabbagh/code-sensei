@@ -201,11 +201,6 @@ def prepare(store, provider, *, request, _sanitization_session=None, _sanitizati
 
 
 def budget(store, provider, *, request):
-    with privacy_task():
-        return _budget(store, provider, request=request)
-
-
-def _budget(store, provider, *, request):
     config = _configuration(store, provider)
     _check_native_roots(store, config)
     sanitization_mode = _resolve_sanitization_mode(request)
@@ -217,7 +212,8 @@ def _budget(store, provider, *, request):
         _sanitization_session=session if sanitization_mode == "sanitize-and-continue" else None,
         _sanitization_mode=sanitization_mode,
     )
-    prompt = render_prompt(plan)
+    with privacy_task():
+        prompt = render_prompt(plan)
     limits = ProviderLimits.from_dict(config["limits"])
     if len(prompt) > 1048576:
         _fail("provider_prompt_too_large", "The bounded native stdin packet exceeds one MiB; select less context.")
@@ -330,17 +326,6 @@ def _execute_codex(config, prepared, *, workspace, output_dir, owner, mode, thre
 
 def run(store, provider, *, request, output=None, _run_id=None, _admit=None, _deadline_ms=None,
         _sanitization_backend=None, _sanitization_session=None, _sanitization_mode=None, _restriction_hook=None):
-    with privacy_task():
-        return _run(store, provider, request=request, output=output, _run_id=_run_id,
-                    _admit=_admit, _deadline_ms=_deadline_ms,
-                    _sanitization_backend=_sanitization_backend,
-                    _sanitization_session=_sanitization_session,
-                    _sanitization_mode=_sanitization_mode,
-                    _restriction_hook=_restriction_hook)
-
-
-def _run(store, provider, *, request, output=None, _run_id=None, _admit=None, _deadline_ms=None,
-         _sanitization_backend=None, _sanitization_session=None, _sanitization_mode=None, _restriction_hook=None):
     """Internal reserved runs supply a UUID, an idempotent gate and a UTC epoch-ms deadline together."""
     if any(value is not None for value in (_run_id, _admit, _deadline_ms)):
         try:
@@ -377,7 +362,8 @@ def _run(store, provider, *, request, output=None, _run_id=None, _admit=None, _d
     if _admit is not None:
         _admit(config, plan)
     # In sanitize-and-continue mode, plan is already sanitized once by prepare().
-    prompt = render_prompt(plan)
+    with privacy_task():
+        prompt = render_prompt(plan)
     if len(prompt) > 1048576:
         _fail("provider_prompt_too_large", "The explicit stdin packet exceeds one MiB; select less context.")
     limits = ProviderLimits.from_dict(config["limits"])

@@ -173,6 +173,11 @@ _active: ContextVar[LocalSanitizer | None] = ContextVar(
 )
 
 
+def current_sanitizer() -> LocalSanitizer | None:
+    """Return the active task sanitizer without creating or persisting one."""
+    return _active.get()
+
+
 def active_sanitizer() -> LocalSanitizer:
     """Return the current task session, creating one for direct library callers."""
     current = _active.get()
