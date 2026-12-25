@@ -658,6 +658,18 @@ class StagedWorkflowEnvelopeTests(unittest.TestCase):
             prepare_code_task(self.store, task_input=bad_task, operation_key="op-float")
         self.assertEqual(ctx.exception.code, "invalid_number")
 
+        # project_stage_input screens sensitive credentials before projecting
+        with self.assertRaises(CodeSenseiError) as ctx:
+            project_stage_input(
+                "ImplementationPlanner",
+                {
+                    "prepared_task": self.prepared,
+                    "source_snippets": [{"path": "src/app.py", "content": "api_key=sk-1234567890abcdefghij"}],
+                    "qualified_skills": [],
+                },
+            )
+        self.assertEqual(ctx.exception.code, "sensitive_input")
+
 
 class StagedWorkflowEndToEndTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -805,6 +817,51 @@ class StagedWorkflowEndToEndTests(unittest.TestCase):
         self.assertTrue(sr2_replay["replayed"])
         self.assertEqual(sr2_replay["invocations_performed"], 0)
 
+        # RS-132F7B(a): re-recording an identical upstream artifact (same artifact_id & output_digest)
+        # under a new operation key does NOT spuriously invalidate valid dependents.
+        record_implementation_plan(
+            self.store,
+            run_id=self.run_id,
+            operation_key="k-plan-1-reaffirm",
+            prepared_task=prepared,
+            plan=_raw_plan(prepared),
+            attempt_id="plan-1-reaffirm",
+            requested_route={"provider": "local-planner", "model": "planner-v2"},
+            qualified_skills=[_skill("code-sensei-prepare")],
+        )
+        status_reaffirmed = inspect_staged_workflow(self.store, run_id=self.run_id)
+        self.assertEqual(status_reaffirmed["stages"]["Coder"]["status"], "valid")
+        self.assertEqual(status_reaffirmed["stages"]["SelfReviewer"]["status"], "valid")
+
+        # RS-132F7B(b) / RS-0C70BA: stale or mismatched explicit predecessor_digests fail closed
+        stale_digest = "f" * 64
+        with self.assertRaises(CodeSenseiError) as ctx:
+            record_coder_proposal(
+                self.store,
+                run_id=self.run_id,
+                operation_key="k-coder-stale-pred",
+                prepared_task=prepared,
+                implementation_plan=plan,
+                proposal=_raw_proposal(prepared, plan),
+                attempt_id="coder-stale",
+                requested_route={"provider": "local-default", "model": "default-v1"},
+                predecessor_digests=[prepared["digest"], plan["digest"], stale_digest],
+            )
+        self.assertEqual(ctx.exception.code, "stage_subject_mismatch")
+
+        with self.assertRaises(CodeSenseiError) as ctx:
+            record_self_review_findings(
+                self.store,
+                run_id=self.run_id,
+                operation_key="k-sr-stale-pred",
+                prepared_task=prepared,
+                findings=_raw_self_review(prepared, head=HEAD2, diff_text=DIFF2, findings=[], clean=True),
+                attempt_id="sr-stale",
+                requested_route={"provider": "local-reviewer", "model": "reviewer-v1"},
+                predecessor_digests=[stale_digest],
+            )
+        self.assertEqual(ctx.exception.code, "stage_subject_mismatch")
+
         # Partial replan: revising ImplementationPlan invalidates Coder & SelfReviewer only
         inv = invalidate_dependents(
             self.store,
@@ -823,10 +880,19 @@ class StagedWorkflowEndToEndTests(unittest.TestCase):
         self.assertEqual(status["stages"]["Coder"]["status"], "invalidated")
         self.assertEqual(status["stages"]["SelfReviewer"]["status"], "invalidated")
         self.assertEqual(status["stages"]["Coder"]["invalidated_count"], 2)
+        self.assertEqual(
+            status["stages"]["Coder"]["active_receipt"]["invalidation"]["revised_artifact_id"],
+            plan["artifact_id"],
+        )
+        self.assertEqual(
+            status["stages"]["Coder"]["active_receipt"]["invalidation"]["revised_output_digest"],
+            plan["digest"],
+        )
         self.assertIs(status["invariants"]["substitutes_for_review"], False)
         self.assertIs(status["invariants"]["substitutes_for_qa"], False)
         self.assertIs(status["invariants"]["live_multi_agent_qualified"], False)
 
+        # RS-0C70BA: stale plan digest rejected when active ImplementationPlanner was revised
         # Recording a revised ImplementationPlan also invalidates downstream automatically
         # after re-recording Coder + SelfReviewer.
         plan2_raw = _raw_plan(prepared, step_id="step-v2")
@@ -839,6 +905,19 @@ class StagedWorkflowEndToEndTests(unittest.TestCase):
             attempt_id="plan-2",
             requested_route={"provider": "local-planner", "model": "planner-v2"},
         )
+        with self.assertRaises(CodeSenseiError) as ctx:
+            record_coder_proposal(
+                self.store,
+                run_id=self.run_id,
+                operation_key="k-coder-old-plan",
+                prepared_task=prepared,
+                implementation_plan=plan,
+                proposal=_raw_proposal(prepared, plan),
+                attempt_id="coder-old-plan",
+                requested_route={"provider": "local-default", "model": "default-v1"},
+            )
+        self.assertEqual(ctx.exception.code, "stage_subject_mismatch")
+
         record_coder_proposal(
             self.store,
             run_id=self.run_id,
@@ -863,6 +942,10 @@ class StagedWorkflowEndToEndTests(unittest.TestCase):
         self.assertEqual(status_after["stages"]["PreparedTask"]["status"], "valid")
         self.assertEqual(status_after["stages"]["ImplementationPlanner"]["status"], "valid")
         self.assertEqual(status_after["stages"]["Coder"]["status"], "invalidated")
+        self.assertEqual(
+            status_after["stages"]["Coder"]["active_receipt"]["invalidation"]["revised_output_digest"],
+            status_after["stages"]["ImplementationPlanner"]["active_artifact_digest"],
+        )
 
     def test_cli_roundtrip_and_api_wiring(self) -> None:
         base = Path(self.tmp.name)

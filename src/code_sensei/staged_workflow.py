@@ -63,6 +63,18 @@ _DEPENDENTS: dict[str, tuple[str, ...]] = {
     "Coder": ("SelfReviewer",),
     "SelfReviewer": (),
 }
+_REQUIRED_UPSTREAMS: dict[str, tuple[str, ...]] = {
+    "PreparedTask": (),
+    "ImplementationPlanner": ("PreparedTask",),
+    "Coder": ("PreparedTask", "ImplementationPlanner"),
+    "SelfReviewer": ("PreparedTask",),
+}
+_OPTIONAL_UPSTREAMS: dict[str, tuple[str, ...]] = {
+    "PreparedTask": (),
+    "ImplementationPlanner": (),
+    "Coder": ("SelfReviewer",),
+    "SelfReviewer": ("ImplementationPlanner", "Coder"),
+}
 
 _HEX40 = re.compile(r"^[0-9a-f]{40}$")
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
@@ -970,6 +982,7 @@ def project_stage_input(
         _refuse("stage_projection_invalid", "Projection request must be a JSON object.", exit_code=2)
     _reject_floats_and_non_json(request)
     _reject_forbidden_history(request, label=f"{stage} projection request")
+    screen_sensitive(request)
     allowed = _PROJECT_ALLOWED_KWARGS[stage]
     extra = set(request) - allowed
     if extra:
@@ -1123,6 +1136,58 @@ def _put_blob_in_tx(store: Any, db: Any, data: bytes, *, media_type: str = "appl
     return sha
 
 
+def _validate_predecessor_receipts(
+    state: dict[str, Any],
+    *,
+    run_id: str,
+    stage: str,
+    predecessor_digests: list[str],
+) -> None:
+    """Bind ``predecessor_digests`` to currently valid active upstream receipt(s)."""
+    required_stages = _REQUIRED_UPSTREAMS[stage]
+    optional_stages = _OPTIONAL_UPSTREAMS[stage]
+    if not required_stages and not optional_stages:
+        if predecessor_digests:
+            _refuse(
+                "stage_subject_mismatch",
+                f"Stage {stage!r} cannot declare predecessor_digests.",
+            )
+        return
+
+    allowed_digests: set[str] = set()
+    missing_or_stale: list[str] = []
+    for req_stage in required_stages:
+        up_entries = state["stages"].get(req_stage, [])
+        active = up_entries[-1] if up_entries else None
+        if active is None or active.get("status") != "valid":
+            _refuse(
+                "stage_subject_mismatch",
+                f"Required upstream stage {req_stage!r} has no currently valid active receipt on run {run_id!r}.",
+            )
+        active_digest = active["output_digest"]
+        allowed_digests.add(active_digest)
+        if active_digest not in predecessor_digests:
+            missing_or_stale.append(req_stage)
+
+    for opt_stage in optional_stages:
+        up_entries = state["stages"].get(opt_stage, [])
+        active = up_entries[-1] if up_entries else None
+        if active is not None and active.get("status") == "valid":
+            allowed_digests.add(active["output_digest"])
+
+    if missing_or_stale:
+        _refuse(
+            "stage_subject_mismatch",
+            f"Stage {stage!r} predecessor_digests missing currently valid active digest for {missing_or_stale}.",
+        )
+    unexpected = [d for d in predecessor_digests if d not in allowed_digests]
+    if unexpected:
+        _refuse(
+            "stage_subject_mismatch",
+            f"Stage {stage!r} predecessor_digests contains stale or mismatched digest(s) {unexpected}.",
+        )
+
+
 def _persist_stage_record(
     store: Any,
     *,
@@ -1134,8 +1199,6 @@ def _persist_stage_record(
     receipt: dict[str, Any],
 ) -> dict[str, Any]:
     _nonempty_str(operation_key, "operation_key", code="stage_artifact_invalid")
-    artifact_blob_sha = store.put_blob(canonical_bytes(artifact), media_type="application/json")["sha256"]
-    receipt_blob_sha = store.put_blob(canonical_bytes(receipt), media_type="application/json")["sha256"]
     op_setting = _op_key(run_id, stage, operation_key)
 
     with store.transaction() as db:
@@ -1158,19 +1221,33 @@ def _persist_stage_record(
             }
 
         state = _load_state(db, run_id)
+        _validate_predecessor_receipts(
+            state,
+            run_id=run_id,
+            stage=stage,
+            predecessor_digests=receipt["predecessor_digests"],
+        )
+
         entries = list(state["stages"].get(stage, []))
         # Revising an upstream stage artifact invalidates only currently valid dependent receipts.
         prior_active = entries[-1] if entries else None
-        if prior_active is not None and prior_active.get("output_digest") != receipt["output_digest"]:
+        if prior_active is not None and (
+            prior_active.get("output_digest") != receipt["output_digest"]
+            or prior_active.get("artifact_id") != receipt["artifact_id"]
+        ):
             _invalidate_stages_in_state(
                 store,
                 db,
                 state,
                 stages=_DEPENDENTS[stage],
                 revised_stage=stage,
+                revised_artifact_id=artifact["artifact_id"],
+                revised_output_digest=receipt["output_digest"],
                 reason=f"Upstream stage {stage} revised to artifact {artifact['artifact_id']}.",
             )
 
+        artifact_blob_sha = _put_blob_in_tx(store, db, canonical_bytes(artifact), media_type="application/json")
+        receipt_blob_sha = _put_blob_in_tx(store, db, canonical_bytes(receipt), media_type="application/json")
         entries.append({
             "operation_id": operation_key,
             "artifact_id": artifact["artifact_id"],
@@ -1209,6 +1286,8 @@ def _invalidate_stages_in_state(
     stages: tuple[str, ...],
     revised_stage: str,
     reason: str,
+    revised_artifact_id: str | None = None,
+    revised_output_digest: str | None = None,
 ) -> list[str]:
     invalidated: list[str] = []
     ts = _now()
@@ -1223,6 +1302,8 @@ def _invalidate_stages_in_state(
                     "status": "invalidated",
                     "invalidation": {
                         "revised_stage": revised_stage,
+                        "revised_artifact_id": revised_artifact_id,
+                        "revised_output_digest": revised_output_digest,
                         "reason": reason,
                         "invalidated_at": ts,
                     },
@@ -1648,12 +1729,16 @@ def invalidate_dependents(
     reason = _nonempty_str(reason, "reason", code="stage_artifact_invalid")
     with store.transaction() as db:
         state = _load_state(db, run_id)
+        revised_entries = state["stages"].get(revised_stage, [])
+        revised_active = revised_entries[-1] if revised_entries else None
         invalidated = _invalidate_stages_in_state(
             store,
             db,
             state,
             stages=_DEPENDENTS[revised_stage],
             revised_stage=revised_stage,
+            revised_artifact_id=revised_active.get("artifact_id") if revised_active else None,
+            revised_output_digest=revised_active.get("output_digest") if revised_active else None,
             reason=reason,
         )
         _save_state(db, run_id, state)
