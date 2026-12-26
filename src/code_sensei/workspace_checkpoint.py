@@ -302,7 +302,56 @@ def _load_json_no_symlink(path: Path, *, max_bytes: int = 16 * 1024 * 1024) -> A
 
 
 def _atomic_write_private(path: Path, raw: bytes, *, immutable: bool = False) -> None:
-    """Atomically write private bytes (0o600) without following symlinks."""
+    """Atomically write private bytes (0o600) using descriptor-relative checks where supported."""
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    _require_regular_non_symlink_path(path.parent, allow_missing=False, expect_dir=True)
+    use_dir_fd = (
+        os.name == "posix"
+        and hasattr(os, "O_DIRECTORY")
+        and os.replace in os.supports_dir_fd
+        and os.lstat in os.supports_dir_fd
+    )
+    if use_dir_fd:
+        dir_flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
+        parent_fd = os.open(path.parent, dir_flags)
+        tmp_name: str | None = None
+        try:
+            try:
+                info = os.lstat(path.name, dir_fd=parent_fd)
+            except FileNotFoundError:
+                info = None
+            if info is not None:
+                if stat.S_ISLNK(info.st_mode):
+                    _refuse("unsafe_workspace_path", f"Symlink path is refused: {path}.", exit_code=3)
+                if not stat.S_ISREG(info.st_mode):
+                    _refuse("unsafe_workspace_path", f"Expected regular file path: {path}.", exit_code=3)
+                if immutable:
+                    rfd = os.open(path.name, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0), dir_fd=parent_fd)
+                    with os.fdopen(rfd, "rb") as rfh:
+                        existing = rfh.read()
+                    if existing == raw:
+                        return
+                    _refuse("workspace_artifact_conflict", f"Immutable workspace file already exists with different content: {path.name}.", exit_code=4)
+            fd, tmp_name = tempfile.mkstemp(prefix=".ws-", dir=path.parent)
+            if hasattr(os, "fchmod"):
+                os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(raw)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(Path(tmp_name).name, path.name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+            tmp_name = None
+        except OSError as exc:
+            raise CodeSenseiError("unsafe_workspace_path", f"Cannot safely write {path.name}: {exc}", exit_code=3) from exc
+        finally:
+            if tmp_name is not None:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+            os.close(parent_fd)
+        return
+
     if path.exists() or path.is_symlink():
         _require_regular_non_symlink_path(path, allow_missing=False, expect_dir=False)
         if immutable:
@@ -310,8 +359,6 @@ def _atomic_write_private(path: Path, raw: bytes, *, immutable: bool = False) ->
             if existing == raw:
                 return
             _refuse("workspace_artifact_conflict", f"Immutable workspace file already exists with different content: {path.name}.", exit_code=4)
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    _require_regular_non_symlink_path(path.parent, allow_missing=False, expect_dir=True)
     fd, tmp_name = tempfile.mkstemp(prefix=".ws-", dir=path.parent)
     try:
         if hasattr(os, "fchmod"):
@@ -1928,7 +1975,12 @@ def _map_core_workflow_export(
     for nev in native_events:
         ev_id = str(nev["event_id"])[:128]
         ev_ack = "unknown" if nev["type"] in {"effect.unknown"} else ack
-        ev_next = "hold" if ev_ack == "unknown" else next_action
+        if ev_ack == "unknown":
+            ev_next = "hold"
+        elif ev_ack in {"dispatched_unacknowledged", "intent_committed", "receipt_staged"}:
+            ev_next = "inspect" if authority_mode == "read_only_replica" else "reconcile"
+        else:
+            ev_next = next_action
         events.append({
             "schema": SCHEMA_EVENT,
             "contract_version": CONTRACT_VERSION,
@@ -2083,7 +2135,7 @@ def export_code_run_to_workspace(
     from .store import Store
 
     rdir = run_directory(sensei_root, PRODUCT, run_namespace)
-    manifest = validate_run_manifest(_load_json_no_symlink(rdir / RUN_MANIFEST_FILENAME))
+    manifest = require_writer_eligible(sensei_root, run_namespace=run_namespace)
     native_run_id = manifest["native_run_id"]
     corr_id = correlation_id or f"CORR-{run_namespace}"
 
@@ -2733,6 +2785,8 @@ def attach_secondary_runner_writer(
     expected_store_uuid_sha256: str,
     expected_subject_ref: str,
     writer_authorized: bool = False,
+    writer_id: str | None = None,
+    expected_fence_token: str | None = None,
 ) -> dict[str, Any]:
     """Gate cold secondary-runner writer recovery with explicit backend, identity, and fence checks.
 
@@ -2780,8 +2834,32 @@ def attach_secondary_runner_writer(
         _refuse("subject_mismatch", "Secondary runner subject_ref does not match original run manifest.", exit_code=4)
 
     state_dir = manifest["native_store"].get("adopted_from") or str(rdir / "checkpoints" / NATIVE_STATE_SUBDIR)
-    # Open exclusively via existing_only (never auto-init) and verify store identity + fence.
+    # Open exclusively via existing_only (never auto-init) and verify store identity + durable fence.
+    import contextlib as _contextlib
+    import uuid as _uuid
+
+    lock_fd = None
     try:
+        if os.name == "posix":
+            import fcntl
+            lock_path = Path(state_dir) / "maintenance.lock"
+            if lock_path.exists() or lock_path.is_symlink():
+                _require_regular_non_symlink_path(lock_path, allow_missing=False, expect_dir=False)
+                try:
+                    lock_fd = os.open(lock_path, os.O_RDWR | getattr(os, "O_NOFOLLOW", 0))
+                    fcntl.flock(lock_fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    return {
+                        "eligible": False,
+                        "state": "held",
+                        "writer_eligibility": "held_requires_reconcile",
+                        "next_safe_action": "hold",
+                        "reason": "concurrent_writer_active",
+                        "run_namespace": run_namespace,
+                    }
+                except OSError as exc:
+                    raise CodeSenseiError("unsafe_workspace_path", f"Cannot safely lock maintenance.lock: {exc}", exit_code=3) from exc
+
         with Store(state_dir, _existing_only=True) as native_store:
             actual_uuid_sha = _sha256_text(native_store.store_uuid)
             if actual_uuid_sha != expected_store_uuid_sha256 or actual_uuid_sha != manifest["native_store"]["identity_sha256"]:
@@ -2805,38 +2883,18 @@ def attach_secondary_runner_writer(
                     "lease_generation": lease_gen,
                     "run_namespace": run_namespace,
                 }
-            # Probe run dispatch guard non-blockingly when native_run_id is a canonical UUID.
+            # Probe run dispatch guard non-blockingly and hold it while claiming durable fence.
             try:
-                import uuid as _uuid
                 _uuid.UUID(manifest["native_run_id"])
                 is_uuid = True
             except (ValueError, TypeError):
                 is_uuid = False
-            if is_uuid:
-                try:
-                    with native_store.guard(manifest["native_run_id"], "dispatch"):
-                        pass
-                except CodeSenseiError as exc:
-                    if exc.code == "operation_in_progress":
-                        return {
-                            "eligible": False,
-                            "state": "held",
-                            "writer_eligibility": "held_requires_reconcile",
-                            "next_safe_action": "hold",
-                            "reason": "concurrent_writer_active",
-                            "run_namespace": run_namespace,
-                        }
-                    raise
-            # Probe maintenance lock non-blockingly via shared flock check to confirm no exclusive maintenance holder.
-            if os.name == "posix":
-                import fcntl
-                lock_path = Path(state_dir) / "maintenance.lock"
-                if lock_path.exists():
-                    fd = os.open(lock_path, os.O_RDWR | getattr(os, "O_NOFOLLOW", 0))
+            with _contextlib.ExitStack() as _stack:
+                if is_uuid and os.name == "posix":
                     try:
-                        try:
-                            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
-                        except BlockingIOError:
+                        _stack.enter_context(native_store.guard(manifest["native_run_id"], "dispatch"))
+                    except CodeSenseiError as exc:
+                        if exc.code == "operation_in_progress":
                             return {
                                 "eligible": False,
                                 "state": "held",
@@ -2845,8 +2903,39 @@ def attach_secondary_runner_writer(
                                 "reason": "concurrent_writer_active",
                                 "run_namespace": run_namespace,
                             }
-                    finally:
-                        os.close(fd)
+                        raise
+                fence_key = f"secondary-writer-fence:{manifest['native_run_id']}"
+                with native_store.transaction() as db:
+                    row = db.execute("SELECT document FROM settings WHERE name=?", (fence_key,)).fetchone()
+                    existing_fence = _parse_strict_json(row[0].encode("utf-8")) if row is not None else None
+                    if (
+                        isinstance(existing_fence, dict)
+                        and existing_fence.get("active") is True
+                        and expected_fence_token != existing_fence.get("fence_token")
+                    ):
+                        return {
+                            "eligible": False,
+                            "state": "held",
+                            "writer_eligibility": "held_requires_reconcile",
+                            "next_safe_action": "hold",
+                            "reason": "concurrent_writer_active",
+                            "run_namespace": run_namespace,
+                        }
+                    prev_gen = int(existing_fence.get("fence_generation", 0)) if isinstance(existing_fence, dict) else 0
+                    new_gen = prev_gen + 1
+                    new_token = str(_uuid.uuid4())
+                    fence_doc = {
+                        "active": True,
+                        "fence_generation": new_gen,
+                        "fence_token": new_token,
+                        "writer_id": writer_id or "secondary-runner",
+                        "subject_ref": expected_subject_ref,
+                        "acquired_at": _now(),
+                    }
+                    db.execute(
+                        "INSERT INTO settings VALUES (?, ?) ON CONFLICT(name) DO UPDATE SET document=excluded.document",
+                        (fence_key, _canonical_json(fence_doc).decode("utf-8")),
+                    )
             return {
                 "eligible": True,
                 "state": "writer_eligible",
@@ -2856,10 +2945,48 @@ def attach_secondary_runner_writer(
                 "state_dir": str(state_dir),
                 "store_uuid_sha256": actual_uuid_sha,
                 "lease_generation": lease_gen,
+                "fence_token": new_token,
+                "fence_generation": new_gen,
                 "storage_backend": backend,
             }
     except sqlite3.Error as exc:
         raise CodeSenseiError("store_unavailable", f"Original private store unavailable for secondary runner: {exc}", exit_code=5) from exc
+    finally:
+        if lock_fd is not None:
+            os.close(lock_fd)
+
+
+def release_secondary_runner_fence(
+    sensei_root: str | Path,
+    *,
+    run_namespace: str,
+    fence_token: str,
+) -> dict[str, Any]:
+    """Release an active secondary-runner writer fence when the holder presents the matching token."""
+    from .store import Store
+
+    rdir = run_directory(sensei_root, PRODUCT, run_namespace)
+    manifest = validate_run_manifest(_load_json_no_symlink(rdir / RUN_MANIFEST_FILENAME))
+    state_dir = manifest["native_store"].get("adopted_from") or str(rdir / "checkpoints" / NATIVE_STATE_SUBDIR)
+    fence_key = f"secondary-writer-fence:{manifest['native_run_id']}"
+    with Store(state_dir, _existing_only=True) as native_store:
+        with native_store.transaction() as db:
+            row = db.execute("SELECT document FROM settings WHERE name=?", (fence_key,)).fetchone()
+            if row is None:
+                return {"released": False, "reason": "fence_not_found", "run_namespace": run_namespace}
+            existing_fence = _parse_strict_json(row[0].encode("utf-8"))
+            if not isinstance(existing_fence, dict) or existing_fence.get("fence_token") != fence_token:
+                _refuse("fence_token_mismatch", "Fence token does not match active secondary writer owner.", exit_code=4)
+            updated = {**existing_fence, "active": False, "released_at": _now()}
+            db.execute(
+                "INSERT INTO settings VALUES (?, ?) ON CONFLICT(name) DO UPDATE SET document=excluded.document",
+                (fence_key, _canonical_json(updated).decode("utf-8")),
+            )
+            return {
+                "released": True,
+                "fence_generation": updated.get("fence_generation"),
+                "run_namespace": run_namespace,
+            }
 
 
 def inspect_code_workspace_run(sensei_root: str | Path, *, run_namespace: str) -> dict[str, Any]:
@@ -2886,12 +3013,19 @@ def inspect_code_workspace_run(sensei_root: str | Path, *, run_namespace: str) -
     }
 
 
-def verify_manager_124_fixtures(fixtures_dir: str | Path) -> dict[str, Any]:
+def verify_manager_124_fixtures(fixtures_dir: str | Path, *, allow_unpinned: bool = False) -> dict[str, Any]:
     """Validate pinned Manager #124 golden fixtures against Code's standalone validator."""
     base = Path(fixtures_dir)
     manifest_path = base / "MANIFEST.json"
     raw_manifest = manifest_path.read_bytes()
     actual_sha = _sha256_bytes(raw_manifest)
+    matches_pin = actual_sha == MANAGER_124_FIXTURE_MANIFEST_SHA256
+    if not matches_pin and not allow_unpinned:
+        _refuse(
+            "fixture_integrity",
+            f"Fixture manifest SHA-256 {actual_sha} does not match pinned {MANAGER_124_FIXTURE_MANIFEST_SHA256}.",
+            exit_code=3,
+        )
     manifest = _parse_strict_json(raw_manifest)
     if manifest.get("contract_version") != CONTRACT_VERSION or manifest.get("layout_version") != WORKSPACE_LAYOUT_VERSION:
         _refuse("unsupported_schema_version", "Fixture manifest version mismatch.", exit_code=3)
@@ -3009,9 +3143,9 @@ def verify_manager_124_fixtures(fixtures_dir: str | Path) -> dict[str, Any]:
         checked += 1
 
     return {
-        "verified": True,
+        "verified": matches_pin or allow_unpinned,
         "manifest_sha256": actual_sha,
-        "matches_pinned_sha256": actual_sha == MANAGER_124_FIXTURE_MANIFEST_SHA256,
+        "matches_pinned_sha256": matches_pin,
         "entries_checked": checked,
         "invalid_controls_verified": invalid_verified,
     }

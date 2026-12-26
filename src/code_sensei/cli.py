@@ -39,6 +39,18 @@ def _host_commands(parser):
             p.add_argument("--patch-output")
 
 
+def _merge_workspace_cli_flags(args) -> tuple[list[str], str | None]:
+    roots = list(getattr(args, "sensei_dir", None) or ()) + list(getattr(args, "sub_sensei_dir", None) or ())
+    root_cfg = getattr(args, "workspace_config", None)
+    sub_cfg = getattr(args, "sub_workspace_config", None)
+    if root_cfg and sub_cfg:
+        p1 = os.path.normpath(os.path.abspath(os.path.expanduser(root_cfg)))
+        p2 = os.path.normpath(os.path.abspath(os.path.expanduser(sub_cfg)))
+        if p1 != p2:
+            raise CodeSenseiError("conflicting_workspace_root", "Conflicting --workspace-config paths were provided.", exit_code=2)
+    return roots, sub_cfg or root_cfg
+
+
 def parser():
     root = argparse.ArgumentParser(prog="code-sensei", description="Local development tasks with configured experimental providers and manual patch review.")
     root.add_argument("--version", action="version", version=f"code-sensei {__version__} (API/schema 1.0)")
@@ -46,9 +58,12 @@ def parser():
     root.add_argument("--sensei-dir", action="append", default=None)
     root.add_argument("--workspace-config")
     root.add_argument("--json", action="store_true")
+    ws_parent = argparse.ArgumentParser(add_help=False)
+    ws_parent.add_argument("--sensei-dir", dest="sub_sensei_dir", action="append", default=None)
+    ws_parent.add_argument("--workspace-config", dest="sub_workspace_config")
     sub = root.add_subparsers(dest="command", required=True)
     def command(name):
-        p = sub.add_parser(name)
+        p = sub.add_parser(name, parents=[ws_parent])
         p.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
         return p
     p = command("guide"); p.add_argument("name", nargs="?", default="fixture", choices=("fixture", "operations", "contracts", "qualification", "ordered"))
@@ -237,8 +252,6 @@ def parser():
             "verify-fixtures",
         ),
     )
-    ws.add_argument("--sensei-dir", dest="ws_sensei_dir", action="append", default=None)
-    ws.add_argument("--workspace-config", dest="ws_config")
     ws.add_argument("--repository-id")
     ws.add_argument("--run-id")
     ws.add_argument("--subject-ref")
@@ -519,13 +532,7 @@ def main(argv=None):
             return 0
         if args.command == "workspace":
             from . import workspace_checkpoint as wsc
-            combined_cli_roots = list(args.sensei_dir or ()) + list(args.ws_sensei_dir or ())
-            if args.workspace_config and args.ws_config:
-                p1 = os.path.normpath(os.path.abspath(os.path.expanduser(args.workspace_config)))
-                p2 = os.path.normpath(os.path.abspath(os.path.expanduser(args.ws_config)))
-                if p1 != p2:
-                    raise CodeSenseiError("conflicting_workspace_root", "Conflicting --workspace-config paths were provided.", exit_code=2)
-            cfg_path = args.ws_config or args.workspace_config
+            combined_cli_roots, cfg_path = _merge_workspace_cli_flags(args)
             resolved = wsc.resolve_sensei_root(
                 cli_state_dir=args.state_dir,
                 explicit_roots=combined_cli_roots or None,
@@ -604,12 +611,13 @@ def main(argv=None):
             return 0
         # Validate optional --sensei-dir / SENSEI_DIR / --workspace-config before opening Store.
         effective_sensei_root = None
-        if args.sensei_dir is not None or args.workspace_config is not None or "SENSEI_DIR" in os.environ:
+        combined_cli_roots, cfg_path = _merge_workspace_cli_flags(args)
+        if combined_cli_roots or cfg_path is not None or "SENSEI_DIR" in os.environ:
             from . import workspace_checkpoint as wsc
             ws_resolved = wsc.resolve_sensei_root(
                 cli_state_dir=args.state_dir,
-                explicit_roots=args.sensei_dir,
-                config_path=args.workspace_config,
+                explicit_roots=combined_cli_roots or None,
+                config_path=cfg_path,
             )
             if ws_resolved["configured"]:
                 effective_sensei_root = ws_resolved["root"]
@@ -627,7 +635,14 @@ def main(argv=None):
             if ws_ns:
                 from . import workspace_checkpoint as wsc
                 ws_run_dir = wsc.run_directory(effective_sensei_root, wsc.PRODUCT, ws_ns)
-                ws_manifest = wsc.validate_run_manifest(wsc._load_json_no_symlink(ws_run_dir / wsc.RUN_MANIFEST_FILENAME))
+                try:
+                    ws_manifest = wsc.validate_run_manifest(wsc._load_json_no_symlink(ws_run_dir / wsc.RUN_MANIFEST_FILENAME))
+                except OSError as exc:
+                    raise CodeSenseiError(
+                        "invalid_workspace_root",
+                        f"Cannot read workspace run manifest for {ws_ns!r}: {exc}",
+                        exit_code=3,
+                    ) from exc
                 if not lookup and not inspect:
                     wsc.require_writer_eligible(effective_sensei_root, run_namespace=ws_ns)
                 chosen_state_dir = ws_manifest["native_store"].get("adopted_from") or str(ws_run_dir / "checkpoints" / wsc.NATIVE_STATE_SUBDIR)

@@ -690,6 +690,51 @@ class CheckpointWorkspaceTests(unittest.TestCase):
         self.assertTrue(ok_sec["eligible"])
         self.assertEqual(ok_sec["state"], "writer_eligible")
         self.assertEqual(ok_sec["store_uuid_sha256"], hosted_uuid_sha)
+        self.assertEqual(ok_sec["fence_generation"], 1)
+        tok1 = ok_sec["fence_token"]
+        self.assertTrue(tok1)
+        # Second un-tokenized attach is held by active fence; matching token succeeds; release clears it.
+        held_fence = wsc.attach_secondary_runner_writer(
+            self.ws_root,
+            run_namespace=ws_h["run_namespace"],
+            storage_backend=hosted_backend,
+            expected_store_uuid_sha256=hosted_uuid_sha,
+            expected_subject_ref=self.subject_ref,
+            writer_authorized=True,
+        )
+        self.assertFalse(held_fence["eligible"])
+        self.assertEqual(held_fence["reason"], "concurrent_writer_active")
+        renewed = wsc.attach_secondary_runner_writer(
+            self.ws_root,
+            run_namespace=ws_h["run_namespace"],
+            storage_backend=hosted_backend,
+            expected_store_uuid_sha256=hosted_uuid_sha,
+            expected_subject_ref=self.subject_ref,
+            writer_authorized=True,
+            expected_fence_token=tok1,
+        )
+        self.assertTrue(renewed["eligible"])
+        self.assertEqual(renewed["fence_generation"], 2)
+        with self.assertRaises(CodeSenseiError) as ctx_tok:
+            wsc.release_secondary_runner_fence(self.ws_root, run_namespace=ws_h["run_namespace"], fence_token="wrong-token")
+        self.assertEqual(ctx_tok.exception.code, "fence_token_mismatch")
+        rel = wsc.release_secondary_runner_fence(self.ws_root, run_namespace=ws_h["run_namespace"], fence_token=renewed["fence_token"])
+        self.assertTrue(rel["released"])
+        re_acq = wsc.attach_secondary_runner_writer(
+            self.ws_root,
+            run_namespace=ws_h["run_namespace"],
+            storage_backend=hosted_backend,
+            expected_store_uuid_sha256=hosted_uuid_sha,
+            expected_subject_ref=self.subject_ref,
+            writer_authorized=True,
+        )
+        self.assertTrue(re_acq["eligible"])
+        self.assertEqual(re_acq["fence_generation"], 3)
+
+        # Exporting into a read_only_replica fails closed.
+        with self.assertRaises(CodeSenseiError) as ctx_ro_exp:
+            wsc.export_code_run_to_workspace(replica_root, run_namespace=ws["run_namespace"])
+        self.assertEqual(ctx_ro_exp.exception.code, "readonly_copy_cannot_write")
 
         # 5. unavailable manifest backend -> held_requires_reconcile & require_writer_eligible refuses
         run_u = str(uuid.uuid4())
@@ -1165,6 +1210,199 @@ class CheckpointWorkspaceTests(unittest.TestCase):
             self.assertEqual(ctx_build_mismatch.exception.code, "staged_build_corrupt")
             # Stale candidate_commit blob was refused fail-closed with zero duplicate builds.
             self.assertEqual(int(build_marker.read_text()), 1)
+
+    def test_round2_review_regressions(self) -> None:
+        # 1. verify_manager_124_fixtures refuses tampered/unpinned MANIFEST.json.
+        bad_fix = self.root / "bad-fixtures"
+        bad_fix.mkdir()
+        (bad_fix / "MANIFEST.json").write_text(json.dumps({"contract_version": "1.0.0", "layout_version": 1, "entries": []}), encoding="utf-8")
+        with self.assertRaises(CodeSenseiError) as ctx_pin:
+            wsc.verify_manager_124_fixtures(bad_fix)
+        self.assertEqual(ctx_pin.exception.code, "fixture_integrity")
+
+        # 2. Terminal frozen-run replay in reconcile rejects changed authority_digest.
+        repo_f, base_f = _init_repo(self.root)
+        run_f = str(uuid.uuid4())
+        ws_f = wsc.init_code_run_workspace(self.ws_root, repository_id="github:demo/r2-auth", native_run_id=run_f, subject_ref=self.subject_ref)
+        calls_f: list[dict] = []
+        with Store(ws_f["state_dir"]) as st_f:
+            run_staged_workflow(
+                st_f, repository=repo_f, base_commit=base_f, config=_config(), task=_task(),
+                run_id=run_f, operation_key="op-r2-auth", max_repairs=0, stage_executor=_make_executor(calls_f),
+                authority_digest="a" * 64,
+            )
+            with self.assertRaises(CodeSenseiError) as ctx_r2_auth:
+                reconcile_staged_workflow(
+                    st_f, run_id=run_f, repository=repo_f, base_commit=base_f, config=_config(), task=_task(),
+                    operation_key="op-r2-auth", max_repairs=0, stage_executor=_make_executor(calls_f),
+                    authority_digest="b" * 64,
+                )
+            self.assertEqual(ctx_r2_auth.exception.code, "stage_replay_conflict")
+
+        # 3. Concurrent reconcile lock returns held without mutating journal.
+        repo_l, base_l = _init_repo(self.root)
+        run_l = str(uuid.uuid4())
+        ws_l = wsc.init_code_run_workspace(self.ws_root, repository_id="github:demo/r2-lock", native_run_id=run_l, subject_ref=self.subject_ref)
+        calls_l: list[dict] = []
+        with Store(ws_l["state_dir"]) as st_l:
+            def crash_plan(ev: str, _entry: dict) -> None:
+                if ev == "after_launch_intent:ImplementationPlanner":
+                    raise _InjectedCrash("plan_launch")
+            with self.assertRaises(_InjectedCrash):
+                run_staged_workflow(
+                    st_l, repository=repo_l, base_commit=base_l, config=_config(), task=_task(),
+                    run_id=run_l, operation_key="op-r2-lock", max_repairs=0, stage_executor=_make_executor(calls_l),
+                    _checkpoint_hook=crash_plan,
+                )
+            st_l.set_setting(f"staged-workflow-reconcile-lock:{run_l}", {"run_id": run_l})
+            held_lock = reconcile_staged_workflow(
+                st_l, run_id=run_l, repository=repo_l, base_commit=base_l, config=_config(), task=_task(),
+                operation_key="op-r2-lock", max_repairs=0, stage_executor=_make_executor(calls_l),
+            )
+            self.assertEqual(held_lock["state"], "held")
+            self.assertEqual(held_lock["reason"], "concurrent_reconcile_active")
+            # Remove lock and verify unknown stage key on not_sent holds cleanly as probe_output_invalid.
+            with st_l.transaction() as db:
+                db.execute("DELETE FROM settings WHERE name=?", (f"staged-workflow-reconcile-lock:{run_l}",))
+            jl = st_l.setting(_ckpt_key(run_l))
+            jl["stages"]["bogus-stage"] = {
+                "workspace_stage_id": "code:plan",
+                "sequence": 99,
+                "acknowledgment_state": "dispatched_unacknowledged",
+                "execution_state": "running",
+                "effect_certainty": "pending",
+                "next_safe_action": "reconcile",
+                "dispatched": True,
+                "at": "2026-12-26T00:00:00Z",
+            }
+            st_l.set_setting(_ckpt_key(run_l), jl)
+            held_ns = reconcile_staged_workflow(
+                st_l, run_id=run_l, repository=repo_l, base_commit=base_l, config=_config(), task=_task(),
+                operation_key="op-r2-lock", max_repairs=0, stage_executor=_make_executor(calls_l),
+                original_status_probe=lambda _stage, _entry: {"status": "not_sent"},
+            )
+            self.assertEqual(held_ns["state"], "held")
+            self.assertEqual(held_ns["reason"], "probe_output_invalid")
+
+            # Valid not_sent probe clears stale wire_blob_sha/observed_route/usage_cost/calls.
+            jl2 = st_l.setting(_ckpt_key(run_l))
+            jl2["stages"].pop("bogus-stage", None)
+            jl2["stages"]["plan"]["wire_blob_sha"] = "0" * 64
+            jl2["stages"]["plan"]["observed_route"] = {"provider": "claude-code", "model": "sonnet"}
+            jl2["stages"]["plan"]["usage_cost"] = {"provider": "claude-code", "usage": {"input_tokens": 1, "output_tokens": 1}}
+            jl2["stages"]["plan"]["calls"] = 1
+            jl2["stages"]["plan"]["acknowledgment_state"] = "dispatched_unacknowledged"
+            jl2["stages"]["plan"]["dispatched"] = True
+            st_l.set_setting(_ckpt_key(run_l), jl2)
+            # Corrupt sha won't pass preflight; use a real blob sha instead.
+            real_blob = st_l.put_blob(b"{}", media_type="application/json")["sha256"]
+            jl2["stages"]["plan"]["wire_blob_sha"] = real_blob
+            st_l.set_setting(_ckpt_key(run_l), jl2)
+            res_ns = reconcile_staged_workflow(
+                st_l, run_id=run_l, repository=repo_l, base_commit=base_l, config=_config(), task=_task(),
+                operation_key="op-r2-lock", max_repairs=0, stage_executor=_make_executor(calls_l),
+                original_status_probe=lambda stage, _entry: {"status": "not_sent"} if stage == "plan" else {"status": "unknown"},
+            )
+            self.assertTrue(res_ns["verified_pass"])
+            self.assertEqual(len(calls_l), 3)
+
+        # 4. Saved verified build blob with mismatched output_sha256 fails closed as staged_build_corrupt.
+        repo_b, base_b = _init_repo(self.root)
+        run_b = str(uuid.uuid4())
+        bmark = self.root / "r2-build.count"
+        ws_b = wsc.init_code_run_workspace(self.ws_root, repository_id="github:demo/r2-build", native_run_id=run_b, subject_ref=self.subject_ref)
+        tb = _task(check_marker=bmark, build_mode="required")
+        tb["checks"][0]["command"] = [sys.executable, "-c", "import app; assert app.greet() == 'new'"]
+        calls_b: list[dict] = []
+        with Store(ws_b["state_dir"]) as st_b:
+            def crash_build(ev: str, _entry: dict) -> None:
+                if ev == "after_build_before_ack":
+                    raise _InjectedCrash("after_build")
+            with self.assertRaises(_InjectedCrash):
+                run_staged_workflow(
+                    st_b, repository=repo_b, base_commit=base_b, config=_config(), task=tb,
+                    run_id=run_b, operation_key="op-r2-build", max_repairs=0, stage_executor=_make_executor(calls_b),
+                    _checkpoint_hook=crash_build,
+                )
+            jb = st_b.setting(_ckpt_key(run_b))
+            br_doc = json.loads(st_b.get_blob(jb["stages"]["build-receipt"]["build_receipt_blob_sha"]))
+            br_doc["expected_build_sha"] = "e" * 64
+            new_sha = st_b.put_blob(json.dumps(br_doc, sort_keys=True).encode("utf-8"), media_type="application/json")["sha256"]
+            jb["stages"]["build-receipt"]["build_receipt_blob_sha"] = new_sha
+            st_b.set_setting(_ckpt_key(run_b), jb)
+            with self.assertRaises(CodeSenseiError) as ctx_b:
+                reconcile_staged_workflow(
+                    st_b, run_id=run_b, repository=repo_b, base_commit=base_b, config=_config(), task=tb,
+                    operation_key="op-r2-build", max_repairs=0, stage_executor=_make_executor(calls_b),
+                )
+            self.assertEqual(ctx_b.exception.code, "staged_build_corrupt")
+            self.assertEqual(int(bmark.read_text()), 1)
+
+        # 5. Saved handoff blob with mismatched plan_digest fails closed as staged_handoff_corrupt.
+        repo_h, base_h = _init_repo(self.root)
+        run_h = str(uuid.uuid4())
+        ws_h = wsc.init_code_run_workspace(self.ws_root, repository_id="github:demo/r2-handoff", native_run_id=run_h, subject_ref=self.subject_ref)
+        calls_h: list[dict] = []
+        with Store(ws_h["state_dir"]) as st_h:
+            def crash_ho(ev: str, _entry: dict) -> None:
+                if ev == "after_handoff_before_status":
+                    raise _InjectedCrash("after_handoff")
+            with self.assertRaises(_InjectedCrash):
+                run_staged_workflow(
+                    st_h, repository=repo_h, base_commit=base_h, config=_config(), task=_task(),
+                    run_id=run_h, operation_key="op-r2-ho", max_repairs=0, stage_executor=_make_executor(calls_h),
+                    _checkpoint_hook=crash_ho,
+                )
+            jh = st_h.setting(_ckpt_key(run_h))
+            jh["stages"]["handoff"]["plan_digest"] = "0" * 64
+            st_h.set_setting(_ckpt_key(run_h), jh)
+            with self.assertRaises(CodeSenseiError) as ctx_ho:
+                reconcile_staged_workflow(
+                    st_h, run_id=run_h, repository=repo_h, base_commit=base_h, config=_config(), task=_task(),
+                    operation_key="op-r2-ho", max_repairs=0, stage_executor=_make_executor(calls_h),
+                )
+            self.assertEqual(ctx_ho.exception.code, "staged_handoff_corrupt")
+
+        # 6. _map_core_workflow_export derives per-event next_safe_action from ev_ack.
+        run_ev = str(uuid.uuid4())
+        ws_ev = wsc.init_code_run_workspace(self.ws_root, repository_id="github:demo/r2-ev", native_run_id=run_ev, subject_ref=self.subject_ref)
+        fake_run = {
+            "kind": "task_run",
+            "run_id": run_ev,
+            "state": "running",
+            "revision": 2,
+            "lease_generation": 1,
+            "active_attempt_id": "att-1",
+            "attempts": [{"attempt_id": "att-1"}],
+            "pending_effect_ids": [],
+            "candidate": None,
+            "publication": None,
+            "updated_at": "2026-12-26T00:00:00Z",
+            "extensions": {},
+        }
+        fake_events = [
+            {"event_id": "e1", "seq": 1, "type": "attempt.started", "at": "2026-12-26T00:00:00Z"},
+            {"event_id": "e2", "seq": 2, "type": "effect.unknown", "at": "2026-12-26T00:00:01Z"},
+        ]
+        with Store(ws_ev["state_dir"]) as st_ev:
+            with mock.patch.object(Store, "run", return_value=fake_run), mock.patch.object(Store, "events", return_value=fake_events):
+                _, exported_evs = wsc._map_core_workflow_export(
+                    st_ev, ws_ev["manifest"], Path(ws_ev["run_dir"]), run_id=run_ev, correlation_id="CORR-1",
+                )
+        by_id = {e["event_id"]: e for e in exported_evs}
+        self.assertEqual(by_id["e1"]["acknowledgment_state"], "dispatched_unacknowledged")
+        self.assertEqual(by_id["e1"]["next_safe_action"], "reconcile")
+        self.assertEqual(by_id["e2"]["acknowledgment_state"], "unknown")
+        self.assertEqual(by_id["e2"]["next_safe_action"], "hold")
+
+        # 7. CLI missing manifest for --workspace-namespace fails with structured CodeSenseiError (not traceback).
+        rc_miss, out_miss = _run_cli(
+            "--sensei-dir", str(self.ws_root), "--json",
+            "staged-workflow", "replay", "--run-id", str(uuid.uuid4()),
+            "--workspace-namespace", "11111111-1111-4111-8111-111111111111--abcdef012345",
+        )
+        self.assertNotEqual(rc_miss, 0)
+        self.assertEqual(out_miss["errors"][0]["code"], "invalid_workspace_root")
 
 
 if __name__ == "__main__":
