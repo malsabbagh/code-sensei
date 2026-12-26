@@ -337,6 +337,16 @@ class Architecture(unittest.TestCase):
         self.assertEqual(result["state"], "candidate_frozen")
         baseline = args[args.index("--baseline"):args.index("--baseline") + 4]
         with Store(self.state, _existing_only=True) as store, store.guard(result["run_id"], "verify"):
+            from code_sensei.architecture_repair import _verify_staged
+            staged = json.loads(store.get_blob(result["staged_sha256"]))
+            auth = json.loads(store.get_blob(result["preview_sha256"]))["authorization_subject"]
+            run = result["run_id"]
+            for changed in (dict(staged, stage_routes={}), dict(staged, proposal_digest="f"*64),
+                            dict(staged, handoff=dict(staged["handoff"], subject={}))):
+                proposal = h(dict(run_id=run, proposal_digest=changed["proposal_digest"], subject=changed["subject"]))
+                with self.assertRaises(CodeSenseiError) as error:
+                    _verify_staged(store, run, auth, changed, proposal)
+                self.assertEqual(error.exception.code, "architecture_lineage_mismatch")
             busy = self.cli("observe", "--key", "pilot", *baseline, ok=False)
             self.assertEqual(busy["code"], "operation_in_progress")
         unbound = self.cli("observe", "--key", "pilot", *baseline, "--candidate-index",
@@ -422,6 +432,14 @@ class Architecture(unittest.TestCase):
                     with self.assertRaises(CodeSenseiError) as error:
                         _review({}, args, view, wrong, self.root, original)
                     self.assertEqual(error.exception.code, "architecture_reaudit_mismatch")
+                changed = dict(report, request_digest="0"*64)
+                changed.pop("report_digest")
+                changed["report_digest"] = h(changed)
+                write(args.report, changed)
+                with self.assertRaises(CodeSenseiError):
+                    _review({}, SimpleNamespace(**dict(vars(args), report_digest=changed["report_digest"])),
+                            view, result, self.root, original)
+                write(args.report, report)
                 replay.assert_not_called()
                 observed = _review({}, args, view, result, self.root, original)
             self.assertEqual(replay.call_count, 2)
@@ -438,6 +456,7 @@ class Architecture(unittest.TestCase):
                      lambda p: p["scope"][0].update(blob="0"*40),
                      lambda p: p["checks"][0].update(path=SCOPE, sha256=fingerprint(self.repo / SCOPE)),
                      lambda p: p["route"].update(qualified=False),
+                     lambda p: p["route"].update(data_policy_tags=[], measured_cost_units=0),
                      lambda p: p["route"].update(model="different"),
                      lambda p: p["route"].update(profile_id="other"),
                      lambda p: p["route"].update(capabilities=["plan", "edit"]),
@@ -533,7 +552,8 @@ class IndependentObservations(unittest.TestCase):
         exempt = dict(prior, disposition="approved_exception")
         self.assertEqual(_remaining_drift(target, [target, exempt], [prior]), ["b"])
         self.assertEqual(_remaining_drift(target, original, [dict(target, disposition="approved_exception")]), [])
-        for item in (target, dict(target, finding_id="c"), dict(target, scope="moved.py", finding_id="d"),
+        for item in (dict(prior, expected="different"), dict(prior, evidence=[]),
+                     target, dict(target, finding_id="c"), dict(target, scope="moved.py", finding_id="d"),
                      dict(target, rule_id="other", scope="independent.py", finding_id="e")):
             self.assertEqual(_remaining_drift(target, original, [item]), [item["finding_id"]])
 
@@ -548,7 +568,25 @@ class IndependentObservations(unittest.TestCase):
                                     run_id=str(uuid4()), operation_key="pilot", base_run_id=str(uuid4()),
                                     stage_executor=self.fail, **guard)
             self.assertEqual(error.exception.code, "stage_reuse_unavailable")
-        self.assertEqual(calls, ["checked", "exact"])
+        self.assertEqual(calls, [])
+
+    def test_dispatch_uses_authorized_executable(self):
+        from unittest.mock import patch
+        from code_sensei import staged_runner as runner
+        with tempfile.TemporaryDirectory() as tmp:
+            binary = Path(tmp) / "provider"
+            binary.write_bytes(b"approved")
+            pin = (str(binary), fingerprint(binary))
+            for dispatch in (runner._dispatch_codex, runner._dispatch_claude_code):
+                for changed in (False, True):
+                    binary.write_bytes(b"other" if changed else b"approved")
+                    def execute(cmd, **kwargs):
+                        self.assertEqual(cmd[0], str(binary))
+                        binary.write_bytes(b"changed")
+                    with patch.object(runner.shutil, "which", side_effect=AssertionError),                          patch.object(runner, "run_bounded", side_effect=execute) as spawn,                          self.assertRaises(CodeSenseiError) as error:
+                        dispatch(stage="Coder", model="fixture", envelope={}, timeout_seconds=1, executable_pin=pin)
+                    self.assertEqual(spawn.call_count, 0 if changed else 1)
+                    self.assertEqual(error.exception.effect_outcome, "not_sent" if changed else "unknown")
 
     def test_exact_modification_contract(self):
         from code_sensei.staged_runner import _require_exact_modification
@@ -612,11 +650,14 @@ class IndependentObservations(unittest.TestCase):
     def test_distinct_artifacts_and_receipts(self):
         from code_sensei.architecture_observation import _qa_transition
         contract = dict(obligation_id="obligation", frozen_sha256=FROZEN, check_ids=["ready"])
-        before = dict(status="failed", expectations=h("ready"), verifier_sha256=h("qa"), contract=contract,
+        before = dict(phase="before", status="failed", expectations=h("ready"), verifier_sha256=h("qa"), contract=contract,
                       evidence=dict(oracle_sha256=h("oracle"), receipt_sha256=h("old"), artifact_sha256=h("a")))
-        after = dict(before, status="passed", evidence=dict(before["evidence"], receipt_sha256=h("new"),
+        after = dict(before, phase="after", status="passed", evidence=dict(before["evidence"], receipt_sha256=h("new"),
                                                            artifact_sha256=h("b")))
         self.assertEqual(_qa_transition(before, after), "passed")
+        for wrong in (dict(before, phase="after"), dict(before, phase=None)):
+            with self.assertRaises(CodeSenseiError):
+                _qa_transition(wrong, after)
         for status in ("unsupported", "manual", "incomplete", "missing"):
             self.assertEqual(_qa_transition(dict(status=status), after), "incomplete")
         self.assertEqual(_qa_transition(before, dict(after, status="failed")), "failed")

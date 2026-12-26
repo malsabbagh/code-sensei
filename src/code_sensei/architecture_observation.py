@@ -51,13 +51,13 @@ def _remaining_drift(finding, original, current):
     def scope(row):
         return row["repo_id"], row["rule_id"], row["scope"]
 
-    confirmed = {scope(row): row["finding_id"] for row in original
+    confirmed = {scope(row): row for row in original
                  if row["disposition"] == "confirmed_drift"}
     target = scope(finding)
-    require(confirmed.get(target) == finding["finding_id"], "architecture_reaudit_mismatch")
+    require(confirmed.get(target) == finding, "architecture_reaudit_mismatch")
     return sorted(row["finding_id"] for row in current
                   if row["disposition"] == "confirmed_drift"
-                  and (scope(row) == target or confirmed.get(scope(row)) != row["finding_id"]))
+                  and (scope(row) == target or confirmed.get(scope(row)) != row))
 
 
 def _retain(pending, value):
@@ -85,16 +85,17 @@ def _review(pending, args, view, result, work, original_report):
             "architecture_reaudit_mismatch")
     roots = {k: Path(v) for k, v in view["repositories"].items()}
     require(original_report["report_digest"] == view["report_digest"], "architecture_reaudit_mismatch")
-    original_bin, original_lifetime = _replay(args, original, original_report, roots, work)
-    roots[original["repo_id"]] = Path(result["portable"]["repository"])
+    candidate_roots = dict(roots)
+    candidate_roots[repo] = Path(result["portable"]["repository"])
     identities, _, _, coverage, findings = audit(
-        request, report, original["baseline"], args.approved_baseline, args.report_digest, roots)
+        request, report, original["baseline"], args.approved_baseline, args.report_digest, candidate_roots)
     require(identities == view["repository_identities"] and report["analyzer_version"] == view["analyzer_version"],
             "architecture_reaudit_mismatch")
     finding = view["finding"]
     key = (finding["rule_id"], finding["scope"])
     require(key in coverage, "architecture_incomplete")
-    binary, lifetime = _replay(args, request, report, roots, work)
+    original_bin, original_lifetime = _replay(args, original, original_report, roots, work)
+    binary, lifetime = _replay(args, request, report, candidate_roots, work)
     require(original_bin == binary, "architecture_reaudit_mismatch")
     blocked = _remaining_drift(finding, original_report["findings"], findings.values())
     return dict(original_lifetime=original_lifetime, status="failed" if blocked else "passed",
@@ -172,7 +173,8 @@ def _build_receipt(file, index, binding, phase, evidence):
 def _qa_transition(before, after):
     if "evidence" not in before or "evidence" not in after:
         return "incomplete"
-    require(before["contract"] == after["contract"], "architecture_qa_mismatch")
+    require(before.get("phase") == "before" and after.get("phase") == "after"
+            and before["contract"] == after["contract"], "architecture_qa_mismatch")
     original, candidate = before["evidence"], after["evidence"]
     require(before["verifier_sha256"] == after["verifier_sha256"]
             and before["expectations"] == after["expectations"]
@@ -213,7 +215,7 @@ def _qa(pending, args, binding, work, report_pins):
             require(False, "architecture_qa_incomplete")
         if "evidence" in row:
             row["build_receipt"] = _build_receipt(file, index, binding, phase, row["evidence"])
-        observations[phase] = dict(**row, index_sha256=pin, retained_sha256=_retain(pending, index),
+        observations[phase] = dict(**row, phase=phase, index_sha256=pin, retained_sha256=_retain(pending, index),
                                    verifier_sha256=binary, lifetime=lifetime)
     return dict(status=_qa_transition(observations["before"], observations["after"]), **observations)
 

@@ -13,7 +13,7 @@ from . import requirement_handoff as requirements, story_routing as routing
 from .architecture_evidence import closed, document, h, instant, label, manifest, preview, require
 from .errors import CodeSenseiError
 from .paths import safe_relative
-from .staged_runner import run_staged_workflow
+from .staged_runner import replay_staged_workflow, run_staged_workflow
 from .staged_workflow import STAGE_CONFIG_SCHEMA, resolve_stage_route
 from .store import key_check
 from .validation import canonical_bytes, loads
@@ -27,6 +27,12 @@ def fingerprint(path):
 
 def _subject(request):
     return next(p for p in request["snapshot"] if p["repo_id"] == request["repo_id"])
+
+
+def _stage_config(route):
+    fields = "provider model profile_id route_id qualified health capabilities harness route_mode"
+    closed(route, fields)
+    return dict(schema=STAGE_CONFIG_SCHEMA, default_route={k: route[k] for k in fields.split()})
 
 
 def _plan(args, view):
@@ -64,10 +70,9 @@ def _plan(args, view):
             and type(qa["check_ids"]) is list and qa["check_ids"] and all(map(label, qa["check_ids"]))
             and sorted(set(qa["check_ids"])) == qa["check_ids"], "architecture_qa_contract_invalid")
     route = plan["route"]
-    closed(route, "provider model profile_id route_id qualified health capabilities harness route_mode")
+    config = _stage_config(route)
     require(all(label(route[k]) for k in ("model", "profile_id", "route_id", "harness", "provider")),
             "no_qualified_route")
-    config = {"schema": STAGE_CONFIG_SCHEMA, "default_route": route}
     stages = (("ImplementationPlanner", "plan"), ("Coder", "edit"), ("SelfReviewer", "review"))
     resolved = [resolve_stage_route(config, stage, required_capabilities=[cap]) for stage, cap in stages]
     require(route["provider"] in ("codex", "claude-code") and route["route_mode"] == "live_provider"
@@ -199,7 +204,25 @@ def _verify_developer_checks(root, candidate, auth, checks):
                 and fingerprint(root / spec["path"]) == spec["sha256"], "architecture_check_mismatch")
 
 
+def _verify_staged(store, run, auth, staged, proposal):
+    # Native replay reloads the frozen run and inspects its handoff and receipts.
+    # Only the replay flag and incremental call count change on that read.
+    replay = replay_staged_workflow(store, run_id=run)
+    subject = staged["subject"]
+    handoff = staged["handoff"]
+    expected = dict(repo=subject["repo"], base=subject["base_commit"], head=subject["candidate_commit"],
+                    tree=subject["candidate_tree"], diff_sha256=subject["diff_sha256"])
+    require(staged["run_id"] == run and staged["replayed"] is False
+            and h(dict(staged, replayed=True, new_model_calls=0)) == h(replay)
+            and staged["stage_routes"] == {r["stage"]: r for r in auth["resolved_routes"]}
+            and handoff["subject"] == expected and handoff["integrity_status"] == "verified_pass"
+            and handoff["integrity_receipt_digest"] == staged["integrity_receipt"]["digest"]
+            and proposal == h(dict(run_id=run, proposal_digest=staged["proposal_digest"], subject=subject)),
+            "architecture_lineage_mismatch")
+
+
 def _freeze(store, view, run, attempt, model, staged, proposal):
+    _verify_staged(store, run, view["authorization_subject"], staged, proposal)
     subject = staged["subject"]
     req, plan = view["request"], view["authorization_subject"]["plan"]
     candidate = dict(repo_id=req["repo_id"], commit=subject["candidate_commit"], tree=subject["candidate_tree"])
@@ -298,7 +321,8 @@ def execute(store, args):
             try:
                 staged = run_staged_workflow(
                     store, repository=source, base_commit=_subject(req)["commit"], task=task,
-                    config=dict(schema=STAGE_CONFIG_SCHEMA, default_route=auth["plan"]["route"]),
+                    config=_stage_config(auth["plan"]["route"]),
+                    executable_pin=(auth["executable"], auth["executable_sha256"]),
                     run_id=run, operation_key=run + ":staged", max_repairs=0, timeout_seconds=auth["timeout_seconds"],
                     worktree_output=store.root / ("candidate-" + run), before_dispatch=guard,
                     exact_modify_path=path)
@@ -396,6 +420,12 @@ def command(args):
         if args.action == "preview":
             return prepare(args)
         require(args.state_dir and Path(args.state_dir).is_absolute(), "state_dir_required")
+        if args.action == "observe":
+            for file, pin in ((args.original_index, args.original_sha256), (args.candidate_index, args.candidate_sha256)):
+                require(bool(file) == bool(pin), "architecture_qa_incomplete")
+            review = (args.review_bin, args.request, args.report, args.report_digest)
+            if args.candidate_index or any(review):
+                require(all(review), "architecture_reaudit_incomplete")
         if args.action == "run":
             state = Path(args.state_dir).resolve()
             for spec in args.repo:
