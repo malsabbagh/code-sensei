@@ -31,6 +31,7 @@ import tempfile
 import time
 import uuid
 from decimal import Decimal, InvalidOperation
+from functools import wraps
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Mapping
 
@@ -355,6 +356,52 @@ def _probe_stage_name(stage_key: str) -> str | None:
     return None
 
 
+def _advisory_stage_key(specialist_id: str, attempt: int) -> str:
+    return f"advisory:{specialist_id}:{attempt}"
+
+
+def _advisory_checkpoint_spec(
+    stage_key: str,
+    entry: dict[str, Any],
+    specs: dict[str, dict[str, Any]],
+    operation_key: str,
+    max_repairs: int,
+) -> dict[str, Any] | None:
+    parts = stage_key.split(":")
+    if len(parts) != 3 or parts[0] != "advisory":
+        return None
+    _, sid, attempt_text = parts
+    spec = specs.get(sid)
+    binding = entry.get("advisory_binding")
+    if not spec or type(binding) is not dict:
+        return None
+    attempt = binding.get("attempt")
+    ack = entry.get("acknowledgment_state")
+    if ack in {"intent_committed", "not_sent"} and (
+        entry.get("next_safe_action") != "resume"
+        or entry.get("execution_state") != "not_started"
+        or entry.get("effect_certainty") != "not_sent"
+        or entry.get("dispatched") is not False
+    ):
+        # A workspace summary/settlement isn't a native safe-to-send disposition.
+        return None
+    if ack in {"receipt_staged", "acknowledged"} and not _HEX64.fullmatch(str(entry.get("wire_blob_sha") or "")):
+        return None
+    if (
+        type(attempt) is not int
+        or not 0 <= attempt <= max_repairs
+        or (spec["before"] != "SelfReviewer" and attempt != 0)
+        or attempt_text != str(attempt)
+        or binding.get("stage_id") != sid
+        or binding.get("before") != spec["before"]
+        or binding.get("deliver_to") != spec["deliver_to"]
+        or entry.get("workspace_stage_id") != "code:advisory"
+        or entry.get("native_operation_id") != f"{operation_key}:{stage_key}"
+    ):
+        return None
+    return spec
+
+
 def _ckpt_init(
     store: Any,
     *,
@@ -390,6 +437,7 @@ def _ckpt_init(
         return existing
     journal = {
         "schema": "sensei.code.staged-checkpoint-journal/1.0",
+        "advisory_dispatch_journal": 1,
         "run_id": run_id,
         "operation_key": operation_key,
         "repo": repo,
@@ -2218,6 +2266,8 @@ def replay_staged_workflow(store: Any, *, run_id: str) -> dict[str, Any]:
 def _execute_advisory_stage(
     store: Any,
     *,
+    journal: dict[str, Any],
+    checkpoint_hook: Callable[[str, dict[str, Any]], None] | None,
     stage_spec: dict[str, Any],
     runtime_info: dict[str, Any],
     run_id: str,
@@ -2306,130 +2356,149 @@ def _execute_advisory_stage(
         qualified_skills=adv_route["qualified_skills"],
         envelope=adv_envelope,
     )
-    attempt_id = f"{operation_key}:advisory:{sid}:{attempt}"
-    op_key = f"{operation_key}:advisory:{sid}:{attempt}"
+    stage_key = _advisory_stage_key(sid, attempt)
+    attempt_id = f"{operation_key}:{stage_key}"
+    binding = {
+        "stage_id": sid,
+        "attempt": attempt,
+        "before": stage_spec["before"],
+        "deliver_to": stage_spec["deliver_to"],
+        "input_fingerprint": fp,
+        "request_digest": adv_envelope["request_digest"],
+        "predecessor_digests": pred_digests,
+    }
+    prior = journal["stages"].get(stage_key)
+    if prior is not None and (
+        prior.get("advisory_binding") != binding
+        or prior.get("native_operation_id") != attempt_id
+    ):
+        _refuse("staged_advisory_conflict", "Stored advisory attempt does not match its pinned inputs.", exit_code=4)
 
+    def checkpoint(
+        ack: str, execution: str, effect: str, action: str, *,
+        dispatched: bool, extra: dict[str, Any] | None = None,
+        new_calls: int = 0, event: str | None = None,
+    ) -> None:
+        _ckpt_record(
+            store, journal, stage_key,
+            workspace_stage_id="code:advisory",
+            acknowledgment_state=ack,
+            execution_state=execution,
+            effect_certainty=effect,
+            next_safe_action=action,
+            native_operation_id=attempt_id,
+            dispatched=dispatched,
+            extra={"advisory_binding": binding, **(extra or {})},
+            counter_inc={"model_calls": new_calls} if new_calls else None,
+            hook=checkpoint_hook,
+            hook_event=f"{event}:{sid}" if event else None,
+        )
+
+    ack = prior.get("acknowledgment_state") if prior else None
+    if ack not in {None, "intent_committed", "not_sent", "receipt_staged", "acknowledged"}:
+        _refuse(
+            "staged_advisory_effect_unknown",
+            "Original advisory effect must be reconciled before another dispatch.",
+            effect_outcome="unknown",
+        )
+
+    new_calls = 0
+    restored = ack in {"receipt_staged", "acknowledged"}
     requires_verified_base = "Coder" in stage_spec["depends_on"]
     can_reuse = (
-        attempt == 0
+        not prior
+        and attempt == 0
         and sid in base_cache
         and (not requires_verified_base or base_verified_pass)
         and not any(dep in upstream_invalidated for dep in stage_spec["depends_on"])
         and base_cache[sid].get("input_fingerprint") == fp
         and base_cache[sid].get("prompt_sha256") == runtime_info["prompt_sha256"]
     )
-    if can_reuse:
+    if restored:
+        assert prior is not None
+        adv_wire = _validate_output_schema(
+            sid, loads(store.get_blob(prior["wire_blob_sha"])), output_schema=ADVISORY_OUTPUT_WIRE_SCHEMA,
+        )
+        adv_status = prior["advisory_status"]
+        adv_calls = prior["calls"]
+        obs_route = _validate_observed_route(prior["observed_route"], sid)
+        usage_cost = _validate_usage_cost(prior["usage_cost"], sid)
+        extra_lims = prior["advisory_limitations"]
+        was_dispatched = prior["dispatched"]
+        if (
+            adv_status not in {"completed", "absent_optional"}
+            or (adv_status == "absent_optional" and (was_dispatched or not stage_spec["optional"]))
+            or type(adv_calls) is not int or adv_calls < 0
+            or (adv_calls and not was_dispatched)
+        ):
+            _refuse("staged_workflow_corrupt", "Saved advisory outcome has inconsistent status or accounting.", exit_code=70)
+    elif can_reuse:
         cached = base_cache[sid]
-        adv_wire = loads(store.get_blob(cached["output_wire_blob_sha"]))
+        adv_wire = _validate_output_schema(
+            sid, loads(store.get_blob(cached["output_wire_blob_sha"])), output_schema=ADVISORY_OUTPUT_WIRE_SCHEMA,
+        )
         expected_wire_sha = cached.get("output_wire_sha256")
         if expected_wire_sha is not None and digest(adv_wire, exclude_digest=False) != expected_wire_sha:
-            _refuse(
-                "staged_workflow_corrupt",
-                f"Cached advisory stage {sid!r} wire payload failed integrity verification.",
-                exit_code=70,
-            )
+            _refuse("staged_workflow_corrupt", "Cached advisory wire payload failed integrity verification.", exit_code=70)
         adv_status = cached.get("advisory_status", "completed")
-        adv_doc = {
-            "subject": {
-                "repo": repo_label,
-                "base": resolved_base,
-                "head": candidate_commit if "Coder" in stage_spec["depends_on"] else None,
-            },
-            "specialist_id": sid,
-            "kind": ADVISORY_KIND,
-            "status": adv_status,
-            "deliver_to": stage_spec["deliver_to"],
-            "reads": list(stage_spec["reads"]),
-            "summary": adv_wire["summary"],
-            "notes": list(adv_wire["notes"]),
-            "risks": list(adv_wire["risks"]),
-            "constraints": list(adv_wire["constraints"]),
-            "questions": list(adv_wire["questions"]),
-            "limitations": list(adv_wire["limitations"]),
-            "advisory_only": True,
-            "workspace_mutated": False,
-            "scope_expanded": False,
-        }
-        # RS-546FE0: verify cached output_digest against the exact saved subject.head on ALL advisory reuse paths.
-        verify_doc = copy.deepcopy(adv_doc)
-        if "cached_head" in cached:
-            verify_doc["subject"]["head"] = cached["cached_head"]
-        verify_base = {
-            "schema": "sensei.code.advisory-output/1.0",
-            **verify_doc,
-        }
-        verify_id = f"advisory:{sid}:{digest(verify_base, exclude_digest=False)[:12]}"
-        verify_digest = digest({**verify_base, "artifact_id": verify_id}, exclude_digest=True)
-        if verify_digest != cached.get("output_digest"):
-            _refuse(
-                "staged_workflow_corrupt",
-                f"Cached advisory stage {sid!r} output_digest failed integrity verification.",
-                exit_code=70,
+        adv_calls = 0
+        obs_route = cached.get("observed_route", "unknown")
+        usage_cost = cached.get("usage_cost", "unknown")
+        extra_lims = [f"Reused from base_run_id (fingerprint={fp[:12]})."]
+        was_dispatched = False
+    else:
+        checkpoint("intent_committed", "not_started", "not_sent", "resume",
+                   dispatched=False, event="before_launch")
+        checkpoint("dispatched_unacknowledged", "running", "unknown", "reconcile",
+                   dispatched=True, event="after_launch_intent")
+        try:
+            adv_res = _invoke_stage(
+                stage=sid,
+                resolved_route=adv_route,
+                envelope=adv_envelope,
+                stage_executor=stage_executor,
+                sanitizer=sanitizer,
+                sanitization_mode=sanitization_mode,
+                attempt_id=attempt_id,
+                timeout_seconds=timeout_seconds,
+                output_schema=ADVISORY_OUTPUT_WIRE_SCHEMA,
+                system_instruction=runtime_info["prompt_text"],
             )
-        rec = record_advisory_output(
-            store,
-            run_id=run_id,
-            operation_key=op_key,
-            specialist_id=sid,
-            prepared_task=prepared_task,
-            advisory=adv_doc,
-            attempt_id=attempt_id,
-            requested_route=adv_route["requested_route"],
-            observed_route=cached.get("observed_route", "unknown"),
-            method_version=adv_route["method_version"],
-            prompt_version=runtime_info["prompt_version"],
-            prompt_source=runtime_info["prompt_source"],
-            prompt_sha256=runtime_info["prompt_sha256"],
-            qualified_skills=adv_route["qualified_skills"],
-            input_digest=adv_envelope["request_digest"],
-            predecessor_digests=pred_digests,
-            depends_on=stage_spec["depends_on"],
-            sanitizer=_sanitizer_meta(sanitizer),
-            calls=0,
-            usage_cost=cached.get("usage_cost", "unknown"),
-            limitations=[f"Reused from base_run_id (fingerprint={fp[:12]})."],
-        )
-        if sid not in reused_stages:
-            reused_stages.append(sid)
-        cache_stages[sid] = copy.deepcopy(cached)
-        return rec["artifact"], 0
-
-    try:
-        adv_res = _invoke_stage(
-            stage=sid,
-            resolved_route=adv_route,
-            envelope=adv_envelope,
-            stage_executor=stage_executor,
-            sanitizer=sanitizer,
-            sanitization_mode=sanitization_mode,
-            attempt_id=attempt_id,
-            timeout_seconds=timeout_seconds,
-            output_schema=ADVISORY_OUTPUT_WIRE_SCHEMA,
-            system_instruction=runtime_info["prompt_text"],
-        )
-        adv_wire = adv_res["output"]
-        adv_status = "completed"
-        adv_calls = adv_res["calls"]
-        obs_route = adv_res["observed_route"]
-        usage_cost = adv_res["usage_cost"]
-        extra_lims: list[str] = []
-    except CodeSenseiError as exc:
-        if stage_spec["optional"] and exc.code in {"stage_provider_failed", "stage_route_unavailable"}:
-            adv_wire = {
-                "summary": f"Optional advisory specialist {sid} was absent ({exc.code}).",
-                "notes": [],
-                "risks": [],
-                "constraints": [],
-                "questions": [],
-                "limitations": [f"Optional advisory invocation failed cleanly with code={exc.code}."],
+            adv_wire = adv_res["output"]
+            adv_status = "completed"
+            adv_calls = new_calls = adv_res["calls"]
+            obs_route = adv_res["observed_route"]
+            usage_cost = adv_res["usage_cost"]
+            extra_lims = []
+            was_dispatched = True
+        except CodeSenseiError as exc:
+            # A clean refusal is not the same as a provider response lost after dispatch.
+            proven_not_sent = exc.effect_outcome == "not_sent" and exc.code in {
+                "stage_route_unavailable", "stage_provider_failed", "sanitization_rejected",
             }
-            adv_status = "absent_optional"
-            adv_calls = 0
-            obs_route = "unknown"
-            usage_cost = "unknown"
-            extra_lims = [f"Optional advisory specialist absent ({exc.code})."]
-        else:
-            raise
+            if proven_not_sent and stage_spec["optional"] and exc.code != "sanitization_rejected":
+                adv_wire = {
+                    "summary": f"Optional advisory specialist {sid} was absent ({exc.code}).",
+                    "notes": [],
+                    "risks": [],
+                    "constraints": [],
+                    "questions": [],
+                    "limitations": [f"Optional advisory invocation failed cleanly with code={exc.code}."],
+                }
+                adv_status = "absent_optional"
+                adv_calls = 0
+                obs_route = "unknown"
+                usage_cost = "unknown"
+                extra_lims = [f"Optional advisory specialist absent ({exc.code})."]
+                was_dispatched = False
+            else:
+                if proven_not_sent:
+                    checkpoint("not_sent", "not_started", "not_sent", "resume", dispatched=False)
+                elif exc.effect_outcome == "not_sent":
+                    raise CodeSenseiError(
+                        exc.code, exc.message, exit_code=exc.exit_code, effect_outcome="unknown",
+                    ) from exc
+                raise
 
     adv_doc = {
         "subject": {
@@ -2452,10 +2521,38 @@ def _execute_advisory_stage(
         "workspace_mutated": False,
         "scope_expanded": False,
     }
+    if can_reuse:
+        # Retain the original cached subject when verifying its immutable digest.
+        verify_doc = copy.deepcopy(adv_doc)
+        if "cached_head" in cached:
+            verify_doc["subject"]["head"] = cached["cached_head"]
+        verify_base = {"schema": "sensei.code.advisory-output/1.0", **verify_doc}
+        verify_id = f"advisory:{sid}:{digest(verify_base, exclude_digest=False)[:12]}"
+        verify_digest = digest({**verify_base, "artifact_id": verify_id}, exclude_digest=True)
+        if verify_digest != cached.get("output_digest"):
+            _refuse("staged_workflow_corrupt", "Cached advisory artifact failed integrity verification.", exit_code=70)
+
+    wire_blob_sha = store.put_blob(canonical_bytes(adv_wire), media_type="application/json")["sha256"]
+    if not restored:
+        checkpoint(
+            "receipt_staged", "completed", "confirmed" if was_dispatched else "not_sent", "reconcile",
+            dispatched=was_dispatched,
+            new_calls=new_calls,
+            extra={
+                "wire_blob_sha": wire_blob_sha,
+                "observed_route": obs_route,
+                "usage_cost": usage_cost,
+                "calls": adv_calls,
+                "advisory_status": adv_status,
+                "advisory_limitations": extra_lims,
+            },
+            event="after_result_before_receipt",
+        )
+
     rec = record_advisory_output(
         store,
         run_id=run_id,
-        operation_key=op_key,
+        operation_key=attempt_id,
         specialist_id=sid,
         prepared_task=prepared_task,
         advisory=adv_doc,
@@ -2475,10 +2572,18 @@ def _execute_advisory_stage(
         usage_cost=usage_cost,
         limitations=extra_lims,
     )
-    if sid not in executed_stages:
-        executed_stages.append(sid)
-    upstream_invalidated.add(sid)
-    wire_blob_sha = store.put_blob(canonical_bytes(adv_wire), media_type="application/json")["sha256"]
+    if ack != "acknowledged":
+        checkpoint(
+            "acknowledged", "completed", "confirmed" if was_dispatched else "not_sent", "replay",
+            dispatched=was_dispatched, extra={"advisory_artifact_digest": rec["artifact"]["digest"]},
+        )
+    if restored or can_reuse:
+        if sid not in reused_stages:
+            reused_stages.append(sid)
+    else:
+        if sid not in executed_stages:
+            executed_stages.append(sid)
+        upstream_invalidated.add(sid)
     cache_stages[sid] = {
         "stage_id": sid,
         "kind": ADVISORY_KIND,
@@ -2494,10 +2599,10 @@ def _execute_advisory_stage(
         "prompt_sha256": runtime_info["prompt_sha256"],
         "prompt_version": runtime_info["prompt_version"],
     }
-    return rec["artifact"], adv_calls
+    return rec["artifact"], new_calls
 
 
-def run_staged_workflow(
+def _run_staged_workflow(
     store: Any,
     *,
     repository: str | Path,
@@ -2555,6 +2660,8 @@ def run_staged_workflow(
         overlay_dir=overlay_dir,
         available_routes=available_routes,
     )
+    if os.name != "posix" and any(s["kind"] == ADVISORY_KIND for s in effective_wf["stages"]):
+        _refuse("staged_dispatch_guard_unavailable", "Advisory dispatch requires the owned process guard.")
     overlay_applied = bool(effective_wf["overlay_applied"])
     overlay_sha256 = effective_wf["overlay_sha256"]
     effective_workflow_digest = effective_wf["effective_workflow_digest"]
@@ -2801,6 +2908,8 @@ def run_staged_workflow(
     for adv_spec in advisories_before["ImplementationPlanner"]:
         adv_art, adv_calls = _execute_advisory_stage(
             store,
+            journal=ckpt_journal,
+            checkpoint_hook=_checkpoint_hook,
             stage_spec=adv_spec,
             runtime_info=runtime_map[adv_spec["id"]],
             run_id=run_id,
@@ -3033,6 +3142,8 @@ def run_staged_workflow(
     for adv_spec in advisories_before["Coder"]:
         adv_art, adv_calls = _execute_advisory_stage(
             store,
+            journal=ckpt_journal,
+            checkpoint_hook=_checkpoint_hook,
             stage_spec=adv_spec,
             runtime_info=runtime_map[adv_spec["id"]],
             run_id=run_id,
@@ -3506,6 +3617,8 @@ def run_staged_workflow(
             for adv_spec in advisories_before["SelfReviewer"]:
                 adv_art, adv_calls = _execute_advisory_stage(
                     store,
+                    journal=ckpt_journal,
+                    checkpoint_hook=_checkpoint_hook,
                     stage_spec=adv_spec,
                     runtime_info=runtime_map[adv_spec["id"]],
                     run_id=run_id,
@@ -4324,6 +4437,16 @@ def run_staged_workflow(
             raise cleanup_error
 
 
+@wraps(_run_staged_workflow)
+def run_staged_workflow(store: Any, *, run_id: str, **kwargs: Any) -> dict[str, Any]:
+    """Serialize starts with reconciliation on the original native store."""
+    run_id = _uuid_str(run_id, "run_id")
+    if os.name != "posix":
+        return _run_staged_workflow(store, run_id=run_id, **kwargs)
+    with store.guard(run_id, "dispatch"):
+        return _run_staged_workflow(store, run_id=run_id, **kwargs)
+
+
 def reconcile_staged_workflow(
     store: Any,
     *,
@@ -4371,6 +4494,7 @@ def reconcile_staged_workflow(
         overlay_dir=overlay_dir,
         available_routes=available_routes,
     )
+    advisory_specs = {s["id"]: s for s in effective_wf["stages"] if s["kind"] == ADVISORY_KIND}
     overlay_sha256 = effective_wf["overlay_sha256"]
     effective_workflow_digest = effective_wf["effective_workflow_digest"]
     task_input, _, _, task_digest_payload, _, _, _ = _normalize_task(
@@ -4541,7 +4665,25 @@ def reconcile_staged_workflow(
                     "reconciled": False,
                 }
 
+            def held_advisory(reason: str, stage_key: str | None = None) -> dict[str, Any]:
+                return {
+                    "state": "held", "status": "held", "run_id": run_id,
+                    "operation_key": operation_key, "held_stage": stage_key,
+                    "acknowledgment_state": "unknown", "next_safe_action": "hold",
+                    "reason": reason, "new_model_calls": 0, "new_checks": 0,
+                    "new_builds": 0, "new_handoffs": 0, "reconciled": False,
+                }
+
+            if advisory_specs and journal.get("advisory_dispatch_journal") != 1:
+                # Old incomplete runs may have sent advice without any checkpoint
+                # entry. Do not enroll them retroactively or infer no send.
+                return held_advisory("legacy_advisory_dispatch_untracked")
             stages: dict[str, dict[str, Any]] = dict(journal.get("stages") or {})
+            for key, entry in stages.items():
+                if key.startswith("advisory:") and _advisory_checkpoint_spec(
+                    key, entry, advisory_specs, operation_key, max_repairs,
+                ) is None:
+                    return held_advisory("advisory_checkpoint_mismatch", key)
 
             # Verify all persisted blobs before proceeding; missing/corrupt blobs hold.
             blob_fields = ("wire_blob_sha", "checks_blob_sha", "build_receipt_blob_sha", "integrity_receipt_blob_sha")
@@ -4574,17 +4716,31 @@ def reconcile_staged_workflow(
 
             # Resolve any dispatched_unacknowledged stage strictly via original_status_probe.
             for stage_key, entry in list(stages.items()):
-                if entry.get("acknowledgment_state") != "dispatched_unacknowledged":
+                advisory_spec = _advisory_checkpoint_spec(
+                    stage_key, entry, advisory_specs, operation_key, max_repairs,
+                )
+                if entry.get("acknowledgment_state") != "dispatched_unacknowledged" and not (
+                    advisory_spec is not None
+                    and entry.get("acknowledgment_state") == "unknown"
+                    and original_status_probe is not None
+                ):
                     continue
+                stage_name = advisory_spec["id"] if advisory_spec is not None else _probe_stage_name(stage_key)
                 probe_res: dict[str, Any] | None = None
                 if original_status_probe is not None:
                     try:
                         probe_res = original_status_probe(stage_key, copy.deepcopy(entry))
                     except Exception:
                         probe_res = {"status": "unknown"}
+                if type(probe_res) is not dict:
+                    probe_res = None
                 probe_status = (probe_res or {}).get("status", "unknown")
                 if probe_status == "not_sent":
-                    if _probe_stage_name(stage_key) is None or entry.get("dispatched") is not True:
+                    if (
+                        stage_name is None
+                        or entry.get("dispatched") is not True
+                        or (advisory_spec is not None and (probe_res or {}).get("native_operation_id") != entry.get("native_operation_id"))
+                    ):
                         _ckpt_record(
                             store,
                             journal,
@@ -4629,7 +4785,6 @@ def reconcile_staged_workflow(
                     )
                     stages[stage_key] = entry
                 elif probe_status == "completed" and isinstance((probe_res or {}).get("output"), dict):
-                    stage_name = _probe_stage_name(stage_key)
                     raw_calls = probe_res.get("calls") if isinstance(probe_res, dict) else None
                     exp_op_id = entry.get("native_operation_id")
                     got_op_id = probe_res.get("native_operation_id") if isinstance(probe_res, dict) else None
@@ -4645,7 +4800,12 @@ def reconcile_staged_workflow(
                     else:
                         probe_err = None
                         try:
-                            validated_out = _normalize_and_validate_stage_output(stage_name, probe_res["output"])
+                            validated_out = _normalize_and_validate_stage_output(
+                                stage_name, probe_res["output"],
+                                output_schema=ADVISORY_OUTPUT_WIRE_SCHEMA if advisory_spec is not None else None,
+                            )
+                            if advisory_spec is not None:
+                                screen_sensitive(validated_out)
                             validated_route = _validate_observed_route(probe_res.get("observed_route", "unknown"), stage_name)
                             validated_cost = _validate_usage_cost(probe_res.get("usage_cost", "unknown"), stage_name)
                         except CodeSenseiError:
@@ -4697,7 +4857,13 @@ def reconcile_staged_workflow(
                             "observed_route": validated_route,
                             "usage_cost": validated_cost,
                             "calls": raw_calls,
+                            **({
+                                "advisory_status": "completed",
+                                "advisory_limitations": ["Recovered the original advisory operation without a new call."],
+                            } if advisory_spec is not None else {}),
                         },
+                        counter_inc={"model_calls": raw_calls} if advisory_spec is not None else None,
+                        drop_keys=("reason",),
                     )
                     stages[stage_key] = entry
                 else:
@@ -4760,7 +4926,7 @@ def reconcile_staged_workflow(
                     }
 
             before_counters = dict(journal.get("counters") or {})
-            res = run_staged_workflow(
+            res = _run_staged_workflow(
                 store,
                 repository=repository,
                 base_commit=base_commit,

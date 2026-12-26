@@ -297,6 +297,18 @@ declarative zero-code-loading overlays (`sensei.code.persona-overlay/1`):
   `(repository, base_commit)` reuse unaffected upstream stages with `0` new
   model calls and re-execute only changed/dependent stages.
 
+Advisory execution uses the original native run journal, not the portable
+workspace projection. The journal binds each specialist, placement, concrete
+attempt and input to its original operation. A restart can reuse a committed
+outcome before or after artifact projection; it cannot resend an ambiguous
+operation. The API can accept an exact original-result or definite no-send
+readback from a trusted status probe. Without that evidence, the CLI reconcile
+path holds with zero new calls, including after an optional specialist's
+unknown outcome. An interrupted older advisory run without a dispatch record
+also holds; upgrading does not prove that its operation was never sent.
+Completed historical runs remain replayable. Call counts are runner/fixture
+observations, not proof of upstream provider deduplication or billing.
+
 ### CLI Surface
 
 ```sh
