@@ -207,24 +207,31 @@ def _collect_held_operation_keys(store: Store, run: dict) -> set[str]:
         for op_key, resp_raw in rows:
             if loads(resp_raw).get("active_attempt_id") == active_attempt:
                 keys.add(op_key)
+    elif not keys and run.get("blocked_from") in {"verifying", "publishing"}:
+        cmd = "verify" if run.get("blocked_from") == "verifying" else "publish"
+        row = store.db.execute(
+            "SELECT operation_key FROM operations WHERE run_id=? AND command=? ORDER BY rowid DESC LIMIT 1",
+            (run["run_id"], cmd),
+        ).fetchone()
+        if row is not None:
+            keys.add(row[0])
     elif not keys and run.get("attempts"):
         last_id = run["attempts"][-1]["attempt_id"]
         keys.add(last_id)
         rows = store.db.execute(
-            "SELECT operation_key, response FROM operations WHERE run_id=? AND command IN ('start','resume','advance','retry','verify','publish')",
+            "SELECT operation_key, response FROM operations WHERE run_id=? AND command IN ('start','resume','advance','retry')",
             (run["run_id"],),
         ).fetchall()
         for op_key, resp_raw in rows:
-            resp = loads(resp_raw)
-            if resp.get("active_attempt_id") == last_id or run.get("blocked_from") in {"verifying", "publishing"}:
+            if loads(resp_raw).get("active_attempt_id") == last_id:
                 keys.add(op_key)
     elif not keys:
-        rows = store.db.execute(
-            "SELECT operation_key FROM operations WHERE run_id=? AND command IN ('start','resume','advance','retry','verify','publish')",
+        row = store.db.execute(
+            "SELECT operation_key FROM operations WHERE run_id=? AND command IN ('start','resume','advance','retry','verify','publish') ORDER BY rowid DESC LIMIT 1",
             (run["run_id"],),
-        ).fetchall()
-        for (op_key,) in rows:
-            keys.add(op_key)
+        ).fetchone()
+        if row is not None:
+            keys.add(row[0])
     return keys
 
 

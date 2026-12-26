@@ -1924,6 +1924,7 @@ class HeldOperationReconciliationTests(unittest.TestCase):
                 run_namespace=ws_ns,
                 operation_key="rec-139-1",
                 evidence=self._evidence_for(fx, outcome="failed"),
+                expected_revision=fx["run"]["revision"],
             )
         self.assertEqual(ctx_conflict.exception.code, "operation_key_conflict")
 
@@ -1934,6 +1935,7 @@ class HeldOperationReconciliationTests(unittest.TestCase):
                 run_namespace=ws_ns,
                 operation_key="rec-139-2",
                 evidence=ev,
+                expected_revision=fx["run"]["revision"] + 1,
             )
         self.assertEqual(ctx_term.exception.code, "terminal_run")
 
@@ -2135,6 +2137,7 @@ class HeldOperationReconciliationTests(unittest.TestCase):
             "workspace", "reconcile",
             "--run-namespace", ws["run_namespace"],
             "--key", "cli-rec-bad",
+            "--expected-revision", "0",
             "--evidence", str(ev_bad_path),
         )
         self.assertEqual(rc_bad, 5)
@@ -2146,6 +2149,7 @@ class HeldOperationReconciliationTests(unittest.TestCase):
             "workspace", "reconcile",
             "--run-namespace", ws["run_namespace"],
             "--key", "cli-rec-ok",
+            "--expected-revision", "0",
             "--evidence", str(ev_path),
         )
         self.assertEqual(rc_ok, 0)
@@ -2170,6 +2174,208 @@ class HeldOperationReconciliationTests(unittest.TestCase):
         self.assertIsNone(out_core["data"]["active_attempt_id"])
         self.assertEqual(out_core["data"]["pending_effect_ids"], [])
         self.assertEqual(len(out_core["data"]["attempts"]), 1)
+
+    def test_review_findings_regressions_161(self) -> None:
+        # 1. RS-6EB42A: Divergent manifest subject_ref vs core run spec_digest refuses
+        #    in BOTH active and terminal branches even when evidence.spec_digest matches.
+        fx_div = self._create_held_core_run(
+            with_dead_process=True,
+            wrap_workspace=True,
+            manifest_subject_ref="1" * 64,
+            hold_manifest=True,
+        )
+        ev_div = self._evidence_for(fx_div, subject_ref="1" * 64, spec_digest=fx_div["spec_digest"])
+        with self.assertRaises(CodeSenseiError) as ctx_div_active:
+            wsc.reconcile_held_workspace_run(
+                self.ws_root,
+                run_namespace=fx_div["ws"]["run_namespace"],
+                operation_key="rec-div-active",
+                evidence=ev_div,
+                expected_revision=fx_div["run"]["revision"],
+            )
+        self.assertEqual(ctx_div_active.exception.code, "subject_mismatch")
+
+        # Settle core run directly so it is terminal; divergent manifest must STILL refuse.
+        with RunService(fx_div["state_dir"]) as svc:
+            svc.reconcile(
+                fx_div["run_id"],
+                operation_key="rec-div-core",
+                expected_revision=fx_div["run"]["revision"],
+                evidence=self._evidence_for(fx_div, outcome="cancelled"),
+            )
+        with self.assertRaises(CodeSenseiError) as ctx_div_term:
+            wsc.reconcile_held_workspace_run(
+                self.ws_root,
+                run_namespace=fx_div["ws"]["run_namespace"],
+                operation_key="rec-div-term",
+                evidence=ev_div,
+                expected_revision=fx_div["run"]["revision"] + 1,
+            )
+        self.assertEqual(ctx_div_term.exception.code, "subject_mismatch")
+
+        # 2. RS-25091B (a): Simulated crash between Workflow.reconcile commit / manifest update
+        #    and workspace-reconcile-held receipt write -> retry succeeds idempotently.
+        fx_cr = self._create_held_core_run(with_dead_process=True, wrap_workspace=True, hold_manifest=True)
+        ev_cr = self._evidence_for(fx_cr, outcome="cancelled")
+        op_cr = "rec-crash-window"
+        with RunService(fx_cr["state_dir"]) as svc:
+            svc.reconcile(
+                fx_cr["run_id"],
+                operation_key=op_cr,
+                expected_revision=fx_cr["run"]["revision"],
+                evidence=ev_cr,
+            )
+        # Simulate manifest already restored to eligible_native_owner while receipt_key was never written.
+        mpath_cr = Path(fx_cr["ws"]["run_dir"]) / wsc.RUN_MANIFEST_FILENAME
+        mdoc_cr = json.loads(mpath_cr.read_text(encoding="utf-8"))
+        mdoc_cr["writer_eligibility"] = "eligible_native_owner"
+        mpath_cr.write_text(json.dumps(mdoc_cr, sort_keys=True), encoding="utf-8")
+        with mock.patch("code_sensei.workflow.Workflow._launch_supervisor", side_effect=AssertionError("must not redispatch")):
+            recovered = wsc.reconcile_held_workspace_run(
+                self.ws_root,
+                run_namespace=fx_cr["ws"]["run_namespace"],
+                operation_key=op_cr,
+                evidence=ev_cr,
+                expected_revision=fx_cr["run"]["revision"],
+            )
+        self.assertTrue(recovered["reconciled"])
+        self.assertFalse(recovered["redispatched"])
+        self.assertEqual(recovered["new_attempts"], 0)
+        self.assertEqual(recovered["writer_eligibility"], "eligible_native_owner")
+
+        # 2. RS-25091B (b): Simulated crash between receipt write (manifest_restored=False)
+        #    and manifest update -> retry finishes manifest restoration & export idempotently.
+        fx_cr2 = self._create_held_core_run(with_dead_process=True, wrap_workspace=True, hold_manifest=True)
+        ev_cr2 = self._evidence_for(fx_cr2, outcome="failed")
+        op_cr2 = "rec-crash-before-manifest"
+        with Store(fx_cr2["state_dir"]) as st2:
+            st2.set_setting(
+                f"workspace-reconcile-held:{fx_cr2['run_id']}:{op_cr2}",
+                {
+                    "evidence_digest": digest(ev_cr2),
+                    "manifest_restored": False,
+                    "export_completed": False,
+                    "result": {
+                        "reconciled": True,
+                        "redispatched": False,
+                        "new_attempts": 0,
+                        "run_namespace": fx_cr2["ws"]["run_namespace"],
+                        "run_id": fx_cr2["run_id"],
+                        "operation_key": op_cr2,
+                        "evidence_digest": digest(ev_cr2),
+                        "outcome": "failed",
+                        "acknowledgment_state": "acknowledged",
+                        "effect_certainty": "confirmed",
+                        "next_safe_action": "inspect",
+                        "writer_eligibility": "eligible_native_owner",
+                    },
+                },
+            )
+        mpath_cr2 = Path(fx_cr2["ws"]["run_dir"]) / wsc.RUN_MANIFEST_FILENAME
+        self.assertEqual(json.loads(mpath_cr2.read_text(encoding="utf-8"))["writer_eligibility"], "held_requires_reconcile")
+        res_cr2 = wsc.reconcile_held_workspace_run(
+            self.ws_root,
+            run_namespace=fx_cr2["ws"]["run_namespace"],
+            operation_key=op_cr2,
+            evidence=ev_cr2,
+            expected_revision=fx_cr2["run"]["revision"],
+        )
+        self.assertTrue(res_cr2["reconciled"])
+        self.assertIn("export", res_cr2)
+        self.assertEqual(json.loads(mpath_cr2.read_text(encoding="utf-8"))["writer_eligibility"], "eligible_native_owner")
+
+        # 3. RS-6349E6: Omitted --expected-revision rejected on CLI and core API path.
+        ev_rev_path = self.root / "ev-rev.json"
+        ev_rev_path.write_text(json.dumps(self._evidence_for(fx_cr)), encoding="utf-8")
+        rc_norev, out_norev = _run_cli(
+            "--sensei-dir", str(self.ws_root), "--json",
+            "workspace", "reconcile",
+            "--run-namespace", fx_cr["ws"]["run_namespace"],
+            "--key", "cli-no-rev",
+            "--evidence", str(ev_rev_path),
+        )
+        self.assertEqual(rc_norev, 2)
+        self.assertEqual(out_norev["errors"][0]["code"], "invalid_cli")
+        with self.assertRaises(CodeSenseiError) as ctx_norev:
+            wsc.reconcile_held_workspace_run(
+                self.ws_root,
+                run_namespace=fx_cr["ws"]["run_namespace"],
+                operation_key="api-no-rev",
+                evidence=ev_cr,
+                expected_revision=None,
+            )
+        self.assertEqual(ctx_norev.exception.code, "revision_required")
+
+        # 4. RS-A844E4: blocked run without known effect_outcome / resume recovery exports hold/unknown.
+        fx_blk = self._create_held_core_run(with_dead_process=True, wrap_workspace=True)
+        with Store(fx_blk["state_dir"]) as st_blk:
+            fake_blocked = {
+                **fx_blk["run"],
+                "active_attempt_id": None,
+                "pending_effect_ids": [],
+                "blockers": [{"code": "operator_review_needed", "message": "Needs review", "recovery": []}],
+            }
+            with mock.patch.object(Store, "run", return_value=fake_blocked), mock.patch.object(
+                Store, "lease", return_value={"state": "held"}
+            ):
+                ckpts, _ = wsc._map_core_workflow_export(
+                    st_blk, fx_blk["ws"]["manifest"], Path(fx_blk["ws"]["run_dir"]), run_id=fx_blk["run_id"], correlation_id="CORR-BLK"
+                )
+        self.assertEqual(ckpts[0]["acknowledgment_state"], "unknown")
+        self.assertEqual(ckpts[0]["effect_certainty"], "unknown")
+        self.assertEqual(ckpts[0]["next_safe_action"], "hold")
+
+        # 5. RS-456EC6: Staged journal with no held stage records workspace_reconciliation explicitly.
+        st_run_id = str(uuid.uuid4())
+        st_subj = "c" * 64
+        ws_st = wsc.init_code_run_workspace(
+            self.ws_root, repository_id="github:demo/staged-top", native_run_id=st_run_id, subject_ref=st_subj
+        )
+        with Store(ws_st["state_dir"]) as st_top:
+            st_uuid = hashlib.sha256(st_top.store_uuid.encode("utf-8")).hexdigest()
+            st_top.set_setting(
+                f"staged-workflow-checkpoint:{st_run_id}",
+                {
+                    "operation_key": "op-top-staged",
+                    "stages": {
+                        "plan": {
+                            "workspace_stage_id": "code:plan",
+                            "sequence": 1,
+                            "acknowledgment_state": "acknowledged",
+                            "execution_state": "completed",
+                            "effect_certainty": "confirmed",
+                            "next_safe_action": "inspect",
+                            "native_operation_id": "op-top-staged:plan:0",
+                        }
+                    },
+                },
+            )
+        mpath_st = Path(ws_st["run_dir"]) / wsc.RUN_MANIFEST_FILENAME
+        mdoc_st = json.loads(mpath_st.read_text(encoding="utf-8"))
+        mdoc_st["writer_eligibility"] = "held_requires_reconcile"
+        mpath_st.write_text(json.dumps(mdoc_st, sort_keys=True), encoding="utf-8")
+        res_top = wsc.reconcile_held_workspace_run(
+            self.ws_root,
+            run_namespace=ws_st["run_namespace"],
+            operation_key="rec-top-staged",
+            expected_revision=0,
+            evidence={
+                "schema": "sensei.reconcile.evidence/1.0",
+                "run_id": st_run_id,
+                "attempt_id": None,
+                "operation_key": "op-top-staged",
+                "subject_ref": st_subj,
+                "store_uuid_sha256": st_uuid,
+                "lease_generation": 0,
+                "termination_confirmed": True,
+                "outcome": "cancelled",
+            },
+        )
+        self.assertTrue(res_top["reconciled"])
+        with Store(ws_st["state_dir"], _lookup_only=True) as st_top_check:
+            j = st_top_check.setting(f"staged-workflow-checkpoint:{st_run_id}")
+            self.assertEqual(j["workspace_reconciliation"]["operation_key"], "rec-top-staged")
+            self.assertEqual(j["workspace_reconciliation"]["outcome"], "cancelled")
 
 
 if __name__ == "__main__":

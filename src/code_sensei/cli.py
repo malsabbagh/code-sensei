@@ -628,10 +628,10 @@ def main(argv=None):
                         rebuild_status=True,
                     )
                 elif action == "reconcile":
-                    if not args.run_namespace or not args.key or not args.evidence:
+                    if not args.run_namespace or not args.key or not args.evidence or args.expected_revision is None:
                         raise CodeSenseiError(
                             "invalid_cli",
-                            "workspace reconcile requires --run-namespace, --key, and --evidence.",
+                            "workspace reconcile requires --run-namespace, --key, --evidence, and --expected-revision.",
                             exit_code=2,
                         )
                     result = wsc.reconcile_held_workspace_run(
