@@ -139,6 +139,12 @@ with `python tools/normalize_sdist.py dist/*.tar.gz`, and audit with
 `python tools/check_dist.py --dist-dir dist`. The installed qualification command
 is described in [qualification](docs/qualification.md).
 
+## Architecture repair
+
+[Preview one confirmed architecture finding](docs/architecture-repair.md),
+approve an exact proposal scope and freeze a detached candidate for independent
+Review and QA verification. Manager is optional. No automatic publication.
+
 ## Boundaries and status
 
 See [architecture](docs/architecture.md), [contracts](docs/contracts.md),

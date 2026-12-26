@@ -1,0 +1,261 @@
+"""Verify native re-audit and QA exports at the operator-selected installed CLIs."""
+from __future__ import annotations
+
+import re
+import tempfile
+from pathlib import Path
+
+from .architecture_evidence import audit, document, h, instant, require, sha, unique
+from .architecture_repair import _blob, _name, _save, fingerprint, read
+from .process import ProcessBoundaryError, minimal_environment, run_bounded
+from .validation import MAX_DOCUMENT_BYTES, canonical_bytes, loads
+
+
+def _native(binary, argv, cwd):
+    require(binary and Path(binary).is_absolute(), "architecture_verifier_missing")
+    identity = fingerprint(binary)
+    try:
+        result = run_bounded([binary, *argv], cwd=cwd, env=minimal_environment(),
+                             timeout_seconds=120, max_output_bytes=MAX_DOCUMENT_BYTES)
+    except (OSError, ProcessBoundaryError):
+        require(False, "architecture_verifier_unavailable")
+    require(result.exit_code == 0 and not (result.timed_out or result.cancelled or result.output_limited)
+            and result.group_termination_confirmed and result.protocol_error is None
+            and fingerprint(binary) == identity, "architecture_verifier_refused")
+    # These commands only replay evidence. Git forks on Darwin cannot establish
+    # descendant cessation. Preserve that distinction with the observation.
+    lifetime = dict(backend=result.lifetime_backend, termination_confirmed=result.termination_confirmed,
+                    unaccounted_descendants=result.unaccounted_descendants)
+    return loads(result.stdout), identity, lifetime
+
+
+def _replay(args, request, report, roots, work):
+    request_path, report_path = work / "request.json", work / "report.json"
+    request_path.write_bytes(canonical_bytes(request))
+    report_path.write_bytes(canonical_bytes(report))
+    argv = ["architecture-audit", "--request", str(request_path), "--approved-baseline", args.approved_baseline,
+            "--verify", str(report_path), "--report-digest", report["report_digest"], "--format", "json"]
+    for repo, path in sorted(roots.items()):
+        argv.extend(["--repo", f"{repo}={path}"])
+    verified, binary, lifetime = _native(args.review_bin, argv, work)
+    require(h(verified) == h(report), "architecture_reaudit_mismatch")
+    return binary, lifetime
+
+
+def _remaining_drift(finding, original, current):
+    """Block the target and all new drift, including a different rule or file.
+
+    Both reports have passed native replay. IDs include the rule, path and
+    line evidence. Unchanged unrelated findings remain outside this repair.
+    """
+    def scope(row):
+        return row["repo_id"], row["rule_id"], row["scope"]
+
+    confirmed = {scope(row): row for row in original
+                 if row["disposition"] == "confirmed_drift"}
+    target = scope(finding)
+    require(confirmed.get(target) == finding, "architecture_reaudit_mismatch")
+    return sorted(row["finding_id"] for row in current
+                  if row["disposition"] == "confirmed_drift"
+                  and (scope(row) == target or confirmed.get(scope(row)) != row))
+
+
+def _retain(pending, value):
+    digest = h(value)
+    pending[digest] = value
+    return digest
+
+
+def _review(pending, args, view, result, work, original_report):
+    expected = result["review"]
+    original = view["request"]
+    request, _ = document(args.request)
+    report, raw = document(args.report)
+    subject = result["subject"]
+    repo = original["repo_id"]
+    candidate = dict(repo_id=repo, commit=subject["candidate_commit"], tree=subject["candidate_tree"])
+    vector = [candidate if pin["repo_id"] == repo else pin for pin in original["snapshot"]]
+    require(repo == subject["repo"] == view["finding"]["repo_id"]
+            and expected["after"] == vector == report.get("snapshot")
+            and report.get("repo_id") == repo and report.get("project_id") == original["project_id"],
+            "architecture_reaudit_mismatch")
+    require(request == {**original, "snapshot": vector, "mode": "full",
+                        "evaluated_at": request.get("evaluated_at")}
+            and instant(request["evaluated_at"]) >= instant(original["evaluated_at"]),
+            "architecture_reaudit_mismatch")
+    roots = {k: Path(v) for k, v in view["repositories"].items()}
+    require(original_report["report_digest"] == view["report_digest"], "architecture_reaudit_mismatch")
+    candidate_roots = dict(roots)
+    candidate_roots[repo] = Path(result["portable"]["repository"])
+    identities, _, _, coverage, findings = audit(
+        request, report, original["baseline"], args.approved_baseline, args.report_digest, candidate_roots)
+    require(identities == view["repository_identities"] and report["analyzer_version"] == view["analyzer_version"],
+            "architecture_reaudit_mismatch")
+    finding = view["finding"]
+    key = (finding["rule_id"], finding["scope"])
+    require(key in coverage, "architecture_incomplete")
+    original_bin, original_lifetime = _replay(args, original, original_report, roots, work)
+    binary, lifetime = _replay(args, request, report, candidate_roots, work)
+    require(original_bin == binary, "architecture_reaudit_mismatch")
+    blocked = _remaining_drift(finding, original_report["findings"], findings.values())
+    return dict(original_lifetime=original_lifetime, status="failed" if blocked else "passed",
+                blocking_finding_ids=blocked, report_digest=report["report_digest"],
+                report_sha256=raw, retained_sha256=_retain(pending, report), request_sha256=_retain(pending, request),
+                verifier_sha256=binary, lifetime=lifetime, coverage=coverage[key])
+
+
+def _qa_row(index, binding, phase):
+    contract = binding["contract"]
+    require(index.get("schema") == "sensei.qa.architecture-evidence/1.0"
+            and index.get("stage") == "pre_merge" and index.get("snapshot") == binding[phase]
+            and index.get("frozen_sha256") == contract["frozen_sha256"]
+            and all(index.get(k) == binding[k] for k in ("project_id", "baseline_digest", "baseline_revision")),
+            "architecture_qa_mismatch")
+    finding = binding["finding"]
+    rows = unique(index["rules"], lambda r: (r["repo_id"], r["rule_id"]))
+    row = rows.get((finding["repo_id"], finding["rule_id"]))
+    require(row and row["obligation_id"] == contract["obligation_id"], "architecture_qa_mismatch")
+    if row["status"] in ("unsupported", "manual", "incomplete"):
+        return dict(status=row["status"], reason=row["reason"])
+    require(row["finding_ids"] == ([finding["finding_id"]] if phase == "before" else []),
+            "architecture_qa_mismatch")
+    evidence = row["evidence"]
+    require(type(evidence) is dict and all(type(evidence.get(k)) is str and
+            re.fullmatch("[a-f0-9]{64}", evidence[k]) for k in
+            ("oracle_sha256", "plan_sha256", "receipt_sha256", "export_sha256", "artifact_sha256")),
+            "architecture_qa_incomplete")
+    gate = evidence["gate"]
+    require(type(gate) is dict and gate["source_qualified"] is True and gate["lineage_status"] == "verified"
+            and gate["cleanup_status"] == "clean" and gate["verdict"] == row["status"],
+            "architecture_qa_incomplete")
+    checks = unique(evidence["checks"], lambda c: c["check_id"])
+    require(sorted(checks) == contract["check_ids"], "architecture_qa_mismatch")
+    mismatch = False
+    for check in checks.values():
+        observed, expected = check["observed"], check["expected"]
+        require(check["required"] is True and type(observed) is dict and type(expected) is dict
+                and observed.keys() == expected.keys() and expected, "architecture_qa_incomplete")
+        if h(observed) == h(expected):
+            require(check["status"] == "passed" and check["reason"] is None, "architecture_qa_incomplete")
+        else:
+            require(check["status"] == "failed" and check["reason"] == "expected_mismatch",
+                    "architecture_qa_incomplete")
+            mismatch = True
+    require(row["status"] == ("failed" if mismatch else "passed")
+            and row["reason"] == ("expected_mismatch" if mismatch else None), "architecture_qa_mismatch")
+    verified_contract = dict(obligation_id=row["obligation_id"], frozen_sha256=index["frozen_sha256"],
+                             check_ids=sorted(checks))
+    require(verified_contract == contract, "architecture_qa_mismatch")
+    return dict(status=row["status"], evidence=evidence, contract=verified_contract,
+                expectations=h({k: c["expected"] for k, c in checks.items()}))
+
+
+def _build_receipt(file, index, binding, phase, evidence):
+    try:
+        context, context_sha = document(Path(file).parent / "context.json")
+        require(context_sha == index["context_sha256"], "architecture_qa_mismatch")
+        repo = binding["finding"]["repo_id"]
+        receipt = context["subject"]["builds"][repo]["receipt"]
+        pin = next(p for p in binding[phase] if p["repo_id"] == repo)
+        base = next(p for p in binding["before"] if p["repo_id"] == repo)
+        # The original source is pinned at both ends of the verified base-to-base
+        # binary diff. Its digest is therefore the digest of zero bytes.
+        require(receipt["base_commit"] == base["commit"] and receipt["commit"] == pin["commit"]
+                and receipt["tree"] == pin["tree"] and receipt["repository"] == repo
+                and receipt["diff_sha256"] == (binding["diff_sha256"] if phase == "after" else sha(b""))
+                and receipt["output_sha256"] == evidence["artifact_sha256"],
+                "architecture_build_mismatch")
+        return receipt
+    except (OSError, KeyError, TypeError, StopIteration):
+        require(False, "architecture_qa_incomplete")
+
+
+def _qa_transition(before, after):
+    if "evidence" not in before or "evidence" not in after:
+        return "incomplete"
+    require(before.get("phase") == "before" and after.get("phase") == "after"
+            and before["contract"] == after["contract"], "architecture_qa_mismatch")
+    original, candidate = before["evidence"], after["evidence"]
+    require(before["verifier_sha256"] == after["verifier_sha256"]
+            and before["expectations"] == after["expectations"]
+            and original["oracle_sha256"] == candidate["oracle_sha256"], "architecture_oracle_mismatch")
+    require(original["receipt_sha256"] != candidate["receipt_sha256"]
+            and original["artifact_sha256"] != candidate["artifact_sha256"], "architecture_build_mismatch")
+    # A passing original cannot demonstrate a repair. Retain a verified
+    # failed candidate as a negative observation, distinct from missing QA.
+    require(before["status"] == "failed", "architecture_qa_original_not_failed")
+    return "passed" if after["status"] == "passed" else "failed"
+
+
+def _qa(pending, args, binding, work, report_pins):
+    observations = {}
+    for phase, file, pin in (("before", args.original_index, args.original_sha256),
+                             ("after", args.candidate_index, args.candidate_sha256)):
+        if not file and not pin:
+            observations[phase] = dict(status="missing")
+            continue
+        require(file and pin, "architecture_qa_incomplete")
+        require(report_pins[phase], "architecture_reaudit_incomplete")
+        try:
+            index, raw = document(file)
+        except OSError:
+            require(False, "architecture_qa_incomplete")
+        require(type(index) is dict, "architecture_qa_mismatch")
+        require(raw == pin and index.get("report_sha256") == report_pins[phase], "architecture_qa_mismatch")
+        vector = work / (phase + ".json")
+        vector.write_bytes(canonical_bytes(binding[phase]))
+        verified, binary, lifetime = _native(args.qa_bin, [
+            "architecture", "verify", "--index", str(Path(file).absolute()), "--index-sha256", pin,
+            "--frozen-sha256", binding["contract"]["frozen_sha256"], "--snapshot", str(vector),
+            "--stage", "pre_merge"], work)
+        require(h(verified) == h(index), "architecture_qa_mismatch")
+        try:
+            row = _qa_row(index, binding, phase)
+        except (KeyError, TypeError, AttributeError):
+            require(False, "architecture_qa_incomplete")
+        if "evidence" in row:
+            row["build_receipt"] = _build_receipt(file, index, binding, phase, row["evidence"])
+        observations[phase] = dict(**row, phase=phase, index_sha256=pin, retained_sha256=_retain(pending, index),
+                                   verifier_sha256=binary, lifetime=lifetime)
+    return dict(status=_qa_transition(observations["before"], observations["after"]), **observations)
+
+
+def observe(store, args):
+    result = read(store, args.key)
+    require(result["state"] == "candidate_frozen", "architecture_not_frozen")
+    with store.guard(result["run_id"], "verify"):
+        view = loads(store.get_blob(result["preview_sha256"]))
+        original = loads(store.get_blob(result["retained_report_sha256"]))
+    # No Store access during native replay. Values are bounded by document()
+    # and the original and candidate phases use a private temporary directory.
+    pending = {}
+    record = _observe(args, result, view, original, pending)
+    identity = h(record)
+    name = _name(args.key) + ":observation:" + identity
+    with store.guard(result["run_id"], "verify"):
+        require(read(store, args.key) == result, "architecture_observation_conflict")
+        for digest, value in pending.items():
+            require(_blob(store, value) == digest, "architecture_blob_mismatch")
+        _save(store, name, record)
+    return dict(**record, observation_sha256=identity)
+
+
+def _observe(args, result, view, original, pending):
+    baseline = document(args.baseline)[0]
+    require(h(baseline) == args.approved_baseline == view["request"]["baseline_digest"],
+            "architecture_baseline_mismatch")
+    with tempfile.TemporaryDirectory(prefix="cs-architecture-") as tmp:
+        work = Path(tmp)
+        review = dict(status="missing")
+        if args.review_bin or args.request or args.report or args.report_digest:
+            require(all([args.review_bin, args.request, args.report, args.report_digest]),
+                    "architecture_reaudit_incomplete")
+            review = _review(pending, args, view, result, work, original)
+        qa = _qa(pending, args, result["qa"], work, dict(before=result["original_report_sha256"],
+                                                     after=review.get("report_sha256")))
+    complete = review["status"] == qa["status"] == "passed"
+    return dict(schema="sensei.code.architecture-observation/1.0", run_id=result["run_id"],
+                  evidence_mode=result["evidence_mode"], state="observed" if complete else "incomplete", review=review, qa=qa,
+                  approval_sha256=result["approval_sha256"], subject=result["subject"],
+                  cross_repository=len(result["review"]["before"]) > 1, delivery_authorized=False,
+                  publication=None, independently_accepted=False, resolved=False, new_model_calls=0)

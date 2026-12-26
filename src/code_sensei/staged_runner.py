@@ -880,8 +880,21 @@ def _provider_environment() -> dict[str, str]:
     return env
 
 
+def _check_executable(pin: tuple[str, str] | None, *, dispatched: bool = False) -> None:
+    if pin is None:
+        return
+    path, expected = pin
+    if Path(path).is_absolute():
+        with Path(path).open("rb") as stream:
+            if hashlib.file_digest(stream, "sha256").hexdigest() == expected:
+                return
+    _refuse("stage_route_unavailable", "Stage executable differs from its approved identity.",
+            exit_code=3, effect_outcome="unknown" if dispatched else "not_sent")
+
+
 def _dispatch_claude_code(
     *,
+    executable_pin: tuple[str, str] | None = None,
     stage: str,
     model: str,
     envelope: dict[str, Any],
@@ -889,7 +902,7 @@ def _dispatch_claude_code(
     output_schema: dict[str, Any] | None = None,
     system_instruction: str | None = None,
 ) -> dict[str, Any]:
-    claude_bin = shutil.which("claude")
+    claude_bin = executable_pin[0] if executable_pin is not None else shutil.which("claude")
     if not claude_bin:
         _refuse("stage_route_unavailable", f"claude CLI not found on PATH for stage {stage!r} (no hidden fallback).")
     wire_schema = output_schema if output_schema is not None else STAGE_OUTPUT_SCHEMAS[stage]
@@ -917,6 +930,7 @@ def _dispatch_claude_code(
         _refuse("stage_provider_failed", f"Prompt for stage {stage!r} exceeds bounded stdin limit.", exit_code=3)
     with tempfile.TemporaryDirectory(prefix="cs-claude-stage-") as cwd_dir:
         try:
+            _check_executable(executable_pin)
             proc = run_bounded(
                 cmd,
                 cwd=cwd_dir,
@@ -925,6 +939,7 @@ def _dispatch_claude_code(
                 max_output_bytes=_MAX_PROVIDER_OUTPUT_BYTES,
                 env=_provider_environment(),
             )
+            _check_executable(executable_pin, dispatched=True)
         except ProcessBoundaryError as exc:
             _refuse(
                 "stage_provider_failed",
@@ -1023,6 +1038,7 @@ def _dispatch_claude_code(
 
 def _dispatch_codex(
     *,
+    executable_pin: tuple[str, str] | None = None,
     stage: str,
     model: str,
     envelope: dict[str, Any],
@@ -1030,7 +1046,7 @@ def _dispatch_codex(
     output_schema: dict[str, Any] | None = None,
     system_instruction: str | None = None,
 ) -> dict[str, Any]:
-    codex_bin = shutil.which("codex")
+    codex_bin = executable_pin[0] if executable_pin is not None else shutil.which("codex")
     if not codex_bin:
         _refuse("stage_route_unavailable", f"codex CLI not found on PATH for stage {stage!r} (no hidden fallback).")
     wire_schema = output_schema if output_schema is not None else STAGE_OUTPUT_SCHEMAS[stage]
@@ -1055,6 +1071,7 @@ def _dispatch_codex(
         if len(stdin_bytes) > 1024 * 1024:
             _refuse("stage_provider_failed", f"Prompt for stage {stage!r} exceeds bounded stdin limit.", exit_code=3)
         try:
+            _check_executable(executable_pin)
             proc = run_bounded(
                 cmd,
                 cwd=tmp_dir,
@@ -1063,6 +1080,7 @@ def _dispatch_codex(
                 max_output_bytes=_MAX_PROVIDER_OUTPUT_BYTES,
                 env=_provider_environment(),
             )
+            _check_executable(executable_pin, dispatched=True)
         except ProcessBoundaryError as exc:
             _refuse(
                 "stage_provider_failed",
@@ -1138,6 +1156,7 @@ def _dispatch_codex(
 
 def _invoke_stage(
     *,
+    executable_pin: tuple[str, str] | None = None,
     stage: str,
     resolved_route: dict[str, Any],
     envelope: dict[str, Any],
@@ -1192,6 +1211,8 @@ def _invoke_stage(
     provider = resolved_route["provider"]
     model = resolved_route["model"]
     extra_kwargs: dict[str, Any] = {}
+    if executable_pin is not None:
+        extra_kwargs["executable_pin"] = executable_pin
     if stage not in STAGE_OUTPUT_SCHEMAS or wire_schema != STAGE_OUTPUT_SCHEMAS[stage]:
         extra_kwargs["output_schema"] = wire_schema
     if system_instruction is not None and (
@@ -1250,6 +1271,14 @@ def _check_worktree_path_safe(worktree: Path, rel_path: str) -> Path:
     except ValueError:
         _refuse("stage_scope_violation", f"Path {rel_path!r} escapes isolated worktree.", exit_code=2)
     return cursor
+
+
+def _require_exact_modification(changes: list[dict[str, Any]], path: str) -> None:
+    # Exact string equality is intentional. Normalizing or case-folding the
+    # proposed path would admit a different spelling than the approved one.
+    if (len(changes) != 1 or set(changes[0]) != {"path", "content"}
+            or changes[0]["path"] != path or type(changes[0]["content"]) is not str):
+        _refuse("stage_scope_violation", "An exact single-file modification is required.")
 
 
 def _apply_coder_changes(
@@ -2326,12 +2355,19 @@ def run_staged_workflow(
     overlay_dir: str | Path | None = None,
     base_run_id: str | None = None,
     build_receipt: dict[str, Any] | None = None,
+    before_dispatch: Callable[[], None] | None = None,
+    exact_modify_path: str | None = None,
+    executable_pin: tuple[str, str] | None = None,
 ) -> dict[str, Any]:
     """Execute the full live staged workflow with optional overlay, stage reuse, bounded repair, and #138 reconciliation."""
     run_id = _uuid_str(run_id, "run_id")
     key_check(operation_key)
     if base_run_id is not None:
+        if before_dispatch is not None or exact_modify_path is not None or executable_pin is not None:
+            _refuse("stage_reuse_unavailable", "Guarded stages require fresh execution.")
         base_run_id = _uuid_str(base_run_id, "base_run_id")
+    if before_dispatch is not None:
+        before_dispatch()
     if type(max_repairs) is not int or isinstance(max_repairs, bool) or max_repairs < 0:
         _refuse("stage_projection_invalid", "max_repairs must be a non-negative integer.", exit_code=2)
     if sanitization_mode not in SANITIZATION_MODES:
@@ -2593,7 +2629,10 @@ def run_staged_workflow(
         planner_lims: list[str] = [f"Reused from base_run_id (fingerprint={planner_fp[:12]})."]
         reused_stages.append("ImplementationPlanner")
     else:
+        if before_dispatch is not None:
+            before_dispatch()
         planner_res = _invoke_stage(
+            executable_pin=executable_pin,
             stage="ImplementationPlanner",
             resolved_route=planner_route,
             envelope=planner_envelope,
@@ -2800,7 +2839,10 @@ def run_staged_workflow(
                 if "Coder" not in reused_stages:
                     reused_stages.append("Coder")
             else:
+                if before_dispatch is not None:
+                    before_dispatch()
                 coder_res = _invoke_stage(
+                    executable_pin=executable_pin,
                     stage="Coder",
                     resolved_route=coder_route,
                     envelope=coder_envelope,
@@ -2821,6 +2863,10 @@ def run_staged_workflow(
                     executed_stages.append("Coder")
                 upstream_invalidated.add("Coder")
 
+            if exact_modify_path is not None:
+                if "Coder" not in executed_stages or "Coder" in reused_stages:
+                    _refuse("stage_reuse_unavailable", "Exact-scope modifications require a fresh Coder stage.")
+                _require_exact_modification(coder_wire["changes"], exact_modify_path)
             # Clean up previous attempt's isolated worktree before creating a fresh one.
             if final_wt is not None:
                 _remove_worktree(repo_path, final_wt)
@@ -3022,7 +3068,10 @@ def run_staged_workflow(
                 if "SelfReviewer" not in reused_stages:
                     reused_stages.append("SelfReviewer")
             else:
+                if before_dispatch is not None:
+                    before_dispatch()
                 sr_res = _invoke_stage(
+                    executable_pin=executable_pin,
                     stage="SelfReviewer",
                     resolved_route=reviewer_route,
                     envelope=sr_envelope,
