@@ -449,12 +449,18 @@ class Round2FailedCheckRepairTests(unittest.TestCase):
                 "    def test_value(self):\n        self.assertEqual(1, 2)\n", encoding="utf-8",
             )
             tree = _git(repo, "rev-parse", "HEAD^{tree}")
-            for name, reason in (("observed_tests", "unittest_assertion_failure"),
-                                 ("not_present", "assertion_evidence_missing")):
-                with self.subTest(name=name):
+            for name, flags, reason in (
+                ("observed_tests", [], "unittest_assertion_failure"),
+                ("observed_tests", ["-X", "faulthandler"], "unittest_assertion_failure"),
+                ("observed_tests", ["-W", "error::DeprecationWarning"], "unittest_assertion_failure"),
+                ("observed_tests", ["-Xdev", "-OB"], "unittest_assertion_failure"),
+                ("observed_tests", ["-O"], "unittest_assertion_failure"),
+                ("not_present", [], "assertion_evidence_missing"),
+            ):
+                with self.subTest(name=name, flags=flags):
                     chk = {
                         **_base_task()["checks"][0],
-                        "command": [sys.executable, "-m", "unittest", f"tests/{name}.py"],
+                        "command": [sys.executable, *flags, "-m", "unittest", f"tests/{name}.py"],
                     }
                     del chk["repair_evidence"]
                     obs, meta = _run_independent_checks_with_diagnostics(

@@ -377,6 +377,8 @@ def _advisory_checkpoint_spec(
         return None
     attempt = binding.get("attempt")
     ack = entry.get("acknowledgment_state")
+    if type(ack) is not str:
+        return None
     if ack in {"intent_committed", "not_sent"} and (
         entry.get("next_safe_action") != "resume"
         or entry.get("execution_state") != "not_started"
@@ -385,8 +387,22 @@ def _advisory_checkpoint_spec(
     ):
         # A workspace summary/settlement isn't a native safe-to-send disposition.
         return None
-    if ack in {"receipt_staged", "acknowledged"} and not _HEX64.fullmatch(str(entry.get("wire_blob_sha") or "")):
-        return None
+    if ack in {"receipt_staged", "acknowledged"}:
+        dispatched = entry.get("dispatched")
+        calls = entry.get("calls")
+        status = entry.get("advisory_status")
+        wire = entry.get("wire_blob_sha")
+        if (
+            entry.get("execution_state") != "completed"
+            or entry.get("next_safe_action") != ("reconcile" if ack == "receipt_staged" else "replay")
+            or type(dispatched) is not bool
+            or entry.get("effect_certainty") != ("confirmed" if dispatched else "not_sent")
+            or type(calls) is not int or calls < 0 or (not dispatched and calls != 0)
+            or type(status) is not str or status not in {"completed", "absent_optional"}
+            or (status == "absent_optional" and (dispatched or not spec["optional"]))
+            or type(wire) is not str or not _HEX64.fullmatch(wire)
+        ):
+            return None
     if (
         type(attempt) is not int
         or not 0 <= attempt <= max_repairs
@@ -1943,12 +1959,23 @@ def _python_check_entry(argv: list[str]) -> tuple[str, str] | None:
     """Identify only supported Python script/module forms; do not guess past flags."""
     if not re.fullmatch(r"(?:python|pypy)(?:[0-9]+(?:\.[0-9]+)?)?(?:\.exe)?", Path(argv[0]).name, re.IGNORECASE):
         return None
-    for index, arg in enumerate(argv[1:], 1):
-        if arg in {"-B", "-E", "-I", "-O", "-OO", "-q", "-s", "-S", "-u"}:
+    index = 1
+    while index < len(argv):
+        arg = argv[index]
+        if re.fullmatch(r"-[bBdEIOPqSsuv]+", arg):
+            index += 1
+            continue
+        if arg in {"-W", "-X", "--check-hash-based-pycs"}:
+            index += 2
+            continue
+        if arg.startswith(("-W", "-X")):
+            index += 1
             continue
         if arg == "-m" and index + 1 < len(argv):
             return "module", argv[index + 1]
-        if arg == "--" and index + 1 < len(argv):
+        if arg.startswith("-m") and len(arg) > 2:
+            return "module", arg[2:]
+        if arg == "--" and index + 1 < len(argv) and argv[index + 1] != "-":
             return "script", argv[index + 1]
         if not arg.startswith("-"):
             return "script", arg

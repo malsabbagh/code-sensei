@@ -1709,6 +1709,36 @@ class AdvisoryCheckpointProcessTests(unittest.TestCase):
             self.assertEqual(len({entry["native_operation_id"] for entry in advisory_entries.values()}), 4)
             self.assertEqual(len([row for row in self._accepted(root) if ":advisory:" in row["id"]]), 4)
 
+    def test_contradictory_advisory_receipt_holds_before_downstream_dispatch(self) -> None:
+        root = self._prepare()
+        self._process_crash(root, "after_result_before_receipt")
+        key = _ckpt_key(_advisory_recovery_inputs(root)["run_id"])
+        stage = "advisory:api-compatibility:0"
+        with Store(root / "state") as store:
+            original = store.setting(key)
+        original_acceptances = self._accepted(root)
+        for mutations in (
+            {"execution_state": "running"},
+            {"effect_certainty": "unknown"},
+            {"next_safe_action": "resume"},
+            {"dispatched": False, "effect_certainty": "not_sent"},
+            {"calls": -1},
+            {"advisory_status": "absent_optional"},
+            {"acknowledgment_state": "acknowledged", "next_safe_action": "inspect"},
+        ):
+            with self.subTest(mutations=mutations):
+                conflicting = copy.deepcopy(original)
+                conflicting["stages"][stage].update(mutations)
+                with Store(root / "state") as store:
+                    store.set_setting(key, conflicting)
+                held = self._reconcile(root)
+                self.assertEqual(held["reason"], "advisory_checkpoint_mismatch")
+                self.assertEqual(held["new_model_calls"], 0)
+                self.assertEqual(self._accepted(root), original_acceptances)
+        with Store(root / "state") as store:
+            store.set_setting(key, original)
+        self.assertTrue(self._reconcile(root)["verified_pass"])
+
     def test_external_inspect_only_settlement_cannot_admit_new_advisory(self) -> None:
         root = self._prepare()
         self._process_crash(root, "accepted_response_lost")
