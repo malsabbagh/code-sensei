@@ -212,6 +212,7 @@ def parser():
     p.add_argument("--task")
     p.add_argument("--max-repairs", type=int, default=1)
     p.add_argument("--worktree-output")
+    p.add_argument("--build-receipt")
     p.add_argument("--sanitization-mode", default="sanitize-and-continue", choices=("sanitize-and-continue", "reject"))
     p.add_argument("--timeout-seconds", type=int, default=300)
     p = command("candidate-receipt")
@@ -744,6 +745,7 @@ def main(argv=None):
                         timeout_seconds=args.timeout_seconds,
                         overlay=args.overlay,
                         base_run_id=args.base_run_id,
+                        build_receipt=load_json(args.build_receipt) if args.build_receipt else None,
                     )
                 elif args.action == "replay":
                     if not args.run_id:
