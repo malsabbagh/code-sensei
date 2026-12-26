@@ -29,6 +29,9 @@ def _subject(request):
     return next(p for p in request["snapshot"] if p["repo_id"] == request["repo_id"])
 
 
+_STAGES = (("ImplementationPlanner", "plan"), ("Coder", "edit"), ("SelfReviewer", "review"))
+
+
 def _stage_config(route):
     fields = "provider model profile_id route_id qualified health capabilities harness route_mode"
     closed(route, fields)
@@ -73,14 +76,13 @@ def _plan(args, view):
     config = _stage_config(route)
     require(all(label(route[k]) for k in ("model", "profile_id", "route_id", "harness", "provider")),
             "no_qualified_route")
-    stages = (("ImplementationPlanner", "plan"), ("Coder", "edit"), ("SelfReviewer", "review"))
-    resolved = [resolve_stage_route(config, stage, required_capabilities=[cap]) for stage, cap in stages]
+    resolved = [resolve_stage_route(config, stage, required_capabilities=[cap]) for stage, cap in _STAGES]
     require(route["provider"] in ("codex", "claude-code") and route["route_mode"] == "live_provider"
             and route["harness"] == route["provider"] and route["qualified"] is True
             and route["health"] == "healthy" and {"plan", "edit", "review"} <= set(route["capabilities"]),
             "no_qualified_route")
-    _verify_routes(route, stages, resolved)
-    executable = shutil.which("codex" if route["provider"] == "codex" else "claude")
+    effective = _verify_routes(route, _STAGES, resolved)
+    executable = shutil.which("codex" if effective["provider"] == "codex" else "claude")
     require(executable and Path(executable).is_absolute(), "stage_route_unavailable")
     return dict(plan=plan, resolved_routes=resolved, executable=executable, executable_sha256=fingerprint(executable),
                 python=sys.executable, python_sha256=fingerprint(sys.executable),
@@ -89,15 +91,23 @@ def _plan(args, view):
 
 
 def _verify_routes(route, stages, resolved):
-    require(len(stages) == len(resolved), "no_qualified_route")
+    require(stages and len(stages) == len(resolved), "no_qualified_route")
     for (stage, capability), effective in zip(stages, resolved, strict=True):
         requested = effective.get("requested_route") or {}
         require(effective["stage"] == stage and effective["qualified"] is True
                 and effective["health"] == "healthy" and effective["fallback_used"] is False
+                and effective["capabilities"] == sorted(set(route["capabilities"]))
                 and capability in effective["capabilities"]
                 and all(effective.get(k) == route[k] for k in ("provider", "model", "route_id", "route_mode"))
                 and all(requested.get(k) == route[k] for k in ("provider", "model", "route_id", "harness", "profile_id")),
                 "no_qualified_route")
+    # All stages agree on the same route. The resolver retains harness and
+    # profile in requested_route and normalizes capabilities on the effective one.
+    first = resolved[0]
+    return dict(provider=first["provider"], model=first["model"], route_id=first["route_id"],
+                route_mode=first["route_mode"], capabilities=first["capabilities"],
+                qualified=first["qualified"], health=first["health"],
+                harness=first["requested_route"]["harness"], profile_id=first["requested_route"]["profile_id"])
 
 
 def prepare(args):
@@ -155,7 +165,7 @@ def read(store, key):
 def _admit(store, view, run):
     auth = view["authorization_subject"]
     plan, req, finding = auth["plan"], view["request"], view["finding"]
-    route = plan["route"]
+    route = _verify_routes(plan["route"], _STAGES, auth["resolved_routes"])
     model = dict(provider=route["provider"], model=route["model"], tool_profile=route["profile_id"],
                  route_mode=route["route_mode"])
     checks = [dict(check_id=c["check_id"], command=[auth["python"], "-B", c["path"]],

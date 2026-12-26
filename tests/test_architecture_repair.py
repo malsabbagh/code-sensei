@@ -186,6 +186,10 @@ class Architecture(unittest.TestCase):
                 ok = name in ("drift", "renamed", "boundary", "expiry")
                 index = fingerprint(self.repo / ".git/index")
                 view = self.cli("preview", *args, ok=ok)
+                if name == "renamed":
+                    self.assertEqual(view["finding"]["scope"], "core/new.py")
+                    self.assertEqual(git(self.repo, "rev-parse", "HEAD:core/new.py"),
+                                     git(self.repo, "rev-parse", "HEAD^:" + SCOPE))
                 if ok:
                     manager = write(self.root / "manager.json", wrapper(self.root, req, rep))
                     self.assertEqual(view, self.cli("preview", *args, "--manager", manager))
@@ -432,13 +436,23 @@ class Architecture(unittest.TestCase):
                     with self.assertRaises(CodeSenseiError) as error:
                         _review({}, args, view, wrong, self.root, original)
                     self.assertEqual(error.exception.code, "architecture_reaudit_mismatch")
-                changed = dict(report, request_digest="0"*64)
-                changed.pop("report_digest")
-                changed["report_digest"] = h(changed)
-                write(args.report, changed)
-                with self.assertRaises(CodeSenseiError):
-                    _review({}, SimpleNamespace(**dict(vars(args), report_digest=changed["report_digest"])),
-                            view, result, self.root, original)
+                mutations = [
+                    ("architecture_report_mismatch", lambda r: r.update(request_digest="0"*64)),
+                    ("architecture_blob_mismatch", lambda r: r["coverage"][0]["evidence"][0].update(blob="0"*40)),
+                    ("architecture_line_mismatch", lambda r: r["coverage"][0]["evidence"][0].update(end_line=9999)),
+                ]
+                if line:
+                    mutations.append(("architecture_invalid", lambda r: r["findings"][0].update(expected="other")))
+                for code, mutate in mutations:
+                    changed = copy.deepcopy(report)
+                    mutate(changed)
+                    changed.pop("report_digest")
+                    changed["report_digest"] = h(changed)
+                    write(args.report, changed)
+                    with self.assertRaises(CodeSenseiError) as error:
+                        _review({}, SimpleNamespace(**dict(vars(args), report_digest=changed["report_digest"])),
+                                view, result, self.root, original)
+                    self.assertEqual(error.exception.code, code)
                 write(args.report, report)
                 replay.assert_not_called()
                 observed = _review({}, args, view, result, self.root, original)
@@ -611,6 +625,10 @@ class IndependentObservations(unittest.TestCase):
             row = dict(**pin, check_id="ready", status="passed", exit_code=0, phase="candidate",
                        observed_by="code-sensei-runner", command=f"{sys.executable} -B check.py")
             _verify_developer_checks(root, pin, auth, [row])
+            subset = dict(auth, plan=dict(checks=[spec, dict(spec, check_id="second")]))
+            with self.assertRaises(CodeSenseiError) as error:
+                _verify_developer_checks(root, pin, subset, [row])
+            self.assertEqual(error.exception.code, "architecture_check_mismatch")
             for checks in ([], [row, row], [dict(row, check_id="other")], [dict(row, command="other")],
                            [dict(row, status="failed")], [dict(row, commit="3"*40)], [dict(row, tree="4"*40)]):
                 with self.assertRaises(CodeSenseiError):
@@ -628,7 +646,17 @@ class IndependentObservations(unittest.TestCase):
         config = dict(schema=STAGE_CONFIG_SCHEMA, default_route=route)
         stages = [("ImplementationPlanner", "plan"), ("Coder", "edit"), ("SelfReviewer", "review")]
         outputs = [resolve_stage_route(config, stage, required_capabilities=[cap]) for stage, cap in stages]
-        _verify_routes(route, stages, outputs)
+        admission = _verify_routes(route, stages, outputs)
+        self.assertEqual(admission, dict(route, capabilities=["edit", "plan", "review"]))
+        from code_sensei.architecture_repair import _admit
+        for field, value in (("model", "other"), ("capabilities", ["edit"])):
+            changed = copy.deepcopy(outputs)
+            changed[1][field] = value
+            view = dict(authorization_subject=dict(plan=dict(route=route), resolved_routes=changed),
+                        request={}, finding={})
+            with self.assertRaises(CodeSenseiError) as error:
+                _admit(None, view, "unused")
+            self.assertEqual(error.exception.code, "no_qualified_route")
         for field in ("harness", "profile_id"):
             dropped = copy.deepcopy(outputs)
             del dropped[1]["requested_route"][field]
