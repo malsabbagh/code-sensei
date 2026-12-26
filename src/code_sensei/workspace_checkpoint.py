@@ -46,8 +46,8 @@ PRODUCT = "code-sensei"
 PRODUCTS = ("manager-sensei", "code-sensei", "review-sensei", "qa-sensei")
 PRODUCT_SET = frozenset(PRODUCTS)
 
-MANAGER_124_COMMIT_PIN = "bf936723402630a60f0321dff69dc9d5fb17d28f"
-MANAGER_124_FIXTURE_MANIFEST_SHA256 = "584dc8d27c5d8ce72bed08627381fc5aaebee57e47be092ccd1ebe33d7e5f075"
+MANAGER_124_COMMIT_PIN = "20355ce6f1e1d5c4624d3cf3ebe6a7595c0967fb"
+MANAGER_124_FIXTURE_MANIFEST_SHA256 = "fcbcb119fe9c77e14c4cd206d17f19c499f1c99566c026c7e2a1bed800dadcf8"
 
 SCHEMA_ROOT = "sensei.workspace.root/1.0"
 SCHEMA_RUN_MANIFEST = "sensei.workspace.run-manifest/1.0"
@@ -1370,6 +1370,11 @@ def init_code_run_workspace(
 def rollback_code_adoption(sensei_root: str | Path, *, run_namespace: str) -> dict[str, Any]:
     """Remove only workspace projection files for an adopted run; never touch native DB."""
     rdir = run_directory(sensei_root, PRODUCT, run_namespace)
+    _require_regular_non_symlink_path(rdir, allow_missing=False, expect_dir=True)
+    runs_root = Path(sensei_root).resolve(strict=True) / PRODUCT / f"v{WORKSPACE_LAYOUT_VERSION}" / "runs"
+    resolved_rdir = rdir.resolve(strict=True)
+    if resolved_rdir == runs_root or not resolved_rdir.is_relative_to(runs_root):
+        _refuse("unsafe_workspace_path", "Refusing to remove directory outside Code runs root.", exit_code=3)
     manifest = validate_run_manifest(_load_json_no_symlink(rdir / RUN_MANIFEST_FILENAME))
     if manifest["authority_mode"] != "adopted_native":
         _refuse(
@@ -1411,6 +1416,10 @@ def record_snapshot(
         _refuse("invalid_workspace_contract", f"Unsupported snapshot kind {kind!r}.", exit_code=2)
     schema_id, subdir, artifact_kind = kind_map[kind]
     _scan_no_secrets(payload, f"snapshot:{kind}")
+    _scan_no_secrets(
+        {"record_id": record_id, "provenance": provenance, "title": title, "external_ref": external_ref},
+        f"snapshot:{kind}:metadata",
+    )
     art_ref = _write_artifact_bytes(
         rdir,
         _canonical_json(payload),
@@ -1454,35 +1463,47 @@ def _sanitize_reason(text: str) -> str:
 
 def _append_unique_events(events_path: Path, new_events: Sequence[dict[str, Any]]) -> int:
     _ensure_private_dir(events_path.parent)
-    existing_by_key: dict[str, str] = {}
-    lines: list[str] = []
-    if events_path.exists() or events_path.is_symlink():
-        _require_regular_non_symlink_path(events_path, allow_missing=False, expect_dir=False)
-        for raw_line in events_path.read_text(encoding="utf-8").splitlines():
-            if not raw_line.strip():
+    lock_fd = None
+    if os.name == "posix":
+        import fcntl
+        lock_path = events_path.parent / ".events.lock"
+        if lock_path.exists() or lock_path.is_symlink():
+            _require_regular_non_symlink_path(lock_path, allow_missing=False, expect_dir=False)
+        lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+    try:
+        existing_by_key: dict[str, str] = {}
+        lines: list[str] = []
+        if events_path.exists() or events_path.is_symlink():
+            _require_regular_non_symlink_path(events_path, allow_missing=False, expect_dir=False)
+            for raw_line in events_path.read_text(encoding="utf-8").splitlines():
+                if not raw_line.strip():
+                    continue
+                obj = _parse_strict_json(raw_line.encode("utf-8"), code="corrupt_event_log")
+                validate_event(obj)
+                key = _event_key(obj)
+                digest_hex = _sha256_bytes(_canonical_json(obj))
+                existing_by_key[key] = digest_hex
+                lines.append(_canonical_json(obj).decode("utf-8"))
+        added = 0
+        for ev in new_events:
+            validate_event(ev)
+            key = _event_key(ev)
+            raw = _canonical_json(ev)
+            digest_hex = _sha256_bytes(raw)
+            if key in existing_by_key:
+                if existing_by_key[key] != digest_hex:
+                    _refuse("corrupt_event_log", f"Conflicting event payload for {key}.", exit_code=3)
                 continue
-            obj = _parse_strict_json(raw_line.encode("utf-8"), code="corrupt_event_log")
-            validate_event(obj)
-            key = _event_key(obj)
-            digest_hex = _sha256_bytes(_canonical_json(obj))
             existing_by_key[key] = digest_hex
-            lines.append(_canonical_json(obj).decode("utf-8"))
-    added = 0
-    for ev in new_events:
-        validate_event(ev)
-        key = _event_key(ev)
-        raw = _canonical_json(ev)
-        digest_hex = _sha256_bytes(raw)
-        if key in existing_by_key:
-            if existing_by_key[key] != digest_hex:
-                _refuse("corrupt_event_log", f"Conflicting event payload for {key}.", exit_code=3)
-            continue
-        existing_by_key[key] = digest_hex
-        lines.append(raw.decode("utf-8"))
-        added += 1
-    body = ("\n".join(lines) + "\n").encode("utf-8") if lines else b""
-    _atomic_write_private(events_path, body)
-    return added
+            lines.append(raw.decode("utf-8"))
+            added += 1
+        body = ("\n".join(lines) + "\n").encode("utf-8") if lines else b""
+        _atomic_write_private(events_path, body)
+        return added
+    finally:
+        if lock_fd is not None:
+            os.close(lock_fd)
 
 
 def _safe_stage_filename(stage_id: str) -> str:
@@ -1493,6 +1514,16 @@ def _write_checkpoint_export(run_dir: Path, checkpoint: dict[str, Any]) -> Path:
     validate_checkpoint(checkpoint, run_dir=run_dir, verify_bytes=True)
     name = f"{_safe_stage_filename(checkpoint['stage_id'])}.checkpoint.json"
     dest = _ensure_private_dir(run_dir / "checkpoints") / name
+    if dest.exists() or dest.is_symlink():
+        existing = _load_json_no_symlink(dest)
+        if isinstance(existing, dict):
+            def _strip_ts(doc: dict[str, Any]) -> dict[str, Any]:
+                out = {k: v for k, v in doc.items() if k != "recorded_at"}
+                if isinstance(out.get("freshness"), dict):
+                    out["freshness"] = {k: v for k, v in out["freshness"].items() if k != "observed_at"}
+                return out
+            if _strip_ts(existing) == _strip_ts(checkpoint):
+                return dest
     _atomic_write_private(dest, _canonical_json(checkpoint))
     return dest
 
@@ -2277,17 +2308,8 @@ def _read_jsonl_events(events_dir: Path) -> list[dict[str, Any]]:
                 if type(obj) is not dict:
                     _refuse("corrupt_event_log", f"{entry.name} line must be a JSON object.", exit_code=3)
                 collected.append(obj)
-        elif entry.suffix == ".json":
-            obj = _load_json_no_symlink(entry)
-            if type(obj) is list:
-                for item in obj:
-                    if type(item) is not dict:
-                        _refuse("corrupt_event_log", f"{entry.name} elements must be JSON objects.", exit_code=3)
-                    collected.append(item)
-            elif type(obj) is dict:
-                collected.append(obj)
-            else:
-                _refuse("corrupt_event_log", f"{entry.name} must be a JSON object or list.", exit_code=3)
+        else:
+            _refuse("corrupt_event_log", f"Unexpected non-JSONL entry {entry.name!r} in events directory.", exit_code=3)
     return collected
 
 
@@ -2721,12 +2743,22 @@ def attach_secondary_runner_writer(
 
     rdir = run_directory(sensei_root, PRODUCT, run_namespace)
     manifest = validate_run_manifest(_load_json_no_symlink(rdir / RUN_MANIFEST_FILENAME))
+    manifest_backend = _check_storage_backend(manifest["storage_backend"], "run_manifest.storage_backend")
     backend = _check_storage_backend(storage_backend, "secondary_runner.storage_backend")
 
     if manifest["authority_mode"] == "read_only_replica":
         _refuse("readonly_copy_cannot_write", "A read_only_replica cannot be promoted to a secondary writer.", exit_code=3)
     if not writer_authorized:
         _refuse("writer_authority_missing", "Secondary runner writer recovery requires explicit writer authorization.", exit_code=3)
+    if manifest_backend["kind"] == "unavailable" or not manifest_backend["authoritative_eligible"]:
+        return {
+            "eligible": False,
+            "state": "held",
+            "writer_eligibility": "held_requires_reconcile",
+            "next_safe_action": "hold",
+            "reason": "durable_backend_unavailable",
+            "run_namespace": run_namespace,
+        }
     if backend["kind"] == "unavailable" or not backend["authoritative_eligible"]:
         return {
             "eligible": False,
@@ -2736,6 +2768,12 @@ def attach_secondary_runner_writer(
             "reason": "durable_backend_unavailable",
             "run_namespace": run_namespace,
         }
+    if backend["kind"] == "hosted_durable_private" and manifest_backend["kind"] != "hosted_durable_private":
+        _refuse(
+            "unsupported_storage_backend",
+            "Cannot upgrade a local_private_fs run manifest to hosted_durable_private on secondary attach.",
+            exit_code=3,
+        )
     if backend["kind"] == "hosted_durable_private" and not (backend["durable_across_job_loss"] and backend["single_writer_fenced"]):
         _refuse("unsupported_storage_backend", "Hosted secondary runner requires durable single-writer fenced backend.", exit_code=3)
     if manifest["subject_ref"] != expected_subject_ref:
@@ -2796,7 +2834,17 @@ def attach_secondary_runner_writer(
                 if lock_path.exists():
                     fd = os.open(lock_path, os.O_RDWR | getattr(os, "O_NOFOLLOW", 0))
                     try:
-                        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                        try:
+                            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                        except BlockingIOError:
+                            return {
+                                "eligible": False,
+                                "state": "held",
+                                "writer_eligibility": "held_requires_reconcile",
+                                "next_safe_action": "hold",
+                                "reason": "concurrent_writer_active",
+                                "run_namespace": run_namespace,
+                            }
                     finally:
                         os.close(fd)
             return {

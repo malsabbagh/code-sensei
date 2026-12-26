@@ -1,8 +1,8 @@
 {
   "contract_version": "1.0.0",
   "layout_version": 1,
-  "manager_124_commit_pin": "bf936723402630a60f0321dff69dc9d5fb17d28f",
-  "manager_124_fixture_manifest_sha256": "584dc8d27c5d8ce72bed08627381fc5aaebee57e47be092ccd1ebe33d7e5f075",
+  "manager_124_commit_pin": "20355ce6f1e1d5c4624d3cf3ebe6a7595c0967fb",
+  "manager_124_fixture_manifest_sha256": "fcbcb119fe9c77e14c4cd206d17f19c499f1c99566c026c7e2a1bed800dadcf8",
   "schema_digests": {
     "artifact-ref.schema.json": "9844da03e756fa977b597a939cd00b37773e2fccb4d1f7daa9c633ef1ae612e7",
     "capability-matrix.schema.json": "9e9a7d68bb9e84512fe4b5c3a27b9c8622f97e194d158ed521a0ec995fc46d6a",

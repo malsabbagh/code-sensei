@@ -319,6 +319,40 @@ def _ckpt_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
 
 
+def _validate_saved_checks_doc(raw_doc: Any) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    if type(raw_doc) is not dict:
+        _refuse("staged_checks_corrupt", "Saved candidate checks blob must be a JSON object.", exit_code=70)
+    cand_checks = raw_doc.get("candidate_checks")
+    cand_meta = raw_doc.get("candidate_check_meta")
+    if type(cand_checks) is not list or type(cand_meta) is not dict:
+        _refuse("staged_checks_corrupt", "Saved candidate checks blob is missing required collections.", exit_code=70)
+    for item in cand_checks:
+        if type(item) is not dict or type(item.get("check_id")) is not str or item["check_id"] not in cand_meta:
+            _refuse("staged_checks_corrupt", "Saved candidate checks blob has invalid or unmatched check entries.", exit_code=70)
+    return cand_checks, cand_meta
+
+
+def _validate_saved_build_doc(raw_doc: Any) -> dict[str, Any]:
+    if type(raw_doc) is not dict:
+        _refuse("staged_build_corrupt", "Saved build receipt blob must be a JSON object.", exit_code=70)
+    required = {"resolved_build_receipt", "build_status", "build_reason", "expected_build_sha"}
+    if not required.issubset(raw_doc.keys()):
+        _refuse("staged_build_corrupt", "Saved build receipt blob is missing required keys.", exit_code=70)
+    if type(raw_doc["build_status"]) is not str or type(raw_doc["build_reason"]) is not str:
+        _refuse("staged_build_corrupt", "Saved build receipt blob has invalid status/reason types.", exit_code=70)
+    return raw_doc
+
+
+def _probe_stage_name(stage_key: str) -> str | None:
+    if stage_key == "plan":
+        return "ImplementationPlanner"
+    if stage_key.startswith("attempt:") and stage_key.split(":", 1)[1].isdigit():
+        return "Coder"
+    if stage_key.startswith("self-review:") and stage_key.split(":", 1)[1].isdigit():
+        return "SelfReviewer"
+    return None
+
+
 def _ckpt_init(
     store: Any,
     *,
@@ -335,6 +369,22 @@ def _ckpt_init(
 ) -> dict[str, Any]:
     existing = store.setting(_ckpt_key(run_id))
     if isinstance(existing, dict):
+        if (
+            existing.get("operation_key") != operation_key
+            or existing.get("repo") != repo
+            or existing.get("base_commit") != base_commit
+            or existing.get("config_digest") != config_digest
+            or existing.get("task_digest") != task_digest
+            or existing.get("effective_workflow_digest") != effective_workflow_digest
+            or existing.get("overlay_sha256") != overlay_sha256
+            or existing.get("authority_digest") != authority_digest
+            or existing.get("max_repairs") != max_repairs
+        ):
+            _refuse(
+                "stage_replay_conflict",
+                f"Existing checkpoint journal for run {run_id!r} does not match subject, config, overlay, or authority.",
+                exit_code=4,
+            )
         return existing
     journal = {
         "schema": "sensei.code.staged-checkpoint-journal/1.0",
@@ -2047,6 +2097,7 @@ def _check_replay(
     max_repairs: int,
     overlay_sha256: str | None = None,
     effective_workflow_digest: str | None = None,
+    authority_digest: str | None = None,
 ) -> dict[str, Any] | None:
     # Enforce operation_key uniqueness across run_ids.
     existing_op = store.setting(_live_op_key(operation_key))
@@ -2057,6 +2108,14 @@ def _check_replay(
                 f"Operation key {operation_key!r} is already bound to a different run_id.",
                 exit_code=4,
             )
+
+    journal = store.setting(_ckpt_key(run_id))
+    if isinstance(journal, dict) and journal.get("authority_digest") != authority_digest:
+        _refuse(
+            "stage_replay_conflict",
+            f"Run {run_id!r} checkpoint journal is bound to a different authority_digest.",
+            exit_code=4,
+        )
 
     record = store.setting(_live_run_key(run_id))
     if record is None:
@@ -2490,6 +2549,7 @@ def run_staged_workflow(
             max_repairs=max_repairs,
             overlay_sha256=overlay_sha256,
             effective_workflow_digest=effective_workflow_digest,
+            authority_digest=authority_digest,
         )
         if replayed is not None:
             return replayed
@@ -2507,6 +2567,7 @@ def run_staged_workflow(
                 max_repairs=max_repairs,
                 overlay_sha256=overlay_sha256,
                 effective_workflow_digest=effective_workflow_digest,
+                authority_digest=authority_digest,
             )
             if replayed is not None:
                 return replayed
@@ -3134,9 +3195,31 @@ def run_staged_workflow(
             ):
                 candidate_commit = pre_cand["candidate_commit"]
                 candidate_tree = pre_cand["candidate_tree"]
+                actual_tree = git(repo_path, "rev-parse", f"{candidate_commit}^{{tree}}", failure_code="git_source_mismatch")
+                if actual_tree != candidate_tree:
+                    _refuse("staged_workflow_corrupt", "Checkpointed candidate_tree does not match commit tree.", exit_code=70)
+                try:
+                    git(repo_path, "merge-base", "--is-ancestor", resolved_base, candidate_commit, failure_code="staged_workflow_corrupt")
+                except CodeSenseiError:
+                    _refuse("staged_workflow_corrupt", "Checkpointed candidate commit is not reachable from base_commit.", exit_code=70)
                 _remove_worktree(repo_path, candidate_wt)
                 _add_worktree(repo_path, candidate_wt, candidate_commit)
                 final_wt = candidate_wt
+                if pre_cand.get("diff_sha256"):
+                    check_diff = git(
+                        candidate_wt,
+                        "diff",
+                        "--no-ext-diff",
+                        "--no-textconv",
+                        "--binary",
+                        resolved_base,
+                        candidate_commit,
+                        "--",
+                        binary=True,
+                        failure_code="git_source_mismatch",
+                    )
+                    if _sha256_bytes(check_diff) != pre_cand["diff_sha256"]:
+                        _refuse("staged_workflow_corrupt", "Checkpointed candidate diff_sha256 does not match repository diff.", exit_code=70)
             else:
                 _ckpt_record(
                     store,
@@ -3150,6 +3233,18 @@ def run_staged_workflow(
                     native_operation_id=f"{operation_key}:candidate:{attempt}",
                 )
                 candidate_commit, candidate_tree = _commit_candidate(candidate_wt, changed_paths, attempt=attempt)
+                cand_diff_bytes = git(
+                    candidate_wt,
+                    "diff",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--binary",
+                    resolved_base,
+                    candidate_commit,
+                    "--",
+                    binary=True,
+                    failure_code="git_source_mismatch",
+                )
                 _ckpt_record(
                     store,
                     ckpt_journal,
@@ -3161,7 +3256,11 @@ def run_staged_workflow(
                     next_safe_action="replay",
                     native_operation_id=f"{operation_key}:candidate:{attempt}",
                     counter_inc={"candidate_commits": 1},
-                    extra={"candidate_commit": candidate_commit, "candidate_tree": candidate_tree},
+                    extra={
+                        "candidate_commit": candidate_commit,
+                        "candidate_tree": candidate_tree,
+                        "diff_sha256": _sha256_bytes(cand_diff_bytes),
+                    },
                     hook=_checkpoint_hook,
                     hook_event="after_candidate_freeze",
                 )
@@ -3189,8 +3288,7 @@ def run_staged_workflow(
                 and pre_checks.get("checks_blob_sha")
             ):
                 saved_checks_doc = loads(store.get_blob(pre_checks["checks_blob_sha"]))
-                candidate_checks = saved_checks_doc["candidate_checks"]
-                candidate_check_meta = saved_checks_doc["candidate_check_meta"]
+                candidate_checks, candidate_check_meta = _validate_saved_checks_doc(saved_checks_doc)
             else:
                 candidate_checks, candidate_check_meta = _run_independent_checks_with_diagnostics(
                     candidate_wt,
@@ -3725,8 +3823,23 @@ def run_staged_workflow(
             build_reason = "mandatory_check_failed" if build_required else build_spec.get("reason", "standalone_non_build_task")
         else:
             pre_build = (rec_ctx.get("stages") or {}).get("build-receipt")
+            ext_build_digest = digest(build_receipt, exclude_digest=False) if build_receipt is not None else None
+            saved_build: dict[str, Any] | None = None
             if isinstance(pre_build, dict) and pre_build.get("build_receipt_blob_sha"):
-                saved_build = loads(store.get_blob(pre_build["build_receipt_blob_sha"]))
+                cand_saved = _validate_saved_build_doc(loads(store.get_blob(pre_build["build_receipt_blob_sha"])))
+                if (
+                    cand_saved.get("candidate_commit") != candidate_commit
+                    or cand_saved.get("candidate_tree") != git_inv["candidate_tree"]
+                    or cand_saved.get("diff_sha256") != git_inv["diff_sha256"]
+                    or cand_saved.get("external_build_receipt_digest") != ext_build_digest
+                ):
+                    _refuse(
+                        "staged_build_corrupt",
+                        "Saved build receipt blob does not match current candidate or build receipt input.",
+                        exit_code=70,
+                    )
+                saved_build = cand_saved
+            if saved_build is not None:
                 resolved_build_receipt = saved_build["resolved_build_receipt"]
                 build_status = saved_build["build_status"]
                 build_reason = saved_build["build_reason"]
@@ -3761,6 +3874,10 @@ def run_staged_workflow(
                 if resolved_build_receipt is not None or build_required:
                     build_blob_sha = store.put_blob(
                         canonical_bytes({
+                            "candidate_commit": candidate_commit,
+                            "candidate_tree": git_inv["candidate_tree"],
+                            "diff_sha256": git_inv["diff_sha256"],
+                            "external_build_receipt_digest": ext_build_digest,
                             "resolved_build_receipt": resolved_build_receipt,
                             "build_status": build_status,
                             "build_reason": build_reason,
@@ -4161,7 +4278,11 @@ def reconcile_staged_workflow(
             sha = entry.get(bf)
             if sha is not None:
                 try:
-                    store.get_blob(sha)
+                    raw_blob = store.get_blob(sha)
+                    if bf == "checks_blob_sha":
+                        _validate_saved_checks_doc(loads(raw_blob))
+                    elif bf == "build_receipt_blob_sha":
+                        _validate_saved_build_doc(loads(raw_blob))
                 except CodeSenseiError as exc:
                     return {
                         "state": "held",
@@ -4205,7 +4326,49 @@ def reconcile_staged_workflow(
             )
             stages[stage_key] = entry
         elif probe_status == "completed" and isinstance((probe_res or {}).get("output"), dict):
-            wire_sha = store.put_blob(canonical_bytes(probe_res["output"]), media_type="application/json")["sha256"]
+            stage_name = _probe_stage_name(stage_key)
+            raw_calls = probe_res.get("calls") if isinstance(probe_res, dict) else None
+            if stage_name is None or entry.get("dispatched") is not True or type(raw_calls) is not int or isinstance(raw_calls, bool) or raw_calls < 1:
+                probe_err = "probe_output_invalid"
+            else:
+                probe_err = None
+                try:
+                    validated_out = _normalize_and_validate_stage_output(stage_name, probe_res["output"])
+                    validated_route = _validate_observed_route(probe_res.get("observed_route", "unknown"), stage_name)
+                    validated_cost = _validate_usage_cost(probe_res.get("usage_cost", "unknown"), stage_name)
+                except CodeSenseiError:
+                    probe_err = "probe_output_invalid"
+            if probe_err is not None:
+                _ckpt_record(
+                    store,
+                    journal,
+                    stage_key,
+                    workspace_stage_id=entry.get("workspace_stage_id", f"code:{stage_key}"),
+                    acknowledgment_state="unknown",
+                    execution_state="unknown",
+                    effect_certainty="unknown",
+                    next_safe_action="hold",
+                    native_operation_id=entry.get("native_operation_id"),
+                    dispatched=bool(entry.get("dispatched")),
+                    extra={"reason": probe_err},
+                )
+                return {
+                    "state": "held",
+                    "status": "held",
+                    "run_id": run_id,
+                    "operation_key": operation_key,
+                    "held_stage": stage_key,
+                    "native_operation_id": entry.get("native_operation_id"),
+                    "acknowledgment_state": "unknown",
+                    "next_safe_action": "hold",
+                    "reason": probe_err,
+                    "new_model_calls": 0,
+                    "new_checks": 0,
+                    "new_builds": 0,
+                    "new_handoffs": 0,
+                    "reconciled": False,
+                }
+            wire_sha = store.put_blob(canonical_bytes(validated_out), media_type="application/json")["sha256"]
             entry = _ckpt_record(
                 store,
                 journal,
@@ -4219,9 +4382,9 @@ def reconcile_staged_workflow(
                 dispatched=True,
                 extra={
                     "wire_blob_sha": wire_sha,
-                    "observed_route": probe_res.get("observed_route", "unknown"),
-                    "usage_cost": probe_res.get("usage_cost", "unknown"),
-                    "calls": int(probe_res.get("calls", 1)),
+                    "observed_route": validated_route,
+                    "usage_cost": validated_cost,
+                    "calls": raw_calls,
                 },
             )
             stages[stage_key] = entry

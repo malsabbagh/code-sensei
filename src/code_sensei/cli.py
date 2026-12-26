@@ -520,6 +520,11 @@ def main(argv=None):
         if args.command == "workspace":
             from . import workspace_checkpoint as wsc
             combined_cli_roots = list(args.sensei_dir or ()) + list(args.ws_sensei_dir or ())
+            if args.workspace_config and args.ws_config:
+                p1 = os.path.normpath(os.path.abspath(os.path.expanduser(args.workspace_config)))
+                p2 = os.path.normpath(os.path.abspath(os.path.expanduser(args.ws_config)))
+                if p1 != p2:
+                    raise CodeSenseiError("conflicting_workspace_root", "Conflicting --workspace-config paths were provided.", exit_code=2)
             cfg_path = args.ws_config or args.workspace_config
             resolved = wsc.resolve_sensei_root(
                 cli_state_dir=args.state_dir,

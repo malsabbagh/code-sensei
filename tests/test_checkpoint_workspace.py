@@ -29,9 +29,14 @@ from code_sensei.validation import digest
 from code_sensei import workspace_checkpoint as wsc
 
 _PIN_PATH = Path(__file__).resolve().parent / "fixtures" / "workspace_v1" / "code_contract_pin.json"
-_MGR_FIXTURES = Path(
-    "/Users/master/.gemini/antigravity/worktrees/manager-sensei/epic123_checkpoint_handoff/fixtures/workspace-v1"
-)
+
+
+def _fixture_dir() -> Path | None:
+    raw = os.environ.get("SENSEI_WORKSPACE_FIXTURES_DIR")
+    if not raw:
+        return None
+    p = Path(raw)
+    return p if p.is_dir() else None
 
 
 def _init_repo(root: Path) -> tuple[Path, str]:
@@ -252,12 +257,15 @@ class CheckpointWorkspaceTests(unittest.TestCase):
         for fname, expected_sha in pin["schema_digests"].items():
             actual = hashlib.sha256(sdir.joinpath(fname).read_bytes()).hexdigest()
             self.assertEqual(actual, expected_sha, f"Schema drift in {fname}")
-        # Verify Manager #124 fixtures if present locally.
-        if _MGR_FIXTURES.is_dir():
-            report = wsc.verify_manager_124_fixtures(_MGR_FIXTURES)
-            self.assertTrue(report["verified"])
-            self.assertTrue(report["matches_pinned_sha256"])
-            self.assertGreaterEqual(report["invalid_controls_verified"], 10)
+
+    def test_manager_124_fixtures_when_configured(self) -> None:
+        fixtures = _fixture_dir()
+        if fixtures is None:
+            self.skipTest("SENSEI_WORKSPACE_FIXTURES_DIR not set")
+        report = wsc.verify_manager_124_fixtures(fixtures)
+        self.assertTrue(report["verified"])
+        self.assertTrue(report["matches_pinned_sha256"])
+        self.assertGreaterEqual(report["invalid_controls_verified"], 10)
 
     def test_root_resolution_precedence_and_conflicts(self) -> None:
         pin = json.loads(_PIN_PATH.read_text(encoding="utf-8"))
@@ -648,18 +656,77 @@ class CheckpointWorkspaceTests(unittest.TestCase):
         self.assertFalse(unavail["eligible"])
         self.assertEqual(unavail["state"], "held")
         self.assertEqual(unavail["reason"], "durable_backend_unavailable")
-        # 3. qualified hosted_durable_private with original identity -> eligible
+        # 3. upgrading a local_private_fs manifest to hosted_durable_private is refused
+        with self.assertRaises(CodeSenseiError) as ctx_upg:
+            wsc.attach_secondary_runner_writer(
+                self.ws_root,
+                run_namespace=ws["run_namespace"],
+                storage_backend={"kind": "hosted_durable_private", "durable_across_job_loss": True, "single_writer_fenced": True, "authoritative_eligible": True, "backend_ref": "private-bucket:cs-139"},
+                expected_store_uuid_sha256=orig_uuid_sha,
+                expected_subject_ref=self.subject_ref,
+                writer_authorized=True,
+            )
+        self.assertEqual(ctx_upg.exception.code, "unsupported_storage_backend")
+        # 4. qualified hosted_durable_private run with matching manifest & original identity -> eligible
+        hosted_backend = {"kind": "hosted_durable_private", "durable_across_job_loss": True, "single_writer_fenced": True, "authoritative_eligible": True, "backend_ref": "private-bucket:cs-139"}
+        run_h = str(uuid.uuid4())
+        ws_h = wsc.init_code_run_workspace(
+            self.ws_root,
+            repository_id="github:demo/app-hosted",
+            native_run_id=run_h,
+            subject_ref=self.subject_ref,
+            storage_backend=hosted_backend,
+        )
+        with Store(ws_h["state_dir"]) as st_h:
+            hosted_uuid_sha = hashlib.sha256(st_h.store_uuid.encode()).hexdigest()
         ok_sec = wsc.attach_secondary_runner_writer(
             self.ws_root,
-            run_namespace=ws["run_namespace"],
-            storage_backend={"kind": "hosted_durable_private", "durable_across_job_loss": True, "single_writer_fenced": True, "authoritative_eligible": True, "backend_ref": "private-bucket:cs-139"},
-            expected_store_uuid_sha256=orig_uuid_sha,
+            run_namespace=ws_h["run_namespace"],
+            storage_backend=hosted_backend,
+            expected_store_uuid_sha256=hosted_uuid_sha,
             expected_subject_ref=self.subject_ref,
             writer_authorized=True,
         )
         self.assertTrue(ok_sec["eligible"])
         self.assertEqual(ok_sec["state"], "writer_eligible")
-        self.assertEqual(ok_sec["store_uuid_sha256"], orig_uuid_sha)
+        self.assertEqual(ok_sec["store_uuid_sha256"], hosted_uuid_sha)
+
+        # 5. unavailable manifest backend -> held_requires_reconcile & require_writer_eligible refuses
+        run_u = str(uuid.uuid4())
+        ws_u = wsc.init_code_run_workspace(
+            self.ws_root,
+            repository_id="github:demo/app-unavail",
+            native_run_id=run_u,
+            subject_ref=self.subject_ref,
+            storage_backend={"kind": "unavailable", "durable_across_job_loss": False, "single_writer_fenced": False, "authoritative_eligible": False},
+        )
+        self.assertEqual(ws_u["manifest"]["writer_eligibility"], "held_requires_reconcile")
+        with self.assertRaises(CodeSenseiError) as ctx_unavail_wr:
+            wsc.require_writer_eligible(self.ws_root, run_namespace=ws_u["run_namespace"])
+        self.assertEqual(ctx_unavail_wr.exception.code, "unsupported_storage_backend")
+
+        # 6. adopted_native on local_private_fs is writer-eligible when not held/read-only
+        legacy_dir = self.root / "legacy-eligible"
+        with Store(legacy_dir):
+            pass
+        ws_ad = wsc.init_code_run_workspace(
+            self.ws_root,
+            repository_id="github:demo/app-adopted",
+            native_run_id=str(uuid.uuid4()),
+            subject_ref=self.subject_ref,
+            adopt_state_dir=legacy_dir,
+        )
+        self.assertEqual(ws_ad["manifest"]["authority_mode"], "adopted_native")
+        self.assertEqual(wsc.require_writer_eligible(self.ws_root, run_namespace=ws_ad["run_namespace"])["authority_mode"], "adopted_native")
+
+        # 7. writer_eligibility == held_requires_reconcile on local_private_fs refuses writer_not_eligible
+        mpath = Path(ws_ad["run_dir"]) / wsc.RUN_MANIFEST_FILENAME
+        mdoc = json.loads(mpath.read_text(encoding="utf-8"))
+        mdoc["writer_eligibility"] = "held_requires_reconcile"
+        mpath.write_text(json.dumps(mdoc), encoding="utf-8")
+        with self.assertRaises(CodeSenseiError) as ctx_held_wr:
+            wsc.require_writer_eligible(self.ws_root, run_namespace=ws_ad["run_namespace"])
+        self.assertEqual(ctx_held_wr.exception.code, "writer_not_eligible")
 
     def test_cli_workspace_end_to_end(self) -> None:
         rc_cap, out_cap = _run_cli("--json", "workspace", "capabilities")
@@ -817,8 +884,9 @@ class CheckpointWorkspaceTests(unittest.TestCase):
             self.assertEqual(res_b["new_model_calls"], 2)
 
     def test_concurrent_writer_and_provider_run_hold_controls(self) -> None:
+        hosted_backend = {"kind": "hosted_durable_private", "durable_across_job_loss": True, "single_writer_fenced": True, "authoritative_eligible": True, "backend_ref": "private-bucket:cs-139"}
         run_id = str(uuid.uuid4())
-        ws = wsc.init_code_run_workspace(self.ws_root, repository_id="github:demo/lock", native_run_id=run_id, subject_ref=self.subject_ref)
+        ws = wsc.init_code_run_workspace(self.ws_root, repository_id="github:demo/lock", native_run_id=run_id, subject_ref=self.subject_ref, storage_backend=hosted_backend)
         with Store(ws["state_dir"]) as st:
             uuid_sha = hashlib.sha256(st.store_uuid.encode()).hexdigest()
             # Simulate active dispatch guard held by another writer.
@@ -826,7 +894,7 @@ class CheckpointWorkspaceTests(unittest.TestCase):
                 held = wsc.attach_secondary_runner_writer(
                     self.ws_root,
                     run_namespace=ws["run_namespace"],
-                    storage_backend={"kind": "hosted_durable_private", "durable_across_job_loss": True, "single_writer_fenced": True, "authoritative_eligible": True},
+                    storage_backend=hosted_backend,
                     expected_store_uuid_sha256=uuid_sha,
                     expected_subject_ref=self.subject_ref,
                     writer_authorized=True,
@@ -848,7 +916,7 @@ class CheckpointWorkspaceTests(unittest.TestCase):
 
         # Retired core workflow export is inspect_only.
         run_ret = str(uuid.uuid4())
-        ws_ret = wsc.init_code_run_workspace(self.ws_root, repository_id="github:demo/ret", native_run_id=run_ret, subject_ref=self.subject_ref)
+        ws_ret = wsc.init_code_run_workspace(self.ws_root, repository_id="github:demo/ret", native_run_id=run_ret, subject_ref=self.subject_ref, storage_backend=hosted_backend)
         with Store(ws_ret["state_dir"]) as st_ret:
             uuid_ret = hashlib.sha256(st_ret.store_uuid.encode()).hexdigest()
             fake_run = {
@@ -870,7 +938,7 @@ class CheckpointWorkspaceTests(unittest.TestCase):
                 sec_ret = wsc.attach_secondary_runner_writer(
                     self.ws_root,
                     run_namespace=ws_ret["run_namespace"],
-                    storage_backend={"kind": "hosted_durable_private", "durable_across_job_loss": True, "single_writer_fenced": True, "authoritative_eligible": True},
+                    storage_backend=hosted_backend,
                     expected_store_uuid_sha256=uuid_ret,
                     expected_subject_ref=self.subject_ref,
                     writer_authorized=True,
@@ -881,6 +949,222 @@ class CheckpointWorkspaceTests(unittest.TestCase):
         insp_ret = wsc.inspect_code_workspace_run(self.ws_root, run_namespace=ws_ret["run_namespace"])
         self.assertEqual(insp_ret["checkpoints"][0]["writer_eligibility"], "inspect_only")
         self.assertEqual(insp_ret["checkpoints"][0]["next_safe_action"], "inspect")
+
+    def test_review_regressions_reconcile_and_workspace(self) -> None:
+        # 1. Invalid original_status_probe output or omitted calls holds cleanly as probe_output_invalid.
+        repo, base = _init_repo(self.root)
+        run_id = str(uuid.uuid4())
+        ws = wsc.init_code_run_workspace(self.ws_root, repository_id="github:demo/reg-probe", native_run_id=run_id, subject_ref=self.subject_ref)
+        calls: list[dict] = []
+        with Store(ws["state_dir"]) as st:
+            def crash_launch(ev: str, _entry: dict) -> None:
+                if ev == "after_launch_intent:ImplementationPlanner":
+                    raise _InjectedCrash("launch")
+            with self.assertRaises(_InjectedCrash):
+                run_staged_workflow(
+                    st, repository=repo, base_commit=base, config=_config(), task=_task(),
+                    run_id=run_id, operation_key="op-reg-probe", max_repairs=0, stage_executor=_make_executor(calls),
+                    _checkpoint_hook=crash_launch,
+                )
+            held_bad = reconcile_staged_workflow(
+                st, run_id=run_id, repository=repo, base_commit=base, config=_config(), task=_task(),
+                operation_key="op-reg-probe", max_repairs=0, stage_executor=_make_executor(calls),
+                original_status_probe=lambda stage, _entry: {"status": "completed", "output": {"invalid": True}, "calls": 1} if stage == "plan" else {"status": "unknown"},
+            )
+            self.assertEqual(held_bad["state"], "held")
+            self.assertEqual(held_bad["reason"], "probe_output_invalid")
+            self.assertEqual(len(calls), 0)
+
+            held_no_calls = reconcile_staged_workflow(
+                st, run_id=run_id, repository=repo, base_commit=base, config=_config(), task=_task(),
+                operation_key="op-reg-probe", max_repairs=0, stage_executor=_make_executor(calls),
+                original_status_probe=lambda stage, _entry: {
+                    "status": "completed",
+                    "output": {
+                        "summary": "s",
+                        "steps": [{"step_id": "step-1", "order": 1, "description": "d", "target_paths": ["app.py"], "verification_checks": ["chk-greet"]}],
+                        "scope_summary": ["app.py"],
+                        "risks": [],
+                    },
+                    "observed_route": {"provider": "claude-code", "model": "sonnet"},
+                    "usage_cost": {"provider": "claude-code", "usage": {"input_tokens": 1, "output_tokens": 1}},
+                } if stage == "plan" else {"status": "unknown"},
+            )
+            self.assertEqual(held_no_calls["state"], "held")
+            self.assertEqual(held_no_calls["reason"], "probe_output_invalid")
+            self.assertEqual(len(calls), 0)
+
+        # 2. Corrupt checks_blob_sha JSON shape holds with staged_checks_corrupt.
+        repo_c, base_c = _init_repo(self.root)
+        run_c = str(uuid.uuid4())
+        ws_c = wsc.init_code_run_workspace(self.ws_root, repository_id="github:demo/reg-checks", native_run_id=run_c, subject_ref=self.subject_ref)
+        calls_c: list[dict] = []
+        with Store(ws_c["state_dir"]) as st_c:
+            def crash_after_checks(ev: str, _entry: dict) -> None:
+                if ev == "after_checks":
+                    raise _InjectedCrash("after_checks")
+            with self.assertRaises(_InjectedCrash):
+                run_staged_workflow(
+                    st_c, repository=repo_c, base_commit=base_c, config=_config(), task=_task(),
+                    run_id=run_c, operation_key="op-reg-checks", max_repairs=0, stage_executor=_make_executor(calls_c),
+                    _checkpoint_hook=crash_after_checks,
+                )
+            bad_sha = st_c.put_blob(b'{"candidate_checks": []}', media_type="application/json")["sha256"]
+            j = st_c.setting(_ckpt_key(run_c))
+            j["stages"]["checks:0"]["checks_blob_sha"] = bad_sha
+            st_c.set_setting(_ckpt_key(run_c), j)
+            held_c = reconcile_staged_workflow(
+                st_c, run_id=run_c, repository=repo_c, base_commit=base_c, config=_config(), task=_task(),
+                operation_key="op-reg-checks", max_repairs=0, stage_executor=_make_executor(calls_c),
+            )
+            self.assertEqual(held_c["state"], "held")
+            self.assertEqual(held_c["reason"], "staged_checks_corrupt")
+
+        # 3. Candidate-freeze tree/diff mismatch fails closed.
+        repo_t, base_t = _init_repo(self.root)
+        run_t = str(uuid.uuid4())
+        ws_t = wsc.init_code_run_workspace(self.ws_root, repository_id="github:demo/reg-tree", native_run_id=run_t, subject_ref=self.subject_ref)
+        calls_t: list[dict] = []
+        with Store(ws_t["state_dir"]) as st_t:
+            def crash_after_cand(ev: str, _entry: dict) -> None:
+                if ev == "after_candidate_freeze":
+                    raise _InjectedCrash("after_cand")
+            with self.assertRaises(_InjectedCrash):
+                run_staged_workflow(
+                    st_t, repository=repo_t, base_commit=base_t, config=_config(), task=_task(),
+                    run_id=run_t, operation_key="op-reg-tree", max_repairs=0, stage_executor=_make_executor(calls_t),
+                    _checkpoint_hook=crash_after_cand,
+                )
+            jt = st_t.setting(_ckpt_key(run_t))
+            jt["stages"]["candidate-freeze:0"]["candidate_tree"] = "0" * 40
+            st_t.set_setting(_ckpt_key(run_t), jt)
+            with self.assertRaises(CodeSenseiError) as ctx_tree:
+                reconcile_staged_workflow(
+                    st_t, run_id=run_t, repository=repo_t, base_commit=base_t, config=_config(), task=_task(),
+                    operation_key="op-reg-tree", max_repairs=0, stage_executor=_make_executor(calls_t),
+                )
+            self.assertEqual(ctx_tree.exception.code, "staged_workflow_corrupt")
+
+        # 4. Authority mismatch in _check_replay / _ckpt_init raises stage_replay_conflict.
+        repo_a, base_a = _init_repo(self.root)
+        run_a = str(uuid.uuid4())
+        ws_a = wsc.init_code_run_workspace(self.ws_root, repository_id="github:demo/reg-auth", native_run_id=run_a, subject_ref=self.subject_ref)
+        calls_a: list[dict] = []
+        with Store(ws_a["state_dir"]) as st_a:
+            run_staged_workflow(
+                st_a, repository=repo_a, base_commit=base_a, config=_config(), task=_task(),
+                run_id=run_a, operation_key="op-reg-auth", max_repairs=0, stage_executor=_make_executor(calls_a),
+                authority_digest="a" * 64,
+            )
+            with self.assertRaises(CodeSenseiError) as ctx_auth:
+                run_staged_workflow(
+                    st_a, repository=repo_a, base_commit=base_a, config=_config(), task=_task(),
+                    run_id=run_a, operation_key="op-reg-auth", max_repairs=0, stage_executor=_make_executor(calls_a),
+                    authority_digest="b" * 64,
+                )
+            self.assertEqual(ctx_auth.exception.code, "stage_replay_conflict")
+
+        # 5. CLI root vs subcommand --sensei-dir and conflicting --workspace-config.
+        run_cli_1 = str(uuid.uuid4())
+        rc1, out1 = _run_cli(
+            "--sensei-dir", str(self.ws_root), "--json",
+            "workspace", "init", "--repository-id", "github:demo/cli-root", "--run-id", run_cli_1, "--subject-ref", self.subject_ref,
+        )
+        self.assertEqual(rc1, 0)
+        self.assertEqual(out1["data"]["workspace_root"], str(self.ws_root.resolve()))
+        run_cli_2 = str(uuid.uuid4())
+        rc2, out2 = _run_cli(
+            "--json",
+            "workspace", "init", "--sensei-dir", str(self.ws_root), "--repository-id", "github:demo/cli-sub", "--run-id", run_cli_2, "--subject-ref", self.subject_ref,
+        )
+        self.assertEqual(rc2, 0)
+        self.assertEqual(out2["data"]["workspace_root"], str(self.ws_root.resolve()))
+        rc_conf, out_conf = _run_cli(
+            "--workspace-config", str(self.root / "a.json"), "--json",
+            "workspace", "resolve-root", "--workspace-config", str(self.root / "b.json"),
+        )
+        self.assertEqual(rc_conf, 2)
+        self.assertEqual(out_conf["errors"][0]["code"], "conflicting_workspace_root")
+
+        # 6. rollback_code_adoption refuses symlink run directory.
+        sym_ws = self.root / "sym-rb-ws"
+        runs_dir = sym_ws / "code-sensei" / "v1" / "runs"
+        runs_dir.mkdir(parents=True)
+        outside = self.root / "outside-target"
+        outside.mkdir()
+        fake_ns = "11111111-1111-4111-8111-111111111111--abcdef012345"
+        (runs_dir / fake_ns).symlink_to(outside)
+        with self.assertRaises(CodeSenseiError) as ctx_rb:
+            wsc.rollback_code_adoption(sym_ws, run_namespace=fake_ns)
+        self.assertEqual(ctx_rb.exception.code, "unsafe_workspace_path")
+        self.assertTrue(outside.is_dir())
+
+        # 7. record_snapshot rejects secrets in title and external_ref.
+        ws_sec = wsc.init_code_run_workspace(self.ws_root, repository_id="github:demo/reg-sec", native_run_id=str(uuid.uuid4()), subject_ref=self.subject_ref)
+        with self.assertRaises(CodeSenseiError) as ctx_title:
+            wsc.record_snapshot(
+                ws_sec["run_dir"], kind="design", record_id="D-1", revision=1,
+                payload={"ok": True}, provenance="test", title="leaked sk-1234567890abcdefghijklmnop",
+            )
+        self.assertEqual(ctx_title.exception.code, "secret_leak_detected")
+        with self.assertRaises(CodeSenseiError) as ctx_ext:
+            wsc.record_snapshot(
+                ws_sec["run_dir"], kind="design", record_id="D-2", revision=1,
+                payload={"ok": True}, provenance="test", external_ref="https://example.com?token=ghp_123456789012345678901234567890123456",
+            )
+        self.assertEqual(ctx_ext.exception.code, "secret_leak_detected")
+
+        # 8. _read_jsonl_events rejects stray .json files.
+        stray_dir = self.root / "stray-events"
+        stray_dir.mkdir()
+        (stray_dir / "stray.json").write_text("{}", encoding="utf-8")
+        with self.assertRaises(CodeSenseiError) as ctx_ev:
+            wsc._read_jsonl_events(stray_dir)
+        self.assertEqual(ctx_ev.exception.code, "corrupt_event_log")
+
+        # 9. Repeated exports preserve checkpoint file contents (byte-identical idempotency).
+        with Store(ws_a["state_dir"]) as st_id:
+            wsc.export_code_run_to_workspace(self.ws_root, run_namespace=ws_a["run_namespace"], store=st_id)
+            cp_dir = Path(ws_a["run_dir"]) / "checkpoints"
+            snap1 = {p.name: p.read_bytes() for p in sorted(cp_dir.glob("*.checkpoint.json"))}
+            wsc.export_code_run_to_workspace(self.ws_root, run_namespace=ws_a["run_namespace"], store=st_id)
+            snap2 = {p.name: p.read_bytes() for p in sorted(cp_dir.glob("*.checkpoint.json"))}
+            self.assertEqual(snap1, snap2)
+
+        # 10. Build-receipt saved blob bound to different candidate_commit is not silently reused.
+        repo_b, base_b = _init_repo(self.root)
+        run_b = str(uuid.uuid4())
+        build_marker = self.root / "reg-build.count"
+        ws_b = wsc.init_code_run_workspace(self.ws_root, repository_id="github:demo/reg-build", native_run_id=run_b, subject_ref=self.subject_ref)
+        task_b = _task(check_marker=build_marker, build_mode="required")
+        task_b["checks"][0]["command"] = [sys.executable, "-c", "import app; assert app.greet() == 'new'"]
+        calls_b: list[dict] = []
+        with Store(ws_b["state_dir"]) as st_b:
+            def crash_after_build_b(ev: str, _entry: dict) -> None:
+                if ev == "after_build_before_ack":
+                    raise _InjectedCrash("after_build")
+            with self.assertRaises(_InjectedCrash):
+                run_staged_workflow(
+                    st_b, repository=repo_b, base_commit=base_b, config=_config(), task=task_b,
+                    run_id=run_b, operation_key="op-reg-build", max_repairs=0, stage_executor=_make_executor(calls_b),
+                    _checkpoint_hook=crash_after_build_b,
+                )
+            self.assertEqual(int(build_marker.read_text()), 1)
+            jb = st_b.setting(_ckpt_key(run_b))
+            br_sha = jb["stages"]["build-receipt"]["build_receipt_blob_sha"]
+            br_doc = json.loads(st_b.get_blob(br_sha))
+            br_doc["candidate_commit"] = "f" * 40
+            new_br_sha = st_b.put_blob(json.dumps(br_doc, sort_keys=True).encode("utf-8"), media_type="application/json")["sha256"]
+            jb["stages"]["build-receipt"]["build_receipt_blob_sha"] = new_br_sha
+            st_b.set_setting(_ckpt_key(run_b), jb)
+            with self.assertRaises(CodeSenseiError) as ctx_build_mismatch:
+                reconcile_staged_workflow(
+                    st_b, run_id=run_b, repository=repo_b, base_commit=base_b, config=_config(), task=task_b,
+                    operation_key="op-reg-build", max_repairs=0, stage_executor=_make_executor(calls_b),
+                )
+            self.assertEqual(ctx_build_mismatch.exception.code, "staged_build_corrupt")
+            # Stale candidate_commit blob was refused fail-closed with zero duplicate builds.
+            self.assertEqual(int(build_marker.read_text()), 1)
 
 
 if __name__ == "__main__":
