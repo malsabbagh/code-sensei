@@ -2661,6 +2661,13 @@ def _execute_advisory_stage(
     return rec["artifact"], new_calls
 
 
+def _require_fresh_guarded_stages(
+    *, reusing: bool, before_dispatch: Any, exact_modify_path: Any, executable_pin: Any,
+) -> None:
+    if reusing and any(guard is not None for guard in (before_dispatch, exact_modify_path, executable_pin)):
+        _refuse("stage_reuse_unavailable", "Guarded stages require fresh execution.")
+
+
 def _run_staged_workflow(
     store: Any,
     *,
@@ -2693,10 +2700,10 @@ def _run_staged_workflow(
     """Execute the full live staged workflow with optional overlay, stage reuse, bounded repair, and #138 reconciliation."""
     run_id = _uuid_str(run_id, "run_id")
     key_check(operation_key)
-    if (base_run_id is not None or _reconcile_ctx is not None or resume_interrupted) and (
-        before_dispatch is not None or exact_modify_path is not None or executable_pin is not None
-    ):
-        _refuse("stage_reuse_unavailable", "Guarded stages require fresh execution.")
+    _require_fresh_guarded_stages(
+        reusing=base_run_id is not None or _reconcile_ctx is not None or resume_interrupted,
+        before_dispatch=before_dispatch, exact_modify_path=exact_modify_path, executable_pin=executable_pin,
+    )
     if base_run_id is not None:
         base_run_id = _uuid_str(base_run_id, "base_run_id")
     if before_dispatch is not None:
@@ -4498,13 +4505,22 @@ def _run_staged_workflow(
 
 
 @wraps(_run_staged_workflow)
-def run_staged_workflow(store: Any, *, run_id: str, **kwargs: Any) -> dict[str, Any]:
+def run_staged_workflow(store: Any, *, run_id: str, operation_key: str, **kwargs: Any) -> dict[str, Any]:
     """Serialize starts with reconciliation on the original native store."""
     run_id = _uuid_str(run_id, "run_id")
+    key_check(operation_key)
+    # Guarded architecture calls reject incompatible reuse before touching Store.
+    _require_fresh_guarded_stages(
+        reusing=(kwargs.get("base_run_id") is not None or kwargs.get("_reconcile_ctx") is not None
+                 or bool(kwargs.get("resume_interrupted"))),
+        before_dispatch=kwargs.get("before_dispatch"),
+        exact_modify_path=kwargs.get("exact_modify_path"),
+        executable_pin=kwargs.get("executable_pin"),
+    )
     if os.name != "posix":
-        return _run_staged_workflow(store, run_id=run_id, **kwargs)
+        return _run_staged_workflow(store, run_id=run_id, operation_key=operation_key, **kwargs)
     with store.guard(run_id, "dispatch"):
-        return _run_staged_workflow(store, run_id=run_id, **kwargs)
+        return _run_staged_workflow(store, run_id=run_id, operation_key=operation_key, **kwargs)
 
 
 def reconcile_staged_workflow(
