@@ -38,6 +38,33 @@ def _host_commands(parser):
             p.add_argument("--patch-output")
 
 
+def _architecture_commands(parser):
+    arch = parser.add_subparsers(dest="action", required=True)
+    for action in ("preview", "run", "read", "reconcile", "observe"):
+        p = arch.add_parser(action, allow_abbrev=False)
+        p.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+        p.add_argument("--key", required=action != "preview")
+        if action in ("preview", "run"):
+            for field in ("request", "report", "finding", "baseline", "approved-baseline", "report-digest"):
+                p.add_argument("--" + field, required=True)
+            p.add_argument("--repo", action="append", required=True, metavar="ID=DIR")
+            p.add_argument("--manager")
+            p.add_argument("--plan", required=action == "run")
+            if action == "run":
+                p.add_argument("--approve", required=True, metavar="PREVIEW_SHA256")
+        if action == "read":
+            p.add_argument("--observation")
+        if action == "reconcile":
+            p.add_argument("--cessation", required=True)
+            p.add_argument("--confirm", required=True, metavar="CESSATION_SHA256")
+        if action == "observe":
+            for field in ("review-bin", "request", "report", "report-digest", "qa-bin", "original-index",
+                          "original-sha256", "candidate-index", "candidate-sha256"):
+                p.add_argument("--" + field)
+            p.add_argument("--baseline", required=True)
+            p.add_argument("--approved-baseline", required=True)
+
+
 def parser():
     root = argparse.ArgumentParser(prog="code-sensei", description="Local development tasks with configured experimental providers and manual patch review.")
     root.add_argument("--version", action="version", version=f"code-sensei {__version__} (API/schema 1.0)")
@@ -50,6 +77,7 @@ def parser():
         return p
     p = command("guide"); p.add_argument("name", nargs="?", default="fixture", choices=("fixture", "operations", "contracts", "qualification", "ordered"))
     _host_commands(command("autofix-host"))
+    _architecture_commands(command("architecture-repair"))
     p = command("configure-provider"); p.add_argument("provider"); p.add_argument("--config", required=True)
     inspect_help = "Open the explicitly selected existing State read-only, without initialization."
     command("providers").add_argument("--existing-state", action="store_true", help=inspect_help)
@@ -176,30 +204,6 @@ def parser():
     p.add_argument("--allow-legacy-fixture", action="store_true")
     p.add_argument("--observation-only", action="store_true")
     p.add_argument("--import-key")
-    arch = command("architecture-repair").add_subparsers(dest="action", required=True)
-    for action in ("preview", "run", "read", "reconcile", "observe"):
-        p = arch.add_parser(action, allow_abbrev=False)
-        p.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
-        p.add_argument("--key", required=action != "preview")
-        if action in ("preview", "run"):
-            for field in ("request", "report", "finding", "baseline", "approved-baseline", "report-digest"):
-                p.add_argument("--" + field, required=True)
-            p.add_argument("--repo", action="append", required=True, metavar="ID=DIR")
-            p.add_argument("--manager")
-            p.add_argument("--plan", required=action == "run")
-            if action == "run":
-                p.add_argument("--approve", required=True, metavar="PREVIEW_SHA256")
-        if action == "read":
-            p.add_argument("--observation")
-        if action == "reconcile":
-            p.add_argument("--cessation", required=True)
-            p.add_argument("--confirm", required=True, metavar="CESSATION_SHA256")
-        if action == "observe":
-            for field in ("review-bin", "request", "report", "report-digest", "qa-bin", "original-index",
-                          "original-sha256", "candidate-index", "candidate-sha256"):
-                p.add_argument("--" + field)
-            p.add_argument("--baseline", required=True)
-            p.add_argument("--approved-baseline", required=True)
     command("requirement-handoff-policy")
     p = command("requirement-handoff")
     p.add_argument("phase", choices=("admit", "freeze", "settle", "read"))

@@ -50,11 +50,16 @@ def _remaining_drift(finding, original, current):
     return sorted(row["finding_id"] for row in current
                   if row["disposition"] == "confirmed_drift"
                   and (row["finding_id"] == finding["finding_id"]
-                       or row["finding_id"] not in confirmed
-                       or (row["rule_id"], row["scope"]) == (finding["rule_id"], finding["scope"])))
+                       or row["finding_id"] not in confirmed))
 
 
-def _review(store, args, view, result, work):
+def _retain(pending, value):
+    digest = h(value)
+    pending[digest] = value
+    return digest
+
+
+def _review(pending, args, view, result, work, original_report):
     expected = result["review"]
     original = view["request"]
     request, _ = document(args.request)
@@ -64,7 +69,6 @@ def _review(store, args, view, result, work):
             and instant(request["evaluated_at"]) >= instant(original["evaluated_at"]),
             "architecture_reaudit_mismatch")
     roots = {k: Path(v) for k, v in view["repositories"].items()}
-    original_report = loads(store.get_blob(result["retained_report_sha256"]))
     require(original_report["report_digest"] == view["report_digest"], "architecture_reaudit_mismatch")
     original_bin, original_lifetime = _replay(args, original, original_report, roots, work)
     roots[original["repo_id"]] = Path(result["portable"]["repository"])
@@ -80,7 +84,7 @@ def _review(store, args, view, result, work):
     blocked = _remaining_drift(finding, original_report["findings"], findings.values())
     return dict(original_lifetime=original_lifetime, status="failed" if blocked else "passed",
                 blocking_finding_ids=blocked, report_digest=report["report_digest"],
-                report_sha256=raw, retained_sha256=_blob(store, report), request_sha256=_blob(store, request),
+                report_sha256=raw, retained_sha256=_retain(pending, report), request_sha256=_retain(pending, request),
                 verifier_sha256=binary, lifetime=lifetime, coverage=coverage[key])
 
 
@@ -159,17 +163,20 @@ def _qa_transition(before, after):
     return "passed" if (before["status"], after["status"]) == ("failed", "passed") else "failed"
 
 
-def _qa(store, args, binding, work, report_pins):
+def _qa(pending, args, binding, work, report_pins):
     observations = {}
     for phase, file, pin in (("before", args.original_index, args.original_sha256),
                              ("after", args.candidate_index, args.candidate_sha256)):
-        if not file or not pin:
+        if not file and not pin:
             observations[phase] = dict(status="missing")
             continue
-        if not report_pins[phase]:
-            observations[phase] = dict(status="incomplete", reason="missing_review_report")
-            continue
-        index, raw = document(file)
+        require(file and pin, "architecture_qa_incomplete")
+        require(report_pins[phase], "architecture_reaudit_incomplete")
+        try:
+            index, raw = document(file)
+        except OSError:
+            require(False, "architecture_qa_incomplete")
+        require(type(index) is dict, "architecture_qa_mismatch")
         require(raw == pin and index.get("report_sha256") == report_pins[phase], "architecture_qa_mismatch")
         vector = work / (phase + ".json")
         vector.write_bytes(canonical_bytes(binding[phase]))
@@ -184,7 +191,7 @@ def _qa(store, args, binding, work, report_pins):
             require(False, "architecture_qa_incomplete")
         if "evidence" in row:
             row["build_receipt"] = _build_receipt(file, index, binding, phase, row["evidence"])
-        observations[phase] = dict(**row, index_sha256=pin, retained_sha256=_blob(store, index),
+        observations[phase] = dict(**row, index_sha256=pin, retained_sha256=_retain(pending, index),
                                    verifier_sha256=binary, lifetime=lifetime)
     return dict(status=_qa_transition(observations["before"], observations["after"]), **observations)
 
@@ -193,11 +200,23 @@ def observe(store, args):
     result = read(store, args.key)
     require(result["state"] == "candidate_frozen", "architecture_not_frozen")
     with store.guard(result["run_id"], "verify"):
-        return _observe(store, args, result)
+        view = loads(store.get_blob(result["preview_sha256"]))
+        original = loads(store.get_blob(result["retained_report_sha256"]))
+    # No Store access during native replay. Values are bounded by document()
+    # and the original and candidate phases use a private temporary directory.
+    pending = {}
+    record = _observe(args, result, view, original, pending)
+    identity = h(record)
+    name = _name(args.key) + ":observation:" + identity
+    with store.guard(result["run_id"], "verify"):
+        require(read(store, args.key) == result, "architecture_observation_conflict")
+        for digest, value in pending.items():
+            require(_blob(store, value) == digest, "architecture_blob_mismatch")
+        _save(store, name, record)
+    return dict(**record, observation_sha256=identity)
 
 
-def _observe(store, args, result):
-    view = loads(store.get_blob(result["preview_sha256"]))
+def _observe(args, result, view, original, pending):
     baseline = document(args.baseline)[0]
     require(h(baseline) == args.approved_baseline == view["request"]["baseline_digest"],
             "architecture_baseline_mismatch")
@@ -207,16 +226,12 @@ def _observe(store, args, result):
         if args.review_bin or args.request or args.report or args.report_digest:
             require(all([args.review_bin, args.request, args.report, args.report_digest]),
                     "architecture_reaudit_incomplete")
-            review = _review(store, args, view, result, work)
-        qa = _qa(store, args, result["qa"], work, dict(before=result["original_report_sha256"],
+            review = _review(pending, args, view, result, work, original)
+        qa = _qa(pending, args, result["qa"], work, dict(before=result["original_report_sha256"],
                                                      after=review.get("report_sha256")))
     complete = review["status"] == qa["status"] == "passed"
-    record = dict(schema="sensei.code.architecture-observation/1.0", run_id=result["run_id"],
+    return dict(schema="sensei.code.architecture-observation/1.0", run_id=result["run_id"],
                   evidence_mode=result["evidence_mode"], state="observed" if complete else "incomplete", review=review, qa=qa,
                   approval_sha256=result["approval_sha256"], subject=result["subject"],
                   cross_repository=len(result["review"]["before"]) > 1, delivery_authorized=False,
                   publication=None, independently_accepted=False, resolved=False, new_model_calls=0)
-    identity = h(record)
-    name = _name(args.key) + ":observation:" + identity
-    _save(store, name, record)
-    return dict(**record, observation_sha256=identity)

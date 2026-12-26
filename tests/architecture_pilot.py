@@ -102,6 +102,9 @@ def main():
         assert json.loads(verified) == initial
     else:
         initial = audit(repo, request, report)
+    baseline_value = json.loads((root / "baseline.json").read_bytes())
+    assert h(baseline_value) == approved == initial["baseline_digest"]
+    assert json.loads(request.read_bytes())["baseline"] == baseline_value
     finding, = initial["findings"]
     assert finding["scope"] == SCOPE and finding["disposition"] == "confirmed_drift"
     baseline = ["--baseline", root / "baseline.json", "--approved-baseline", approved]

@@ -192,6 +192,16 @@ class Architecture(unittest.TestCase):
                 self.assertEqual(git(self.repo, "status", "--porcelain"), "")
         self.assertFalse(self.state.exists() or self.calls.exists())
 
+    def test_top_level_command(self):
+        from code_sensei.cli import parser
+        from contextlib import redirect_stderr
+        from io import StringIO
+        root = parser()
+        self.assertEqual(root.parse_args(["architecture-repair", "read", "--key", "pilot"]).action, "read")
+        for command in ("run", "provider-operation", "review-envelope-import"):
+            with self.assertRaises(SystemExit), redirect_stderr(StringIO()):
+                root.parse_args([command, "architecture-repair", "read", "--key", "pilot"])
+
     def test_empty_source(self):
         from code_sensei.architecture_evidence import sources
         self.repo.mkdir()
@@ -202,6 +212,18 @@ class Architecture(unittest.TestCase):
         with self.assertRaises(CodeSenseiError) as error:
             sources([pin], {"app": self.repo}, "app", h([]))
         self.assertEqual(error.exception.code, "architecture_incomplete")
+
+    def test_absent_baseline_and_literal_coverage(self):
+        golden(self.root)
+        req, rep = self.fixture("absent")
+        refused = self.cli("preview", *self.inputs(req, rep), ok=False)
+        self.assertEqual(refused["code"], "architecture_not_confirmed")
+        req, rep = self.fixture("drift")
+        rep["coverage"][0]["scope"] = SCOPE.upper()
+        rep.pop("report_digest")
+        rep["report_digest"] = h(rep)
+        refused = self.cli("preview", *self.inputs(req, rep), ok=False)
+        self.assertEqual(refused["code"], "architecture_coverage_mismatch")
 
     def test_mismatched_anchor(self):
         golden(self.root)
@@ -317,8 +339,9 @@ class Architecture(unittest.TestCase):
             self.assertEqual(busy["code"], "operation_in_progress")
         unbound = self.cli("observe", "--key", "pilot", *baseline, "--candidate-index",
                            self.root / "unbound.json", "--candidate-sha256", "1"*64, ok=False)
-        self.assertEqual(unbound["state"], "incomplete")
-        self.assertEqual(unbound["qa"]["after"]["reason"], "missing_review_report")
+        self.assertEqual(unbound["code"], "architecture_reaudit_incomplete")
+        half = self.cli("observe", "--key", "pilot", *baseline, "--candidate-sha256", "1"*64, ok=False)
+        self.assertEqual(half["code"], "architecture_qa_incomplete")
         held = self.cli("observe", "--key", "pilot", *baseline, ok=False)
         self.assertEqual(self.cli("observe", "--key", "pilot", *baseline, ok=False), held)
         self.assertEqual(held["state"], "incomplete")
@@ -355,6 +378,30 @@ class Architecture(unittest.TestCase):
         self.assertEqual(self.calls.read_text().splitlines(), ["ImplementationPlanner", "Coder"])
         self.assertFalse(list(self.state.glob("candidate-*")))
         self.assertTrue((self.repo / SCOPE).is_file())
+
+    def test_review_binds_finding_identity(self):
+        from unittest.mock import patch
+        from code_sensei.architecture_observation import _review
+        self.prepare()
+        request = json.loads((self.root / "request.json").read_bytes())
+        original = json.loads((self.root / "report.json").read_bytes())
+        view = self.cli("preview", *self.inputs(request, original))
+        result = dict(review=dict(after=request["snapshot"]), portable=dict(repository=str(self.repo)))
+        for line in (3, 2, None):
+            report = report_for(self.root, request, drift=line is not None)
+            if line:
+                report["coverage"][0]["evidence"][0].update(line=line, end_line=line)
+                report["findings"][0]["finding_id"] = h(["pilot", "app", "core", SCOPE, [["app", SCOPE, line]]])
+            report.pop("report_digest")
+            report["report_digest"] = h(report)
+            args = SimpleNamespace(request=self.root / "request.json",
+                                   report=write(self.root / "reaudit.json", report),
+                                   approved_baseline=request["baseline_digest"], report_digest=report["report_digest"])
+            with patch("code_sensei.architecture_observation._replay", return_value=(h("review"), {})) as replay:
+                observed = _review({}, args, view, result, self.root, original)
+            self.assertEqual(replay.call_count, 2)
+            self.assertEqual(observed["status"], "failed" if line else "passed")
+            self.assertEqual(observed["blocking_finding_ids"], [f["finding_id"] for f in report["findings"]])
 
     def test_bad_authority_and_changed_inputs(self):
         args = self.prepare()
@@ -423,6 +470,9 @@ class Architecture(unittest.TestCase):
             store.set_setting(claim["pending"], {"sha256": h(claim)})
             self.assertEqual(_finish(store, name, claim, dict(settled, state="held"))["state"], "ceased")
             self.assertIsNone(store.setting(claim["pending"]))
+            with self.assertRaises(CodeSenseiError) as error:
+                _finish(store, name, dict(claim, run_id="other"), settled)
+            self.assertEqual(error.exception.code, "architecture_claim_conflict")
             other = {"sha256": h("other owner")}
             store.set_setting(claim["pending"], other)
             self.assertTrue(_finish(store, name, claim, settled)["replayed"])
@@ -460,11 +510,13 @@ class IndependentObservations(unittest.TestCase):
     def test_guarded_stages_reject_reuse_before_work(self):
         from code_sensei.staged_runner import run_staged_workflow
         from uuid import uuid4
-        for guard in (dict(exact_modify_path=SCOPE), dict(before_dispatch=self.fail)):
+        calls = []
+        for guard in (dict(exact_modify_path=SCOPE), dict(before_dispatch=lambda: calls.append("checked"))):
             with self.assertRaises(CodeSenseiError) as error:
                 run_staged_workflow(None, repository="unused", base_commit="0"*40, config={}, task={},
                                     run_id=str(uuid4()), operation_key="pilot", base_run_id=str(uuid4()), **guard)
             self.assertEqual(error.exception.code, "stage_reuse_unavailable")
+        self.assertEqual(calls, ["checked"])
 
     def test_exact_modification_contract(self):
         from code_sensei.staged_runner import _require_exact_modification
@@ -476,6 +528,20 @@ class IndependentObservations(unittest.TestCase):
             with self.assertRaises(CodeSenseiError) as error:
                 _require_exact_modification(changes, path)
             self.assertEqual(error.exception.code, "stage_scope_violation")
+
+    def test_resolved_route_identity(self):
+        from code_sensei.architecture_repair import _verify_routes
+        from code_sensei.staged_workflow import resolve_stage_route, STAGE_CONFIG_SCHEMA
+        route = dict(provider="codex", model="fixture", route_id="pilot", profile_id="pilot",
+                     harness="codex", route_mode="live_provider", qualified=True, health="healthy",
+                     capabilities=["plan", "edit", "review"])
+        resolved = resolve_stage_route(dict(schema=STAGE_CONFIG_SCHEMA, default_route=route), "Coder")
+        stages = [("Coder", "edit")]
+        _verify_routes(route, stages, [resolved])
+        for changed in ([], [dict(resolved, model="other")], [dict(resolved, fallback_used=True)],
+                        [dict(resolved, requested_route=dict(resolved["requested_route"], profile_id="other"))]):
+            with self.assertRaises(CodeSenseiError):
+                _verify_routes(route, stages, changed)
 
     def test_missing_grant(self):
         from code_sensei.architecture_repair import _input_digest

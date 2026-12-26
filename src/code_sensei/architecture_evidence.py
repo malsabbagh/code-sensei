@@ -150,6 +150,9 @@ def _evidence(row, rule, roots, entries, lengths):
 
 def audit(request, report, baseline, approved, report_pin, roots):
     """Check native bindings and mandatory coverage without interpreting product source."""
+    require(isinstance(request, dict) and request.get("baseline") is not None
+            and request.get("baseline_digest") is not None and baseline is not None,
+            "architecture_not_confirmed")
     for kind, obj in (("baseline", baseline), ("request", request), ("report", report)):
         require(validators()[kind].is_valid(obj), "architecture_schema_invalid")
     require(baseline == request["baseline"] and h(baseline) == approved == request["baseline_digest"]
@@ -225,7 +228,8 @@ def audit(request, report, baseline, approved, report_pin, roots):
     unique(report["findings"], lambda f: (f["rule_id"], f["scope"]))
     for fid, finding in findings.items():
         rid, scope = key = (finding["rule_id"], finding["scope"])
-        require(key in coverage and finding["evidence"] == coverage[key]["evidence"]
+        require(key in coverage, "architecture_coverage_mismatch")
+        require(finding["evidence"] == coverage[key]["evidence"]
                 and finding["repo_id"] == subject and finding["expected"] == rules[rid]["expected"])
         _evidence(finding, rules[rid], roots, entries, lengths)
         expected = h([request["project_id"], subject, rid, scope,
@@ -261,6 +265,8 @@ def manager_binding(wrapper, request, finding, request_sha, report_sha):
 
 def preview(args):
     request, req_sha = document(args.request)
+    require(request.get("baseline") is not None and request.get("baseline_digest") is not None,
+            "architecture_not_confirmed")
     report, rep_sha = document(args.report)
     baseline, _ = document(args.baseline)
     roots = {}
@@ -284,9 +290,11 @@ def preview(args):
         for r in rules.values()), "architecture_protected_scope")
     if args.manager:
         manager_binding(document(args.manager)[0], request, finding, req_sha, rep_sha)
+    selected = coverage.get((rule["rule_id"], scope))
+    require(selected is not None, "architecture_coverage_mismatch")
     return dict(schema="sensei.code.architecture-preview/1.0", request=request,
                 report_digest=report["report_digest"], report_sha256=rep_sha, analyzer_version=report["analyzer_version"],
                 repository_identities=identities, repositories={k: str(v) for k, v in roots.items()},
-                finding=finding, rule=rule, coverage=coverage[(rule["rule_id"], scope)],
+                finding=finding, rule=rule, coverage=selected,
                 proposed_scope=[dict(path=scope, operation="modify", blob=entries[repo][scope])],
                 delivery_authorized=False, publication=None, independently_accepted=False)

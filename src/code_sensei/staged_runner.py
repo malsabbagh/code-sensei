@@ -2340,9 +2340,13 @@ def run_staged_workflow(
     """Execute the full live staged workflow with optional overlay, stage reuse, bounded repair, and #138 reconciliation."""
     run_id = _uuid_str(run_id, "run_id")
     key_check(operation_key)
+    if before_dispatch is not None:
+        before_dispatch()
+    if exact_modify_path is not None and base_run_id is not None:
+        _refuse("stage_reuse_unavailable", "Exact-scope modifications require a fresh Coder stage.")
     if base_run_id is not None:
-        if before_dispatch is not None or exact_modify_path is not None:
-            _refuse("stage_reuse_unavailable", "Guarded and exact-scope stages require fresh execution.")
+        if before_dispatch is not None:
+            _refuse("stage_reuse_unavailable", "Guarded stages require fresh execution.")
         base_run_id = _uuid_str(base_run_id, "base_run_id")
     if type(max_repairs) is not int or isinstance(max_repairs, bool) or max_repairs < 0:
         _refuse("stage_projection_invalid", "max_repairs must be a non-negative integer.", exit_code=2)
@@ -2838,6 +2842,8 @@ def run_staged_workflow(
                 upstream_invalidated.add("Coder")
 
             if exact_modify_path is not None:
+                if "Coder" in reused_stages:
+                    _refuse("stage_reuse_unavailable", "Exact-scope modifications require a fresh Coder stage.")
                 _require_exact_modification(coder_wire["changes"], exact_modify_path)
             # Clean up previous attempt's isolated worktree before creating a fresh one.
             if final_wt is not None:

@@ -30,6 +30,7 @@ def _subject(request):
 
 
 def _plan(args, view):
+    # document() screens the entire nested plan before any route resolution.
     plan = document(args.plan)[0]
     closed(plan, "schema key expires_at route checks qa effect scope evidence_mode")
     require(plan["schema"] == "sensei.code.architecture-plan/1.0" and plan["key"] == args.key
@@ -64,6 +65,8 @@ def _plan(args, view):
             and sorted(set(qa["check_ids"])) == qa["check_ids"], "architecture_qa_contract_invalid")
     route = plan["route"]
     closed(route, "provider model profile_id route_id qualified health capabilities harness route_mode")
+    require(all(label(route[k]) for k in ("model", "profile_id", "route_id", "harness", "provider")),
+            "no_qualified_route")
     config = {"schema": STAGE_CONFIG_SCHEMA, "default_route": route}
     stages = (("ImplementationPlanner", "plan"), ("Coder", "edit"), ("SelfReviewer", "review"))
     resolved = [resolve_stage_route(config, stage, required_capabilities=[cap]) for stage, cap in stages]
@@ -71,12 +74,25 @@ def _plan(args, view):
             and route["harness"] == route["provider"] and route["qualified"] is True
             and route["health"] == "healthy" and {"plan", "edit", "review"} <= set(route["capabilities"]),
             "no_qualified_route")
+    _verify_routes(route, stages, resolved)
     executable = shutil.which("codex" if route["provider"] == "codex" else "claude")
     require(executable and Path(executable).is_absolute(), "stage_route_unavailable")
     return dict(plan=plan, resolved_routes=resolved, executable=executable, executable_sha256=fingerprint(executable),
                 python=sys.executable, python_sha256=fingerprint(sys.executable),
                 max_attempts=1, max_repairs=0, max_stage_calls=3, timeout_seconds=120,
                 manager_sha256=document(args.manager)[1] if args.manager else None)
+
+
+def _verify_routes(route, stages, resolved):
+    require(len(stages) == len(resolved), "no_qualified_route")
+    for (stage, capability), effective in zip(stages, resolved, strict=True):
+        requested = effective.get("requested_route") or {}
+        require(effective["stage"] == stage and effective["qualified"] is True
+                and effective["health"] == "healthy" and effective["fallback_used"] is False
+                and capability in effective["capabilities"]
+                and all(effective.get(k) == route[k] for k in ("provider", "model", "route_id", "route_mode"))
+                and all(requested.get(k) == route[k] for k in ("provider", "model", "route_id", "harness", "profile_id")),
+                "no_qualified_route")
 
 
 def prepare(args):
@@ -208,11 +224,13 @@ def _freeze(store, view, run, attempt, model, staged, proposal):
 
 
 def _input_digest(args):
-    require(getattr(args, "approve", None), "architecture_unapproved")
+    """Bind the run command only. Preview has no grant and never calls this."""
+    grant = getattr(args, "approve", None)
+    require(grant, "architecture_unapproved")
     return h(dict(inputs=[document(path)[1] if path else None for path in
                           (args.request, args.report, args.baseline, args.manager, args.plan)],
                   finding=args.finding, repos=sorted(args.repo), baseline=args.approved_baseline,
-                  report=args.report_digest, approval=args.approve))
+                  report=args.report_digest, approval=grant))
 
 
 def execute(store, args):
@@ -226,7 +244,8 @@ def execute(store, args):
                 raise CodeSenseiError("operation_key_conflict", "The approved repair inputs changed.", exit_code=4)
             return read(store, args.key)
         view = prepare(args)
-        require(view["approval_sha256"] == args.approve and _input_digest(args) == input_digest, "architecture_unapproved")
+        require(view["approval_sha256"] == getattr(args, "approve", None)
+                and _input_digest(args) == input_digest, "architecture_unapproved")
         if args.manager:
             require(document(args.manager)[0]["approval"] is not None, "architecture_manager_unapproved")
         req = view["request"]
@@ -340,16 +359,18 @@ def _finish(store, name, record, result):
     claim = canonical_bytes(dict(sha256=h(record))).decode()
     ref = canonical_bytes(dict(sha256=_blob(store, result))).decode()
     with store.transaction() as db:
-        prior = _load(store, name + ":result")
-        if prior is not None:
+        require(_load(store, name) == record, "architecture_claim_conflict")
+        inserted = db.execute("INSERT INTO settings VALUES (?,?) ON CONFLICT(name) DO NOTHING",
+                              (name + ":result", ref)).rowcount
+        if not inserted:
+            prior = _load(store, name + ":result")
             # Never overwrite a settled result or consume another run's claim.
             require(all(prior.get(k) == v for k, v in record.items()), "architecture_claim_conflict")
             db.execute("DELETE FROM settings WHERE name=? AND document=?", (record["pending"], claim))
         else:
-            db.execute("INSERT INTO settings VALUES (?,?)", (name + ":result", ref))
             released = db.execute("DELETE FROM settings WHERE name=? AND document=?", (record["pending"], claim))
             require(released.rowcount == 1, "architecture_claim_conflict")
-    if prior is not None:
+    if not inserted:
         return read(store, record["key"])
     return result
 
