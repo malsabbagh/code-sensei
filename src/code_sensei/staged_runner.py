@@ -26,6 +26,7 @@ import os
 import platform
 import re
 import shutil
+import stat
 import tempfile
 import uuid
 from decimal import Decimal, InvalidOperation
@@ -96,6 +97,7 @@ _MAX_PROVIDER_OUTPUT_BYTES = 8 * 1024 * 1024
 _MAX_CHECK_OUTPUT_BYTES = 4 * 1024 * 1024
 _MAX_DIAGNOSTIC_EXCERPT_CHARS = 400
 _MAX_BUILD_RECIPE_BYTES = 1024 * 1024
+_MAX_BUILD_ARTIFACT_BYTES = 64 * 1024 * 1024
 _BUILD_SCOPES = frozenset({"story", "integrated_feature", "release"})
 _BUILD_STAGES = frozenset({"baseline", "pre_merge", "landed"})
 _BUILD_EVIDENCE_MODES = frozenset({"actual", "fixture"})
@@ -1428,7 +1430,7 @@ def _hash_declared_build_inputs(worktree: Path, rel_paths: list[str], fallback: 
     total = 0
     for rel in sorted(rel_paths):
         p = _check_worktree_path_safe(worktree, rel)
-        if not p.is_file():
+        if p.is_symlink() or not p.is_file():
             _refuse("build_input_missing", f"Declared build input path {rel!r} is missing or not a regular file.", exit_code=3)
         data = p.read_bytes()
         total += len(data)
@@ -1440,6 +1442,59 @@ def _hash_declared_build_inputs(worktree: Path, rel_paths: list[str], fallback: 
         h.update(b"\x00")
         h.update(data)
     return h.hexdigest()
+
+
+def _snapshot_build_git_admin(build_dir: Path) -> dict[str, str] | None:
+    """Return SHA-256 digests of .git admin files inside an isolated build clone."""
+    git_dir = build_dir / ".git"
+    if git_dir.is_symlink() or not git_dir.is_dir():
+        return None
+    snap: dict[str, str] = {}
+    for name in ("HEAD", "config"):
+        entry = git_dir / name
+        if entry.is_symlink() or not entry.is_file():
+            return None
+        snap[name] = _sha256_bytes(entry.read_bytes())
+    return snap
+
+
+def _stream_hash_regular_file(path: Path, *, max_bytes: int) -> tuple[str | None, str | None]:
+    """Stream-hash a regular non-symlink file with a hard byte limit.
+
+    Returns ``(sha256_hex, error_code)``.
+    """
+    try:
+        st = path.lstat()
+    except OSError:
+        return None, "build_output_missing"
+    if not stat.S_ISREG(st.st_mode):
+        return None, "build_output_missing"
+    if st.st_size == 0:
+        return None, "build_output_empty"
+    if st.st_size > max_bytes:
+        return None, "build_output_too_large"
+    h = hashlib.sha256()
+    total = 0
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(path), flags)
+    except OSError:
+        return None, "build_output_missing"
+    try:
+        with os.fdopen(fd, "rb") as handle:
+            while True:
+                chunk = handle.read(65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    return None, "build_output_too_large"
+                h.update(chunk)
+    except OSError:
+        return None, "build_output_missing"
+    if total == 0:
+        return None, "build_output_empty"
+    return h.hexdigest(), None
 
 
 def _execute_and_record_candidate_build(
@@ -1455,11 +1510,14 @@ def _execute_and_record_candidate_build(
     operation_key: str,
     build_spec: dict[str, Any],
     external_receipt: dict[str, Any] | None,
+    permitted_runner_outputs: list[str] | None = None,
 ) -> tuple[dict[str, Any] | None, str, str, str | None]:
     """Resolve, execute, verify, and record native build receipt for exact candidate.
 
     Returns ``(build_receipt_or_none, build_status, build_reason, expected_output_sha256)``.
-    Never fabricates a receipt from prose or a tree hash.
+    Executes build commands in an isolated disposable clone so candidate worktree
+    files and ``.git`` metadata cannot be mutated, and never fabricates a receipt
+    from prose or a tree hash.
     """
     supplied = external_receipt if external_receipt is not None else build_spec.get("receipt")
     expected_sha = build_spec.get("expected_output_sha256")
@@ -1483,44 +1541,18 @@ def _execute_and_record_candidate_build(
     if not resolved_bin:
         return None, "failed", "build_executable_not_found", expected_sha
 
+    output_rel = build_spec["output_path"]
     try:
-        proc = run_bounded(
-            [resolved_bin, *cmd[1:]],
-            cwd=worktree,
-            env=env,
-            timeout_seconds=build_spec["timeout_seconds"],
-            max_output_bytes=_MAX_CHECK_OUTPUT_BYTES,
-        )
-    except (OSError, ProcessBoundaryError) as exc:
-        err_tag = exc.code if isinstance(exc, ProcessBoundaryError) else type(exc).__name__
-        return None, "failed", f"build_execution_error:{err_tag}", expected_sha
-
-    if proc.timed_out or proc.cancelled or proc.output_limited or proc.exit_code != 0:
-        return None, "failed", f"build_command_failed:exit={proc.exit_code}", expected_sha
-
-    # Ensure build did not mutate HEAD, tree, or any tracked source file.
-    post_head = git(worktree, "rev-parse", "HEAD", failure_code="git_source_mismatch")
-    post_tree = git(worktree, "rev-parse", "HEAD^{tree}", failure_code="git_source_mismatch")
-    dirty_tracked = git(worktree, "diff", "--name-only", failure_code="git_source_mismatch")
-    if post_head != candidate_commit or post_tree != candidate_tree or dirty_tracked:
-        return None, "failed", "build_mutated_candidate_source", expected_sha
-
-    try:
-        artifact_path = _check_worktree_path_safe(worktree, build_spec["output_path"])
+        _check_worktree_path_safe(worktree, output_rel)
     except CodeSenseiError as exc:
         return None, "failed", f"build_output_unsafe:{exc.code}", expected_sha
-    if not artifact_path.exists() or not artifact_path.is_file() or artifact_path.is_symlink():
-        return None, "failed", "build_output_missing", expected_sha
-    artifact_bytes = artifact_path.read_bytes()
-    if not artifact_bytes:
-        return None, "failed", "build_output_empty", expected_sha
-    output_sha256 = _sha256_bytes(artifact_bytes)
 
+    # Hash declared recipe/material inputs from the untouched candidate worktree.
     try:
         recipe_sha = _hash_declared_build_inputs(
             worktree,
             build_spec["recipe_paths"],
-            {"command": cmd, "output_path": build_spec["output_path"]},
+            {"command": cmd, "output_path": output_rel},
         )
         materials_sha = _hash_declared_build_inputs(
             worktree,
@@ -1529,6 +1561,83 @@ def _execute_and_record_candidate_build(
         )
     except CodeSenseiError as exc:
         return None, "failed", f"build_input_error:{exc.code}", expected_sha
+
+    # Isolate build execution in a fresh disposable clone so build scripts cannot
+    # mutate the candidate worktree or its .git directory.
+    with tempfile.TemporaryDirectory(prefix="cs-build-") as build_tmp:
+        build_dir = Path(build_tmp) / "repo"
+        try:
+            git(worktree, "clone", "--no-hardlinks", str(worktree), str(build_dir), failure_code="git_source_mismatch")
+            git(build_dir, "checkout", "--detach", candidate_commit, failure_code="git_source_mismatch")
+        except (CodeSenseiError, OSError, ProcessBoundaryError) as exc:
+            err_tag = exc.code if isinstance(exc, (CodeSenseiError, ProcessBoundaryError)) else type(exc).__name__
+            return None, "failed", f"build_isolation_error:{err_tag}", expected_sha
+
+        pre_git_snap = _snapshot_build_git_admin(build_dir)
+        if pre_git_snap is None:
+            return None, "failed", "build_mutated_candidate_source", expected_sha
+
+        try:
+            proc = run_bounded(
+                [resolved_bin, *cmd[1:]],
+                cwd=build_dir,
+                env=env,
+                timeout_seconds=build_spec["timeout_seconds"],
+                max_output_bytes=_MAX_CHECK_OUTPUT_BYTES,
+            )
+        except (OSError, ProcessBoundaryError) as exc:
+            err_tag = exc.code if isinstance(exc, ProcessBoundaryError) else type(exc).__name__
+            return None, "failed", f"build_execution_error:{err_tag}", expected_sha
+
+        if proc.timed_out or proc.cancelled or proc.output_limited or proc.exit_code != 0:
+            return None, "failed", f"build_command_failed:exit={proc.exit_code}", expected_sha
+
+        # Verify .git admin metadata, HEAD, tree, tracked diff, and untracked files.
+        post_git_snap = _snapshot_build_git_admin(build_dir)
+        if post_git_snap != pre_git_snap:
+            return None, "failed", "build_mutated_candidate_source", expected_sha
+        post_head = git(build_dir, "-c", "core.fsmonitor=false", "rev-parse", "HEAD", failure_code="git_source_mismatch")
+        post_tree = git(build_dir, "-c", "core.fsmonitor=false", "rev-parse", "HEAD^{tree}", failure_code="git_source_mismatch")
+        dirty_tracked = git(build_dir, "-c", "core.fsmonitor=false", "diff", "--name-only", failure_code="git_source_mismatch")
+        if post_head != candidate_commit or post_tree != candidate_tree or dirty_tracked:
+            return None, "failed", "build_mutated_candidate_source", expected_sha
+        porcelain_raw = git(
+            build_dir,
+            "-c",
+            "core.fsmonitor=false",
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            binary=True,
+            failure_code="git_source_mismatch",
+        )
+        assert isinstance(porcelain_raw, bytes)
+        for entry in porcelain_raw.split(b"\0"):
+            if not entry:
+                continue
+            status_code = entry[:2].decode("ascii", errors="replace")
+            rel_entry = entry[3:].decode("utf-8", errors="replace")
+            if status_code != "??" or rel_entry != output_rel:
+                return None, "failed", "build_mutated_candidate_source", expected_sha
+
+        try:
+            artifact_path = _check_worktree_path_safe(build_dir, output_rel)
+        except CodeSenseiError as exc:
+            return None, "failed", f"build_output_unsafe:{exc.code}", expected_sha
+        output_sha256, hash_err = _stream_hash_regular_file(artifact_path, max_bytes=_MAX_BUILD_ARTIFACT_BYTES)
+        if hash_err is not None or output_sha256 is None:
+            return None, "failed", hash_err or "build_output_missing", expected_sha
+
+        # Copy only the verified artifact back into the candidate worktree when allowed by scope.
+        if permitted_runner_outputs and _path_in_scope(output_rel, permitted_runner_outputs):
+            try:
+                dest_path = _check_worktree_path_safe(worktree, output_rel)
+                dest_path.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(artifact_path, dest_path)
+            except (CodeSenseiError, OSError) as exc:
+                err_tag = exc.code if isinstance(exc, CodeSenseiError) else type(exc).__name__
+                return None, "failed", f"build_output_copy_error:{err_tag}", expected_sha
 
     request: dict[str, Any] = {
         "operation_id": f"{operation_key}:build",
@@ -1558,7 +1667,7 @@ def _execute_and_record_candidate_build(
     verification = verify_build_receipt(
         receipt,
         {
-            "observed_artifact_sha256": expected_sha if expected_sha is not None else output_sha256,
+            "observed_artifact_sha256": output_sha256,
             "output_kind": build_spec["output_kind"],
             "digest_algorithm": build_spec["digest_algorithm"],
             "digest_scope": build_spec["digest_scope"],
@@ -1572,6 +1681,8 @@ def _execute_and_record_candidate_build(
         },
         attestation=build_spec.get("attestation"),
     )
+    if expected_sha is not None and expected_sha != output_sha256:
+        return receipt, "mismatch", "build_output_sha256_mismatch", expected_sha
     if verification["lineage_status"] == "mismatch" or verification["artifact_match"] is False:
         return receipt, "mismatch", "build_receipt_verification_mismatch", expected_sha if expected_sha is not None else output_sha256
     return receipt, "verified", "native_build_receipt_verified", output_sha256
@@ -3153,14 +3264,14 @@ def run_staged_workflow(
         if repair_blocked_reason == "nonrepairable_check_failure":
             # Do not execute a build after a non-repairable check hold; let reconciliation hold cleanly.
             build_status = "skipped_check_hold" if build_required else "not_applicable"
-            build_reason = "nonrepairable_check_failure" if build_required else build_spec["reason"]
+            build_reason = "nonrepairable_check_failure" if build_required else build_spec.get("reason", "standalone_non_build_task")
         elif any(
             candidate_check_meta[c["check_id"]]["mandatory"]
             and c["status"] != "passed"
             for c in candidate_checks
         ):
             build_status = "skipped_check_hold" if build_required else "not_applicable"
-            build_reason = "mandatory_check_failed" if build_required else build_spec["reason"]
+            build_reason = "mandatory_check_failed" if build_required else build_spec.get("reason", "standalone_non_build_task")
         else:
             resolved_build_receipt, build_status, build_reason, expected_build_sha = _execute_and_record_candidate_build(
                 store,
@@ -3174,6 +3285,7 @@ def run_staged_workflow(
                 operation_key=operation_key,
                 build_spec=build_spec,
                 external_receipt=build_receipt,
+                permitted_runner_outputs=contract.get("permitted_runner_outputs"),
             )
 
         candidate_spec = {
@@ -3203,6 +3315,16 @@ def run_staged_workflow(
             "summary_prose": coder_wire["summary"],
         }
         all_checks = base_checks + candidate_checks
+        # Prevent a mismatched build verification (e.g., artifact_match=False without an
+        # output_sha256 diff) from yielding verified_pass/handoff while preserving auditability
+        # on the returned build_receipt field.
+        reconcile_build_receipt = resolved_build_receipt
+        if build_status == "mismatch" and (
+            resolved_build_receipt is None
+            or expected_build_sha is None
+            or expected_build_sha == resolved_build_receipt.get("output_sha256")
+        ):
+            reconcile_build_receipt = None
         integrity_receipt = reconcile_delivery_integrity(
             store,
             contract=contract,
@@ -3212,7 +3334,7 @@ def run_staged_workflow(
             claims=claims,
             operation_key=f"{operation_key}:reconcile",
             repository=final_wt,
-            build_receipt=resolved_build_receipt,
+            build_receipt=reconcile_build_receipt,
             build_required=build_required,
             expected_build_output_sha256=expected_build_sha,
         )

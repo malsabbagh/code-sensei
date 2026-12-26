@@ -17,6 +17,8 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from unittest import mock
+
 from code_sensei.build_receipt import record_build_receipt, verify_build_receipt
 from code_sensei.delivery_integrity import (
     compute_git_diff_tree_inventory,
@@ -24,7 +26,17 @@ from code_sensei.delivery_integrity import (
     reconcile_delivery_integrity,
 )
 from code_sensei.errors import CodeSenseiError
-from code_sensei.staged_runner import replay_staged_workflow, run_staged_workflow
+from code_sensei.staged_runner import (
+    _MAX_BUILD_ARTIFACT_BYTES,
+    _MAX_DIAGNOSTIC_EXCERPT_CHARS,
+    _bounded_diagnostic_excerpt,
+    _hash_declared_build_inputs,
+    _normalize_build_spec,
+    _run_independent_checks_with_diagnostics,
+    _stream_hash_regular_file,
+    replay_staged_workflow,
+    run_staged_workflow,
+)
 from code_sensei.store import Store
 
 
@@ -775,6 +787,171 @@ class Round2BuildReceiptLineageTests(unittest.TestCase):
             self.assertEqual(rec["status"], "rejected")
             codes = {d["code"] for d in rec["discrepancies"]}
             self.assertIn("untracked_product_file", codes)
+
+    def test_pr158_build_expected_sha_mismatch_isolated_untracked_and_artifact_match_false(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="cs-r2-pr158-") as tmp:
+            root = Path(tmp)
+            # RS-E5561B: expected_output_sha256 != actual measured archive digest must mismatch & reject.
+            exp_root = root / "exp-mismatch"
+            exp_root.mkdir()
+            wrong_sha = "0" * 64
+            res_exp, _store, _wt, _base = self._run_with_build(
+                exp_root,
+                op_key="r2-exp-mismatch",
+                permitted_runner_outputs=["dist/"],
+                build={
+                    "mode": "required",
+                    "command": [sys.executable, "build_pkg.py"],
+                    "output_path": "dist/pkg.tar.gz",
+                    "output_kind": "archive",
+                    "scope": "story",
+                    "stage": "pre_merge",
+                    "builder_id": "code-sensei-local-builder",
+                    "builder_profile": "round2-archive/1",
+                    "evidence_mode": "actual",
+                    "expected_output_sha256": wrong_sha,
+                },
+            )
+            self.assertFalse(res_exp["verified_pass"])
+            self.assertIsNone(res_exp["handoff"])
+            self.assertEqual(res_exp["build_status"], "mismatch")
+            self.assertEqual(res_exp["build_reason"], "build_output_sha256_mismatch")
+            codes = {d["code"] for d in res_exp["integrity_receipt"]["discrepancies"]}
+            self.assertIn("stale_or_swapped_receipt", codes)
+
+            # RS-021609: build script creating extra untracked file must fail & leave candidate worktree clean.
+            rogue_root = root / "rogue-build"
+            rogue_root.mkdir()
+            res_rogue, _s2, wt_rogue, _b2 = self._run_with_build(
+                rogue_root,
+                op_key="r2-rogue-build",
+                permitted_runner_outputs=["dist/"],
+                build={
+                    "mode": "required",
+                    "command": [
+                        sys.executable,
+                        "-c",
+                        "from pathlib import Path; Path('dist').mkdir(exist_ok=True); "
+                        "Path('dist/pkg.tar.gz').write_bytes(b'ok'); Path('stray.txt').write_text('bad')",
+                    ],
+                    "output_path": "dist/pkg.tar.gz",
+                    "evidence_mode": "actual",
+                },
+            )
+            self.assertFalse(res_rogue["verified_pass"])
+            self.assertIsNone(res_rogue["handoff"])
+            self.assertEqual(res_rogue["build_status"], "failed")
+            self.assertEqual(res_rogue["build_reason"], "build_mutated_candidate_source")
+            self.assertFalse((wt_rogue / "stray.txt").exists())
+
+            # RS-2CCD7A: verify_build_receipt artifact_match=False without output_sha diff cannot pass.
+            fake_verify = {
+                "lineage_status": "verified",
+                "artifact_match": False,
+                "reason": "forced_mismatch",
+            }
+            am_root = root / "artifact-match-false"
+            am_root.mkdir()
+            with mock.patch("code_sensei.staged_runner.verify_build_receipt", return_value=fake_verify):
+                res_am, _s3, _wt3, _b3 = self._run_with_build(
+                    am_root,
+                    op_key="r2-artifact-match-false",
+                    permitted_runner_outputs=["dist/"],
+                    build={
+                        "mode": "required",
+                        "command": [sys.executable, "build_pkg.py"],
+                        "output_path": "dist/pkg.tar.gz",
+                        "evidence_mode": "actual",
+                    },
+                )
+            self.assertFalse(res_am["verified_pass"])
+            self.assertIsNone(res_am["handoff"])
+            self.assertEqual(res_am["build_status"], "mismatch")
+
+    def test_pr158_build_size_cap_symlink_rejection_and_diagnostic_boundaries(self) -> None:
+        # RS-C42CAE: stream hash enforces size cap and rejects empty / symlink.
+        with tempfile.TemporaryDirectory(prefix="cs-r2-limits-") as tmp:
+            root = Path(tmp)
+            big_file = root / "big.bin"
+            big_file.write_bytes(b"a" * 64)
+            digest, err = _stream_hash_regular_file(big_file, max_bytes=32)
+            self.assertIsNone(digest)
+            self.assertEqual(err, "build_output_too_large")
+            empty_file = root / "empty.bin"
+            empty_file.write_bytes(b"")
+            digest, err = _stream_hash_regular_file(empty_file, max_bytes=32)
+            self.assertIsNone(digest)
+            self.assertEqual(err, "build_output_empty")
+            self.assertGreater(_MAX_BUILD_ARTIFACT_BYTES, 1024 * 1024)
+
+            # RS-554966: symlink in recipe_paths is rejected.
+            outside = root / "outside.txt"
+            outside.write_text("secret\n", encoding="utf-8")
+            wt = root / "wt"
+            wt.mkdir()
+            sym = wt / "recipe.py"
+            sym.symlink_to(outside)
+            with self.assertRaises(CodeSenseiError):
+                _hash_declared_build_inputs(wt, ["recipe.py"], {"fallback": True})
+
+            # RS-B2931E: excerpt control-stripping + exact length & +1 truncation.
+            raw = b"abc\x00\x01\x07def"
+            self.assertEqual(_bounded_diagnostic_excerpt(raw, b""), "abc  def")
+            exact = ("x" * _MAX_DIAGNOSTIC_EXCERPT_CHARS).encode("utf-8")
+            self.assertEqual(len(_bounded_diagnostic_excerpt(exact, b"")), _MAX_DIAGNOSTIC_EXCERPT_CHARS)
+            plus_one = ("y" + ("z" * _MAX_DIAGNOSTIC_EXCERPT_CHARS)).encode("utf-8")
+            truncated = _bounded_diagnostic_excerpt(plus_one, b"")
+            self.assertEqual(len(truncated), _MAX_DIAGNOSTIC_EXCERPT_CHARS)
+            self.assertEqual(truncated, "z" * _MAX_DIAGNOSTIC_EXCERPT_CHARS)
+
+            # _normalize_build_spec rejects non-dict build.receipt.
+            with self.assertRaises(CodeSenseiError):
+                _normalize_build_spec({"mode": "required", "receipt": "not-a-dict"})
+
+            # _run_independent_checks_with_diagnostics classifies exit>=128, output_limited, and execution_error.
+            repo, base = _init_repo(root)
+            tree = _git(repo, "rev-parse", "HEAD^{tree}")
+            checks = [
+                {
+                    "check_id": "chk-sig",
+                    "command": [sys.executable, "-c", "raise SystemExit(137)"],
+                    "kind": "behavioral",
+                    "mandatory": True,
+                    "phase": "candidate",
+                    "outcome_ids": ["ac-1"],
+                },
+                {
+                    "check_id": "chk-outlim",
+                    "command": [sys.executable, "-c", "print('x' * 10)"],
+                    "kind": "behavioral",
+                    "mandatory": True,
+                    "phase": "candidate",
+                    "outcome_ids": ["ac-1"],
+                },
+                {
+                    "check_id": "chk-execerr",
+                    "command": [sys.executable, "-c", "print('ok')"],
+                    "kind": "behavioral",
+                    "mandatory": True,
+                    "phase": "candidate",
+                    "outcome_ids": ["ac-1"],
+                },
+            ]
+            from types import SimpleNamespace
+            fake_outlim = SimpleNamespace(
+                exit_code=1, timed_out=False, cancelled=False, output_limited=True, stdout=b"", stderr=b""
+            )
+            _obs, meta = _run_independent_checks_with_diagnostics(repo, [checks[0]], phase="candidate", commit=base, tree=tree)
+            self.assertEqual(meta["chk-sig"]["classification"], "nonrepairable_infra_failure")
+            self.assertEqual(meta["chk-sig"]["reason"], "signal_or_exec_exit")
+            with mock.patch("code_sensei.staged_runner.run_bounded", return_value=fake_outlim):
+                _obs, meta = _run_independent_checks_with_diagnostics(repo, [checks[1]], phase="candidate", commit=base, tree=tree)
+            self.assertEqual(meta["chk-outlim"]["classification"], "nonrepairable_infra_failure")
+            self.assertEqual(meta["chk-outlim"]["reason"], "output_limited")
+            with mock.patch("code_sensei.staged_runner.run_bounded", side_effect=OSError("boom")):
+                _obs, meta = _run_independent_checks_with_diagnostics(repo, [checks[2]], phase="candidate", commit=base, tree=tree)
+            self.assertEqual(meta["chk-execerr"]["classification"], "nonrepairable_infra_failure")
+            self.assertEqual(meta["chk-execerr"]["reason"], "execution_error")
 
 
 if __name__ == "__main__":

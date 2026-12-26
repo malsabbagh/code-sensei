@@ -424,7 +424,17 @@ tree:
      (`missing_required_build_receipt` hold) and
      `expected_build_output_sha256` (`stale_or_swapped_receipt` reject on
      mismatch), and surfaced `build_status` for externally supplied receipts
-     (`"verified"` vs `"mismatched"`).
+     (`"verified"` vs `"mismatched"`). `staged-workflow replay` intentionally
+     reads stored state without accepting `--build-receipt`.
+   - Hardening added after PR `#158` review: required `build.command` executes
+     inside an isolated disposable clone (rejecting `.git` admin changes and
+     unexpected untracked files outside `output_path`), artifact hashing
+     streams regular non-symlink files up to `_MAX_BUILD_ARTIFACT_BYTES`
+     (64 MiB), `verify_build_receipt` always receives the measured artifact
+     digest (`expected_output_sha256` is enforced separately),
+     `artifact_match=False` / lineage mismatch cannot yield `verified_pass` or
+     handoff, `_hash_declared_build_inputs` explicitly rejects symlinks, and
+     hold-path `build_reason` falls back safely.
 
 ### Exact-final-wheel qualification results
 
