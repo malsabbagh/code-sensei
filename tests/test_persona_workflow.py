@@ -7,11 +7,13 @@ import io
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 import uuid
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 from code_sensei.api import RunService
 from code_sensei.cli import main as cli_main
@@ -37,6 +39,8 @@ from code_sensei.persona_workflow import (
 from code_sensei.staged_runner import (
     _STAGE_SYSTEM_INSTRUCTIONS,
     _advice_entry_from_artifact,
+    _ckpt_key,
+    reconcile_staged_workflow,
     replay_staged_workflow,
     run_staged_workflow,
 )
@@ -1418,20 +1422,29 @@ class PersonaWorkflowRunnerTests(unittest.TestCase):
             )
         self.assertEqual(ctx.exception.code, "stage_provider_failed")
 
-        # Optional advisory failure emits typed absent_optional and completes.
+        # Only a built-in route refusal that proves no send may emit absent_optional.
         opt_ov = self._write_overlay("Optional prompt.", "SR prompt.", optional_adv=True)
         opt_calls: list[dict] = []
-        res_opt = run_staged_workflow(
-            self.store,
-            repository=repo,
-            base_commit=base,
-            config=_config(),
-            task=_task(),
-            run_id=str(uuid.uuid4()),
-            operation_key="op-opt-absent",
-            overlay=opt_ov,
-            stage_executor=self._make_executor(opt_calls, fail_adv=True),
-        )
+        fixture = self._make_executor(opt_calls)
+        def offline_native(*, stage, model, envelope, **kwargs):
+            if stage == "api-compatibility":
+                raise CodeSenseiError("stage_route_unavailable", "Fixture preflight refuses the route.")
+            return fixture(
+                stage=stage, route={"model": model}, envelope=envelope,
+                attempt_id="native-fixture", output_schema=kwargs.get("output_schema"),
+            )
+        with mock.patch("code_sensei.staged_runner._dispatch_claude_code", side_effect=offline_native), \
+                mock.patch("code_sensei.staged_runner._dispatch_codex", side_effect=offline_native):
+            res_opt = run_staged_workflow(
+                self.store,
+                repository=repo,
+                base_commit=base,
+                config=_config(),
+                task=_task(),
+                run_id=str(uuid.uuid4()),
+                operation_key="op-opt-absent",
+                overlay=opt_ov,
+            )
         self.assertTrue(res_opt["verified_pass"])
         self.assertEqual(res_opt["advisory_outputs"][0]["status"], "absent_optional")
         coder_call = next(c for c in opt_calls if c["stage"] == "Coder")
@@ -1478,6 +1491,341 @@ class PersonaWorkflowRunnerTests(unittest.TestCase):
             svc_exp = svc.explain_staged_workflow(_config(), overlay=ov_file)
             self.assertEqual(svc_exp["effective_workflow_digest"], out_ov["data"]["effective_workflow_digest"])
 
+
+
+def _advisory_recovery_inputs(root: Path) -> dict:
+    base, run_id = json.loads((root / "run.json").read_text(encoding="utf-8"))
+    return {
+        "repository": root / "repo",
+        "base_commit": base,
+        "run_id": run_id,
+        "operation_key": "advisory-pinned-operation",
+        "config": _config(),
+        "task": _task(sys.executable),
+        "overlay": root / "overlay" / "overlay.json",
+        "max_repairs": 0,
+    }
+
+
+def _counting_advisory_executor(root: Path, mode: str):
+    case = PersonaWorkflowRunnerTests()
+    builtins = case._make_executor([])
+    def execute(**kwargs):
+        stage = kwargs["stage"]
+        if stage in {"ImplementationPlanner", "Coder"}:
+            result = builtins(**kwargs)
+        elif stage == "SelfReviewer":
+            result = {"output": {"clean": True, "summary": "No findings.", "findings": []}}
+        else:
+            result = {"output": {
+                "summary": "Original advisory result.", "notes": [], "risks": [],
+                "constraints": [], "questions": [], "limitations": [],
+            }}
+        with (root / "accepted.jsonl").open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps({"stage": stage, "id": kwargs["attempt_id"], "result": result}) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        if stage == "api-compatibility" and mode == "accepted_response_lost":
+            os._exit(31)
+        if stage == "api-compatibility" and mode == "optional_unknown":
+            raise CodeSenseiError("stage_provider_failed", "Fixture response lost.", effect_outcome="unknown")
+        if stage == "api-compatibility" and mode == "default_error_after_acceptance":
+            raise CodeSenseiError("stage_provider_failed", "Fixture response lost after acceptance.")
+        return result
+    return execute
+
+
+def _run_advisory_crash(root: Path, boundary: str) -> None:
+    def crash(event: str, _entry: dict) -> None:
+        if event == f"{boundary}:api-compatibility":
+            os._exit(31)
+    with Store(root / "state") as store:
+        run_staged_workflow(
+            store, **_advisory_recovery_inputs(root),
+            stage_executor=_counting_advisory_executor(root, boundary),
+            _checkpoint_hook=crash,
+        )
+
+
+@unittest.skipUnless(os.name == "posix", "staged advisory dispatch uses the native POSIX owner guard")
+class AdvisoryCheckpointProcessTests(unittest.TestCase):
+    def _prepare(self, *, before="Coder", optional=False) -> Path:
+        tmp = tempfile.TemporaryDirectory(prefix="cs-advisory-recovery-")
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        _, base = _init_repo(root)
+        case = PersonaWorkflowRunnerTests()
+        case.root = root
+        overlay_path = case._write_overlay("Advisory fixture.", "Reviewer fixture.", optional_adv=optional)
+        doc = json.loads(overlay_path.read_text(encoding="utf-8"))
+        doc["add"][0].update(before=before, reads=["prepared.acceptance"], deliver_to=f"{before}.advice")
+        overlay_path.write_text(json.dumps(doc), encoding="utf-8")
+        (root / "run.json").write_text(json.dumps([base, str(uuid.uuid4())]), encoding="utf-8")
+        return root
+
+    def _process_crash(self, root: Path, boundary: str) -> None:
+        env = {**os.environ, "PYTHONPATH": os.pathsep.join(filter(None, [
+            str(Path(__file__).resolve().parent), os.environ.get("PYTHONPATH"),
+        ]))}
+        proc = subprocess.run(
+            [sys.executable, "-c",
+             "import sys; from pathlib import Path; from test_persona_workflow import _run_advisory_crash;"
+             " _run_advisory_crash(Path(sys.argv[1]), sys.argv[2])",
+             str(root), boundary],
+            env=env, cwd=root, capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(proc.returncode, 31, proc.stdout + proc.stderr)
+
+    def _accepted(self, root: Path) -> list[dict]:
+        path = root / "accepted.jsonl"
+        return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()] if path.exists() else []
+
+    def _reconcile(self, root: Path, probe=None) -> dict:
+        with Store(root / "state") as store:
+            return reconcile_staged_workflow(
+                store, **_advisory_recovery_inputs(root),
+                stage_executor=_counting_advisory_executor(root, "resume"),
+                original_status_probe=probe,
+            )
+
+    def _cli_reconcile(self, root: Path) -> tuple[int, dict]:
+        inputs = _advisory_recovery_inputs(root)
+        for name in ("config", "task"):
+            (root / f"{name}.json").write_text(json.dumps(inputs[name]), encoding="utf-8")
+        run = subprocess.run(
+            [sys.executable, "-m", "code_sensei", "--state-dir", str(root / "state"),
+             "staged-workflow", "reconcile", "--json",
+             "--repository", str(inputs["repository"]), "--base-commit", inputs["base_commit"],
+             "--run-id", inputs["run_id"], "--key", inputs["operation_key"],
+             "--overlay", str(inputs["overlay"]), "--max-repairs", "0",
+             "--config", str(root / "config.json"), "--task", str(root / "task.json")],
+            cwd=root, capture_output=True, text=True, timeout=30,
+        )
+        self.assertTrue(run.stdout, run.stderr)
+        return run.returncode, json.loads(run.stdout)["data"]
+
+    def test_accepted_then_process_dies_uses_no_new_dispatch_in_all_placements(self) -> None:
+        for before in ("ImplementationPlanner", "Coder", "SelfReviewer"):
+            with self.subTest(before=before):
+                root = self._prepare(before=before, optional=True)
+                self._process_crash(root, "accepted_response_lost")
+                original = self._accepted(root)
+                self.assertEqual(sum(row["stage"] == "api-compatibility" for row in original), 1)
+                if before == "Coder":
+                    exit_code, result = self._cli_reconcile(root)
+                    self.assertEqual(exit_code, 3)
+                else:
+                    result = self._reconcile(root)
+                self.assertEqual(result["status"], "held")
+                self.assertEqual(result["held_stage"], "advisory:api-compatibility:0")
+                self.assertEqual(result["new_model_calls"], 0)
+                self.assertEqual(self._reconcile(root)["new_model_calls"], 0)
+                self.assertEqual(self._accepted(root), original)
+
+    def test_intent_and_definitive_not_sent_keep_single_accepted_invocation(self) -> None:
+        for boundary in ("before_launch", "after_launch_intent"):
+            with self.subTest(boundary=boundary):
+                root = self._prepare()
+                self._process_crash(root, boundary)
+                self.assertEqual([row["stage"] for row in self._accepted(root)], ["ImplementationPlanner"])
+                if boundary == "after_launch_intent":
+                    wrong = self._reconcile(root, lambda *_: {"status": "not_sent", "native_operation_id": "other"})
+                    self.assertEqual(wrong["reason"], "probe_output_invalid")
+                result = self._reconcile(root, lambda _, entry: {
+                    "status": "not_sent", "native_operation_id": entry["native_operation_id"],
+                })
+                self.assertTrue(result["verified_pass"])
+                self.assertEqual([row["stage"] for row in self._accepted(root)], [
+                    "ImplementationPlanner", "api-compatibility", "Coder", "SelfReviewer",
+                ])
+
+    def test_completed_result_and_provider_readback_reuse_original(self) -> None:
+        for boundary, before in (
+            ("accepted_response_lost", "Coder"),
+            ("after_result_before_receipt", "Coder"),
+            ("after_result_before_receipt", "SelfReviewer"),
+        ):
+            with self.subTest(boundary=boundary, before=before):
+                root = self._prepare(before=before)
+                self._process_crash(root, boundary)
+                original = next(row for row in self._accepted(root) if row["stage"] == "api-compatibility")
+                probe = None
+                if boundary == "accepted_response_lost":
+                    invalid = self._reconcile(root, lambda _, entry: {
+                        "status": "completed", "native_operation_id": entry["native_operation_id"],
+                        "calls": 1, "output": {"summary": "Missing other required fields"},
+                    })
+                    self.assertEqual(invalid["reason"], "probe_output_invalid")
+                    def probe(_key, _entry):
+                        return {**original["result"], "status": "completed", "calls": 1,
+                                "native_operation_id": original["id"]}
+                result = self._reconcile(root, probe)
+                self.assertTrue(result["verified_pass"], result.get("reason"))
+                self.assertEqual(result["new_model_calls"], 2 if before == "Coder" else 1)
+                self.assertEqual(result["advisory_outputs"][0]["summary"], original["result"]["output"]["summary"])
+                with Store(root / "state") as store:
+                    journal = store.setting(_ckpt_key(result["run_id"]))
+                    self.assertEqual(journal["counters"]["model_calls"], 4)
+                self.assertEqual(self._reconcile(root)["new_model_calls"], 0)
+                order = ["api-compatibility", "Coder"] if before == "Coder" else ["Coder", "api-compatibility"]
+                self.assertEqual([row["stage"] for row in self._accepted(root)], [
+                    "ImplementationPlanner", *order, "SelfReviewer",
+                ])
+
+    def test_original_readback_result_is_durable_before_projection(self) -> None:
+        root = self._prepare()
+        self._process_crash(root, "accepted_response_lost")
+        original = next(row for row in self._accepted(root) if row["stage"] == "api-compatibility")
+
+        def probe(_stage, _entry):
+            return {**original["result"], "status": "completed", "calls": 1,
+                    "native_operation_id": original["id"]}
+
+        with mock.patch("code_sensei.staged_runner.record_advisory_output", side_effect=RuntimeError("fixture projection loss")):
+            with self.assertRaisesRegex(RuntimeError, "fixture projection loss"):
+                self._reconcile(root, probe)
+        key = _ckpt_key(_advisory_recovery_inputs(root)["run_id"])
+        with Store(root / "state") as store:
+            entry = store.setting(key)["stages"]["advisory:api-compatibility:0"]
+            self.assertEqual(entry["acknowledgment_state"], "receipt_staged")
+            self.assertEqual(json.loads(store.get_blob(entry["wire_blob_sha"])), original["result"]["output"])
+
+        result = self._reconcile(root)
+        self.assertTrue(result["verified_pass"])
+        self.assertEqual(result["new_model_calls"], 2)
+        with Store(root / "state") as store:
+            entry = store.setting(key)["stages"]["advisory:api-compatibility:0"]
+            self.assertEqual(entry["acknowledgment_state"], "acknowledged")
+            self.assertEqual(json.loads(store.get_blob(entry["wire_blob_sha"])), original["result"]["output"])
+            self.assertEqual(store.setting(key)["counters"]["model_calls"], 4)
+        self.assertEqual(self._reconcile(root)["new_model_calls"], 0)
+        self.assertEqual(len([row for row in self._accepted(root) if row["id"] == original["id"]]), 1)
+
+    def test_generic_optional_error_after_acceptance_does_not_prove_no_send(self) -> None:
+        root = self._prepare(optional=True)
+        with Store(root / "state") as store:
+            with self.assertRaises(CodeSenseiError) as failure:
+                run_staged_workflow(
+                    store, **_advisory_recovery_inputs(root),
+                    stage_executor=_counting_advisory_executor(root, "default_error_after_acceptance"),
+                )
+            self.assertEqual(failure.exception.effect_outcome, "unknown")
+        rc, held = self._cli_reconcile(root)
+        self.assertEqual((rc, held["status"], held["next_safe_action"]), (3, "held", "hold"))
+        self.assertEqual(held["new_model_calls"], 0)
+        self.assertEqual([row["stage"] for row in self._accepted(root)], ["ImplementationPlanner", "api-compatibility"])
+
+    def test_legacy_partial_overlay_is_not_retroactively_enrolled(self) -> None:
+        root = self._prepare()
+        self._process_crash(root, "accepted_response_lost")
+        inputs = _advisory_recovery_inputs(root)
+        with Store(root / "state") as store:
+            key = _ckpt_key(inputs["run_id"])
+            journal = store.setting(key)
+            journal.pop("advisory_dispatch_journal")
+            journal["stages"].pop("advisory:api-compatibility:0")
+            store.set_setting(key, journal)
+        original = self._accepted(root)
+        held = self._reconcile(root)
+        self.assertEqual(held["reason"], "legacy_advisory_dispatch_untracked")
+        self.assertEqual(self._accepted(root), original)
+
+    def test_multiple_specialists_and_repair_attempts_have_distinct_journal_entries(self) -> None:
+        root = self._prepare(before="SelfReviewer")
+        inputs = _advisory_recovery_inputs(root)
+        overlay = inputs["overlay"]
+        document = json.loads(overlay.read_text(encoding="utf-8"))
+        document["add"].append({**document["add"][0], "id": "review-specialist"})
+        overlay.write_text(json.dumps(document), encoding="utf-8")
+        fixture = _counting_advisory_executor(root, "normal")
+        def execute(**kwargs):
+            result = fixture(**kwargs)
+            if kwargs["stage"] == "SelfReviewer" and kwargs["attempt_id"].endswith(":0"):
+                return {"output": {"clean": False, "summary": "One scoped finding.", "findings": [{
+                    "finding_id": "F-1", "severity": "high", "path": "src/calc.py",
+                    "line": 2, "message": "Check the return expression.", "step_id": "s1",
+                    "blocking": True,
+                }]}}
+            return result
+        with Store(root / "state") as store:
+            result = run_staged_workflow(
+                store, **{**inputs, "max_repairs": 1}, stage_executor=execute,
+            )
+            self.assertTrue(result["verified_pass"])
+            self.assertEqual(result["repairs_performed"], 1)
+            advisory_entries = {
+                key: entry for key, entry in store.setting(_ckpt_key(result["run_id"]))["stages"].items()
+                if key.startswith("advisory:")
+            }
+            self.assertEqual(set(advisory_entries), {
+                f"advisory:{sid}:{attempt}" for sid in ("api-compatibility", "review-specialist") for attempt in (0, 1)
+            })
+            self.assertTrue(all(entry["acknowledgment_state"] == "acknowledged" for entry in advisory_entries.values()))
+            self.assertEqual(len({entry["native_operation_id"] for entry in advisory_entries.values()}), 4)
+            self.assertEqual(len([row for row in self._accepted(root) if ":advisory:" in row["id"]]), 4)
+
+    def test_contradictory_advisory_receipt_holds_before_downstream_dispatch(self) -> None:
+        root = self._prepare()
+        self._process_crash(root, "after_result_before_receipt")
+        key = _ckpt_key(_advisory_recovery_inputs(root)["run_id"])
+        stage = "advisory:api-compatibility:0"
+        with Store(root / "state") as store:
+            original = store.setting(key)
+        original_acceptances = self._accepted(root)
+        for mutations in (
+            {"execution_state": "running"},
+            {"effect_certainty": "unknown"},
+            {"next_safe_action": "resume"},
+            {"dispatched": False, "effect_certainty": "not_sent"},
+            {"calls": -1},
+            {"advisory_status": "absent_optional"},
+            {"acknowledgment_state": "acknowledged", "next_safe_action": "inspect"},
+        ):
+            with self.subTest(mutations=mutations):
+                conflicting = copy.deepcopy(original)
+                conflicting["stages"][stage].update(mutations)
+                with Store(root / "state") as store:
+                    store.set_setting(key, conflicting)
+                held = self._reconcile(root)
+                self.assertEqual(held["reason"], "advisory_checkpoint_mismatch")
+                self.assertEqual(held["new_model_calls"], 0)
+                self.assertEqual(self._accepted(root), original_acceptances)
+        with Store(root / "state") as store:
+            store.set_setting(key, original)
+        self.assertTrue(self._reconcile(root)["verified_pass"])
+
+    def test_external_inspect_only_settlement_cannot_admit_new_advisory(self) -> None:
+        root = self._prepare()
+        self._process_crash(root, "accepted_response_lost")
+        with Store(root / "state") as store:
+            key = _ckpt_key(_advisory_recovery_inputs(root)["run_id"])
+            journal = store.setting(key)
+            journal["stages"]["advisory:api-compatibility:0"].update(
+                acknowledgment_state="not_sent", execution_state="cancelled", effect_certainty="not_sent",
+                next_safe_action="inspect", dispatched=False,
+            )
+            store.set_setting(key, journal)
+        held = self._reconcile(root)
+        self.assertEqual(held["reason"], "advisory_checkpoint_mismatch")
+        self.assertEqual(held["new_model_calls"], 0)
+        self.assertEqual(len(self._accepted(root)), 2)
+
+    def test_live_writer_excludes_competing_cli_and_optional_unknown_holds(self) -> None:
+        root = self._prepare(optional=True)
+        def hook(event, _entry):
+            if event == "after_launch_intent:api-compatibility":
+                code, held = self._cli_reconcile(root)
+                self.assertEqual((code, held["reason"]), (3, "concurrent_writer_active"))
+        with Store(root / "state") as store:
+            with self.assertRaises(CodeSenseiError) as failure:
+                run_staged_workflow(
+                    store, **_advisory_recovery_inputs(root),
+                    stage_executor=_counting_advisory_executor(root, "optional_unknown"),
+                    _checkpoint_hook=hook,
+                )
+            self.assertEqual(failure.exception.effect_outcome, "unknown")
+        self.assertEqual(self._reconcile(root)["status"], "held")
+        self.assertEqual([row["stage"] for row in self._accepted(root)], ["ImplementationPlanner", "api-compatibility"])
 
 if __name__ == "__main__":
     unittest.main()
