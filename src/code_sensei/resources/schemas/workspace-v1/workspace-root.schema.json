@@ -1,0 +1,72 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://sensei.local/schemas/workspace-v1/workspace-root.schema.json",
+  "title": "Sensei Workspace Root Manifest v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "contract_version",
+    "layout_version",
+    "workspace_id",
+    "created_at",
+    "authority_model",
+    "storage_backend",
+    "privacy_policy",
+    "retention_policy"
+  ],
+  "properties": {
+    "schema": { "const": "sensei.workspace.root/1.0" },
+    "contract_version": { "const": "1.0.0" },
+    "layout_version": { "const": 1 },
+    "workspace_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9._:-]+$"
+    },
+    "created_at": { "type": "string", "minLength": 1, "maxLength": 64 },
+    "authority_model": { "const": "per_product_native_owner" },
+    "storage_backend": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "durable_across_job_loss", "single_writer_fenced", "authoritative_eligible"],
+      "properties": {
+        "kind": { "enum": ["local_private_fs", "hosted_durable_private", "unavailable"] },
+        "durable_across_job_loss": { "type": "boolean" },
+        "single_writer_fenced": { "type": "boolean" },
+        "authoritative_eligible": { "type": "boolean" },
+        "backend_ref": { "type": ["string", "null"], "maxLength": 256 }
+      }
+    },
+    "privacy_policy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["shared_exports_redacted", "forbid_secrets", "forbid_raw_prompts", "allow_private_logs"],
+      "properties": {
+        "shared_exports_redacted": { "const": true },
+        "forbid_secrets": { "const": true },
+        "forbid_raw_prompts": { "const": true },
+        "allow_private_logs": { "const": false }
+      }
+    },
+    "retention_policy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "keep_all_originals",
+        "retain_unknown_effects",
+        "retain_pending_operations",
+        "retain_allowances",
+        "min_retention_days"
+      ],
+      "properties": {
+        "keep_all_originals": { "const": true },
+        "retain_unknown_effects": { "const": true },
+        "retain_pending_operations": { "const": true },
+        "retain_allowances": { "const": true },
+        "min_retention_days": { "type": "integer", "minimum": 1 }
+      }
+    }
+  }
+}

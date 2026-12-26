@@ -1,0 +1,153 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://sensei.local/schemas/workspace-v1/derived-status.schema.json",
+  "title": "Sensei Workspace Disposable Derived Status v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "contract_version",
+    "workspace_id",
+    "authoritative",
+    "disposable",
+    "dispatch_authority",
+    "causal_order_status",
+    "products",
+    "timeline",
+    "unrelated_pairs",
+    "issues"
+  ],
+  "properties": {
+    "schema": { "const": "sensei.workspace.derived-status/1.0" },
+    "contract_version": { "const": "1.0.0" },
+    "workspace_id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9._:-]+$" },
+    "authoritative": { "const": false },
+    "disposable": { "const": true },
+    "dispatch_authority": { "const": false },
+    "causal_order_status": { "enum": ["total_causal_order", "partial_order_unknown_concurrent", "empty"] },
+    "products": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["manager-sensei", "code-sensei", "review-sensei", "qa-sensei"],
+      "properties": {
+        "manager-sensei": { "$ref": "#/$defs/productSummary" },
+        "code-sensei": { "$ref": "#/$defs/productSummary" },
+        "review-sensei": { "$ref": "#/$defs/productSummary" },
+        "qa-sensei": { "$ref": "#/$defs/productSummary" }
+      }
+    },
+    "timeline": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "product",
+          "run_id",
+          "run_namespace",
+          "event_id",
+          "native_sequence",
+          "event_kind",
+          "stage_id",
+          "revision",
+          "subject_ref",
+          "correlation_id",
+          "causal_parent_event_ids",
+          "acknowledgment_state",
+          "next_safe_action",
+          "summary"
+        ],
+        "properties": {
+          "product": { "enum": ["manager-sensei", "code-sensei", "review-sensei", "qa-sensei"] },
+          "run_id": { "type": "string" },
+          "run_namespace": { "type": "string" },
+          "event_id": { "type": "string" },
+          "native_sequence": { "type": "integer", "minimum": 0 },
+          "event_kind": { "type": "string" },
+          "stage_id": { "type": "string" },
+          "revision": { "type": "integer", "minimum": 0 },
+          "subject_ref": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+          "correlation_id": { "type": "string" },
+          "causal_parent_event_ids": { "type": "array", "items": { "type": "string" } },
+          "acknowledgment_state": { "type": "string" },
+          "next_safe_action": { "type": "string" },
+          "summary": { "type": "string", "maxLength": 512 }
+        }
+      }
+    },
+    "unrelated_pairs": {
+      "type": "array",
+      "items": {
+        "type": "array",
+        "minItems": 2,
+        "maxItems": 2,
+        "items": { "type": "string" }
+      }
+    },
+    "issues": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["code", "product", "run_namespace", "message"],
+        "properties": {
+          "code": { "type": "string" },
+          "product": { "type": ["string", "null"] },
+          "run_namespace": { "type": ["string", "null"] },
+          "message": { "type": "string", "maxLength": 512 }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "productSummary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["presence", "failed_gate", "run_count", "runs"],
+      "properties": {
+        "presence": { "enum": ["present", "absent", "stale", "corrupt", "incompatible_version"] },
+        "failed_gate": { "type": "boolean" },
+        "run_count": { "type": "integer", "minimum": 0 },
+        "runs": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "run_namespace",
+              "native_run_id",
+              "repository_id",
+              "subject_ref",
+              "admitted_revision",
+              "authority_mode",
+              "writer_eligibility",
+              "freshness_mode",
+              "presence",
+              "last_stage_id",
+              "last_safe_action",
+              "event_count",
+              "verified_artifact_count",
+              "missing_or_corrupt_artifacts"
+            ],
+            "properties": {
+              "run_namespace": { "type": "string" },
+              "native_run_id": { "type": ["string", "null"] },
+              "repository_id": { "type": ["string", "null"] },
+              "subject_ref": { "type": ["string", "null"] },
+              "admitted_revision": { "type": ["integer", "null"] },
+              "authority_mode": { "type": ["string", "null"] },
+              "writer_eligibility": { "type": ["string", "null"] },
+              "freshness_mode": { "type": ["string", "null"] },
+              "presence": { "enum": ["present", "absent", "stale", "corrupt", "incompatible_version"] },
+              "last_stage_id": { "type": ["string", "null"] },
+              "last_safe_action": { "enum": ["inspect", "reconcile", "resume", "replay", "hold", "unsupported"] },
+              "event_count": { "type": "integer", "minimum": 0 },
+              "verified_artifact_count": { "type": "integer", "minimum": 0 },
+              "missing_or_corrupt_artifacts": { "type": "integer", "minimum": 0 }
+            }
+          }
+        }
+      }
+    }
+  }
+}

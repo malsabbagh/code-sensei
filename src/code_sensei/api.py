@@ -665,6 +665,9 @@ class RunService:
         overlay_dir=None,
         base_run_id=None,
         build_receipt=None,
+        authority_digest=None,
+        sensei_dir=None,
+        workspace_run_namespace=None,
     ):
         """Execute the staged ImplementationPlanner -> Coder -> SelfReviewer workflow."""
         from .staged_runner import run_staged_workflow as _run
@@ -686,12 +689,84 @@ class RunService:
             overlay_dir=overlay_dir,
             base_run_id=base_run_id,
             build_receipt=build_receipt,
+            authority_digest=authority_digest,
+            sensei_dir=sensei_dir,
+            workspace_run_namespace=workspace_run_namespace,
         )
 
     def replay_staged_workflow(self, *, run_id):
         """Replay a frozen staged workflow CandidateHandoff/v1 with zero new model calls."""
         from .staged_runner import replay_staged_workflow as _replay
         return _replay(self._store, run_id=run_id)
+
+    def reconcile_staged_workflow(
+        self,
+        *,
+        run_id,
+        repository,
+        base_commit,
+        config,
+        task,
+        operation_key,
+        max_repairs=1,
+        worktree_output=None,
+        stage_executor=None,
+        original_status_probe=None,
+        available_routes=None,
+        sanitization_mode="sanitize-and-continue",
+        timeout_seconds=300,
+        overlay=None,
+        overlay_dir=None,
+        build_receipt=None,
+        authority_digest=None,
+        sensei_dir=None,
+        workspace_run_namespace=None,
+    ):
+        """Reconcile an interrupted staged workflow without blind redispatch."""
+        from .staged_runner import reconcile_staged_workflow as _reconcile
+        return _reconcile(
+            self._store,
+            run_id=run_id,
+            repository=repository,
+            base_commit=base_commit,
+            config=config,
+            task=task,
+            operation_key=operation_key,
+            max_repairs=max_repairs,
+            worktree_output=worktree_output,
+            stage_executor=stage_executor,
+            original_status_probe=original_status_probe,
+            available_routes=available_routes,
+            sanitization_mode=sanitization_mode,
+            timeout_seconds=timeout_seconds,
+            overlay=overlay,
+            overlay_dir=overlay_dir,
+            build_receipt=build_receipt,
+            authority_digest=authority_digest,
+            sensei_dir=sensei_dir,
+            workspace_run_namespace=workspace_run_namespace,
+        )
+
+    def workspace_capabilities(self):
+        """Return CodeSensei's normative sensei.workspace.capabilities/1.0 matrix."""
+        from .workspace_checkpoint import code_capability_matrix
+        return code_capability_matrix()
+
+    def export_workspace_run(self, *, sensei_dir, run_namespace, correlation_id=None, rebuild_status=True):
+        """Export redacted immutable checkpoints/events/artifacts into Code's workspace run dir."""
+        from .workspace_checkpoint import export_code_run_to_workspace
+        return export_code_run_to_workspace(
+            sensei_dir,
+            run_namespace=run_namespace,
+            store=self._store,
+            correlation_id=correlation_id,
+            rebuild_status=rebuild_status,
+        )
+
+    def inspect_workspace_run(self, *, sensei_dir, run_namespace):
+        """Read-only inspection of a Code workspace run and verified exports."""
+        from .workspace_checkpoint import inspect_code_workspace_run
+        return inspect_code_workspace_run(sensei_dir, run_namespace=run_namespace)
 
     def candidate_receipt(self, *, repository, candidate, run_id=None, local_review_digest=None):
         from .candidate_receipt import receipt

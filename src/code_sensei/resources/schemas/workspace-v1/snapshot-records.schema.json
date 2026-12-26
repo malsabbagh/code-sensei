@@ -1,0 +1,50 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://sensei.local/schemas/workspace-v1/snapshot-records.schema.json",
+  "title": "Sensei Workspace Design, Story, and Ticket Snapshots v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "contract_version",
+    "workspace_id",
+    "product",
+    "run_namespace",
+    "record_id",
+    "revision",
+    "subject_ref",
+    "provenance",
+    "artifact_ref",
+    "mutates_native_authority",
+    "redacted",
+    "recorded_at"
+  ],
+  "properties": {
+    "schema": {
+      "enum": [
+        "sensei.workspace.design/1.0",
+        "sensei.workspace.story/1.0",
+        "sensei.workspace.ticket/1.0"
+      ]
+    },
+    "contract_version": { "const": "1.0.0" },
+    "workspace_id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9._:-]+$" },
+    "product": { "enum": ["manager-sensei", "code-sensei", "review-sensei", "qa-sensei"] },
+    "run_namespace": {
+      "type": "string",
+      "minLength": 15,
+      "maxLength": 62,
+      "pattern": "^[A-Za-z0-9._-]{1,48}--[0-9a-f]{12}$"
+    },
+    "record_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "revision": { "type": "integer", "minimum": 1 },
+    "subject_ref": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "provenance": { "type": "string", "minLength": 1, "maxLength": 256 },
+    "title": { "type": ["string", "null"], "maxLength": 256 },
+    "external_ref": { "type": ["string", "null"], "maxLength": 256 },
+    "artifact_ref": { "$ref": "artifact-ref.schema.json" },
+    "mutates_native_authority": { "const": false },
+    "redacted": { "const": true },
+    "recorded_at": { "type": "string", "minLength": 1, "maxLength": 64 }
+  }
+}

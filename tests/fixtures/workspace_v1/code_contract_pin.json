@@ -1,0 +1,204 @@
+{
+  "contract_version": "1.0.0",
+  "layout_version": 1,
+  "manager_124_commit_pin": "9757423e44ee26c6edcd0157bd8a5be270d3611a",
+  "manager_124_fixture_manifest_sha256": "5af54ac7cc1795439a9379892eb1add813ba78fc6784bcf37a017dd4b5ebb3dd",
+  "schema_digests": {
+    "artifact-ref.schema.json": "9844da03e756fa977b597a939cd00b37773e2fccb4d1f7daa9c633ef1ae612e7",
+    "capability-matrix.schema.json": "9e9a7d68bb9e84512fe4b5c3a27b9c8622f97e194d158ed521a0ec995fc46d6a",
+    "checkpoint.schema.json": "b71c0517600ea84cf39aa4c6bc31ca5c0dc1e267fee2641e0f9df4bb5bfde78d",
+    "derived-status.schema.json": "a980345cc68382a54575b3101aa0f63158f1bf8abb7c87e000c1e2b3725aa89e",
+    "event.schema.json": "c27511d099bbb681707459aeb227c54b33a48f1c39a0cbef93ebf5842d720511",
+    "run-manifest.schema.json": "73b477dbf25ae3981790b4e4c2b1f0196847bcc51763a7642a268e833fed02c8",
+    "snapshot-records.schema.json": "bb262ae7c41c0a24e44abf1d428737e3d02b3bea920fbb0a7accc912b6b35546",
+    "workspace-root.schema.json": "745b1753b33e574982a7237880683dcb46e450d9d64e6277791cca18cb0894fe"
+  },
+  "capabilities": {
+    "authoritative_store": "code state.sqlite3 (v13) + blobs + worktree lease",
+    "contract_version": "1.0.0",
+    "product": "code-sensei",
+    "product_version": "0.1.0a1",
+    "schema": "sensei.workspace.capabilities/1.0",
+    "stages": [
+      {
+        "stage_id": "code:prepare",
+        "inspect": "supported",
+        "reconcile": "supported",
+        "resume": "supported",
+        "replay": "supported",
+        "hold": "supported",
+        "read_only_copy_resumable": false,
+        "notes": "Idempotent admission and PreparedTask/v1 binding; changed base/config/overlay/authority holds."
+      },
+      {
+        "stage_id": "code:advisory",
+        "inspect": "supported",
+        "reconcile": "conditional",
+        "resume": "conditional",
+        "replay": "supported",
+        "hold": "supported",
+        "read_only_copy_resumable": false,
+        "notes": "Pre-launch eligible; post-launch uncertain holds unless original status probe resolves."
+      },
+      {
+        "stage_id": "code:plan",
+        "inspect": "supported",
+        "reconcile": "conditional",
+        "resume": "conditional",
+        "replay": "supported",
+        "hold": "supported",
+        "read_only_copy_resumable": false,
+        "notes": "ImplementationPlanner stage; post-launch uncertain holds without blind redispatch."
+      },
+      {
+        "stage_id": "code:attempt",
+        "inspect": "supported",
+        "reconcile": "supported",
+        "resume": "conditional",
+        "replay": "supported",
+        "hold": "supported",
+        "read_only_copy_resumable": false,
+        "notes": "Requires original store_uuid, non-retired live worktree lease, and resolved original operation; unknown provider status holds."
+      },
+      {
+        "stage_id": "code:self-review",
+        "inspect": "supported",
+        "reconcile": "conditional",
+        "resume": "conditional",
+        "replay": "supported",
+        "hold": "supported",
+        "read_only_copy_resumable": false,
+        "notes": "Internal SelfReviewer guidance only; never substitutes for independent ReviewSensei."
+      },
+      {
+        "stage_id": "code:checks",
+        "inspect": "supported",
+        "reconcile": "supported",
+        "resume": "conditional",
+        "replay": "supported",
+        "hold": "supported",
+        "read_only_copy_resumable": false,
+        "notes": "Reuses verified candidate-bound check observations without rerunning completed checks."
+      },
+      {
+        "stage_id": "code:candidate-freeze",
+        "inspect": "supported",
+        "reconcile": "supported",
+        "resume": "conditional",
+        "replay": "supported",
+        "hold": "supported",
+        "read_only_copy_resumable": false,
+        "notes": "Reconciles candidate.freeze intent against exact base/head/tree/diff without duplicate commits."
+      },
+      {
+        "stage_id": "code:build-receipt",
+        "inspect": "supported",
+        "reconcile": "supported",
+        "resume": "conditional",
+        "replay": "supported",
+        "hold": "supported",
+        "read_only_copy_resumable": false,
+        "notes": "Idempotent native build receipt lookup by operation_id/receipt_id; mismatched artifact holds."
+      },
+      {
+        "stage_id": "code:handoff",
+        "inspect": "supported",
+        "reconcile": "supported",
+        "resume": "unsupported",
+        "replay": "supported",
+        "hold": "supported",
+        "read_only_copy_resumable": false,
+        "notes": "Terminal #135 integrity receipt and CandidateHandoff/v1; claims_are_evidence is always false."
+      },
+      {
+        "stage_id": "code:publish",
+        "inspect": "supported",
+        "reconcile": "supported",
+        "resume": "conditional",
+        "replay": "supported",
+        "hold": "supported",
+        "read_only_copy_resumable": false,
+        "notes": "Reconciles push_branch/create_draft_pr via reconcile_only; requires separate publish authorization."
+      }
+    ],
+    "supports_standalone_without_peers": true,
+    "unsupported_lanes": [
+      "mid_provider_call_resume",
+      "retired_worktree_resume",
+      "actions_cache_as_hosted_authority",
+      "shared_network_sqlite_as_authority",
+      "read_only_replica_writer_resume",
+      "cross_tool_peer_dispatch",
+      "blind_post_launch_retry"
+    ]
+  },
+  "root_resolution_cases": [
+    {
+      "name": "cli_overrides_env_and_config",
+      "cli_sensei_dir": "/opt/sensei-cli",
+      "env": {"SENSEI_DIR": "/opt/sensei-env"},
+      "config_path": "/repo/sensei.json",
+      "config_data": {"workspace": {"root": "./ws"}},
+      "expect_configured": true,
+      "expect_source": "cli",
+      "expect_root": "/opt/sensei-cli",
+      "expected": "valid"
+    },
+    {
+      "name": "env_overrides_config",
+      "env": {"SENSEI_DIR": "/opt/sensei-env"},
+      "config_path": "/repo/sensei.json",
+      "config_data": {"workspace": {"root": "./ws"}},
+      "expect_configured": true,
+      "expect_source": "env",
+      "expect_root": "/opt/sensei-env",
+      "expected": "valid"
+    },
+    {
+      "name": "config_relative_anchored_to_config_dir",
+      "env": {},
+      "config_path": "/repo/configs/sensei.json",
+      "config_data": {"workspace": {"root": "../private-ws"}},
+      "expect_configured": true,
+      "expect_source": "config",
+      "expect_root": "/repo/private-ws",
+      "expected": "valid"
+    },
+    {
+      "name": "unset_retains_standalone_default",
+      "env": {},
+      "config_data": {},
+      "expect_configured": false,
+      "expect_source": "unset",
+      "expect_root": null,
+      "expected": "valid"
+    },
+    {
+      "name": "empty_cli_root",
+      "cli_sensei_dir": "   ",
+      "env": {},
+      "expected": "invalid",
+      "expected_error_code": "invalid_workspace_root"
+    },
+    {
+      "name": "empty_env_root",
+      "env": {"SENSEI_DIR": ""},
+      "expected": "invalid",
+      "expected_error_code": "invalid_workspace_root"
+    },
+    {
+      "name": "conflicting_explicit_roots",
+      "explicit_roots": ["/tmp/a", "/tmp/b"],
+      "env": {},
+      "expected": "invalid",
+      "expected_error_code": "conflicting_workspace_root"
+    },
+    {
+      "name": "relative_config_without_anchor",
+      "env": {},
+      "config_data": {"workspace": {"root": "./rel"}},
+      "expected": "invalid",
+      "expected_error_code": "invalid_workspace_root"
+    }
+  ]
+}
