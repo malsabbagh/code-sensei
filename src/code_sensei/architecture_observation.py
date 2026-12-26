@@ -81,8 +81,13 @@ def _review(pending, args, view, result, work, original_report):
     vector = [candidate if pin["repo_id"] == repair_repo else pin for pin in original["snapshot"]]
     require(repair_repo == subject["repo"] and repo == view["finding"]["repo_id"]
             and expected["after"] == vector == report.get("snapshot")
-            and report.get("repo_id") == repo and report.get("project_id") == original["project_id"],
+            and report.get("repo_id") == request.get("repo_id") == repo
+            and report.get("project_id") == original["project_id"],
             "architecture_reaudit_mismatch")
+    if repair_repo != repo:
+        orig_subject_pin = next(p for p in original["snapshot"] if p["repo_id"] == repo)
+        after_subject_pin = next(p for p in vector if p["repo_id"] == repo)
+        require(orig_subject_pin == after_subject_pin, "architecture_reaudit_mismatch")
     require(request == {**original, "snapshot": vector, "mode": "full",
                         "evaluated_at": request.get("evaluated_at")}
             and instant(request["evaluated_at"]) >= instant(original["evaluated_at"]),
@@ -91,8 +96,10 @@ def _review(pending, args, view, result, work, original_report):
     require(original_report["report_digest"] == view["report_digest"], "architecture_reaudit_mismatch")
     candidate_roots = dict(roots)
     candidate_roots[repair_repo] = Path(result["portable"]["repository"])
-    identities, _, rules, coverage, findings = audit(
+    identities, entries, rules, coverage, findings = audit(
         request, report, original["baseline"], args.approved_baseline, args.report_digest, candidate_roots)
+    if repair_repo != repo and expected.get("repair_path"):
+        require(expected["repair_path"] in entries.get(repair_repo, {}), "architecture_reaudit_mismatch")
     require(identities == view["repository_identities"] and report["analyzer_version"] == view["analyzer_version"],
             "architecture_reaudit_mismatch")
     finding = view["finding"]
@@ -174,12 +181,13 @@ def _qa_row(index, binding, phase, expected_bound=None):
         if binding.get("policy_digest") is not None:
             if "policy_digest" in expected:
                 require(expected["policy_digest"] == binding["policy_digest"], "architecture_policy_conflict")
-            for limit_key in ("max_total_attempts", "limit"):
-                if limit_key in expected:
-                    require(expected[limit_key] == binding["retry_policy"]["max_total_attempts"],
-                            "architecture_policy_conflict")
+            limit_keys = [k for k in ("max_total_attempts", "limit") if k in expected]
+            require(bool(limit_keys), "architecture_policy_conflict")
+            for limit_key in limit_keys:
+                require(expected[limit_key] == binding["retry_policy"]["max_total_attempts"],
+                        "architecture_policy_conflict")
             if expected_bound is not None:
-                bound_keys = [k for k in ("proven_bound", "total_attempts", "attempts", "bound") if k in observed]
+                bound_keys = [k for k in ("proven_bound", "total_attempts") if k in observed]
                 require(bool(bound_keys), "architecture_qa_mismatch")
                 for bound_key in bound_keys:
                     require(observed[bound_key] == expected_bound, "architecture_qa_mismatch")

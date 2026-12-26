@@ -937,6 +937,22 @@ class R6RetryAmplificationPilotTests(unittest.TestCase):
         with self.assertRaises(CodeSenseiError) as ctx:
             _qa_row(no_bound_idx, qa_binding, "after", expected_bound=3)
         self.assertEqual(ctx.exception.code, "architecture_qa_mismatch")
+        # (e) ambiguous alias "attempts" rejected when expected_bound is required
+        alias_idx = qa_index("after", 3, 3, "passed", "r-after7", "a-after7", [])
+        chk = alias_idx["rules"][0]["evidence"]["checks"][0]
+        chk["observed"]["attempts"] = chk["observed"].pop("proven_bound")
+        chk["expected"]["attempts"] = chk["expected"].pop("proven_bound")
+        with self.assertRaises(CodeSenseiError) as ctx:
+            _qa_row(alias_idx, qa_binding, "after", expected_bound=3)
+        self.assertEqual(ctx.exception.code, "architecture_qa_mismatch")
+        # (f) missing explicit limit key ("max_total_attempts" or "limit") in expected rejected
+        no_limit_idx = qa_index("after", 3, 3, "passed", "r-after8", "a-after8", [])
+        chk = no_limit_idx["rules"][0]["evidence"]["checks"][0]
+        del chk["observed"]["max_total_attempts"]
+        del chk["expected"]["max_total_attempts"]
+        with self.assertRaises(CodeSenseiError) as ctx:
+            _qa_row(no_limit_idx, qa_binding, "after", expected_bound=3)
+        self.assertEqual(ctx.exception.code, "architecture_policy_conflict")
 
     def test_coder_touching_client_refused(self):
         repo, baseline = build_single_repo_fixture(self.root)
@@ -1029,6 +1045,69 @@ class R6RetryAmplificationPilotTests(unittest.TestCase):
             dict(layer="client", repo_id="client", path="client/ledger.py",
                  normalized_attempts=3, reason="out_of_scope_repo")
         ])
+
+        # 3. Residual budget violation (RS-B86C21): owner itself exceeds limit 3 (1 x 3 x 4 = 12).
+        # repair_scope_complete=False must report owner_exceeds_budget rather than empty list.
+        res_root = self.root / "residual"
+        res_repo, res_base = build_single_repo_fixture(res_root)
+        res_req = make_retry_request(res_repo, res_base)
+        res_rep = make_retry_report({"app": res_repo}, res_req, {"gateway": 0, "service": 2, "http-client": 3})
+        res_view = self.cli("preview", *self.flags(res_req, res_rep, {"app": res_repo}))
+        res_rr = res_view["retry_repair"]
+        self.assertEqual(res_rr["original_bound"], 12)
+        self.assertEqual(res_rr["expected_bound_after_repair"], 4)
+        self.assertFalse(res_rr["repair_scope_complete"])
+        self.assertTrue(res_rr["requires_separate_approval"])
+        self.assertEqual(res_rr["remaining_violations"], [
+            dict(layer="http-client", repo_id="app", path="http_client.py",
+                 normalized_attempts=4, reason="owner_exceeds_budget")
+        ])
+
+        # 4. Multi-anchor coverage prefix mismatch (RS-CB8416 / RS-ABEA46) is rejected.
+        bad_cov = copy.deepcopy(res_rep)
+        bad_cov["coverage"][0]["evidence"].append(dict(bad_cov["findings"][0]["evidence"][2]))
+        bad_cov.pop("report_digest")
+        bad_cov["report_digest"] = h(bad_cov)
+        err = self.cli("preview", *self.flags(res_req, bad_cov, {"app": res_repo}), ok=False)
+        self.assertEqual(err["code"], "architecture_invalid")
+
+        # 5. Multi-repo _review (RS-987455) re-audits subject gateway against repaired sibling service tree.
+        svc_cand = multi_root / "svc_cand"
+        git(repos["service"], "worktree", "add", "--detach", "-q", str(svc_cand), "HEAD")
+        (svc_cand / "service/billing.py").write_text("MAX_RETRIES = 0\n")
+        git(svc_cand, "add", "service/billing.py")
+        git(svc_cand, "commit", "-qm", "remove redundant service retries")
+        m_rep9 = make_retry_report(repos, m_req, {"gateway": 2, "service": 2, "client": 0})
+        m_view9 = self.cli("preview", *self.flags(m_req, m_rep9, repos))
+        svc_pin = _pin(svc_cand, "service")
+        m_after_snap = [svc_pin if p["repo_id"] == "service" else p for p in m_req["snapshot"]]
+        m_after_req = make_retry_request(repos["gateway"], m_base, repo_id="gateway",
+                                         snapshot=m_after_snap, evaluated_at="2026-12-26T01:00:00Z")
+        m_after_repos = dict(repos, service=svc_cand)
+        m_after_rep = make_retry_report(m_after_repos, m_after_req,
+                                        {"gateway": 2, "service": 0, "client": 0},
+                                        previous_bound=9, comparison_status="resolved")
+        m_fake_result = dict(
+            review=dict(
+                after=m_after_snap,
+                repair_repo_id="service",
+                repair_path="service/billing.py",
+                policy_digest=h(m_base["rules"][0]["retry_policy"]),
+            ),
+            portable=dict(repository=str(svc_cand)),
+            subject=dict(repo="service", candidate_commit=svc_pin["commit"], candidate_tree=svc_pin["tree"]),
+        )
+        m_obs_args = SimpleNamespace(
+            request=write(self.root / "m_after.request.json", m_after_req),
+            report=write(self.root / "m_after.report.json", m_after_rep),
+            approved_baseline=m_req["baseline_digest"],
+            report_digest=m_after_rep["report_digest"],
+        )
+        with patch("code_sensei.architecture_observation._replay", return_value=(h("review"), {})):
+            m_observed = _review({}, m_obs_args, m_view9, m_fake_result, self.root, m_rep9)
+        self.assertEqual(m_observed["status"], "passed")
+        self.assertEqual(m_observed["retry_assessment"]["before_bound"], 9)
+        self.assertEqual(m_observed["retry_assessment"]["after_bound"], 3)
 
 
 if __name__ == "__main__":

@@ -244,7 +244,8 @@ def audit(request, report, baseline, approved, report_pin, roots):
         rid, scope = key = (finding["rule_id"], finding["scope"])
         require(key in coverage, "architecture_coverage_mismatch")
         if rules[rid]["kind"] == "retry_amplification":
-            require(finding["evidence"] and finding["evidence"][0] == coverage[key]["evidence"][0]
+            cov_ev = coverage[key]["evidence"]
+            require(cov_ev and finding["evidence"][:len(cov_ev)] == cov_ev
                     and finding["repo_id"] == subject and finding["expected"] == rules[rid]["expected"])
             _evidence(finding, rules[rid], roots, entries, lengths)
             validate_retry_finding(finding, rules[rid], assessments[(subject, rid)])

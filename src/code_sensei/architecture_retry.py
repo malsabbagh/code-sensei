@@ -208,6 +208,16 @@ def select_retry_repair(finding: dict, rule: dict, assessment: dict, entries: di
         if f is not target
     ]
     expected_after = assessment["proven_bound"] // target["normalized_attempts"]
+    if not remaining and expected_after > policy["max_total_attempts"]:
+        remaining.append(
+            dict(
+                layer=owner["layer"],
+                repo_id=owner["repo"],
+                path=owner_path,
+                normalized_attempts=owner["normalized_attempts"],
+                reason="owner_exceeds_budget",
+            )
+        )
     complete = (not remaining) and expected_after <= policy["max_total_attempts"]
     doc = rule["document"]
     excluded = sorted(
