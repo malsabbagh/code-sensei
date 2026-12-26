@@ -869,11 +869,13 @@ class RunService:
     def retire_workspace(self, run_id, *, operation_key, expected_revision):
         return self._workflow.retire_workspace(run_id, operation_key=operation_key, expected_revision=expected_revision)
 
-    def reconcile(self, run_id, *, operation_key, expected_revision):
+    def reconcile(self, run_id, *, operation_key, expected_revision, evidence=None):
         if self._store.setting("provider-run:" + run_id) is not None:
+            if evidence is not None:
+                raise CodeSenseiError("reconcile_evidence_unsupported", "Provider runs use their own reconcile controls.", exit_code=3)
             from .local_provider_controls import reconcile
             return reconcile(self._store, run_id, operation_key=operation_key, expected_revision=expected_revision)
-        return self._workflow.reconcile(run_id, operation_key=operation_key, expected_revision=expected_revision)
+        return self._workflow.reconcile(run_id, operation_key=operation_key, expected_revision=expected_revision, evidence=evidence)
 
     def resume(self, run_id, *, mode, operation_key, expected_revision, authority_id=None):
         return self._workflow.start(run_id, operation_key=operation_key, expected_revision=expected_revision, authority_id=authority_id, mode=mode)
