@@ -645,7 +645,7 @@ def main(argv=None):
                     ) from exc
                 if not lookup and not inspect:
                     wsc.require_writer_eligible(effective_sensei_root, run_namespace=ws_ns)
-                chosen_state_dir = ws_manifest["native_store"].get("adopted_from") or str(ws_run_dir / "checkpoints" / wsc.NATIVE_STATE_SUBDIR)
+                chosen_state_dir = wsc._resolve_run_state_dir(ws_run_dir, ws_manifest)
             else:
                 chosen_state_dir = str(Path(effective_sensei_root) / "code-sensei" / "v1" / "native-state")
         with RunService(chosen_state_dir, _lookup_only=lookup, _existing_only=direct,

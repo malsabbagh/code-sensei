@@ -7,9 +7,9 @@ version `1`) frozen under ManagerSensei `#124` / Epic `#123`.
 ## Contract Pin
 
 - **Contract version:** `1.0.0` (layout version `1`)
-- **ManagerSensei `#124` commit:** `20355ce6f1e1d5c4624d3cf3ebe6a7595c0967fb`
+- **ManagerSensei `#124` commit:** `9757423e44ee26c6edcd0157bd8a5be270d3611a`
 - **Golden fixture manifest SHA-256:**
-  `fcbcb119fe9c77e14c4cd206d17f19c499f1c99566c026c7e2a1bed800dadcf8`
+  `5af54ac7cc1795439a9379892eb1add813ba78fc6784bcf37a017dd4b5ebb3dd`
 - **Vendored schemas:** `src/code_sensei/resources/schemas/workspace-v1/*.schema.json`
   (8 Draft 2020-12 closed schemas, byte-identical to `#124`, zero peer runtime
   dependency).

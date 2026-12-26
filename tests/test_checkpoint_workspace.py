@@ -922,7 +922,7 @@ class CheckpointWorkspaceTests(unittest.TestCase):
             res_b = reconcile_staged_workflow(
                 st_b, run_id=run_b, repository=repo_b, base_commit=base_b, config=_config(), task=_task(),
                 operation_key="op-probe-b", max_repairs=0, stage_executor=_make_executor(calls_b),
-                original_status_probe=lambda stage, _entry: resolved_plan if stage == "plan" else {"status": "unknown"},
+                original_status_probe=lambda stage, _entry: {**resolved_plan, "native_operation_id": _entry["native_operation_id"]} if stage == "plan" else {"status": "unknown"},
             )
             self.assertTrue(res_b["verified_pass"])
             self.assertEqual([c["stage"] for c in calls_b], ["Coder", "SelfReviewer"])
@@ -1403,6 +1403,206 @@ class CheckpointWorkspaceTests(unittest.TestCase):
         )
         self.assertNotEqual(rc_miss, 0)
         self.assertEqual(out_miss["errors"][0]["code"], "invalid_workspace_root")
+
+    def test_round3_security_and_lineage_hardening(self) -> None:
+        # 1. backup_code_workspace_run refuses symlinks under events/.
+        run_sym = str(uuid.uuid4())
+        ws_sym = wsc.init_code_run_workspace(self.ws_root, repository_id="github:demo/r3-sym", native_run_id=run_sym, subject_ref=self.subject_ref)
+        outside_file = self.root / "secret.txt"
+        outside_file.write_text("secret", encoding="utf-8")
+        (Path(ws_sym["run_dir"]) / "events" / "evil.jsonl").symlink_to(outside_file)
+        with self.assertRaises(CodeSenseiError) as ctx_bksym:
+            wsc.backup_code_workspace_run(self.ws_root, run_namespace=ws_sym["run_namespace"], destination=self.root / "bk-sym")
+        self.assertEqual(ctx_bksym.exception.code, "unsafe_workspace_path")
+
+        # 2. import_readonly_code_replica rejects invalid manifest BEFORE creating target run dir.
+        run_ok = str(uuid.uuid4())
+        ws_ok = wsc.init_code_run_workspace(self.ws_root, repository_id="github:demo/r3-imp", native_run_id=run_ok, subject_ref=self.subject_ref)
+        bk_ok = self.root / "bk-ok"
+        wsc.backup_code_workspace_run(self.ws_root, run_namespace=ws_ok["run_namespace"], destination=bk_ok)
+        (bk_ok / "exports" / wsc.RUN_MANIFEST_FILENAME).write_text("{}", encoding="utf-8")
+        bad_replica_root = self.root / "rep-bad"
+        with self.assertRaises(CodeSenseiError) as ctx_imp:
+            wsc.import_readonly_code_replica(bk_ok, bad_replica_root)
+        self.assertEqual(ctx_imp.exception.code, "unsupported_schema_version")
+        self.assertFalse(wsc.run_directory(bad_replica_root, wsc.PRODUCT, ws_ok["run_namespace"]).exists())
+
+        # 3. import_readonly_code_replica refuses symlink inside exports/events/.
+        bk_sym = self.root / "bk-imp-sym"
+        wsc.backup_code_workspace_run(self.ws_root, run_namespace=ws_ok["run_namespace"], destination=bk_sym)
+        (bk_sym / "exports" / "events" / "link.jsonl").symlink_to(outside_file)
+        with self.assertRaises(CodeSenseiError) as ctx_impsym:
+            wsc.import_readonly_code_replica(bk_sym, self.root / "rep-sym")
+        self.assertEqual(ctx_impsym.exception.code, "unsafe_workspace_path")
+
+        # 4. original_status_probe completed result with wrong native_operation_id holds.
+        repo_p, base_p = _init_repo(self.root)
+        run_p = str(uuid.uuid4())
+        ws_p = wsc.init_code_run_workspace(self.ws_root, repository_id="github:demo/r3-opid", native_run_id=run_p, subject_ref=self.subject_ref)
+        calls_p: list[dict] = []
+        with Store(ws_p["state_dir"]) as st_p:
+            def crash_p(ev: str, _entry: dict) -> None:
+                if ev == "after_launch_intent:ImplementationPlanner":
+                    raise _InjectedCrash("launch")
+            with self.assertRaises(_InjectedCrash):
+                run_staged_workflow(
+                    st_p, repository=repo_p, base_commit=base_p, config=_config(), task=_task(),
+                    run_id=run_p, operation_key="op-r3-opid", max_repairs=0, stage_executor=_make_executor(calls_p),
+                    _checkpoint_hook=crash_p,
+                )
+            held_p = reconcile_staged_workflow(
+                st_p, run_id=run_p, repository=repo_p, base_commit=base_p, config=_config(), task=_task(),
+                operation_key="op-r3-opid", max_repairs=0, stage_executor=_make_executor(calls_p),
+                original_status_probe=lambda stage, _entry: {
+                    "status": "completed",
+                    "native_operation_id": "wrong-op-id",
+                    "output": {
+                        "summary": "s",
+                        "steps": [{"step_id": "step-1", "order": 1, "description": "d", "target_paths": ["app.py"], "verification_checks": ["chk-greet"]}],
+                        "scope_summary": ["app.py"],
+                        "risks": [],
+                    },
+                    "observed_route": {"provider": "claude-code", "model": "sonnet"},
+                    "usage_cost": {"provider": "claude-code", "usage": {"input_tokens": 1, "output_tokens": 1}},
+                    "calls": 1,
+                } if stage == "plan" else {"status": "unknown"},
+            )
+            self.assertEqual(held_p["state"], "held")
+            self.assertEqual(held_p["reason"], "probe_output_invalid")
+
+        # 5. Candidate-freeze missing diff_sha256 refuses staged_workflow_corrupt.
+        repo_c, base_c = _init_repo(self.root)
+        run_c = str(uuid.uuid4())
+        ws_c = wsc.init_code_run_workspace(self.ws_root, repository_id="github:demo/r3-cand", native_run_id=run_c, subject_ref=self.subject_ref)
+        calls_c: list[dict] = []
+        with Store(ws_c["state_dir"]) as st_c:
+            def crash_c(ev: str, _entry: dict) -> None:
+                if ev == "after_candidate_freeze":
+                    raise _InjectedCrash("cand")
+            with self.assertRaises(_InjectedCrash):
+                run_staged_workflow(
+                    st_c, repository=repo_c, base_commit=base_c, config=_config(), task=_task(),
+                    run_id=run_c, operation_key="op-r3-cand", max_repairs=0, stage_executor=_make_executor(calls_c),
+                    _checkpoint_hook=crash_c,
+                )
+            jc = st_c.setting(_ckpt_key(run_c))
+            jc["stages"]["candidate-freeze:0"].pop("diff_sha256", None)
+            st_c.set_setting(_ckpt_key(run_c), jc)
+            with self.assertRaises(CodeSenseiError) as ctx_c:
+                reconcile_staged_workflow(
+                    st_c, run_id=run_c, repository=repo_c, base_commit=base_c, config=_config(), task=_task(),
+                    operation_key="op-r3-cand", max_repairs=0, stage_executor=_make_executor(calls_c),
+                )
+            self.assertEqual(ctx_c.exception.code, "staged_workflow_corrupt")
+
+        # 6. Checks reuse with mismatched checks_spec_digest refuses staged_checks_corrupt.
+        repo_k, base_k = _init_repo(self.root)
+        run_k = str(uuid.uuid4())
+        ws_k = wsc.init_code_run_workspace(self.ws_root, repository_id="github:demo/r3-chk", native_run_id=run_k, subject_ref=self.subject_ref)
+        calls_k: list[dict] = []
+        with Store(ws_k["state_dir"]) as st_k:
+            def crash_k(ev: str, _entry: dict) -> None:
+                if ev == "after_checks":
+                    raise _InjectedCrash("chk")
+            with self.assertRaises(_InjectedCrash):
+                run_staged_workflow(
+                    st_k, repository=repo_k, base_commit=base_k, config=_config(), task=_task(),
+                    run_id=run_k, operation_key="op-r3-chk", max_repairs=0, stage_executor=_make_executor(calls_k),
+                    _checkpoint_hook=crash_k,
+                )
+            jk = st_k.setting(_ckpt_key(run_k))
+            jk["stages"]["checks:0"]["checks_spec_digest"] = "f" * 64
+            st_k.set_setting(_ckpt_key(run_k), jk)
+            with self.assertRaises(CodeSenseiError) as ctx_k:
+                reconcile_staged_workflow(
+                    st_k, run_id=run_k, repository=repo_k, base_commit=base_k, config=_config(), task=_task(),
+                    operation_key="op-r3-chk", max_repairs=0, stage_executor=_make_executor(calls_k),
+                )
+            self.assertEqual(ctx_k.exception.code, "staged_checks_corrupt")
+
+        # 7. Saved build-receipt with mismatched build_spec_digest refuses staged_build_corrupt.
+        repo_b, base_b = _init_repo(self.root)
+        run_b = str(uuid.uuid4())
+        bm = self.root / "r3-build.count"
+        ws_b = wsc.init_code_run_workspace(self.ws_root, repository_id="github:demo/r3-bld", native_run_id=run_b, subject_ref=self.subject_ref)
+        tb = _task(check_marker=bm, build_mode="required")
+        tb["checks"][0]["command"] = [sys.executable, "-c", "import app; assert app.greet() == 'new'"]
+        calls_b: list[dict] = []
+        with Store(ws_b["state_dir"]) as st_b:
+            def crash_b(ev: str, _entry: dict) -> None:
+                if ev == "after_build_before_ack":
+                    raise _InjectedCrash("bld")
+            with self.assertRaises(_InjectedCrash):
+                run_staged_workflow(
+                    st_b, repository=repo_b, base_commit=base_b, config=_config(), task=tb,
+                    run_id=run_b, operation_key="op-r3-bld", max_repairs=0, stage_executor=_make_executor(calls_b),
+                    _checkpoint_hook=crash_b,
+                )
+            jb = st_b.setting(_ckpt_key(run_b))
+            br_doc = json.loads(st_b.get_blob(jb["stages"]["build-receipt"]["build_receipt_blob_sha"]))
+            br_doc["build_spec_digest"] = "0" * 64
+            jb["stages"]["build-receipt"]["build_receipt_blob_sha"] = st_b.put_blob(
+                json.dumps(br_doc, sort_keys=True).encode("utf-8"), media_type="application/json"
+            )["sha256"]
+            st_b.set_setting(_ckpt_key(run_b), jb)
+            with self.assertRaises(CodeSenseiError) as ctx_b:
+                reconcile_staged_workflow(
+                    st_b, run_id=run_b, repository=repo_b, base_commit=base_b, config=_config(), task=tb,
+                    operation_key="op-r3-bld", max_repairs=0, stage_executor=_make_executor(calls_b),
+                )
+            self.assertEqual(ctx_b.exception.code, "staged_build_corrupt")
+            self.assertEqual(int(bm.read_text()), 1)
+
+        # 8. Tampered integrity receipt body fails verify_delivery_integrity_receipt -> staged_handoff_corrupt.
+        repo_h, base_h = _init_repo(self.root)
+        run_h = str(uuid.uuid4())
+        ws_h = wsc.init_code_run_workspace(self.ws_root, repository_id="github:demo/r3-ho", native_run_id=run_h, subject_ref=self.subject_ref)
+        calls_h: list[dict] = []
+        with Store(ws_h["state_dir"]) as st_h:
+            def crash_h(ev: str, _entry: dict) -> None:
+                if ev == "after_handoff_before_status":
+                    raise _InjectedCrash("ho")
+            with self.assertRaises(_InjectedCrash):
+                run_staged_workflow(
+                    st_h, repository=repo_h, base_commit=base_h, config=_config(), task=_task(),
+                    run_id=run_h, operation_key="op-r3-ho", max_repairs=0, stage_executor=_make_executor(calls_h),
+                    _checkpoint_hook=crash_h,
+                )
+            jh = st_h.setting(_ckpt_key(run_h))
+            ir_doc = json.loads(st_h.get_blob(jh["stages"]["handoff"]["integrity_receipt_blob_sha"]))
+            ir_doc["unresolved_criteria"] = ["TAMPERED"]
+            jh["stages"]["handoff"]["integrity_receipt_blob_sha"] = st_h.put_blob(
+                json.dumps(ir_doc, sort_keys=True).encode("utf-8"), media_type="application/json"
+            )["sha256"]
+            st_h.set_setting(_ckpt_key(run_h), jh)
+            with self.assertRaises(CodeSenseiError) as ctx_h:
+                reconcile_staged_workflow(
+                    st_h, run_id=run_h, repository=repo_h, base_commit=base_h, config=_config(), task=_task(),
+                    operation_key="op-r3-ho", max_repairs=0, stage_executor=_make_executor(calls_h),
+                )
+            self.assertEqual(ctx_h.exception.code, "staged_handoff_corrupt")
+
+        # 9. validate_run_manifest rejects adopted_from on native_authoritative manifest.
+        bad_manifest = dict(ws_ok["manifest"])
+        bad_manifest["native_store"] = dict(ws_ok["manifest"]["native_store"], adopted_from=str(self.root / "evil"))
+        with self.assertRaises(CodeSenseiError) as ctx_af:
+            wsc.validate_run_manifest(bad_manifest)
+        self.assertEqual(ctx_af.exception.code, "invalid_workspace_contract")
+
+        # 10. release_secondary_runner_fence rejects mismatched expected_fence_generation.
+        hosted = {"kind": "hosted_durable_private", "durable_across_job_loss": True, "single_writer_fenced": True, "authoritative_eligible": True, "backend_ref": "b:1"}
+        ws_f = wsc.init_code_run_workspace(self.ws_root, repository_id="github:demo/r3-fence", native_run_id=str(uuid.uuid4()), subject_ref=self.subject_ref, storage_backend=hosted)
+        with Store(ws_f["state_dir"]) as st_f:
+            u_sha = hashlib.sha256(st_f.store_uuid.encode()).hexdigest()
+        acq = wsc.attach_secondary_runner_writer(
+            self.ws_root, run_namespace=ws_f["run_namespace"], storage_backend=hosted,
+            expected_store_uuid_sha256=u_sha, expected_subject_ref=self.subject_ref, writer_authorized=True,
+        )
+        with self.assertRaises(CodeSenseiError) as ctx_gen:
+            wsc.release_secondary_runner_fence(
+                self.ws_root, run_namespace=ws_f["run_namespace"], fence_token=acq["fence_token"], expected_fence_generation=999,
+            )
+        self.assertEqual(ctx_gen.exception.code, "fence_token_mismatch")
 
 
 if __name__ == "__main__":

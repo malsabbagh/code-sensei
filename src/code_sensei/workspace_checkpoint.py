@@ -46,8 +46,8 @@ PRODUCT = "code-sensei"
 PRODUCTS = ("manager-sensei", "code-sensei", "review-sensei", "qa-sensei")
 PRODUCT_SET = frozenset(PRODUCTS)
 
-MANAGER_124_COMMIT_PIN = "20355ce6f1e1d5c4624d3cf3ebe6a7595c0967fb"
-MANAGER_124_FIXTURE_MANIFEST_SHA256 = "fcbcb119fe9c77e14c4cd206d17f19c499f1c99566c026c7e2a1bed800dadcf8"
+MANAGER_124_COMMIT_PIN = "9757423e44ee26c6edcd0157bd8a5be270d3611a"
+MANAGER_124_FIXTURE_MANIFEST_SHA256 = "5af54ac7cc1795439a9379892eb1add813ba78fc6784bcf37a017dd4b5ebb3dd"
 
 SCHEMA_ROOT = "sensei.workspace.root/1.0"
 SCHEMA_RUN_MANIFEST = "sensei.workspace.run-manifest/1.0"
@@ -301,8 +301,83 @@ def _load_json_no_symlink(path: Path, *, max_bytes: int = 16 * 1024 * 1024) -> A
     return _parse_strict_json(raw)
 
 
+def _read_regular_bytes_no_symlink(
+    path: Path,
+    *,
+    max_bytes: int = 16 * 1024 * 1024,
+    code: str = "unsafe_workspace_path",
+) -> bytes:
+    info = _require_regular_non_symlink_path(path, allow_missing=False, expect_dir=False)
+    assert info is not None
+    if info.st_size > max_bytes:
+        _refuse(code, f"File exceeds byte limit ({max_bytes}): {path.name}.", exit_code=3)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+        with os.fdopen(fd, "rb") as fh:
+            data = fh.read(max_bytes + 1)
+    except OSError as exc:
+        raise CodeSenseiError(code, f"Cannot safely read {path.name}: {exc}", exit_code=3) from exc
+    if len(data) > max_bytes:
+        _refuse(code, f"File exceeds byte limit ({max_bytes}): {path.name}.", exit_code=3)
+    return data
+
+
+def _read_regular_text_no_symlink(
+    path: Path,
+    *,
+    max_bytes: int = 16 * 1024 * 1024,
+    code: str = "corrupt_event_log",
+) -> str:
+    raw = _read_regular_bytes_no_symlink(path, max_bytes=max_bytes, code=code)
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise CodeSenseiError(code, f"Invalid UTF-8 in {path.name}: {exc}", exit_code=3) from exc
+
+
+def _copy_private_tree_no_symlinks(
+    src_dir: Path,
+    dst_dir: Path,
+    *,
+    max_total_bytes: int = 64 * 1024 * 1024,
+    max_file_bytes: int = 16 * 1024 * 1024,
+) -> int:
+    """Copy directory tree strictly rejecting symlinks/special files and enforcing byte caps."""
+    _require_regular_non_symlink_path(src_dir, allow_missing=False, expect_dir=True)
+    _ensure_private_dir(dst_dir)
+    total = 0
+    for entry in sorted(src_dir.iterdir(), key=lambda p: p.name):
+        info = _require_regular_non_symlink_path(entry, allow_missing=False, expect_dir=entry.is_dir() and not entry.is_symlink())
+        assert info is not None
+        if stat.S_ISDIR(info.st_mode):
+            total += _copy_private_tree_no_symlinks(
+                entry,
+                dst_dir / entry.name,
+                max_total_bytes=max_total_bytes - total,
+                max_file_bytes=max_file_bytes,
+            )
+        else:
+            raw = _read_regular_bytes_no_symlink(entry, max_bytes=min(max_file_bytes, max_total_bytes - total), code="unsafe_workspace_path")
+            total += len(raw)
+            if total > max_total_bytes:
+                _refuse("invalid_workspace_contract", f"Copied workspace tree exceeds {max_total_bytes} byte limit.", exit_code=3)
+            _atomic_write_private(dst_dir / entry.name, raw)
+    return total
+
+
+def _resolve_run_state_dir(rdir: Path, manifest: dict[str, Any]) -> str:
+    """Only honor adopted_from when authority_mode is explicitly adopted_native."""
+    if manifest["authority_mode"] == "adopted_native":
+        adopted = manifest["native_store"].get("adopted_from")
+        if not isinstance(adopted, str) or not os.path.isabs(adopted):
+            _refuse("invalid_workspace_contract", "adopted_native run manifest requires absolute adopted_from.", exit_code=2)
+        return adopted
+    return str(rdir / "checkpoints" / NATIVE_STATE_SUBDIR)
+
+
 def _atomic_write_private(path: Path, raw: bytes, *, immutable: bool = False) -> None:
-    """Atomically write private bytes (0o600) using descriptor-relative checks where supported."""
+    """Atomically write private bytes (0o600) using descriptor-relative checks and link-no-overwrite for immutable files."""
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     _require_regular_non_symlink_path(path.parent, allow_missing=False, expect_dir=True)
     use_dir_fd = (
@@ -339,8 +414,24 @@ def _atomic_write_private(path: Path, raw: bytes, *, immutable: bool = False) ->
                 fh.write(raw)
                 fh.flush()
                 os.fsync(fh.fileno())
-            os.replace(Path(tmp_name).name, path.name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
-            tmp_name = None
+            if immutable and os.link in os.supports_dir_fd:
+                try:
+                    os.link(Path(tmp_name).name, path.name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+                except FileExistsError:
+                    rfd = os.open(path.name, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0), dir_fd=parent_fd)
+                    with os.fdopen(rfd, "rb") as rfh:
+                        if not stat.S_ISREG(os.fstat(rfh.fileno()).st_mode):
+                            _refuse("unsafe_workspace_path", f"Expected regular file path: {path}.", exit_code=3)
+                        existing = rfh.read()
+                    if existing == raw:
+                        return
+                    _refuse("workspace_artifact_conflict", f"Immutable workspace file already exists with different content: {path.name}.", exit_code=4)
+                else:
+                    os.unlink(tmp_name)
+                    tmp_name = None
+            else:
+                os.replace(Path(tmp_name).name, path.name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+                tmp_name = None
         except OSError as exc:
             raise CodeSenseiError("unsafe_workspace_path", f"Cannot safely write {path.name}: {exc}", exit_code=3) from exc
         finally:
@@ -355,7 +446,7 @@ def _atomic_write_private(path: Path, raw: bytes, *, immutable: bool = False) ->
     if path.exists() or path.is_symlink():
         _require_regular_non_symlink_path(path, allow_missing=False, expect_dir=False)
         if immutable:
-            existing = path.read_bytes()
+            existing = _read_regular_bytes_no_symlink(path, code="unsafe_workspace_path")
             if existing == raw:
                 return
             _refuse("workspace_artifact_conflict", f"Immutable workspace file already exists with different content: {path.name}.", exit_code=4)
@@ -367,7 +458,17 @@ def _atomic_write_private(path: Path, raw: bytes, *, immutable: bool = False) ->
             fh.write(raw)
             fh.flush()
             os.fsync(fh.fileno())
-        os.replace(tmp_name, path)
+        if immutable and os.name == "posix":
+            try:
+                os.link(tmp_name, path)
+            except FileExistsError:
+                existing = _read_regular_bytes_no_symlink(path, code="unsafe_workspace_path")
+                if existing == raw:
+                    return
+                _refuse("workspace_artifact_conflict", f"Immutable workspace file already exists with different content: {path.name}.", exit_code=4)
+            os.unlink(tmp_name)
+        else:
+            os.replace(tmp_name, path)
     finally:
         if os.path.exists(tmp_name):
             os.unlink(tmp_name)
@@ -818,6 +919,19 @@ def validate_run_manifest(doc: Any) -> dict[str, Any]:
     for int_opt in ("inode", "device"):
         if int_opt in ns_store and ns_store[int_opt] is not None:
             _require_int_ge(ns_store[int_opt], 0, f"run_manifest.native_store.{int_opt}")
+    adopted_val = ns_store.get("adopted_from")
+    if doc["authority_mode"] != "adopted_native" and adopted_val is not None:
+        _refuse(
+            "invalid_workspace_contract",
+            "native_store.adopted_from may only be set when authority_mode is 'adopted_native'.",
+            exit_code=2,
+        )
+    if doc["authority_mode"] == "adopted_native" and (not isinstance(adopted_val, str) or not os.path.isabs(adopted_val)):
+        _refuse(
+            "invalid_workspace_contract",
+            "adopted_native run manifest requires an absolute native_store.adopted_from path.",
+            exit_code=2,
+        )
     sv = doc["schema_versions"]
     _check_closed(sv, {"checkpoint", "event", "artifact_ref"}, {"native_receipt"}, "run_manifest.schema_versions")
     if sv["checkpoint"] != SCHEMA_CHECKPOINT or sv["event"] != SCHEMA_EVENT or sv["artifact_ref"] != SCHEMA_ARTIFACT_REF:
@@ -1522,8 +1636,7 @@ def _append_unique_events(events_path: Path, new_events: Sequence[dict[str, Any]
         existing_by_key: dict[str, str] = {}
         lines: list[str] = []
         if events_path.exists() or events_path.is_symlink():
-            _require_regular_non_symlink_path(events_path, allow_missing=False, expect_dir=False)
-            for raw_line in events_path.read_text(encoding="utf-8").splitlines():
+            for raw_line in _read_regular_text_no_symlink(events_path, max_bytes=16 * 1024 * 1024, code="corrupt_event_log").splitlines():
                 if not raw_line.strip():
                     continue
                 obj = _parse_strict_json(raw_line.encode("utf-8"), code="corrupt_event_log")
@@ -1546,6 +1659,8 @@ def _append_unique_events(events_path: Path, new_events: Sequence[dict[str, Any]
             lines.append(raw.decode("utf-8"))
             added += 1
         body = ("\n".join(lines) + "\n").encode("utf-8") if lines else b""
+        if len(body) > 16 * 1024 * 1024:
+            _refuse("corrupt_event_log", "Event log exceeds 16 MiB bound.", exit_code=3)
         _atomic_write_private(events_path, body)
         return added
     finally:
@@ -1974,7 +2089,17 @@ def _map_core_workflow_export(
     prev_ev_id: str | None = None
     for nev in native_events:
         ev_id = str(nev["event_id"])[:128]
-        ev_ack = "unknown" if nev["type"] in {"effect.unknown"} else ack
+        ev_type = nev["type"]
+        if ev_type == "effect.unknown":
+            ev_ack = "unknown"
+        elif ev_type in {"attempt.started", "attempt.dispatched", "effect.dispatched"}:
+            ev_ack = "dispatched_unacknowledged"
+        elif ev_type in {"run.created", "attempt.planned", "intent.committed"}:
+            ev_ack = "intent_committed"
+        elif ev_type in {"run.accepted", "candidate.accepted", "candidate.frozen", "check.passed", "check.failed", "run.completed", "run.failed", "run.cancelled"}:
+            ev_ack = "acknowledged"
+        else:
+            ev_ack = ack
         if ev_ack == "unknown":
             ev_next = "hold"
         elif ev_ack in {"dispatched_unacknowledged", "intent_committed", "receipt_staged"}:
@@ -2141,7 +2266,7 @@ def export_code_run_to_workspace(
 
     own_store = None
     if store is None:
-        state_dir = manifest["native_store"].get("adopted_from") or str(rdir / "checkpoints" / NATIVE_STATE_SUBDIR)
+        state_dir = _resolve_run_state_dir(rdir, manifest)
         own_store = Store(state_dir, _lookup_only=True)
         store = own_store
     try:
@@ -2353,7 +2478,7 @@ def _read_jsonl_events(events_dir: Path) -> list[dict[str, Any]]:
             continue
         _require_regular_non_symlink_path(entry, allow_missing=False, expect_dir=False)
         if entry.suffix == ".jsonl":
-            for raw_line in entry.read_text(encoding="utf-8").splitlines():
+            for raw_line in _read_regular_text_no_symlink(entry, max_bytes=16 * 1024 * 1024, code="corrupt_event_log").splitlines():
                 if not raw_line.strip():
                     continue
                 obj = _parse_strict_json(raw_line.encode("utf-8"), code="corrupt_event_log")
@@ -2631,7 +2756,7 @@ def backup_code_workspace_run(
 
     rdir = run_directory(sensei_root, PRODUCT, run_namespace)
     manifest = validate_run_manifest(_load_json_no_symlink(rdir / RUN_MANIFEST_FILENAME))
-    state_dir = manifest["native_store"].get("adopted_from") or str(rdir / "checkpoints" / NATIVE_STATE_SUBDIR)
+    state_dir = _resolve_run_state_dir(rdir, manifest)
     dest = Path(destination).absolute()
     if dest.exists() or dest.is_symlink():
         _refuse("backup_exists", "Backup destination must be a new directory.", exit_code=4)
@@ -2652,17 +2777,24 @@ def backup_code_workspace_run(
         _refuse("backup_not_quiescent", f"Backup contains live SQLite sidecars: {sidecars}.", exit_code=3)
 
     exports_dir = _ensure_private_dir(dest / "exports")
-    _atomic_write_private(exports_dir / RUN_MANIFEST_FILENAME, (rdir / RUN_MANIFEST_FILENAME).read_bytes())
+    _atomic_write_private(
+        exports_dir / RUN_MANIFEST_FILENAME,
+        _read_regular_bytes_no_symlink(rdir / RUN_MANIFEST_FILENAME, code="unsafe_workspace_path"),
+    )
     for sub in ("design", "stories", "tickets", "artifacts", "events"):
         src_sub = rdir / sub
-        if src_sub.exists() and not src_sub.is_symlink():
-            shutil.copytree(src_sub, exports_dir / sub, symlinks=False)
+        if src_sub.exists() or src_sub.is_symlink():
+            _copy_private_tree_no_symlinks(src_sub, exports_dir / sub)
     ckpt_src = rdir / "checkpoints"
     ckpt_dst = _ensure_private_dir(exports_dir / "checkpoints")
-    if ckpt_src.exists() and not ckpt_src.is_symlink():
+    if ckpt_src.exists() or ckpt_src.is_symlink():
+        _require_regular_non_symlink_path(ckpt_src, allow_missing=False, expect_dir=True)
         for entry in sorted(ckpt_src.iterdir(), key=lambda p: p.name):
             if entry.name.endswith(".checkpoint.json"):
-                _atomic_write_private(ckpt_dst / entry.name, entry.read_bytes())
+                _atomic_write_private(
+                    ckpt_dst / entry.name,
+                    _read_regular_bytes_no_symlink(entry, code="unsafe_workspace_path"),
+                )
 
     backup_meta = {
         "schema": "sensei.code.workspace-backup/1.0",
@@ -2697,6 +2829,10 @@ def import_readonly_code_replica(
         _refuse("backup_integrity", "Backup digest does not match expected_backup_digest.", exit_code=3)
     verify_backup(bdir / "native-store-backup", expected_digest=native_digest)
 
+    exports_dir = bdir / "exports"
+    _require_regular_non_symlink_path(exports_dir, allow_missing=False, expect_dir=True)
+    orig_manifest = validate_run_manifest(_load_json_no_symlink(exports_dir / RUN_MANIFEST_FILENAME))
+
     root_doc = init_workspace_root(target_sensei_root, workspace_id=backup_meta["workspace_id"])
     run_ns = backup_meta["run_namespace"]
     rdir = run_directory(target_sensei_root, PRODUCT, run_ns)
@@ -2709,15 +2845,11 @@ def import_readonly_code_replica(
     restored_state = rdir / "checkpoints" / NATIVE_STATE_SUBDIR
     restore_backup(bdir / "native-store-backup", restored_state, expected_digest=native_digest)
 
-    exports_dir = bdir / "exports"
     for sub in ("design", "stories", "tickets", "artifacts", "events"):
         src_sub = exports_dir / sub
-        if src_sub.exists() and not src_sub.is_symlink():
-            if (rdir / sub).exists():
-                shutil.rmtree(rdir / sub)
-            shutil.copytree(src_sub, rdir / sub, symlinks=False)
+        if src_sub.exists() or src_sub.is_symlink():
+            _copy_private_tree_no_symlinks(src_sub, rdir / sub)
 
-    orig_manifest = validate_run_manifest(_load_json_no_symlink(exports_dir / RUN_MANIFEST_FILENAME))
     now_ts = _now()
     replica_manifest = {
         **orig_manifest,
@@ -2833,7 +2965,7 @@ def attach_secondary_runner_writer(
     if manifest["subject_ref"] != expected_subject_ref:
         _refuse("subject_mismatch", "Secondary runner subject_ref does not match original run manifest.", exit_code=4)
 
-    state_dir = manifest["native_store"].get("adopted_from") or str(rdir / "checkpoints" / NATIVE_STATE_SUBDIR)
+    state_dir = _resolve_run_state_dir(rdir, manifest)
     # Open exclusively via existing_only (never auto-init) and verify store identity + durable fence.
     import contextlib as _contextlib
     import uuid as _uuid
@@ -2961,32 +3093,45 @@ def release_secondary_runner_fence(
     *,
     run_namespace: str,
     fence_token: str,
+    expected_fence_generation: int | None = None,
 ) -> dict[str, Any]:
     """Release an active secondary-runner writer fence when the holder presents the matching token."""
+    import contextlib as _contextlib
+    import uuid as _uuid
     from .store import Store
 
     rdir = run_directory(sensei_root, PRODUCT, run_namespace)
     manifest = validate_run_manifest(_load_json_no_symlink(rdir / RUN_MANIFEST_FILENAME))
-    state_dir = manifest["native_store"].get("adopted_from") or str(rdir / "checkpoints" / NATIVE_STATE_SUBDIR)
+    state_dir = _resolve_run_state_dir(rdir, manifest)
     fence_key = f"secondary-writer-fence:{manifest['native_run_id']}"
     with Store(state_dir, _existing_only=True) as native_store:
-        with native_store.transaction() as db:
-            row = db.execute("SELECT document FROM settings WHERE name=?", (fence_key,)).fetchone()
-            if row is None:
-                return {"released": False, "reason": "fence_not_found", "run_namespace": run_namespace}
-            existing_fence = _parse_strict_json(row[0].encode("utf-8"))
-            if not isinstance(existing_fence, dict) or existing_fence.get("fence_token") != fence_token:
-                _refuse("fence_token_mismatch", "Fence token does not match active secondary writer owner.", exit_code=4)
-            updated = {**existing_fence, "active": False, "released_at": _now()}
-            db.execute(
-                "INSERT INTO settings VALUES (?, ?) ON CONFLICT(name) DO UPDATE SET document=excluded.document",
-                (fence_key, _canonical_json(updated).decode("utf-8")),
-            )
-            return {
-                "released": True,
-                "fence_generation": updated.get("fence_generation"),
-                "run_namespace": run_namespace,
-            }
+        try:
+            _uuid.UUID(manifest["native_run_id"])
+            is_uuid = True
+        except (ValueError, TypeError):
+            is_uuid = False
+        with _contextlib.ExitStack() as _stack:
+            if is_uuid and os.name == "posix":
+                _stack.enter_context(native_store.guard(manifest["native_run_id"], "dispatch"))
+            with native_store.transaction() as db:
+                row = db.execute("SELECT document FROM settings WHERE name=?", (fence_key,)).fetchone()
+                if row is None:
+                    return {"released": False, "reason": "fence_not_found", "run_namespace": run_namespace}
+                existing_fence = _parse_strict_json(row[0].encode("utf-8"))
+                if not isinstance(existing_fence, dict) or existing_fence.get("fence_token") != fence_token:
+                    _refuse("fence_token_mismatch", "Fence token does not match active secondary writer owner.", exit_code=4)
+                if expected_fence_generation is not None and existing_fence.get("fence_generation") != expected_fence_generation:
+                    _refuse("fence_token_mismatch", "Fence generation does not match active secondary writer owner.", exit_code=4)
+                updated = {**existing_fence, "active": False, "released_at": _now()}
+                db.execute(
+                    "INSERT INTO settings VALUES (?, ?) ON CONFLICT(name) DO UPDATE SET document=excluded.document",
+                    (fence_key, _canonical_json(updated).decode("utf-8")),
+                )
+                return {
+                    "released": True,
+                    "fence_generation": updated.get("fence_generation"),
+                    "run_namespace": run_namespace,
+                }
 
 
 def inspect_code_workspace_run(sensei_root: str | Path, *, run_namespace: str) -> dict[str, Any]:

@@ -44,6 +44,7 @@ from .delivery_integrity import (
     compute_git_diff_tree_inventory,
     inspect_candidate_handoff,
     reconcile_delivery_integrity,
+    verify_delivery_integrity_receipt,
 )
 from .errors import CodeSenseiError
 from .persona_workflow import (
@@ -3232,21 +3233,35 @@ def run_staged_workflow(
                 _remove_worktree(repo_path, candidate_wt)
                 _add_worktree(repo_path, candidate_wt, candidate_commit)
                 final_wt = candidate_wt
-                if pre_cand.get("diff_sha256"):
-                    check_diff = git(
-                        candidate_wt,
-                        "diff",
-                        "--no-ext-diff",
-                        "--no-textconv",
-                        "--binary",
-                        resolved_base,
-                        candidate_commit,
-                        "--",
-                        binary=True,
-                        failure_code="git_source_mismatch",
-                    )
-                    if _sha256_bytes(check_diff) != pre_cand["diff_sha256"]:
-                        _refuse("staged_workflow_corrupt", "Checkpointed candidate diff_sha256 does not match repository diff.", exit_code=70)
+                exp_diff_sha = pre_cand.get("diff_sha256")
+                if type(exp_diff_sha) is not str or not _HEX64.fullmatch(exp_diff_sha):
+                    _refuse("staged_workflow_corrupt", "Checkpointed candidate entry is missing valid diff_sha256.", exit_code=70)
+                check_diff = git(
+                    candidate_wt,
+                    "diff",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--binary",
+                    resolved_base,
+                    candidate_commit,
+                    "--",
+                    binary=True,
+                    failure_code="git_source_mismatch",
+                )
+                if _sha256_bytes(check_diff) != exp_diff_sha:
+                    _refuse("staged_workflow_corrupt", "Checkpointed candidate diff_sha256 does not match repository diff.", exit_code=70)
+                touched_out = git(
+                    candidate_wt,
+                    "diff",
+                    "--name-only",
+                    resolved_base,
+                    candidate_commit,
+                    "--",
+                    failure_code="git_source_mismatch",
+                )
+                touched_paths = sorted(ln for ln in touched_out.splitlines() if ln.strip())
+                if touched_paths != sorted(changed_paths):
+                    _refuse("staged_workflow_corrupt", "Checkpointed candidate touched paths do not match producer changes.", exit_code=70)
             else:
                 _ckpt_record(
                     store,
@@ -3307,6 +3322,7 @@ def run_staged_workflow(
             actual_diff_text = diff_bytes.decode("utf-8", errors="replace")
 
             # Run independent developer checks inside the candidate worktree (or reconcile retained verified checks).
+            checks_spec_digest = digest({"checks": checks, "timeout_seconds": timeout_seconds}, exclude_digest=False)
             pre_checks = (rec_ctx.get("stages") or {}).get(f"checks:{attempt}")
             if (
                 isinstance(pre_checks, dict)
@@ -3314,6 +3330,8 @@ def run_staged_workflow(
                 and pre_checks.get("candidate_tree") == candidate_tree
                 and pre_checks.get("checks_blob_sha")
             ):
+                if pre_checks.get("checks_spec_digest") != checks_spec_digest:
+                    _refuse("staged_checks_corrupt", "Saved candidate checks do not match current check specification.", exit_code=70)
                 saved_checks_doc = loads(store.get_blob(pre_checks["checks_blob_sha"]))
                 candidate_checks, candidate_check_meta = _validate_saved_checks_doc(saved_checks_doc)
             else:
@@ -3347,6 +3365,7 @@ def run_staged_workflow(
                         "candidate_commit": candidate_commit,
                         "candidate_tree": candidate_tree,
                         "checks_blob_sha": checks_blob_sha,
+                        "checks_spec_digest": checks_spec_digest,
                     },
                     hook=_checkpoint_hook,
                     hook_event="after_checks",
@@ -3851,6 +3870,10 @@ def run_staged_workflow(
         else:
             pre_build = (rec_ctx.get("stages") or {}).get("build-receipt")
             ext_build_digest = digest(build_receipt, exclude_digest=False) if build_receipt is not None else None
+            build_spec_digest = digest(
+                {"build_spec": build_spec, "permitted_runner_outputs": contract.get("permitted_runner_outputs")},
+                exclude_digest=False,
+            )
             saved_build: dict[str, Any] | None = None
             if isinstance(pre_build, dict) and pre_build.get("build_receipt_blob_sha"):
                 cand_saved = _validate_saved_build_doc(loads(store.get_blob(pre_build["build_receipt_blob_sha"])))
@@ -3859,10 +3882,11 @@ def run_staged_workflow(
                     or cand_saved.get("candidate_tree") != git_inv["candidate_tree"]
                     or cand_saved.get("diff_sha256") != git_inv["diff_sha256"]
                     or cand_saved.get("external_build_receipt_digest") != ext_build_digest
+                    or cand_saved.get("build_spec_digest") != build_spec_digest
                 ):
                     _refuse(
                         "staged_build_corrupt",
-                        "Saved build receipt blob does not match current candidate or build receipt input.",
+                        "Saved build receipt blob does not match current candidate, build spec, or build receipt input.",
                         exit_code=70,
                     )
                 s_rec = cand_saved["resolved_build_receipt"]
@@ -3927,6 +3951,7 @@ def run_staged_workflow(
                             "candidate_tree": git_inv["candidate_tree"],
                             "diff_sha256": git_inv["diff_sha256"],
                             "external_build_receipt_digest": ext_build_digest,
+                            "build_spec_digest": build_spec_digest,
                             "resolved_build_receipt": resolved_build_receipt,
                             "build_status": build_status,
                             "build_reason": build_reason,
@@ -4012,14 +4037,20 @@ def run_staged_workflow(
                     "Saved integrity receipt or handoff lineage does not match current candidate, plan, or build receipt.",
                     exit_code=70,
                 )
+            try:
+                verify_delivery_integrity_receipt(integrity_receipt, expected_contract=contract)
+            except CodeSenseiError as exc:
+                _refuse("staged_handoff_corrupt", f"Saved integrity receipt failed verification: {exc.message}", exit_code=70)
             if build_status == "supplied":
                 reconciled_bl = integrity_receipt["candidate_lineage"]["build_lineage"]
                 build_status = "verified" if (reconciled_bl is not None and reconciled_bl["matched"]) else "mismatched"
             handoff = inspect_candidate_handoff(store, handoff_digest=pre_handoff["handoff_digest"]) if pre_handoff.get("handoff_digest") else None
-            if handoff is not None and handoff.get("integrity_receipt_digest") not in (None, integrity_receipt.get("digest")):
+            if pre_handoff.get("handoff_digest") and (
+                handoff is None or handoff.get("integrity_receipt_digest") != integrity_receipt.get("digest")
+            ):
                 _refuse(
                     "staged_handoff_corrupt",
-                    "Saved candidate handoff does not match stored integrity receipt digest.",
+                    "Saved candidate handoff is missing or does not match stored integrity receipt digest.",
                     exit_code=70,
                 )
         else:
@@ -4320,57 +4351,85 @@ def reconcile_staged_workflow(
             replayed["new_handoffs"] = 0
             return replayed
 
-    reconcile_lock_key = f"staged-workflow-reconcile-lock:{run_id}"
-    with store.transaction() as db:
-        cur = db.execute(
-            "INSERT OR IGNORE INTO settings VALUES (?, ?)",
-            (reconcile_lock_key, canonical_bytes({"run_id": run_id, "operation_key": operation_key, "at": _ckpt_now()}).decode("utf-8")),
-        )
-        if cur.rowcount != 1:
-            return {
-                "state": "held",
-                "status": "held",
-                "run_id": run_id,
-                "operation_key": operation_key,
-                "acknowledgment_state": "unknown",
-                "next_safe_action": "hold",
-                "reason": "concurrent_reconcile_active",
-                "new_model_calls": 0,
-                "new_checks": 0,
-                "new_builds": 0,
-                "new_handoffs": 0,
-                "reconciled": False,
-            }
-
     import contextlib as _contextlib
+    reconcile_lock_key = f"staged-workflow-reconcile-lock:{run_id}"
+    reconcile_lock_doc: str | None = None
     with _contextlib.ExitStack() as _stack:
-        try:
-            if os.name == "posix":
+        if os.name == "posix":
+            try:
+                uuid.UUID(run_id)
+                _is_uuid_run = True
+            except (ValueError, AttributeError, TypeError):
+                _is_uuid_run = False
+            if _is_uuid_run:
                 try:
-                    uuid.UUID(run_id)
-                    _is_uuid_run = True
-                except (ValueError, AttributeError, TypeError):
-                    _is_uuid_run = False
-                if _is_uuid_run:
-                    try:
-                        _stack.enter_context(store.guard(run_id, "dispatch"))
-                    except CodeSenseiError as exc:
-                        if exc.code == "operation_in_progress":
-                            return {
-                                "state": "held",
-                                "status": "held",
-                                "run_id": run_id,
-                                "operation_key": operation_key,
-                                "acknowledgment_state": "unknown",
-                                "next_safe_action": "hold",
-                                "reason": "concurrent_writer_active",
-                                "new_model_calls": 0,
-                                "new_checks": 0,
-                                "new_builds": 0,
-                                "new_handoffs": 0,
-                                "reconciled": False,
-                            }
-                        raise
+                    _stack.enter_context(store.guard(run_id, "dispatch"))
+                except CodeSenseiError as exc:
+                    if exc.code == "operation_in_progress":
+                        return {
+                            "state": "held",
+                            "status": "held",
+                            "run_id": run_id,
+                            "operation_key": operation_key,
+                            "acknowledgment_state": "unknown",
+                            "next_safe_action": "hold",
+                            "reason": "concurrent_writer_active",
+                            "new_model_calls": 0,
+                            "new_checks": 0,
+                            "new_builds": 0,
+                            "new_handoffs": 0,
+                            "reconciled": False,
+                        }
+                    raise
+
+        lock_payload = canonical_bytes({
+            "run_id": run_id,
+            "operation_key": operation_key,
+            "lock_token": str(uuid.uuid4()),
+            "pid": os.getpid(),
+            "at": _ckpt_now(),
+        }).decode("utf-8")
+        with store.transaction() as db:
+            cur = db.execute("INSERT OR IGNORE INTO settings VALUES (?, ?)", (reconcile_lock_key, lock_payload))
+            if cur.rowcount != 1:
+                return {
+                    "state": "held",
+                    "status": "held",
+                    "run_id": run_id,
+                    "operation_key": operation_key,
+                    "acknowledgment_state": "unknown",
+                    "next_safe_action": "hold",
+                    "reason": "concurrent_reconcile_active",
+                    "new_model_calls": 0,
+                    "new_checks": 0,
+                    "new_builds": 0,
+                    "new_handoffs": 0,
+                    "reconciled": False,
+                }
+        reconcile_lock_doc = lock_payload
+
+        try:
+            # Re-check terminal frozen run under lock to avoid racing a concurrent completion.
+            if store.setting(_live_run_key(run_id)) is not None:
+                replayed = _check_replay(
+                    store,
+                    run_id=run_id,
+                    operation_key=operation_key,
+                    repo_label=repo_label,
+                    base_commit=base_commit,
+                    config_digest=config_digest,
+                    task_digest=task_digest,
+                    max_repairs=max_repairs,
+                    overlay_sha256=overlay_sha256,
+                    effective_workflow_digest=effective_workflow_digest,
+                    authority_digest=authority_digest,
+                )
+                if replayed is not None:
+                    replayed["reconciled"] = True
+                    replayed["new_checks"] = 0
+                    replayed["new_builds"] = 0
+                    replayed["new_handoffs"] = 0
+                    return replayed
 
             journal = store.setting(_ckpt_key(run_id))
             if not isinstance(journal, dict):
@@ -4494,7 +4553,16 @@ def reconcile_staged_workflow(
                 elif probe_status == "completed" and isinstance((probe_res or {}).get("output"), dict):
                     stage_name = _probe_stage_name(stage_key)
                     raw_calls = probe_res.get("calls") if isinstance(probe_res, dict) else None
-                    if stage_name is None or entry.get("dispatched") is not True or type(raw_calls) is not int or isinstance(raw_calls, bool) or raw_calls < 1:
+                    exp_op_id = entry.get("native_operation_id")
+                    got_op_id = probe_res.get("native_operation_id") if isinstance(probe_res, dict) else None
+                    if (
+                        stage_name is None
+                        or entry.get("dispatched") is not True
+                        or type(raw_calls) is not int
+                        or isinstance(raw_calls, bool)
+                        or raw_calls < 1
+                        or (exp_op_id is not None and got_op_id != exp_op_id)
+                    ):
                         probe_err = "probe_output_invalid"
                     else:
                         probe_err = None
@@ -4646,5 +4714,6 @@ def reconcile_staged_workflow(
             res["new_candidate_commits"] = int(after_counters.get("candidate_commits", 0)) - int(before_counters.get("candidate_commits", 0))
             return res
         finally:
-            with store.transaction() as db:
-                db.execute("DELETE FROM settings WHERE name=?", (reconcile_lock_key,))
+            if reconcile_lock_doc is not None:
+                with store.transaction() as db:
+                    db.execute("DELETE FROM settings WHERE name=? AND document=?", (reconcile_lock_key, reconcile_lock_doc))
