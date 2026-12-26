@@ -28,6 +28,7 @@ import re
 import shutil
 import stat
 import tempfile
+import time
 import uuid
 from decimal import Decimal, InvalidOperation
 from pathlib import Path, PurePosixPath
@@ -3218,6 +3219,7 @@ def run_staged_workflow(
             pre_cand = (rec_ctx.get("stages") or {}).get(f"candidate-freeze:{attempt}")
             if (
                 isinstance(pre_cand, dict)
+                and pre_cand.get("acknowledgment_state") == "acknowledged"
                 and pre_cand.get("candidate_commit")
                 and git(repo_path, "cat-file", "-t", pre_cand["candidate_commit"], failure_code="git_source_mismatch") == "commit"
             ):
@@ -3326,6 +3328,7 @@ def run_staged_workflow(
             pre_checks = (rec_ctx.get("stages") or {}).get(f"checks:{attempt}")
             if (
                 isinstance(pre_checks, dict)
+                and pre_checks.get("acknowledgment_state") == "acknowledged"
                 and pre_checks.get("candidate_commit") == candidate_commit
                 and pre_checks.get("candidate_tree") == candidate_tree
                 and pre_checks.get("checks_blob_sha")
@@ -3875,7 +3878,11 @@ def run_staged_workflow(
                 exclude_digest=False,
             )
             saved_build: dict[str, Any] | None = None
-            if isinstance(pre_build, dict) and pre_build.get("build_receipt_blob_sha"):
+            if (
+                isinstance(pre_build, dict)
+                and pre_build.get("acknowledgment_state") == "acknowledged"
+                and pre_build.get("build_receipt_blob_sha")
+            ):
                 cand_saved = _validate_saved_build_doc(loads(store.get_blob(pre_build["build_receipt_blob_sha"])))
                 if (
                     cand_saved.get("candidate_commit") != candidate_commit
@@ -4288,6 +4295,7 @@ def reconcile_staged_workflow(
     authority_digest: str | None = None,
     sensei_dir: str | Path | None = None,
     workspace_run_namespace: str | None = None,
+    reconcile_lock_ttl_seconds: int = 3600,
     _checkpoint_hook: Callable[[str, dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Reconcile an interrupted staged workflow from its original durable checkpoints.
@@ -4382,16 +4390,35 @@ def reconcile_staged_workflow(
                         }
                     raise
 
+        now_epoch = int(time.time())
+        ttl = max(int(reconcile_lock_ttl_seconds), int(timeout_seconds) * 4, 1)
         lock_payload = canonical_bytes({
             "run_id": run_id,
             "operation_key": operation_key,
             "lock_token": str(uuid.uuid4()),
             "pid": os.getpid(),
             "at": _ckpt_now(),
+            "expires_at_epoch": now_epoch + ttl,
         }).decode("utf-8")
         with store.transaction() as db:
-            cur = db.execute("INSERT OR IGNORE INTO settings VALUES (?, ?)", (reconcile_lock_key, lock_payload))
-            if cur.rowcount != 1:
+            row = db.execute("SELECT document FROM settings WHERE name=?", (reconcile_lock_key,)).fetchone()
+            acquired = False
+            if row is None:
+                cur = db.execute("INSERT OR IGNORE INTO settings VALUES (?, ?)", (reconcile_lock_key, lock_payload))
+                acquired = cur.rowcount == 1
+            else:
+                try:
+                    existing_lock = loads(row[0])
+                except CodeSenseiError:
+                    existing_lock = None
+                exp = existing_lock.get("expires_at_epoch") if isinstance(existing_lock, dict) else None
+                if type(exp) in (int, float) and exp <= now_epoch:
+                    cur = db.execute(
+                        "UPDATE settings SET document=? WHERE name=? AND document=?",
+                        (lock_payload, reconcile_lock_key, row[0]),
+                    )
+                    acquired = cur.rowcount == 1
+            if not acquired:
                 return {
                     "state": "held",
                     "status": "held",

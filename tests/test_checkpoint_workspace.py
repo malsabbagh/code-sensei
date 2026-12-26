@@ -1604,6 +1604,32 @@ class CheckpointWorkspaceTests(unittest.TestCase):
             )
         self.assertEqual(ctx_gen.exception.code, "fence_token_mismatch")
 
+        # 11. Expired reconcile lock is atomically reclaimed without permanent wedge.
+        repo_e, base_e = _init_repo(self.root)
+        run_e = str(uuid.uuid4())
+        ws_e = wsc.init_code_run_workspace(self.ws_root, repository_id="github:demo/r4-lock", native_run_id=run_e, subject_ref=self.subject_ref)
+        calls_e: list[dict] = []
+        with Store(ws_e["state_dir"]) as st_e:
+            def crash_e(ev: str, _entry: dict) -> None:
+                if ev == "before_launch:ImplementationPlanner":
+                    raise _InjectedCrash("before_plan")
+            with self.assertRaises(_InjectedCrash):
+                run_staged_workflow(
+                    st_e, repository=repo_e, base_commit=base_e, config=_config(), task=_task(),
+                    run_id=run_e, operation_key="op-r4-lock", max_repairs=0, stage_executor=_make_executor(calls_e),
+                    _checkpoint_hook=crash_e,
+                )
+            st_e.set_setting(
+                f"staged-workflow-reconcile-lock:{run_e}",
+                {"run_id": run_e, "operation_key": "op-r4-lock", "lock_token": "stale", "expires_at_epoch": 1},
+            )
+            res_e = reconcile_staged_workflow(
+                st_e, run_id=run_e, repository=repo_e, base_commit=base_e, config=_config(), task=_task(),
+                operation_key="op-r4-lock", max_repairs=0, stage_executor=_make_executor(calls_e),
+            )
+            self.assertTrue(res_e["verified_pass"])
+            self.assertIsNone(st_e.setting(f"staged-workflow-reconcile-lock:{run_e}"))
+
 
 if __name__ == "__main__":
     unittest.main()
