@@ -1838,6 +1838,7 @@ class HeldOperationReconciliationTests(unittest.TestCase):
         return {"schema": RECONCILE_ENVELOPE_SCHEMA, "body": body, "mac": mac}
 
     def _evidence_body_for(self, fixture: dict, **overrides) -> dict:
+        outcome = overrides.get("outcome", "cancelled")
         ev = {
             "schema": "sensei.reconcile.evidence/1.0",
             "run_id": fixture["run_id"],
@@ -1849,6 +1850,19 @@ class HeldOperationReconciliationTests(unittest.TestCase):
             "termination_confirmed": True,
             "outcome": "cancelled",
         }
+        if (
+            "effect_receipt" not in overrides
+            and "effect_receipts" not in overrides
+            and fixture.get("effect_id")
+            and fixture.get("effect_op_key")
+            and outcome in {"failed", "cancelled", "not_sent", "observed"}
+        ):
+            ev["effect_receipt"] = {
+                "effect_id": fixture["effect_id"],
+                "operation_key": fixture["effect_op_key"],
+                "outcome": outcome,
+                "termination_confirmed": True,
+            }
         ev.update(overrides)
         return ev
 
@@ -1954,7 +1968,7 @@ class HeldOperationReconciliationTests(unittest.TestCase):
         fx = self._create_held_core_run(extra_effect="verifier.capture", wrap_workspace=True)
         with RunService(fx["state_dir"]) as svc:
             # Missing effect_receipt must refuse and keep hold.
-            ev_missing = self._evidence_for(fx, operation_key=fx["effect_op_key"], outcome="failed")
+            ev_missing = self._evidence_for(fx, operation_key=fx["effect_op_key"], outcome="failed", effect_receipt=None)
             with self.assertRaises(CodeSenseiError) as ctx_inc:
                 svc.reconcile(fx["run_id"], operation_key="rec-eff-miss", expected_revision=fx["run"]["revision"], evidence=ev_missing)
             self.assertEqual(ctx_inc.exception.code, "reconcile_evidence_incomplete")
@@ -2849,6 +2863,57 @@ class HeldOperationReconciliationTests(unittest.TestCase):
             self.assertEqual(prep_by_id[eid]["next_safe_action"], "inspect")
         self.assertEqual(prep_by_id["ep3"]["acknowledgment_state"], "intent_committed")
         self.assertEqual(prep_by_id["ep3"]["next_safe_action"], "reconcile")
+
+        # 10. RS-C8CEB8 / RS-5055C8: blocked run with only known/non-uncertain blocker,
+        #     no pending effects, and non-quarantined lease refuses reconcile_not_held.
+        fx_notheld = self._create_held_core_run(extra_effect="verifier.capture", quarantine_lease=False)
+        with Store(fx_notheld["state_dir"]) as st_nh:
+            run_nh = st_nh.run(fx_notheld["run_id"])
+            run_nh["pending_effect_ids"] = []
+            run_nh["blockers"] = [{"code": "operator_review_needed", "effect_outcome": "known", "message": "Not uncertain"}]
+            st_nh.db.execute("UPDATE runs SET document=? WHERE run_id=?", (json.dumps(run_nh, sort_keys=True), fx_notheld["run_id"]))
+        with RunService(fx_notheld["state_dir"]) as svc_nh:
+            with self.assertRaises(CodeSenseiError) as ctx_nh:
+                svc_nh.reconcile(
+                    fx_notheld["run_id"],
+                    operation_key="rec-not-held",
+                    expected_revision=fx_notheld["run"]["revision"],
+                    evidence=self._evidence_for(fx_notheld, effect_receipt=None),
+                )
+        self.assertEqual(ctx_nh.exception.code, "reconcile_not_held")
+
+        # 11. RS-1BFF8F: active attempt with recorded_proc=None rejects caller-supplied process_receipt.
+        fx_noproc = self._create_held_core_run(with_dead_process=False, with_live_process=False)
+        with RunService(fx_noproc["state_dir"]) as svc_np:
+            with self.assertRaises(CodeSenseiError) as ctx_np:
+                svc_np.reconcile(
+                    fx_noproc["run_id"],
+                    operation_key="rec-forged-proc",
+                    expected_revision=fx_noproc["run"]["revision"],
+                    evidence=self._evidence_for(
+                        fx_noproc,
+                        process_receipt={
+                            "invocation_id": str(uuid.uuid4()),
+                            "pid": 999999,
+                            "pgid": 999999,
+                            "supervisor_pid": os.getpid(),
+                            "started_unix_ms": 1700000000000,
+                            "executable_sha256": "0" * 64,
+                        },
+                    ),
+                )
+        self.assertEqual(ctx_np.exception.code, "reconcile_identity_mismatch")
+
+        # 12. RS-CA59EF: pending executor.start with no effect_receipt refuses reconcile_evidence_incomplete.
+        with RunService(fx_noproc["state_dir"]) as svc_es:
+            with self.assertRaises(CodeSenseiError) as ctx_es:
+                svc_es.reconcile(
+                    fx_noproc["run_id"],
+                    operation_key="rec-missing-exec-receipt",
+                    expected_revision=fx_noproc["run"]["revision"],
+                    evidence=self._evidence_for(fx_noproc, outcome="not_sent", effect_receipt=None),
+                )
+        self.assertEqual(ctx_es.exception.code, "reconcile_evidence_incomplete")
 
 
 if __name__ == "__main__":

@@ -813,7 +813,16 @@ class Workflow:
         quarantined = lrow is not None and lrow["state"] == "quarantined"
         if run["state"] in TERMINAL:
             raise CodeSenseiError("terminal_run", "Run is already terminal; reconciliation is idempotent only with its original operation_key.", exit_code=3)
-        if run["state"] not in {"blocked", "cancel_pending"} and not run["pending_effect_ids"] and not quarantined:
+        has_uncertain_blocker = any(
+            b.get("effect_outcome") == "uncertain" or b.get("code") in {"start_unreconciled", "effect_unreconciled"}
+            for b in (run.get("blockers") or ())
+        )
+        if not (
+            run["state"] == "cancel_pending"
+            or (run["state"] == "blocked" and has_uncertain_blocker)
+            or run["pending_effect_ids"]
+            or quarantined
+        ):
             raise CodeSenseiError("reconcile_not_held", "Run is not in a held or reconcilable state.", exit_code=3)
         active_attempt_id = run.get("active_attempt_id")
         if active_attempt_id is not None:
@@ -828,6 +837,15 @@ class Workflow:
         if evidence["operation_key"] not in allowed_keys:
             raise CodeSenseiError("reconcile_identity_mismatch", "Evidence operation_key does not match the original held operation.", exit_code=4)
         outcome = evidence["outcome"]
+        # Parse supplied effect receipts up front so RS-1BFF8F and RS-CA59EF share one authoritative map.
+        supplied: dict[str, dict] = {}
+        if evidence.get("effect_receipt") is not None:
+            er = evidence["effect_receipt"]
+            supplied[er["effect_id"]] = er
+        for er in evidence.get("effect_receipts") or ():
+            if er["effect_id"] in supplied and supplied[er["effect_id"]] != er:
+                raise CodeSenseiError("reconcile_evidence_invalid", "Conflicting duplicate effect_receipt entries supplied.", exit_code=2)
+            supplied[er["effect_id"]] = er
         if active_attempt_id is not None:
             item = self.store.detail("attempts", active_attempt_id)
             if outcome in {"completed", "observed"} and not item.get("result_artifact"):
@@ -855,13 +873,26 @@ class Workflow:
                                 f"Evidence process_receipt.{field} does not match the recorded process receipt.",
                                 exit_code=4,
                             )
-            elif evidence.get("process_receipt") is not None and receipt_is_alive(evidence["process_receipt"]):
-                raise CodeSenseiError(
-                    "process_identity_unreconciled",
-                    "Evidence process_receipt indicates a live or ambiguous process; refusing reconciliation.",
-                    exit_code=5,
-                    effect_outcome="uncertain",
+            else:
+                # RS-1BFF8F: Store recorded no process_receipt — reject caller-supplied process_receipt
+                # and require either outcome == "not_sent" or a confirmed pending effect_receipt.
+                if evidence.get("process_receipt") is not None:
+                    raise CodeSenseiError(
+                        "reconcile_identity_mismatch",
+                        "Evidence supplied a process_receipt for an attempt with no recorded process receipt.",
+                        exit_code=4,
+                    )
+                has_confirmed_pending = any(
+                    eid in supplied and supplied[eid].get("termination_confirmed") is True
+                    for eid in run["pending_effect_ids"]
                 )
+                if outcome != "not_sent" and not has_confirmed_pending:
+                    raise CodeSenseiError(
+                        "cancellation_unconfirmed",
+                        "No recorded process receipt exists; cessation requires outcome='not_sent' or a confirmed pending effect_receipt.",
+                        exit_code=5,
+                        effect_outcome="uncertain",
+                    )
         elif evidence.get("process_receipt") is not None and receipt_is_alive(evidence["process_receipt"]):
             raise CodeSenseiError(
                 "process_identity_unreconciled",
@@ -869,29 +900,10 @@ class Workflow:
                 exit_code=5,
                 effect_outcome="uncertain",
             )
-        # Validate coverage of all pending effects without re-executing any of them.
-        supplied: dict[str, dict] = {}
-        if evidence.get("effect_receipt") is not None:
-            er = evidence["effect_receipt"]
-            supplied[er["effect_id"]] = er
-        for er in evidence.get("effect_receipts") or ():
-            if er["effect_id"] in supplied and supplied[er["effect_id"]] != er:
-                raise CodeSenseiError("reconcile_evidence_invalid", "Conflicting duplicate effect_receipt entries supplied.", exit_code=2)
-            supplied[er["effect_id"]] = er
+        # Validate coverage of ALL pending effects (including executor.start) — RS-CA59EF.
         effect_outcomes: dict[str, str] = {}
         for eid in run["pending_effect_ids"]:
             eff = self.store.detail("effects", eid)
-            if eff["kind"] == "executor.start" and active_attempt_id is not None and eff["operation_key"] == active_attempt_id:
-                if eid in supplied:
-                    er = supplied[eid]
-                    if er["operation_key"] != eff["operation_key"]:
-                        raise CodeSenseiError("reconcile_identity_mismatch", "effect_receipt operation_key does not match the pending executor.start effect.", exit_code=4)
-                    if er.get("termination_confirmed") is not True:
-                        raise CodeSenseiError("cancellation_unconfirmed", "effect_receipt requires termination_confirmed=true.", exit_code=5, effect_outcome="uncertain")
-                    effect_outcomes[eid] = er["outcome"]
-                else:
-                    effect_outcomes[eid] = "observed" if outcome == "completed" else outcome
-                continue
             er = supplied.get(eid)
             if er is None:
                 raise CodeSenseiError(
