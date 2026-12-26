@@ -750,6 +750,8 @@ def main(argv=None):
                 elif args.action == "replay":
                     if not args.run_id:
                         raise CodeSenseiError("invalid_cli", "staged-workflow replay requires --run-id.", exit_code=2)
+                    if args.build_receipt:
+                        raise CodeSenseiError("invalid_cli", "--build-receipt is not supported for staged-workflow replay.", exit_code=2)
                     result = service.replay_staged_workflow(run_id=args.run_id)
                 else:
                     raise CodeSenseiError("invalid_cli", f"Unsupported staged-workflow action: {args.action!r}.", exit_code=2)

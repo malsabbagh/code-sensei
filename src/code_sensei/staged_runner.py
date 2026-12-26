@@ -769,7 +769,13 @@ def _normalize_task(
 
     run_base_checks = bool(task.get("run_base_checks", "tdd" in admitted_methods))
     build_spec = _normalize_build_spec(task.get("build"))
-    build_digest_spec = {k: v for k, v in build_spec.items() if k != "receipt"}
+    raw_build = task.get("build")
+    explicit_platform = type(raw_build) is dict and raw_build.get("platform") is not None
+    build_digest_spec = {
+        k: v
+        for k, v in build_spec.items()
+        if k != "receipt" and (k != "platform" or explicit_platform)
+    }
     if "receipt" in build_spec and build_spec["receipt"] is not None:
         build_digest_spec["receipt_digest"] = digest(build_spec["receipt"], exclude_digest=False)
     task_digest_payload = {
@@ -1542,6 +1548,8 @@ def _execute_and_record_candidate_build(
         return None, "failed", "build_executable_not_found", expected_sha
 
     output_rel = build_spec["output_path"]
+    if not (permitted_runner_outputs and _path_in_scope(output_rel, permitted_runner_outputs)):
+        return None, "failed", "build_output_not_permitted", expected_sha
     try:
         _check_worktree_path_safe(worktree, output_rel)
     except CodeSenseiError as exc:
@@ -1618,7 +1626,10 @@ def _execute_and_record_candidate_build(
                 continue
             status_code = entry[:2].decode("ascii", errors="replace")
             rel_entry = entry[3:].decode("utf-8", errors="replace")
-            if status_code != "??" or rel_entry != output_rel:
+            allowed_untracked = rel_entry == output_rel or (
+                permitted_runner_outputs and _path_in_scope(rel_entry, permitted_runner_outputs)
+            )
+            if status_code != "??" or not allowed_untracked:
                 return None, "failed", "build_mutated_candidate_source", expected_sha
 
         try:
@@ -3350,7 +3361,7 @@ def run_staged_workflow(
                 integrity_receipt=integrity_receipt,
                 task_revision=f"rev-{prepared_task['story_revision']}",
                 plan_revision=f"plan-{plan_digest[:12]}",
-                build_receipt=resolved_build_receipt,
+                build_receipt=reconcile_build_receipt,
             )
 
         result: dict[str, Any] = {

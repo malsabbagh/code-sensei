@@ -953,6 +953,70 @@ class Round2BuildReceiptLineageTests(unittest.TestCase):
             self.assertEqual(meta["chk-execerr"]["classification"], "nonrepairable_infra_failure")
             self.assertEqual(meta["chk-execerr"]["reason"], "execution_error")
 
+            # RS-6CC5DC: required build with output_path outside permitted_runner_outputs fails cleanly.
+            unperm_root = root / "unperm-build"
+            unperm_root.mkdir()
+            res_unperm, _su, _wtu, _bu = self._run_with_build(
+                unperm_root,
+                op_key="r2-unperm-build",
+                permitted_runner_outputs=[],
+                build={
+                    "mode": "required",
+                    "command": [sys.executable, "build_pkg.py"],
+                    "output_path": "dist/pkg.tar.gz",
+                    "evidence_mode": "actual",
+                },
+            )
+            self.assertFalse(res_unperm["verified_pass"])
+            self.assertIsNone(res_unperm["handoff"])
+            self.assertEqual(res_unperm["build_status"], "failed")
+            self.assertEqual(res_unperm["build_reason"], "build_output_not_permitted")
+
+            # RS-DC24BC: sidecar under permitted_runner_outputs is allowed without leaking into candidate worktree.
+            sidecar_root = root / "sidecar-build"
+            sidecar_root.mkdir()
+            res_sc, _ss, wt_sc, _bs = self._run_with_build(
+                sidecar_root,
+                op_key="r2-sidecar-build",
+                permitted_runner_outputs=["dist/"],
+                build={
+                    "mode": "required",
+                    "command": [
+                        sys.executable,
+                        "-c",
+                        "from pathlib import Path; Path('dist').mkdir(exist_ok=True); "
+                        "Path('dist/pkg.tar.gz').write_bytes(b'ok'); Path('dist/sidecar.txt').write_text('meta')",
+                    ],
+                    "output_path": "dist/pkg.tar.gz",
+                    "evidence_mode": "actual",
+                },
+            )
+            self.assertTrue(res_sc["verified_pass"])
+            self.assertTrue((wt_sc / "dist" / "pkg.tar.gz").is_file())
+            self.assertFalse((wt_sc / "dist" / "sidecar.txt").exists())
+
+            # RS-3D6494: implicit host platform is excluded from task_digest_payload.
+            from code_sensei.staged_runner import _normalize_task
+            t_in = _base_task(build={
+                "mode": "required",
+                "command": [sys.executable, "build_pkg.py"],
+                "output_path": "dist/pkg.tar.gz",
+            })
+            _ti, _ct, _ck, payload_a, _wo, _rb, _bs = _normalize_task(
+                t_in, repository=str(repo), run_id=str(uuid.uuid4()), base_commit=base
+            )
+            self.assertNotIn("platform", payload_a["build"])
+            t_in_exp = _base_task(build={
+                "mode": "required",
+                "command": [sys.executable, "build_pkg.py"],
+                "output_path": "dist/pkg.tar.gz",
+                "platform": "linux-x86_64",
+            })
+            _ti2, _ct2, _ck2, payload_b, _wo2, _rb2, _bs2 = _normalize_task(
+                t_in_exp, repository=str(repo), run_id=str(uuid.uuid4()), base_commit=base
+            )
+            self.assertEqual(payload_b["build"]["platform"], "linux-x86_64")
+
 
 if __name__ == "__main__":
     unittest.main()
