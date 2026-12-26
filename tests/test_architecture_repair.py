@@ -103,6 +103,8 @@ elif stage == "Coder":
     content = "import json\nfrom core.adapter import ready\n\ndef main():\n    print(json.dumps({'ready': ready}))\n"
     if (root / "delete").exists():
         content = None
+    if (root / "bad-check").exists():
+        content = "ready = False\n"
     value = dict(summary="Use adapter", changes=[dict(path=path, content=content)], claimed_steps=["replace"],
                  claimed_outcomes=["ac-1"], claimed_effects=["modify"], claimed_checks=[], unresolved_work=[])
 else:
@@ -216,6 +218,7 @@ class Architecture(unittest.TestCase):
         req, rep = self.fixture("boundary")
         for mutation in (lambda x: x["findings"].append(x["findings"][0]),
                          lambda x: x["coverage"].pop(),
+                         lambda x: x["findings"][0].update(disposition="observation"),
                          lambda x: x["coverage"][1]["evidence"].pop(),
                          lambda x: x["findings"][0]["evidence"].pop(),
                          lambda x: x["coverage"][1].update(status="unknown"),
@@ -312,6 +315,10 @@ class Architecture(unittest.TestCase):
         with Store(self.state, _existing_only=True) as store, store.guard(result["run_id"], "verify"):
             busy = self.cli("observe", "--key", "pilot", *baseline, ok=False)
             self.assertEqual(busy["code"], "operation_in_progress")
+        unbound = self.cli("observe", "--key", "pilot", *baseline, "--candidate-index",
+                           self.root / "unbound.json", "--candidate-sha256", "1"*64, ok=False)
+        self.assertEqual(unbound["state"], "incomplete")
+        self.assertEqual(unbound["qa"]["after"]["reason"], "missing_review_report")
         held = self.cli("observe", "--key", "pilot", *baseline, ok=False)
         self.assertEqual(self.cli("observe", "--key", "pilot", *baseline, ok=False), held)
         self.assertEqual(held["state"], "incomplete")
@@ -328,6 +335,18 @@ class Architecture(unittest.TestCase):
         self.cli("run", *args, ok=False)
         self.assertEqual(self.calls.read_text().splitlines(), ["ImplementationPlanner"])
         self.assertEqual(self.cli("read", "--key", "pilot", ok=False)["state"], "held_unknown")
+
+    def test_failed_check_consumes_attempt_without_freeze(self):
+        args = self.prepare()
+        (self.calls.parent / "bad-check").touch()
+        result = self.cli("run", *args, ok=False)
+        self.assertEqual(result["state"], "held")
+        self.assertNotIn("portable", result)
+        self.assertIsNone(result["publication"])
+        with Store(self.state, _existing_only=True) as store:
+            self.assertIsNone(store.setting(result["pending"]))
+        self.assertEqual(self.cli("run", *args, ok=False)["new_model_calls"], 0)
+        self.assertEqual(self.calls.read_text().splitlines(), ["ImplementationPlanner", "Coder", "SelfReviewer"])
 
     def test_delete_is_refused_before_candidate(self):
         args = self.prepare()
@@ -347,6 +366,9 @@ class Architecture(unittest.TestCase):
                      lambda p: p["scope"][0].update(blob="0"*40),
                      lambda p: p["checks"][0].update(path=SCOPE, sha256=fingerprint(self.repo / SCOPE)),
                      lambda p: p["route"].update(qualified=False),
+                     lambda p: p["route"].update(model="different"),
+                     lambda p: p["route"].update(profile_id="other"),
+                     lambda p: p["route"].update(capabilities=["plan", "edit"]),
                      lambda p: p.update(expires_at="2001-01-01T00:00:00Z"),
                      lambda p: p["qa"].update(frozen_sha256="0"*64)):
             value = copy.deepcopy(original)
@@ -398,15 +420,52 @@ class Architecture(unittest.TestCase):
             name = _name("pilot")
             claim = _load(store, name)
             self.assertTrue(_finish(store, name, claim, settled)["replayed"])
-            with self.assertRaises(CodeSenseiError) as error:
-                _finish(store, name, claim, dict(settled, state="held"))
-            self.assertEqual(error.exception.code, "architecture_already_settled")
+            store.set_setting(claim["pending"], {"sha256": h(claim)})
+            self.assertEqual(_finish(store, name, claim, dict(settled, state="held"))["state"], "ceased")
+            self.assertIsNone(store.setting(claim["pending"]))
+            other = {"sha256": h("other owner")}
+            store.set_setting(claim["pending"], other)
+            self.assertTrue(_finish(store, name, claim, settled)["replayed"])
+            self.assertEqual(store.setting(claim["pending"]), other)
         self.assertTrue(self.cli("reconcile", *flags, fingerprint(path))["replayed"])
         self.assertEqual(self.cli("run", *args)["state"], "ceased")
         self.assertEqual(self.calls.read_text().splitlines(), ["ImplementationPlanner"])
 
 
 class IndependentObservations(unittest.TestCase):
+    def test_observation_reuses_verified_blobs_before_publication(self):
+        from code_sensei.architecture_repair import _blob, _load, _save
+        with tempfile.TemporaryDirectory() as tmp, Store(Path(tmp).resolve() / "state") as store:
+            value = {"fixture": "observed"}
+            identity = _blob(store, value)
+            self.assertIsNone(_load(store, "pending-observation"))
+            self.assertEqual(_blob(store, value), identity)
+            _save(store, "pending-observation", value)
+            _save(store, "pending-observation", value)
+            self.assertEqual(_load(store, "pending-observation"), value)
+            with self.assertRaises(CodeSenseiError) as error:
+                _save(store, "pending-observation", {"fixture": "different"})
+            self.assertEqual(error.exception.code, "architecture_observation_conflict")
+
+    def test_reaudit_rejects_moved_drift(self):
+        from code_sensei.architecture_observation import _remaining_drift
+        target = dict(rule_id="core", scope=SCOPE, finding_id="a", disposition="confirmed_drift")
+        prior = dict(target, scope="other.py", finding_id="b")
+        original = [target, prior]
+        self.assertEqual(_remaining_drift(target, original, [prior]), [])
+        self.assertEqual(_remaining_drift(target, original, [dict(target, disposition="approved_exception")]), [])
+        for item in (target, dict(target, finding_id="c"), dict(target, scope="moved.py", finding_id="d")):
+            self.assertEqual(_remaining_drift(target, original, [item]), [item["finding_id"]])
+
+    def test_guarded_stages_reject_reuse_before_work(self):
+        from code_sensei.staged_runner import run_staged_workflow
+        from uuid import uuid4
+        for guard in (dict(exact_modify_path=SCOPE), dict(before_dispatch=self.fail)):
+            with self.assertRaises(CodeSenseiError) as error:
+                run_staged_workflow(None, repository="unused", base_commit="0"*40, config={}, task={},
+                                    run_id=str(uuid4()), operation_key="pilot", base_run_id=str(uuid4()), **guard)
+            self.assertEqual(error.exception.code, "stage_reuse_unavailable")
+
     def test_exact_modification_contract(self):
         from code_sensei.staged_runner import _require_exact_modification
         path = "core/caf\u00e9.py"

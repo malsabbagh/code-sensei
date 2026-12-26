@@ -48,7 +48,7 @@ A route has exactly the following shape. Replace the example identities with the
  "capabilities":["plan","edit","review"]}
 ```
 
-Review the executable identity, exact preimage, scope, checks, QA commitments and expiry before granting authority. Only the operator supplies `APPROVAL`, the approved `.data.approval_sha256`. Keep this step separate from generating the preview. The OS user and private Store are the trust boundary. `evidence_mode` labels provenance only. **Both modes invoke the selected executable.** The test harness puts a synthetic executable first on a private PATH and never authorizes a live vendor.
+The preview resolves every staged route against its required capability and pins the executable path and digest. The operator attests current qualification and health through the exact grant. Code repeats this resolution before admission and each outbound stage without probing a live vendor. Guarded runs reject base-run reuse. Review the executable identity, exact preimage, scope, checks, QA commitments and expiry before granting authority. Only the operator supplies `APPROVAL`, the approved `.data.approval_sha256`. Keep this step separate from generating the preview. The OS user and private Store are the trust boundary. `evidence_mode` labels provenance only. **Both modes invoke the selected executable.** The test harness puts a synthetic executable first on a private PATH and never authorizes a live vendor.
 
 ```bash
 code-sensei --state-dir "$STATE" architecture-repair run "${inputs[@]}" \
@@ -73,7 +73,7 @@ code-sensei --state-dir "$STATE" architecture-repair observe --key "$KEY" \
   --candidate-index "$CANDIDATE_INDEX" --candidate-sha256 "$CANDIDATE_INDEX_SHA" --json
 ```
 
-Select trusted absolute paths for the compatible Review and QA executables. Code invokes only their read-only native replay commands. It compares the original and candidate reports, mandatory check IDs, exact expected and observed values, oracle, build receipt, artifact and subject. A mismatched original requires an actual observed value. Missing, manual, unsupported, incomplete and failed signals remain distinct. Both the build artifacts and QA receipts must have distinct digests across phases. A matching pair records `observed` with `resolved: false`. No Code command can approve delivery or resolve cross-repository obligations. Each repository needs its own candidate and Manager must reconcile all pinned parties.
+Select trusted absolute paths for the compatible Review and QA executables. Code invokes only their read-only native replay commands. It compares the original and candidate reports, mandatory check IDs, exact expected and observed values, oracle, build receipt, artifact and subject. A candidate with the original confirmed finding or newly introduced drift stays blocked, including drift moved to another scope. Candidate QA supplied without a verified candidate report stays incomplete. A mismatched original requires an actual observed value. Missing, manual, unsupported, incomplete and failed signals remain distinct. Both the build artifacts and QA receipts must have distinct digests across phases. A matching pair records `observed` with `resolved: false`. No Code command can approve delivery or resolve cross-repository obligations. Each repository needs its own candidate and Manager must reconcile all pinned parties.
 
 ## Holds and replay
 

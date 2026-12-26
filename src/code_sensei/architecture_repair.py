@@ -14,7 +14,7 @@ from .architecture_evidence import closed, document, h, instant, label, manifest
 from .errors import CodeSenseiError
 from .paths import safe_relative
 from .staged_runner import run_staged_workflow
-from .staged_workflow import STAGE_CONFIG_SCHEMA, validate_stage_config
+from .staged_workflow import STAGE_CONFIG_SCHEMA, resolve_stage_route
 from .store import key_check
 from .validation import canonical_bytes, loads
 from .workspace import git, isolated_git
@@ -64,14 +64,16 @@ def _plan(args, view):
             and sorted(set(qa["check_ids"])) == qa["check_ids"], "architecture_qa_contract_invalid")
     route = plan["route"]
     closed(route, "provider model profile_id route_id qualified health capabilities harness route_mode")
-    validate_stage_config({"schema": STAGE_CONFIG_SCHEMA, "default_route": route})
+    config = {"schema": STAGE_CONFIG_SCHEMA, "default_route": route}
+    stages = (("ImplementationPlanner", "plan"), ("Coder", "edit"), ("SelfReviewer", "review"))
+    resolved = [resolve_stage_route(config, stage, required_capabilities=[cap]) for stage, cap in stages]
     require(route["provider"] in ("codex", "claude-code") and route["route_mode"] == "live_provider"
             and route["harness"] == route["provider"] and route["qualified"] is True
             and route["health"] == "healthy" and {"plan", "edit", "review"} <= set(route["capabilities"]),
             "no_qualified_route")
     executable = shutil.which("codex" if route["provider"] == "codex" else "claude")
     require(executable and Path(executable).is_absolute(), "stage_route_unavailable")
-    return dict(plan=plan, executable=executable, executable_sha256=fingerprint(executable),
+    return dict(plan=plan, resolved_routes=resolved, executable=executable, executable_sha256=fingerprint(executable),
                 python=sys.executable, python_sha256=fingerprint(sys.executable),
                 max_attempts=1, max_repairs=0, max_stage_calls=3, timeout_seconds=120,
                 manager_sha256=document(args.manager)[1] if args.manager else None)
@@ -87,7 +89,12 @@ def prepare(args):
 
 
 def _blob(store, value):
-    return store.put_blob(canonical_bytes(value))["sha256"]
+    # Content-addressed writes are repeatable after a crash. Verify registered
+    # bytes before publishing any reference, including on an existing blob.
+    data = canonical_bytes(value)
+    digest = store.put_blob(data)["sha256"]
+    require(store.get_blob(digest) == data, "architecture_blob_mismatch")
+    return digest
 
 
 def _load(store, name):
@@ -98,7 +105,11 @@ def _load(store, name):
 def _save(store, name, value):
     sha = _blob(store, value)
     with store.transaction() as db:
-        db.execute("INSERT INTO settings VALUES (?,?)", (name, canonical_bytes({"sha256": sha}).decode()))
+        prior = store.setting(name)
+        if prior is None:
+            db.execute("INSERT INTO settings VALUES (?,?)", (name, canonical_bytes({"sha256": sha}).decode()))
+        else:
+            require(prior == {"sha256": sha}, "architecture_observation_conflict")
 
 
 def _name(key):
@@ -223,25 +234,31 @@ def execute(store, args):
         source = Path(view["repositories"][repo])
         auth = view["authorization_subject"]
         run = str(uuid.uuid4())
-        record = dict(run_id=run, input_digest=input_digest, approval_sha256=view["approval_sha256"],
-                      evidence_mode=auth["plan"]["evidence_mode"],
-                      preview_sha256=_blob(store, view), key=args.key)
         path = view["finding"]["scope"]
         lock = h([view["repository_identities"][repo], path])
         with store.guard(str(uuid.uuid5(uuid.NAMESPACE_OID, lock)), "dispatch"):
             pending = "architecture-active:" + lock
             if store.setting(pending):
                 _reconciliation_required(pending)
-            model, attempt, task = _admit(store, view, run)
-            record.update(attempt_id=attempt, pending=pending, original_report_sha256=document(args.report)[1],
-                          retained_report_sha256=_blob(store, document(args.report)[0]))
-            claim = canonical_bytes(dict(sha256=_blob(store, record))).decode()
-            with store.transaction() as db:
-                db.executemany("INSERT INTO settings VALUES (?,?)", [(name, claim), (pending, claim)])
+            # Re-resolve all three routes, executable and plan under both guards.
+            # Persist only the in-memory snapshots checked against the grant.
+            report, report_sha = document(args.report)
+            require(report_sha == view["report_sha256"], "architecture_reapproval_required")
 
             def guard():
                 require(_input_digest(args) == input_digest and prepare(args) == view,
                         "architecture_reapproval_required")
+
+            guard()
+            record = dict(run_id=run, input_digest=input_digest, approval_sha256=view["approval_sha256"],
+                          evidence_mode=auth["plan"]["evidence_mode"], pending=pending, key=args.key,
+                          preview_sha256=_blob(store, view), original_report_sha256=report_sha,
+                          retained_report_sha256=_blob(store, report))
+            model, attempt, task = _admit(store, view, run)
+            record["attempt_id"] = attempt
+            claim = canonical_bytes(dict(sha256=_blob(store, record))).decode()
+            with store.transaction() as db:
+                db.executemany("INSERT INTO settings VALUES (?,?)", [(name, claim), (pending, claim)])
 
             outcome = dict(run_id=run, attempt_id=attempt, dispatch_sha256=_blob(store, record))
             try:
@@ -323,14 +340,18 @@ def _finish(store, name, record, result):
     claim = canonical_bytes(dict(sha256=h(record))).decode()
     ref = canonical_bytes(dict(sha256=_blob(store, result))).decode()
     with store.transaction() as db:
-        prior = store.setting(name + ":result")
-        if prior is None:
+        prior = _load(store, name + ":result")
+        if prior is not None:
+            # Never overwrite a settled result or consume another run's claim.
+            require(all(prior.get(k) == v for k, v in record.items()), "architecture_claim_conflict")
+            db.execute("DELETE FROM settings WHERE name=? AND document=?", (record["pending"], claim))
+        else:
             db.execute("INSERT INTO settings VALUES (?,?)", (name + ":result", ref))
             released = db.execute("DELETE FROM settings WHERE name=? AND document=?", (record["pending"], claim))
             require(released.rowcount == 1, "architecture_claim_conflict")
-        else:
-            require(prior == loads(ref), "architecture_already_settled")
-    return read(store, record["key"]) if prior is not None else result
+    if prior is not None:
+        return read(store, record["key"])
+    return result
 
 
 def command(args):

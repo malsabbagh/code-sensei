@@ -230,6 +230,8 @@ def audit(request, report, baseline, approved, report_pin, roots):
         _evidence(finding, rules[rid], roots, entries, lengths)
         expected = h([request["project_id"], subject, rid, scope,
                       [[a["repo_id"], a["path"], a["line"]] for a in finding["evidence"]]])
+        require(finding["disposition"] in ("confirmed_drift", "approved_exception"),
+                "architecture_incomplete")
         require(fid == expected and finding["exception_id"] == active.get(key)
                 and finding["disposition"] == ("approved_exception" if key in active else "confirmed_drift"),
                 "architecture_disposition_mismatch")
@@ -272,7 +274,10 @@ def preview(args):
     finding = findings.get(args.finding)
     require(finding and finding["disposition"] == "confirmed_drift", "architecture_not_confirmed")
     rule = rules[finding["rule_id"]]
-    repo, scope = request["repo_id"], finding["scope"]
+    repo, scope = request["repo_id"], safe_relative(finding["scope"])
+    literal = roots[repo] / scope
+    require(not re.match(r"^[A-Za-z]:", scope) and literal.resolve(strict=True) == literal,
+            "architecture_protected_scope")
     require(sum(f["scope"] == scope for f in findings.values()) == 1, "architecture_conflicting_scope")
     require(not scope.startswith(("-", ":")) and not any(
         _alias(scope) == _alias(r["document"]["path"]) and r["document"]["repo_id"] == repo
@@ -280,7 +285,7 @@ def preview(args):
     if args.manager:
         manager_binding(document(args.manager)[0], request, finding, req_sha, rep_sha)
     return dict(schema="sensei.code.architecture-preview/1.0", request=request,
-                report_digest=report["report_digest"], analyzer_version=report["analyzer_version"],
+                report_digest=report["report_digest"], report_sha256=rep_sha, analyzer_version=report["analyzer_version"],
                 repository_identities=identities, repositories={k: str(v) for k, v in roots.items()},
                 finding=finding, rule=rule, coverage=coverage[(rule["rule_id"], scope)],
                 proposed_scope=[dict(path=scope, operation="modify", blob=entries[repo][scope])],

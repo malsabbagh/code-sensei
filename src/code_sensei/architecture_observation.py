@@ -6,7 +6,7 @@ import tempfile
 from pathlib import Path
 
 from .architecture_evidence import audit, document, h, instant, require, sha, unique
-from .architecture_repair import _blob, _load, _name, _save, fingerprint, read
+from .architecture_repair import _blob, _name, _save, fingerprint, read
 from .process import ProcessBoundaryError, minimal_environment, run_bounded
 from .validation import MAX_DOCUMENT_BYTES, canonical_bytes, loads
 
@@ -42,6 +42,18 @@ def _replay(args, request, report, roots, work):
     return binary, lifetime
 
 
+def _remaining_drift(finding, original, current):
+    # Both reports have passed native replay. Stable IDs include path and
+    # line evidence. Do not accept drift moved to a different audited scope.
+    confirmed = {row["finding_id"] for row in original if row["disposition"] == "confirmed_drift"}
+    require(finding["finding_id"] in confirmed, "architecture_reaudit_mismatch")
+    return sorted(row["finding_id"] for row in current
+                  if row["disposition"] == "confirmed_drift"
+                  and (row["finding_id"] == finding["finding_id"]
+                       or row["finding_id"] not in confirmed
+                       or (row["rule_id"], row["scope"]) == (finding["rule_id"], finding["scope"])))
+
+
 def _review(store, args, view, result, work):
     expected = result["review"]
     original = view["request"]
@@ -65,8 +77,9 @@ def _review(store, args, view, result, work):
     require(key in coverage, "architecture_incomplete")
     binary, lifetime = _replay(args, request, report, roots, work)
     require(original_bin == binary, "architecture_reaudit_mismatch")
-    blocked = any((f["rule_id"], f["scope"]) == key for f in findings.values())
-    return dict(original_lifetime=original_lifetime, status="failed" if blocked else "passed", report_digest=report["report_digest"],
+    blocked = _remaining_drift(finding, original_report["findings"], findings.values())
+    return dict(original_lifetime=original_lifetime, status="failed" if blocked else "passed",
+                blocking_finding_ids=blocked, report_digest=report["report_digest"],
                 report_sha256=raw, retained_sha256=_blob(store, report), request_sha256=_blob(store, request),
                 verifier_sha256=binary, lifetime=lifetime, coverage=coverage[key])
 
@@ -153,6 +166,9 @@ def _qa(store, args, binding, work, report_pins):
         if not file or not pin:
             observations[phase] = dict(status="missing")
             continue
+        if not report_pins[phase]:
+            observations[phase] = dict(status="incomplete", reason="missing_review_report")
+            continue
         index, raw = document(file)
         require(raw == pin and index.get("report_sha256") == report_pins[phase], "architecture_qa_mismatch")
         vector = work / (phase + ".json")
@@ -202,6 +218,5 @@ def _observe(store, args, result):
                   publication=None, independently_accepted=False, resolved=False, new_model_calls=0)
     identity = h(record)
     name = _name(args.key) + ":observation:" + identity
-    if not _load(store, name):
-        _save(store, name, record)
+    _save(store, name, record)
     return dict(**record, observation_sha256=identity)
