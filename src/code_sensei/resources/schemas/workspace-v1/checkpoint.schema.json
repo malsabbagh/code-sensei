@@ -1,0 +1,94 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://sensei.local/schemas/workspace-v1/checkpoint.schema.json",
+  "title": "Sensei Workspace Checkpoint Envelope v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "contract_version",
+    "workspace_id",
+    "product",
+    "repository_id",
+    "run_id",
+    "run_namespace",
+    "stage_id",
+    "revision",
+    "subject_ref",
+    "input_refs",
+    "output_refs",
+    "native_operation_id",
+    "native_sequence",
+    "correlation_id",
+    "execution_state",
+    "effect_certainty",
+    "acknowledgment_state",
+    "next_safe_action",
+    "authority_mode",
+    "writer_eligibility",
+    "freshness",
+    "record_authority",
+    "redacted_reason",
+    "contains_secrets",
+    "contains_raw_prompt",
+    "recorded_at"
+  ],
+  "properties": {
+    "schema": { "const": "sensei.workspace.checkpoint/1.0" },
+    "contract_version": { "const": "1.0.0" },
+    "workspace_id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9._:-]+$" },
+    "product": { "enum": ["manager-sensei", "code-sensei", "review-sensei", "qa-sensei"] },
+    "repository_id": { "type": "string", "minLength": 1, "maxLength": 256 },
+    "run_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "run_namespace": {
+      "type": "string",
+      "minLength": 15,
+      "maxLength": 62,
+      "pattern": "^[A-Za-z0-9._-]{1,48}--[0-9a-f]{12}$"
+    },
+    "stage_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "story_id": { "type": ["string", "null"], "maxLength": 128 },
+    "revision": { "type": "integer", "minimum": 0 },
+    "subject_ref": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "input_refs": { "type": "array", "items": { "$ref": "artifact-ref.schema.json" } },
+    "output_refs": { "type": "array", "items": { "$ref": "artifact-ref.schema.json" } },
+    "native_operation_id": { "type": ["string", "null"], "maxLength": 128 },
+    "native_sequence": { "type": "integer", "minimum": 0 },
+    "correlation_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "execution_state": { "enum": ["not_started", "running", "completed", "failed", "cancelled", "unknown"] },
+    "effect_certainty": { "enum": ["not_requested", "not_sent", "pending", "confirmed", "unknown"] },
+    "acknowledgment_state": {
+      "enum": [
+        "not_started",
+        "intent_committed",
+        "dispatched_unacknowledged",
+        "receipt_staged",
+        "acknowledged",
+        "not_sent",
+        "unknown",
+        "superseded"
+      ]
+    },
+    "next_safe_action": { "enum": ["inspect", "reconcile", "resume", "replay", "hold", "unsupported"] },
+    "authority_mode": {
+      "enum": ["native_authoritative", "adopted_native", "projected_from_remote", "read_only_replica"]
+    },
+    "writer_eligibility": {
+      "enum": ["eligible_native_owner", "inspect_only", "held_requires_reconcile"]
+    },
+    "freshness": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["mode", "observed_at"],
+      "properties": {
+        "mode": { "enum": ["fresh_readback", "last_seen_export", "offline_archive"] },
+        "observed_at": { "type": "string", "minLength": 1, "maxLength": 64 }
+      }
+    },
+    "record_authority": { "const": "immutable_export" },
+    "redacted_reason": { "type": "string", "maxLength": 512 },
+    "contains_secrets": { "const": false },
+    "contains_raw_prompt": { "const": false },
+    "recorded_at": { "type": "string", "minLength": 1, "maxLength": 64 }
+  }
+}

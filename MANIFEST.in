@@ -52,6 +52,7 @@ include docs/autofix-publish.md
 include docs/autofix-verification.md
 include docs/autofix.md
 include docs/build-receipts.md
+include docs/checkpoint-workspace.md
 include docs/claude-protocol.md
 include docs/configured-providers.md
 include docs/contracts.md
@@ -339,6 +340,14 @@ include src/code_sensei/resources/schemas/v2.9/worker-packet.schema.json
 include src/code_sensei/resources/schemas/v2/execution-binding.schema.json
 include src/code_sensei/resources/schemas/v2/harness-installation.schema.json
 include src/code_sensei/resources/schemas/v2/provider-profile.schema.json
+include src/code_sensei/resources/schemas/workspace-v1/artifact-ref.schema.json
+include src/code_sensei/resources/schemas/workspace-v1/capability-matrix.schema.json
+include src/code_sensei/resources/schemas/workspace-v1/checkpoint.schema.json
+include src/code_sensei/resources/schemas/workspace-v1/derived-status.schema.json
+include src/code_sensei/resources/schemas/workspace-v1/event.schema.json
+include src/code_sensei/resources/schemas/workspace-v1/run-manifest.schema.json
+include src/code_sensei/resources/schemas/workspace-v1/snapshot-records.schema.json
+include src/code_sensei/resources/schemas/workspace-v1/workspace-root.schema.json
 include src/code_sensei/resources/sql/001-initial.sql
 include src/code_sensei/resources/sql/002-document-history.sql
 include src/code_sensei/resources/sql/003-execution-projections.sql
@@ -372,6 +381,7 @@ include src/code_sensei/trial_review.py
 include src/code_sensei/validation.py
 include src/code_sensei/workflow.py
 include src/code_sensei/workspace.py
+include src/code_sensei/workspace_checkpoint.py
 include tests/fixtures/autofix-offline-controls.json
 include tests/fixtures/autofix/host_fixture.py
 include tests/fixtures/autofix/host_provider.py
@@ -438,6 +448,7 @@ include tests/fixtures/tiny_project/calc.py
 include tests/fixtures/tiny_project/test_calc.py
 include tests/fixtures/v1-canonical.json
 include tests/fixtures/v1-schema-hashes.json
+include tests/fixtures/workspace_v1/code_contract_pin.json
 include tests/helpers.py
 include tests/ordered_cli_probe.py
 include tests/ordered_fault_barriers.py
@@ -464,6 +475,7 @@ include tests/test_bindings.py
 include tests/test_build_receipt.py
 include tests/test_cancel_resume.py
 include tests/test_candidate_receipt.py
+include tests/test_checkpoint_workspace.py
 include tests/test_claude_driver.py
 include tests/test_claude_local_config.py
 include tests/test_claude_local_formatter.py

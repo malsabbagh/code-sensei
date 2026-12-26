@@ -1,0 +1,57 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://sensei.local/schemas/workspace-v1/capability-matrix.schema.json",
+  "title": "Sensei Workspace Native Capability Matrix v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "contract_version",
+    "product",
+    "product_version",
+    "authoritative_store",
+    "supports_standalone_without_peers",
+    "stages",
+    "unsupported_lanes"
+  ],
+  "properties": {
+    "schema": { "const": "sensei.workspace.capabilities/1.0" },
+    "contract_version": { "const": "1.0.0" },
+    "product": { "enum": ["manager-sensei", "code-sensei", "review-sensei", "qa-sensei"] },
+    "product_version": { "type": "string", "minLength": 1, "maxLength": 64 },
+    "authoritative_store": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "supports_standalone_without_peers": { "const": true },
+    "stages": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "stage_id",
+          "inspect",
+          "reconcile",
+          "resume",
+          "replay",
+          "hold",
+          "read_only_copy_resumable",
+          "notes"
+        ],
+        "properties": {
+          "stage_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+          "inspect": { "enum": ["supported", "unsupported", "conditional"] },
+          "reconcile": { "enum": ["supported", "unsupported", "conditional"] },
+          "resume": { "enum": ["supported", "unsupported", "conditional"] },
+          "replay": { "enum": ["supported", "unsupported", "conditional"] },
+          "hold": { "const": "supported" },
+          "read_only_copy_resumable": { "const": false },
+          "notes": { "type": "string", "maxLength": 512 }
+        }
+      }
+    },
+    "unsupported_lanes": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1, "maxLength": 256 }
+    }
+  }
+}

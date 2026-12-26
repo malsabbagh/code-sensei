@@ -1,0 +1,112 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://sensei.local/schemas/workspace-v1/run-manifest.schema.json",
+  "title": "Sensei Workspace Product Run Manifest v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "contract_version",
+    "layout_version",
+    "workspace_id",
+    "product",
+    "repository_id",
+    "native_run_id",
+    "run_namespace",
+    "subject_ref",
+    "admitted_revision",
+    "authority_mode",
+    "writer_eligibility",
+    "freshness",
+    "storage_backend",
+    "native_store",
+    "schema_versions",
+    "created_at",
+    "updated_at",
+    "record_authority",
+    "contains_secrets",
+    "contains_raw_prompt"
+  ],
+  "properties": {
+    "schema": { "const": "sensei.workspace.run-manifest/1.0" },
+    "contract_version": { "const": "1.0.0" },
+    "layout_version": { "const": 1 },
+    "workspace_id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9._:-]+$" },
+    "product": { "enum": ["manager-sensei", "code-sensei", "review-sensei", "qa-sensei"] },
+    "repository_id": { "type": "string", "minLength": 1, "maxLength": 256 },
+    "native_run_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "run_namespace": {
+      "type": "string",
+      "minLength": 15,
+      "maxLength": 62,
+      "pattern": "^[A-Za-z0-9._-]{1,48}--[0-9a-f]{12}$"
+    },
+    "story_id": { "type": ["string", "null"], "maxLength": 128 },
+    "initiative_id": { "type": ["string", "null"], "maxLength": 128 },
+    "ticket_refs": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1, "maxLength": 128 }
+    },
+    "subject_ref": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "admitted_revision": { "type": "integer", "minimum": 0 },
+    "authority_mode": {
+      "enum": ["native_authoritative", "adopted_native", "projected_from_remote", "read_only_replica"]
+    },
+    "writer_eligibility": {
+      "enum": ["eligible_native_owner", "inspect_only", "held_requires_reconcile"]
+    },
+    "freshness": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["mode", "observed_at"],
+      "properties": {
+        "mode": { "enum": ["fresh_readback", "last_seen_export", "offline_archive"] },
+        "observed_at": { "type": "string", "minLength": 1, "maxLength": 64 }
+      }
+    },
+    "storage_backend": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "durable_across_job_loss", "single_writer_fenced", "authoritative_eligible"],
+      "properties": {
+        "kind": { "enum": ["local_private_fs", "hosted_durable_private", "unavailable"] },
+        "durable_across_job_loss": { "type": "boolean" },
+        "single_writer_fenced": { "type": "boolean" },
+        "authoritative_eligible": { "type": "boolean" },
+        "backend_ref": { "type": ["string", "null"], "maxLength": 256 }
+      }
+    },
+    "native_store": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "locator", "native_schema_version", "identity_sha256"],
+      "properties": {
+        "kind": {
+          "enum": ["sqlite_v2", "sqlite_v1", "sqlite_private", "frozen_bundle", "remote_pr_ledger", "planner_draft"]
+        },
+        "locator": { "type": "string", "minLength": 1, "maxLength": 512 },
+        "native_schema_version": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "identity_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "inode": { "type": ["integer", "null"], "minimum": 0 },
+        "device": { "type": ["integer", "null"], "minimum": 0 },
+        "adopted_from": { "type": ["string", "null"], "maxLength": 512 }
+      }
+    },
+    "schema_versions": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["checkpoint", "event", "artifact_ref"],
+      "properties": {
+        "checkpoint": { "const": "sensei.workspace.checkpoint/1.0" },
+        "event": { "const": "sensei.workspace.event/1.0" },
+        "artifact_ref": { "const": "sensei.workspace.artifact-ref/1.0" },
+        "native_receipt": { "type": ["string", "null"], "maxLength": 128 }
+      }
+    },
+    "created_at": { "type": "string", "minLength": 1, "maxLength": 64 },
+    "updated_at": { "type": "string", "minLength": 1, "maxLength": 64 },
+    "record_authority": { "const": "immutable_export" },
+    "contains_secrets": { "const": false },
+    "contains_raw_prompt": { "const": false }
+  }
+}

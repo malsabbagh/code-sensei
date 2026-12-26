@@ -78,6 +78,7 @@ LIVE_RUN_SCHEMA = "sensei.code.staged-workflow-run/1.0"
 _LIVE_RUN_SETTING_PREFIX = "staged-workflow-live-run:"
 _LIVE_OP_SETTING_PREFIX = "staged-workflow-live-op:"
 _LIVE_CACHE_SETTING_PREFIX = "staged-live-stage-cache:"
+_CHECKPOINT_SETTING_PREFIX = "staged-workflow-checkpoint:"
 _ALLOWED_OBSERVED_ROUTE_KEYS = frozenset({
     "provider",
     "model",
@@ -307,6 +308,102 @@ def _live_op_key(operation_key: str) -> str:
 
 def _live_cache_key(run_id: str) -> str:
     return f"{_LIVE_CACHE_SETTING_PREFIX}{run_id}"
+
+
+def _ckpt_key(run_id: str) -> str:
+    return f"{_CHECKPOINT_SETTING_PREFIX}{run_id}"
+
+
+def _ckpt_now() -> str:
+    from datetime import datetime, timezone
+    return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def _ckpt_init(
+    store: Any,
+    *,
+    run_id: str,
+    operation_key: str,
+    repo: str,
+    base_commit: str,
+    config_digest: str,
+    task_digest: str,
+    effective_workflow_digest: str,
+    overlay_sha256: str | None,
+    authority_digest: str | None,
+    max_repairs: int,
+) -> dict[str, Any]:
+    existing = store.setting(_ckpt_key(run_id))
+    if isinstance(existing, dict):
+        return existing
+    journal = {
+        "schema": "sensei.code.staged-checkpoint-journal/1.0",
+        "run_id": run_id,
+        "operation_key": operation_key,
+        "repo": repo,
+        "base_commit": base_commit,
+        "config_digest": config_digest,
+        "task_digest": task_digest,
+        "effective_workflow_digest": effective_workflow_digest,
+        "overlay_sha256": overlay_sha256,
+        "authority_digest": authority_digest,
+        "max_repairs": max_repairs,
+        "sequence": 0,
+        "stages": {},
+        "counters": {
+            "model_calls": 0,
+            "check_runs": 0,
+            "candidate_commits": 0,
+            "builds": 0,
+            "handoffs": 0,
+        },
+    }
+    store.set_setting(_ckpt_key(run_id), journal)
+    return journal
+
+
+def _ckpt_record(
+    store: Any,
+    journal: dict[str, Any],
+    stage_key: str,
+    *,
+    workspace_stage_id: str,
+    acknowledgment_state: str,
+    execution_state: str,
+    effect_certainty: str,
+    next_safe_action: str,
+    native_operation_id: str | None = None,
+    dispatched: bool = False,
+    hook: Callable[[str, dict[str, Any]], None] | None = None,
+    hook_event: str | None = None,
+    extra: dict[str, Any] | None = None,
+    counter_inc: dict[str, int] | None = None,
+) -> dict[str, Any]:
+    journal["sequence"] = int(journal.get("sequence", 0)) + 1
+    if counter_inc:
+        counters = journal.setdefault("counters", {})
+        for ck, delta in counter_inc.items():
+            counters[ck] = int(counters.get(ck, 0)) + int(delta)
+    prev = dict((journal.get("stages") or {}).get(stage_key) or {})
+    entry = {
+        **prev,
+        "workspace_stage_id": workspace_stage_id,
+        "sequence": journal["sequence"],
+        "acknowledgment_state": acknowledgment_state,
+        "execution_state": execution_state,
+        "effect_certainty": effect_certainty,
+        "next_safe_action": next_safe_action,
+        "native_operation_id": native_operation_id if native_operation_id is not None else prev.get("native_operation_id"),
+        "dispatched": bool(dispatched),
+        "at": _ckpt_now(),
+    }
+    if extra:
+        entry.update(extra)
+    journal.setdefault("stages", {})[stage_key] = entry
+    store.set_setting(_ckpt_key(journal["run_id"]), journal)
+    if hook is not None and hook_event is not None:
+        hook(hook_event, copy.deepcopy(entry))
+    return entry
 
 
 def _stage_input_fingerprint(
@@ -2326,6 +2423,12 @@ def run_staged_workflow(
     overlay_dir: str | Path | None = None,
     base_run_id: str | None = None,
     build_receipt: dict[str, Any] | None = None,
+    authority_digest: str | None = None,
+    sensei_dir: str | Path | None = None,
+    workspace_run_namespace: str | None = None,
+    resume_interrupted: bool = False,
+    _checkpoint_hook: Callable[[str, dict[str, Any]], None] | None = None,
+    _reconcile_ctx: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Execute the full live staged workflow with optional overlay, stage reuse, bounded repair, and #138 reconciliation."""
     run_id = _uuid_str(run_id, "run_id")
@@ -2375,20 +2478,39 @@ def run_staged_workflow(
     task_digest = digest(task_digest_payload, exclude_digest=False)
 
     # Idempotent replay check BEFORE any Git subprocess, worktree, or model call.
-    replayed = _check_replay(
-        store,
-        run_id=run_id,
-        operation_key=operation_key,
-        repo_label=repo_label,
-        base_commit=base_commit,
-        config_digest=config_digest,
-        task_digest=task_digest,
-        max_repairs=max_repairs,
-        overlay_sha256=overlay_sha256,
-        effective_workflow_digest=effective_workflow_digest,
-    )
-    if replayed is not None:
-        return replayed
+    if _reconcile_ctx is None and not resume_interrupted:
+        replayed = _check_replay(
+            store,
+            run_id=run_id,
+            operation_key=operation_key,
+            repo_label=repo_label,
+            base_commit=base_commit,
+            config_digest=config_digest,
+            task_digest=task_digest,
+            max_repairs=max_repairs,
+            overlay_sha256=overlay_sha256,
+            effective_workflow_digest=effective_workflow_digest,
+        )
+        if replayed is not None:
+            return replayed
+    else:
+        existing_frozen = store.setting(_live_run_key(run_id))
+        if existing_frozen is not None:
+            replayed = _check_replay(
+                store,
+                run_id=run_id,
+                operation_key=operation_key,
+                repo_label=repo_label,
+                base_commit=base_commit,
+                config_digest=config_digest,
+                task_digest=task_digest,
+                max_repairs=max_repairs,
+                overlay_sha256=overlay_sha256,
+                effective_workflow_digest=effective_workflow_digest,
+            )
+            if replayed is not None:
+                return replayed
+    rec_ctx = _reconcile_ctx or {}
 
     # Validate base_run_id (if supplied) strictly against (repo_label, base_commit)
     # BEFORE any Git subprocess. Require non-empty string repo and base_commit on
@@ -2444,6 +2566,32 @@ def run_staged_workflow(
                 (_live_op_key(operation_key), canonical_bytes({"run_id": run_id, "operation_key": operation_key}).decode("utf-8")),
             )
 
+    # Claim durable checkpoint journal before any dispatch.
+    ckpt_journal = _ckpt_init(
+        store,
+        run_id=run_id,
+        operation_key=operation_key,
+        repo=repo_label,
+        base_commit=resolved_base,
+        config_digest=config_digest,
+        task_digest=task_digest,
+        effective_workflow_digest=effective_workflow_digest,
+        overlay_sha256=overlay_sha256,
+        authority_digest=authority_digest,
+        max_repairs=max_repairs,
+    )
+    _ckpt_record(
+        store,
+        ckpt_journal,
+        "prepare",
+        workspace_stage_id="code:prepare",
+        acknowledgment_state="intent_committed",
+        execution_state="not_started",
+        effect_certainty="not_sent",
+        next_safe_action="resume",
+        native_operation_id=f"{operation_key}:prepare",
+    )
+
     # Prepare/reuse durable PreparedTask/v1.
     prep_record = prepare_code_task(
         store,
@@ -2452,6 +2600,18 @@ def run_staged_workflow(
     )
     prepared_task = prep_record["artifact"]
     prep_digest = prepared_task["digest"]
+    _ckpt_record(
+        store,
+        ckpt_journal,
+        "prepare",
+        workspace_stage_id="code:prepare",
+        acknowledgment_state="acknowledged",
+        execution_state="completed",
+        effect_certainty="confirmed",
+        next_safe_action="replay",
+        native_operation_id=f"{operation_key}:prepare",
+        extra={"prepared_task_digest": prep_digest},
+    )
 
     # ONE task-scoped SanitizationSession shared across ALL outbound model calls.
     sanitizer = SanitizationSession(task_scope=f"staged-run:{run_id}")
@@ -2584,6 +2744,7 @@ def run_staged_workflow(
         and not any(dep in upstream_invalidated for dep in planner_spec["depends_on"])
         and base_cache["ImplementationPlanner"].get("input_fingerprint") == planner_fp
     )
+    pre_plan = (rec_ctx.get("stages") or {}).get("plan")
     if planner_can_reuse:
         cached_plan = base_cache["ImplementationPlanner"]
         plan_wire = loads(store.get_blob(cached_plan["output_wire_blob_sha"]))
@@ -2592,7 +2753,42 @@ def run_staged_workflow(
         planner_calls = 0
         planner_lims: list[str] = [f"Reused from base_run_id (fingerprint={planner_fp[:12]})."]
         reused_stages.append("ImplementationPlanner")
+    elif isinstance(pre_plan, dict) and pre_plan.get("wire_blob_sha"):
+        plan_wire = loads(store.get_blob(pre_plan["wire_blob_sha"]))
+        planner_obs = pre_plan.get("observed_route", "unknown")
+        planner_cost = pre_plan.get("usage_cost", "unknown")
+        planner_calls = int(pre_plan.get("calls", 0))
+        planner_lims = ["Reconciled from persisted stage checkpoint (0 new model calls)."]
+        reused_stages.append("ImplementationPlanner")
     else:
+        _ckpt_record(
+            store,
+            ckpt_journal,
+            "plan",
+            workspace_stage_id="code:plan",
+            acknowledgment_state="intent_committed",
+            execution_state="not_started",
+            effect_certainty="not_sent",
+            next_safe_action="resume",
+            native_operation_id=f"{operation_key}:plan:0",
+            dispatched=False,
+            hook=_checkpoint_hook,
+            hook_event="before_launch:ImplementationPlanner",
+        )
+        _ckpt_record(
+            store,
+            ckpt_journal,
+            "plan",
+            workspace_stage_id="code:plan",
+            acknowledgment_state="dispatched_unacknowledged",
+            execution_state="running",
+            effect_certainty="unknown",
+            next_safe_action="reconcile",
+            native_operation_id=f"{operation_key}:plan:0",
+            dispatched=True,
+            hook=_checkpoint_hook,
+            hook_event="after_launch_intent:ImplementationPlanner",
+        )
         planner_res = _invoke_stage(
             stage="ImplementationPlanner",
             resolved_route=planner_route,
@@ -2612,6 +2808,23 @@ def run_staged_workflow(
         planner_lims = []
         executed_stages.append("ImplementationPlanner")
         upstream_invalidated.add("ImplementationPlanner")
+        staged_plan_blob = store.put_blob(canonical_bytes(plan_wire), media_type="application/json")["sha256"]
+        _ckpt_record(
+            store,
+            ckpt_journal,
+            "plan",
+            workspace_stage_id="code:plan",
+            acknowledgment_state="receipt_staged",
+            execution_state="completed",
+            effect_certainty="confirmed",
+            next_safe_action="reconcile",
+            native_operation_id=f"{operation_key}:plan:0",
+            dispatched=True,
+            counter_inc={"model_calls": planner_calls},
+            extra={"wire_blob_sha": staged_plan_blob, "observed_route": planner_obs, "usage_cost": planner_cost, "calls": planner_calls},
+            hook=_checkpoint_hook,
+            hook_event="after_result_before_receipt:ImplementationPlanner",
+        )
 
     # Enforce strict scope containment BEFORE calling Coder.
     permitted_scope = list(prepared_task["permitted_write_scope"])
@@ -2671,6 +2884,19 @@ def run_staged_workflow(
         "prompt_version": planner_runtime["prompt_version"],
     }
     _save_stage_cache(store, run_id, cache_stages, repo=repo_label, base_commit=resolved_base)
+    _ckpt_record(
+        store,
+        ckpt_journal,
+        "plan",
+        workspace_stage_id="code:plan",
+        acknowledgment_state="acknowledged",
+        execution_state="completed",
+        effect_certainty="confirmed",
+        next_safe_action="replay",
+        native_operation_id=f"{operation_key}:plan:0",
+        dispatched=bool(planner_calls),
+        extra={"plan_digest": plan_digest, "wire_blob_sha": plan_wire_blob},
+    )
 
     # --- Advisory stages before Coder ---
     for adv_spec in advisories_before["Coder"]:
@@ -2790,6 +3016,7 @@ def run_staged_workflow(
                 and base_cache["Coder"].get("input_fingerprint") == coder_fp
                 and "changes_blob_sha" in base_cache["Coder"]
             )
+            pre_coder = (rec_ctx.get("stages") or {}).get(f"attempt:{attempt}")
             if coder_can_reuse:
                 cached_coder = base_cache["Coder"]
                 coder_wire = loads(store.get_blob(cached_coder["output_wire_blob_sha"]))
@@ -2799,7 +3026,43 @@ def run_staged_workflow(
                 coder_lims: list[str] = [f"Reused from base_run_id (fingerprint={coder_fp[:12]})."]
                 if "Coder" not in reused_stages:
                     reused_stages.append("Coder")
+            elif isinstance(pre_coder, dict) and pre_coder.get("wire_blob_sha"):
+                coder_wire = loads(store.get_blob(pre_coder["wire_blob_sha"]))
+                coder_obs = pre_coder.get("observed_route", "unknown")
+                coder_cost = pre_coder.get("usage_cost", "unknown")
+                coder_calls = int(pre_coder.get("calls", 0))
+                coder_lims = ["Reconciled from persisted stage checkpoint (0 new model calls)."]
+                if "Coder" not in reused_stages:
+                    reused_stages.append("Coder")
             else:
+                _ckpt_record(
+                    store,
+                    ckpt_journal,
+                    f"attempt:{attempt}",
+                    workspace_stage_id="code:attempt",
+                    acknowledgment_state="intent_committed",
+                    execution_state="not_started",
+                    effect_certainty="not_sent",
+                    next_safe_action="resume",
+                    native_operation_id=coder_attempt_id,
+                    dispatched=False,
+                    hook=_checkpoint_hook,
+                    hook_event="before_launch:Coder",
+                )
+                _ckpt_record(
+                    store,
+                    ckpt_journal,
+                    f"attempt:{attempt}",
+                    workspace_stage_id="code:attempt",
+                    acknowledgment_state="dispatched_unacknowledged",
+                    execution_state="running",
+                    effect_certainty="unknown",
+                    next_safe_action="reconcile",
+                    native_operation_id=coder_attempt_id,
+                    dispatched=True,
+                    hook=_checkpoint_hook,
+                    hook_event="after_launch_intent:Coder",
+                )
                 coder_res = _invoke_stage(
                     stage="Coder",
                     resolved_route=coder_route,
@@ -2820,6 +3083,23 @@ def run_staged_workflow(
                 if "Coder" not in executed_stages:
                     executed_stages.append("Coder")
                 upstream_invalidated.add("Coder")
+                staged_coder_blob = store.put_blob(canonical_bytes(coder_wire), media_type="application/json")["sha256"]
+                _ckpt_record(
+                    store,
+                    ckpt_journal,
+                    f"attempt:{attempt}",
+                    workspace_stage_id="code:attempt",
+                    acknowledgment_state="receipt_staged",
+                    execution_state="completed",
+                    effect_certainty="confirmed",
+                    next_safe_action="reconcile",
+                    native_operation_id=coder_attempt_id,
+                    dispatched=True,
+                    counter_inc={"model_calls": coder_calls},
+                    extra={"wire_blob_sha": staged_coder_blob, "observed_route": coder_obs, "usage_cost": coder_cost, "calls": coder_calls},
+                    hook=_checkpoint_hook,
+                    hook_event="after_result_before_receipt:Coder",
+                )
 
             # Clean up previous attempt's isolated worktree before creating a fresh one.
             if final_wt is not None:
@@ -2846,7 +3126,45 @@ def run_staged_workflow(
                 sanitizer=sanitizer,
             )
             total_rehydrated += attempt_rehydrated
-            candidate_commit, candidate_tree = _commit_candidate(candidate_wt, changed_paths, attempt=attempt)
+            pre_cand = (rec_ctx.get("stages") or {}).get(f"candidate-freeze:{attempt}")
+            if (
+                isinstance(pre_cand, dict)
+                and pre_cand.get("candidate_commit")
+                and git(repo_path, "cat-file", "-t", pre_cand["candidate_commit"], failure_code="git_source_mismatch") == "commit"
+            ):
+                candidate_commit = pre_cand["candidate_commit"]
+                candidate_tree = pre_cand["candidate_tree"]
+                _remove_worktree(repo_path, candidate_wt)
+                _add_worktree(repo_path, candidate_wt, candidate_commit)
+                final_wt = candidate_wt
+            else:
+                _ckpt_record(
+                    store,
+                    ckpt_journal,
+                    f"candidate-freeze:{attempt}",
+                    workspace_stage_id="code:candidate-freeze",
+                    acknowledgment_state="intent_committed",
+                    execution_state="running",
+                    effect_certainty="pending",
+                    next_safe_action="reconcile",
+                    native_operation_id=f"{operation_key}:candidate:{attempt}",
+                )
+                candidate_commit, candidate_tree = _commit_candidate(candidate_wt, changed_paths, attempt=attempt)
+                _ckpt_record(
+                    store,
+                    ckpt_journal,
+                    f"candidate-freeze:{attempt}",
+                    workspace_stage_id="code:candidate-freeze",
+                    acknowledgment_state="acknowledged",
+                    execution_state="completed",
+                    effect_certainty="confirmed",
+                    next_safe_action="replay",
+                    native_operation_id=f"{operation_key}:candidate:{attempt}",
+                    counter_inc={"candidate_commits": 1},
+                    extra={"candidate_commit": candidate_commit, "candidate_tree": candidate_tree},
+                    hook=_checkpoint_hook,
+                    hook_event="after_candidate_freeze",
+                )
             diff_bytes = git(
                 candidate_wt,
                 "diff",
@@ -2862,15 +3180,52 @@ def run_staged_workflow(
             diff_sha256 = _sha256_bytes(diff_bytes)
             actual_diff_text = diff_bytes.decode("utf-8", errors="replace")
 
-            # Run independent developer checks inside the candidate worktree.
-            candidate_checks, candidate_check_meta = _run_independent_checks_with_diagnostics(
-                candidate_wt,
-                checks,
-                phase="candidate",
-                commit=candidate_commit,
-                tree=candidate_tree,
-                timeout_seconds=timeout_seconds,
-            )
+            # Run independent developer checks inside the candidate worktree (or reconcile retained verified checks).
+            pre_checks = (rec_ctx.get("stages") or {}).get(f"checks:{attempt}")
+            if (
+                isinstance(pre_checks, dict)
+                and pre_checks.get("candidate_commit") == candidate_commit
+                and pre_checks.get("candidate_tree") == candidate_tree
+                and pre_checks.get("checks_blob_sha")
+            ):
+                saved_checks_doc = loads(store.get_blob(pre_checks["checks_blob_sha"]))
+                candidate_checks = saved_checks_doc["candidate_checks"]
+                candidate_check_meta = saved_checks_doc["candidate_check_meta"]
+            else:
+                candidate_checks, candidate_check_meta = _run_independent_checks_with_diagnostics(
+                    candidate_wt,
+                    checks,
+                    phase="candidate",
+                    commit=candidate_commit,
+                    tree=candidate_tree,
+                    timeout_seconds=timeout_seconds,
+                )
+                checks_blob_sha = store.put_blob(
+                    canonical_bytes({
+                        "candidate_checks": candidate_checks,
+                        "candidate_check_meta": candidate_check_meta,
+                    }),
+                    media_type="application/json",
+                )["sha256"]
+                _ckpt_record(
+                    store,
+                    ckpt_journal,
+                    f"checks:{attempt}",
+                    workspace_stage_id="code:checks",
+                    acknowledgment_state="acknowledged",
+                    execution_state="completed",
+                    effect_certainty="confirmed",
+                    next_safe_action="replay",
+                    native_operation_id=f"{operation_key}:checks:{attempt}",
+                    counter_inc={"check_runs": len(candidate_checks)},
+                    extra={
+                        "candidate_commit": candidate_commit,
+                        "candidate_tree": candidate_tree,
+                        "checks_blob_sha": checks_blob_sha,
+                    },
+                    hook=_checkpoint_hook,
+                    hook_event="after_checks",
+                )
 
             # Record WorkerProposal/v1 (validates prior SelfReviewer receipt if present,
             # then atomically invalidates it upon Coder revision).
@@ -2933,6 +3288,24 @@ def run_staged_workflow(
                 "prompt_version": coder_runtime["prompt_version"],
             }
             _save_stage_cache(store, run_id, cache_stages, repo=repo_label, base_commit=resolved_base)
+            _ckpt_record(
+                store,
+                ckpt_journal,
+                f"attempt:{attempt}",
+                workspace_stage_id="code:attempt",
+                acknowledgment_state="acknowledged",
+                execution_state="completed",
+                effect_certainty="confirmed",
+                next_safe_action="replay",
+                native_operation_id=coder_attempt_id,
+                dispatched=bool(coder_calls),
+                extra={
+                    "proposal_digest": proposal_artifact["digest"],
+                    "wire_blob_sha": coder_wire_blob,
+                    "candidate_commit": candidate_commit,
+                    "candidate_tree": candidate_tree,
+                },
+            )
 
             # --- Advisory stages before SelfReviewer ---
             for adv_spec in advisories_before["SelfReviewer"]:
@@ -3012,6 +3385,7 @@ def run_staged_workflow(
                 and not any(dep in upstream_invalidated for dep in reviewer_spec["depends_on"])
                 and base_cache["SelfReviewer"].get("input_fingerprint") == sr_fp
             )
+            pre_sr = (rec_ctx.get("stages") or {}).get(f"self-review:{attempt}")
             if sr_can_reuse:
                 cached_sr = base_cache["SelfReviewer"]
                 sr_wire = loads(store.get_blob(cached_sr["output_wire_blob_sha"]))
@@ -3021,7 +3395,43 @@ def run_staged_workflow(
                 sr_lims: list[str] = [f"Reused from base_run_id (fingerprint={sr_fp[:12]})."]
                 if "SelfReviewer" not in reused_stages:
                     reused_stages.append("SelfReviewer")
+            elif isinstance(pre_sr, dict) and pre_sr.get("wire_blob_sha"):
+                sr_wire = loads(store.get_blob(pre_sr["wire_blob_sha"]))
+                sr_obs = pre_sr.get("observed_route", "unknown")
+                sr_cost = pre_sr.get("usage_cost", "unknown")
+                sr_calls = int(pre_sr.get("calls", 0))
+                sr_lims = ["Reconciled from persisted stage checkpoint (0 new model calls)."]
+                if "SelfReviewer" not in reused_stages:
+                    reused_stages.append("SelfReviewer")
             else:
+                _ckpt_record(
+                    store,
+                    ckpt_journal,
+                    f"self-review:{attempt}",
+                    workspace_stage_id="code:self-review",
+                    acknowledgment_state="intent_committed",
+                    execution_state="not_started",
+                    effect_certainty="not_sent",
+                    next_safe_action="resume",
+                    native_operation_id=sr_attempt_id,
+                    dispatched=False,
+                    hook=_checkpoint_hook,
+                    hook_event="before_launch:SelfReviewer",
+                )
+                _ckpt_record(
+                    store,
+                    ckpt_journal,
+                    f"self-review:{attempt}",
+                    workspace_stage_id="code:self-review",
+                    acknowledgment_state="dispatched_unacknowledged",
+                    execution_state="running",
+                    effect_certainty="unknown",
+                    next_safe_action="reconcile",
+                    native_operation_id=sr_attempt_id,
+                    dispatched=True,
+                    hook=_checkpoint_hook,
+                    hook_event="after_launch_intent:SelfReviewer",
+                )
                 sr_res = _invoke_stage(
                     stage="SelfReviewer",
                     resolved_route=reviewer_route,
@@ -3042,6 +3452,23 @@ def run_staged_workflow(
                 if "SelfReviewer" not in executed_stages:
                     executed_stages.append("SelfReviewer")
                 upstream_invalidated.add("SelfReviewer")
+                staged_sr_blob = store.put_blob(canonical_bytes(sr_wire), media_type="application/json")["sha256"]
+                _ckpt_record(
+                    store,
+                    ckpt_journal,
+                    f"self-review:{attempt}",
+                    workspace_stage_id="code:self-review",
+                    acknowledgment_state="receipt_staged",
+                    execution_state="completed",
+                    effect_certainty="confirmed",
+                    next_safe_action="reconcile",
+                    native_operation_id=sr_attempt_id,
+                    dispatched=True,
+                    counter_inc={"model_calls": sr_calls},
+                    extra={"wire_blob_sha": staged_sr_blob, "observed_route": sr_obs, "usage_cost": sr_cost, "calls": sr_calls},
+                    hook=_checkpoint_hook,
+                    hook_event="after_result_before_receipt:SelfReviewer",
+                )
 
             # Validate finding paths strictly to prevent malformed repair output.
             for item in sr_wire["findings"]:
@@ -3095,6 +3522,19 @@ def run_staged_workflow(
                 "prompt_sha256": reviewer_runtime["prompt_sha256"],
                 "prompt_version": reviewer_runtime["prompt_version"],
             }
+            _ckpt_record(
+                store,
+                ckpt_journal,
+                f"self-review:{attempt}",
+                workspace_stage_id="code:self-review",
+                acknowledgment_state="acknowledged",
+                execution_state="completed",
+                effect_certainty="confirmed",
+                next_safe_action="replay",
+                native_operation_id=sr_attempt_id,
+                dispatched=bool(sr_calls),
+                extra={"self_review_digest": self_review_artifact["digest"], "wire_blob_sha": sr_wire_blob},
+            )
 
             sr_repair_needed = (not self_review_artifact["clean"]) or any(
                 item["blocking"] for item in self_review_artifact["findings"]
@@ -3284,20 +3724,68 @@ def run_staged_workflow(
             build_status = "skipped_check_hold" if build_required else "not_applicable"
             build_reason = "mandatory_check_failed" if build_required else build_spec.get("reason", "standalone_non_build_task")
         else:
-            resolved_build_receipt, build_status, build_reason, expected_build_sha = _execute_and_record_candidate_build(
-                store,
-                worktree=final_wt,
-                base_commit=resolved_base,
-                candidate_commit=candidate_commit,
-                candidate_tree=git_inv["candidate_tree"],
-                diff_sha256=git_inv["diff_sha256"],
-                plan_digest=plan_digest,
-                task_revision=f"rev-{prepared_task['story_revision']}",
-                operation_key=operation_key,
-                build_spec=build_spec,
-                external_receipt=build_receipt,
-                permitted_runner_outputs=contract.get("permitted_runner_outputs"),
-            )
+            pre_build = (rec_ctx.get("stages") or {}).get("build-receipt")
+            if isinstance(pre_build, dict) and pre_build.get("build_receipt_blob_sha"):
+                saved_build = loads(store.get_blob(pre_build["build_receipt_blob_sha"]))
+                resolved_build_receipt = saved_build["resolved_build_receipt"]
+                build_status = saved_build["build_status"]
+                build_reason = saved_build["build_reason"]
+                expected_build_sha = saved_build["expected_build_sha"]
+            else:
+                if build_required or build_receipt is not None:
+                    _ckpt_record(
+                        store,
+                        ckpt_journal,
+                        "build-receipt",
+                        workspace_stage_id="code:build-receipt",
+                        acknowledgment_state="intent_committed",
+                        execution_state="running",
+                        effect_certainty="pending",
+                        next_safe_action="reconcile",
+                        native_operation_id=f"{operation_key}:build",
+                    )
+                resolved_build_receipt, build_status, build_reason, expected_build_sha = _execute_and_record_candidate_build(
+                    store,
+                    worktree=final_wt,
+                    base_commit=resolved_base,
+                    candidate_commit=candidate_commit,
+                    candidate_tree=git_inv["candidate_tree"],
+                    diff_sha256=git_inv["diff_sha256"],
+                    plan_digest=plan_digest,
+                    task_revision=f"rev-{prepared_task['story_revision']}",
+                    operation_key=operation_key,
+                    build_spec=build_spec,
+                    external_receipt=build_receipt,
+                    permitted_runner_outputs=contract.get("permitted_runner_outputs"),
+                )
+                if resolved_build_receipt is not None or build_required:
+                    build_blob_sha = store.put_blob(
+                        canonical_bytes({
+                            "resolved_build_receipt": resolved_build_receipt,
+                            "build_status": build_status,
+                            "build_reason": build_reason,
+                            "expected_build_sha": expected_build_sha,
+                        }),
+                        media_type="application/json",
+                    )["sha256"]
+                    _ckpt_record(
+                        store,
+                        ckpt_journal,
+                        "build-receipt",
+                        workspace_stage_id="code:build-receipt",
+                        acknowledgment_state="acknowledged",
+                        execution_state="completed" if resolved_build_receipt is not None else "failed",
+                        effect_certainty="confirmed" if resolved_build_receipt is not None else "unknown",
+                        next_safe_action="replay" if resolved_build_receipt is not None else "hold",
+                        native_operation_id=(resolved_build_receipt or {}).get("receipt_id") or f"{operation_key}:build",
+                        counter_inc={"builds": 1 if resolved_build_receipt is not None else 0},
+                        extra={
+                            "build_receipt_id": (resolved_build_receipt or {}).get("receipt_id"),
+                            "build_receipt_blob_sha": build_blob_sha,
+                        },
+                        hook=_checkpoint_hook,
+                        hook_event="after_build_before_ack",
+                    )
 
         candidate_spec = {
             "repository_id": repo_label,
@@ -3336,32 +3824,60 @@ def run_staged_workflow(
             or expected_build_sha == resolved_build_receipt.get("output_sha256")
         ):
             reconcile_build_receipt = None
-        integrity_receipt = reconcile_delivery_integrity(
-            store,
-            contract=contract,
-            candidate=candidate_spec,
-            observed_operations=observed_operations,
-            observed_checks=all_checks,
-            claims=claims,
-            operation_key=f"{operation_key}:reconcile",
-            repository=final_wt,
-            build_receipt=reconcile_build_receipt,
-            build_required=build_required,
-            expected_build_output_sha256=expected_build_sha,
-        )
-
-        if build_status == "supplied":
-            reconciled_bl = integrity_receipt["candidate_lineage"]["build_lineage"]
-            build_status = "verified" if (reconciled_bl is not None and reconciled_bl["matched"]) else "mismatched"
-
-        handoff: dict[str, Any] | None = None
-        if integrity_receipt["status"] == "verified_pass":
-            handoff = build_candidate_handoff(
+        pre_handoff = (rec_ctx.get("stages") or {}).get("handoff")
+        if isinstance(pre_handoff, dict) and pre_handoff.get("integrity_receipt_blob_sha"):
+            integrity_receipt = loads(store.get_blob(pre_handoff["integrity_receipt_blob_sha"]))
+            if build_status == "supplied":
+                reconciled_bl = integrity_receipt["candidate_lineage"]["build_lineage"]
+                build_status = "verified" if (reconciled_bl is not None and reconciled_bl["matched"]) else "mismatched"
+            handoff = inspect_candidate_handoff(store, handoff_digest=pre_handoff["handoff_digest"]) if pre_handoff.get("handoff_digest") else None
+        else:
+            integrity_receipt = reconcile_delivery_integrity(
                 store,
-                integrity_receipt=integrity_receipt,
-                task_revision=f"rev-{prepared_task['story_revision']}",
-                plan_revision=f"plan-{plan_digest[:12]}",
+                contract=contract,
+                candidate=candidate_spec,
+                observed_operations=observed_operations,
+                observed_checks=all_checks,
+                claims=claims,
+                operation_key=f"{operation_key}:reconcile",
+                repository=final_wt,
                 build_receipt=reconcile_build_receipt,
+                build_required=build_required,
+                expected_build_output_sha256=expected_build_sha,
+            )
+
+            if build_status == "supplied":
+                reconciled_bl = integrity_receipt["candidate_lineage"]["build_lineage"]
+                build_status = "verified" if (reconciled_bl is not None and reconciled_bl["matched"]) else "mismatched"
+
+            handoff = None
+            if integrity_receipt["status"] == "verified_pass":
+                handoff = build_candidate_handoff(
+                    store,
+                    integrity_receipt=integrity_receipt,
+                    task_revision=f"rev-{prepared_task['story_revision']}",
+                    plan_revision=f"plan-{plan_digest[:12]}",
+                    build_receipt=reconcile_build_receipt,
+                )
+            int_blob_sha = store.put_blob(canonical_bytes(integrity_receipt), media_type="application/json")["sha256"]
+            _ckpt_record(
+                store,
+                ckpt_journal,
+                "handoff",
+                workspace_stage_id="code:handoff",
+                acknowledgment_state="receipt_staged" if handoff is not None else "acknowledged",
+                execution_state="completed" if integrity_receipt["status"] == "verified_pass" else "failed",
+                effect_certainty="confirmed",
+                next_safe_action="reconcile" if handoff is not None else "hold",
+                native_operation_id=(handoff or {}).get("digest") or f"{operation_key}:reconcile",
+                counter_inc={"handoffs": 1 if handoff is not None else 0},
+                extra={
+                    "integrity_receipt_digest": integrity_receipt.get("digest"),
+                    "integrity_receipt_blob_sha": int_blob_sha,
+                    "handoff_digest": (handoff or {}).get("digest"),
+                },
+                hook=_checkpoint_hook,
+                hook_event="after_handoff_before_status",
             )
 
         result: dict[str, Any] = {
@@ -3478,6 +3994,31 @@ def run_staged_workflow(
                     "INSERT INTO settings VALUES (?,?) ON CONFLICT(name) DO UPDATE SET document=excluded.document",
                     (_live_run_key(run_id), canonical_bytes(index_doc).decode("utf-8")),
                 )
+            _ckpt_record(
+                store,
+                ckpt_journal,
+                "handoff",
+                workspace_stage_id="code:handoff",
+                acknowledgment_state="acknowledged",
+                execution_state="completed" if is_verified else "failed",
+                effect_certainty="confirmed",
+                next_safe_action="replay" if is_verified else "hold",
+                native_operation_id=handoff["digest"],
+                extra={
+                    "integrity_receipt_digest": integrity_receipt.get("digest"),
+                    "handoff_digest": handoff["digest"],
+                    "run_blob_sha256": blob_sha,
+                },
+            )
+
+        if sensei_dir is not None and workspace_run_namespace is not None:
+            from .workspace_checkpoint import export_code_run_to_workspace
+            export_code_run_to_workspace(
+                sensei_dir,
+                run_namespace=workspace_run_namespace,
+                store=store,
+                rebuild_status=True,
+            )
 
         completed_normally = True
         return result
@@ -3493,3 +4034,285 @@ def run_staged_workflow(
             final_wt_parent.cleanup()
         if cleanup_error is not None and completed_normally:
             raise cleanup_error
+
+
+def reconcile_staged_workflow(
+    store: Any,
+    *,
+    run_id: str,
+    repository: str | Path,
+    base_commit: str,
+    config: dict[str, Any],
+    task: dict[str, Any],
+    operation_key: str,
+    max_repairs: int = 1,
+    worktree_output: str | Path | None = None,
+    stage_executor: Callable[..., dict[str, Any]] | None = None,
+    original_status_probe: Callable[[str, dict[str, Any]], dict[str, Any] | None] | None = None,
+    available_routes: Any = None,
+    sanitization_mode: str = "sanitize-and-continue",
+    timeout_seconds: int = _DEFAULT_PROVIDER_TIMEOUT_SECONDS,
+    overlay: dict[str, Any] | str | Path | None = None,
+    overlay_dir: str | Path | None = None,
+    build_receipt: dict[str, Any] | None = None,
+    authority_digest: str | None = None,
+    sensei_dir: str | Path | None = None,
+    workspace_run_namespace: str | None = None,
+    _checkpoint_hook: Callable[[str, dict[str, Any]], None] | None = None,
+) -> dict[str, Any]:
+    """Reconcile an interrupted staged workflow from its original durable checkpoints.
+
+    - Never blindly redispatches a ``dispatched_unacknowledged`` provider stage:
+      if ``original_status_probe`` is absent or reports unknown/unavailable,
+      holds cleanly with zero new model calls.
+    - Reuses verified ``receipt_staged`` / ``acknowledged`` stage outputs,
+      candidate commits, independent check observations, build receipts, and
+      handoffs with zero duplicate calls, commits, checks, builds, or handoffs.
+    - Holds without mutation on changed subject/config/task/overlay/authority
+      or missing/corrupt blobs.
+    """
+    run_id = _uuid_str(run_id, "run_id")
+    key_check(operation_key)
+
+    norm_config = validate_stage_config(config)
+    config_digest = digest(norm_config, exclude_digest=False)
+    effective_wf, _ = resolve_effective_workflow_runtime(
+        norm_config,
+        overlay=overlay,
+        overlay_dir=overlay_dir,
+        available_routes=available_routes,
+    )
+    overlay_sha256 = effective_wf["overlay_sha256"]
+    effective_workflow_digest = effective_wf["effective_workflow_digest"]
+    task_input, _, _, task_digest_payload, _, _, _ = _normalize_task(
+        task,
+        repository=str(repository),
+        run_id=run_id,
+        base_commit=base_commit,
+    )
+    repo_label = task_input["repository"]
+    if build_receipt is not None:
+        task_digest_payload = {
+            **task_digest_payload,
+            "external_build_receipt_digest": digest(build_receipt, exclude_digest=False),
+        }
+    task_digest = digest(task_digest_payload, exclude_digest=False)
+
+    # Terminal frozen run -> pure zero-call replay.
+    frozen_index = store.setting(_live_run_key(run_id))
+    if frozen_index is not None:
+        replayed = _check_replay(
+            store,
+            run_id=run_id,
+            operation_key=operation_key,
+            repo_label=repo_label,
+            base_commit=base_commit,
+            config_digest=config_digest,
+            task_digest=task_digest,
+            max_repairs=max_repairs,
+            overlay_sha256=overlay_sha256,
+            effective_workflow_digest=effective_workflow_digest,
+        )
+        if replayed is not None:
+            replayed["reconciled"] = True
+            replayed["new_checks"] = 0
+            replayed["new_builds"] = 0
+            replayed["new_handoffs"] = 0
+            return replayed
+
+    journal = store.setting(_ckpt_key(run_id))
+    if not isinstance(journal, dict):
+        _refuse("staged_checkpoint_not_found", f"No checkpoint journal found for run {run_id!r}.", exit_code=3)
+
+    # Verify original subject/config/task/overlay/authority pins strictly.
+    if (
+        journal.get("operation_key") != operation_key
+        or journal.get("repo") != repo_label
+        or journal.get("base_commit") != base_commit
+        or journal.get("config_digest") != config_digest
+        or journal.get("task_digest") != task_digest
+        or journal.get("effective_workflow_digest") != effective_workflow_digest
+        or journal.get("overlay_sha256") != overlay_sha256
+        or journal.get("max_repairs") != max_repairs
+        or (journal.get("authority_digest") is not None and journal.get("authority_digest") != authority_digest)
+        or (journal.get("authority_digest") is None and authority_digest is not None)
+    ):
+        return {
+            "state": "held",
+            "status": "held",
+            "run_id": run_id,
+            "operation_key": operation_key,
+            "acknowledgment_state": "unknown",
+            "next_safe_action": "hold",
+            "reason": "subject_or_authority_changed",
+            "new_model_calls": 0,
+            "new_checks": 0,
+            "new_builds": 0,
+            "new_handoffs": 0,
+            "reconciled": False,
+        }
+
+    stages: dict[str, dict[str, Any]] = dict(journal.get("stages") or {})
+
+    # Verify all persisted blobs before proceeding; missing/corrupt blobs hold.
+    blob_fields = ("wire_blob_sha", "checks_blob_sha", "build_receipt_blob_sha", "integrity_receipt_blob_sha")
+    for stage_key, entry in stages.items():
+        for bf in blob_fields:
+            sha = entry.get(bf)
+            if sha is not None:
+                try:
+                    store.get_blob(sha)
+                except CodeSenseiError as exc:
+                    return {
+                        "state": "held",
+                        "status": "held",
+                        "run_id": run_id,
+                        "operation_key": operation_key,
+                        "held_stage": stage_key,
+                        "acknowledgment_state": "unknown",
+                        "next_safe_action": "hold",
+                        "reason": exc.code,
+                        "new_model_calls": 0,
+                        "new_checks": 0,
+                        "new_builds": 0,
+                        "new_handoffs": 0,
+                        "reconciled": False,
+                    }
+
+    # Resolve any dispatched_unacknowledged stage strictly via original_status_probe.
+    for stage_key, entry in list(stages.items()):
+        if entry.get("acknowledgment_state") != "dispatched_unacknowledged":
+            continue
+        probe_res: dict[str, Any] | None = None
+        if original_status_probe is not None:
+            try:
+                probe_res = original_status_probe(stage_key, copy.deepcopy(entry))
+            except Exception:
+                probe_res = {"status": "unknown"}
+        probe_status = (probe_res or {}).get("status", "unknown")
+        if probe_status == "not_sent":
+            entry = _ckpt_record(
+                store,
+                journal,
+                stage_key,
+                workspace_stage_id=entry.get("workspace_stage_id", f"code:{stage_key}"),
+                acknowledgment_state="not_sent",
+                execution_state="not_started",
+                effect_certainty="not_sent",
+                next_safe_action="resume",
+                native_operation_id=entry.get("native_operation_id"),
+                dispatched=False,
+            )
+            stages[stage_key] = entry
+        elif probe_status == "completed" and isinstance((probe_res or {}).get("output"), dict):
+            wire_sha = store.put_blob(canonical_bytes(probe_res["output"]), media_type="application/json")["sha256"]
+            entry = _ckpt_record(
+                store,
+                journal,
+                stage_key,
+                workspace_stage_id=entry.get("workspace_stage_id", f"code:{stage_key}"),
+                acknowledgment_state="receipt_staged",
+                execution_state="completed",
+                effect_certainty="confirmed",
+                next_safe_action="reconcile",
+                native_operation_id=entry.get("native_operation_id"),
+                dispatched=True,
+                extra={
+                    "wire_blob_sha": wire_sha,
+                    "observed_route": probe_res.get("observed_route", "unknown"),
+                    "usage_cost": probe_res.get("usage_cost", "unknown"),
+                    "calls": int(probe_res.get("calls", 1)),
+                },
+            )
+            stages[stage_key] = entry
+        else:
+            _ckpt_record(
+                store,
+                journal,
+                stage_key,
+                workspace_stage_id=entry.get("workspace_stage_id", f"code:{stage_key}"),
+                acknowledgment_state="unknown",
+                execution_state="unknown",
+                effect_certainty="unknown",
+                next_safe_action="hold",
+                native_operation_id=entry.get("native_operation_id"),
+                dispatched=True,
+                extra={"reason": "original_provider_status_unknown"},
+            )
+            if sensei_dir is not None and workspace_run_namespace is not None:
+                from .workspace_checkpoint import export_code_run_to_workspace
+                export_code_run_to_workspace(
+                    sensei_dir,
+                    run_namespace=workspace_run_namespace,
+                    store=store,
+                    rebuild_status=True,
+                )
+            return {
+                "state": "held",
+                "status": "held",
+                "run_id": run_id,
+                "operation_key": operation_key,
+                "held_stage": stage_key,
+                "native_operation_id": entry.get("native_operation_id"),
+                "acknowledgment_state": "unknown",
+                "next_safe_action": "hold",
+                "reason": "original_provider_status_unknown",
+                "new_model_calls": 0,
+                "new_checks": 0,
+                "new_builds": 0,
+                "new_handoffs": 0,
+                "reconciled": False,
+            }
+
+    # Check for any already-held/unknown stage (never blindly retry).
+    for stage_key, entry in stages.items():
+        if entry.get("acknowledgment_state") == "unknown":
+            return {
+                "state": "held",
+                "status": "held",
+                "run_id": run_id,
+                "operation_key": operation_key,
+                "held_stage": stage_key,
+                "native_operation_id": entry.get("native_operation_id"),
+                "acknowledgment_state": "unknown",
+                "next_safe_action": "hold",
+                "reason": entry.get("reason") or "prior_stage_unknown",
+                "new_model_calls": 0,
+                "new_checks": 0,
+                "new_builds": 0,
+                "new_handoffs": 0,
+                "reconciled": False,
+            }
+
+    before_counters = dict(journal.get("counters") or {})
+    res = run_staged_workflow(
+        store,
+        repository=repository,
+        base_commit=base_commit,
+        config=config,
+        task=task,
+        run_id=run_id,
+        operation_key=operation_key,
+        max_repairs=max_repairs,
+        worktree_output=worktree_output,
+        stage_executor=stage_executor,
+        available_routes=available_routes,
+        sanitization_mode=sanitization_mode,
+        timeout_seconds=timeout_seconds,
+        overlay=overlay,
+        overlay_dir=overlay_dir,
+        build_receipt=build_receipt,
+        authority_digest=authority_digest,
+        sensei_dir=sensei_dir,
+        workspace_run_namespace=workspace_run_namespace,
+        resume_interrupted=True,
+        _checkpoint_hook=_checkpoint_hook,
+        _reconcile_ctx={"stages": stages},
+    )
+    after_counters = dict((store.setting(_ckpt_key(run_id)) or {}).get("counters") or {})
+    res["reconciled"] = True
+    res["new_checks"] = int(after_counters.get("check_runs", 0)) - int(before_counters.get("check_runs", 0))
+    res["new_builds"] = int(after_counters.get("builds", 0)) - int(before_counters.get("builds", 0))
+    res["new_handoffs"] = int(after_counters.get("handoffs", 0)) - int(before_counters.get("handoffs", 0))
+    res["new_candidate_commits"] = int(after_counters.get("candidate_commits", 0)) - int(before_counters.get("candidate_commits", 0))
+    return res

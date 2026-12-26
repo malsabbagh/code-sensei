@@ -1,0 +1,44 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://sensei.local/schemas/workspace-v1/artifact-ref.schema.json",
+  "title": "Sensei Workspace Artifact Reference v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "sha256",
+    "bytes",
+    "media_type",
+    "relative_path",
+    "kind",
+    "producer",
+    "producer_run_id",
+    "schema_version",
+    "subject_ref",
+    "classification",
+    "provenance",
+    "contains_secrets",
+    "contains_raw_prompt"
+  ],
+  "properties": {
+    "schema": { "const": "sensei.workspace.artifact-ref/1.0" },
+    "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "bytes": { "type": "integer", "minimum": 0 },
+    "media_type": { "type": "string", "minLength": 3, "maxLength": 128 },
+    "relative_path": {
+      "type": "string",
+      "pattern": "^artifacts/sha256/[0-9a-f]{64}$"
+    },
+    "kind": { "type": "string", "minLength": 1, "maxLength": 64 },
+    "producer": { "enum": ["manager-sensei", "code-sensei", "review-sensei", "qa-sensei"] },
+    "producer_run_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "schema_version": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "subject_ref": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "classification": {
+      "enum": ["redacted_export", "immutable_snapshot", "native_receipt_export", "evidence_bundle_ref", "derived_view"]
+    },
+    "provenance": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "contains_secrets": { "const": false },
+    "contains_raw_prompt": { "const": false }
+  }
+}

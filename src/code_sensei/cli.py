@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 import sys
 import sqlite3
@@ -42,6 +43,8 @@ def parser():
     root = argparse.ArgumentParser(prog="code-sensei", description="Local development tasks with configured experimental providers and manual patch review.")
     root.add_argument("--version", action="version", version=f"code-sensei {__version__} (API/schema 1.0)")
     root.add_argument("--state-dir")
+    root.add_argument("--sensei-dir", action="append", default=None)
+    root.add_argument("--workspace-config")
     root.add_argument("--json", action="store_true")
     sub = root.add_subparsers(dest="command", required=True)
     def command(name):
@@ -194,7 +197,7 @@ def parser():
     p = command("staged-workflow")
     p.add_argument(
         "action",
-        choices=("prepare-task", "resolve-route", "project", "record-plan", "record-proposal", "record-self-review", "invalidate", "status", "explain", "run", "replay"),
+        choices=("prepare-task", "resolve-route", "project", "record-plan", "record-proposal", "record-self-review", "invalidate", "status", "explain", "run", "replay", "reconcile"),
     )
     p.add_argument("--request")
     p.add_argument("--config")
@@ -215,6 +218,41 @@ def parser():
     p.add_argument("--build-receipt")
     p.add_argument("--sanitization-mode", default="sanitize-and-continue", choices=("sanitize-and-continue", "reject"))
     p.add_argument("--timeout-seconds", type=int, default=300)
+    p.add_argument("--workspace-namespace")
+    p.add_argument("--authority-digest")
+    ws = command("workspace")
+    ws.add_argument(
+        "action",
+        choices=(
+            "resolve-root",
+            "capabilities",
+            "init",
+            "adopt",
+            "rollback-adoption",
+            "inspect",
+            "export",
+            "rebuild-status",
+            "backup",
+            "import-readonly",
+            "verify-fixtures",
+        ),
+    )
+    ws.add_argument("--sensei-dir", dest="ws_sensei_dir", action="append", default=None)
+    ws.add_argument("--workspace-config", dest="ws_config")
+    ws.add_argument("--repository-id")
+    ws.add_argument("--run-id")
+    ws.add_argument("--subject-ref")
+    ws.add_argument("--revision", type=int, default=1)
+    ws.add_argument("--story-id")
+    ws.add_argument("--initiative-id")
+    ws.add_argument("--workspace-id")
+    ws.add_argument("--run-namespace")
+    ws.add_argument("--adopt-state-dir")
+    ws.add_argument("--correlation-id")
+    ws.add_argument("--destination")
+    ws.add_argument("--backup-dir")
+    ws.add_argument("--expected-backup-digest")
+    ws.add_argument("--fixtures-dir")
     p = command("candidate-receipt")
     p.add_argument("--repository", required=True)
     p.add_argument("--candidate", required=True)
@@ -479,6 +517,97 @@ def main(argv=None):
             result = autofix_publish.command(args)
             print(canonical_bytes(envelope(args.command, data=result, operation_key=result["operation_key"])).decode())
             return 0
+        if args.command == "workspace":
+            from . import workspace_checkpoint as wsc
+            combined_cli_roots = list(args.sensei_dir or ()) + list(args.ws_sensei_dir or ())
+            cfg_path = args.ws_config or args.workspace_config
+            resolved = wsc.resolve_sensei_root(
+                cli_state_dir=args.state_dir,
+                explicit_roots=combined_cli_roots or None,
+                config_path=cfg_path,
+            )
+            action = args.action
+            if action == "resolve-root":
+                result = resolved
+            elif action == "capabilities":
+                result = wsc.code_capability_matrix()
+            elif action == "verify-fixtures":
+                if not args.fixtures_dir:
+                    raise CodeSenseiError("invalid_cli", "workspace verify-fixtures requires --fixtures-dir.", exit_code=2)
+                result = wsc.verify_manager_124_fixtures(args.fixtures_dir)
+            else:
+                if not resolved["configured"] or not resolved["root"]:
+                    raise CodeSenseiError("invalid_workspace_root", "Supply --sensei-dir, SENSEI_DIR, or workspace.root.", exit_code=2)
+                ws_root = resolved["root"]
+                if action in {"init", "adopt"}:
+                    if not args.repository_id or not args.run_id or not args.subject_ref:
+                        raise CodeSenseiError("invalid_cli", f"workspace {action} requires --repository-id, --run-id, and --subject-ref.", exit_code=2)
+                    adopt_dir = args.adopt_state_dir if action == "adopt" else None
+                    if action == "adopt" and not adopt_dir:
+                        raise CodeSenseiError("invalid_cli", "workspace adopt requires --adopt-state-dir.", exit_code=2)
+                    result = wsc.init_code_run_workspace(
+                        ws_root,
+                        repository_id=args.repository_id,
+                        native_run_id=args.run_id,
+                        subject_ref=args.subject_ref,
+                        admitted_revision=args.revision,
+                        story_id=args.story_id,
+                        initiative_id=args.initiative_id,
+                        workspace_id=args.workspace_id,
+                        adopt_state_dir=adopt_dir,
+                        explicit_namespace=args.run_namespace,
+                    )
+                elif action == "rollback-adoption":
+                    if not args.run_namespace:
+                        raise CodeSenseiError("invalid_cli", "workspace rollback-adoption requires --run-namespace.", exit_code=2)
+                    result = wsc.rollback_code_adoption(ws_root, run_namespace=args.run_namespace)
+                elif action == "inspect":
+                    if not args.run_namespace:
+                        raise CodeSenseiError("invalid_cli", "workspace inspect requires --run-namespace.", exit_code=2)
+                    result = wsc.inspect_code_workspace_run(ws_root, run_namespace=args.run_namespace)
+                elif action == "export":
+                    if not args.run_namespace:
+                        raise CodeSenseiError("invalid_cli", "workspace export requires --run-namespace.", exit_code=2)
+                    result = wsc.export_code_run_to_workspace(
+                        ws_root,
+                        run_namespace=args.run_namespace,
+                        correlation_id=args.correlation_id,
+                        rebuild_status=True,
+                    )
+                elif action == "rebuild-status":
+                    write_dir = wsc.run_directory(ws_root, wsc.PRODUCT, args.run_namespace) if args.run_namespace else None
+                    result = wsc.rebuild_code_derived_status(ws_root, write_to_run_dir=write_dir)
+                elif action == "backup":
+                    if not args.run_namespace or not args.destination:
+                        raise CodeSenseiError("invalid_cli", "workspace backup requires --run-namespace and --destination.", exit_code=2)
+                    result = wsc.backup_code_workspace_run(ws_root, run_namespace=args.run_namespace, destination=args.destination)
+                elif action == "import-readonly":
+                    if not args.backup_dir:
+                        raise CodeSenseiError("invalid_cli", "workspace import-readonly requires --backup-dir.", exit_code=2)
+                    result = wsc.import_readonly_code_replica(
+                        args.backup_dir,
+                        ws_root,
+                        expected_backup_digest=args.expected_backup_digest,
+                    )
+                else:
+                    raise CodeSenseiError("invalid_cli", f"Unsupported workspace action: {action!r}.", exit_code=2)
+            out = envelope(f"workspace.{action}", data=result)
+            if json_output:
+                print(canonical_bytes(out).decode())
+            else:
+                print(f"workspace {action}: ok")
+            return 0
+        # Validate optional --sensei-dir / SENSEI_DIR / --workspace-config before opening Store.
+        effective_sensei_root = None
+        if args.sensei_dir is not None or args.workspace_config is not None or "SENSEI_DIR" in os.environ:
+            from . import workspace_checkpoint as wsc
+            ws_resolved = wsc.resolve_sensei_root(
+                cli_state_dir=args.state_dir,
+                explicit_roots=args.sensei_dir,
+                config_path=args.workspace_config,
+            )
+            if ws_resolved["configured"]:
+                effective_sensei_root = ws_resolved["root"]
         from .api import RunService
         inspect = getattr(args, "existing_state", False)
         direct = args.command == "autofix"
@@ -487,7 +616,19 @@ def main(argv=None):
         if direct and not json_output:
             raise CodeSenseiError("invalid_cli", "Use --json with autofix.")
         lookup = args.command in {"provider-operation", "protocol-projection"} or (direct and (args.action == "read" or getattr(args, "read_only", False)))
-        with RunService(args.state_dir, _lookup_only=lookup, _existing_only=direct,
+        chosen_state_dir = args.state_dir
+        if chosen_state_dir is None and effective_sensei_root is not None:
+            ws_ns = getattr(args, "workspace_namespace", None)
+            if ws_ns:
+                from . import workspace_checkpoint as wsc
+                ws_run_dir = wsc.run_directory(effective_sensei_root, wsc.PRODUCT, ws_ns)
+                ws_manifest = wsc.validate_run_manifest(wsc._load_json_no_symlink(ws_run_dir / wsc.RUN_MANIFEST_FILENAME))
+                if not lookup and not inspect:
+                    wsc.require_writer_eligible(effective_sensei_root, run_namespace=ws_ns)
+                chosen_state_dir = ws_manifest["native_store"].get("adopted_from") or str(ws_run_dir / "checkpoints" / wsc.NATIVE_STATE_SUBDIR)
+            else:
+                chosen_state_dir = str(Path(effective_sensei_root) / "code-sensei" / "v1" / "native-state")
+        with RunService(chosen_state_dir, _lookup_only=lookup, _existing_only=direct,
                         _inspect_only=inspect or (direct and args.action == "capabilities")) as service:
             cmd = args.command
             mutation = {"operation_key": getattr(args, "key", None), "expected_revision": getattr(args, "expected_revision", None)}
@@ -746,6 +887,39 @@ def main(argv=None):
                         overlay=args.overlay,
                         base_run_id=args.base_run_id,
                         build_receipt=load_json(args.build_receipt) if args.build_receipt else None,
+                        authority_digest=args.authority_digest,
+                        sensei_dir=effective_sensei_root,
+                        workspace_run_namespace=args.workspace_namespace,
+                    )
+                elif args.action == "reconcile":
+                    required = ("config", "task", "repository", "base_commit", "run_id", "key")
+                    missing = [name for name in required if not getattr(args, name)]
+                    if missing:
+                        raise CodeSenseiError("invalid_cli", f"staged-workflow reconcile missing required argument(s): {', '.join(missing)}.", exit_code=2)
+                    avail = load_json(args.available_routes) if args.available_routes else None
+                    if isinstance(avail, dict):
+                        if "routes" not in avail or type(avail["routes"]) is not list:
+                            raise CodeSenseiError("invalid_cli", "--available-routes JSON object must contain a 'routes' list.", exit_code=2)
+                        avail = avail["routes"]
+                    elif avail is not None and type(avail) is not list:
+                        raise CodeSenseiError("invalid_cli", "--available-routes must be a JSON list or an object with a 'routes' list.", exit_code=2)
+                    result = service.reconcile_staged_workflow(
+                        run_id=args.run_id,
+                        repository=args.repository,
+                        base_commit=args.base_commit,
+                        config=load_json(args.config),
+                        task=load_json(args.task),
+                        operation_key=args.key,
+                        max_repairs=args.max_repairs,
+                        worktree_output=args.worktree_output,
+                        available_routes=avail,
+                        sanitization_mode=args.sanitization_mode,
+                        timeout_seconds=args.timeout_seconds,
+                        overlay=args.overlay,
+                        build_receipt=load_json(args.build_receipt) if args.build_receipt else None,
+                        authority_digest=args.authority_digest,
+                        sensei_dir=effective_sensei_root,
+                        workspace_run_namespace=args.workspace_namespace,
                     )
                 elif args.action == "replay":
                     if not args.run_id:
@@ -841,7 +1015,7 @@ def main(argv=None):
             for requirement in result.get("blocker_details", []):
                 print(requirement["code"] + ": " + requirement.get("requirement", requirement.get("limitation", "")))
         else: print(f"{cmd}: {result.get('state', 'completed')}" + (f" ({result['run_id']})" if "run_id" in result else ""))
-        if cmd == "staged-workflow" and args.action == "run" and not result.get("verified_pass"):
+        if cmd == "staged-workflow" and args.action in {"run", "reconcile"} and not result.get("verified_pass"):
             return 3
         if cmd in {"run", "provider-operation", "supervised-pilot-run", "start", "advance", "retry", "resume", "cancel", "reconcile",
                    "verify", "publish", "handoff-rehearse", "candidate-receipt", "handoff-run"}:
