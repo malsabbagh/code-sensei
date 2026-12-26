@@ -1,0 +1,125 @@
+# One approved architecture repair
+
+Use this opt-in profile for one confirmed ReviewSensei architecture finding on an exact Git snapshot. Code produces a detached candidate for manual inspection. The original checkout stays clean. The command never changes an architecture policy, schedules an audit, publishes, or settles a finding. See [ADR 0035](adr/0035-architecture-repair.md).
+
+## Preview without State
+
+Use an installed Code CLI on macOS or Linux. Keep State private and outside every source tree. Supply the current approved baseline file, its independently approved canonical digest, the exact request and report from Review, and a trusted report digest. Read the report pin from the trusted audit receipt or operator record. A digest copied from an untrusted submission establishes no provenance.
+
+```bash
+# Bash. REPO is the absolute, canonical path of a clean Git worktree.
+inputs=(--repo "app=$REPO" --request request.json --report report.json
+        --baseline baseline.json --approved-baseline "$BASELINE_SHA"
+        --report-digest "$REPORT_DIGEST" --finding "$FINDING_ID")
+# For Manager, append the independently checked export to the same array.
+# inputs+=(--manager approved.json)
+code-sensei architecture-repair preview "${inputs[@]}" --json > preview.json
+```
+
+Repeat `--repo ID=DIR` for **every** pinned repository. Version 1 requires complete static coverage, even for a local finding. It uses the packaged R1 schemas, rehashes the policy documents and inventory, verifies exact commit/tree/blob and line evidence and checks coverage against declared rule scopes. A contract edge needs both endpoints. An active exception, conflicting finding, unapproved baseline, changed source or crossed expiry requires clarification or a fresh audit. A disposition evaluated exactly at UTC expiry uses the new audit. A historical read never reevaluates it. Partial, semantic, unsupported and inventory-only reports cannot admit work.
+
+Manager's `sensei.manager.architecture.followup/1.0` binds the original file bytes, role, exact vector, baseline and singleton path. A proposal can be previewed. A coordinated run requires its matching approval plus the same explicit local grant as standalone. No Manager installation is needed. The request/report files must stay byte-identical for the wrapper.
+
+## Prepare an exact grant
+
+Inspect `.data.finding`, `.data.rule`, `.data.coverage` and `.data.proposed_scope`. Have the independent QA owner freeze the executable oracle and give you the raw frozen file SHA-256, pre-merge obligation ID and sorted mandatory IDs. Keep its materials outside product scope. Select a trusted, already qualified staged route and an existing, reviewed Python developer check. The check executes with the current interpreter and `-B` in the isolated worktree. It can execute product code. Use only trusted repositories and checks.
+
+```bash
+# Requires jq. Set ROUTE_JSON to a reviewed route file and CHECK to a tracked .py path.
+# QA_IDS is a JSON array, e.g. '["CoreCLI","INT-Cold"]'. EXPIRES is UTC to seconds.
+CHECK_SHA=$(shasum -a 256 "$REPO/$CHECK" | cut -d' ' -f1)
+jq --slurpfile route "$ROUTE_JSON" --arg key "$KEY" --arg expiry "$EXPIRES" \
+   --arg path "$CHECK" --arg hash "$CHECK_SHA" --arg frozen "$FROZEN_SHA" \
+   --arg obligation "$OBLIGATION" --argjson ids "$QA_IDS" \
+   '{schema:"sensei.code.architecture-plan/1.0",key:$key,expires_at:$expiry,
+     evidence_mode:"actual",effect:"propose_only",scope:.data.proposed_scope,route:$route[0],
+     checks:[{check_id:"ready",path:$path,sha256:$hash}],
+     qa:{frozen_sha256:$frozen,obligation_id:$obligation,check_ids:$ids}}' preview.json > plan.json
+inputs+=(--plan plan.json --key "$KEY")
+code-sensei architecture-repair preview "${inputs[@]}" --json > grant.json
+jq '.data' grant.json
+```
+
+A route has exactly the following shape. Replace the example identities with the operator-qualified provider, model, harness, route and profile. Setting a JSON flag cannot qualify a provider. Supported staged transports are `codex` and `claude-code` with matching harness name. The effective backend and billing remain provider-owned.
+
+```json
+{"provider":"codex","model":"MODEL","harness":"codex","profile_id":"PROFILE",
+ "route_id":"ROUTE","qualified":true,"health":"healthy","route_mode":"live_provider",
+ "capabilities":["plan","edit","review"]}
+```
+
+Review the executable identity, exact preimage, scope, checks, QA commitments and expiry before granting authority. Only the operator supplies `APPROVAL`, the approved `.data.approval_sha256`. Keep this step separate from generating the preview. The OS user and private Store are the trust boundary. `evidence_mode` labels provenance only. **Both modes invoke the selected executable.** The test harness puts a synthetic executable first on a private PATH and never authorizes a live vendor.
+
+```bash
+code-sensei --state-dir "$STATE" architecture-repair run "${inputs[@]}" \
+  --approve "$APPROVAL" --json > candidate.json
+jq '.data | {state,subject,portable,developer_checks}' candidate.json
+jq '.data.review' candidate.json > review-handoff.json
+jq '.data.qa' candidate.json > qa-handoff.json
+```
+
+One [story route](story-routing.md) reserves one attempt of three controller call units. The [staged runner](staged-workflow.md) plans, codes once and self-reviews with a 120-second limit per call and zero repair iterations. These limits do not cap vendor retries, tokens or charges. The gate rechecks the approved input and source before each outbound stage. Only one literal, existing text file up to 64 KiB can be modified. No add, move, delete, rename, path alias, policy document or declared check edit. Use a separately authorized policy process for intentional evolution. The [portable inventory](portable-v2-and-ports.md) holds sources above 4,096 entries, 8 MiB per file or 64 MiB total, and rejects unsupported modes and dirty files. Strict JSON inputs have a 1 MiB bound. Nothing is silently truncated.
+
+## Observe independent results
+
+Use the exported `before` and `after` vectors and the unchanged baseline. Run a fresh full Review audit at the candidate revision. Build separate exact wheels and run QA on the original and candidate with the **same** independently frozen obligation. Use the original base for both build receipts and the actual binary diff for each. Keep both QA export directories intact. Use the exact Review report bytes when preparing each QA index. The native build lineage is checked at observation. The initial freeze has no build claim.
+
+```bash
+code-sensei --state-dir "$STATE" architecture-repair observe --key "$KEY" \
+  --baseline baseline.json --approved-baseline "$BASELINE_SHA" \
+  --review-bin "$REVIEW_BIN" --request candidate.request.json --report candidate.report.json \
+  --report-digest "$CANDIDATE_REPORT_DIGEST" --qa-bin "$QA_BIN" \
+  --original-index "$ORIGINAL_INDEX" --original-sha256 "$ORIGINAL_INDEX_SHA" \
+  --candidate-index "$CANDIDATE_INDEX" --candidate-sha256 "$CANDIDATE_INDEX_SHA" --json
+```
+
+Select trusted absolute paths for the compatible Review and QA executables. Code invokes only their read-only native replay commands. It compares the original and candidate reports, mandatory check IDs, exact expected and observed values, oracle, build receipt, artifact and subject. A mismatched original requires an actual observed value. Missing, manual, unsupported, incomplete and failed signals remain distinct. A matching pair records `observed` with `resolved: false`. No Code command can approve delivery or resolve cross-repository obligations. Each repository needs its own candidate and Manager must reconcile all pinned parties.
+
+## Holds and replay
+
+```bash
+code-sensei --state-dir "$STATE" architecture-repair read --key "$KEY" --json
+code-sensei --state-dir "$STATE" architecture-repair read --key "$KEY" \
+  --observation "$OBSERVATION_SHA" --json
+```
+
+Exact run replay returns the retained candidate with zero new model calls. Changed inputs under the same key conflict. Use `read` for offline history if inputs moved. Preserve the detached candidate and State. Never clear a reservation to retry. An incomplete observation (exit 3) can be supplemented with a fresh complete evidence pair without another coding attempt. A refused or held run confers no publication rights.
+
+After interruption, inspect the exact run and attempt using `story-routing read --run-id` and `staged-workflow status --run-id` with the same State. Unknown dispatch (exit 5 on interruption) blocks overlapping work. Only after independent cessation confirmation may the OS operator supply a closed `sensei.code.architecture-cessation/1.0` JSON document containing `schema`, `run_id`, `attempt_id`, `approval_sha256`, `authority_ref`, `evidence_ref` and `resolution` (`confirmed_ceased_failed` or `confirmed_ceased_cancelled`). Verify the raw proof SHA separately.
+
+```bash
+code-sensei --state-dir "$STATE" architecture-repair reconcile --key "$KEY" \
+  --cessation cessation.json --confirm "$PROOF_SHA" --json
+```
+
+Reconciliation closes the consumed attempt without resuming it. Completed or uncertain external work cannot be declared cancelled. Preserve such evidence for its owning coordinator. New work needs a new key and explicit approval.
+
+## Reproduce installed qualification
+
+From the matching source distribution use a clean Code environment, a build interpreter with setuptools, wheel and build, and separate trusted Review and QA installations. QA requires pip and venv. The frozen synthetic QA design must have SHA-256 `1c73f1ff6b4f7cee3b1facddca962fe54daaedf305a48648346a04c23d5ce262`. The normal standalone tests require no sibling packages.
+
+```bash
+FROZEN=tests/fixtures/architecture/qa-frozen.json
+PYTHONPATH=tests ARCHITECTURE_CODE_BIN="$CODE_BIN" "$CODE_PYTHON" -B -m unittest test_architecture_repair
+"$CODE_PYTHON" -B tests/architecture_pilot.py --root "$NEW_ABSOLUTE_DIR" \
+  --code "$CODE_BIN" --review "$REVIEW_BIN" --qa "$QA_BIN" \
+  --build-python "$BUILD_PYTHON" --frozen "$FROZEN"
+# For coordinated replay use a fresh root and append --manager "$MANAGER_EXPORT_DIR".
+```
+
+The installed pilot uses the disposable Git package `layer-pilot`, a local coding protocol double, real detached Git changes, actual installed wheel checks and native Review and QA verification. Review replay on Darwin invokes Git. Process group exit can be confirmed while descendant cessation remains unknown. The observation retains both facts. This is experimental local evidence, with zero live vendor inference, remote CI or GitHub publication.
+
+### Local pilot evidence
+
+At Code commit `e66d9647723e9eeb2edc39b2811e332c6c696370` on macOS ARM64 with Python 3.13.12, both installed paths emitted identical Git tree `a85f3a460a6079b92f6c9647ad4bd688b84453d6` and diff SHA-256 `bba4c000a0fa0cee58d7e70a956f1f43cd998cb9c6412cfd96400bcaa7624345`. Each ran three local protocol calls (one coding pass), zero extra calls on replay, zero live inference calls and zero GitHub mutations.
+
+| Installed wheel | Source commit | SHA-256 |
+| --- | --- | --- |
+| Code 0.1.0a1 | e66d9647723e9eeb2edc39b2811e332c6c696370 | 06295c357ae6c7d0542bd94418a19fc019f2a710b387487564efc14d1c04b9ea |
+| Review 0.9.11 | 97bd7fa2c1f64363731d74bfc360129783a8568c | 967a478e7301424887066846f31c32763e2c9ff172beddec35110b960d6cc35a |
+| QA 0.1.0a2 | e5537916a80ed2f2076040409df33a22bfd8d8e1 | 10ffa484f5b1e3ad650d998a5df38260939e5b9bbaf216e9f4a93603ba3593cc |
+| Manager 0.1.0a1 (export only) | cfbc00a00946c11cc73aba1104740b87251ccb8f | 21042857c6daa889dfdcc32350154977ec4ad09b83e4ca7e11ea08a33f6ad90e |
+
+The original `641a15a3c95c809713a954b0a6273c2a937c92f2` had confirmed drift at line 3 of `core/service.py`. The standalone candidate was `36b26c4ab690db64cb310113ed3b362927343bae` and the Manager-coordinated candidate was `8f7921c14764b895fac9c70f0ea8ead7edd2d5f9`. Both re-audits assessed the same required scope and found no drift. QA observed `ready` change from false to true for both CoreCLI and INT-Cold. Oracle SHA-256 stayed `6b5a409b9c1c385812171ca89017ee530c2e9724d5e85be893002565423a5dd0`.
+
+The coordinated QA indexes were `43e61df1a1458d2ef022955b6e36ad5bef63d327afb1156f6c479fcf644724e8` and `a29ca83076c69aae07b383215f06bdf3591a5be6e7cff161b39274c08017518f`. Installed QA Q4 (commit `59db69e2e999dfa48ed6466ada2936feae4d886a`, wheel SHA-256 `c7598397d2587e01fefa7550388c5a7c688259114d855a62bf97fe5d8faa6871`) reverified both indexes. Swapping indexes, changing expected JSON, substituting the original report and changing baseline were all refused. These results cover the synthetic pre-merge fixture only.

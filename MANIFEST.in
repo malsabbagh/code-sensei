@@ -628,3 +628,6 @@ include tests/fixtures/architecture/renamed.request.json
 include src/code_sensei/architecture_observation.py
 include tests/test_architecture_repair.py
 include tests/architecture_pilot.py
+include docs/adr/0035-architecture-repair.md
+include docs/architecture-repair.md
+include tests/fixtures/architecture/qa-frozen.json

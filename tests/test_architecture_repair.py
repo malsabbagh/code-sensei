@@ -93,7 +93,7 @@ if (root / "interrupt").exists():
 path = "core/service.py"
 if stage == "ImplementationPlanner":
     if (root / "stale").exists():
-        (root / "baseline.json").write_text("{}")
+        (root / "pilot/baseline.json").write_text("{}")
     value = dict(summary="Use adapter", steps=[dict(step_id="replace", order=1, description="Local dependency",
                  target_paths=[path], verification_checks=["ready"])], scope_summary=[path], risks=[])
 elif stage == "Coder":
@@ -248,3 +248,138 @@ class Architecture(unittest.TestCase):
         git(self.repo, "checkout", "--detach", "-q", "HEAD^")
         self.cli("run", *args, ok=False)
         self.assertFalse(self.calls.exists())
+
+    def test_manager_approved_and_missing_receipts(self):
+        args = self.prepare(manager=True)
+        manager = self.root / "manager.json"
+        original = json.loads(manager.read_bytes())
+        write(manager, dict(original, approval=None))
+        self.cli("run", *args, ok=False)
+        altered = copy.deepcopy(original)
+        altered["proposal"]["paths"].append("check.py")
+        altered["proposal_sha256"] = altered["approval"]["proposal_sha256"] = h(altered["proposal"])
+        write(manager, altered)
+        self.cli("preview", *args[:-2], ok=False)
+        self.assertFalse(self.calls.exists())
+        write(manager, original)
+        result = self.cli("run", *args)
+        self.assertEqual(result["state"], "candidate_frozen")
+        baseline = args[args.index("--baseline"):args.index("--baseline") + 4]
+        held = self.cli("observe", "--key", "pilot", *baseline, ok=False)
+        self.assertEqual(held["state"], "incomplete")
+        self.assertEqual(held["review"]["status"], "missing")
+        self.assertEqual(held["qa"]["after"]["status"], "missing")
+        self.assertFalse(held["resolved"])
+        replay = self.cli("read", "--key", "pilot", "--observation", held["observation_sha256"], ok=False)
+        self.assertTrue(replay["replayed"])
+        self.assertEqual(len(self.calls.read_text().splitlines()), 3)
+
+    def test_baseline_changes_between_planning_and_coding(self):
+        args = self.prepare()
+        (self.calls.parent / "stale").touch()
+        self.cli("run", *args, ok=False)
+        self.assertEqual(self.calls.read_text().splitlines(), ["ImplementationPlanner"])
+        self.assertEqual(self.cli("read", "--key", "pilot", ok=False)["state"], "held_unknown")
+
+    def test_delete_is_refused_before_candidate(self):
+        args = self.prepare()
+        (self.calls.parent / "delete").touch()
+        self.cli("run", *args, ok=False)
+        self.assertEqual(self.calls.read_text().splitlines(), ["ImplementationPlanner", "Coder"])
+        self.assertFalse(list(self.state.glob("candidate-*")))
+        self.assertTrue((self.repo / SCOPE).is_file())
+
+    def test_bad_authority_and_changed_inputs(self):
+        args = self.prepare()
+        plan_file = self.root / "plan.json"
+        original = json.loads(plan_file.read_bytes())
+        for edit in (lambda p: p.update(effect="publish"),
+                     lambda p: p["scope"][0].update(operation="rename"),
+                     lambda p: p["scope"][0].update(path="core/./service.py"),
+                     lambda p: p["scope"][0].update(blob="0"*40),
+                     lambda p: p["checks"][0].update(path=SCOPE, sha256=fingerprint(self.repo / SCOPE)),
+                     lambda p: p["route"].update(qualified=False),
+                     lambda p: p.update(expires_at="2001-01-01T00:00:00Z"),
+                     lambda p: p["qa"].update(frozen_sha256="0"*64)):
+            value = copy.deepcopy(original)
+            edit(value)
+            write(plan_file, value)
+            self.cli("run", *args, ok=False)
+        write(plan_file, original)
+        (self.repo / "check.py").write_text("pass\n")
+        self.cli("run", *args, ok=False)
+        self.assertFalse(self.calls.exists())
+
+    def test_oversize_inventory_is_not_truncated(self):
+        golden(self.root)
+        req, rep = self.fixture("drift")
+        folder = self.repo / "data"
+        folder.mkdir()
+        for i in range(4094):
+            (folder / str(i)).touch()
+        git(self.repo, "add", "data")
+        git(self.repo, "commit", "-qm", "over bound")
+        req["snapshot"][0].update(commit=git(self.repo, "rev-parse", "HEAD"),
+                                  tree=git(self.repo, "rev-parse", "HEAD^{tree}"))
+        rep["snapshot"] = req["snapshot"]
+        rep["request_digest"] = h(req)
+        rep.pop("report_digest")
+        rep["report_digest"] = h(rep)
+        error = self.cli("preview", *self.inputs(req, rep), ok=False)
+        self.assertEqual(error["code"], "candidate_inventory_unsupported")
+        self.assertFalse(self.state.exists() or self.calls.exists())
+
+    def test_reconcile_closes_without_resubmission(self):
+        args = self.prepare()
+        (self.calls.parent / "interrupt").touch()
+        self.cli("run", *args, ok=False)
+        prior = self.cli("read", "--key", "pilot", ok=False)
+        proof = {k: prior[k] for k in ("run_id", "attempt_id", "approval_sha256")}
+        proof.update(schema="sensei.code.architecture-cessation/1.0", authority_ref="fixture-owner",
+                     evidence_ref="fixture-process-exited", resolution="confirmed_ceased_failed")
+        path = write(self.root / "proof.json", proof)
+        flags = ["--key", "pilot", "--cessation", path, "--confirm"]
+        self.cli("reconcile", *flags, "0"*64, ok=False)
+        self.assertEqual(self.cli("reconcile", *flags, fingerprint(path))["state"], "ceased")
+        self.assertTrue(self.cli("reconcile", *flags, fingerprint(path))["replayed"])
+        self.assertEqual(self.cli("run", *args)["state"], "ceased")
+        self.assertEqual(self.calls.read_text().splitlines(), ["ImplementationPlanner"])
+
+
+class IndependentObservations(unittest.TestCase):
+    def test_evidence_identity_and_mandatory_checks(self):
+        from code_sensei.architecture_observation import _qa_row
+        from code_sensei.errors import CodeSenseiError
+
+        request = json.loads((FIX / "drift.request.json").read_bytes())
+        finding = json.loads((FIX / "drift.report.json").read_bytes())["findings"][0]
+        binding = dict(project_id=request["project_id"], baseline_digest=request["baseline_digest"],
+                       baseline_revision="r1", before=request["snapshot"], finding=finding,
+                       contract=dict(obligation_id="o", frozen_sha256=FROZEN, check_ids=["a"]))
+        evidence = {k + "_sha256": h(k) for k in ("oracle", "plan", "receipt", "artifact", "export")}
+        evidence.update(gate=dict(verdict="failed", source_qualified=True, lineage_status="verified",
+                                  cleanup_status="clean"),
+                        checks=[dict(check_id="a", required=True, reason="expected_mismatch", status="failed",
+                                     observed={"ready": False}, expected={"ready": True})])
+        row = dict(obligation_id="o", repo_id="app", rule_id="core", status="failed", reason="expected_mismatch",
+                   finding_ids=[finding["finding_id"]], evidence=evidence)
+        index = dict(schema="sensei.qa.architecture-evidence/1.0", project_id=request["project_id"],
+                     baseline_digest=request["baseline_digest"], baseline_revision="r1", stage="pre_merge",
+                     snapshot=request["snapshot"], frozen_sha256=FROZEN, rules=[row])
+        self.assertEqual(_qa_row(index, binding, "before")["status"], "failed")
+        for mutation in (lambda i: i["snapshot"][0].update(tree="0"*40),
+                         lambda i: i["snapshot"][0].update(repo_id="another"),
+                         lambda i: i.update(baseline_digest="0"*64),
+                         lambda i: i.update(frozen_sha256="0"*64),
+                         lambda i: i["rules"][0].update(rule_id="other"),
+                         lambda i: i["rules"][0].update(obligation_id="different"),
+                         lambda i: i["rules"][0].update(finding_ids=[]),
+                         lambda i: i["rules"][0]["evidence"].update(checks=[]),
+                         lambda i: i["rules"][0]["evidence"]["checks"][0].update(observed=None),
+                         lambda i: i["rules"][0]["evidence"]["checks"][0].update(expected={"ready": False}),
+                         lambda i: i["rules"][0]["evidence"]["checks"][0].update(required=False),
+                         lambda i: i["rules"][0]["evidence"]["checks"][0].update(check_id="b")):
+            swapped = copy.deepcopy(index)
+            mutation(swapped)
+            with self.assertRaises(CodeSenseiError):
+                _qa_row(swapped, binding, "before")
