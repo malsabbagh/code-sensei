@@ -364,6 +364,8 @@ def main(argv=None):
             result = command(args)
             print(canonical_bytes(envelope(args.command, data=result, operation_key=args.key)).decode()
                   if json_output else json.dumps(result, indent=2))
+            if args.action == "read":
+                return 0
             return 3 if result.get("state") in ("held", "held_unknown", "incomplete") else 0
         if args.command == "autofix-host":
             from .autofix_host import EXTENSION, command

@@ -350,7 +350,8 @@ class Architecture(unittest.TestCase):
         self.assertEqual(held["review"]["status"], "missing")
         self.assertEqual(held["qa"]["after"]["status"], "missing")
         self.assertFalse(held["resolved"])
-        replay = self.cli("read", "--key", "pilot", "--observation", held["observation_sha256"], ok=False)
+        replay = self.cli("read", "--key", "pilot", "--observation", held["observation_sha256"])
+        self.assertEqual(replay["state"], "incomplete")
         self.assertTrue(replay["replayed"])
         self.assertEqual(len(self.calls.read_text().splitlines()), 3)
 
@@ -359,13 +360,14 @@ class Architecture(unittest.TestCase):
         (self.calls.parent / "stale").touch()
         self.cli("run", *args, ok=False)
         self.assertEqual(self.calls.read_text().splitlines(), ["ImplementationPlanner"])
-        self.assertEqual(self.cli("read", "--key", "pilot", ok=False)["state"], "held_unknown")
+        self.assertEqual(self.cli("read", "--key", "pilot")["state"], "held_unknown")
 
     def test_failed_check_consumes_attempt_without_freeze(self):
         args = self.prepare()
         (self.calls.parent / "bad-check").touch()
         result = self.cli("run", *args, ok=False)
         self.assertEqual(result["state"], "held")
+        self.assertEqual(self.cli("read", "--key", "pilot")["state"], "held")
         self.assertNotIn("portable", result)
         self.assertIsNone(result["publication"])
         with Store(self.state, _existing_only=True) as store:
@@ -378,7 +380,7 @@ class Architecture(unittest.TestCase):
         args = self.prepare()
         (self.calls.parent / "multiple").touch()
         self.assertEqual(self.cli("run", *args, ok=False)["code"], "architecture_dispatch_held")
-        held = self.cli("read", "--key", "pilot", ok=False)
+        held = self.cli("read", "--key", "pilot")
         with Store(self.state, _existing_only=True) as store:
             routed = read_story_routing(store, run_id=held["run_id"])
             self.assertEqual(routed["hold"]["reason"], "stage_scope_violation")
@@ -401,7 +403,9 @@ class Architecture(unittest.TestCase):
         request = json.loads((self.root / "request.json").read_bytes())
         original = json.loads((self.root / "report.json").read_bytes())
         view = self.cli("preview", *self.inputs(request, original))
-        result = dict(review=dict(after=request["snapshot"]), portable=dict(repository=str(self.repo)))
+        pin, = request["snapshot"]
+        subject = dict(repo="app", candidate_commit=pin["commit"], candidate_tree=pin["tree"])
+        result = dict(review=dict(after=request["snapshot"]), portable=dict(repository=str(self.repo)), subject=subject)
         for line in (3, 2, None):
             report = report_for(self.root, request, drift=line is not None)
             if line:
@@ -413,6 +417,12 @@ class Architecture(unittest.TestCase):
                                    report=write(self.root / "reaudit.json", report),
                                    approved_baseline=request["baseline_digest"], report_digest=report["report_digest"])
             with patch("code_sensei.architecture_observation._replay", return_value=(h("review"), {})) as replay:
+                for field in ("candidate_commit", "candidate_tree", "repo"):
+                    wrong = dict(result, subject=dict(subject, **{field: "0"*40}))
+                    with self.assertRaises(CodeSenseiError) as error:
+                        _review({}, args, view, wrong, self.root, original)
+                    self.assertEqual(error.exception.code, "architecture_reaudit_mismatch")
+                replay.assert_not_called()
                 observed = _review({}, args, view, result, self.root, original)
             self.assertEqual(replay.call_count, 2)
             self.assertEqual(observed["status"], "failed" if line else "passed")
@@ -471,7 +481,7 @@ class Architecture(unittest.TestCase):
         args = self.prepare()
         (self.calls.parent / "interrupt").touch()
         self.cli("run", *args, ok=False)
-        prior = self.cli("read", "--key", "pilot", ok=False)
+        prior = self.cli("read", "--key", "pilot")
         path = self.cessation(prior)
         flags = ["--key", "pilot", "--cessation", path, "--confirm"]
         self.cli("reconcile", *flags, "0"*64, ok=False)
@@ -514,10 +524,14 @@ class IndependentObservations(unittest.TestCase):
 
     def test_reaudit_rejects_moved_drift(self):
         from code_sensei.architecture_observation import _remaining_drift
-        target = dict(rule_id="core", scope=SCOPE, finding_id="a", disposition="confirmed_drift")
+        target = dict(repo_id="app", rule_id="core", scope=SCOPE, finding_id="a", disposition="confirmed_drift")
         prior = dict(target, scope="other.py", finding_id="b")
         original = [target, prior]
         self.assertEqual(_remaining_drift(target, original, [prior]), [])
+        with self.assertRaises(CodeSenseiError):
+            _remaining_drift(dict(target, scope="different"), original, [])
+        exempt = dict(prior, disposition="approved_exception")
+        self.assertEqual(_remaining_drift(target, [target, exempt], [prior]), ["b"])
         self.assertEqual(_remaining_drift(target, original, [dict(target, disposition="approved_exception")]), [])
         for item in (target, dict(target, finding_id="c"), dict(target, scope="moved.py", finding_id="d"),
                      dict(target, rule_id="other", scope="independent.py", finding_id="e")):
@@ -546,6 +560,26 @@ class IndependentObservations(unittest.TestCase):
             with self.assertRaises(CodeSenseiError) as error:
                 _require_exact_modification(changes, path)
             self.assertEqual(error.exception.code, "stage_scope_violation")
+
+    def test_candidate_check_set_and_bytes(self):
+        from code_sensei.architecture_repair import _verify_developer_checks
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "check.py"
+            path.write_text("pass\n")
+            spec = dict(check_id="ready", path=path.name, sha256=fingerprint(path))
+            auth = dict(plan=dict(checks=[spec]), python=sys.executable)
+            pin = dict(commit="1"*40, tree="2"*40)
+            row = dict(**pin, check_id="ready", status="passed", exit_code=0, phase="candidate",
+                       observed_by="code-sensei-runner", command=f"{sys.executable} -B check.py")
+            _verify_developer_checks(root, pin, auth, [row])
+            for checks in ([], [row, row], [dict(row, check_id="other")], [dict(row, command="other")],
+                           [dict(row, status="failed")], [dict(row, commit="3"*40)], [dict(row, tree="4"*40)]):
+                with self.assertRaises(CodeSenseiError):
+                    _verify_developer_checks(root, pin, auth, checks)
+            path.write_text("raise SystemExit(1)\n")
+            with self.assertRaises(CodeSenseiError):
+                _verify_developer_checks(root, pin, auth, [row])
 
     def test_resolved_route_identity(self):
         from code_sensei.architecture_repair import _verify_routes
@@ -583,6 +617,8 @@ class IndependentObservations(unittest.TestCase):
         after = dict(before, status="passed", evidence=dict(before["evidence"], receipt_sha256=h("new"),
                                                            artifact_sha256=h("b")))
         self.assertEqual(_qa_transition(before, after), "passed")
+        for status in ("unsupported", "manual", "incomplete", "missing"):
+            self.assertEqual(_qa_transition(dict(status=status), after), "incomplete")
         self.assertEqual(_qa_transition(before, dict(after, status="failed")), "failed")
         with self.assertRaises(CodeSenseiError) as error:
             _qa_transition(dict(before, status="passed"), after)

@@ -48,12 +48,16 @@ def _remaining_drift(finding, original, current):
     Both reports have passed native replay. IDs include the rule, path and
     line evidence. Unchanged unrelated findings remain outside this repair.
     """
-    confirmed = {row["finding_id"] for row in original if row["disposition"] == "confirmed_drift"}
-    require(finding["finding_id"] in confirmed, "architecture_reaudit_mismatch")
+    def scope(row):
+        return row["repo_id"], row["rule_id"], row["scope"]
+
+    confirmed = {scope(row): row["finding_id"] for row in original
+                 if row["disposition"] == "confirmed_drift"}
+    target = scope(finding)
+    require(confirmed.get(target) == finding["finding_id"], "architecture_reaudit_mismatch")
     return sorted(row["finding_id"] for row in current
                   if row["disposition"] == "confirmed_drift"
-                  and (row["finding_id"] == finding["finding_id"]
-                       or row["finding_id"] not in confirmed))
+                  and (scope(row) == target or confirmed.get(scope(row)) != row["finding_id"]))
 
 
 def _retain(pending, value):
@@ -67,7 +71,15 @@ def _review(pending, args, view, result, work, original_report):
     original = view["request"]
     request, _ = document(args.request)
     report, raw = document(args.report)
-    require(request == {**original, "snapshot": expected["after"], "mode": "full",
+    subject = result["subject"]
+    repo = original["repo_id"]
+    candidate = dict(repo_id=repo, commit=subject["candidate_commit"], tree=subject["candidate_tree"])
+    vector = [candidate if pin["repo_id"] == repo else pin for pin in original["snapshot"]]
+    require(repo == subject["repo"] == view["finding"]["repo_id"]
+            and expected["after"] == vector == report.get("snapshot")
+            and report.get("repo_id") == repo and report.get("project_id") == original["project_id"],
+            "architecture_reaudit_mismatch")
+    require(request == {**original, "snapshot": vector, "mode": "full",
                         "evaluated_at": request.get("evaluated_at")}
             and instant(request["evaluated_at"]) >= instant(original["evaluated_at"]),
             "architecture_reaudit_mismatch")

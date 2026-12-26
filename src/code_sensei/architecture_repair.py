@@ -185,6 +185,20 @@ def _admit(store, view, run):
     return model, attempt["attempt_id"], task
 
 
+def _verify_developer_checks(root, candidate, auth, checks):
+    approved = {row["check_id"]: row for row in auth["plan"]["checks"]}
+    require(approved and len(checks) == len(approved)
+            and {row.get("check_id") for row in checks} == set(approved),
+            "architecture_check_mismatch")
+    for row in checks:
+        spec = approved[row["check_id"]]
+        require(row.get("status") == "passed" and row.get("exit_code") == 0
+                and row.get("observed_by") == "code-sensei-runner" and row.get("phase") == "candidate"
+                and row.get("commit") == candidate["commit"] and row.get("tree") == candidate["tree"]
+                and row.get("command") == " ".join([auth["python"], "-B", spec["path"]])
+                and fingerprint(root / spec["path"]) == spec["sha256"], "architecture_check_mismatch")
+
+
 def _freeze(store, view, run, attempt, model, staged, proposal):
     subject = staged["subject"]
     req, plan = view["request"], view["authorization_subject"]["plan"]
@@ -194,7 +208,8 @@ def _freeze(store, view, run, attempt, model, staged, proposal):
             == [candidate["commit"], _subject(req)["commit"]], "architecture_lineage_mismatch")
     portable = manifest(root, candidate, subject["base_commit"], subject["diff_sha256"],
                         h(plan["checks"]), h(view["authorization_subject"]))
-    checks = [dict(check_id=c["check_id"], passed=c["status"] == "passed", run_id=run,
+    _verify_developer_checks(root, candidate, view["authorization_subject"], staged["candidate_checks"])
+    checks = [dict(check_id=c["check_id"], passed=True, run_id=run,
                    commit=c["commit"], tree=c["tree"], evidence_sha256=_blob(store, c))
               for c in staged["candidate_checks"]]
     freeze = dict(run_id=run, commit=candidate["commit"], proposal_sha256=proposal,
@@ -344,8 +359,8 @@ def reconcile(store, args):
         # A previously reconciled hold may replay only its exact routing operation
         # if the process stopped before the architecture result was committed.
         hold = native["hold"]
-        require(hold and hold["attempt_id"] == record["attempt_id"]
-                and (native["state"] == "held_unknown" or hold["reconciled"]),
+        require(isinstance(hold, dict) and hold.get("attempt_id") == record["attempt_id"]
+                and (native["state"] == "held_unknown" or hold.get("reconciled") is True),
                 "architecture_already_settled")
         routing.reconcile_dispatch(store, dict(run_id=run, operation_key=run + ":reconcile",
             attempt_id=record["attempt_id"], resolution=proof["resolution"],

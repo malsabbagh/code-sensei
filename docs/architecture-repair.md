@@ -83,7 +83,7 @@ code-sensei --state-dir "$STATE" architecture-repair read --key "$KEY" \
   --observation "$OBSERVATION_SHA" --json
 ```
 
-Exact run replay returns the retained candidate with zero new model calls. Changed inputs under the same key conflict. Use `read` for offline history if inputs moved. Preserve the detached candidate and State. Never clear a reservation to retry. An incomplete observation (exit 3) can be supplemented with a fresh complete evidence pair without another coding attempt. A refused or held run confers no publication rights.
+A successful historical read exits zero and preserves the recorded state, including holds. An attempted run that replays a hold still exits 3. Exact run replay returns the retained candidate with zero new model calls. Changed inputs under the same key conflict. Use `read` for offline history if inputs moved. Preserve the detached candidate and State. Never clear a reservation to retry. An incomplete observation (exit 3) can be supplemented with a fresh complete evidence pair without another coding attempt. A refused or held run confers no publication rights.
 
 After interruption, inspect the exact run and attempt using `story-routing read --run-id` and `staged-workflow status --run-id` with the same State. Unknown dispatch (exit 5 on interruption) blocks overlapping work. Only after independent cessation confirmation may the OS operator supply a closed `sensei.code.architecture-cessation/1.0` JSON document containing `schema`, `run_id`, `attempt_id`, `approval_sha256`, `authority_ref`, `evidence_ref` and `resolution` (`confirmed_ceased_failed` or `confirmed_ceased_cancelled`). Verify the raw proof SHA separately.
 
