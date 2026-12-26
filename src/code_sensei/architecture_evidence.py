@@ -113,6 +113,7 @@ def sources(snapshot, roots, subject, inventory_digest):
         identities[repo] = observed["identity"]
         manifest(root, pin, pin["commit"], sha(b""), h([]), h([]))
         raw = git(root, "ls-tree", "-rz", "--full-tree", pin["commit"], binary=True)
+        require(raw, "architecture_incomplete")
         paths, inventory = {}, []
         for entry in raw.rstrip(b"\0").split(b"\0"):
             header, path = entry.split(b"\t", 1)

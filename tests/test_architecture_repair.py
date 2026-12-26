@@ -9,9 +9,12 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from types import SimpleNamespace
 
 from code_sensei.architecture_evidence import h, sha
 from code_sensei.architecture_repair import fingerprint
+from code_sensei.errors import CodeSenseiError
+from code_sensei.store import Store
 
 FIX = Path(__file__).parent / "fixtures/architecture"
 SCOPE = "core/service.py"
@@ -187,6 +190,27 @@ class Architecture(unittest.TestCase):
                 self.assertEqual(git(self.repo, "status", "--porcelain"), "")
         self.assertFalse(self.state.exists() or self.calls.exists())
 
+    def test_empty_source(self):
+        from code_sensei.architecture_evidence import sources
+        self.repo.mkdir()
+        git(self.repo, "init", "-q", "-b", "main", "--object-format=sha1")
+        git(self.repo, "commit", "-qm", "empty", "--allow-empty")
+        pin = dict(repo_id="app", commit=git(self.repo, "rev-parse", "HEAD"),
+                   tree=git(self.repo, "rev-parse", "HEAD^{tree}"))
+        with self.assertRaises(CodeSenseiError) as error:
+            sources([pin], {"app": self.repo}, "app", h([]))
+        self.assertEqual(error.exception.code, "architecture_incomplete")
+
+    def test_mismatched_anchor(self):
+        golden(self.root)
+        req, rep = self.fixture("drift")
+        for row in (rep["coverage"][0], rep["findings"][0]):
+            row["evidence"][0].update(path="api.txt", blob=git(self.repo, "rev-parse", "HEAD:api.txt"))
+        rep.pop("report_digest")
+        rep["report_digest"] = h(rep)
+        error = self.cli("preview", *self.inputs(req, rep), ok=False)
+        self.assertEqual(error["code"], "architecture_anchor_missing")
+
     def test_corruption(self):
         golden(self.root)
         req, rep = self.fixture("boundary")
@@ -221,7 +245,10 @@ class Architecture(unittest.TestCase):
 
     def test_run(self):
         args = self.prepare()
-        self.cli("run", *args[:-1], "0"*64, ok=False)
+        refused = self.cli("run", *args[:-1], "0"*64, ok=False)
+        self.assertEqual(refused["code"], "architecture_unapproved")
+        with Store(self.state, _existing_only=True) as store:
+            self.assertFalse(store.has_unexpected_settings(set()))
         self.assertFalse(self.calls.exists())
         result = self.cli("run", *args)
         self.assertEqual(result["state"], "candidate_frozen")
@@ -233,6 +260,11 @@ class Architecture(unittest.TestCase):
         self.assertEqual(git(candidate, "diff", "--name-only", "HEAD^", "HEAD"), SCOPE)
         self.assertEqual(self.cli("run", *args)["new_model_calls"], 0)
         self.assertEqual(self.cli("read", "--key", "pilot")["qa"], result["qa"])
+        proof = self.cessation(result)
+        refusal = self.cli("reconcile", "--key", "pilot", "--cessation", proof, "--confirm",
+                           fingerprint(proof), ok=False)
+        self.assertEqual(refusal["code"], "architecture_already_settled")
+        self.assertEqual(self.cli("read", "--key", "pilot")["subject"], result["subject"])
         self.assertEqual(self.cli("run", *args[:-1], "0"*64, ok=False)["code"], "operation_key_conflict")
         self.assertEqual(len(self.calls.read_text().splitlines()), 3)
 
@@ -240,7 +272,19 @@ class Architecture(unittest.TestCase):
         args = self.prepare(manager=True)
         (self.calls.parent / "interrupt").touch()
         self.assertEqual(self.cli("run", *args, ok=False)["code"], "architecture_dispatch_held")
-        self.assertEqual(self.cli("run", *args, ok=False)["state"], "held_unknown")
+        held = self.cli("run", *args, ok=False)
+        self.assertEqual(held["state"], "held_unknown")
+        grant = json.loads((self.root / "plan.json").read_bytes())
+        write(self.root / "plan.json", dict(grant, key="second"))
+        retry = args[:-2]
+        retry[retry.index("--key") + 1] = "second"
+        approved = self.cli("preview", *retry)
+        blocked = self.cli("run", *retry, "--approve", approved["approval_sha256"], ok=False)
+        self.assertEqual(blocked["code"], "architecture_reconciliation_required")
+        self.assertIn(held["pending"], blocked["message"])
+        proof = self.cessation(held)
+        self.assertEqual(self.cli("reconcile", "--key", "pilot", "--cessation", proof,
+                                  "--confirm", fingerprint(proof))["state"], "ceased")
         self.assertEqual(self.calls.read_text().splitlines(), ["ImplementationPlanner"])
 
     def test_stale_head(self):
@@ -265,7 +309,11 @@ class Architecture(unittest.TestCase):
         result = self.cli("run", *args)
         self.assertEqual(result["state"], "candidate_frozen")
         baseline = args[args.index("--baseline"):args.index("--baseline") + 4]
+        with Store(self.state, _existing_only=True) as store, store.guard(result["run_id"], "verify"):
+            busy = self.cli("observe", "--key", "pilot", *baseline, ok=False)
+            self.assertEqual(busy["code"], "operation_in_progress")
         held = self.cli("observe", "--key", "pilot", *baseline, ok=False)
+        self.assertEqual(self.cli("observe", "--key", "pilot", *baseline, ok=False), held)
         self.assertEqual(held["state"], "incomplete")
         self.assertEqual(held["review"]["status"], "missing")
         self.assertEqual(held["qa"]["after"]["status"], "missing")
@@ -329,27 +377,92 @@ class Architecture(unittest.TestCase):
         self.assertEqual(error["code"], "candidate_inventory_unsupported")
         self.assertFalse(self.state.exists() or self.calls.exists())
 
+    def cessation(self, prior):
+        proof = {k: prior[k] for k in ("run_id", "attempt_id", "approval_sha256")}
+        proof.update(schema="sensei.code.architecture-cessation/1.0", authority_ref="fixture-owner",
+                     evidence_ref="fixture-process-exited", resolution="confirmed_ceased_failed")
+        return write(self.root / "proof.json", proof)
+
     def test_reconcile_closes_without_resubmission(self):
         args = self.prepare()
         (self.calls.parent / "interrupt").touch()
         self.cli("run", *args, ok=False)
         prior = self.cli("read", "--key", "pilot", ok=False)
-        proof = {k: prior[k] for k in ("run_id", "attempt_id", "approval_sha256")}
-        proof.update(schema="sensei.code.architecture-cessation/1.0", authority_ref="fixture-owner",
-                     evidence_ref="fixture-process-exited", resolution="confirmed_ceased_failed")
-        path = write(self.root / "proof.json", proof)
+        path = self.cessation(prior)
         flags = ["--key", "pilot", "--cessation", path, "--confirm"]
         self.cli("reconcile", *flags, "0"*64, ok=False)
-        self.assertEqual(self.cli("reconcile", *flags, fingerprint(path))["state"], "ceased")
+        settled = self.cli("reconcile", *flags, fingerprint(path))
+        self.assertEqual(settled["state"], "ceased")
+        from code_sensei.architecture_repair import _finish, _load, _name
+        with Store(self.state, _existing_only=True) as store:
+            name = _name("pilot")
+            claim = _load(store, name)
+            self.assertTrue(_finish(store, name, claim, settled)["replayed"])
+            with self.assertRaises(CodeSenseiError) as error:
+                _finish(store, name, claim, dict(settled, state="held"))
+            self.assertEqual(error.exception.code, "architecture_already_settled")
         self.assertTrue(self.cli("reconcile", *flags, fingerprint(path))["replayed"])
         self.assertEqual(self.cli("run", *args)["state"], "ceased")
         self.assertEqual(self.calls.read_text().splitlines(), ["ImplementationPlanner"])
 
 
 class IndependentObservations(unittest.TestCase):
+    def test_exact_modification_contract(self):
+        from code_sensei.staged_runner import _require_exact_modification
+        path = "core/caf\u00e9.py"
+        entry = dict(path=path, content="pass")
+        _require_exact_modification([entry], path)
+        for changes in ([], [entry, entry], [dict(entry, mode="100755")], [dict(entry, content=None)],
+                        [dict(entry, path=path.upper())], [dict(entry, path="core/cafe\u0301.py")]):
+            with self.assertRaises(CodeSenseiError) as error:
+                _require_exact_modification(changes, path)
+            self.assertEqual(error.exception.code, "stage_scope_violation")
+
+    def test_missing_grant(self):
+        from code_sensei.architecture_repair import _input_digest
+        with self.assertRaises(CodeSenseiError) as error:
+            _input_digest(SimpleNamespace())
+        self.assertEqual(error.exception.code, "architecture_unapproved")
+
+    def test_distinct_artifacts_and_receipts(self):
+        from code_sensei.architecture_observation import _qa_transition
+        before = dict(status="failed", expectations=h("ready"), verifier_sha256=h("qa"),
+                      evidence=dict(oracle_sha256=h("oracle"), receipt_sha256=h("old"), artifact_sha256=h("a")))
+        after = dict(before, status="passed", evidence=dict(before["evidence"], receipt_sha256=h("new"),
+                                                           artifact_sha256=h("b")))
+        self.assertEqual(_qa_transition(before, after), "passed")
+        for key in ("receipt_sha256", "artifact_sha256"):
+            repeated = copy.deepcopy(after)
+            repeated["evidence"][key] = before["evidence"][key]
+            with self.assertRaises(CodeSenseiError) as error:
+                _qa_transition(before, repeated)
+            self.assertEqual(error.exception.code, "architecture_build_mismatch")
+
+    def test_original_build_context(self):
+        from code_sensei.architecture_observation import _build_receipt
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            pin = dict(repo_id="app", commit="1"*40, tree="2"*40)
+            binding = dict(before=[pin], finding=dict(repo_id="app"))
+            evidence = dict(artifact_sha256=h("wheel"))
+            def check(index):
+                return _build_receipt(root / "index.json", index, binding, "before", evidence)
+            with self.assertRaises(CodeSenseiError) as error:
+                check({})
+            self.assertEqual(error.exception.code, "architecture_qa_incomplete")
+            receipt = dict(base_commit=pin["commit"], commit=pin["commit"], tree=pin["tree"],
+                           repository="app", diff_sha256=sha(b""), output_sha256=h("wheel"))
+            for value in (None, dict(receipt, diff_sha256=h("nonempty")), receipt):
+                path = write(root / "context.json", dict(subject=dict(builds=dict(app=dict(receipt=value)))))
+                index = dict(context_sha256=fingerprint(path))
+                if value == receipt:
+                    self.assertEqual(check(index), receipt)
+                else:
+                    with self.assertRaises(CodeSenseiError):
+                        check(index)
+
     def test_evidence_identity_and_mandatory_checks(self):
         from code_sensei.architecture_observation import _qa_row
-        from code_sensei.errors import CodeSenseiError
 
         request = json.loads((FIX / "drift.request.json").read_bytes())
         finding = json.loads((FIX / "drift.report.json").read_bytes())["findings"][0]
@@ -374,6 +487,7 @@ class IndependentObservations(unittest.TestCase):
                          lambda i: i["rules"][0].update(rule_id="other"),
                          lambda i: i["rules"][0].update(obligation_id="different"),
                          lambda i: i["rules"][0].update(finding_ids=[]),
+                         lambda i: i["rules"][0]["evidence"].update(gate=None),
                          lambda i: i["rules"][0]["evidence"].update(checks=[]),
                          lambda i: i["rules"][0]["evidence"]["checks"][0].update(observed=None),
                          lambda i: i["rules"][0]["evidence"]["checks"][0].update(expected={"ready": False}),

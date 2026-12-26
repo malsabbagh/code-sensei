@@ -92,7 +92,7 @@ def _qa_row(index, binding, phase):
             ("oracle_sha256", "plan_sha256", "receipt_sha256", "export_sha256", "artifact_sha256")),
             "architecture_qa_incomplete")
     gate = evidence["gate"]
-    require(gate["source_qualified"] is True and gate["lineage_status"] == "verified"
+    require(type(gate) is dict and gate["source_qualified"] is True and gate["lineage_status"] == "verified"
             and gate["cleanup_status"] == "clean" and gate["verdict"] == row["status"],
             "architecture_qa_incomplete")
     checks = unique(evidence["checks"], lambda c: c["check_id"])
@@ -112,6 +112,38 @@ def _qa_row(index, binding, phase):
             and row["reason"] == ("expected_mismatch" if mismatch else None), "architecture_qa_mismatch")
     return dict(status=row["status"], evidence=evidence,
                 expectations=h({k: c["expected"] for k, c in checks.items()}))
+
+
+def _build_receipt(file, index, binding, phase, evidence):
+    try:
+        context, context_sha = document(Path(file).parent / "context.json")
+        require(context_sha == index["context_sha256"], "architecture_qa_mismatch")
+        repo = binding["finding"]["repo_id"]
+        receipt = context["subject"]["builds"][repo]["receipt"]
+        pin = next(p for p in binding[phase] if p["repo_id"] == repo)
+        base = next(p for p in binding["before"] if p["repo_id"] == repo)
+        # The original source is pinned at both ends of the verified base-to-base
+        # binary diff. Its digest is therefore the digest of zero bytes.
+        require(receipt["base_commit"] == base["commit"] and receipt["commit"] == pin["commit"]
+                and receipt["tree"] == pin["tree"] and receipt["repository"] == repo
+                and receipt["diff_sha256"] == (binding["diff_sha256"] if phase == "after" else sha(b""))
+                and receipt["output_sha256"] == evidence["artifact_sha256"],
+                "architecture_build_mismatch")
+        return receipt
+    except (OSError, KeyError, TypeError, StopIteration):
+        require(False, "architecture_qa_incomplete")
+
+
+def _qa_transition(before, after):
+    if "evidence" not in before or "evidence" not in after:
+        return "incomplete"
+    original, candidate = before["evidence"], after["evidence"]
+    require(before["verifier_sha256"] == after["verifier_sha256"]
+            and before["expectations"] == after["expectations"]
+            and original["oracle_sha256"] == candidate["oracle_sha256"], "architecture_oracle_mismatch")
+    require(original["receipt_sha256"] != candidate["receipt_sha256"]
+            and original["artifact_sha256"] != candidate["artifact_sha256"], "architecture_build_mismatch")
+    return "passed" if (before["status"], after["status"]) == ("failed", "passed") else "failed"
 
 
 def _qa(store, args, binding, work, report_pins):
@@ -135,35 +167,20 @@ def _qa(store, args, binding, work, report_pins):
         except (KeyError, TypeError, AttributeError):
             require(False, "architecture_qa_incomplete")
         if "evidence" in row:
-            context, context_sha = document(Path(file).parent / "context.json")
-            require(context_sha == index["context_sha256"], "architecture_qa_mismatch")
-            repo = binding["finding"]["repo_id"]
-            receipt = context["subject"]["builds"][repo]["receipt"]
-            pin_row = next(p for p in binding[phase] if p["repo_id"] == repo)
-            base = next(p for p in binding["before"] if p["repo_id"] == repo)
-            require(receipt["base_commit"] == base["commit"] and receipt["commit"] == pin_row["commit"]
-                    and receipt["tree"] == pin_row["tree"] and receipt["repository"] == repo
-                    and receipt["diff_sha256"] == (binding["diff_sha256"] if phase == "after" else sha(b""))
-                    and receipt["output_sha256"] == row["evidence"]["artifact_sha256"],
-                    "architecture_build_mismatch")
-            row["build_receipt"] = receipt
+            row["build_receipt"] = _build_receipt(file, index, binding, phase, row["evidence"])
         observations[phase] = dict(**row, index_sha256=pin, retained_sha256=_blob(store, index),
                                    verifier_sha256=binary, lifetime=lifetime)
-    before, after = observations.values()
-    status = "incomplete"
-    if "evidence" in before and "evidence" in after:
-        require(before["verifier_sha256"] == after["verifier_sha256"]
-                and before["expectations"] == after["expectations"]
-                and before["evidence"]["oracle_sha256"] == after["evidence"]["oracle_sha256"]
-                and before["evidence"]["receipt_sha256"] != after["evidence"]["receipt_sha256"],
-                "architecture_oracle_mismatch")
-        status = "passed" if (before["status"], after["status"]) == ("failed", "passed") else "failed"
-    return dict(status=status, **observations)
+    return dict(status=_qa_transition(observations["before"], observations["after"]), **observations)
 
 
 def observe(store, args):
     result = read(store, args.key)
     require(result["state"] == "candidate_frozen", "architecture_not_frozen")
+    with store.guard(result["run_id"], "verify"):
+        return _observe(store, args, result)
+
+
+def _observe(store, args, result):
     view = loads(store.get_blob(result["preview_sha256"]))
     baseline = document(args.baseline)[0]
     require(h(baseline) == args.approved_baseline == view["request"]["baseline_digest"],
@@ -184,8 +201,7 @@ def observe(store, args):
                   cross_repository=len(result["review"]["before"]) > 1, delivery_authorized=False,
                   publication=None, independently_accepted=False, resolved=False, new_model_calls=0)
     identity = h(record)
-    with store.guard(result["run_id"], "verify"):
-        name = _name(args.key) + ":observation:" + identity
-        if not _load(store, name):
-            _save(store, name, record)
+    name = _name(args.key) + ":observation:" + identity
+    if not _load(store, name):
+        _save(store, name, record)
     return dict(**record, observation_sha256=identity)

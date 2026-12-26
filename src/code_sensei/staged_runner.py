@@ -1252,6 +1252,14 @@ def _check_worktree_path_safe(worktree: Path, rel_path: str) -> Path:
     return cursor
 
 
+def _require_exact_modification(changes: list[dict[str, Any]], path: str) -> None:
+    # Exact string equality is intentional. Normalizing or case-folding the
+    # proposed path would admit a different spelling than the approved one.
+    if (len(changes) != 1 or set(changes[0]) != {"path", "content"}
+            or changes[0]["path"] != path or type(changes[0]["content"]) is not str):
+        _refuse("stage_scope_violation", "An exact single-file modification is required.")
+
+
 def _apply_coder_changes(
     worktree: Path,
     changes: list[dict[str, Any]],
@@ -2828,10 +2836,7 @@ def run_staged_workflow(
                 upstream_invalidated.add("Coder")
 
             if exact_modify_path is not None:
-                changes = coder_wire["changes"]
-                if (len(changes) != 1 or changes[0]["path"] != exact_modify_path
-                        or changes[0]["content"] is None):
-                    _refuse("stage_scope_violation", "An exact single-file modification is required.")
+                _require_exact_modification(coder_wire["changes"], exact_modify_path)
             # Clean up previous attempt's isolated worktree before creating a fresh one.
             if final_wt is not None:
                 _remove_worktree(repo_path, final_wt)

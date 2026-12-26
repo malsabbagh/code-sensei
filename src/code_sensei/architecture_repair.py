@@ -197,6 +197,7 @@ def _freeze(store, view, run, attempt, model, staged, proposal):
 
 
 def _input_digest(args):
+    require(getattr(args, "approve", None), "architecture_unapproved")
     return h(dict(inputs=[document(path)[1] if path else None for path in
                           (args.request, args.report, args.baseline, args.manager, args.plan)],
                   finding=args.finding, repos=sorted(args.repo), baseline=args.approved_baseline,
@@ -222,14 +223,15 @@ def execute(store, args):
         source = Path(view["repositories"][repo])
         auth = view["authorization_subject"]
         run = str(uuid.uuid4())
-        record = dict(run_id=run, input_digest=input_digest, approval_sha256=args.approve,
+        record = dict(run_id=run, input_digest=input_digest, approval_sha256=view["approval_sha256"],
                       evidence_mode=auth["plan"]["evidence_mode"],
                       preview_sha256=_blob(store, view), key=args.key)
         path = view["finding"]["scope"]
         lock = h([view["repository_identities"][repo], path])
         with store.guard(str(uuid.uuid5(uuid.NAMESPACE_OID, lock)), "dispatch"):
             pending = "architecture-active:" + lock
-            require(not store.setting(pending), "architecture_reconciliation_required")
+            if store.setting(pending):
+                _reconciliation_required(pending)
             model, attempt, task = _admit(store, view, run)
             record.update(attempt_id=attempt, pending=pending, original_report_sha256=document(args.report)[1],
                           retained_report_sha256=_blob(store, document(args.report)[0]))
@@ -268,8 +270,13 @@ def execute(store, args):
                     result.update(state="held", reason=exc.code, staged_sha256=_blob(store, staged))
             else:
                 result.update(state="held", reason=staged["status"], staged_sha256=_blob(store, staged))
-            _finish(store, name, record, result)
-            return result
+            return _finish(store, name, record, result)
+
+
+def _reconciliation_required(pending):
+    raise CodeSenseiError("architecture_reconciliation_required",
+                          f"Inspect the retained claim {pending} and the original dispatch before proceeding.",
+                          exit_code=3, effect_outcome="unknown")
 
 
 def reconcile(store, args):
@@ -289,26 +296,41 @@ def reconcile(store, args):
             require(prior.get("cessation_sha256") == raw, "architecture_already_settled")
             return read(store, args.key)
         run = record["run_id"]
-        native = routing.read_story_routing(store, run_id=run)
-        if native["active_attempt_id"] and not native["hold"]:
-            routing.record_outcome(store, dict(run_id=run, attempt_id=record["attempt_id"],
-                                                dispatch_sha256=h(record), outcome="unknown"))
+        try:
+            native = routing.read_story_routing(store, run_id=run)
+        except CodeSenseiError as exc:
+            if exc.code != "story_routing_not_found":
+                raise
+            _reconciliation_required(record["pending"])
+        if native["active_attempt_id"] == record["attempt_id"] and not native["hold"]:
+            native = routing.record_outcome(store, dict(run_id=run, attempt_id=record["attempt_id"],
+                                                         dispatch_sha256=h(record), outcome="unknown"))
+        # A previously reconciled hold may replay only its exact routing operation
+        # if the process stopped before the architecture result was committed.
+        hold = native["hold"]
+        require(hold and hold["attempt_id"] == record["attempt_id"]
+                and (native["state"] == "held_unknown" or hold["reconciled"]),
+                "architecture_already_settled")
         routing.reconcile_dispatch(store, dict(run_id=run, operation_key=run + ":reconcile",
             attempt_id=record["attempt_id"], resolution=proof["resolution"],
             cessation_evidence_sha256=_blob(store, proof)))
         result = dict(**record, state="ceased", cessation_sha256=raw, new_model_calls=0,
                       delivery_authorized=False, publication=None, independently_accepted=False)
-        _finish(store, name, record, result)
-        return result
+        return _finish(store, name, record, result)
 
 
 def _finish(store, name, record, result):
     claim = canonical_bytes(dict(sha256=h(record))).decode()
     ref = canonical_bytes(dict(sha256=_blob(store, result))).decode()
     with store.transaction() as db:
-        db.execute("INSERT INTO settings VALUES (?,?)", (name + ":result", ref))
-        released = db.execute("DELETE FROM settings WHERE name=? AND document=?", (record["pending"], claim))
-        require(released.rowcount == 1, "architecture_claim_conflict")
+        prior = store.setting(name + ":result")
+        if prior is None:
+            db.execute("INSERT INTO settings VALUES (?,?)", (name + ":result", ref))
+            released = db.execute("DELETE FROM settings WHERE name=? AND document=?", (record["pending"], claim))
+            require(released.rowcount == 1, "architecture_claim_conflict")
+        else:
+            require(prior == loads(ref), "architecture_already_settled")
+    return read(store, record["key"]) if prior is not None else result
 
 
 def command(args):
