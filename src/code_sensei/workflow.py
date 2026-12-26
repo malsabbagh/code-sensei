@@ -760,7 +760,7 @@ class Workflow:
                 if evidence.get("process_receipt") is not None:
                     ev_proc = evidence["process_receipt"]
                     for field in ("invocation_id", "pid", "pgid", "supervisor_pid", "started_unix_ms", "executable_sha256"):
-                        if field in recorded_proc and ev_proc.get(field) != recorded_proc[field]:
+                        if field in recorded_proc and (field not in ev_proc or ev_proc.get(field) != recorded_proc[field]):
                             raise CodeSenseiError(
                                 "reconcile_identity_mismatch",
                                 f"Evidence process_receipt.{field} does not match the recorded process receipt.",
@@ -816,6 +816,14 @@ class Workflow:
             if eff["kind"] in {"executor.start", "verifier.capture"} and er.get("termination_confirmed") is not True:
                 raise CodeSenseiError("cancellation_unconfirmed", f"Pending effect {eid} requires termination_confirmed=true.", exit_code=5, effect_outcome="uncertain")
             effect_outcomes[eid] = er["outcome"]
+        missing_outcomes = [eid for eid in run["pending_effect_ids"] if eid not in effect_outcomes]
+        if missing_outcomes:
+            raise CodeSenseiError(
+                "reconcile_evidence_incomplete",
+                f"Definitive outcome missing for pending effect(s): {', '.join(missing_outcomes)}.",
+                exit_code=5,
+                effect_outcome="uncertain",
+            )
 
         expected_gen = run["lease_generation"]
         events_to_emit = [("effect.observed", {

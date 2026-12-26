@@ -2158,6 +2158,8 @@ def _map_core_workflow_export(
             ev_next = "hold"
         elif ev_ack in {"dispatched_unacknowledged", "intent_committed", "receipt_staged"}:
             ev_next = "inspect" if authority_mode == "read_only_replica" else "reconcile"
+        elif ev_type in {"run.accepted", "candidate.accepted", "candidate.frozen", "check.passed", "check.failed", "run.completed"}:
+            ev_next = "inspect" if authority_mode == "read_only_replica" else "replay"
         else:
             ev_next = "inspect"
         events.append({
@@ -3001,8 +3003,6 @@ def reconcile_held_workspace_run(
     native_run_id = manifest["native_run_id"]
     if evidence["run_id"] != native_run_id:
         _refuse("reconcile_identity_mismatch", "Evidence run_id does not match workspace manifest native_run_id.", exit_code=4)
-    if evidence["subject_ref"] != manifest["subject_ref"]:
-        _refuse("subject_mismatch", "Evidence subject_ref does not match workspace manifest subject_ref.", exit_code=4)
 
     state_dir = _resolve_run_state_dir(rdir, manifest)
     receipt_key = f"workspace-reconcile-held:{native_run_id}:{operation_key}"
@@ -3015,15 +3015,8 @@ def reconcile_held_workspace_run(
         def _finalize_manifest_and_export(base_result: dict[str, Any], *, restore_manifest: bool, do_export: bool) -> dict[str, Any]:
             result = dict(base_result)
             if restore_manifest:
-                now_fin = _now()
-                cur_manifest = validate_run_manifest(_load_json_no_symlink(manifest_path))
-                if cur_manifest["writer_eligibility"] != "eligible_native_owner":
-                    updated_manifest = dict(cur_manifest)
-                    updated_manifest["writer_eligibility"] = "eligible_native_owner"
-                    updated_manifest["freshness"] = {"mode": "fresh_readback", "observed_at": now_fin}
-                    updated_manifest["updated_at"] = now_fin
-                    validate_run_manifest(updated_manifest)
-                    _atomic_write_private(manifest_path, _canonical_json(updated_manifest), immutable=False)
+                # RS-3075F6: Persist manifest_restored=True BEFORE mutating manifest.json,
+                # never mutating the manifest ahead of its durable receipt.
                 native_store.set_setting(
                     receipt_key,
                     {
@@ -3033,6 +3026,15 @@ def reconcile_held_workspace_run(
                         "result": result,
                     },
                 )
+                now_fin = _now()
+                cur_manifest = validate_run_manifest(_load_json_no_symlink(manifest_path))
+                if cur_manifest["writer_eligibility"] != "eligible_native_owner":
+                    updated_manifest = dict(cur_manifest)
+                    updated_manifest["writer_eligibility"] = "eligible_native_owner"
+                    updated_manifest["freshness"] = {"mode": "fresh_readback", "observed_at": now_fin}
+                    updated_manifest["updated_at"] = now_fin
+                    validate_run_manifest(updated_manifest)
+                    _atomic_write_private(manifest_path, _canonical_json(updated_manifest), immutable=False)
             if do_export:
                 corr_id = correlation_id or f"CORR-{run_namespace}"
                 export_result = export_code_run_to_workspace(
@@ -3054,21 +3056,7 @@ def reconcile_held_workspace_run(
                 )
             return result
 
-        prior = native_store.setting(receipt_key)
-        if isinstance(prior, dict):
-            if prior.get("evidence_digest") != ev_digest:
-                _refuse("operation_key_conflict", "Operation key was already used for different reconciliation evidence.", exit_code=4)
-            need_manifest = prior.get("manifest_restored") is not True
-            need_export = prior.get("export_completed") is not True
-            if need_manifest or need_export:
-                return _finalize_manifest_and_export(
-                    prior["result"],
-                    restore_manifest=need_manifest,
-                    do_export=need_export,
-                )
-            return prior["result"]
-
-        # Branch 1: Core workflow run in runs table.
+        # Inspect native core run existence BEFORE any manifest-only subject acceptance (RS-69C91E).
         run_exists = False
         try:
             run_doc = native_store.run(native_run_id)
@@ -3078,18 +3066,37 @@ def reconcile_held_workspace_run(
                 raise
             run_doc = None
 
+        if run_exists and run_doc is not None:
+            if (
+                manifest["subject_ref"] != run_doc["spec_digest"]
+                or evidence["subject_ref"] != run_doc["spec_digest"]
+                or (evidence.get("spec_digest") is not None and evidence["spec_digest"] != run_doc["spec_digest"])
+            ):
+                _refuse("subject_mismatch", "Evidence and workspace manifest subject_ref must match the core workflow run spec_digest.", exit_code=4)
+        elif evidence["subject_ref"] != manifest["subject_ref"]:
+            _refuse("subject_mismatch", "Evidence subject_ref does not match workspace manifest subject_ref.", exit_code=4)
+
+        prior = native_store.setting(receipt_key)
+        if isinstance(prior, dict):
+            if prior.get("evidence_digest") != ev_digest:
+                _refuse("operation_key_conflict", "Operation key was already used for different reconciliation evidence.", exit_code=4)
+            cur_elig = validate_run_manifest(_load_json_no_symlink(manifest_path))["writer_eligibility"]
+            need_manifest = prior.get("manifest_restored") is not True or cur_elig != "eligible_native_owner"
+            need_export = prior.get("export_completed") is not True
+            if need_manifest or need_export:
+                return _finalize_manifest_and_export(
+                    prior["result"],
+                    restore_manifest=need_manifest,
+                    do_export=need_export,
+                )
+            return prior["result"]
+
         outcome = evidence["outcome"]
         ack_state = "acknowledged"
         eff_cert = "not_sent" if outcome == "not_sent" else "confirmed"
         next_action = "inspect"
 
         if run_exists and run_doc is not None:
-            # RS-6EB42A: Consistently enforce BOTH manifest.subject_ref and evidence.subject_ref
-            # (and optional evidence.spec_digest) against run_doc["spec_digest"] across ALL branches.
-            if manifest["subject_ref"] != run_doc["spec_digest"] or evidence["subject_ref"] != run_doc["spec_digest"]:
-                _refuse("subject_mismatch", "Evidence and workspace manifest subject_ref must match the core workflow run spec_digest.", exit_code=4)
-            if evidence.get("spec_digest") is not None and evidence["spec_digest"] != run_doc["spec_digest"]:
-                _refuse("subject_mismatch", "Evidence spec_digest does not match core workflow run.", exit_code=4)
             if expected_revision is None:
                 _refuse("revision_required", "Core workflow reconciliation requires explicit expected_revision.", exit_code=2)
             if type(expected_revision) is not int or expected_revision < 0:
@@ -3147,6 +3154,9 @@ def reconcile_held_workspace_run(
             staged_key = "staged-workflow-checkpoint:" + native_run_id
             journal = native_store.setting(staged_key)
             if isinstance(journal, dict):
+                expected_rev = journal.get("revision") if isinstance(journal.get("revision"), int) else manifest.get("admitted_revision")
+                if expected_revision is not None and isinstance(expected_rev, int) and expected_revision != expected_rev:
+                    _refuse("revision_conflict", "Inspect the current staged revision before reconciliation.", exit_code=4)
                 if evidence["lease_generation"] != 0:
                     _refuse("lease_conflict", "Staged workflow run has lease_generation 0.", exit_code=4)
                 if outcome not in {"failed", "cancelled", "not_sent"}:
@@ -3235,6 +3245,9 @@ def reconcile_held_workspace_run(
                 next_action = "inspect"
             else:
                 # Branch 3: Workspace-level hold only (no native run row or staged journal).
+                expected_rev = manifest.get("revision") if isinstance(manifest.get("revision"), int) else manifest.get("admitted_revision")
+                if expected_revision is not None and isinstance(expected_rev, int) and expected_revision != expected_rev:
+                    _refuse("revision_conflict", "Inspect the current workspace revision before reconciliation.", exit_code=4)
                 if manifest["writer_eligibility"] != "held_requires_reconcile":
                     _refuse("reconcile_not_held", "Workspace run is not in a held state.", exit_code=3)
                 if evidence["lease_generation"] != 0:

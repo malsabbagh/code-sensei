@@ -1985,6 +1985,8 @@ class HeldOperationReconciliationTests(unittest.TestCase):
                 ("wrong schema", self._evidence_for(fx, schema="sensei.reconcile.evidence/9.9"), "reconcile_evidence_invalid"),
                 ("unexpected extra field", self._evidence_for(fx, extra="nope"), "reconcile_evidence_invalid"),
                 ("mismatched process_receipt pid", self._evidence_for(fx, process_receipt={**fx["process_receipt"], "pid": 123456}), "reconcile_identity_mismatch"),
+                ("suppressed process_receipt executable_sha256", self._evidence_for(fx, process_receipt={k: v for k, v in fx["process_receipt"].items() if k != "executable_sha256"}), "reconcile_identity_mismatch"),
+                ("suppressed process_receipt invocation_id", self._evidence_for(fx, process_receipt={k: v for k, v in fx["process_receipt"].items() if k != "invocation_id"}), "reconcile_identity_mismatch"),
             ]
             for label, bad_ev, expected_code in cases:
                 with self.subTest(label=label):
@@ -2137,11 +2139,23 @@ class HeldOperationReconciliationTests(unittest.TestCase):
             "workspace", "reconcile",
             "--run-namespace", ws["run_namespace"],
             "--key", "cli-rec-bad",
-            "--expected-revision", "0",
+            "--expected-revision", "1",
             "--evidence", str(ev_bad_path),
         )
         self.assertEqual(rc_bad, 5)
         self.assertEqual(out_bad["errors"][0]["code"], "reconcile_evidence_ambiguous")
+
+        # Mismatched expected_revision on staged workflow must fail closed (revision_conflict).
+        rc_rev, out_rev = _run_cli(
+            "--sensei-dir", str(self.ws_root), "--json",
+            "workspace", "reconcile",
+            "--run-namespace", ws["run_namespace"],
+            "--key", "cli-rec-bad-rev",
+            "--expected-revision", "99",
+            "--evidence", str(ev_path),
+        )
+        self.assertEqual(rc_rev, 4)
+        self.assertEqual(out_rev["errors"][0]["code"], "revision_conflict")
 
         # Valid CLI call settles staged hold without redispatch.
         rc_ok, out_ok = _run_cli(
@@ -2149,7 +2163,7 @@ class HeldOperationReconciliationTests(unittest.TestCase):
             "workspace", "reconcile",
             "--run-namespace", ws["run_namespace"],
             "--key", "cli-rec-ok",
-            "--expected-revision", "0",
+            "--expected-revision", "1",
             "--evidence", str(ev_path),
         )
         self.assertEqual(rc_ok, 0)
@@ -2284,6 +2298,61 @@ class HeldOperationReconciliationTests(unittest.TestCase):
         self.assertIn("export", res_cr2)
         self.assertEqual(json.loads(mpath_cr2.read_text(encoding="utf-8"))["writer_eligibility"], "eligible_native_owner")
 
+        # 2. RS-5B5966: Crash after manifest_restored=True receipt write BEFORE manifest rewrite
+        #    -> retry still checks actual manifest writer_eligibility, restores it, and exports idempotently.
+        fx_cr3 = self._create_held_core_run(with_dead_process=True, wrap_workspace=True, hold_manifest=True)
+        ev_cr3 = self._evidence_for(fx_cr3, outcome="cancelled")
+        op_cr3 = "rec-crash-manifest-flag-ahead"
+        with Store(fx_cr3["state_dir"]) as st3:
+            st3.set_setting(
+                f"workspace-reconcile-held:{fx_cr3['run_id']}:{op_cr3}",
+                {
+                    "evidence_digest": digest(ev_cr3),
+                    "manifest_restored": True,
+                    "export_completed": False,
+                    "result": {
+                        "reconciled": True,
+                        "redispatched": False,
+                        "new_attempts": 0,
+                        "run_namespace": fx_cr3["ws"]["run_namespace"],
+                        "run_id": fx_cr3["run_id"],
+                        "operation_key": op_cr3,
+                        "evidence_digest": digest(ev_cr3),
+                        "outcome": "cancelled",
+                        "acknowledgment_state": "acknowledged",
+                        "effect_certainty": "confirmed",
+                        "next_safe_action": "inspect",
+                        "writer_eligibility": "eligible_native_owner",
+                    },
+                },
+            )
+        mpath_cr3 = Path(fx_cr3["ws"]["run_dir"]) / wsc.RUN_MANIFEST_FILENAME
+        self.assertEqual(json.loads(mpath_cr3.read_text(encoding="utf-8"))["writer_eligibility"], "held_requires_reconcile")
+        res_cr3 = wsc.reconcile_held_workspace_run(
+            self.ws_root,
+            run_namespace=fx_cr3["ws"]["run_namespace"],
+            operation_key=op_cr3,
+            evidence=ev_cr3,
+            expected_revision=fx_cr3["run"]["revision"],
+        )
+        self.assertTrue(res_cr3["reconciled"])
+        self.assertIn("export", res_cr3)
+        self.assertEqual(json.loads(mpath_cr3.read_text(encoding="utf-8"))["writer_eligibility"], "eligible_native_owner")
+
+        # 2. RS-026BAC: Historical non-held events preserve replay hint.
+        with Store(fx_cr3["state_dir"]) as st3_ev:
+            fake_acc_evs = [
+                {"event_id": "ea1", "seq": 1, "type": "candidate.frozen", "at": "2026-12-26T00:00:00Z"},
+                {"event_id": "ea2", "seq": 2, "type": "run.accepted", "at": "2026-12-26T00:00:01Z"},
+            ]
+            with mock.patch.object(Store, "events", return_value=fake_acc_evs):
+                _, exported_acc = wsc._map_core_workflow_export(
+                    st3_ev, fx_cr3["ws"]["manifest"], Path(fx_cr3["ws"]["run_dir"]), run_id=fx_cr3["run_id"], correlation_id="CORR-ACC"
+                )
+        for ev_item in exported_acc:
+            self.assertEqual(ev_item["acknowledgment_state"], "acknowledged")
+            self.assertEqual(ev_item["next_safe_action"], "replay")
+
         # 3. RS-6349E6: Omitted --expected-revision rejected on CLI and core API path.
         ev_rev_path = self.root / "ev-rev.json"
         ev_rev_path.write_text(json.dumps(self._evidence_for(fx_cr)), encoding="utf-8")
@@ -2358,7 +2427,7 @@ class HeldOperationReconciliationTests(unittest.TestCase):
             self.ws_root,
             run_namespace=ws_st["run_namespace"],
             operation_key="rec-top-staged",
-            expected_revision=0,
+            expected_revision=1,
             evidence={
                 "schema": "sensei.reconcile.evidence/1.0",
                 "run_id": st_run_id,
