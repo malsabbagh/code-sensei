@@ -68,13 +68,15 @@ def _init_repo(root: Path) -> tuple[Path, str]:
     (repo / "scripts" / "tool.sh").write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
     (repo / "tests").mkdir()
     (repo / "tests" / "check_math.py").write_text(
-        "import sys\n"
+        "import json, sys\n"
         "from pathlib import Path\n"
         "sys.path.insert(0, str(Path('src').resolve()))\n"
         "import math_ops\n"
         "got = math_ops.add(2, 3)\n"
         "if got != 5:\n"
         "    print(f'ASSERTION_FAILED expected=5 got={got}', file=sys.stderr)\n"
+        "    print(json.dumps({'schema': 'sensei.code.assertion-failure/1.0', 'check_id': 'chk-math', "
+        "'outcome_ids': ['ac-add'], 'expected': 5, 'observed': got}))\n"
         "    raise SystemExit(1)\n"
         "print('OK')\n",
         encoding="utf-8",
@@ -157,6 +159,7 @@ def _base_task(
             {
                 "check_id": "chk-math",
                 "command": [sys.executable, "tests/check_math.py"],
+                "repair_evidence": "sensei.code.assertion-failure/1.0",
                 "kind": "behavioral",
                 "mandatory": True,
                 "phase": "candidate",
@@ -346,11 +349,21 @@ class Round2FailedCheckRepairTests(unittest.TestCase):
 
     def test_nonrepairable_mandatory_check_failures_do_not_loop_coder(self) -> None:
         cases = [
-            ("missing_bin", ["nonexistent-code-sensei-check-bin-xyz"]),
-            ("timeout", [sys.executable, "-c", "import time; time.sleep(5)"]),
-            ("exit_127", [sys.executable, "-c", "raise SystemExit(127)"]),
+            ("missing_bin", ["nonexistent-code-sensei-check-bin-xyz"], "executable_not_found"),
+            ("missing_driver", [sys.executable, "-B", "--", "tests/unavailable.py"], "python_script_not_found"),
+            ("missing_dep", [sys.executable, "-c", "import unavailable_fixture_dependency"], "assertion_evidence_missing"),
+            ("opaque_exit_1", [sys.executable, "-c", "raise SystemExit(1)"], "assertion_evidence_missing"),
+            ("unbound_marker", [sys.executable, "-c",
+                                "import sys; print('ASSERTION_FAILED expected=5 got=6', file=sys.stderr); sys.exit(1)"],
+             "assertion_evidence_missing"),
+            ("no_tests", [sys.executable, "-m", "unittest", "discover", "-s", "tests", "-p", "nomatch*"],
+             "no_tests_executed"),
+            ("collection_error", [sys.executable, "-m", "unittest", "not_provisioned_tests"],
+             "assertion_evidence_missing"),
+            ("timeout", [sys.executable, "-c", "import time; time.sleep(5)"], "timed_out"),
+            ("exit_127", [sys.executable, "-c", "raise SystemExit(127)"], "signal_or_exec_exit"),
         ]
-        for label, cmd in cases:
+        for label, cmd, reason in cases:
             with self.subTest(label=label):
                 with tempfile.TemporaryDirectory(prefix=f"cs-r2-nonrep-{label}-") as tmp:
                     root = Path(tmp)
@@ -394,7 +407,68 @@ class Round2FailedCheckRepairTests(unittest.TestCase):
                     self.assertEqual(res["attempts"], 1)
                     self.assertEqual(res["repairs_performed"], 0)
                     self.assertEqual(res["repair_blocked_reason"], "nonrepairable_check_failure")
+                    self.assertIn(reason, res["candidate_checks"][0]["detail"])
                     self.assertEqual(calls, ["ImplementationPlanner", "Coder", "SelfReviewer"])
+
+    def test_assertion_report_binds_check_outcomes_and_genuine_mismatch(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="cs-r2-assertion-contract-") as tmp:
+            repo, base = _init_repo(Path(tmp))
+            tree = _git(repo, "rev-parse", "HEAD^{tree}")
+            contract = "sensei.code.assertion-failure/1.0"
+            original = {"schema": contract, "check_id": "chk-math", "outcome_ids": ["ac-add"],
+                        "expected": 5, "observed": 6}
+            for label, report, declared, exit_code, proved in [
+                ("good", original, True, 1, True),
+                ("wrong-check", {**original, "check_id": "other"}, True, 1, False),
+                ("wrong-outcome", {**original, "outcome_ids": ["different"]}, True, 1, False),
+                ("equal-result", {**original, "observed": 5}, True, 1, False),
+                ("truncated", "{", True, 1, False),
+                ("not-declared", original, False, 1, False),
+                ("wrong-exit", original, True, 2, False),
+            ]:
+                with self.subTest(label=label):
+                    report_text = report if type(report) is str else json.dumps(report)
+                    chk = {
+                        **_base_task()["checks"][0],
+                        "command": [sys.executable, "-c", f"print({report_text!r}); raise SystemExit({exit_code})"],
+                    }
+                    if not declared:
+                        del chk["repair_evidence"]
+                    obs, meta = _run_independent_checks_with_diagnostics(
+                        repo, [chk], phase="candidate", commit=base, tree=tree,
+                    )
+                    self.assertEqual(obs[0]["status"], "failed")
+                    self.assertTrue(obs[0]["evidence_digest"])
+                    self.assertEqual(meta["chk-math"]["reason"], "assertion_report" if proved else "assertion_evidence_missing")
+
+    def test_unittest_assertion_not_import_or_collection_error(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="cs-r2-unittest-evidence-") as tmp:
+            repo, base = _init_repo(Path(tmp))
+            (repo / "tests" / "observed_tests.py").write_text(
+                "import unittest\nclass Check(unittest.TestCase):\n"
+                "    def test_value(self):\n        self.assertEqual(1, 2)\n", encoding="utf-8",
+            )
+            tree = _git(repo, "rev-parse", "HEAD^{tree}")
+            for name, flags, reason in (
+                ("observed_tests", [], "unittest_assertion_failure"),
+                ("observed_tests", ["-X", "faulthandler"], "unittest_assertion_failure"),
+                ("observed_tests", ["-W", "error::DeprecationWarning", "-B"], "unittest_assertion_failure"),
+                ("observed_tests", ["-Xdev", "-OB"], "unittest_assertion_failure"),
+                ("observed_tests", ["-bb", "-E"], "unittest_assertion_failure"),
+                ("observed_tests", ["-O"], "unittest_assertion_failure"),
+                ("not_present", [], "assertion_evidence_missing"),
+            ):
+                with self.subTest(name=name, flags=flags):
+                    chk = {
+                        **_base_task()["checks"][0],
+                        "command": [sys.executable, *flags, "-m", "unittest", f"tests/{name}.py"],
+                    }
+                    del chk["repair_evidence"]
+                    obs, meta = _run_independent_checks_with_diagnostics(
+                        repo, [chk], phase="candidate", commit=base, tree=tree,
+                    )
+                    self.assertEqual(obs[0]["exit_code"], 1)
+                    self.assertEqual(meta["chk-math"]["reason"], reason)
 
     def test_self_reviewer_finding_only_repair_and_unauthorized_edit_refusal(self) -> None:
         with tempfile.TemporaryDirectory(prefix="cs-r2-sr-") as tmp:
