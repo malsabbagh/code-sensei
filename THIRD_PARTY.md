@@ -40,3 +40,19 @@ The seven files under `tests/fixtures/review-correspondence/v1` are an unmodifie
 from ReviewSensei. The adjacent `LICENSE` retains its MIT notice. The vector's
 receipt recursively binds the original request, candidate, patch, inventory,
 result and outcome. No runtime import or approval capability is conferred.
+
+The architecture v1 request, baseline and report JSON schemas in
+`src/code_sensei/resources/schemas/v2.14/` and the 17 golden JSON files in
+`tests/fixtures/architecture/` are unmodified shared
+[ReviewSensei R1](https://github.com/malsabbagh/review-sensei/tree/8899cf796637e1aaa1b80a04a9e681703199964d)
+data. Only the three schemas ship in the runtime wheel. The reviewed 0.9.11
+pilot wheel has SHA-256 `967a478e7301424887066846f31c32763e2c9ff172beddec35110b960d6cc35a`.
+Its MIT notice is byte-identical to the included [LICENSE](LICENSE).
+No ReviewSensei implementation is bundled. The optional published review
+extra and the separately installed architecture verifier are independent.
+
+The synthetic `tests/fixtures/architecture/qa-frozen.json` is the Q2
+[QA Sensei](https://github.com/malsabbagh/qa-sensei/tree/67f872aac70fe5f6406f02dd7123ef5c76ae24a7)
+pilot design for the disposable layer-pilot package. The included MIT
+notice is identical. This test input ships only in the source distribution.
+Its fixture approval confers no permission on a product repository.
