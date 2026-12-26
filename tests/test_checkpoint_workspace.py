@@ -2117,6 +2117,10 @@ class HeldOperationReconciliationTests(unittest.TestCase):
                 )
             journal = st.setting(_ckpt_key(run_id))
             subject_ref = journal["task_digest"]
+            st.set_setting(
+                f"workspace-bound-subject:{run_id}",
+                {"run_id": run_id, "subject_ref": subject_ref, "bound_at": "2026-12-26T00:00:00Z"},
+            )
             held_stage = next(
                 v for v in journal["stages"].values()
                 if v.get("acknowledgment_state") in {"unknown", "dispatched_unacknowledged"}
@@ -2726,6 +2730,125 @@ class HeldOperationReconciliationTests(unittest.TestCase):
             )
         self.assertEqual(ctx_ub.exception.code, "reconcile_unverifiable_subject")
         self.assertEqual(ctx_ub.exception.exit_code, 3)
+
+        # 7. RS-58E085: Staged journal with subject_ref != task_digest refuses subject_mismatch.
+        st3_id = str(uuid.uuid4())
+        ws_st3 = wsc.init_code_run_workspace(
+            self.ws_root, repository_id="github:demo/staged-div-subj", native_run_id=st3_id, subject_ref="1" * 64
+        )
+        with Store(ws_st3["state_dir"]) as st3_s:
+            st3_uuid = hashlib.sha256(st3_s.store_uuid.encode("utf-8")).hexdigest()
+            st3_s.set_setting(
+                f"staged-workflow-checkpoint:{st3_id}",
+                {
+                    "operation_key": "op-st3",
+                    "subject_ref": "1" * 64,
+                    "task_digest": "2" * 64,
+                    "stages": {
+                        "attempt": {
+                            "workspace_stage_id": "code:attempt",
+                            "sequence": 1,
+                            "acknowledgment_state": "unknown",
+                            "execution_state": "unknown",
+                            "effect_certainty": "unknown",
+                            "next_safe_action": "hold",
+                            "native_operation_id": "att-st3",
+                        }
+                    },
+                },
+            )
+        mpath_st3 = Path(ws_st3["run_dir"]) / wsc.RUN_MANIFEST_FILENAME
+        mdoc_st3 = json.loads(mpath_st3.read_text(encoding="utf-8"))
+        mdoc_st3["writer_eligibility"] = "held_requires_reconcile"
+        mpath_st3.write_text(json.dumps(mdoc_st3, sort_keys=True), encoding="utf-8")
+        with self.assertRaises(CodeSenseiError) as ctx_st3:
+            wsc.reconcile_held_workspace_run(
+                self.ws_root,
+                run_namespace=ws_st3["run_namespace"],
+                operation_key="rec-st3",
+                expected_revision=1,
+                evidence=self._raw_sign(Path(ws_st3["state_dir"]), {
+                    "schema": "sensei.reconcile.evidence/1.0",
+                    "run_id": st3_id,
+                    "attempt_id": "att-st3",
+                    "operation_key": "op-st3",
+                    "subject_ref": "1" * 64,
+                    "store_uuid_sha256": st3_uuid,
+                    "lease_generation": 0,
+                    "termination_confirmed": True,
+                    "outcome": "failed",
+                }),
+            )
+        self.assertEqual(ctx_st3.exception.code, "subject_mismatch")
+
+        # 8. RS-851735: Crash window with status=pending_manifest_restore, export_completed=True,
+        #    manifest_restored=False, manifest already eligible_native_owner -> retry completes
+        #    with ZERO redundant export_code_run_to_workspace calls.
+        fx_skip = self._create_held_core_run(with_dead_process=True, wrap_workspace=True, hold_manifest=False)
+        ev_skip = self._evidence_for(fx_skip, outcome="cancelled")
+        op_skip = "rec-skip-redundant-export"
+        with Store(fx_skip["state_dir"]) as st_skip:
+            st_skip.set_setting(
+                f"workspace-reconcile-held:{fx_skip['run_id']}:{op_skip}",
+                {
+                    "evidence_digest": digest(ev_skip),
+                    "status": "pending_manifest_restore",
+                    "manifest_restored": False,
+                    "export_completed": True,
+                    "result": {
+                        "reconciled": True,
+                        "redispatched": False,
+                        "new_attempts": 0,
+                        "run_namespace": fx_skip["ws"]["run_namespace"],
+                        "run_id": fx_skip["run_id"],
+                        "operation_key": op_skip,
+                        "evidence_digest": digest(ev_skip),
+                        "outcome": "cancelled",
+                        "acknowledgment_state": "acknowledged",
+                        "effect_certainty": "confirmed",
+                        "next_safe_action": "inspect",
+                        "writer_eligibility": "eligible_native_owner",
+                    },
+                },
+            )
+        export_calls = []
+        orig_export = wsc.export_code_run_to_workspace
+
+        def _spy_export(*args, **kwargs):
+            export_calls.append((args, kwargs))
+            return orig_export(*args, **kwargs)
+
+        with mock.patch("code_sensei.workspace_checkpoint.export_code_run_to_workspace", side_effect=_spy_export):
+            res_skip = wsc.reconcile_held_workspace_run(
+                self.ws_root,
+                run_namespace=fx_skip["ws"]["run_namespace"],
+                operation_key=op_skip,
+                expected_revision=fx_skip["run"]["revision"],
+                evidence=ev_skip,
+            )
+        self.assertTrue(res_skip["reconciled"])
+        self.assertEqual(len(export_calls), 0)
+        with Store(fx_skip["state_dir"], _lookup_only=True) as st_skip_chk:
+            rec_skip = st_skip_chk.setting(f"workspace-reconcile-held:{fx_skip['run_id']}:{op_skip}")
+            self.assertEqual(rec_skip["status"], "completed")
+
+        # 9. RS-97D83E: effect.prepared / attempt.prepared export intent_committed + inspect.
+        with Store(fx_skip["state_dir"]) as st_ev9:
+            fake_prep_evs = [
+                {"event_id": "ep1", "seq": 1, "type": "effect.prepared", "at": "2026-12-26T00:00:00Z"},
+                {"event_id": "ep2", "seq": 2, "type": "attempt.prepared", "at": "2026-12-26T00:00:01Z"},
+                {"event_id": "ep3", "seq": 3, "type": "intent.committed", "at": "2026-12-26T00:00:02Z"},
+            ]
+            with mock.patch.object(Store, "events", return_value=fake_prep_evs):
+                _, exported_prep = wsc._map_core_workflow_export(
+                    st_ev9, fx_skip["ws"]["manifest"], Path(fx_skip["ws"]["run_dir"]), run_id=fx_skip["run_id"], correlation_id="CORR-PREP"
+                )
+        prep_by_id = {e["event_id"]: e for e in exported_prep}
+        for eid in ("ep1", "ep2"):
+            self.assertEqual(prep_by_id[eid]["acknowledgment_state"], "intent_committed")
+            self.assertEqual(prep_by_id[eid]["next_safe_action"], "inspect")
+        self.assertEqual(prep_by_id["ep3"]["acknowledgment_state"], "intent_committed")
+        self.assertEqual(prep_by_id["ep3"]["next_safe_action"], "reconcile")
 
 
 if __name__ == "__main__":

@@ -2162,6 +2162,8 @@ def _map_core_workflow_export(
             ev_ack = "unknown"
         if ev_ack == "unknown":
             ev_next = "hold"
+        elif ev_type in {"run.created", "attempt.planned", "attempt.prepared", "effect.prepared"}:
+            ev_next = "inspect"
         elif ev_ack in {"dispatched_unacknowledged", "intent_committed", "receipt_staged"}:
             ev_next = "inspect" if authority_mode == "read_only_replica" else "reconcile"
         elif ev_type in {"run.accepted", "candidate.accepted", "candidate.frozen", "check.passed", "check.failed", "run.completed"}:
@@ -3091,23 +3093,27 @@ def reconcile_held_workspace_run(
                 )
             now_fin = _now()
             cur_manifest = validate_run_manifest(_load_json_no_symlink(manifest_path))
-            if cur_manifest["writer_eligibility"] != "eligible_native_owner":
+            already_restored = cur_manifest["writer_eligibility"] == "eligible_native_owner"
+            if not already_restored:
                 updated_manifest = dict(cur_manifest)
                 updated_manifest["writer_eligibility"] = "eligible_native_owner"
                 updated_manifest["freshness"] = {"mode": "fresh_readback", "observed_at": now_fin}
                 updated_manifest["updated_at"] = now_fin
                 validate_run_manifest(updated_manifest)
                 _atomic_write_private(manifest_path, _canonical_json(updated_manifest), immutable=False)
-            corr_id = correlation_id or f"CORR-{run_namespace}"
-            final_export = export_code_run_to_workspace(
-                sensei_root,
-                run_namespace=run_namespace,
-                store=native_store,
-                correlation_id=corr_id,
-                rebuild_status=True,
-                _finalize_operation_key=operation_key,
-            )
-            result["export"] = final_export
+            # RS-851735: Skip redundant final_export when export was already completed
+            # and manifest.json was already flipped before a crash.
+            if do_export or not already_restored:
+                corr_id = correlation_id or f"CORR-{run_namespace}"
+                final_export = export_code_run_to_workspace(
+                    sensei_root,
+                    run_namespace=run_namespace,
+                    store=native_store,
+                    correlation_id=corr_id,
+                    rebuild_status=True,
+                    _finalize_operation_key=operation_key,
+                )
+                result["export"] = final_export
             native_store.set_setting(
                 receipt_key,
                 {
@@ -3139,10 +3145,24 @@ def reconcile_held_workspace_run(
             if manifest["subject_ref"] != run_doc["spec_digest"] or ev_body["subject_ref"] != run_doc["spec_digest"]:
                 _refuse("subject_mismatch", "Evidence and workspace manifest subject_ref must match the core workflow run spec_digest.", exit_code=4)
         elif isinstance(journal_probe, dict):
-            # RS-415D24: Staged journal must carry an authoritative native store subject (never manifest alone).
-            auth_subject = journal_probe.get("subject_ref") or journal_probe.get("task_digest") or bound_subject
-            if not isinstance(auth_subject, str) or not _HEX64.fullmatch(auth_subject):
+            # RS-58E085: Collect ALL present subject bindings and require every present value
+            # to be a valid 64-hex SHA-256 and strictly equal to each other, manifest, and evidence.
+            present_subjects: list[str] = []
+            for label, val in (
+                ("journal.subject_ref", journal_probe.get("subject_ref")),
+                ("journal.task_digest", journal_probe.get("task_digest")),
+                ("workspace-bound-subject", bound_subject),
+            ):
+                if val is None:
+                    continue
+                if not isinstance(val, str) or not _HEX64.fullmatch(val):
+                    _refuse("reconcile_unverifiable_subject", f"Staged workflow {label} is not a valid 64-hex digest.", exit_code=3)
+                present_subjects.append(val)
+            if not present_subjects:
                 _refuse("reconcile_unverifiable_subject", "Staged workflow store has no authoritative subject binding.", exit_code=3)
+            if len(set(present_subjects)) != 1:
+                _refuse("subject_mismatch", "Staged workflow subject bindings disagree with each other.", exit_code=4)
+            auth_subject = present_subjects[0]
             if manifest["subject_ref"] != auth_subject or ev_body["subject_ref"] != auth_subject:
                 _refuse("subject_mismatch", "Evidence and workspace manifest subject_ref must match the native staged subject.", exit_code=4)
         else:
