@@ -3,8 +3,10 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 import hashlib
+import hmac
 import os
 from pathlib import Path
+import secrets
 import subprocess
 import sys
 import time
@@ -72,6 +74,9 @@ def _block(store, run_id, code, *, phase=None, uncertain=False, effect_outcome=N
 
 
 RECONCILE_EVIDENCE_SCHEMA = "sensei.reconcile.evidence/1.0"
+RECONCILE_ENVELOPE_SCHEMA = "sensei.reconcile.envelope/1.0"
+_RECONCILE_HMAC_DOMAIN = b"code-sensei:reconcile-evidence/1\x00"
+_RECONCILE_KEY_FILENAME = "reconcile.key"
 _RECONCILE_EVIDENCE_REQUIRED = frozenset({
     "schema",
     "run_id",
@@ -90,10 +95,102 @@ _RECONCILE_EVIDENCE_OPTIONAL = frozenset({
     "reason",
     "evidence_source",
     "recorded_at",
-    "spec_digest",
 })
 _RECONCILE_OUTCOMES = frozenset({"failed", "cancelled", "not_sent", "completed", "observed"})
 _RECONCILE_EFFECT_OUTCOMES = frozenset({"failed", "cancelled", "not_sent", "observed"})
+
+
+def _reconcile_key_path(store_root: str | Path) -> Path:
+    return Path(store_root) / _RECONCILE_KEY_FILENAME
+
+
+def _load_or_create_reconcile_key(store_root: str | Path) -> bytes:
+    from .store import _private
+    root = Path(store_root).absolute()
+    _private(root, directory=True)
+    key_path = _reconcile_key_path(root)
+    if key_path.exists() or key_path.is_symlink():
+        _private(key_path, directory=False)
+        raw = key_path.read_bytes()
+        if len(raw) != 32:
+            raise CodeSenseiError("reconcile_evidence_unauthenticated", "Store reconcile key is corrupt; preserve state.", exit_code=3)
+        return raw
+    key = secrets.token_bytes(32)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(key_path, flags, 0o600)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(key)
+            fh.flush()
+            os.fsync(fh.fileno())
+        return key
+    except FileExistsError:
+        _private(key_path, directory=False)
+        raw = key_path.read_bytes()
+        if len(raw) != 32:
+            raise CodeSenseiError("reconcile_evidence_unauthenticated", "Store reconcile key is corrupt; preserve state.", exit_code=3)
+        return raw
+
+
+def _load_reconcile_key(store_root: str | Path) -> bytes:
+    from .store import _private
+    key_path = _reconcile_key_path(Path(store_root).absolute())
+    if not (key_path.exists() or key_path.is_symlink()):
+        raise CodeSenseiError(
+            "reconcile_evidence_unauthenticated",
+            "Store reconcile key is missing; cannot authenticate reconciliation evidence.",
+            exit_code=3,
+        )
+    _private(key_path, directory=False)
+    raw = key_path.read_bytes()
+    if len(raw) != 32:
+        raise CodeSenseiError(
+            "reconcile_evidence_unauthenticated",
+            "Store reconcile key is corrupt; cannot authenticate reconciliation evidence.",
+            exit_code=3,
+        )
+    return raw
+
+
+def seal_reconcile_evidence(store_root: str | Path, body: dict) -> dict:
+    """Authenticate a held-operation reconciliation body with the store-private HMAC-SHA256 key."""
+    validate_reconcile_evidence_document(body)
+    key = _load_or_create_reconcile_key(store_root)
+    mac = hmac.new(key, _RECONCILE_HMAC_DOMAIN + canonical_bytes(body), hashlib.sha256).hexdigest()
+    return {"schema": RECONCILE_ENVELOPE_SCHEMA, "body": dict(body), "mac": mac}
+
+
+def verify_reconcile_evidence(store_root: str | Path, evidence) -> dict:
+    """Verify store-private HMAC-SHA256 envelope authentication and closed body schema.
+
+    Refuses unsigned raw bodies, tampered payloads, missing keys, or wrong-key MACs
+    with ``reconcile_evidence_unauthenticated`` (exit code 3).
+    """
+    if type(evidence) is not dict:
+        raise CodeSenseiError("reconcile_evidence_invalid", "Reconciliation evidence must be a JSON object.", exit_code=2)
+    if set(evidence.keys()) != {"schema", "body", "mac"} or evidence.get("schema") != RECONCILE_ENVELOPE_SCHEMA:
+        raise CodeSenseiError(
+            "reconcile_evidence_unauthenticated",
+            "Reconciliation evidence must be wrapped in a store-authenticated HMAC-SHA256 envelope.",
+            exit_code=3,
+        )
+    body = evidence["body"]
+    mac = evidence["mac"]
+    if type(body) is not dict or not _is_hex64(mac):
+        raise CodeSenseiError(
+            "reconcile_evidence_unauthenticated",
+            "Reconciliation evidence envelope is malformed or missing a valid HMAC-SHA256 tag.",
+            exit_code=3,
+        )
+    key = _load_reconcile_key(store_root)
+    expected_mac = hmac.new(key, _RECONCILE_HMAC_DOMAIN + canonical_bytes(body), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(expected_mac, mac):
+        raise CodeSenseiError(
+            "reconcile_evidence_unauthenticated",
+            "Reconciliation evidence HMAC verification failed.",
+            exit_code=3,
+        )
+    return validate_reconcile_evidence_document(body)
 
 
 def _is_hex64(value) -> bool:
@@ -156,8 +253,6 @@ def validate_reconcile_evidence_document(evidence) -> dict:
         raise CodeSenseiError("reconcile_evidence_invalid", "Evidence operation_key must be 1–128 printable characters.", exit_code=2)
     if not _is_hex64(evidence["subject_ref"]):
         raise CodeSenseiError("reconcile_evidence_invalid", "Evidence subject_ref must be 64 lowercase hex characters.", exit_code=2)
-    if "spec_digest" in evidence and evidence["spec_digest"] is not None and not _is_hex64(evidence["spec_digest"]):
-        raise CodeSenseiError("reconcile_evidence_invalid", "Evidence spec_digest must be 64 lowercase hex characters.", exit_code=2)
     if not _is_hex64(evidence["store_uuid_sha256"]):
         raise CodeSenseiError("reconcile_evidence_invalid", "Evidence store_uuid_sha256 must be 64 lowercase hex characters.", exit_code=2)
     if type(evidence["lease_generation"]) is not int or evidence["lease_generation"] < 0:
@@ -225,13 +320,6 @@ def _collect_held_operation_keys(store: Store, run: dict) -> set[str]:
         for op_key, resp_raw in rows:
             if loads(resp_raw).get("active_attempt_id") == last_id:
                 keys.add(op_key)
-    elif not keys:
-        row = store.db.execute(
-            "SELECT operation_key FROM operations WHERE run_id=? AND command IN ('start','resume','advance','retry','verify','publish') ORDER BY rowid DESC LIMIT 1",
-            (run["run_id"],),
-        ).fetchone()
-        if row is not None:
-            keys.add(row[0])
     return keys
 
 
@@ -690,12 +778,14 @@ class Workflow:
     def _reconcile_with_evidence(self, run_id, *, operation_key, expected_revision, evidence):
         from .process import receipt_is_alive
         from .validation import loads
-        validate_reconcile_evidence_document(evidence)
+        # RS-6FF65D: Verify store-private HMAC-SHA256 authentication before trusting any claim.
+        body = verify_reconcile_evidence(self.store.root, evidence)
         ev_digest = digest(evidence)
         request = {"evidence_digest": ev_digest}
         prior = self.store.operation("reconcile", run_id, operation_key, request)
         if prior:
             return prior
+        evidence = body
         run = self.store.run(run_id)
         from .executors.observed_capture import validate_completed_run
         validate_completed_run(self.store, run)
@@ -707,8 +797,7 @@ class Workflow:
         actual_store_uuid_sha = hashlib.sha256(self.store.store_uuid.encode("utf-8")).hexdigest()
         if evidence["store_uuid_sha256"] != actual_store_uuid_sha:
             raise CodeSenseiError("store_identity_mismatch", "Evidence store_uuid_sha256 does not match this store.", exit_code=4)
-        expected_spec = evidence["spec_digest"] if evidence.get("spec_digest") is not None else evidence["subject_ref"]
-        if evidence["subject_ref"] != run["spec_digest"] or expected_spec != run["spec_digest"]:
+        if evidence["subject_ref"] != run["spec_digest"]:
             raise CodeSenseiError("subject_mismatch", "Evidence subject_ref does not match the held run's immutable spec_digest.", exit_code=4)
         if evidence["lease_generation"] != run["lease_generation"]:
             raise CodeSenseiError("lease_conflict", "Evidence lease_generation does not match the held run.", exit_code=4)
@@ -886,14 +975,21 @@ class Workflow:
                 current["blocked_from"] = None
                 current["blockers"] = []
             else:
+                # RS-47647E: Preserve non-uncertainty blockers instead of clobbering them.
+                preserved = [
+                    b for b in (current.get("blockers") or ())
+                    if b.get("effect_outcome") != "uncertain" and b.get("code") not in {"start_unreconciled", "effect_unreconciled"}
+                ]
+                if not any(b.get("code") == "continuation_required" for b in preserved):
+                    preserved.append({
+                        "code": "continuation_required",
+                        "effect_outcome": "known",
+                        "message": "Held operation reconciled with confirmed outcome; choose explicit continuation.",
+                        "recovery": [{"action": "resume_explicit_mode"}],
+                    })
                 current["state"] = "blocked"
                 current["blocked_from"] = current.get("blocked_from") or "running"
-                current["blockers"] = [{
-                    "code": "continuation_required",
-                    "effect_outcome": "known",
-                    "message": "Held operation reconciled with confirmed outcome; choose explicit continuation.",
-                    "recovery": [{"action": "resume_explicit_mode"}],
-                }]
+                current["blockers"] = preserved
 
         return self.store.mutate(
             run_id,

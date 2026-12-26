@@ -1829,7 +1829,15 @@ class HeldOperationReconciliationTests(unittest.TestCase):
             "ws": ws_info,
         }
 
-    def _evidence_for(self, fixture: dict, **overrides) -> dict:
+    def _raw_sign(self, state_dir: Path, body: dict) -> dict:
+        import hmac as _hmac
+        from code_sensei.validation import canonical_bytes as _cb
+        from code_sensei.workflow import RECONCILE_ENVELOPE_SCHEMA, _RECONCILE_HMAC_DOMAIN, _load_or_create_reconcile_key
+        key = _load_or_create_reconcile_key(state_dir)
+        mac = _hmac.new(key, _RECONCILE_HMAC_DOMAIN + _cb(body), hashlib.sha256).hexdigest()
+        return {"schema": RECONCILE_ENVELOPE_SCHEMA, "body": body, "mac": mac}
+
+    def _evidence_body_for(self, fixture: dict, **overrides) -> dict:
         ev = {
             "schema": "sensei.reconcile.evidence/1.0",
             "run_id": fixture["run_id"],
@@ -1843,6 +1851,9 @@ class HeldOperationReconciliationTests(unittest.TestCase):
         }
         ev.update(overrides)
         return ev
+
+    def _evidence_for(self, fixture: dict, **overrides) -> dict:
+        return self._raw_sign(fixture["state_dir"], self._evidence_body_for(fixture, **overrides))
 
     def test_start_unreconciled_resolves_without_redispatch_and_updates_workspace(self) -> None:
         fx = self._create_held_core_run(with_dead_process=True, wrap_workspace=True, hold_manifest=False)
@@ -2119,7 +2130,7 @@ class HeldOperationReconciliationTests(unittest.TestCase):
 
         ev_path = self.root / "staged-evidence.json"
         ev_bad_path = self.root / "staged-evidence-bad.json"
-        ev_ok = {
+        ev_body_ok = {
             "schema": "sensei.reconcile.evidence/1.0",
             "run_id": run_id,
             "attempt_id": held_attempt,
@@ -2130,8 +2141,24 @@ class HeldOperationReconciliationTests(unittest.TestCase):
             "termination_confirmed": True,
             "outcome": "failed",
         }
+        ev_ok = self._raw_sign(Path(ws["state_dir"]), ev_body_ok)
+        ev_bad = self._raw_sign(Path(ws["state_dir"]), {**ev_body_ok, "outcome": "unknown"})
         ev_path.write_text(json.dumps(ev_ok), encoding="utf-8")
-        ev_bad_path.write_text(json.dumps({**ev_ok, "outcome": "unknown"}), encoding="utf-8")
+        ev_bad_path.write_text(json.dumps(ev_bad), encoding="utf-8")
+
+        # RS-6FF65D: Unsigned raw body on CLI fails closed with exit 3 reconcile_evidence_unauthenticated.
+        ev_unsigned_path = self.root / "staged-evidence-unsigned.json"
+        ev_unsigned_path.write_text(json.dumps(ev_body_ok), encoding="utf-8")
+        rc_uns, out_uns = _run_cli(
+            "--sensei-dir", str(self.ws_root), "--json",
+            "workspace", "reconcile",
+            "--run-namespace", ws["run_namespace"],
+            "--key", "cli-rec-unsigned",
+            "--expected-revision", "1",
+            "--evidence", str(ev_unsigned_path),
+        )
+        self.assertEqual(rc_uns, 3)
+        self.assertEqual(out_uns["errors"][0]["code"], "reconcile_evidence_unauthenticated")
 
         # Negative CLI call preserves hold and exits 5.
         rc_bad, out_bad = _run_cli(
@@ -2172,6 +2199,17 @@ class HeldOperationReconciliationTests(unittest.TestCase):
         self.assertEqual(out_ok["data"]["writer_eligibility"], "eligible_native_owner")
         self.assertEqual(len(calls), calls_before)
 
+        # RS-D99F4D: Re-applying already-reconciled evidence under a DIFFERENT operation_key refuses.
+        with self.assertRaises(CodeSenseiError) as ctx_reuse:
+            wsc.reconcile_held_workspace_run(
+                self.ws_root,
+                run_namespace=ws["run_namespace"],
+                operation_key="cli-rec-different-key",
+                expected_revision=1,
+                evidence=ev_ok,
+            )
+        self.assertEqual(ctx_reuse.exception.code, "operation_key_conflict")
+
         # CLI core reconcile --evidence path.
         fx = self._create_held_core_run(with_dead_process=True)
         core_ev_path = self.root / "core-evidence.json"
@@ -2190,15 +2228,15 @@ class HeldOperationReconciliationTests(unittest.TestCase):
         self.assertEqual(len(out_core["data"]["attempts"]), 1)
 
     def test_review_findings_regressions_161(self) -> None:
-        # 1. RS-6EB42A: Divergent manifest subject_ref vs core run spec_digest refuses
-        #    in BOTH active and terminal branches even when evidence.spec_digest matches.
+        # 1. RS-6EB42A / RS-69C91E: Divergent manifest subject_ref vs core run spec_digest refuses
+        #    in BOTH active and terminal branches (single canonical subject_ref).
         fx_div = self._create_held_core_run(
             with_dead_process=True,
             wrap_workspace=True,
             manifest_subject_ref="1" * 64,
             hold_manifest=True,
         )
-        ev_div = self._evidence_for(fx_div, subject_ref="1" * 64, spec_digest=fx_div["spec_digest"])
+        ev_div = self._evidence_for(fx_div, subject_ref="1" * 64)
         with self.assertRaises(CodeSenseiError) as ctx_div_active:
             wsc.reconcile_held_workspace_run(
                 self.ws_root,
@@ -2298,8 +2336,8 @@ class HeldOperationReconciliationTests(unittest.TestCase):
         self.assertIn("export", res_cr2)
         self.assertEqual(json.loads(mpath_cr2.read_text(encoding="utf-8"))["writer_eligibility"], "eligible_native_owner")
 
-        # 2. RS-5B5966: Crash after manifest_restored=True receipt write BEFORE manifest rewrite
-        #    -> retry still checks actual manifest writer_eligibility, restores it, and exports idempotently.
+        # 2. RS-5B5966 / RS-9B23D6: Crash after export_completed=True / status=pending_manifest_restore
+        #    BEFORE manifest rewrite -> retry finishes restoring manifest idempotently.
         fx_cr3 = self._create_held_core_run(with_dead_process=True, wrap_workspace=True, hold_manifest=True)
         ev_cr3 = self._evidence_for(fx_cr3, outcome="cancelled")
         op_cr3 = "rec-crash-manifest-flag-ahead"
@@ -2308,8 +2346,9 @@ class HeldOperationReconciliationTests(unittest.TestCase):
                 f"workspace-reconcile-held:{fx_cr3['run_id']}:{op_cr3}",
                 {
                     "evidence_digest": digest(ev_cr3),
-                    "manifest_restored": True,
-                    "export_completed": False,
+                    "status": "pending_manifest_restore",
+                    "manifest_restored": False,
+                    "export_completed": True,
                     "result": {
                         "reconciled": True,
                         "redispatched": False,
@@ -2328,6 +2367,16 @@ class HeldOperationReconciliationTests(unittest.TestCase):
             )
         mpath_cr3 = Path(fx_cr3["ws"]["run_dir"]) / wsc.RUN_MANIFEST_FILENAME
         self.assertEqual(json.loads(mpath_cr3.read_text(encoding="utf-8"))["writer_eligibility"], "held_requires_reconcile")
+        # Different operation_key MUST be refused while pending_manifest_restore exists.
+        with self.assertRaises(CodeSenseiError) as ctx_inprog:
+            wsc.reconcile_held_workspace_run(
+                self.ws_root,
+                run_namespace=fx_cr3["ws"]["run_namespace"],
+                operation_key="different-op-while-pending",
+                evidence=ev_cr3,
+                expected_revision=fx_cr3["run"]["revision"],
+            )
+        self.assertEqual(ctx_inprog.exception.code, "reconcile_in_progress")
         res_cr3 = wsc.reconcile_held_workspace_run(
             self.ws_root,
             run_namespace=fx_cr3["ws"]["run_namespace"],
@@ -2336,22 +2385,97 @@ class HeldOperationReconciliationTests(unittest.TestCase):
             expected_revision=fx_cr3["run"]["revision"],
         )
         self.assertTrue(res_cr3["reconciled"])
-        self.assertIn("export", res_cr3)
         self.assertEqual(json.loads(mpath_cr3.read_text(encoding="utf-8"))["writer_eligibility"], "eligible_native_owner")
 
-        # 2. RS-026BAC: Historical non-held events preserve replay hint.
+        # 2b. RS-9B23D6 / RS-5154BB: Fault-injection at export_code_run_to_workspace keeps
+        #     manifest.json at held_requires_reconcile until export succeeds; retry finishes cleanly.
+        fx_flt = self._create_held_core_run(with_dead_process=True, wrap_workspace=True, hold_manifest=True)
+        ev_flt = self._evidence_for(fx_flt, outcome="cancelled")
+        op_flt = "rec-export-fault"
+        mpath_flt = Path(fx_flt["ws"]["run_dir"]) / wsc.RUN_MANIFEST_FILENAME
+        with mock.patch("code_sensei.workspace_checkpoint.export_code_run_to_workspace", side_effect=RuntimeError("injected export crash")):
+            with self.assertRaises(RuntimeError):
+                wsc.reconcile_held_workspace_run(
+                    self.ws_root,
+                    run_namespace=fx_flt["ws"]["run_namespace"],
+                    operation_key=op_flt,
+                    evidence=ev_flt,
+                    expected_revision=fx_flt["run"]["revision"],
+                )
+        self.assertEqual(json.loads(mpath_flt.read_text(encoding="utf-8"))["writer_eligibility"], "held_requires_reconcile")
+        res_flt = wsc.reconcile_held_workspace_run(
+            self.ws_root,
+            run_namespace=fx_flt["ws"]["run_namespace"],
+            operation_key=op_flt,
+            evidence=ev_flt,
+            expected_revision=fx_flt["run"]["revision"],
+        )
+        self.assertTrue(res_flt["reconciled"])
+        self.assertEqual(json.loads(mpath_flt.read_text(encoding="utf-8"))["writer_eligibility"], "eligible_native_owner")
+
+        # 2c. RS-6FF65D: Unsigned, tampered, and wrong-key HMAC envelopes fail closed (exit 3).
+        fx_hmac = self._create_held_core_run(with_dead_process=True)
+        good_env = self._evidence_for(fx_hmac, outcome="cancelled")
+        tampered_env = {"schema": good_env["schema"], "body": {**good_env["body"], "outcome": "failed"}, "mac": good_env["mac"]}
+        wrong_key_env = self._raw_sign(fx_flt["state_dir"], good_env["body"])
+        with RunService(fx_hmac["state_dir"]) as svc_h:
+            for lbl, bad_env in (("unsigned", good_env["body"]), ("tampered", tampered_env), ("wrong-key", wrong_key_env)):
+                with self.subTest(hmac_case=lbl):
+                    with self.assertRaises(CodeSenseiError) as ctx_h:
+                        svc_h.reconcile(
+                            fx_hmac["run_id"],
+                            operation_key=f"hmac-{lbl}",
+                            expected_revision=fx_hmac["run"]["revision"],
+                            evidence=bad_env,
+                        )
+                    self.assertEqual(ctx_h.exception.code, "reconcile_evidence_unauthenticated")
+                    self.assertEqual(ctx_h.exception.exit_code, 3)
+
+        # 2d. RS-47647E: Non-uncertainty blockers are preserved on observed effect-only reconcile.
+        fx_pres = self._create_held_core_run(extra_effect="verifier.capture")
+        with Store(fx_pres["state_dir"]) as st_p:
+            run_p = st_p.run(fx_pres["run_id"])
+            run_p["blockers"].append({"code": "policy_hold", "effect_outcome": "known", "message": "Keep me"})
+            st_p.db.execute("UPDATE runs SET document=? WHERE run_id=?", (json.dumps(run_p, sort_keys=True), fx_pres["run_id"]))
+        ev_obs = self._evidence_for(
+            fx_pres,
+            operation_key=fx_pres["effect_op_key"],
+            outcome="observed",
+            effect_receipt={
+                "effect_id": fx_pres["effect_id"],
+                "operation_key": fx_pres["effect_op_key"],
+                "outcome": "observed",
+                "termination_confirmed": True,
+            },
+        )
+        with RunService(fx_pres["state_dir"]) as svc_p:
+            settled_p = svc_p.reconcile(
+                fx_pres["run_id"],
+                operation_key="rec-preserve-blocker",
+                expected_revision=fx_pres["run"]["revision"],
+                evidence=ev_obs,
+            )
+        codes_p = {b["code"] for b in settled_p["blockers"]}
+        self.assertIn("policy_hold", codes_p)
+        self.assertIn("continuation_required", codes_p)
+
+        # 2. RS-026BAC / RS-AC6102: Historical non-held events preserve replay hint; unknown events stay unknown/hold.
         with Store(fx_cr3["state_dir"]) as st3_ev:
             fake_acc_evs = [
                 {"event_id": "ea1", "seq": 1, "type": "candidate.frozen", "at": "2026-12-26T00:00:00Z"},
                 {"event_id": "ea2", "seq": 2, "type": "run.accepted", "at": "2026-12-26T00:00:01Z"},
+                {"event_id": "ea3", "seq": 3, "type": "future.unlisted.event", "at": "2026-12-26T00:00:02Z"},
             ]
             with mock.patch.object(Store, "events", return_value=fake_acc_evs):
                 _, exported_acc = wsc._map_core_workflow_export(
                     st3_ev, fx_cr3["ws"]["manifest"], Path(fx_cr3["ws"]["run_dir"]), run_id=fx_cr3["run_id"], correlation_id="CORR-ACC"
                 )
-        for ev_item in exported_acc:
-            self.assertEqual(ev_item["acknowledgment_state"], "acknowledged")
-            self.assertEqual(ev_item["next_safe_action"], "replay")
+        by_eid = {e["event_id"]: e for e in exported_acc}
+        for eid in ("ea1", "ea2"):
+            self.assertEqual(by_eid[eid]["acknowledgment_state"], "acknowledged")
+            self.assertEqual(by_eid[eid]["next_safe_action"], "replay")
+        self.assertEqual(by_eid["ea3"]["acknowledgment_state"], "unknown")
+        self.assertEqual(by_eid["ea3"]["next_safe_action"], "hold")
 
         # 3. RS-6349E6: Omitted --expected-revision rejected on CLI and core API path.
         ev_rev_path = self.root / "ev-rev.json"
@@ -2428,7 +2552,7 @@ class HeldOperationReconciliationTests(unittest.TestCase):
             run_namespace=ws_st["run_namespace"],
             operation_key="rec-top-staged",
             expected_revision=1,
-            evidence={
+            evidence=self._raw_sign(Path(ws_st["state_dir"]), {
                 "schema": "sensei.reconcile.evidence/1.0",
                 "run_id": st_run_id,
                 "attempt_id": None,
@@ -2438,7 +2562,7 @@ class HeldOperationReconciliationTests(unittest.TestCase):
                 "lease_generation": 0,
                 "termination_confirmed": True,
                 "outcome": "cancelled",
-            },
+            }),
         )
         self.assertTrue(res_top["reconciled"])
         with Store(ws_st["state_dir"], _lookup_only=True) as st_top_check:
