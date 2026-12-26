@@ -1468,6 +1468,12 @@ def init_code_run_workspace(
             db_stat = new_store.db_path.lstat()
             inode = int(db_stat.st_ino)
             device = int(db_stat.st_dev)
+            # RS-415D24: Bind authoritative subject_ref inside the private native store
+            # so workspace-only reconciliation never trusts caller-writable manifest.json alone.
+            new_store.set_setting(
+                f"workspace-bound-subject:{native_run_id}",
+                {"run_id": native_run_id, "subject_ref": subject_ref, "bound_at": _now()},
+            )
         locator = f"checkpoints/{NATIVE_STATE_SUBDIR}/state.sqlite3"
         authority_mode = "native_authoritative"
 
@@ -2007,22 +2013,71 @@ def _map_core_workflow_export(
     if retired:
         writer_eligibility = "inspect_only"
 
+    lease_state = None
+    if run.get("repository_registration_id"):
+        try:
+            lease_state = store.lease(run).get("state")
+        except CodeSenseiError:
+            lease_state = None
+    quarantined = lease_state == "quarantined"
+
     native_events = store.events(run_id, after_seq=0, limit=1000)
     last_seq = native_events[-1]["seq"] if native_events else int(run.get("revision", 0))
     state = run.get("state", "unknown")
     pending = bool(run.get("pending_effect_ids"))
     active_attempt = run.get("active_attempt_id")
+    blockers = run.get("blockers") or []
+    has_uncertain_blocker = any(
+        b.get("effect_outcome") == "uncertain" or b.get("code") in {"start_unreconciled", "effect_unreconciled"}
+        for b in blockers
+    )
+    reconciled_event = next(
+        (
+            nev for nev in reversed(native_events)
+            if nev.get("type") == "effect.observed" and (nev.get("payload") or {}).get("kind") == "held_operation_reconciled"
+        ),
+        None,
+    )
+    reconciled_outcome = (reconciled_event.get("payload") or {}).get("outcome") if reconciled_event else None
 
-    if pending:
+    if pending or quarantined or (state == "blocked" and has_uncertain_blocker):
         ack, exec_state, eff_cert, next_action = "unknown", "unknown", "unknown", "hold"
+        if authority_mode != "read_only_replica" and not retired:
+            writer_eligibility = "held_requires_reconcile"
     elif retired:
         ack, exec_state, eff_cert, next_action = "acknowledged", "completed" if state in {"accepted", "draft_published"} else state if state in {"failed", "cancelled"} else "unknown", "confirmed", "inspect"
     elif state in {"accepted", "draft_published"}:
         ack, exec_state, eff_cert, next_action = "acknowledged", "completed", "confirmed", "inspect" if authority_mode == "read_only_replica" else "replay"
     elif state == "blocked":
-        ack, exec_state, eff_cert, next_action = "unknown", "unknown", "unknown", "hold"
+        all_known = bool(blockers) and all(b.get("effect_outcome") == "known" for b in blockers)
+        can_resume = (
+            authority_mode != "read_only_replica"
+            and (
+                any(
+                    (rec or {}).get("action") in {"resume_explicit_mode", "resume"}
+                    for b in blockers
+                    for rec in (b.get("recovery") or ())
+                )
+                or reconciled_outcome in {"observed", "completed"}
+            )
+        )
+        if all_known and can_resume:
+            ack = "acknowledged"
+            exec_state = "completed" if (run.get("attempts") and run["attempts"][-1].get("status") == "completed") else "failed"
+            eff_cert = "confirmed"
+            next_action = "resume"
+        elif all_known:
+            ack = "acknowledged"
+            exec_state = "completed" if (run.get("attempts") and run["attempts"][-1].get("status") == "completed") else "failed"
+            eff_cert = "confirmed"
+            next_action = "inspect"
+        else:
+            ack, exec_state, eff_cert, next_action = "unknown", "unknown", "unknown", "hold"
     elif state in {"failed", "cancelled"}:
-        ack, exec_state, eff_cert, next_action = "acknowledged", state, "not_sent", "inspect"
+        ack = "acknowledged"
+        exec_state = state
+        eff_cert = "confirmed" if reconciled_outcome in {"failed", "cancelled", "observed"} else "not_sent"
+        next_action = "inspect"
     elif active_attempt:
         ack, exec_state, eff_cert, next_action = "dispatched_unacknowledged", "running", "pending", "reconcile"
     else:
@@ -2094,18 +2149,27 @@ def _map_core_workflow_export(
             ev_ack = "unknown"
         elif ev_type in {"attempt.started", "attempt.dispatched", "effect.dispatched"}:
             ev_ack = "dispatched_unacknowledged"
-        elif ev_type in {"run.created", "attempt.planned", "intent.committed"}:
+        elif ev_type in {"run.created", "attempt.planned", "attempt.prepared", "intent.committed", "effect.prepared"}:
             ev_ack = "intent_committed"
-        elif ev_type in {"run.accepted", "candidate.accepted", "candidate.frozen", "check.passed", "check.failed", "run.completed", "run.failed", "run.cancelled"}:
+        elif ev_type in {
+            "run.accepted", "candidate.accepted", "candidate.frozen", "check.passed", "check.failed",
+            "run.completed", "run.failed", "run.cancelled", "cancel.confirmed", "effect.observed",
+        }:
             ev_ack = "acknowledged"
+        elif ev_type in {"run.blocked", "recovery.blocked"}:
+            ev_ack = "unknown"
         else:
-            ev_ack = ack
+            ev_ack = "unknown"
         if ev_ack == "unknown":
             ev_next = "hold"
+        elif ev_type in {"run.created", "attempt.planned", "attempt.prepared", "effect.prepared"}:
+            ev_next = "inspect"
         elif ev_ack in {"dispatched_unacknowledged", "intent_committed", "receipt_staged"}:
             ev_next = "inspect" if authority_mode == "read_only_replica" else "reconcile"
+        elif ev_type in {"run.accepted", "candidate.accepted", "candidate.frozen", "check.passed", "check.failed", "run.completed"}:
+            ev_next = "inspect" if authority_mode == "read_only_replica" else "replay"
         else:
-            ev_next = next_action
+            ev_next = "inspect"
         events.append({
             "schema": SCHEMA_EVENT,
             "contract_version": CONTRACT_VERSION,
@@ -2122,7 +2186,7 @@ def _map_core_workflow_export(
             "correlation_id": correlation_id,
             "causal_parent_event_ids": [prev_ev_id] if prev_ev_id else [],
             "native_operation_id": str(nev.get("operation_key") or nev.get("attempt_id") or run_id)[:128],
-            "artifact_refs": [art_ref["sha256"]] if nev == native_events[-1] else [],
+            "artifact_refs": [],
             "acknowledgment_state": ev_ack,
             "next_safe_action": ev_next,
             "summary": _sanitize_reason(f"native workflow event {nev['type']} (seq={nev['seq']})"),
@@ -2248,6 +2312,25 @@ def _map_provider_run_export(
     return [ckpt], [ev]
 
 
+def _pending_reconcile_operation_key(store: Any, run_id: str, *, allow_operation_key: str | None = None) -> str | None:
+    prefix = f"workspace-reconcile-held:{run_id}:"
+    allow_name = (prefix + allow_operation_key) if allow_operation_key is not None else None
+    rows = store.db.execute(
+        "SELECT name, document FROM settings WHERE name LIKE ?",
+        (prefix + "%",),
+    ).fetchall()
+    for rname, rdoc_raw in rows:
+        if rname == allow_name:
+            continue
+        try:
+            rdoc = _parse_strict_json(rdoc_raw.encode("utf-8"))
+        except CodeSenseiError:
+            return rname[len(prefix):]
+        if isinstance(rdoc, dict) and rdoc.get("status") == "pending_manifest_restore":
+            return rname[len(prefix):]
+    return None
+
+
 def export_code_run_to_workspace(
     sensei_root: str | Path,
     *,
@@ -2255,12 +2338,24 @@ def export_code_run_to_workspace(
     store: Any | None = None,
     correlation_id: str | None = None,
     rebuild_status: bool = True,
+    _allow_held_manifest: bool = False,
+    _finalize_operation_key: str | None = None,
 ) -> dict[str, Any]:
     """Export redacted immutable checkpoints, artifacts, and events from Code's native Store."""
     from .store import Store
 
     rdir = run_directory(sensei_root, PRODUCT, run_namespace)
-    manifest = require_writer_eligible(sensei_root, run_namespace=run_namespace)
+    if _allow_held_manifest or _finalize_operation_key is not None:
+        manifest = validate_run_manifest(_load_json_no_symlink(rdir / RUN_MANIFEST_FILENAME))
+        if manifest["authority_mode"] == "read_only_replica":
+            _refuse("readonly_copy_cannot_write", "Read-only replica is inspect-only and cannot export.", exit_code=3)
+        backend = _check_storage_backend(manifest["storage_backend"], "run_manifest.storage_backend")
+        if backend["kind"] == "unavailable" or not backend["authoritative_eligible"]:
+            _refuse("unsupported_storage_backend", "Durable authoritative storage backend is unavailable; run is held.", exit_code=3)
+        if manifest["writer_eligibility"] == "inspect_only":
+            _refuse("writer_not_eligible", "inspect_only workspace run cannot export.", exit_code=3)
+    else:
+        manifest = require_writer_eligible(sensei_root, run_namespace=run_namespace)
     native_run_id = manifest["native_run_id"]
     corr_id = correlation_id or f"CORR-{run_namespace}"
 
@@ -2270,6 +2365,10 @@ def export_code_run_to_workspace(
         own_store = Store(state_dir, _lookup_only=True)
         store = own_store
     try:
+        # RS-B0ECEB: Refuse unrelated exports while any reconciliation finalization is pending.
+        pending_op = _pending_reconcile_operation_key(store, native_run_id, allow_operation_key=_finalize_operation_key)
+        if pending_op is not None:
+            _refuse("reconcile_in_progress", "A reconciliation operation is still pending finalization for this run.", exit_code=4)
         ckpts, events = _map_staged_export(store, manifest, rdir, run_id=native_run_id, correlation_id=corr_id)
         if not ckpts:
             ckpts, events = _map_core_workflow_export(store, manifest, rdir, run_id=native_run_id, correlation_id=corr_id)
@@ -2906,7 +3005,429 @@ def require_writer_eligible(sensei_root: str | Path, *, run_namespace: str) -> d
         _refuse("unsupported_storage_backend", "Durable authoritative storage backend is unavailable; run is held.", exit_code=3)
     if manifest["writer_eligibility"] != "eligible_native_owner":
         _refuse("writer_not_eligible", f"Run writer_eligibility is {manifest['writer_eligibility']!r}; reconcile or inspect only.", exit_code=3)
+    # RS-B0ECEB: Even if manifest.json was flipped to eligible_native_owner, fail closed while
+    # a pending_manifest_restore reconciliation receipt has not been marked completed.
+    state_dir = _resolve_run_state_dir(rdir, manifest)
+    if (Path(state_dir) / "state.sqlite3").is_file():
+        from .store import Store
+        with Store(state_dir, _lookup_only=True) as ro_store:
+            pending_op = _pending_reconcile_operation_key(ro_store, manifest["native_run_id"])
+            if pending_op is not None:
+                _refuse("reconcile_in_progress", "A reconciliation operation is still pending finalization for this run.", exit_code=4)
     return manifest
+
+
+def reconcile_held_workspace_run(
+    sensei_root: str | Path,
+    *,
+    run_namespace: str,
+    operation_key: str,
+    evidence: dict[str, Any],
+    expected_revision: int | None = None,
+    correlation_id: str | None = None,
+) -> dict[str, Any]:
+    """Reconcile a held workspace run/operation when definitive evidence arrives.
+
+    Strictly verifies ``run_id``, ``attempt_id``, ``operation_key``, ``subject_ref``,
+    ``store_uuid_sha256``, ``lease_generation``, ``termination_confirmed=true``,
+    and process/effect receipts WITHOUT redispatching any attempt, model call,
+    commit, or publication. Never promotes a read-only replica or unavailable backend.
+    """
+    from .process import receipt_is_alive
+    from .store import Store, key_check
+    from .validation import digest
+    from .workflow import TERMINAL, Workflow, verify_reconcile_evidence
+
+    rdir = run_directory(sensei_root, PRODUCT, run_namespace)
+    manifest_path = rdir / RUN_MANIFEST_FILENAME
+    manifest = validate_run_manifest(_load_json_no_symlink(manifest_path))
+    if manifest["authority_mode"] == "read_only_replica":
+        _refuse("readonly_copy_cannot_write", "Read-only replica cannot be reconciled as a writer.", exit_code=3)
+    backend = _check_storage_backend(manifest["storage_backend"], "run_manifest.storage_backend")
+    if backend["kind"] == "unavailable" or not backend["authoritative_eligible"]:
+        _refuse("unsupported_storage_backend", "Durable authoritative storage backend is unavailable; hold preserved.", exit_code=3)
+    if manifest["writer_eligibility"] == "inspect_only":
+        _refuse("writer_not_eligible", "inspect_only workspace run cannot be reconciled as a writer.", exit_code=3)
+
+    key_check(operation_key)
+    native_run_id = manifest["native_run_id"]
+    state_dir = _resolve_run_state_dir(rdir, manifest)
+    receipt_prefix = f"workspace-reconcile-held:{native_run_id}:"
+    receipt_key = receipt_prefix + operation_key
+
+    with Store(state_dir, _existing_only=True) as native_store:
+        # RS-6FF65D: Verify store-private HMAC-SHA256 authentication on the evidence envelope FIRST.
+        ev_body = verify_reconcile_evidence(native_store.root, evidence)
+        ev_digest = digest(evidence)
+        if ev_body["run_id"] != native_run_id:
+            _refuse("reconcile_identity_mismatch", "Evidence run_id does not match workspace manifest native_run_id.", exit_code=4)
+        actual_uuid_sha = _sha256_text(native_store.store_uuid)
+        if actual_uuid_sha != manifest["native_store"]["identity_sha256"] or ev_body["store_uuid_sha256"] != actual_uuid_sha:
+            _refuse("store_identity_mismatch", "Evidence store_uuid_sha256 does not match the owning store.", exit_code=4)
+
+        def _finalize_manifest_and_export(base_result: dict[str, Any], *, do_export: bool) -> dict[str, Any]:
+            # RS-9B23D6: Export FIRST while manifest.json remains held_requires_reconcile,
+            # then rewrite manifest.json to eligible_native_owner, refresh export, then mark receipt completed.
+            result = dict(base_result)
+            if do_export:
+                corr_id = correlation_id or f"CORR-{run_namespace}"
+                export_result = export_code_run_to_workspace(
+                    sensei_root,
+                    run_namespace=run_namespace,
+                    store=native_store,
+                    correlation_id=corr_id,
+                    rebuild_status=True,
+                    _allow_held_manifest=True,
+                    _finalize_operation_key=operation_key,
+                )
+                result["export"] = export_result
+                native_store.set_setting(
+                    receipt_key,
+                    {
+                        "evidence_digest": ev_digest,
+                        "status": "pending_manifest_restore",
+                        "manifest_restored": False,
+                        "export_completed": True,
+                        "result": result,
+                    },
+                )
+            now_fin = _now()
+            cur_manifest = validate_run_manifest(_load_json_no_symlink(manifest_path))
+            already_restored = cur_manifest["writer_eligibility"] == "eligible_native_owner"
+            if not already_restored:
+                updated_manifest = dict(cur_manifest)
+                updated_manifest["writer_eligibility"] = "eligible_native_owner"
+                updated_manifest["freshness"] = {"mode": "fresh_readback", "observed_at": now_fin}
+                updated_manifest["updated_at"] = now_fin
+                validate_run_manifest(updated_manifest)
+                _atomic_write_private(manifest_path, _canonical_json(updated_manifest), immutable=False)
+            # RS-851735: Skip redundant final_export when export was already completed
+            # and manifest.json was already flipped before a crash.
+            if do_export or not already_restored:
+                corr_id = correlation_id or f"CORR-{run_namespace}"
+                final_export = export_code_run_to_workspace(
+                    sensei_root,
+                    run_namespace=run_namespace,
+                    store=native_store,
+                    correlation_id=corr_id,
+                    rebuild_status=True,
+                    _finalize_operation_key=operation_key,
+                )
+                result["export"] = final_export
+            native_store.set_setting(
+                receipt_key,
+                {
+                    "evidence_digest": ev_digest,
+                    "status": "completed",
+                    "manifest_restored": True,
+                    "export_completed": True,
+                    "result": result,
+                },
+            )
+            return result
+
+        # Inspect native core run existence BEFORE any manifest-only subject acceptance (RS-69C91E / RS-415D24).
+        run_exists = False
+        try:
+            run_doc = native_store.run(native_run_id)
+            run_exists = True
+        except CodeSenseiError as exc:
+            if exc.code != "run_not_found":
+                raise
+            run_doc = None
+
+        staged_key = "staged-workflow-checkpoint:" + native_run_id
+        journal_probe = None if run_exists else native_store.setting(staged_key)
+        bound_rec = native_store.setting(f"workspace-bound-subject:{native_run_id}")
+        bound_subject = bound_rec.get("subject_ref") if isinstance(bound_rec, dict) else None
+
+        if run_exists and run_doc is not None:
+            if manifest["subject_ref"] != run_doc["spec_digest"] or ev_body["subject_ref"] != run_doc["spec_digest"]:
+                _refuse("subject_mismatch", "Evidence and workspace manifest subject_ref must match the core workflow run spec_digest.", exit_code=4)
+        elif isinstance(journal_probe, dict):
+            # RS-58E085: Collect ALL present subject bindings and require every present value
+            # to be a valid 64-hex SHA-256 and strictly equal to each other, manifest, and evidence.
+            present_subjects: list[str] = []
+            for label, val in (
+                ("journal.subject_ref", journal_probe.get("subject_ref")),
+                ("journal.task_digest", journal_probe.get("task_digest")),
+                ("workspace-bound-subject", bound_subject),
+            ):
+                if val is None:
+                    continue
+                if not isinstance(val, str) or not _HEX64.fullmatch(val):
+                    _refuse("reconcile_unverifiable_subject", f"Staged workflow {label} is not a valid 64-hex digest.", exit_code=3)
+                present_subjects.append(val)
+            if not present_subjects:
+                _refuse("reconcile_unverifiable_subject", "Staged workflow store has no authoritative subject binding.", exit_code=3)
+            if len(set(present_subjects)) != 1:
+                _refuse("subject_mismatch", "Staged workflow subject bindings disagree with each other.", exit_code=4)
+            auth_subject = present_subjects[0]
+            if manifest["subject_ref"] != auth_subject or ev_body["subject_ref"] != auth_subject:
+                _refuse("subject_mismatch", "Evidence and workspace manifest subject_ref must match the native staged subject.", exit_code=4)
+        else:
+            # RS-415D24: Workspace-only hold requires a durable native store subject binding.
+            if not isinstance(bound_subject, str) or not _HEX64.fullmatch(bound_subject):
+                _refuse("reconcile_unverifiable_subject", "No authoritative native store subject exists for this workspace run.", exit_code=3)
+            if manifest["subject_ref"] != bound_subject or ev_body["subject_ref"] != bound_subject:
+                _refuse("subject_mismatch", "Evidence and workspace manifest subject_ref must match the native bound subject.", exit_code=4)
+
+        # Refuse any DIFFERENT operation_key while a pending_manifest_restore receipt exists.
+        if _pending_reconcile_operation_key(native_store, native_run_id, allow_operation_key=operation_key) is not None:
+            _refuse("reconcile_in_progress", "Another reconciliation operation is pending finalization for this run.", exit_code=4)
+
+        prior = native_store.setting(receipt_key)
+        if isinstance(prior, dict):
+            if prior.get("evidence_digest") != ev_digest:
+                _refuse("operation_key_conflict", "Operation key was already used for different reconciliation evidence.", exit_code=4)
+            cur_elig = validate_run_manifest(_load_json_no_symlink(manifest_path))["writer_eligibility"]
+            if prior.get("status") == "completed" and cur_elig == "eligible_native_owner":
+                return prior["result"]
+            return _finalize_manifest_and_export(
+                prior["result"],
+                do_export=prior.get("export_completed") is not True,
+            )
+
+        outcome = ev_body["outcome"]
+        ack_state = "acknowledged"
+        eff_cert = "not_sent" if outcome == "not_sent" else "confirmed"
+        next_action = "inspect"
+
+        if run_exists and run_doc is not None:
+            if expected_revision is None:
+                _refuse("revision_required", "Core workflow reconciliation requires explicit expected_revision.", exit_code=2)
+            if type(expected_revision) is not int or expected_revision < 0:
+                _refuse("revision_required", "expected_revision must be a non-negative integer.", exit_code=2)
+
+            # RS-25091B: Recover crash window where Workflow.reconcile committed (and/or manifest was
+            # already restored) before workspace-reconcile-held receipt was persisted.
+            wf_prior = native_store.operation("reconcile", native_run_id, operation_key, {"evidence_digest": ev_digest})
+            if wf_prior is not None:
+                if wf_prior["state"] == "blocked":
+                    eff_cert = "confirmed"
+                    next_action = "resume"
+                elif outcome == "not_sent":
+                    eff_cert = "not_sent"
+                    next_action = "inspect"
+                else:
+                    eff_cert = "confirmed"
+                    next_action = "inspect"
+            elif run_doc["state"] in TERMINAL:
+                if ev_body["lease_generation"] != run_doc["lease_generation"]:
+                    _refuse("lease_conflict", "Evidence lease_generation does not match core workflow run.", exit_code=4)
+                if run_doc.get("attempts"):
+                    if ev_body["attempt_id"] != run_doc["attempts"][-1]["attempt_id"]:
+                        _refuse("reconcile_identity_mismatch", "Evidence attempt_id does not match latest attempt.", exit_code=4)
+                elif ev_body["attempt_id"] is not None:
+                    _refuse("reconcile_identity_mismatch", "Evidence attempt_id must be null when no attempt exists.", exit_code=4)
+                if ev_body.get("process_receipt") is not None and receipt_is_alive(ev_body["process_receipt"]):
+                    _refuse("process_identity_unreconciled", "Evidence process_receipt indicates a live or ambiguous process.", exit_code=5)
+                if manifest["writer_eligibility"] != "held_requires_reconcile":
+                    _refuse("terminal_run", "Run is already terminal and workspace is not held; reconcile is idempotent only with its original operation_key.", exit_code=3)
+                eff_cert = "not_sent" if outcome == "not_sent" else "confirmed"
+                next_action = "inspect"
+            else:
+                settled = Workflow(native_store).reconcile(
+                    native_run_id,
+                    operation_key=operation_key,
+                    expected_revision=expected_revision,
+                    evidence=evidence,
+                )
+                if settled["state"] == "blocked":
+                    eff_cert = "confirmed"
+                    next_action = "resume"
+                elif outcome == "not_sent":
+                    eff_cert = "not_sent"
+                    next_action = "inspect"
+                else:
+                    eff_cert = "confirmed"
+                    next_action = "inspect"
+        else:
+            if expected_revision is not None and (type(expected_revision) is not int or expected_revision < 0):
+                _refuse("revision_required", "expected_revision must be a non-negative integer.", exit_code=2)
+            # Branch 2: Staged workflow journal checkpoint.
+            staged_key = "staged-workflow-checkpoint:" + native_run_id
+            journal = native_store.setting(staged_key)
+            if isinstance(journal, dict):
+                expected_rev = journal.get("revision") if isinstance(journal.get("revision"), int) else manifest.get("admitted_revision")
+                if expected_revision is not None and isinstance(expected_rev, int) and expected_revision != expected_rev:
+                    _refuse("revision_conflict", "Inspect the current staged revision before reconciliation.", exit_code=4)
+                if ev_body["lease_generation"] != 0:
+                    _refuse("lease_conflict", "Staged workflow run has lease_generation 0.", exit_code=4)
+                if outcome not in {"failed", "cancelled", "not_sent"}:
+                    raise CodeSenseiError(
+                        "reconcile_evidence_ambiguous",
+                        "Held staged workflow reconciliation requires a terminal outcome (failed, cancelled, or not_sent).",
+                        exit_code=5,
+                        effect_outcome="uncertain",
+                    )
+                if ev_body.get("process_receipt") is not None and receipt_is_alive(ev_body["process_receipt"]):
+                    raise CodeSenseiError(
+                        "process_identity_unreconciled",
+                        "Evidence process_receipt indicates a live or ambiguous process.",
+                        exit_code=5,
+                        effect_outcome="uncertain",
+                    )
+                # RS-D99F4D: Reject re-applying already-reconciled evidence under a different key or outcome.
+                reconciled_ops = journal.get("reconciled_operation_keys") or {}
+                if ev_digest in reconciled_ops:
+                    prev_rec = reconciled_ops[ev_digest]
+                    prev_op = prev_rec.get("operation_key") if isinstance(prev_rec, dict) else prev_rec
+                    prev_out = prev_rec.get("outcome") if isinstance(prev_rec, dict) else None
+                    if prev_op != operation_key or (prev_out is not None and prev_out != outcome):
+                        _refuse("operation_key_conflict", "Reconciliation evidence was already applied with different key or outcome.", exit_code=4)
+                stages = journal.get("stages") or {}
+                held_keys = [
+                    k for k, v in stages.items()
+                    if isinstance(v, dict) and (
+                        v.get("acknowledgment_state") in {"unknown", "dispatched_unacknowledged"}
+                        or v.get("effect_certainty") == "unknown"
+                        or v.get("next_safe_action") in {"hold", "reconcile"}
+                    )
+                ]
+                if not held_keys and manifest["writer_eligibility"] != "held_requires_reconcile":
+                    _refuse("reconcile_not_held", "Staged workflow run has no held stage to reconcile.", exit_code=3)
+                allowed_ops: set[str] = set()
+                if journal.get("operation_key"):
+                    allowed_ops.add(str(journal["operation_key"]))
+                for hk in held_keys:
+                    entry = stages[hk]
+                    if entry.get("native_operation_id"):
+                        allowed_ops.add(str(entry["native_operation_id"]))
+                if ev_body["operation_key"] not in allowed_ops:
+                    _refuse("reconcile_identity_mismatch", "Evidence operation_key does not match the held staged workflow operation.", exit_code=4)
+                if held_keys:
+                    allowed_attempts = {
+                        str(stages[hk].get("attempt_id") or stages[hk].get("native_operation_id"))
+                        for hk in held_keys
+                        if (stages[hk].get("attempt_id") or stages[hk].get("native_operation_id")) is not None
+                    }
+                    if allowed_attempts and ev_body["attempt_id"] not in allowed_attempts:
+                        _refuse("reconcile_identity_mismatch", "Evidence attempt_id does not match the held staged workflow attempt.", exit_code=4)
+                elif ev_body["attempt_id"] is not None:
+                    ordered_entries = [v for v in stages.values() if isinstance(v, dict)]
+                    latest_ids = {
+                        str(e.get("attempt_id") or e.get("native_operation_id"))
+                        for e in ordered_entries
+                        if (e.get("attempt_id") or e.get("native_operation_id")) is not None
+                    }
+                    if ev_body["attempt_id"] not in latest_ids:
+                        _refuse("reconcile_identity_mismatch", "Evidence attempt_id does not match any staged workflow operation.", exit_code=4)
+                now_ts = _now()
+                journal = dict(journal)
+                if held_keys:
+                    for hk in held_keys:
+                        entry = dict(stages[hk])
+                        entry.update({
+                            "acknowledgment_state": "not_sent" if outcome == "not_sent" else "acknowledged",
+                            "execution_state": "cancelled" if outcome in {"cancelled", "not_sent"} else "failed",
+                            "effect_certainty": "not_sent" if outcome == "not_sent" else "confirmed",
+                            "next_safe_action": "inspect",
+                            "dispatched": outcome != "not_sent",
+                            "reason": f"reconciled:{outcome}:{ev_digest[:16]}",
+                            "reconciled_operation_key": operation_key,
+                            "reconciled_evidence_digest": ev_digest,
+                            "reconciled_at": now_ts,
+                        })
+                        stages[hk] = entry
+                    journal["stages"] = stages
+                else:
+                    journal["workspace_reconciliation"] = {
+                        "operation_key": operation_key,
+                        "outcome": outcome,
+                        "evidence_digest": ev_digest,
+                        "termination_confirmed": True,
+                        "reconciled_at": now_ts,
+                    }
+                reconciled_ops = dict(reconciled_ops)
+                reconciled_ops[ev_digest] = {"operation_key": operation_key, "outcome": outcome}
+                journal["reconciled_operation_keys"] = reconciled_ops
+                journal["updated_at"] = now_ts
+                ack_state = "not_sent" if outcome == "not_sent" else "acknowledged"
+                eff_cert = "not_sent" if outcome == "not_sent" else "confirmed"
+                next_action = "inspect"
+                base_staged_result = {
+                    "reconciled": True,
+                    "redispatched": False,
+                    "new_attempts": 0,
+                    "run_namespace": run_namespace,
+                    "run_id": native_run_id,
+                    "operation_key": operation_key,
+                    "evidence_digest": ev_digest,
+                    "outcome": outcome,
+                    "acknowledgment_state": ack_state,
+                    "effect_certainty": eff_cert,
+                    "next_safe_action": next_action,
+                    "writer_eligibility": "eligible_native_owner",
+                }
+                # RS-B0ECEB: Persist pending_manifest_restore receipt BEFORE mutating the staged journal.
+                native_store.set_setting(
+                    receipt_key,
+                    {
+                        "evidence_digest": ev_digest,
+                        "status": "pending_manifest_restore",
+                        "manifest_restored": False,
+                        "export_completed": False,
+                        "result": base_staged_result,
+                    },
+                )
+                native_store.set_setting(staged_key, journal)
+                return _finalize_manifest_and_export(base_staged_result, do_export=True)
+            else:
+                # Branch 3: Workspace-level hold only (no native run row or staged journal).
+                expected_rev = manifest.get("revision") if isinstance(manifest.get("revision"), int) else manifest.get("admitted_revision")
+                if expected_revision is not None and isinstance(expected_rev, int) and expected_revision != expected_rev:
+                    _refuse("revision_conflict", "Inspect the current workspace revision before reconciliation.", exit_code=4)
+                if manifest["writer_eligibility"] != "held_requires_reconcile":
+                    _refuse("reconcile_not_held", "Workspace run is not in a held state.", exit_code=3)
+                if ev_body["lease_generation"] != 0:
+                    _refuse("lease_conflict", "Workspace-only hold requires lease_generation 0.", exit_code=4)
+                if ev_body["attempt_id"] is not None:
+                    _refuse("reconcile_identity_mismatch", "Workspace-only hold requires attempt_id=null.", exit_code=4)
+                if outcome not in {"failed", "cancelled", "not_sent"}:
+                    raise CodeSenseiError(
+                        "reconcile_evidence_ambiguous",
+                        "Workspace-level hold reconciliation requires a terminal outcome (failed, cancelled, or not_sent).",
+                        exit_code=5,
+                        effect_outcome="uncertain",
+                    )
+                if ev_body.get("process_receipt") is not None and receipt_is_alive(ev_body["process_receipt"]):
+                    raise CodeSenseiError(
+                        "process_identity_unreconciled",
+                        "Evidence process_receipt indicates a live or ambiguous process.",
+                        exit_code=5,
+                        effect_outcome="uncertain",
+                    )
+                ack_state = "not_sent" if outcome == "not_sent" else "acknowledged"
+                eff_cert = "not_sent" if outcome == "not_sent" else "confirmed"
+                next_action = "inspect"
+
+        # RS-9B23D6: Step 1 — Persist pending_manifest_restore receipt BEFORE export & manifest flip.
+        base_result = {
+            "reconciled": True,
+            "redispatched": False,
+            "new_attempts": 0,
+            "run_namespace": run_namespace,
+            "run_id": native_run_id,
+            "operation_key": operation_key,
+            "evidence_digest": ev_digest,
+            "outcome": outcome,
+            "acknowledgment_state": ack_state,
+            "effect_certainty": eff_cert,
+            "next_safe_action": next_action,
+            "writer_eligibility": "eligible_native_owner",
+        }
+        native_store.set_setting(
+            receipt_key,
+            {
+                "evidence_digest": ev_digest,
+                "status": "pending_manifest_restore",
+                "manifest_restored": False,
+                "export_completed": False,
+                "result": base_result,
+            },
+        )
+        return _finalize_manifest_and_export(base_result, do_export=True)
 
 
 def attach_secondary_runner_writer(

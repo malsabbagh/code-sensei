@@ -174,6 +174,7 @@ def parser():
         p = command(name); p.add_argument("run_id"); p.add_argument("--key", required=True); p.add_argument("--expected-revision", type=int, required=True)
         if name == "resume": p.add_argument("--mode", choices=("native", "restart"), required=True)
         if name in {"start", "resume"}: p.add_argument("--authority-id")
+        if name == "reconcile": p.add_argument("--evidence")
         if name == "publish": p.add_argument("--intent-digest", required=True)
         if name == "cancel": p.add_argument("--wait", type=int, default=0)
     for name in ("status", "result", "publish-intent"):
@@ -274,6 +275,7 @@ def parser():
             "rollback-adoption",
             "inspect",
             "export",
+            "reconcile",
             "rebuild-status",
             "backup",
             "import-readonly",
@@ -284,6 +286,9 @@ def parser():
     ws.add_argument("--run-id")
     ws.add_argument("--subject-ref")
     ws.add_argument("--revision", type=int, default=1)
+    ws.add_argument("--expected-revision", type=int)
+    ws.add_argument("--key")
+    ws.add_argument("--evidence")
     ws.add_argument("--story-id")
     ws.add_argument("--initiative-id")
     ws.add_argument("--workspace-id")
@@ -622,6 +627,21 @@ def main(argv=None):
                         correlation_id=args.correlation_id,
                         rebuild_status=True,
                     )
+                elif action == "reconcile":
+                    if not args.run_namespace or not args.key or not args.evidence or args.expected_revision is None:
+                        raise CodeSenseiError(
+                            "invalid_cli",
+                            "workspace reconcile requires --run-namespace, --key, --evidence, and --expected-revision.",
+                            exit_code=2,
+                        )
+                    result = wsc.reconcile_held_workspace_run(
+                        ws_root,
+                        run_namespace=args.run_namespace,
+                        operation_key=args.key,
+                        evidence=load_json(args.evidence),
+                        expected_revision=args.expected_revision,
+                        correlation_id=args.correlation_id,
+                    )
                 elif action == "rebuild-status":
                     write_dir = wsc.run_directory(ws_root, wsc.PRODUCT, args.run_namespace) if args.run_namespace else None
                     result = wsc.rebuild_code_derived_status(ws_root, write_to_run_dir=write_dir)
@@ -757,7 +777,12 @@ def main(argv=None):
                 )) and time.monotonic() < until:
                     time.sleep(0.1); result = service.inspect(args.run_id)
             elif cmd == "retire-workspace": result = service.retire_workspace(args.run_id, **mutation)
-            elif cmd == "reconcile": result = service.reconcile(args.run_id, **mutation)
+            elif cmd == "reconcile":
+                result = service.reconcile(
+                    args.run_id,
+                    evidence=load_json(args.evidence) if getattr(args, "evidence", None) else None,
+                    **mutation,
+                )
             elif cmd == "verify": result = service.verify(args.run_id, **mutation)
             elif cmd == "status": result = service.inspect(args.run_id)
             elif cmd == "handoff-proof":

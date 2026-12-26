@@ -3,8 +3,10 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 import hashlib
+import hmac
 import os
 from pathlib import Path
+import secrets
 import subprocess
 import sys
 import time
@@ -69,6 +71,256 @@ def _block(store, run_id, code, *, phase=None, uncertain=False, effect_outcome=N
         return store.mutate(run_id, "block", identifier(), None, {"code": code, "phase": phase, "uncertain": uncertain, "effect_outcome": outcome}, change, events=[("run.blocked", {"code": code, "effect_outcome": outcome})])
     except _TerminalRunObserved:
         return store.run(run_id)
+
+
+RECONCILE_EVIDENCE_SCHEMA = "sensei.reconcile.evidence/1.0"
+RECONCILE_ENVELOPE_SCHEMA = "sensei.reconcile.envelope/1.0"
+_RECONCILE_HMAC_DOMAIN = b"code-sensei:reconcile-evidence/1\x00"
+_RECONCILE_KEY_FILENAME = "reconcile.key"
+_RECONCILE_EVIDENCE_REQUIRED = frozenset({
+    "schema",
+    "run_id",
+    "attempt_id",
+    "operation_key",
+    "subject_ref",
+    "store_uuid_sha256",
+    "lease_generation",
+    "termination_confirmed",
+    "outcome",
+})
+_RECONCILE_EVIDENCE_OPTIONAL = frozenset({
+    "process_receipt",
+    "effect_receipt",
+    "effect_receipts",
+    "reason",
+    "evidence_source",
+    "recorded_at",
+})
+_RECONCILE_OUTCOMES = frozenset({"failed", "cancelled", "not_sent", "completed", "observed"})
+_RECONCILE_EFFECT_OUTCOMES = frozenset({"failed", "cancelled", "not_sent", "observed"})
+
+
+def _reconcile_key_path(store_root: str | Path) -> Path:
+    return Path(store_root) / _RECONCILE_KEY_FILENAME
+
+
+def _load_or_create_reconcile_key(store_root: str | Path) -> bytes:
+    from .store import _private
+    root = Path(store_root).absolute()
+    _private(root, directory=True)
+    key_path = _reconcile_key_path(root)
+    if key_path.exists() or key_path.is_symlink():
+        _private(key_path, directory=False)
+        raw = key_path.read_bytes()
+        if len(raw) != 32:
+            raise CodeSenseiError("reconcile_evidence_unauthenticated", "Store reconcile key is corrupt; preserve state.", exit_code=3)
+        return raw
+    key = secrets.token_bytes(32)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(key_path, flags, 0o600)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(key)
+            fh.flush()
+            os.fsync(fh.fileno())
+        return key
+    except FileExistsError:
+        _private(key_path, directory=False)
+        raw = key_path.read_bytes()
+        if len(raw) != 32:
+            raise CodeSenseiError("reconcile_evidence_unauthenticated", "Store reconcile key is corrupt; preserve state.", exit_code=3)
+        return raw
+
+
+def _load_reconcile_key(store_root: str | Path) -> bytes:
+    from .store import _private
+    key_path = _reconcile_key_path(Path(store_root).absolute())
+    if not (key_path.exists() or key_path.is_symlink()):
+        raise CodeSenseiError(
+            "reconcile_evidence_unauthenticated",
+            "Store reconcile key is missing; cannot authenticate reconciliation evidence.",
+            exit_code=3,
+        )
+    _private(key_path, directory=False)
+    raw = key_path.read_bytes()
+    if len(raw) != 32:
+        raise CodeSenseiError(
+            "reconcile_evidence_unauthenticated",
+            "Store reconcile key is corrupt; cannot authenticate reconciliation evidence.",
+            exit_code=3,
+        )
+    return raw
+
+
+def seal_reconcile_evidence(store_root: str | Path, body: dict) -> dict:
+    """Authenticate a held-operation reconciliation body with the store-private HMAC-SHA256 key."""
+    validate_reconcile_evidence_document(body)
+    key = _load_or_create_reconcile_key(store_root)
+    mac = hmac.new(key, _RECONCILE_HMAC_DOMAIN + canonical_bytes(body), hashlib.sha256).hexdigest()
+    return {"schema": RECONCILE_ENVELOPE_SCHEMA, "body": dict(body), "mac": mac}
+
+
+def verify_reconcile_evidence(store_root: str | Path, evidence) -> dict:
+    """Verify store-private HMAC-SHA256 envelope authentication and closed body schema.
+
+    Refuses unsigned raw bodies, tampered payloads, missing keys, or wrong-key MACs
+    with ``reconcile_evidence_unauthenticated`` (exit code 3).
+    """
+    if type(evidence) is not dict:
+        raise CodeSenseiError("reconcile_evidence_invalid", "Reconciliation evidence must be a JSON object.", exit_code=2)
+    if set(evidence.keys()) != {"schema", "body", "mac"} or evidence.get("schema") != RECONCILE_ENVELOPE_SCHEMA:
+        raise CodeSenseiError(
+            "reconcile_evidence_unauthenticated",
+            "Reconciliation evidence must be wrapped in a store-authenticated HMAC-SHA256 envelope.",
+            exit_code=3,
+        )
+    body = evidence["body"]
+    mac = evidence["mac"]
+    if type(body) is not dict or not _is_hex64(mac):
+        raise CodeSenseiError(
+            "reconcile_evidence_unauthenticated",
+            "Reconciliation evidence envelope is malformed or missing a valid HMAC-SHA256 tag.",
+            exit_code=3,
+        )
+    key = _load_reconcile_key(store_root)
+    expected_mac = hmac.new(key, _RECONCILE_HMAC_DOMAIN + canonical_bytes(body), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(expected_mac, mac):
+        raise CodeSenseiError(
+            "reconcile_evidence_unauthenticated",
+            "Reconciliation evidence HMAC verification failed.",
+            exit_code=3,
+        )
+    return validate_reconcile_evidence_document(body)
+
+
+def _is_hex64(value) -> bool:
+    return type(value) is str and len(value) == 64 and all(c in "0123456789abcdef" for c in value)
+
+
+def _validate_effect_receipt_entry(entry, where: str) -> dict:
+    if type(entry) is not dict:
+        raise CodeSenseiError("reconcile_evidence_invalid", f"{where} must be a JSON object.", exit_code=2)
+    allowed = {"effect_id", "operation_key", "outcome", "termination_confirmed", "receipt_ref", "recorded_at"}
+    required = {"effect_id", "operation_key", "outcome"}
+    missing = required - set(entry)
+    extra = set(entry) - allowed
+    if missing or extra:
+        raise CodeSenseiError(
+            "reconcile_evidence_invalid",
+            f"{where} has invalid fields (missing={sorted(missing)}, extra={sorted(extra)}).",
+            exit_code=2,
+        )
+    if type(entry["effect_id"]) is not str or not entry["effect_id"].strip():
+        raise CodeSenseiError("reconcile_evidence_invalid", f"{where}.effect_id must be a nonempty string.", exit_code=2)
+    if type(entry["operation_key"]) is not str or not 1 <= len(entry["operation_key"]) <= 128 or not all(c.isprintable() for c in entry["operation_key"]):
+        raise CodeSenseiError("reconcile_evidence_invalid", f"{where}.operation_key must be 1–128 printable characters.", exit_code=2)
+    if entry["outcome"] not in _RECONCILE_EFFECT_OUTCOMES:
+        raise CodeSenseiError(
+            "reconcile_evidence_ambiguous",
+            f"{where}.outcome must be a definitive terminal outcome.",
+            exit_code=5,
+            effect_outcome="uncertain",
+        )
+    if "termination_confirmed" in entry and type(entry["termination_confirmed"]) is not bool:
+        raise CodeSenseiError("reconcile_evidence_invalid", f"{where}.termination_confirmed must be boolean.", exit_code=2)
+    return entry
+
+
+def validate_reconcile_evidence_document(evidence) -> dict:
+    """Strictly validate the closed schema of a held-operation reconciliation evidence payload."""
+    if type(evidence) is not dict:
+        raise CodeSenseiError("reconcile_evidence_invalid", "Reconciliation evidence must be a JSON object.", exit_code=2)
+    missing = _RECONCILE_EVIDENCE_REQUIRED - set(evidence)
+    extra = set(evidence) - (_RECONCILE_EVIDENCE_REQUIRED | _RECONCILE_EVIDENCE_OPTIONAL)
+    if missing or extra:
+        raise CodeSenseiError(
+            "reconcile_evidence_invalid",
+            f"Reconciliation evidence has invalid fields (missing={sorted(missing)}, extra={sorted(extra)}).",
+            exit_code=2,
+        )
+    if evidence["schema"] != RECONCILE_EVIDENCE_SCHEMA:
+        raise CodeSenseiError(
+            "reconcile_evidence_invalid",
+            f"Unsupported reconciliation evidence schema: {evidence['schema']!r}.",
+            exit_code=2,
+        )
+    if type(evidence["run_id"]) is not str or not evidence["run_id"].strip() or len(evidence["run_id"]) > 128:
+        raise CodeSenseiError("reconcile_evidence_invalid", "Evidence run_id must be a nonempty string.", exit_code=2)
+    if evidence["attempt_id"] is not None and (type(evidence["attempt_id"]) is not str or not evidence["attempt_id"].strip() or len(evidence["attempt_id"]) > 128):
+        raise CodeSenseiError("reconcile_evidence_invalid", "Evidence attempt_id must be a nonempty string or null.", exit_code=2)
+    op_key = evidence["operation_key"]
+    if type(op_key) is not str or not 1 <= len(op_key) <= 128 or not all(c.isprintable() for c in op_key):
+        raise CodeSenseiError("reconcile_evidence_invalid", "Evidence operation_key must be 1–128 printable characters.", exit_code=2)
+    if not _is_hex64(evidence["subject_ref"]):
+        raise CodeSenseiError("reconcile_evidence_invalid", "Evidence subject_ref must be 64 lowercase hex characters.", exit_code=2)
+    if not _is_hex64(evidence["store_uuid_sha256"]):
+        raise CodeSenseiError("reconcile_evidence_invalid", "Evidence store_uuid_sha256 must be 64 lowercase hex characters.", exit_code=2)
+    if type(evidence["lease_generation"]) is not int or evidence["lease_generation"] < 0:
+        raise CodeSenseiError("reconcile_evidence_invalid", "Evidence lease_generation must be a non-negative integer.", exit_code=2)
+    if evidence["outcome"] not in _RECONCILE_OUTCOMES:
+        raise CodeSenseiError(
+            "reconcile_evidence_ambiguous",
+            "Reconciliation evidence outcome is ambiguous or non-terminal; hold preserved.",
+            exit_code=5,
+            effect_outcome="uncertain",
+        )
+    if evidence["termination_confirmed"] is not True:
+        raise CodeSenseiError(
+            "cancellation_unconfirmed",
+            "Definitive cessation requires termination_confirmed=true; hold preserved.",
+            exit_code=5,
+            effect_outcome="uncertain",
+        )
+    if "process_receipt" in evidence and evidence["process_receipt"] is not None and type(evidence["process_receipt"]) is not dict:
+        raise CodeSenseiError("reconcile_evidence_invalid", "Evidence process_receipt must be a JSON object or null.", exit_code=2)
+    if "effect_receipt" in evidence and evidence["effect_receipt"] is not None:
+        _validate_effect_receipt_entry(evidence["effect_receipt"], "effect_receipt")
+    if "effect_receipts" in evidence and evidence["effect_receipts"] is not None:
+        if type(evidence["effect_receipts"]) is not list:
+            raise CodeSenseiError("reconcile_evidence_invalid", "Evidence effect_receipts must be a list.", exit_code=2)
+        for idx, item in enumerate(evidence["effect_receipts"]):
+            _validate_effect_receipt_entry(item, f"effect_receipts[{idx}]")
+    if "reason" in evidence and evidence["reason"] is not None and (type(evidence["reason"]) is not str or len(evidence["reason"]) > 512):
+        raise CodeSenseiError("reconcile_evidence_invalid", "Evidence reason must be a string <= 512 chars.", exit_code=2)
+    return evidence
+
+
+def _collect_held_operation_keys(store: Store, run: dict) -> set[str]:
+    from .validation import loads
+    keys: set[str] = set()
+    for eid in run.get("pending_effect_ids") or ():
+        eff = store.detail("effects", eid)
+        if eff.get("operation_key"):
+            keys.add(eff["operation_key"])
+    active_attempt = run.get("active_attempt_id")
+    if active_attempt:
+        keys.add(active_attempt)
+        rows = store.db.execute(
+            "SELECT operation_key, response FROM operations WHERE run_id=? AND command IN ('start','resume','advance','retry')",
+            (run["run_id"],),
+        ).fetchall()
+        for op_key, resp_raw in rows:
+            if loads(resp_raw).get("active_attempt_id") == active_attempt:
+                keys.add(op_key)
+    elif not keys and run.get("blocked_from") in {"verifying", "publishing"}:
+        cmd = "verify" if run.get("blocked_from") == "verifying" else "publish"
+        row = store.db.execute(
+            "SELECT operation_key FROM operations WHERE run_id=? AND command=? ORDER BY rowid DESC LIMIT 1",
+            (run["run_id"], cmd),
+        ).fetchone()
+        if row is not None:
+            keys.add(row[0])
+    elif not keys and run.get("attempts"):
+        last_id = run["attempts"][-1]["attempt_id"]
+        keys.add(last_id)
+        rows = store.db.execute(
+            "SELECT operation_key, response FROM operations WHERE run_id=? AND command IN ('start','resume','advance','retry')",
+            (run["run_id"],),
+        ).fetchall()
+        for op_key, resp_raw in rows:
+            if loads(resp_raw).get("active_attempt_id") == last_id:
+                keys.add(op_key)
+    return keys
 
 
 class Workflow:
@@ -516,10 +768,251 @@ class Workflow:
                 run["cancellation_requested"] = True
         return self.store.mutate(run_id, "cancel", operation_key, expected_revision, {}, change, events=[("cancel.requested", {})], actor="operator")
 
-    def reconcile(self, run_id, *, operation_key, expected_revision):
+    def reconcile(self, run_id, *, operation_key, expected_revision, evidence=None):
         self._refuse_trial_run(run_id)
         with self.store.guard(run_id, "dispatch"):
+            if evidence is not None:
+                return self._reconcile_with_evidence(run_id, operation_key=operation_key, expected_revision=expected_revision, evidence=evidence)
             return self._reconcile(run_id, operation_key=operation_key, expected_revision=expected_revision)
+
+    def _reconcile_with_evidence(self, run_id, *, operation_key, expected_revision, evidence):
+        from .process import receipt_is_alive
+        from .validation import loads
+        # RS-6FF65D: Verify store-private HMAC-SHA256 authentication before trusting any claim.
+        body = verify_reconcile_evidence(self.store.root, evidence)
+        ev_digest = digest(evidence)
+        request = {"evidence_digest": ev_digest}
+        prior = self.store.operation("reconcile", run_id, operation_key, request)
+        if prior:
+            return prior
+        evidence = body
+        run = self.store.run(run_id)
+        from .executors.observed_capture import validate_completed_run
+        validate_completed_run(self.store, run)
+        if type(expected_revision) is not int or run["revision"] != expected_revision:
+            raise CodeSenseiError("revision_conflict", "Inspect the current revision before reconciliation.", exit_code=4)
+        # Strict immutable identity binding against the held run and store.
+        if evidence["run_id"] != run["run_id"]:
+            raise CodeSenseiError("reconcile_identity_mismatch", "Evidence run_id does not match the held run.", exit_code=4)
+        actual_store_uuid_sha = hashlib.sha256(self.store.store_uuid.encode("utf-8")).hexdigest()
+        if evidence["store_uuid_sha256"] != actual_store_uuid_sha:
+            raise CodeSenseiError("store_identity_mismatch", "Evidence store_uuid_sha256 does not match this store.", exit_code=4)
+        if evidence["subject_ref"] != run["spec_digest"]:
+            raise CodeSenseiError("subject_mismatch", "Evidence subject_ref does not match the held run's immutable spec_digest.", exit_code=4)
+        if evidence["lease_generation"] != run["lease_generation"]:
+            raise CodeSenseiError("lease_conflict", "Evidence lease_generation does not match the held run.", exit_code=4)
+        lrow = self.store.db.execute(
+            "SELECT run_id, generation, state, document FROM leases WHERE repository_id=?",
+            (run["repository_registration_id"],),
+        ).fetchone()
+        if lrow is not None:
+            if lrow["run_id"] != run["run_id"] or lrow["generation"] != evidence["lease_generation"]:
+                raise CodeSenseiError("lease_conflict", "Repository lease does not match the held run generation.", exit_code=4)
+            if lrow["state"] == "retired":
+                raise CodeSenseiError("lease_retired", "A retired lease cannot be reconciled.", exit_code=3)
+        quarantined = lrow is not None and lrow["state"] == "quarantined"
+        if run["state"] in TERMINAL:
+            raise CodeSenseiError("terminal_run", "Run is already terminal; reconciliation is idempotent only with its original operation_key.", exit_code=3)
+        has_uncertain_blocker = any(
+            b.get("effect_outcome") == "uncertain" or b.get("code") in {"start_unreconciled", "effect_unreconciled"}
+            for b in (run.get("blockers") or ())
+        )
+        if not (
+            run["state"] == "cancel_pending"
+            or (run["state"] == "blocked" and has_uncertain_blocker)
+            or run["pending_effect_ids"]
+            or quarantined
+        ):
+            raise CodeSenseiError("reconcile_not_held", "Run is not in a held or reconcilable state.", exit_code=3)
+        active_attempt_id = run.get("active_attempt_id")
+        if active_attempt_id is not None:
+            if evidence["attempt_id"] != active_attempt_id:
+                raise CodeSenseiError("reconcile_identity_mismatch", "Evidence attempt_id does not match the active held attempt.", exit_code=4)
+        elif run.get("attempts"):
+            if evidence["attempt_id"] != run["attempts"][-1]["attempt_id"]:
+                raise CodeSenseiError("reconcile_identity_mismatch", "Evidence attempt_id does not match the latest attempt.", exit_code=4)
+        elif evidence["attempt_id"] is not None:
+            raise CodeSenseiError("reconcile_identity_mismatch", "Evidence attempt_id must be null when no attempt exists.", exit_code=4)
+        allowed_keys = _collect_held_operation_keys(self.store, run)
+        if evidence["operation_key"] not in allowed_keys:
+            raise CodeSenseiError("reconcile_identity_mismatch", "Evidence operation_key does not match the original held operation.", exit_code=4)
+        outcome = evidence["outcome"]
+        # Parse supplied effect receipts up front so RS-1BFF8F and RS-CA59EF share one authoritative map.
+        supplied: dict[str, dict] = {}
+        if evidence.get("effect_receipt") is not None:
+            er = evidence["effect_receipt"]
+            supplied[er["effect_id"]] = er
+        for er in evidence.get("effect_receipts") or ():
+            if er["effect_id"] in supplied and supplied[er["effect_id"]] != er:
+                raise CodeSenseiError("reconcile_evidence_invalid", "Conflicting duplicate effect_receipt entries supplied.", exit_code=2)
+            supplied[er["effect_id"]] = er
+        if active_attempt_id is not None:
+            item = self.store.detail("attempts", active_attempt_id)
+            if outcome in {"completed", "observed"} and not item.get("result_artifact"):
+                raise CodeSenseiError(
+                    "reconcile_evidence_ambiguous",
+                    "Cannot mark an active held attempt completed without a verified result artifact; supply a terminal cessation outcome.",
+                    exit_code=5,
+                    effect_outcome="uncertain",
+                )
+            recorded_proc = item.get("process_receipt")
+            if recorded_proc is not None:
+                if receipt_is_alive(recorded_proc):
+                    raise CodeSenseiError(
+                        "process_identity_unreconciled",
+                        "The recorded process or group is live or ambiguous; refusing reconciliation.",
+                        exit_code=5,
+                        effect_outcome="uncertain",
+                    )
+                if evidence.get("process_receipt") is not None:
+                    ev_proc = evidence["process_receipt"]
+                    for field in ("invocation_id", "pid", "pgid", "supervisor_pid", "started_unix_ms", "executable_sha256"):
+                        if field in recorded_proc and (field not in ev_proc or ev_proc.get(field) != recorded_proc[field]):
+                            raise CodeSenseiError(
+                                "reconcile_identity_mismatch",
+                                f"Evidence process_receipt.{field} does not match the recorded process receipt.",
+                                exit_code=4,
+                            )
+            else:
+                # RS-1BFF8F: Store recorded no process_receipt — reject caller-supplied process_receipt
+                # and require either outcome == "not_sent" or a confirmed pending effect_receipt.
+                if evidence.get("process_receipt") is not None:
+                    raise CodeSenseiError(
+                        "reconcile_identity_mismatch",
+                        "Evidence supplied a process_receipt for an attempt with no recorded process receipt.",
+                        exit_code=4,
+                    )
+                has_confirmed_pending = any(
+                    eid in supplied and supplied[eid].get("termination_confirmed") is True
+                    for eid in run["pending_effect_ids"]
+                )
+                if outcome != "not_sent" and not has_confirmed_pending:
+                    raise CodeSenseiError(
+                        "cancellation_unconfirmed",
+                        "No recorded process receipt exists; cessation requires outcome='not_sent' or a confirmed pending effect_receipt.",
+                        exit_code=5,
+                        effect_outcome="uncertain",
+                    )
+        elif evidence.get("process_receipt") is not None and receipt_is_alive(evidence["process_receipt"]):
+            raise CodeSenseiError(
+                "process_identity_unreconciled",
+                "Evidence process_receipt indicates a live or ambiguous process; refusing reconciliation.",
+                exit_code=5,
+                effect_outcome="uncertain",
+            )
+        # Validate coverage of ALL pending effects (including executor.start) — RS-CA59EF.
+        effect_outcomes: dict[str, str] = {}
+        for eid in run["pending_effect_ids"]:
+            eff = self.store.detail("effects", eid)
+            er = supplied.get(eid)
+            if er is None:
+                raise CodeSenseiError(
+                    "reconcile_evidence_incomplete",
+                    f"Definitive effect_receipt is missing for pending effect {eid} ({eff['kind']}).",
+                    exit_code=5,
+                    effect_outcome="uncertain",
+                )
+            if er["operation_key"] != eff["operation_key"]:
+                raise CodeSenseiError("reconcile_identity_mismatch", f"effect_receipt operation_key does not match pending effect {eid}.", exit_code=4)
+            if eff["kind"] in {"executor.start", "verifier.capture"} and er.get("termination_confirmed") is not True:
+                raise CodeSenseiError("cancellation_unconfirmed", f"Pending effect {eid} requires termination_confirmed=true.", exit_code=5, effect_outcome="uncertain")
+            effect_outcomes[eid] = er["outcome"]
+        missing_outcomes = [eid for eid in run["pending_effect_ids"] if eid not in effect_outcomes]
+        if missing_outcomes:
+            raise CodeSenseiError(
+                "reconcile_evidence_incomplete",
+                f"Definitive outcome missing for pending effect(s): {', '.join(missing_outcomes)}.",
+                exit_code=5,
+                effect_outcome="uncertain",
+            )
+
+        expected_gen = run["lease_generation"]
+        events_to_emit = [("effect.observed", {
+            "kind": "held_operation_reconciled",
+            "outcome": outcome,
+            "evidence_digest": ev_digest,
+            "termination_confirmed": True,
+        })]
+        if run["state"] == "cancel_pending" or outcome in {"cancelled", "not_sent"}:
+            events_to_emit.append(("cancel.confirmed", {"local_cessation": True, "evidence_digest": ev_digest}))
+
+        def settle(current, db):
+            row = db.execute(
+                "SELECT run_id, generation, state, document FROM leases WHERE repository_id=?",
+                (current["repository_registration_id"],),
+            ).fetchone()
+            if row is not None:
+                if row["run_id"] != current["run_id"] or row["generation"] != expected_gen:
+                    raise CodeSenseiError("lease_conflict", "The workspace generation no longer matches this held run.", exit_code=4)
+                if row["state"] == "retired":
+                    raise CodeSenseiError("lease_retired", "A retired lease cannot be reconciled.", exit_code=3)
+                if row["state"] == "quarantined":
+                    lease_doc = loads(row["document"])
+                    lease_doc["state"] = "held"
+                    lease_doc["unquarantined_at"] = now()
+                    lease_doc["reconciled_evidence_digest"] = ev_digest
+                    db.execute("UPDATE leases SET state='held', document=? WHERE repository_id=?", (encode(lease_doc), current["repository_registration_id"]))
+            if active_attempt_id is not None:
+                attempt_doc = self.store.detail("attempts", active_attempt_id)
+                settled_status = "cancelled" if outcome in {"cancelled", "not_sent"} else ("failed" if outcome == "failed" else "completed")
+                attempt_doc.update(
+                    status=settled_status,
+                    termination_confirmed=True,
+                    finished_at=attempt_doc.get("finished_at") or now(),
+                    reconciled_evidence_digest=ev_digest,
+                )
+                db.execute("UPDATE attempts SET active=0, document=? WHERE attempt_id=?", (encode(attempt_doc), active_attempt_id))
+                for entry in current["attempts"]:
+                    if entry["attempt_id"] == active_attempt_id:
+                        entry["status"] = settled_status
+                current["active_attempt_id"] = None
+            for eid in list(current["pending_effect_ids"]):
+                eff = self.store.detail("effects", eid)
+                eff_response = dict(eff.get("response") or {})
+                eff_response.update({
+                    "reconciled": True,
+                    "reconciled_evidence_digest": ev_digest,
+                    "termination_confirmed": True,
+                    "outcome": effect_outcomes[eid],
+                })
+                eff.update(phase="observed", response=eff_response)
+                db.execute("UPDATE effects SET phase='observed', document=? WHERE effect_id=?", (encode(eff), eid))
+                current["pending_effect_ids"] = [v for v in current["pending_effect_ids"] if v != eid]
+            if current["state"] == "cancel_pending" or outcome in {"cancelled", "not_sent"}:
+                current["state"] = "cancelled"
+                current["blocked_from"] = None
+                current["blockers"] = []
+            elif outcome == "failed":
+                current["state"] = "failed"
+                current["blocked_from"] = None
+                current["blockers"] = []
+            else:
+                # RS-47647E: Preserve non-uncertainty blockers instead of clobbering them.
+                preserved = [
+                    b for b in (current.get("blockers") or ())
+                    if b.get("effect_outcome") != "uncertain" and b.get("code") not in {"start_unreconciled", "effect_unreconciled"}
+                ]
+                if not any(b.get("code") == "continuation_required" for b in preserved):
+                    preserved.append({
+                        "code": "continuation_required",
+                        "effect_outcome": "known",
+                        "message": "Held operation reconciled with confirmed outcome; choose explicit continuation.",
+                        "recovery": [{"action": "resume_explicit_mode"}],
+                    })
+                current["state"] = "blocked"
+                current["blocked_from"] = current.get("blocked_from") or "running"
+                current["blockers"] = preserved
+
+        return self.store.mutate(
+            run_id,
+            "reconcile",
+            operation_key,
+            expected_revision,
+            request,
+            settle,
+            events=events_to_emit,
+            actor="operator",
+        )
 
     def _reconcile(self, run_id, *, operation_key, expected_revision):
         run = self.store.run(run_id)
