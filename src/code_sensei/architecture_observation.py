@@ -43,8 +43,11 @@ def _replay(args, request, report, roots, work):
 
 
 def _remaining_drift(finding, original, current):
-    # Both reports have passed native replay. Stable IDs include path and
-    # line evidence. Do not accept drift moved to a different audited scope.
+    """Block the target and all new drift, including a different rule or file.
+
+    Both reports have passed native replay. IDs include the rule, path and
+    line evidence. Unchanged unrelated findings remain outside this repair.
+    """
     confirmed = {row["finding_id"] for row in original if row["disposition"] == "confirmed_drift"}
     require(finding["finding_id"] in confirmed, "architecture_reaudit_mismatch")
     return sorted(row["finding_id"] for row in current
@@ -127,7 +130,10 @@ def _qa_row(index, binding, phase):
             mismatch = True
     require(row["status"] == ("failed" if mismatch else "passed")
             and row["reason"] == ("expected_mismatch" if mismatch else None), "architecture_qa_mismatch")
-    return dict(status=row["status"], evidence=evidence,
+    verified_contract = dict(obligation_id=row["obligation_id"], frozen_sha256=index["frozen_sha256"],
+                             check_ids=sorted(checks))
+    require(verified_contract == contract, "architecture_qa_mismatch")
+    return dict(status=row["status"], evidence=evidence, contract=verified_contract,
                 expectations=h({k: c["expected"] for k, c in checks.items()}))
 
 
@@ -154,13 +160,17 @@ def _build_receipt(file, index, binding, phase, evidence):
 def _qa_transition(before, after):
     if "evidence" not in before or "evidence" not in after:
         return "incomplete"
+    require(before["contract"] == after["contract"], "architecture_qa_mismatch")
     original, candidate = before["evidence"], after["evidence"]
     require(before["verifier_sha256"] == after["verifier_sha256"]
             and before["expectations"] == after["expectations"]
             and original["oracle_sha256"] == candidate["oracle_sha256"], "architecture_oracle_mismatch")
     require(original["receipt_sha256"] != candidate["receipt_sha256"]
             and original["artifact_sha256"] != candidate["artifact_sha256"], "architecture_build_mismatch")
-    return "passed" if (before["status"], after["status"]) == ("failed", "passed") else "failed"
+    # A passing original cannot demonstrate a repair. Retain a verified
+    # failed candidate as a negative observation, distinct from missing QA.
+    require(before["status"] == "failed", "architecture_qa_original_not_failed")
+    return "passed" if after["status"] == "passed" else "failed"
 
 
 def _qa(pending, args, binding, work, report_pins):

@@ -21,7 +21,9 @@ Reuse [requirement handoff](../requirement-handoff.md),
 [story routing](../story-routing.md), [staged execution](0034-staged-implementation-workflow.md),
 [local sanitization](0032-local-model-context-sanitization.md) and
 [delivery integrity](0033-delivery-integrity-reconciliation.md). Disable repair
-iterations. A held dispatch needs external cessation evidence. The optional
+iterations. An observation cannot pass with newly introduced confirmed drift
+under any rule or path in the full audit. An unrelated unchanged finding does
+not grant authority to edit an additional path. A held dispatch needs external cessation evidence. The optional
 Manager wrapper narrows the same standalone transport. The PR Autofix protocol
 and independent Review import policy remain unchanged.
 
