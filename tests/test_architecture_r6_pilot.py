@@ -1,0 +1,1017 @@
+"""R6 bounded service-only retry-amplification repair pilot (#152-#155).
+
+Uses disposable Git repositories and protocol doubles only (no real inference or network).
+"""
+from __future__ import annotations
+
+import copy
+import json
+import math
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from code_sensei.architecture_evidence import h, sha, validators
+from code_sensei.architecture_observation import _qa_row, _qa_transition, _review
+from code_sensei.architecture_repair import fingerprint
+from code_sensei.architecture_retry import retry_finding_id
+from code_sensei.errors import CodeSenseiError
+
+R6_FIX = Path(__file__).parent / "fixtures/architecture/r6"
+FROZEN_QA = "1c73f1ff6b4f7cee3b1facddca962fe54daaedf305a48648346a04c23d5ce262"
+
+
+def git(repo: Path, *args: str) -> str:
+    return subprocess.check_output(
+        ["git", "-C", str(repo), "-c", "core.hooksPath=/dev/null", *args],
+        env={
+            "PATH": os.environ["PATH"],
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            **{
+                f"GIT_{role}_{key}": value
+                for role in ("AUTHOR", "COMMITTER")
+                for key, value in dict(
+                    NAME="Fixture",
+                    EMAIL="fixture@example.invalid",
+                    DATE="2026-12-26T00:00:00Z",
+                ).items()
+            },
+        },
+    ).decode().strip()
+
+
+def write(path: Path, obj) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(obj, sort_keys=True) + "\n")
+    return path
+
+
+def _inventory(repo: Path) -> str:
+    entries = []
+    for line in git(repo, "ls-tree", "-r", "HEAD").splitlines():
+        meta, rel = line.split("\t", 1)
+        mode, _, oid = meta.split()
+        entries.append([rel, mode, oid])
+    return h(sorted(entries))
+
+
+def _pin(repo: Path, repo_id: str) -> dict:
+    return dict(
+        repo_id=repo_id,
+        commit=git(repo, "rev-parse", "HEAD"),
+        tree=git(repo, "rev-parse", "HEAD^{tree}"),
+    )
+
+
+def _line_of(repo: Path, rel: str, marker: str) -> int:
+    lines = (repo / rel).read_text(encoding="utf-8").splitlines()
+    for idx, line in enumerate(lines, 1):
+        if marker in line:
+            return idx
+    return 1
+
+
+HTTP_CLIENT_PY = '''"""Owner retry layer: preserves retries, backoff, jitter, and final error propagation."""
+import random
+
+RETRY_OWNER = True
+MAX_RETRIES = 2  # 3 total attempts
+BACKOFF_BASE = 0.01
+JITTER = True
+
+
+def send_request(transport, payload, *, sleep=lambda _s: None, rng=None):
+    rng = rng or random.Random(0)
+    last_error = None
+    for attempt in range(MAX_RETRIES + 1):
+        try:
+            return transport(payload)
+        except RuntimeError as exc:
+            last_error = exc
+            if attempt < MAX_RETRIES:
+                delay = BACKOFF_BASE * (2 ** attempt) + (rng.random() * 0.005 if JITTER else 0.0)
+                sleep(delay)
+    raise last_error
+'''
+
+SERVICE_RETRYING_PY = '''"""Redundant service retry loop (3x amplification)."""
+from http_client import send_request
+
+MAX_RETRIES = 2  # redundant retry loop
+
+
+def charge_ledger(transport, payload, *, sleep=lambda _s: None):
+    last_error = None
+    for _ in range(MAX_RETRIES + 1):
+        try:
+            return send_request(transport, payload, sleep=sleep)
+        except RuntimeError as exc:
+            last_error = exc
+    raise last_error
+'''
+
+SERVICE_FIXED_PY = '''"""Bounded service pass-through: delegates retries exclusively to http_client."""
+from http_client import send_request
+
+MAX_RETRIES = 0  # single pass; owner retries in http_client
+
+
+def charge_ledger(transport, payload, *, sleep=lambda _s: None):
+    return send_request(transport, payload, sleep=sleep)
+'''
+
+GATEWAY_PASSTHROUGH_PY = '''"""Gateway entry point without retries."""
+from service import charge_ledger
+
+MAX_RETRIES = 0
+
+
+def handle_payment(transport, payload, *, sleep=lambda _s: None):
+    return charge_ledger(transport, payload, sleep=sleep)
+'''
+
+GATEWAY_RETRYING_PY = '''"""Gateway entry point with redundant retry loop."""
+from service import charge_ledger
+
+MAX_RETRIES = 2
+
+
+def handle_payment(transport, payload, *, sleep=lambda _s: None):
+    last_error = None
+    for _ in range(MAX_RETRIES + 1):
+        try:
+            return charge_ledger(transport, payload, sleep=sleep)
+        except RuntimeError as exc:
+            last_error = exc
+    raise last_error
+'''
+
+CHECK_PY = '''"""Behavioral check verifying <=3 attempts, owner backoff/jitter, and final error propagation."""
+from gateway import handle_payment
+
+# 1. Persistent failure must execute at most 3 attempts and propagate final error.
+calls = []
+sleeps = []
+
+def always_fail(_payload):
+    calls.append(1)
+    raise RuntimeError("ledger_503")
+
+try:
+    handle_payment(always_fail, {"amount": 100}, sleep=sleeps.append)
+except RuntimeError as exc:
+    assert str(exc) == "ledger_503", exc
+else:
+    raise SystemExit("expected final error propagation")
+
+assert len(calls) == 3, f"expected 3 attempts, got {len(calls)}"
+assert len(sleeps) == 2 and all(d > 0 for d in sleeps), f"expected backoff+jitter sleeps, got {sleeps}"
+
+# 2. Transient failure on first two attempts succeeds on attempt 3.
+state = {"n": 0}
+def fail_twice(_payload):
+    state["n"] += 1
+    if state["n"] < 3:
+        raise RuntimeError("transient_503")
+    return {"status": "ok"}
+
+assert handle_payment(fail_twice, {"amount": 100}, sleep=lambda _s: None) == {"status": "ok"}
+assert state["n"] == 3
+raise SystemExit(0)
+'''
+
+POLICY_MD = (
+    b"# Resilience Policy RESILIENCE-001\n"
+    b"At most 3 total attempts per request across gateway -> service -> http-client.\n"
+    b"Only http-client may retry, with backoff and jitter.\n"
+)
+
+
+def build_single_repo_fixture(root: Path, *, gateway_retries: int = 0, service_retries: int = 2,
+                              client_retries: int = 2, max_total_attempts: int = 3,
+                              non_retryable: bool = False):
+    repo = root / "app"
+    repo.mkdir(parents=True, exist_ok=True)
+    git(repo, "init", "-q", "-b", "main", "--object-format=sha1")
+    (repo / "docs").mkdir(parents=True, exist_ok=True)
+    (repo / "docs/policy.md").write_bytes(POLICY_MD)
+    git(repo, "add", ".")
+    git(repo, "commit", "-qm", "approve policy")
+    policy_commit = git(repo, "rev-parse", "HEAD")
+
+    (repo / "gateway.py").write_text(GATEWAY_RETRYING_PY if gateway_retries else GATEWAY_PASSTHROUGH_PY)
+    (repo / "service.py").write_text(SERVICE_RETRYING_PY if service_retries else SERVICE_FIXED_PY)
+    (repo / "http_client.py").write_text(HTTP_CLIENT_PY)
+    (repo / "check.py").write_text(CHECK_PY)
+    git(repo, "add", ".")
+    git(repo, "commit", "-qm", "fixture state")
+
+    baseline = dict(
+        schema="architecture-baseline/v1",
+        project_id="payments-single",
+        revision="r6-v1",
+        approved_by="Architecture Board",
+        exceptions=[],
+        modules=[],
+        repositories=[dict(repo_id="app", default_ref="refs/heads/main")],
+        rules=[
+            dict(
+                rule_id="RESILIENCE-001",
+                repo_id="app",
+                kind="retry_amplification",
+                scope=["gateway.py"],
+                target="ledger-api",
+                peer="app",
+                expected=(
+                    f"At most {max_total_attempts} total attempts per request across "
+                    "gateway -> service -> http-client for POST /v1/payments -> ledger-api; "
+                    "only http-client may retry with backoff and jitter."
+                ),
+                document=dict(
+                    repo_id="app",
+                    commit=policy_commit,
+                    path="docs/policy.md",
+                    sha256=sha(POLICY_MD),
+                ),
+                retry_policy=dict(
+                    id="RESILIENCE-001",
+                    operation="POST /v1/payments",
+                    dependency="ledger-api",
+                    max_total_attempts=max_total_attempts,
+                    max_retry_layers=1,
+                    retry_owner="http-client",
+                    require_backoff=True,
+                    require_jitter=True,
+                    unit="attempts_per_request",
+                    path=[
+                        dict(layer="gateway", repo_id="app", module="gateway.py",
+                             entry="handle_payment", default_unit="retries"),
+                        dict(layer="service", repo_id="app", module="service.py",
+                             entry="charge_ledger", default_unit="retries"),
+                        dict(layer="http-client", repo_id="app", module="http_client.py",
+                             entry="send_request", default_unit="retries"),
+                    ],
+                ),
+            )
+        ],
+    )
+    return repo, baseline
+
+
+def make_retry_request(repo: Path, baseline: dict, *, repo_id: str | None = None,
+                       snapshot: list[dict] | None = None,
+                       evaluated_at: str = "2026-12-26T00:00:00Z") -> dict:
+    snap = snapshot if snapshot is not None else [_pin(repo, "app")]
+    return dict(
+        schema="architecture-request/v1",
+        project_id=baseline["project_id"],
+        repo_id=repo_id or baseline["repositories"][0]["repo_id"],
+        baseline=baseline,
+        baseline_digest=h(baseline),
+        snapshot=snap,
+        evaluated_at=evaluated_at,
+        profile="static-v1",
+        mode="full",
+    )
+
+
+def make_retry_report(repos: dict[str, Path], request: dict, layer_retries: dict[str, int], *,
+                      bound_status: str = "proven", predicate: str = "5xx_timeout",
+                      previous_bound: int | None = None, comparison_status: str = "introduced") -> dict:
+    rule = request["baseline"]["rules"][0]
+    policy = rule["retry_policy"]
+    subject = request["repo_id"]
+    factors = []
+    evidence = []
+    for step in policy["path"]:
+        r_id = step["repo_id"]
+        rel = step["module"]
+        raw = layer_retries[step["layer"]]
+        is_owner = step["layer"] == policy["retry_owner"]
+        retrying = raw > 0
+        line = _line_of(repos[r_id], rel, "MAX_RETRIES")
+        factors.append(
+            dict(
+                layer=step["layer"],
+                repo=r_id,
+                file=rel,
+                line=line,
+                raw_value=None if bound_status == "unknown" and not is_owner else raw,
+                raw_unit="unknown" if bound_status == "unknown" and not is_owner else "retries",
+                normalized_attempts=None if bound_status == "unknown" and not is_owner else raw + 1,
+                is_owner=is_owner,
+                backoff="unknown" if bound_status == "unknown" and not is_owner else ("enabled" if retrying else "not_applicable"),
+                jitter="unknown" if bound_status == "unknown" and not is_owner else ("enabled" if retrying else "not_applicable"),
+                retryable_predicate=predicate,
+                budget_scope="unknown" if bound_status == "unknown" and not is_owner else ("local" if retrying else "none"),
+            )
+        )
+        evidence.append(
+            dict(
+                repo_id=r_id,
+                path=rel,
+                blob=git(repos[r_id], "rev-parse", f"HEAD:{rel}"),
+                line=line,
+                end_line=line,
+            )
+        )
+
+    if bound_status == "unknown":
+        proven_bound = None
+        active_layers = None
+        obligations = {k: "unknown" for k in ("budget", "retry_layers", "owner", "backoff", "jitter")}
+        unknown_reasons = ["unknown_sdk_default:service"]
+        execution, conclusion, cov_status = "partial", "incomplete", "unknown"
+        findings = []
+        comparison = None
+    else:
+        proven_bound = math.prod(f["normalized_attempts"] for f in factors)
+        active_layers = sum(1 for f in factors if f["normalized_attempts"] > 1)
+        obligations = dict(
+            budget="pass" if proven_bound <= policy["max_total_attempts"] else "fail",
+            retry_layers="pass" if active_layers <= policy["max_retry_layers"] else "fail",
+            owner="pass" if all(f["normalized_attempts"] == 1 for f in factors if not f["is_owner"]) else "fail",
+            backoff="not_applicable" if active_layers == 0 else "pass",
+            jitter="not_applicable" if active_layers == 0 else "pass",
+        )
+        unknown_reasons = []
+        execution = "completed"
+        cov_status = "assessed"
+        comparison = None
+        if previous_bound is not None:
+            delta = round(((proven_bound - previous_bound) / previous_bound) * 100) if previous_bound else 0
+            comparison = dict(
+                status=comparison_status,
+                previous_bound=previous_bound,
+                current_bound=proven_bound,
+                delta_percent=delta,
+                introducing_layers=[],
+            )
+        findings = []
+        for ob in ("budget", "retry_layers", "owner", "backoff", "jitter"):
+            if obligations[ob] == "fail":
+                findings.append(
+                    dict(
+                        finding_id=retry_finding_id(rule["rule_id"], policy["operation"], policy["dependency"], ob),
+                        rule_id=rule["rule_id"],
+                        repo_id=subject,
+                        scope=rule["scope"][0],
+                        disposition="confirmed_drift",
+                        exception_id=None,
+                        expected=rule["expected"],
+                        evidence=copy.deepcopy(evidence),
+                        operation=policy["operation"],
+                        dependency=policy["dependency"],
+                        obligation=ob,
+                        unit="attempts_per_request",
+                        proven_bound=proven_bound,
+                        limit=policy["max_total_attempts"],
+                        ordered_factors=copy.deepcopy(factors),
+                        obligations=copy.deepcopy(obligations),
+                        bound_status="proven",
+                        unknown_reasons=[],
+                        basis="static_worst_case_bound",
+                        comparison=comparison,
+                    )
+                )
+        conclusion = "drift" if findings else "aligned"
+
+    assessment = dict(
+        rule_id=rule["rule_id"],
+        repo_id=subject,
+        operation=policy["operation"],
+        dependency=policy["dependency"],
+        unit="attempts_per_request",
+        proven_bound=proven_bound,
+        limit=policy["max_total_attempts"],
+        max_retry_layers=policy["max_retry_layers"],
+        active_retry_layers=active_layers,
+        retry_owner=policy["retry_owner"],
+        ordered_factors=factors,
+        obligations=obligations,
+        bound_status=bound_status,
+        unknown_reasons=unknown_reasons,
+        basis="static_worst_case_bound",
+        comparison=comparison,
+    )
+    report = dict(
+        schema="architecture-report/v1",
+        analyzer_version="1.0.0",
+        project_id=request["project_id"],
+        repo_id=subject,
+        baseline_digest=request["baseline_digest"],
+        baseline_revision=request["baseline"]["revision"],
+        snapshot=request["snapshot"],
+        evaluated_at=request["evaluated_at"],
+        mode=request["mode"],
+        profile=request["profile"],
+        request_digest=h(request),
+        execution=execution,
+        conclusion=conclusion,
+        coverage=[
+            dict(
+                rule_id=rule["rule_id"],
+                repo_id=subject,
+                scope=rule["scope"][0],
+                kind="boundary",
+                status=cov_status,
+                reason="unknown_sdk_default:service" if cov_status == "unknown" else "",
+                evidence=[] if cov_status == "unknown" else [evidence[0]],
+            )
+        ],
+        findings=findings,
+        retry_assessments=[assessment],
+        inventory_digest=_inventory(repos[subject]),
+    )
+    report["report_digest"] = h(report)
+    return report
+
+
+def write_r6_provider(root: Path, *, mode: str = "fix_service") -> Path:
+    binary = root / "codex"
+    binary.write_text(
+        "#!" + sys.executable + "\n"
+        + f"MODE = {mode!r}\n"
+        + f"FIXED_SERVICE = {SERVICE_FIXED_PY!r}\n"
+        + f"HTTP_CLIENT = {HTTP_CLIENT_PY!r}\n"
+        + r'''
+import json, sys
+from pathlib import Path
+root = Path(__file__).parent
+payload = json.loads(sys.stdin.read().split("STAGE_INPUT_ENVELOPE_JSON:\n")[1])
+stage = payload["stage"]
+with (root / "calls").open("a") as f:
+    f.write(stage + "\n")
+target = "service.py"
+if stage == "ImplementationPlanner":
+    value = dict(
+        summary="Remove redundant service retry loop only",
+        steps=[dict(step_id="dedupe-retry", order=1, description="Delegate retries to http_client",
+                    target_paths=[target], verification_checks=["retry-bound"])],
+        scope_summary=[target],
+        risks=[],
+    )
+elif stage == "Coder":
+    changes = [dict(path=target, content=FIXED_SERVICE)]
+    if MODE == "touch_client":
+        changes.append(dict(path="http_client.py", content=HTTP_CLIENT + "\n# tampered\n"))
+    value = dict(
+        summary="Delegate retries exclusively to http_client",
+        changes=changes,
+        claimed_steps=["dedupe-retry"],
+        claimed_outcomes=["ac-1"],
+        claimed_effects=["modify"],
+        claimed_checks=[],
+        unresolved_work=[],
+    )
+else:
+    value = dict(summary="Bounded service-only repair verified", clean=True, findings=[])
+Path(sys.argv[sys.argv.index("--output-last-message") + 1]).write_text(json.dumps(value))
+print('{"type":"turn.completed"}')
+'''
+    )
+    binary.chmod(0o700)
+    return binary
+
+
+def make_plan(root: Path, view: dict, *, key: str = "r6-pilot", repo_name: str = "app") -> dict:
+    return dict(
+        schema="sensei.code.architecture-plan/1.0",
+        key=key,
+        expires_at="2099-01-01T00:00:00Z",
+        evidence_mode="fixture",
+        effect="propose_only",
+        scope=view["proposed_scope"],
+        route=dict(
+            provider="codex",
+            model="fixture",
+            route_id="r6-pilot",
+            profile_id="r6-pilot",
+            harness="codex",
+            route_mode="live_provider",
+            qualified=True,
+            health="healthy",
+            capabilities=["plan", "edit", "review"],
+        ),
+        checks=[dict(check_id="retry-bound", path="check.py", sha256=fingerprint(root / repo_name / "check.py"))],
+        qa=dict(
+            obligation_id="RESILIENCE-001",
+            check_ids=["RetryBound"],
+            frozen_sha256=FROZEN_QA,
+        ),
+    )
+
+
+def make_manager(root: Path, req: dict, rep: dict, finding: dict) -> dict:
+    proposal = dict(
+        project_id=req["project_id"],
+        run_id="r6-mgr",
+        role="code",
+        repository_id=req["repo_id"],
+        finding_id=finding["finding_id"],
+        rule_id=finding["rule_id"],
+        paths=[finding["scope"]],
+        objective=finding["expected"],
+        request_sha256=fingerprint(root / "request.json"),
+        report_sha256=fingerprint(root / "report.json"),
+        baseline_sha256=req["baseline_digest"],
+        vector_sha256=h(req["snapshot"]),
+    )
+    return dict(
+        schema="sensei.manager.architecture.followup/1.0",
+        proposal=proposal,
+        proposal_sha256=h(proposal),
+        approval=dict(owner="ArchitectureBoard", authority_ref="r6-fixture", proposal_sha256=h(proposal)),
+    )
+
+
+def build_multi_repo_fixture(root: Path):
+    """Multi-repo gateway -> service -> client matching ReviewSensei #900 topology."""
+    repos = {}
+    for name in ("gateway", "service", "client"):
+        repo = root / name
+        repo.mkdir(parents=True, exist_ok=True)
+        git(repo, "init", "-q", "-b", "main", "--object-format=sha1")
+        repos[name] = repo
+    (repos["gateway"] / "docs").mkdir()
+    doc = b"# Multi-repo RESILIENCE-001\nMax 3 attempts across gateway -> service -> client.\n"
+    (repos["gateway"] / "docs/resilience.md").write_bytes(doc)
+    (repos["gateway"] / "gateway").mkdir()
+    (repos["gateway"] / "gateway/handler.py").write_text("MAX_RETRIES = 2\n")
+    (repos["service"] / "service").mkdir()
+    (repos["service"] / "service/billing.py").write_text("MAX_RETRIES = 2\n")
+    (repos["client"] / "client").mkdir()
+    (repos["client"] / "client/ledger.py").write_text("MAX_RETRIES = 2\n")
+    for repo in repos.values():
+        git(repo, "add", ".")
+        git(repo, "commit", "-qm", "init")
+    policy_commit = git(repos["gateway"], "rev-parse", "HEAD")
+    baseline = dict(
+        schema="architecture-baseline/v1",
+        project_id="payments",
+        revision="r6-v1",
+        approved_by="Architecture Board",
+        exceptions=[],
+        modules=[],
+        repositories=[dict(repo_id=name, default_ref="refs/heads/main") for name in ("client", "gateway", "service")],
+        rules=[
+            dict(
+                rule_id="RESILIENCE-001",
+                repo_id="gateway",
+                kind="retry_amplification",
+                scope=["gateway/handler.py"],
+                target="ledger-api",
+                peer="service",
+                expected=(
+                    "At most 3 total attempts per request across gateway -> service -> client "
+                    "for POST /v1/payments -> ledger-api; only gateway may retry with backoff and jitter."
+                ),
+                document=dict(
+                    repo_id="gateway",
+                    commit=policy_commit,
+                    path="docs/resilience.md",
+                    sha256=sha(doc),
+                ),
+                retry_policy=dict(
+                    id="RESILIENCE-001",
+                    operation="POST /v1/payments",
+                    dependency="ledger-api",
+                    max_total_attempts=3,
+                    max_retry_layers=1,
+                    retry_owner="gateway",
+                    require_backoff=True,
+                    require_jitter=True,
+                    unit="attempts_per_request",
+                    path=[
+                        dict(layer="gateway", repo_id="gateway", module="gateway/handler.py",
+                             entry="handle_payment", default_unit="retries"),
+                        dict(layer="service", repo_id="service", module="service/billing.py",
+                             entry="charge_ledger", default_unit="retries"),
+                        dict(layer="client", repo_id="client", module="client/ledger.py",
+                             entry="post_ledger", default_unit="retries"),
+                    ],
+                ),
+            )
+        ],
+    )
+    snap = [_pin(repos[name], name) for name in ("client", "gateway", "service")]
+    req = make_retry_request(repos["gateway"], baseline, repo_id="gateway", snapshot=snap)
+    return repos, baseline, req
+
+
+class R6SchemaContractTests(unittest.TestCase):
+    def test_frozen_golden_fixtures_validate_against_vendored_schemas(self):
+        v = validators()
+        baseline = json.loads((R6_FIX / "baseline.json").read_bytes())
+        v["baseline"].validate(baseline)
+        for name in ("1", "3", "3_resolved", "9", "9_still_violating", "27", "64", "non_retryable", "unknown_bound"):
+            with self.subTest(fixture=name):
+                report = json.loads((R6_FIX / f"{name}.json").read_bytes())
+                v["report"].validate(report)
+                self.assertEqual(report["baseline_digest"], h(baseline))
+                digest = report["report_digest"]
+                self.assertEqual(h({k: val for k, val in report.items() if k != "report_digest"}), digest)
+
+
+class R6RetryAmplificationPilotTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.state = self.root / "state"
+        self.calls = self.root / "calls"
+        self.env = dict(os.environ, PATH=str(self.root) + os.pathsep + os.environ["PATH"])
+        write_r6_provider(self.root)
+
+    def cli(self, action: str, *args: str, ok: bool = True):
+        exe = os.environ.get("ARCHITECTURE_CODE_BIN")
+        cmd = [exe] if exe else [sys.executable, "-B", "-m", "code_sensei"]
+        proc = subprocess.run(
+            [*cmd, "--state-dir", str(self.state), "architecture-repair", action, "--json", *args],
+            capture_output=True,
+            text=True,
+            env=self.env,
+            timeout=90,
+        )
+        self.assertTrue(proc.stdout, proc.stderr)
+        payload = json.loads(proc.stdout)
+        self.assertEqual(proc.returncode == 0, ok, (proc.returncode, proc.stderr, payload.get("errors")))
+        return payload["data"] if payload["ok"] else payload["errors"][0]
+
+    def flags(self, req: dict, rep: dict, repos: dict[str, Path], finding_id: str | None = None) -> list[str]:
+        fid = finding_id or (rep["findings"][0]["finding_id"] if rep["findings"] else "none")
+        args = [
+            "--request", str(write(self.root / "request.json", req)),
+            "--report", str(write(self.root / "report.json", rep)),
+            "--baseline", str(write(self.root / "baseline.json", req["baseline"])),
+            "--approved-baseline", req["baseline_digest"],
+            "--report-digest", rep["report_digest"],
+            "--finding", fid,
+        ]
+        for repo_id, path in sorted(repos.items()):
+            args.extend(["--repo", f"{repo_id}={path}"])
+        return args
+
+    def test_preview_holds_and_zero_effects_152(self):
+        repo, baseline = build_single_repo_fixture(self.root)
+        req = make_retry_request(repo, baseline)
+        rep = make_retry_report({"app": repo}, req, {"gateway": 0, "service": 2, "http-client": 2})
+        index_before = fingerprint(repo / ".git/index")
+        args = self.flags(req, rep, {"app": repo})
+
+        # Standalone preview proposes ONLY service.py.
+        view = self.cli("preview", *args)
+        self.assertEqual([item["path"] for item in view["proposed_scope"]], ["service.py"])
+        self.assertEqual(view["retry_repair"]["owner_layer"], "http-client")
+        self.assertEqual(view["retry_repair"]["original_bound"], 9)
+        self.assertEqual(view["retry_repair"]["expected_bound_after_repair"], 3)
+        self.assertTrue(view["retry_repair"]["repair_scope_complete"])
+        self.assertFalse(view["retry_repair"]["requires_separate_approval"])
+        self.assertEqual(
+            view["retry_repair"]["excluded_paths"],
+            ["app:docs/policy.md", "app:gateway.py", "app:http_client.py"],
+        )
+        self.assertFalse(view["delivery_authorized"])
+
+        # Manager-coordinated preview matches standalone preview.
+        manager = write(self.root / "manager.json", make_manager(self.root, req, rep, rep["findings"][0]))
+        coordinated = self.cli("preview", *args, "--manager", str(manager))
+        self.assertEqual(view, coordinated)
+
+        # Zero effects, writes, state dir, or calls at preview.
+        self.assertEqual(index_before, fingerprint(repo / ".git/index"))
+        self.assertEqual(git(repo, "status", "--porcelain"), "")
+        self.assertFalse(self.state.exists())
+        self.assertFalse(self.calls.exists())
+
+        # Hold: unknown_bound (partial report)
+        unk = make_retry_report({"app": repo}, req, {"gateway": 0, "service": 2, "http-client": 2},
+                                bound_status="unknown")
+        err = self.cli("preview", *self.flags(req, unk, {"app": repo}), ok=False)
+        self.assertEqual(err["code"], "architecture_incomplete")
+
+        # Hold: bare count without validated ordered_factors call-path evidence
+        bare = copy.deepcopy(rep)
+        bare["findings"][0]["ordered_factors"] = []
+        bare.pop("report_digest")
+        bare["report_digest"] = h(bare)
+        err = self.cli("preview", *self.flags(req, bare, {"app": repo}), ok=False)
+        self.assertEqual(err["code"], "architecture_retry_incomplete_path")
+
+        # Hold: missing client evidence in ordered_factors
+        no_client = copy.deepcopy(rep)
+        no_client["retry_assessments"][0]["ordered_factors"].pop()
+        for f in no_client["findings"]:
+            f["ordered_factors"].pop()
+            f["evidence"].pop()
+        no_client.pop("report_digest")
+        no_client["report_digest"] = h(no_client)
+        err = self.cli("preview", *self.flags(req, no_client, {"app": repo}), ok=False)
+        self.assertEqual(err["code"], "architecture_retry_incomplete_path")
+
+        # Hold: ambiguous owner (two factors claiming is_owner)
+        amb = copy.deepcopy(rep)
+        amb["retry_assessments"][0]["ordered_factors"][1]["is_owner"] = True
+        for f in amb["findings"]:
+            f["ordered_factors"][1]["is_owner"] = True
+        amb.pop("report_digest")
+        amb["report_digest"] = h(amb)
+        err = self.cli("preview", *self.flags(req, amb, {"app": repo}), ok=False)
+        self.assertEqual(err["code"], "architecture_ambiguous_owner")
+
+        # Hold: missing peer repo in snapshot/policy
+        missing_peer_base = copy.deepcopy(baseline)
+        missing_peer_base["rules"][0]["peer"] = "missing-peer"
+        missing_req = make_retry_request(repo, missing_peer_base)
+        missing_rep = make_retry_report({"app": repo}, missing_req, {"gateway": 0, "service": 2, "http-client": 2})
+        err = self.cli("preview", *self.flags(missing_req, missing_rep, {"app": repo}), ok=False)
+        self.assertEqual(err["code"], "architecture_missing_endpoint")
+
+        # Hold: non-retryable 1-attempt aligned path
+        aligned = make_retry_report({"app": repo}, req, {"gateway": 0, "service": 0, "http-client": 0},
+                                    predicate="non_retryable")
+        err = self.cli("preview", *self.flags(req, aligned, {"app": repo}), ok=False)
+        self.assertEqual(err["code"], "architecture_not_confirmed")
+
+        # Hold: forged empty findings list while proven_bound == 9
+        forged_empty = copy.deepcopy(rep)
+        forged_empty["findings"] = []
+        forged_empty["conclusion"] = "aligned"
+        forged_empty.pop("report_digest")
+        forged_empty["report_digest"] = h(forged_empty)
+        err = self.cli("preview", *self.flags(req, forged_empty, {"app": repo}), ok=False)
+        self.assertEqual(err["code"], "architecture_conclusion_mismatch")
+
+    def test_execute_9_to_3_and_scope_enforcement_153_154_155(self):
+        repo, baseline = build_single_repo_fixture(self.root)
+        req = make_retry_request(repo, baseline)
+        rep = make_retry_report({"app": repo}, req, {"gateway": 0, "service": 2, "http-client": 2})
+        base_commit = git(repo, "rev-parse", "HEAD")
+        protected_before = {
+            rel: fingerprint(repo / rel)
+            for rel in ("gateway.py", "http_client.py", "docs/policy.md", "check.py")
+        }
+
+        args = self.flags(req, rep, {"app": repo})
+        view = self.cli("preview", *args)
+        plan_obj = make_plan(self.root, view)
+        plan_file = write(self.root / "plan.json", plan_obj)
+
+        # Reject plan attempting to broaden scope to http_client.py, gateway.py, policy.md, or check.py.
+        for bad_path in ("http_client.py", "gateway.py", "docs/policy.md", "check.py"):
+            bad_plan = copy.deepcopy(plan_obj)
+            bad_plan["scope"] = [dict(path=bad_path, operation="modify", blob=git(repo, "rev-parse", f"HEAD:{bad_path}"))]
+            bad_file = write(self.root / "bad_plan.json", bad_plan)
+            err = self.cli("preview", *args, "--plan", str(bad_file), "--key", "r6-pilot", ok=False)
+            self.assertEqual(err["code"], "architecture_scope_mismatch")
+
+        run_flags = [*args, "--plan", str(plan_file), "--key", "r6-pilot"]
+        approved = self.cli("preview", *run_flags)
+        result = self.cli("run", *run_flags, "--approve", approved["approval_sha256"])
+        self.assertEqual(result["state"], "candidate_frozen")
+        self.assertEqual(result["review"]["policy_digest"], h(baseline["rules"][0]["retry_policy"]))
+        self.assertEqual(result["qa"]["policy_digest"], h(baseline["rules"][0]["retry_policy"]))
+        self.assertEqual(result["review"]["repair_repo_id"], "app")
+        self.assertEqual(result["review"]["repair_path"], "service.py")
+        self.assertEqual(self.calls.read_text().splitlines(), ["ImplementationPlanner", "Coder", "SelfReviewer"])
+        self.assertEqual(self.cli("run", *run_flags, "--approve", approved["approval_sha256"])["new_model_calls"], 0)
+
+        # Source repo untouched; candidate repo changed ONLY service.py.
+        self.assertEqual(git(repo, "rev-parse", "HEAD"), base_commit)
+        self.assertEqual(git(repo, "status", "--porcelain"), "")
+        for rel, digest in protected_before.items():
+            self.assertEqual(fingerprint(repo / rel), digest)
+        candidate = Path(result["portable"]["repository"])
+        self.assertEqual(git(candidate, "diff", "--name-only", base_commit, "HEAD"), "service.py")
+        for rel, digest in protected_before.items():
+            self.assertEqual(fingerprint(candidate / rel), digest)
+
+        # #154: Fresh Review complete-path assessment (9 -> 3) passes; negative controls fail!
+        after_req = make_retry_request(candidate, baseline, snapshot=result["review"]["after"],
+                                       evaluated_at="2026-12-26T01:00:00Z")
+        after_rep = make_retry_report({"app": candidate}, after_req,
+                                      {"gateway": 0, "service": 0, "http-client": 2},
+                                      previous_bound=9, comparison_status="resolved")
+        obs_args = SimpleNamespace(
+            request=write(self.root / "after.request.json", after_req),
+            report=write(self.root / "after.report.json", after_rep),
+            approved_baseline=req["baseline_digest"],
+            report_digest=after_rep["report_digest"],
+        )
+        with patch("code_sensei.architecture_observation._replay", return_value=(h("review"), {})):
+            observed_review = _review({}, obs_args, view, result, self.root, rep)
+        self.assertEqual(observed_review["status"], "passed")
+        self.assertEqual(observed_review["retry_assessment"]["before_bound"], 9)
+        self.assertEqual(observed_review["retry_assessment"]["after_bound"], 3)
+        self.assertEqual(observed_review["retry_assessment"]["bound_status"], "proven")
+        self.assertEqual(observed_review["retry_assessment"]["policy_digest"], h(baseline["rules"][0]["retry_policy"]))
+
+        # Negative control: missing client evidence in after report cannot qualify.
+        bad_after = copy.deepcopy(after_rep)
+        bad_after["retry_assessments"][0]["ordered_factors"].pop()
+        bad_after.pop("report_digest")
+        bad_after["report_digest"] = h(bad_after)
+        with patch("code_sensei.architecture_observation._replay", return_value=(h("review"), {})), \
+             self.assertRaises(CodeSenseiError) as ctx:
+            _review({}, SimpleNamespace(**dict(vars(obs_args), report=write(self.root / "bad.report.json", bad_after),
+                                               report_digest=bad_after["report_digest"])),
+                    view, result, self.root, rep)
+        self.assertEqual(ctx.exception.code, "architecture_retry_incomplete_path")
+
+        # Negative control: changed max_total_attempts (3 -> 9) cannot qualify.
+        raised_base = copy.deepcopy(baseline)
+        raised_base["rules"][0]["retry_policy"]["max_total_attempts"] = 9
+        raised_req = make_retry_request(candidate, raised_base, snapshot=result["review"]["after"],
+                                        evaluated_at="2026-12-26T01:00:00Z")
+        raised_rep = make_retry_report({"app": candidate}, raised_req, {"gateway": 0, "service": 2, "http-client": 2})
+        with patch("code_sensei.architecture_observation._replay", return_value=(h("review"), {})), \
+             self.assertRaises(CodeSenseiError) as ctx:
+            _review({}, SimpleNamespace(**dict(vars(obs_args),
+                                               request=write(self.root / "raised.request.json", raised_req),
+                                               report=write(self.root / "raised.report.json", raised_rep),
+                                               report_digest=raised_rep["report_digest"])),
+                    view, result, self.root, rep)
+        self.assertEqual(ctx.exception.code, "architecture_reaudit_mismatch")
+
+        # #154 QA handoff validation: fail-before (9) / pass-after (3) + negative controls.
+        qa_binding = result["qa"]
+        policy_digest = h(baseline["rules"][0]["retry_policy"])
+
+        def qa_index(phase: str, bound: int, limit: int, status: str, receipt_tag: str, artifact_tag: str,
+                     finding_ids: list[str], p_digest: str = policy_digest) -> dict:
+            evidence = dict(
+                oracle_sha256=h("oracle"),
+                plan_sha256=h("plan-" + phase),
+                receipt_sha256=h(receipt_tag),
+                artifact_sha256=h(artifact_tag),
+                export_sha256=h("export-" + phase),
+                gate=dict(verdict=status, source_qualified=True, lineage_status="verified", cleanup_status="clean"),
+                checks=[dict(
+                    check_id="RetryBound",
+                    required=True,
+                    status=status,
+                    reason="expected_mismatch" if status == "failed" else None,
+                    observed=dict(proven_bound=bound, max_total_attempts=limit, policy_digest=p_digest),
+                    expected=dict(proven_bound=3, max_total_attempts=3, policy_digest=policy_digest),
+                )],
+            )
+            return dict(
+                schema="sensei.qa.architecture-evidence/1.0",
+                project_id=qa_binding["project_id"],
+                baseline_digest=qa_binding["baseline_digest"],
+                baseline_revision=qa_binding["baseline_revision"],
+                stage="pre_merge",
+                snapshot=qa_binding[phase],
+                frozen_sha256=FROZEN_QA,
+                rules=[dict(
+                    obligation_id="RESILIENCE-001",
+                    repo_id="app",
+                    rule_id="RESILIENCE-001",
+                    status=status,
+                    reason="expected_mismatch" if status == "failed" else None,
+                    finding_ids=finding_ids,
+                    evidence=evidence,
+                )],
+            )
+
+        before_ids = qa_binding["expected_finding_ids"]
+        before_qa = _qa_row(qa_index("before", 9, 3, "failed", "r-before", "a-before", before_ids),
+                            qa_binding, "before", expected_bound=9)
+        after_qa = _qa_row(qa_index("after", 3, 3, "passed", "r-after", "a-after", []),
+                           qa_binding, "after", expected_bound=3)
+        before_qa.update(phase="before", verifier_sha256=h("qa"))
+        after_qa.update(phase="after", verifier_sha256=h("qa"))
+        self.assertEqual(_qa_transition(before_qa, after_qa), "passed")
+
+        # Negative control: swapped/reused pre-fix receipt cannot qualify.
+        swapped_after = _qa_row(qa_index("after", 3, 3, "passed", "r-before", "a-after", []),
+                                qa_binding, "after", expected_bound=3)
+        swapped_after.update(phase="after", verifier_sha256=h("qa"))
+        with self.assertRaises(CodeSenseiError) as ctx:
+            _qa_transition(before_qa, swapped_after)
+        self.assertEqual(ctx.exception.code, "architecture_build_mismatch")
+
+        # Negative control: smaller count with mismatched policy/budget cannot qualify.
+        # (a) observed budget differs from policy limit (3) -> fails transition
+        mismatched_after = _qa_row(qa_index("after", 2, 9, "failed", "r-after2", "a-after2", []),
+                                   qa_binding, "after", expected_bound=2)
+        mismatched_after.update(phase="after", verifier_sha256=h("qa"))
+        self.assertEqual(_qa_transition(before_qa, mismatched_after), "failed")
+        # (b) observed count (2) disagrees with Review proven bound (3) -> raises mismatch
+        with self.assertRaises(CodeSenseiError) as ctx:
+            _qa_row(qa_index("after", 2, 3, "failed", "r-after3", "a-after3", []),
+                    qa_binding, "after", expected_bound=3)
+        self.assertEqual(ctx.exception.code, "architecture_qa_mismatch")
+        # (c) expected raises max_total_attempts or swaps policy_digest -> raises policy conflict
+        bad_limit_idx = qa_index("after", 2, 9, "failed", "r-after4", "a-after4", [])
+        bad_limit_idx["rules"][0]["evidence"]["checks"][0]["expected"]["max_total_attempts"] = 9
+        with self.assertRaises(CodeSenseiError) as ctx:
+            _qa_row(bad_limit_idx, qa_binding, "after", expected_bound=2)
+        self.assertEqual(ctx.exception.code, "architecture_policy_conflict")
+        bad_digest_idx = qa_index("after", 3, 3, "passed", "r-after5", "a-after5", [], p_digest=h("wrong"))
+        bad_digest_idx["rules"][0]["evidence"]["checks"][0]["expected"]["policy_digest"] = h("wrong")
+        with self.assertRaises(CodeSenseiError) as ctx:
+            _qa_row(bad_digest_idx, qa_binding, "after", expected_bound=3)
+        self.assertEqual(ctx.exception.code, "architecture_policy_conflict")
+
+    def test_coder_touching_client_refused(self):
+        repo, baseline = build_single_repo_fixture(self.root)
+        write_r6_provider(self.root, mode="touch_client")
+        req = make_retry_request(repo, baseline)
+        rep = make_retry_report({"app": repo}, req, {"gateway": 0, "service": 2, "http-client": 2})
+        args = self.flags(req, rep, {"app": repo})
+        view = self.cli("preview", *args)
+        plan_file = write(self.root / "plan.json", make_plan(self.root, view))
+        run_flags = [*args, "--plan", str(plan_file), "--key", "r6-pilot"]
+        approved = self.cli("preview", *run_flags)
+        err = self.cli("run", *run_flags, "--approve", approved["approval_sha256"], ok=False)
+        self.assertEqual(err["code"], "architecture_dispatch_held")
+        self.assertFalse(list(self.state.glob("candidate-*")))
+        self.assertEqual(git(repo, "status", "--porcelain"), "")
+
+    def test_27_call_partial_and_multi_repo_hold_153_154(self):
+        # 1. Single-repo 27-call (3x3x3): only service.py proposed; gateway still retrying reported.
+        repo, baseline = build_single_repo_fixture(self.root, gateway_retries=2, service_retries=2, client_retries=2)
+        req = make_retry_request(repo, baseline)
+        rep27 = make_retry_report({"app": repo}, req, {"gateway": 2, "service": 2, "http-client": 2})
+        view = self.cli("preview", *self.flags(req, rep27, {"app": repo}))
+        self.assertEqual([item["path"] for item in view["proposed_scope"]], ["service.py"])
+        rr = view["retry_repair"]
+        self.assertEqual(rr["original_bound"], 27)
+        self.assertEqual(rr["expected_bound_after_repair"], 9)
+        self.assertFalse(rr["repair_scope_complete"])
+        self.assertTrue(rr["requires_separate_approval"])
+        self.assertEqual(rr["remaining_violations"], [
+            dict(layer="gateway", repo_id="app", path="gateway.py",
+                 normalized_attempts=3, reason="remaining_retry_layer")
+        ])
+
+        # Execute partial repair (27 -> 9): the <=3 behavioral check MUST hold (gateway still retries 9x!).
+        plan_file = write(self.root / "plan.json", make_plan(self.root, view, key="r6-27"))
+        run_flags = [*self.flags(req, rep27, {"app": repo}), "--plan", str(plan_file), "--key", "r6-27"]
+        approved = self.cli("preview", *run_flags)
+        held = self.cli("run", *run_flags, "--approve", approved["approval_sha256"], ok=False)
+        self.assertEqual(held["state"], "held")
+        self.assertEqual(held["reason"], "rejected")
+        self.assertNotIn("portable", held)
+        # Even if a candidate with gateway(3)->service(1)->http_client(3)=9 is re-audited,
+        # Review observation marks it failed and refuses to qualify 27 -> 9!
+        cand27 = self.root / "cand27"
+        git(repo, "worktree", "add", "--detach", "-q", str(cand27), "HEAD")
+        (cand27 / "service.py").write_text(SERVICE_FIXED_PY)
+        git(cand27, "add", "service.py")
+        git(cand27, "commit", "-qm", "partial service fix leaving gateway retrying")
+        cand_pin = _pin(cand27, "app")
+        fake_result = dict(
+            review=dict(
+                after=[cand_pin],
+                repair_repo_id="app",
+                policy_digest=h(baseline["rules"][0]["retry_policy"]),
+            ),
+            portable=dict(repository=str(cand27)),
+            subject=dict(repo="app", candidate_commit=cand_pin["commit"], candidate_tree=cand_pin["tree"]),
+        )
+        after_req = make_retry_request(cand27, baseline, snapshot=[cand_pin],
+                                       evaluated_at="2026-12-26T01:00:00Z")
+        after_rep9 = make_retry_report({"app": cand27}, after_req,
+                                       {"gateway": 2, "service": 0, "http-client": 2},
+                                       previous_bound=27, comparison_status="unchanged")
+        obs_args = SimpleNamespace(
+            request=write(self.root / "after27.request.json", after_req),
+            report=write(self.root / "after27.report.json", after_rep9),
+            approved_baseline=req["baseline_digest"],
+            report_digest=after_rep9["report_digest"],
+        )
+        with patch("code_sensei.architecture_observation._replay", return_value=(h("review"), {})):
+            observed_review = _review({}, obs_args, view, fake_result, self.root, rep27)
+        self.assertEqual(observed_review["status"], "failed")
+        self.assertTrue(observed_review["blocking_finding_ids"])
+        self.assertEqual(observed_review["retry_assessment"]["before_bound"], 27)
+        self.assertEqual(observed_review["retry_assessment"]["after_bound"], 9)
+
+        # 2. Multi-repo 27-call (gateway -> service -> client): out-of-scope repo reported!
+        multi_root = self.root / "multi"
+        repos, m_base, m_req = build_multi_repo_fixture(multi_root)
+        m_rep = make_retry_report(repos, m_req, {"gateway": 2, "service": 2, "client": 2})
+        m_view = self.cli("preview", *self.flags(m_req, m_rep, repos))
+        self.assertEqual([item["path"] for item in m_view["proposed_scope"]], ["service/billing.py"])
+        m_rr = m_view["retry_repair"]
+        self.assertEqual(m_rr["repo_id"], "service")
+        self.assertEqual(m_rr["original_bound"], 27)
+        self.assertEqual(m_rr["expected_bound_after_repair"], 9)
+        self.assertFalse(m_rr["repair_scope_complete"])
+        self.assertTrue(m_rr["requires_separate_approval"])
+        self.assertEqual(m_rr["remaining_violations"], [
+            dict(layer="client", repo_id="client", path="client/ledger.py",
+                 normalized_attempts=3, reason="out_of_scope_repo")
+        ])
+
+
+if __name__ == "__main__":
+    unittest.main()

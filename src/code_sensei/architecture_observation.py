@@ -51,13 +51,16 @@ def _remaining_drift(finding, original, current):
     def scope(row):
         return row["repo_id"], row["rule_id"], row["scope"]
 
-    confirmed = {scope(row): row for row in original
+    def key(row):
+        return (*scope(row), row["obligation"]) if "obligation" in row else scope(row)
+
+    confirmed = {key(row): row for row in original
                  if row["disposition"] == "confirmed_drift"}
     target = scope(finding)
-    require(confirmed.get(target) == finding, "architecture_reaudit_mismatch")
+    require(confirmed.get(key(finding)) == finding, "architecture_reaudit_mismatch")
     return sorted(row["finding_id"] for row in current
                   if row["disposition"] == "confirmed_drift"
-                  and (scope(row) == target or confirmed.get(scope(row)) != row))
+                  and (scope(row) == target or confirmed.get(key(row)) != row))
 
 
 def _retain(pending, value):
@@ -73,9 +76,10 @@ def _review(pending, args, view, result, work, original_report):
     report, raw = document(args.report)
     subject = result["subject"]
     repo = original["repo_id"]
-    candidate = dict(repo_id=repo, commit=subject["candidate_commit"], tree=subject["candidate_tree"])
-    vector = [candidate if pin["repo_id"] == repo else pin for pin in original["snapshot"]]
-    require(repo == subject["repo"] == view["finding"]["repo_id"]
+    repair_repo = expected.get("repair_repo_id") or repo
+    candidate = dict(repo_id=repair_repo, commit=subject["candidate_commit"], tree=subject["candidate_tree"])
+    vector = [candidate if pin["repo_id"] == repair_repo else pin for pin in original["snapshot"]]
+    require(repair_repo == subject["repo"] and repo == view["finding"]["repo_id"]
             and expected["after"] == vector == report.get("snapshot")
             and report.get("repo_id") == repo and report.get("project_id") == original["project_id"],
             "architecture_reaudit_mismatch")
@@ -86,8 +90,8 @@ def _review(pending, args, view, result, work, original_report):
     roots = {k: Path(v) for k, v in view["repositories"].items()}
     require(original_report["report_digest"] == view["report_digest"], "architecture_reaudit_mismatch")
     candidate_roots = dict(roots)
-    candidate_roots[repo] = Path(result["portable"]["repository"])
-    identities, _, _, coverage, findings = audit(
+    candidate_roots[repair_repo] = Path(result["portable"]["repository"])
+    identities, _, rules, coverage, findings = audit(
         request, report, original["baseline"], args.approved_baseline, args.report_digest, candidate_roots)
     require(identities == view["repository_identities"] and report["analyzer_version"] == view["analyzer_version"],
             "architecture_reaudit_mismatch")
@@ -98,13 +102,38 @@ def _review(pending, args, view, result, work, original_report):
     binary, lifetime = _replay(args, request, report, candidate_roots, work)
     require(original_bin == binary, "architecture_reaudit_mismatch")
     blocked = _remaining_drift(finding, original_report["findings"], findings.values())
-    return dict(original_lifetime=original_lifetime, status="failed" if blocked else "passed",
+    review_record = dict(original_lifetime=original_lifetime, status="failed" if blocked else "passed",
                 blocking_finding_ids=blocked, report_digest=report["report_digest"],
                 report_sha256=raw, retained_sha256=_retain(pending, report), request_sha256=_retain(pending, request),
                 verifier_sha256=binary, lifetime=lifetime, coverage=coverage[key])
+    if expected.get("policy_digest") is not None:
+        from .architecture_retry import is_retry_assessment_passing
+        rule = rules[finding["rule_id"]]
+        require(h(rule["retry_policy"]) == expected["policy_digest"], "architecture_policy_conflict")
+        before_assessments = unique(original_report.get("retry_assessments") or [],
+                                    lambda a: (a["repo_id"], a["rule_id"]))
+        after_assessments = unique(report.get("retry_assessments") or [],
+                                   lambda a: (a["repo_id"], a["rule_id"]))
+        before_a = before_assessments.get((repo, finding["rule_id"]))
+        after_a = after_assessments.get((repo, finding["rule_id"]))
+        require(before_a is not None and after_a is not None, "architecture_incomplete")
+        retry_ok = is_retry_assessment_passing(after_a, rule)
+        if not retry_ok:
+            review_record["status"] = "failed"
+        review_record["retry_assessment"] = dict(
+            policy_digest=expected["policy_digest"],
+            before_bound=before_a["proven_bound"],
+            after_bound=after_a["proven_bound"],
+            limit=after_a["limit"],
+            bound_status=after_a["bound_status"],
+            active_retry_layers=after_a["active_retry_layers"],
+            obligations=after_a["obligations"],
+            ordered_factors=after_a["ordered_factors"],
+        )
+    return review_record
 
 
-def _qa_row(index, binding, phase):
+def _qa_row(index, binding, phase, expected_bound=None):
     contract = binding["contract"]
     require(index.get("schema") == "sensei.qa.architecture-evidence/1.0"
             and index.get("stage") == "pre_merge" and index.get("snapshot") == binding[phase]
@@ -117,8 +146,15 @@ def _qa_row(index, binding, phase):
     require(row and row["obligation_id"] == contract["obligation_id"], "architecture_qa_mismatch")
     if row["status"] in ("unsupported", "manual", "incomplete"):
         return dict(status=row["status"], reason=row["reason"])
-    require(row["finding_ids"] == ([finding["finding_id"]] if phase == "before" else []),
-            "architecture_qa_mismatch")
+    if phase == "before":
+        allowed_ids = binding.get("expected_finding_ids")
+        if allowed_ids:
+            require(sorted(row["finding_ids"]) == sorted(allowed_ids)
+                    or row["finding_ids"] == [finding["finding_id"]], "architecture_qa_mismatch")
+        else:
+            require(row["finding_ids"] == [finding["finding_id"]], "architecture_qa_mismatch")
+    else:
+        require(row["finding_ids"] == [], "architecture_qa_mismatch")
     evidence = row["evidence"]
     require(type(evidence) is dict and all(type(evidence.get(k)) is str and
             re.fullmatch("[a-f0-9]{64}", evidence[k]) for k in
@@ -135,6 +171,17 @@ def _qa_row(index, binding, phase):
         observed, expected = check["observed"], check["expected"]
         require(check["required"] is True and type(observed) is dict and type(expected) is dict
                 and observed.keys() == expected.keys() and expected, "architecture_qa_incomplete")
+        if binding.get("policy_digest") is not None:
+            if "policy_digest" in expected:
+                require(expected["policy_digest"] == binding["policy_digest"], "architecture_policy_conflict")
+            for limit_key in ("max_total_attempts", "limit"):
+                if limit_key in expected:
+                    require(expected[limit_key] == binding["retry_policy"]["max_total_attempts"],
+                            "architecture_policy_conflict")
+            if expected_bound is not None:
+                for bound_key in ("proven_bound", "total_attempts", "attempts", "bound"):
+                    if bound_key in observed:
+                        require(observed[bound_key] == expected_bound, "architecture_qa_mismatch")
         if h(observed) == h(expected):
             require(check["status"] == "passed" and check["reason"] is None, "architecture_qa_incomplete")
         else:
@@ -154,7 +201,7 @@ def _build_receipt(file, index, binding, phase, evidence):
     try:
         context, context_sha = document(Path(file).parent / "context.json")
         require(context_sha == index["context_sha256"], "architecture_qa_mismatch")
-        repo = binding["finding"]["repo_id"]
+        repo = binding.get("repair_repo_id") or binding["finding"]["repo_id"]
         receipt = context["subject"]["builds"][repo]["receipt"]
         pin = next(p for p in binding[phase] if p["repo_id"] == repo)
         base = next(p for p in binding["before"] if p["repo_id"] == repo)
@@ -187,7 +234,7 @@ def _qa_transition(before, after):
     return "passed" if after["status"] == "passed" else "failed"
 
 
-def _qa(pending, args, binding, work, report_pins):
+def _qa(pending, args, binding, work, report_pins, expected_bounds=None):
     observations = {}
     for phase, file, pin in (("before", args.original_index, args.original_sha256),
                              ("after", args.candidate_index, args.candidate_sha256)):
@@ -210,7 +257,8 @@ def _qa(pending, args, binding, work, report_pins):
             "--stage", "pre_merge"], work)
         require(h(verified) == h(index), "architecture_qa_mismatch")
         try:
-            row = _qa_row(index, binding, phase)
+            row = _qa_row(index, binding, phase,
+                          expected_bound=(expected_bounds or {}).get(phase))
         except (KeyError, TypeError, AttributeError):
             require(False, "architecture_qa_incomplete")
         if "evidence" in row:
@@ -251,8 +299,13 @@ def _observe(args, result, view, original, pending):
             require(all([args.review_bin, args.request, args.report, args.report_digest]),
                     "architecture_reaudit_incomplete")
             review = _review(pending, args, view, result, work, original)
+        expected_bounds = None
+        if isinstance(review.get("retry_assessment"), dict):
+            ra = review["retry_assessment"]
+            expected_bounds = dict(before=ra["before_bound"], after=ra["after_bound"])
         qa = _qa(pending, args, result["qa"], work, dict(before=result["original_report_sha256"],
-                                                     after=review.get("report_sha256")))
+                                                     after=review.get("report_sha256")),
+                 expected_bounds=expected_bounds)
     complete = review["status"] == qa["status"] == "passed"
     return dict(schema="sensei.code.architecture-observation/1.0", run_id=result["run_id"],
                   evidence_mode=result["evidence_mode"], state="observed" if complete else "incomplete", review=review, qa=qa,
