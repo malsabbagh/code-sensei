@@ -452,8 +452,9 @@ class Round2FailedCheckRepairTests(unittest.TestCase):
             for name, flags, reason in (
                 ("observed_tests", [], "unittest_assertion_failure"),
                 ("observed_tests", ["-X", "faulthandler"], "unittest_assertion_failure"),
-                ("observed_tests", ["-W", "error::DeprecationWarning"], "unittest_assertion_failure"),
+                ("observed_tests", ["-W", "error::DeprecationWarning", "-B"], "unittest_assertion_failure"),
                 ("observed_tests", ["-Xdev", "-OB"], "unittest_assertion_failure"),
+                ("observed_tests", ["-bb", "-E"], "unittest_assertion_failure"),
                 ("observed_tests", ["-O"], "unittest_assertion_failure"),
                 ("not_present", [], "assertion_evidence_missing"),
             ):

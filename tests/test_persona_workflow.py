@@ -13,6 +13,7 @@ import unittest
 import uuid
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 from code_sensei.api import RunService
 from code_sensei.cli import main as cli_main
@@ -1421,20 +1422,29 @@ class PersonaWorkflowRunnerTests(unittest.TestCase):
             )
         self.assertEqual(ctx.exception.code, "stage_provider_failed")
 
-        # Optional advisory failure emits typed absent_optional and completes.
+        # Only a built-in route refusal that proves no send may emit absent_optional.
         opt_ov = self._write_overlay("Optional prompt.", "SR prompt.", optional_adv=True)
         opt_calls: list[dict] = []
-        res_opt = run_staged_workflow(
-            self.store,
-            repository=repo,
-            base_commit=base,
-            config=_config(),
-            task=_task(),
-            run_id=str(uuid.uuid4()),
-            operation_key="op-opt-absent",
-            overlay=opt_ov,
-            stage_executor=self._make_executor(opt_calls, fail_adv=True),
-        )
+        fixture = self._make_executor(opt_calls)
+        def offline_native(*, stage, model, envelope, **kwargs):
+            if stage == "api-compatibility":
+                raise CodeSenseiError("stage_route_unavailable", "Fixture preflight refuses the route.")
+            return fixture(
+                stage=stage, route={"model": model}, envelope=envelope,
+                attempt_id="native-fixture", output_schema=kwargs.get("output_schema"),
+            )
+        with mock.patch("code_sensei.staged_runner._dispatch_claude_code", side_effect=offline_native), \
+                mock.patch("code_sensei.staged_runner._dispatch_codex", side_effect=offline_native):
+            res_opt = run_staged_workflow(
+                self.store,
+                repository=repo,
+                base_commit=base,
+                config=_config(),
+                task=_task(),
+                run_id=str(uuid.uuid4()),
+                operation_key="op-opt-absent",
+                overlay=opt_ov,
+            )
         self.assertTrue(res_opt["verified_pass"])
         self.assertEqual(res_opt["advisory_outputs"][0]["status"], "absent_optional")
         coder_call = next(c for c in opt_calls if c["stage"] == "Coder")
@@ -1519,6 +1529,8 @@ def _counting_advisory_executor(root: Path, mode: str):
             os._exit(31)
         if stage == "api-compatibility" and mode == "optional_unknown":
             raise CodeSenseiError("stage_provider_failed", "Fixture response lost.", effect_outcome="unknown")
+        if stage == "api-compatibility" and mode == "default_error_after_acceptance":
+            raise CodeSenseiError("stage_provider_failed", "Fixture response lost after acceptance.")
         return result
     return execute
 
@@ -1659,6 +1671,49 @@ class AdvisoryCheckpointProcessTests(unittest.TestCase):
                 self.assertEqual([row["stage"] for row in self._accepted(root)], [
                     "ImplementationPlanner", *order, "SelfReviewer",
                 ])
+
+    def test_original_readback_result_is_durable_before_projection(self) -> None:
+        root = self._prepare()
+        self._process_crash(root, "accepted_response_lost")
+        original = next(row for row in self._accepted(root) if row["stage"] == "api-compatibility")
+
+        def probe(_stage, _entry):
+            return {**original["result"], "status": "completed", "calls": 1,
+                    "native_operation_id": original["id"]}
+
+        with mock.patch("code_sensei.staged_runner.record_advisory_output", side_effect=RuntimeError("fixture projection loss")):
+            with self.assertRaisesRegex(RuntimeError, "fixture projection loss"):
+                self._reconcile(root, probe)
+        key = _ckpt_key(_advisory_recovery_inputs(root)["run_id"])
+        with Store(root / "state") as store:
+            entry = store.setting(key)["stages"]["advisory:api-compatibility:0"]
+            self.assertEqual(entry["acknowledgment_state"], "receipt_staged")
+            self.assertEqual(json.loads(store.get_blob(entry["wire_blob_sha"])), original["result"]["output"])
+
+        result = self._reconcile(root)
+        self.assertTrue(result["verified_pass"])
+        self.assertEqual(result["new_model_calls"], 2)
+        with Store(root / "state") as store:
+            entry = store.setting(key)["stages"]["advisory:api-compatibility:0"]
+            self.assertEqual(entry["acknowledgment_state"], "acknowledged")
+            self.assertEqual(json.loads(store.get_blob(entry["wire_blob_sha"])), original["result"]["output"])
+            self.assertEqual(store.setting(key)["counters"]["model_calls"], 4)
+        self.assertEqual(self._reconcile(root)["new_model_calls"], 0)
+        self.assertEqual(len([row for row in self._accepted(root) if row["id"] == original["id"]]), 1)
+
+    def test_generic_optional_error_after_acceptance_does_not_prove_no_send(self) -> None:
+        root = self._prepare(optional=True)
+        with Store(root / "state") as store:
+            with self.assertRaises(CodeSenseiError) as failure:
+                run_staged_workflow(
+                    store, **_advisory_recovery_inputs(root),
+                    stage_executor=_counting_advisory_executor(root, "default_error_after_acceptance"),
+                )
+            self.assertEqual(failure.exception.effect_outcome, "unknown")
+        rc, held = self._cli_reconcile(root)
+        self.assertEqual((rc, held["status"], held["next_safe_action"]), (3, "held", "hold"))
+        self.assertEqual(held["new_model_calls"], 0)
+        self.assertEqual([row["stage"] for row in self._accepted(root)], ["ImplementationPlanner", "api-compatibility"])
 
     def test_legacy_partial_overlay_is_not_retroactively_enrolled(self) -> None:
         root = self._prepare()

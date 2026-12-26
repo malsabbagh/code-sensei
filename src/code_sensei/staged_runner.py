@@ -2558,11 +2558,15 @@ def _execute_advisory_stage(
             extra_lims = []
             was_dispatched = True
         except CodeSenseiError as exc:
-            # A clean refusal is not the same as a provider response lost after dispatch.
-            proven_not_sent = exc.effect_outcome == "not_sent" and exc.code in {
-                "stage_route_unavailable", "stage_provider_failed", "sanitization_rejected",
-            }
-            if proven_not_sent and stage_spec["optional"] and exc.code != "sanitization_rejected":
+            # Admit only the built-in pre-dispatch refusal contract. A generic
+            # provider failure or callback error is not native no-send evidence,
+            # even if the exception carries the default not_sent disposition.
+            proven_not_sent = (
+                stage_executor is None
+                and exc.effect_outcome == "not_sent"
+                and exc.code in {"stage_route_unavailable", "sanitization_rejected"}
+            )
+            if proven_not_sent and stage_spec["optional"] and exc.code == "stage_route_unavailable":
                 adv_wire = {
                     "summary": f"Optional advisory specialist {sid} was absent ({exc.code}).",
                     "notes": [],
