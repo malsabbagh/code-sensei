@@ -214,3 +214,59 @@ git diff --check
   sandbox) against a disposable synthetic repository.
 - No live GitHub PR publication, remote CI qualification, or release action was
   performed as part of this local acceptance run.
+
+### Round-2 staged-candidate 3-CLI verification (wheel `ccc44ae2...`)
+
+On the exact Round-2 wheel
+`code_sensei-0.1.0a1-py3-none-any.whl`
+(`ccc44ae2645124727c30a63e67d5443820b627575b9baf6fa33cf69c844207f4`),
+staged candidates from the live runner were consumed directly by
+`review-sensei 0.9.1` (`local-ollama` / `qwen2.5-coder:14b`) and `qa-sensei`:
+
+- **Staged Run 2 (4-persona overlay candidate `7a60c459535a198453dfbddcc702ec5994c2ea9f`):**
+  - `review-sensei`: `exit_code: 1`, `status: "reviewed"`,
+    `provider: "ollama"`, `model: "qwen2.5-coder:14b"`, `provider_calls: 1`,
+    `blocking_findings: 1` (non-deterministic model output). `base`, `head`,
+    and `diff_sha256` matched; `review_tree_field_present: false`.
+  - `qa-sensei`: `execution_status: "completed"`, `verdict: "incomplete"`
+    (harness output did not match the exact `python-json-check/1` schema; not
+    claimed as a QA pass). `base`, `head`, `tree`, and `diff_sha256` matched
+    (`plan_sha256: 6b271013eddf3df0ab3c48043ea931a54ba71592fb4bae75ae18758ab28a9995`,
+    `export_sha256: 44d31743ab759d12ddd72fe2bda0a98488ebff77e22f13cf20b97815c58c0e9f`).
+  - Build receipt (`br-bea5dafca6e3440c`): `build_receipt_artifact_match: true`,
+    `build_receipt_lineage_status: "unverified"` (expected:
+    `attestation_not_provided`).
+- **Staged Run 4b (real vendor CLI held-base follow-up candidate `dc0360971bc2bfc9ffe1dca06957ecf85fb84072`):**
+  - `review-sensei`: `exit_code: 0`, `status: "reviewed"`,
+    `provider: "ollama"`, `model: "qwen2.5-coder:14b"`, `provider_calls: 1`,
+    `blocking_findings: 0`. `base`, `head`, and `diff_sha256` matched;
+    `review_tree_field_present: false`.
+  - `qa-sensei`: `execution_status: "completed"`, `verdict: "incomplete"`
+    (same harness schema mismatch; not claimed as a QA pass). `base`, `head`,
+    `tree`, and `diff_sha256` matched
+    (`plan_sha256: d721191f9234ee2c6258ee5e2f2017cb04c141a7a492f5c8bc95245828e2918e`,
+    `export_sha256: 1ad517de9da79418f4d2a635af31163c955a8666991a097126278fe5e0d39755`).
+- **Staged 3-CLI pass (rebuilt wheel `2f0b5b3e...`, `code_sensei/` entries
+  byte-identical to `ccc44ae2...`; exact `python-json-check/1` output format):**
+  - `code-sensei` staged workflow (live default routes, `site-packages`):
+    `status: "verified_pass"`, `verified_pass: true`, `new_model_calls: 3`,
+    `handoff_digest: "204bc5ced12bf4ebf56493ab46b56407c5eb595e8bdb04a57af9d1de680cd9de"`.
+  - Subject: base `a089b213b5491c5588d4700338d0ac3759198a7b`, candidate
+    `07835244d07dcd2fb558d141868d4f80ebc4a181`, tree
+    `3236239a5a7f8b724724336a385d56364238cabd`, diff
+    `3364e93c13088e41f9be4da6b05b3cf7a72f5672a2d78047700c37b20e9bf005`.
+  - Native build receipt (`br-2d651685cdb574bc`): `build_status: "verified"`,
+    `build_receipt_digest: "697ce8907257195c4ce50290b73f64496d33ded51ecf1b3a593ce24323b2d41b"`,
+    `build_output_sha256: "62f682a059953d3582dcbf7dad86dcc325a6a3229dc298ea56d1fa69c1ba4f2e"`,
+    `build_receipt_artifact_match: true`,
+    `build_receipt_lineage_status: "unverified"` (expected:
+    `attestation_not_provided`).
+  - `review-sensei 0.9.1`: `exit_code: 0`, `status: "reviewed"`,
+    `provider: "ollama"`, `model: "qwen2.5-coder:14b"`, `provider_calls: 1`,
+    `blocking_findings: 0`. `base`, `head`, and `diff_sha256` matched;
+    `review_tree_field_present: false`.
+  - `qa-sensei`: `verdict: "passed"`, `execution_status: "completed"`,
+    `verify_export_matched: true`. `base`, `head`, `tree`, and `diff_sha256`
+    matched
+    (`plan_sha256: b57e80961a37d05848d7b3a53f810b1db3df8abc85a3ac0b71fef002b1d5352a`,
+    `export_sha256: 5d59a7410101b8f336b1543cc6cb485833432fb47fca445b9e0cf45685f9faf8`).

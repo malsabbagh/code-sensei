@@ -557,6 +557,7 @@ include tests/test_requirement_handoff.py
 include tests/test_resources.py
 include tests/test_review_preflight.py
 include tests/test_reviewsensei_contract.py
+include tests/test_round2_repair_and_build.py
 include tests/test_runs.py
 include tests/test_runtime_policy.py
 include tests/test_runtime_qualification.py

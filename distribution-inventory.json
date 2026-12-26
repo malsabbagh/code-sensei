@@ -859,6 +859,7 @@
     "tests/test_resources.py",
     "tests/test_review_preflight.py",
     "tests/test_reviewsensei_contract.py",
+    "tests/test_round2_repair_and_build.py",
     "tests/test_runs.py",
     "tests/test_runtime_policy.py",
     "tests/test_runtime_qualification.py",

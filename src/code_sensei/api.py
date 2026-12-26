@@ -664,6 +664,7 @@ class RunService:
         overlay=None,
         overlay_dir=None,
         base_run_id=None,
+        build_receipt=None,
     ):
         """Execute the staged ImplementationPlanner -> Coder -> SelfReviewer workflow."""
         from .staged_runner import run_staged_workflow as _run
@@ -684,6 +685,7 @@ class RunService:
             overlay=overlay,
             overlay_dir=overlay_dir,
             base_run_id=base_run_id,
+            build_receipt=build_receipt,
         )
 
     def replay_staged_workflow(self, *, run_id):
