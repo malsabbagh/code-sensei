@@ -2094,6 +2094,7 @@ class HeldOperationReconciliationTests(unittest.TestCase):
         repo, base = _init_repo(self.root)
         run_id = str(uuid.uuid4())
         op_key = "op-staged-hold"
+        task_obj = _task()
         subject_ref = hashlib.sha256(b"staged-subject").hexdigest()
         ws = wsc.init_code_run_workspace(
             self.ws_root,
@@ -2109,12 +2110,13 @@ class HeldOperationReconciliationTests(unittest.TestCase):
                     raise _InjectedCrash("coder_launch")
             with self.assertRaises(_InjectedCrash):
                 run_staged_workflow(
-                    st, repository=repo, base_commit=base, config=_config(), task=_task(),
+                    st, repository=repo, base_commit=base, config=_config(), task=task_obj,
                     run_id=run_id, operation_key=op_key, max_repairs=0, stage_executor=_make_executor(calls),
                     sensei_dir=self.ws_root, workspace_run_namespace=ws["run_namespace"],
                     _checkpoint_hook=crash_coder,
                 )
             journal = st.setting(_ckpt_key(run_id))
+            subject_ref = journal["task_digest"]
             held_stage = next(
                 v for v in journal["stages"].values()
                 if v.get("acknowledgment_state") in {"unknown", "dispatched_unacknowledged"}
@@ -2122,10 +2124,11 @@ class HeldOperationReconciliationTests(unittest.TestCase):
             held_attempt = held_stage.get("native_operation_id")
         calls_before = len(calls)
 
-        # Mark manifest held to simulate workspace-level hold after crash.
+        # Mark manifest held and align its subject_ref with the native staged task_digest.
         mpath = Path(ws["run_dir"]) / wsc.RUN_MANIFEST_FILENAME
         mdoc = json.loads(mpath.read_text(encoding="utf-8"))
         mdoc["writer_eligibility"] = "held_requires_reconcile"
+        mdoc["subject_ref"] = subject_ref
         mpath.write_text(json.dumps(mdoc, sort_keys=True), encoding="utf-8")
 
         ev_path = self.root / "staged-evidence.json"
@@ -2569,6 +2572,160 @@ class HeldOperationReconciliationTests(unittest.TestCase):
             j = st_top_check.setting(f"staged-workflow-checkpoint:{st_run_id}")
             self.assertEqual(j["workspace_reconciliation"]["operation_key"], "rec-top-staged")
             self.assertEqual(j["workspace_reconciliation"]["outcome"], "cancelled")
+
+        # 6. RS-06263F (a): Crash right after _atomic_write_private(manifest_path, ...) BEFORE final
+        #    set_setting(status="completed") -> require_writer_eligible, unrelated export, and
+        #    different-key reconcile ALL refuse reconcile_in_progress; same-key retry completes cleanly.
+        fx_pm = self._create_held_core_run(with_dead_process=True, wrap_workspace=True, hold_manifest=True)
+        ev_pm = self._evidence_for(fx_pm, outcome="cancelled")
+        op_pm = "rec-crash-post-manifest-write"
+        mpath_pm = Path(fx_pm["ws"]["run_dir"]) / wsc.RUN_MANIFEST_FILENAME
+        orig_set_setting = Store.set_setting
+
+        def _crash_on_completed(store_self, name, document):
+            if name == f"workspace-reconcile-held:{fx_pm['run_id']}:{op_pm}" and document.get("status") == "completed":
+                raise RuntimeError("injected crash before completed receipt")
+            return orig_set_setting(store_self, name, document)
+
+        with mock.patch.object(Store, "set_setting", _crash_on_completed):
+            with self.assertRaises(RuntimeError):
+                wsc.reconcile_held_workspace_run(
+                    self.ws_root,
+                    run_namespace=fx_pm["ws"]["run_namespace"],
+                    operation_key=op_pm,
+                    evidence=ev_pm,
+                    expected_revision=fx_pm["run"]["revision"],
+                )
+        # Manifest was written, but final status="completed" was NOT yet persisted.
+        self.assertEqual(json.loads(mpath_pm.read_text(encoding="utf-8"))["writer_eligibility"], "eligible_native_owner")
+        with self.assertRaises(CodeSenseiError) as ctx_rwe:
+            wsc.require_writer_eligible(self.ws_root, run_namespace=fx_pm["ws"]["run_namespace"])
+        self.assertEqual(ctx_rwe.exception.code, "reconcile_in_progress")
+        with self.assertRaises(CodeSenseiError) as ctx_exp:
+            wsc.export_code_run_to_workspace(self.ws_root, run_namespace=fx_pm["ws"]["run_namespace"])
+        self.assertEqual(ctx_exp.exception.code, "reconcile_in_progress")
+        with self.assertRaises(CodeSenseiError) as ctx_diff:
+            wsc.reconcile_held_workspace_run(
+                self.ws_root,
+                run_namespace=fx_pm["ws"]["run_namespace"],
+                operation_key="different-key-after-manifest-write",
+                evidence=ev_pm,
+                expected_revision=fx_pm["run"]["revision"],
+            )
+        self.assertEqual(ctx_diff.exception.code, "reconcile_in_progress")
+        # Same operation_key retry finishes cleanly with zero redispatch.
+        with mock.patch("code_sensei.workflow.Workflow._launch_supervisor", side_effect=AssertionError("must not redispatch")):
+            done_pm = wsc.reconcile_held_workspace_run(
+                self.ws_root,
+                run_namespace=fx_pm["ws"]["run_namespace"],
+                operation_key=op_pm,
+                evidence=ev_pm,
+                expected_revision=fx_pm["run"]["revision"],
+            )
+        self.assertTrue(done_pm["reconciled"])
+        self.assertEqual(done_pm["writer_eligibility"], "eligible_native_owner")
+        # Now require_writer_eligible and export_code_run_to_workspace succeed.
+        self.assertEqual(
+            wsc.require_writer_eligible(self.ws_root, run_namespace=fx_pm["ws"]["run_namespace"])["writer_eligibility"],
+            "eligible_native_owner",
+        )
+        wsc.export_code_run_to_workspace(self.ws_root, run_namespace=fx_pm["ws"]["run_namespace"])
+
+        # 6. RS-06263F (b): Staged-branch crash inside _finalize_manifest_and_export recovers idempotently.
+        st2_id = str(uuid.uuid4())
+        st2_subj = "d" * 64
+        ws_st2 = wsc.init_code_run_workspace(
+            self.ws_root, repository_id="github:demo/staged-crash", native_run_id=st2_id, subject_ref=st2_subj
+        )
+        with Store(ws_st2["state_dir"]) as st2_s:
+            st2_uuid = hashlib.sha256(st2_s.store_uuid.encode("utf-8")).hexdigest()
+            st2_s.set_setting(
+                f"staged-workflow-checkpoint:{st2_id}",
+                {
+                    "operation_key": "op-st2",
+                    "task_digest": st2_subj,
+                    "stages": {
+                        "attempt": {
+                            "workspace_stage_id": "code:attempt",
+                            "sequence": 1,
+                            "acknowledgment_state": "unknown",
+                            "execution_state": "unknown",
+                            "effect_certainty": "unknown",
+                            "next_safe_action": "hold",
+                            "native_operation_id": "att-st2",
+                        }
+                    },
+                },
+            )
+        mpath_st2 = Path(ws_st2["run_dir"]) / wsc.RUN_MANIFEST_FILENAME
+        mdoc_st2 = json.loads(mpath_st2.read_text(encoding="utf-8"))
+        mdoc_st2["writer_eligibility"] = "held_requires_reconcile"
+        mpath_st2.write_text(json.dumps(mdoc_st2, sort_keys=True), encoding="utf-8")
+        ev_st2 = self._raw_sign(Path(ws_st2["state_dir"]), {
+            "schema": "sensei.reconcile.evidence/1.0",
+            "run_id": st2_id,
+            "attempt_id": "att-st2",
+            "operation_key": "op-st2",
+            "subject_ref": st2_subj,
+            "store_uuid_sha256": st2_uuid,
+            "lease_generation": 0,
+            "termination_confirmed": True,
+            "outcome": "failed",
+        })
+        with mock.patch("code_sensei.workspace_checkpoint.export_code_run_to_workspace", side_effect=RuntimeError("staged export crash")):
+            with self.assertRaises(RuntimeError):
+                wsc.reconcile_held_workspace_run(
+                    self.ws_root,
+                    run_namespace=ws_st2["run_namespace"],
+                    operation_key="rec-st2",
+                    expected_revision=1,
+                    evidence=ev_st2,
+                )
+        self.assertEqual(json.loads(mpath_st2.read_text(encoding="utf-8"))["writer_eligibility"], "held_requires_reconcile")
+        res_st2 = wsc.reconcile_held_workspace_run(
+            self.ws_root,
+            run_namespace=ws_st2["run_namespace"],
+            operation_key="rec-st2",
+            expected_revision=1,
+            evidence=ev_st2,
+        )
+        self.assertTrue(res_st2["reconciled"])
+        self.assertEqual(json.loads(mpath_st2.read_text(encoding="utf-8"))["writer_eligibility"], "eligible_native_owner")
+
+        # 6. RS-415D24: Workspace-only hold missing native workspace-bound-subject refuses exit 3.
+        ub_id = str(uuid.uuid4())
+        ub_subj = "e" * 64
+        ws_ub = wsc.init_code_run_workspace(
+            self.ws_root, repository_id="github:demo/unbound", native_run_id=ub_id, subject_ref=ub_subj
+        )
+        with Store(ws_ub["state_dir"]) as st_ub:
+            ub_uuid = hashlib.sha256(st_ub.store_uuid.encode("utf-8")).hexdigest()
+            with st_ub.transaction() as db:
+                db.execute("DELETE FROM settings WHERE name=?", (f"workspace-bound-subject:{ub_id}",))
+        mpath_ub = Path(ws_ub["run_dir"]) / wsc.RUN_MANIFEST_FILENAME
+        mdoc_ub = json.loads(mpath_ub.read_text(encoding="utf-8"))
+        mdoc_ub["writer_eligibility"] = "held_requires_reconcile"
+        mpath_ub.write_text(json.dumps(mdoc_ub, sort_keys=True), encoding="utf-8")
+        with self.assertRaises(CodeSenseiError) as ctx_ub:
+            wsc.reconcile_held_workspace_run(
+                self.ws_root,
+                run_namespace=ws_ub["run_namespace"],
+                operation_key="rec-ub",
+                expected_revision=1,
+                evidence=self._raw_sign(Path(ws_ub["state_dir"]), {
+                    "schema": "sensei.reconcile.evidence/1.0",
+                    "run_id": ub_id,
+                    "attempt_id": None,
+                    "operation_key": "op-ub",
+                    "subject_ref": ub_subj,
+                    "store_uuid_sha256": ub_uuid,
+                    "lease_generation": 0,
+                    "termination_confirmed": True,
+                    "outcome": "cancelled",
+                }),
+            )
+        self.assertEqual(ctx_ub.exception.code, "reconcile_unverifiable_subject")
+        self.assertEqual(ctx_ub.exception.exit_code, 3)
 
 
 if __name__ == "__main__":
