@@ -1181,6 +1181,8 @@ def reconcile_delivery_integrity(
     repository: str | Path,
     build_receipt: dict[str, Any] | None = None,
     candidate_receipt: dict[str, Any] | None = None,
+    build_required: bool = False,
+    expected_build_output_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Reconcile a delivery contract against trusted Git state and independent observations."""
     key_check(operation_key)
@@ -1189,6 +1191,14 @@ def reconcile_delivery_integrity(
     norm_ops = _normalize_operations(observed_operations)
     norm_checks = _normalize_checks(observed_checks)
     norm_claims = _normalize_claims(claims)
+    if type(build_required) is not bool:
+        _refuse("delivery_integrity_invalid", "build_required must be a boolean.")
+    if expected_build_output_sha256 is not None:
+        expected_build_output_sha256 = _hex(
+            expected_build_output_sha256,
+            _HEX64,
+            "expected_build_output_sha256",
+        )
 
     repo_path = Path(repository)
     if not repo_path.is_absolute() or not repo_path.is_dir():
@@ -1206,6 +1216,12 @@ def reconcile_delivery_integrity(
         "claims": norm_claims,
         "build_receipt": build_receipt,
         "candidate_receipt": candidate_receipt,
+        **({"build_required": True} if build_required else {}),
+        **(
+            {"expected_build_output_sha256": expected_build_output_sha256}
+            if expected_build_output_sha256 is not None
+            else {}
+        ),
     }
     _assert_no_floats(reconcile_input, "reconcile_input")
     reconcile_input_digest = _sha256_canonical(reconcile_input)
@@ -1265,8 +1281,31 @@ def reconcile_delivery_integrity(
     build_lineage: dict[str, Any] | None = None
     if build_receipt is not None:
         build_receipt_digest, build_lineage = _reconcile_build_receipt(build_receipt, git_inv, discrepancies)
+        if (
+            expected_build_output_sha256 is not None
+            and build_lineage["output_sha256"] != expected_build_output_sha256
+        ):
+            discrepancies.append(_discrepancy(
+                "stale_or_swapped_receipt",
+                "reject",
+                expected={"output_sha256": expected_build_output_sha256},
+                observed={"output_sha256": build_lineage["output_sha256"]},
+                path=None,
+                detail="Supplied build_receipt output_sha256 does not match the actual built artifact digest.",
+            ))
+            build_lineage["matched"] = False
         if not build_lineage["matched"]:
             cand_matched = False
+    elif build_required:
+        discrepancies.append(_discrepancy(
+            "missing_required_build_receipt",
+            "hold",
+            expected="sensei.code.build-receipt/1.0",
+            observed=None,
+            path=None,
+            detail="Task contract requires a verified native build receipt, but none was supplied.",
+        ))
+        cand_matched = False
 
     candidate_receipt_digest: str | None = None
     if candidate_receipt is not None:

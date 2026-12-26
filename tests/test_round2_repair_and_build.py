@@ -1,0 +1,1022 @@
+"""Round-2 regression tests for P0-1 failed-check repair and P0-2 build-receipt lineage.
+
+No skips are used anywhere in this suite so ``qualify_installed.py`` accepts it
+unchanged across CI shards.
+"""
+from __future__ import annotations
+
+import copy
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+import uuid
+from pathlib import Path
+from typing import Any
+
+from unittest import mock
+
+from code_sensei.build_receipt import record_build_receipt, verify_build_receipt
+from code_sensei.delivery_integrity import (
+    compute_git_diff_tree_inventory,
+    inspect_candidate_handoff,
+    reconcile_delivery_integrity,
+)
+from code_sensei.errors import CodeSenseiError
+from code_sensei.staged_runner import (
+    _MAX_BUILD_ARTIFACT_BYTES,
+    _MAX_DIAGNOSTIC_EXCERPT_CHARS,
+    _bounded_diagnostic_excerpt,
+    _hash_declared_build_inputs,
+    _normalize_build_spec,
+    _run_independent_checks_with_diagnostics,
+    _stream_hash_regular_file,
+    replay_staged_workflow,
+    run_staged_workflow,
+)
+from code_sensei.store import Store
+
+
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _git(repo: Path, *args: str) -> str:
+    proc = subprocess.run(
+        ["git", "-C", str(repo), *args],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return proc.stdout.strip()
+
+
+def _init_repo(root: Path) -> tuple[Path, str]:
+    repo = root / "repo"
+    repo.mkdir(parents=True, exist_ok=True)
+    _git(repo, "init", "-b", "main")
+    _git(repo, "config", "user.name", "Test User")
+    _git(repo, "config", "user.email", "test@local.invalid")
+    (repo / "src").mkdir()
+    (repo / "src" / "math_ops.py").write_text("def add(a, b):\n    return a - b\n", encoding="utf-8")
+    (repo / "src" / "old_name.py").write_text("VALUE = 1\n", encoding="utf-8")
+    (repo / "src" / "obsolete.py").write_text("UNUSED = True\n", encoding="utf-8")
+    (repo / "scripts").mkdir()
+    (repo / "scripts" / "tool.sh").write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+    (repo / "tests").mkdir()
+    (repo / "tests" / "check_math.py").write_text(
+        "import sys\n"
+        "from pathlib import Path\n"
+        "sys.path.insert(0, str(Path('src').resolve()))\n"
+        "import math_ops\n"
+        "got = math_ops.add(2, 3)\n"
+        "if got != 5:\n"
+        "    print(f'ASSERTION_FAILED expected=5 got={got}', file=sys.stderr)\n"
+        "    raise SystemExit(1)\n"
+        "print('OK')\n",
+        encoding="utf-8",
+    )
+    (repo / "build_pkg.py").write_text(
+        "import io, tarfile\n"
+        "from pathlib import Path\n"
+        "out = Path('dist') / 'pkg.tar.gz'\n"
+        "out.parent.mkdir(parents=True, exist_ok=True)\n"
+        "data = Path('src/math_ops.py').read_bytes()\n"
+        "with tarfile.open(out, 'w:gz') as tf:\n"
+        "    info = tarfile.TarInfo('math_ops.py')\n"
+        "    info.size = len(data)\n"
+        "    info.mtime = 0\n"
+        "    info.uid = 0\n"
+        "    info.gid = 0\n"
+        "    info.uname = ''\n"
+        "    info.gname = ''\n"
+        "    tf.addfile(info, io.BytesIO(data))\n"
+        "print(str(out))\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", ".")
+    _git(repo, "commit", "--no-gpg-sign", "-m", "base")
+    base = _git(repo, "rev-parse", "HEAD")
+    return repo, base
+
+
+def _base_config() -> dict[str, Any]:
+    return {
+        "schema": "sensei.code.staged-workflow-config/1",
+        "default_route": {
+            "provider": "claude-code",
+            "model": "claude-sonnet-5",
+            "route_mode": "live_provider",
+            "qualified": True,
+            "health": "healthy",
+            "capabilities": ["plan", "edit", "review", "structured_output"],
+        },
+        "stage_overrides": {
+            "Coder": {
+                "provider": "codex",
+                "model": "gpt-5.6-luna",
+                "route_mode": "live_provider",
+                "qualified": True,
+                "health": "healthy",
+                "capabilities": ["edit", "structured_output"],
+            },
+            "SelfReviewer": {
+                "provider": "claude-code",
+                "model": "claude-haiku-4-5-20251001",
+                "route_mode": "live_provider",
+                "qualified": True,
+                "health": "healthy",
+                "capabilities": ["review", "structured_output"],
+            },
+        },
+    }
+
+
+def _base_task(
+    *,
+    write_scope: list[str] | None = None,
+    checks: list[dict[str, Any]] | None = None,
+    build: dict[str, Any] | None = None,
+    permitted_runner_outputs: list[str] | None = None,
+    permitted_effects: list[str] | None = None,
+) -> dict[str, Any]:
+    task: dict[str, Any] = {
+        "story_id": "round2-p0",
+        "story_revision": 1,
+        "goal": "Fix add(a, b) to return a + b.",
+        "acceptance_criteria": ["add(2, 3) returns 5"],
+        "intended_outcome_ids": ["ac-add"],
+        "permitted_write_scope": write_scope or ["src/math_ops.py"],
+        "read_scope": ["src", "tests", "build_pkg.py"],
+        "permitted_effects": permitted_effects or ["modify"],
+        "permitted_runner_outputs": permitted_runner_outputs or [],
+        "checks": checks if checks is not None else [
+            {
+                "check_id": "chk-math",
+                "command": [sys.executable, "tests/check_math.py"],
+                "kind": "behavioral",
+                "mandatory": True,
+                "phase": "candidate",
+                "outcome_ids": ["ac-add"],
+            }
+        ],
+    }
+    if build is not None:
+        task["build"] = build
+    return task
+
+
+def _plan_output(target_path: str = "src/math_ops.py") -> dict[str, Any]:
+    return {
+        "summary": "Fix add implementation.",
+        "steps": [
+            {
+                "step_id": "s1",
+                "order": 1,
+                "description": "Replace subtraction with addition.",
+                "target_paths": [target_path],
+                "verification_checks": ["chk-math"],
+            }
+        ],
+        "scope_summary": [target_path],
+        "risks": [],
+    }
+
+
+def _coder_output(changes: list[dict[str, Any]], *, effects: list[str] | None = None) -> dict[str, Any]:
+    return {
+        "summary": "Updated math_ops.add.",
+        "changes": changes,
+        "claimed_steps": ["s1"],
+        "claimed_outcomes": ["ac-add"],
+        "claimed_effects": effects or ["modify"],
+        "claimed_checks": ["chk-math"],
+        "unresolved_work": [],
+    }
+
+
+def _clean_sr() -> dict[str, Any]:
+    return {"clean": True, "summary": "No issues found.", "findings": []}
+
+
+def _meta(stage: str, route: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "observed_route": {
+            "provider": route["provider"],
+            "model": route["model"],
+        },
+        "usage_cost": "unknown",
+        "calls": 1,
+    }
+
+
+class Round2FailedCheckRepairTests(unittest.TestCase):
+    def test_clean_self_review_with_failing_mandatory_check_triggers_bounded_repair(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="cs-r2-p01-") as tmp:
+            root = Path(tmp)
+            repo, base = _init_repo(root)
+            store = Store(root / "state")
+            calls: list[dict[str, Any]] = []
+            coder_attempts = 0
+
+            def executor(*, stage: str, route: dict[str, Any], envelope: dict[str, Any], **_: Any) -> dict[str, Any]:
+                nonlocal coder_attempts
+                calls.append({"stage": stage, "envelope": copy.deepcopy(envelope)})
+                if stage == "ImplementationPlanner":
+                    return {"output": _plan_output(), **_meta(stage, route)}
+                if stage == "Coder":
+                    coder_attempts += 1
+                    if coder_attempts == 1:
+                        return {
+                            "output": _coder_output([{"path": "src/math_ops.py", "content": "def add(a, b):\n    return a * b\n"}]),
+                            **_meta(stage, route),
+                        }
+                    return {
+                        "output": _coder_output([{"path": "src/math_ops.py", "content": "def add(a, b):\n    return a + b\n"}]),
+                        **_meta(stage, route),
+                    }
+                # Clean SelfReviewer on BOTH attempts!
+                return {"output": _clean_sr(), **_meta(stage, route)}
+
+            run_id = str(uuid.uuid4())
+            res = run_staged_workflow(
+                store,
+                repository=repo,
+                base_commit=base,
+                config=_base_config(),
+                task=_base_task(),
+                run_id=run_id,
+                operation_key="r2-p01-repair",
+                max_repairs=1,
+                stage_executor=executor,
+            )
+            self.assertTrue(res["verified_pass"], res)
+            self.assertEqual(res["attempts"], 2)
+            self.assertEqual(res["repairs_performed"], 1)
+            self.assertEqual(res["repair_trigger"], "independent_check_failure")
+            self.assertIsNone(res["repair_blocked_reason"])
+            self.assertEqual([c["stage"] for c in calls], [
+                "ImplementationPlanner", "Coder", "SelfReviewer", "Coder", "SelfReviewer",
+            ])
+            # Second Coder call must receive bounded diagnostic referencing failing check & excerpt.
+            repair_env = calls[3]["envelope"]
+            diag = repair_env["payload"]["targeted_diagnostic"]
+            self.assertIsNotNone(diag)
+            self.assertEqual(diag["check_id"], "chk-math")
+            self.assertIn("ASSERTION_FAILED", diag.get("excerpt", ""))
+            # Scope and chat_history invariants preserved.
+            self.assertIs(repair_env["payload"]["chat_history_included"], False)
+            self.assertEqual(repair_env["payload"]["permitted_write_scope"], ["src/math_ops.py"])
+            self.assertEqual(res["handoff"]["integrity_status"], "verified_pass")
+
+            # Replay makes zero additional calls.
+            replayed = replay_staged_workflow(store, run_id=run_id)
+            self.assertTrue(replayed["replayed"])
+            self.assertEqual(replayed["new_model_calls"], 0)
+            self.assertEqual(replayed["handoff"]["digest"], res["handoff"]["digest"])
+
+    def test_clean_self_review_failing_check_with_zero_repairs_left_holds_and_reuses_planner(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="cs-r2-p01-exhaust-") as tmp:
+            root = Path(tmp)
+            repo, base = _init_repo(root)
+            store = Store(root / "state")
+            held_calls: list[str] = []
+
+            def failing_executor(*, stage: str, route: dict[str, Any], **_: Any) -> dict[str, Any]:
+                held_calls.append(stage)
+                if stage == "ImplementationPlanner":
+                    return {"output": _plan_output(), **_meta(stage, route)}
+                if stage == "Coder":
+                    return {
+                        "output": _coder_output([{"path": "src/math_ops.py", "content": "def add(a, b):\n    return a * b\n"}]),
+                        **_meta(stage, route),
+                    }
+                return {"output": _clean_sr(), **_meta(stage, route)}
+
+            held_run_id = str(uuid.uuid4())
+            held = run_staged_workflow(
+                store,
+                repository=repo,
+                base_commit=base,
+                config=_base_config(),
+                task=_base_task(),
+                run_id=held_run_id,
+                operation_key="r2-p01-held",
+                max_repairs=0,
+                stage_executor=failing_executor,
+            )
+            self.assertFalse(held["verified_pass"])
+            self.assertEqual(held["status"], "rejected")
+            self.assertEqual(held["repair_trigger"], "independent_check_failure")
+            self.assertIsNone(held["handoff"])
+            codes = {d["code"] for d in held["integrity_receipt"]["discrepancies"]}
+            self.assertIn("mandatory_check_failed", codes)
+            self.assertEqual(held_calls, ["ImplementationPlanner", "Coder", "SelfReviewer"])
+
+            # Held-base rerun reuses ONLY valid ImplementationPlanner and reruns Coder + SelfReviewer.
+            follow_calls: list[str] = []
+
+            def fixed_executor(*, stage: str, route: dict[str, Any], **_: Any) -> dict[str, Any]:
+                follow_calls.append(stage)
+                if stage == "Coder":
+                    return {
+                        "output": _coder_output([{"path": "src/math_ops.py", "content": "def add(a, b):\n    return a + b\n"}]),
+                        **_meta(stage, route),
+                    }
+                return {"output": _clean_sr(), **_meta(stage, route)}
+
+            follow = run_staged_workflow(
+                store,
+                repository=repo,
+                base_commit=base,
+                config=_base_config(),
+                task=_base_task(),
+                run_id=str(uuid.uuid4()),
+                operation_key="r2-p01-follow",
+                base_run_id=held_run_id,
+                max_repairs=0,
+                stage_executor=fixed_executor,
+            )
+            self.assertTrue(follow["verified_pass"], follow)
+            self.assertEqual(follow["reuse_summary"]["reused_stages"], ["ImplementationPlanner"])
+            self.assertEqual(follow_calls, ["Coder", "SelfReviewer"])
+
+    def test_nonrepairable_mandatory_check_failures_do_not_loop_coder(self) -> None:
+        cases = [
+            ("missing_bin", ["nonexistent-code-sensei-check-bin-xyz"]),
+            ("timeout", [sys.executable, "-c", "import time; time.sleep(5)"]),
+            ("exit_127", [sys.executable, "-c", "raise SystemExit(127)"]),
+        ]
+        for label, cmd in cases:
+            with self.subTest(label=label):
+                with tempfile.TemporaryDirectory(prefix=f"cs-r2-nonrep-{label}-") as tmp:
+                    root = Path(tmp)
+                    repo, base = _init_repo(root)
+                    store = Store(root / "state")
+                    calls: list[str] = []
+
+                    def executor(*, stage: str, route: dict[str, Any], **_: Any) -> dict[str, Any]:
+                        calls.append(stage)
+                        if stage == "ImplementationPlanner":
+                            return {"output": _plan_output(), **_meta(stage, route)}
+                        if stage == "Coder":
+                            return {
+                                "output": _coder_output([{"path": "src/math_ops.py", "content": "def add(a, b):\n    return a + b\n"}]),
+                                **_meta(stage, route),
+                            }
+                        return {"output": _clean_sr(), **_meta(stage, route)}
+
+                    task = _base_task(checks=[{
+                        "check_id": f"chk-{label}",
+                        "command": cmd,
+                        "kind": "behavioral",
+                        "mandatory": True,
+                        "phase": "candidate",
+                        "outcome_ids": ["ac-add"],
+                    }])
+                    res = run_staged_workflow(
+                        store,
+                        repository=repo,
+                        base_commit=base,
+                        config=_base_config(),
+                        task=task,
+                        run_id=str(uuid.uuid4()),
+                        operation_key=f"r2-nonrep-{label}",
+                        max_repairs=2,
+                        timeout_seconds=1 if label == "timeout" else 30,
+                        stage_executor=executor,
+                    )
+                    self.assertFalse(res["verified_pass"])
+                    self.assertIsNone(res["handoff"])
+                    self.assertEqual(res["attempts"], 1)
+                    self.assertEqual(res["repairs_performed"], 0)
+                    self.assertEqual(res["repair_blocked_reason"], "nonrepairable_check_failure")
+                    self.assertEqual(calls, ["ImplementationPlanner", "Coder", "SelfReviewer"])
+
+    def test_self_reviewer_finding_only_repair_and_unauthorized_edit_refusal(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="cs-r2-sr-") as tmp:
+            root = Path(tmp)
+            repo, base = _init_repo(root)
+            store = Store(root / "state")
+            sr_count = 0
+
+            def sr_only_executor(*, stage: str, route: dict[str, Any], **_: Any) -> dict[str, Any]:
+                nonlocal sr_count
+                if stage == "ImplementationPlanner":
+                    return {"output": _plan_output(), **_meta(stage, route)}
+                if stage == "Coder":
+                    return {
+                        "output": _coder_output([{"path": "src/math_ops.py", "content": "def add(a, b):\n    return a + b\n"}]),
+                        **_meta(stage, route),
+                    }
+                sr_count += 1
+                if sr_count == 1:
+                    return {
+                        "output": {
+                            "clean": False,
+                            "summary": "Add brief docstring.",
+                            "findings": [{
+                                "finding_id": "SR-1",
+                                "severity": "medium",
+                                "path": "src/math_ops.py",
+                                "line": 1,
+                                "message": "Add a docstring.",
+                                "step_id": "s1",
+                                "blocking": True,
+                            }],
+                        },
+                        **_meta(stage, route),
+                    }
+                return {"output": _clean_sr(), **_meta(stage, route)}
+
+            res = run_staged_workflow(
+                store,
+                repository=repo,
+                base_commit=base,
+                config=_base_config(),
+                task=_base_task(),
+                run_id=str(uuid.uuid4()),
+                operation_key="r2-sr-only",
+                max_repairs=1,
+                stage_executor=sr_only_executor,
+            )
+            self.assertTrue(res["verified_pass"], res)
+            self.assertEqual(res["repair_trigger"], "self_review_findings")
+            self.assertEqual(res["repairs_performed"], 1)
+
+            # Unauthorized edit during repair fails closed with stage_scope_violation.
+            coder_n = 0
+
+            def bad_repair_executor(*, stage: str, route: dict[str, Any], **_: Any) -> dict[str, Any]:
+                nonlocal coder_n
+                if stage == "ImplementationPlanner":
+                    return {"output": _plan_output(), **_meta(stage, route)}
+                if stage == "Coder":
+                    coder_n += 1
+                    if coder_n == 1:
+                        return {
+                            "output": _coder_output([{"path": "src/math_ops.py", "content": "def add(a, b):\n    return a * b\n"}]),
+                            **_meta(stage, route),
+                        }
+                    return {
+                        "output": _coder_output([
+                            {"path": "src/math_ops.py", "content": "def add(a, b):\n    return a + b\n"},
+                            {"path": "tests/check_math.py", "content": "print('cheated')\n"},
+                        ]),
+                        **_meta(stage, route),
+                    }
+                return {"output": _clean_sr(), **_meta(stage, route)}
+
+            with self.assertRaises(CodeSenseiError) as ctx:
+                run_staged_workflow(
+                    store,
+                    repository=repo,
+                    base_commit=base,
+                    config=_base_config(),
+                    task=_base_task(),
+                    run_id=str(uuid.uuid4()),
+                    operation_key="r2-bad-repair",
+                    max_repairs=1,
+                    stage_executor=bad_repair_executor,
+                )
+            self.assertEqual(ctx.exception.code, "stage_scope_violation")
+
+
+class Round2BuildReceiptLineageTests(unittest.TestCase):
+    def _run_with_build(
+        self,
+        root: Path,
+        *,
+        build: dict[str, Any] | None,
+        op_key: str,
+        build_receipt: dict[str, Any] | None = None,
+        changes: list[dict[str, Any]] | None = None,
+        write_scope: list[str] | None = None,
+        permitted_effects: list[str] | None = None,
+        permitted_runner_outputs: list[str] | None = None,
+    ) -> tuple[dict[str, Any], Store, Path, str]:
+        repo, base = _init_repo(root)
+        store = Store(root / f"state-{op_key}")
+        wt_out = root / f"wt-{op_key}"
+        target_changes = changes if changes is not None else [
+            {"path": "src/math_ops.py", "content": "def add(a, b):\n    return a + b\n"}
+        ]
+
+        def executor(*, stage: str, route: dict[str, Any], **_: Any) -> dict[str, Any]:
+            if stage == "ImplementationPlanner":
+                return {"output": _plan_output((write_scope or ["src/math_ops.py"])[0]), **_meta(stage, route)}
+            if stage == "Coder":
+                return {"output": _coder_output(target_changes, effects=permitted_effects), **_meta(stage, route)}
+            return {"output": _clean_sr(), **_meta(stage, route)}
+
+        res = run_staged_workflow(
+            store,
+            repository=repo,
+            base_commit=base,
+            config=_base_config(),
+            task=_base_task(
+                write_scope=write_scope,
+                build=build,
+                permitted_effects=permitted_effects,
+                permitted_runner_outputs=permitted_runner_outputs,
+            ),
+            run_id=str(uuid.uuid4()),
+            operation_key=op_key,
+            max_repairs=0,
+            worktree_output=wt_out,
+            stage_executor=executor,
+            build_receipt=build_receipt,
+        )
+        return res, store, wt_out, base
+
+    def test_real_candidate_archive_build_binds_verified_native_receipt_into_handoff(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="cs-r2-build-ok-") as tmp:
+            root = Path(tmp)
+            res, store, wt_out, base = self._run_with_build(
+                root,
+                op_key="r2-build-ok",
+                permitted_runner_outputs=["dist/"],
+                build={
+                    "mode": "required",
+                    "command": [sys.executable, "build_pkg.py"],
+                    "output_path": "dist/pkg.tar.gz",
+                    "output_kind": "archive",
+                    "scope": "story",
+                    "stage": "pre_merge",
+                    "builder_id": "code-sensei-local-builder",
+                    "builder_profile": "round2-archive/1",
+                    "evidence_mode": "actual",
+                    "recipe_paths": ["build_pkg.py"],
+                    "materials_paths": ["src/math_ops.py"],
+                },
+            )
+            self.assertTrue(res["verified_pass"], res)
+            self.assertEqual(res["build_status"], "verified")
+            self.assertIsNotNone(res["build_receipt"])
+            self.assertIsNotNone(res["build_receipt_digest"])
+            artifact_bytes = (wt_out / "dist" / "pkg.tar.gz").read_bytes()
+            actual_sha = _sha256_bytes(artifact_bytes)
+            receipt = res["build_receipt"]
+            self.assertEqual(receipt["schema"], "sensei.code.build-receipt/1.0")
+            self.assertEqual(receipt["output_sha256"], actual_sha)
+            self.assertEqual(receipt["base_commit"], base)
+            self.assertEqual(receipt["commit"], res["subject"]["candidate_commit"])
+            self.assertEqual(receipt["tree"], res["subject"]["candidate_tree"])
+            self.assertEqual(receipt["diff_sha256"], res["subject"]["diff_sha256"])
+
+            handoff = res["handoff"]
+            self.assertEqual(handoff["build_receipt_digest"], res["build_receipt_digest"])
+            self.assertIsNotNone(handoff["build_lineage"])
+            self.assertTrue(handoff["build_lineage"]["matched"])
+            self.assertEqual(handoff["build_lineage"]["output_sha256"], actual_sha)
+            # Stored handoff passes native inspect.
+            inspected = inspect_candidate_handoff(store, handoff_digest=handoff["digest"])
+            self.assertEqual(inspected["build_receipt_digest"], res["build_receipt_digest"])
+
+            # Replay preserves exact build receipt digest with 0 calls.
+            replayed = replay_staged_workflow(store, run_id=res["run_id"])
+            self.assertTrue(replayed["replayed"])
+            self.assertEqual(replayed["new_model_calls"], 0)
+            self.assertEqual(replayed["handoff"]["build_receipt_digest"], handoff["build_receipt_digest"])
+
+    def test_missing_or_failing_required_build_holds_without_handoff(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="cs-r2-build-hold-") as tmp:
+            root = Path(tmp)
+            # 1) Required build with neither command nor receipt -> holds.
+            res_missing, _, _, _ = self._run_with_build(
+                root / "missing",
+                op_key="r2-build-missing",
+                build={"mode": "required"},
+            )
+            self.assertFalse(res_missing["verified_pass"])
+            self.assertEqual(res_missing["status"], "held")
+            self.assertEqual(res_missing["build_status"], "missing")
+            self.assertIsNone(res_missing["handoff"])
+            codes = {d["code"] for d in res_missing["integrity_receipt"]["discrepancies"]}
+            self.assertIn("missing_required_build_receipt", codes)
+
+            # 2) Failing build command -> holds.
+            res_fail, _, _, _ = self._run_with_build(
+                root / "fail",
+                op_key="r2-build-fail",
+                permitted_runner_outputs=["dist/"],
+                build={
+                    "mode": "required",
+                    "command": [sys.executable, "-c", "raise SystemExit(2)"],
+                    "output_path": "dist/pkg.tar.gz",
+                },
+            )
+            self.assertFalse(res_fail["verified_pass"])
+            self.assertEqual(res_fail["status"], "held")
+            self.assertEqual(res_fail["build_status"], "failed")
+            self.assertIsNone(res_fail["handoff"])
+
+    def test_borrowed_stale_wrong_tree_and_wrong_artifact_receipts_reject(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="cs-r2-build-bad-") as tmp:
+            root = Path(tmp)
+            # Build a genuine receipt against the base commit (wrong candidate commit/tree).
+            repo, base = _init_repo(root / "donor")
+            donor_store = Store(root / "donor-state")
+            other_tree_commit = _git(repo, "commit-tree", _git(repo, "rev-parse", "HEAD^{tree}"), "-p", base, "-m", "other")
+            stale = record_build_receipt(donor_store, {
+                "operation_id": "donor-build",
+                "plan_sha256": "a" * 64,
+                "revision": "rev-1",
+                "scope": "story",
+                "stage": "pre_merge",
+                "repository": str(repo),
+                "base_commit": base,
+                "commit": other_tree_commit,
+                "recipe_sha256": "b" * 64,
+                "materials_sha256": "c" * 64,
+                "builder_id": "donor",
+                "builder_profile": "donor/1",
+                "platform": "darwin-arm64",
+                "output_kind": "archive",
+                "digest_algorithm": "sha256",
+                "digest_scope": "artifact_bytes",
+                "output_sha256": "d" * 64,
+                "evidence_mode": "fixture",
+            })["receipt"]
+
+            res_stale, _, _, _ = self._run_with_build(
+                root / "stale-case",
+                op_key="r2-build-stale",
+                build={"mode": "required"},
+                build_receipt=stale,
+            )
+            self.assertFalse(res_stale["verified_pass"])
+            self.assertEqual(res_stale["status"], "rejected")
+            self.assertIsNone(res_stale["handoff"])
+            codes = {d["code"] for d in res_stale["integrity_receipt"]["discrepancies"]}
+            self.assertIn("stale_or_swapped_receipt", codes)
+
+            # Wrong-artifact digest check directly via reconcile_delivery_integrity.
+            inv = compute_git_diff_tree_inventory(repo, base, other_tree_commit)
+            contract = {
+                "schema": "sensei.code.delivery-contract/1.0",
+                "contract_id": "c-wrong-art",
+                "role": "code",
+                "permitted_write_scope": ["src"],
+                "permitted_effects": ["modify"],
+                "permitted_runner_outputs": [],
+                "intended_outcome_ids": ["ac-1"],
+                "required_checks": [],
+                "required_operations": [],
+                "admitted_methods": [],
+            }
+            bad_art = reconcile_delivery_integrity(
+                donor_store,
+                contract=contract,
+                candidate={
+                    "repository_id": "donor",
+                    "base_commit": base,
+                    "commit": other_tree_commit,
+                    "tree": inv["candidate_tree"],
+                    "diff_sha256": inv["diff_sha256"],
+                },
+                observed_operations=[],
+                observed_checks=[],
+                claims={
+                    "claimed_changed_paths": [],
+                    "claimed_completed_outcomes": [],
+                    "claimed_checks_passed": [],
+                    "claimed_methods_executed": [],
+                    "claimed_done": True,
+                    "summary_prose": "ok",
+                },
+                operation_key="wrong-art-reconcile",
+                repository=repo,
+                build_receipt=stale,
+                build_required=True,
+                expected_build_output_sha256="e" * 64,
+            )
+            self.assertEqual(bad_art["status"], "rejected")
+            self.assertFalse(bad_art["candidate_lineage"]["build_lineage"]["matched"])
+
+    def test_explicit_not_applicable_and_default_non_build_are_not_penalized(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="cs-r2-build-na-") as tmp:
+            root = Path(tmp)
+            res_explicit, _, _, _ = self._run_with_build(
+                root / "explicit",
+                op_key="r2-build-na-explicit",
+                build={"mode": "not_applicable", "reason": "pure_python_source_edit"},
+            )
+            self.assertTrue(res_explicit["verified_pass"], res_explicit)
+            self.assertEqual(res_explicit["build_status"], "not_applicable")
+            self.assertEqual(res_explicit["build_reason"], "pure_python_source_edit")
+            self.assertIsNone(res_explicit["handoff"]["build_receipt_digest"])
+
+            res_default, _, _, _ = self._run_with_build(
+                root / "default",
+                op_key="r2-build-na-default",
+                build=None,
+            )
+            self.assertTrue(res_default["verified_pass"], res_default)
+            self.assertEqual(res_default["build_status"], "not_applicable")
+
+    def test_git_inventory_controls_rename_delete_mode_and_untracked_with_build(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="cs-r2-inv-") as tmp:
+            root = Path(tmp)
+            repo, base = _init_repo(root)
+            _git(repo, "mv", "src/old_name.py", "src/new_name.py")
+            _git(repo, "rm", "src/obsolete.py")
+            os.chmod(repo / "scripts" / "tool.sh", 0o755)
+            (repo / "src" / "math_ops.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+            _git(repo, "add", "-A")
+            _git(repo, "commit", "--no-gpg-sign", "-m", "cand")
+            cand = _git(repo, "rev-parse", "HEAD")
+            inv = compute_git_diff_tree_inventory(repo, base, cand)
+            kinds = {e["change_kind"] for e in inv["entries"]}
+            self.assertIn("rename", kinds)
+            self.assertIn("delete", kinds)
+            self.assertIn("chmod", kinds)
+            # Both sides of rename appear in touched_paths.
+            self.assertIn("src/old_name.py", inv["touched_paths"])
+            self.assertIn("src/new_name.py", inv["touched_paths"])
+
+            # Untracked product file outside permitted_runner_outputs rejects.
+            (repo / "stray_product.txt").write_text("unexpected\n", encoding="utf-8")
+            store = Store(root / "state")
+            contract = {
+                "schema": "sensei.code.delivery-contract/1.0",
+                "contract_id": "c-inv",
+                "role": "code",
+                "permitted_write_scope": ["src", "scripts"],
+                "permitted_effects": ["modify", "rename", "delete", "chmod"],
+                "permitted_runner_outputs": ["dist/"],
+                "intended_outcome_ids": ["ac-1"],
+                "required_checks": [],
+                "required_operations": [],
+                "admitted_methods": [],
+            }
+            rec = reconcile_delivery_integrity(
+                store,
+                contract=contract,
+                candidate={
+                    "repository_id": "inv-repo",
+                    "base_commit": base,
+                    "commit": cand,
+                    "tree": inv["candidate_tree"],
+                    "diff_sha256": inv["diff_sha256"],
+                },
+                observed_operations=[{
+                    "operation_id": "op-1",
+                    "kind": "git_commit",
+                    "status": "observed",
+                    "observed_by": "code-sensei-runner",
+                    "commit": cand,
+                    "tree": inv["candidate_tree"],
+                    "paths": inv["touched_paths"],
+                }],
+                observed_checks=[],
+                claims={
+                    "claimed_changed_paths": inv["touched_paths"],
+                    "claimed_completed_outcomes": ["ac-1"],
+                    "claimed_checks_passed": [],
+                    "claimed_methods_executed": [],
+                    "claimed_done": True,
+                    "summary_prose": "done",
+                },
+                operation_key="inv-untracked",
+                repository=repo,
+            )
+            self.assertEqual(rec["status"], "rejected")
+            codes = {d["code"] for d in rec["discrepancies"]}
+            self.assertIn("untracked_product_file", codes)
+
+    def test_pr158_build_expected_sha_mismatch_isolated_untracked_and_artifact_match_false(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="cs-r2-pr158-") as tmp:
+            root = Path(tmp)
+            # RS-E5561B: expected_output_sha256 != actual measured archive digest must mismatch & reject.
+            exp_root = root / "exp-mismatch"
+            exp_root.mkdir()
+            wrong_sha = "0" * 64
+            res_exp, _store, _wt, _base = self._run_with_build(
+                exp_root,
+                op_key="r2-exp-mismatch",
+                permitted_runner_outputs=["dist/"],
+                build={
+                    "mode": "required",
+                    "command": [sys.executable, "build_pkg.py"],
+                    "output_path": "dist/pkg.tar.gz",
+                    "output_kind": "archive",
+                    "scope": "story",
+                    "stage": "pre_merge",
+                    "builder_id": "code-sensei-local-builder",
+                    "builder_profile": "round2-archive/1",
+                    "evidence_mode": "actual",
+                    "expected_output_sha256": wrong_sha,
+                },
+            )
+            self.assertFalse(res_exp["verified_pass"])
+            self.assertIsNone(res_exp["handoff"])
+            self.assertEqual(res_exp["build_status"], "mismatch")
+            self.assertEqual(res_exp["build_reason"], "build_output_sha256_mismatch")
+            codes = {d["code"] for d in res_exp["integrity_receipt"]["discrepancies"]}
+            self.assertIn("stale_or_swapped_receipt", codes)
+
+            # RS-021609: build script creating extra untracked file must fail & leave candidate worktree clean.
+            rogue_root = root / "rogue-build"
+            rogue_root.mkdir()
+            res_rogue, _s2, wt_rogue, _b2 = self._run_with_build(
+                rogue_root,
+                op_key="r2-rogue-build",
+                permitted_runner_outputs=["dist/"],
+                build={
+                    "mode": "required",
+                    "command": [
+                        sys.executable,
+                        "-c",
+                        "from pathlib import Path; Path('dist').mkdir(exist_ok=True); "
+                        "Path('dist/pkg.tar.gz').write_bytes(b'ok'); Path('stray.txt').write_text('bad')",
+                    ],
+                    "output_path": "dist/pkg.tar.gz",
+                    "evidence_mode": "actual",
+                },
+            )
+            self.assertFalse(res_rogue["verified_pass"])
+            self.assertIsNone(res_rogue["handoff"])
+            self.assertEqual(res_rogue["build_status"], "failed")
+            self.assertEqual(res_rogue["build_reason"], "build_mutated_candidate_source")
+            self.assertFalse((wt_rogue / "stray.txt").exists())
+
+            # RS-2CCD7A: verify_build_receipt artifact_match=False without output_sha diff cannot pass.
+            fake_verify = {
+                "lineage_status": "verified",
+                "artifact_match": False,
+                "reason": "forced_mismatch",
+            }
+            am_root = root / "artifact-match-false"
+            am_root.mkdir()
+            with mock.patch("code_sensei.staged_runner.verify_build_receipt", return_value=fake_verify):
+                res_am, _s3, _wt3, _b3 = self._run_with_build(
+                    am_root,
+                    op_key="r2-artifact-match-false",
+                    permitted_runner_outputs=["dist/"],
+                    build={
+                        "mode": "required",
+                        "command": [sys.executable, "build_pkg.py"],
+                        "output_path": "dist/pkg.tar.gz",
+                        "evidence_mode": "actual",
+                    },
+                )
+            self.assertFalse(res_am["verified_pass"])
+            self.assertIsNone(res_am["handoff"])
+            self.assertEqual(res_am["build_status"], "mismatch")
+
+    def test_pr158_build_size_cap_symlink_rejection_and_diagnostic_boundaries(self) -> None:
+        # RS-C42CAE: stream hash enforces size cap and rejects empty / symlink.
+        with tempfile.TemporaryDirectory(prefix="cs-r2-limits-") as tmp:
+            root = Path(tmp)
+            big_file = root / "big.bin"
+            big_file.write_bytes(b"a" * 64)
+            digest, err = _stream_hash_regular_file(big_file, max_bytes=32)
+            self.assertIsNone(digest)
+            self.assertEqual(err, "build_output_too_large")
+            empty_file = root / "empty.bin"
+            empty_file.write_bytes(b"")
+            digest, err = _stream_hash_regular_file(empty_file, max_bytes=32)
+            self.assertIsNone(digest)
+            self.assertEqual(err, "build_output_empty")
+            self.assertGreater(_MAX_BUILD_ARTIFACT_BYTES, 1024 * 1024)
+
+            # RS-554966: symlink in recipe_paths is rejected.
+            outside = root / "outside.txt"
+            outside.write_text("secret\n", encoding="utf-8")
+            wt = root / "wt"
+            wt.mkdir()
+            sym = wt / "recipe.py"
+            sym.symlink_to(outside)
+            with self.assertRaises(CodeSenseiError):
+                _hash_declared_build_inputs(wt, ["recipe.py"], {"fallback": True})
+
+            # RS-B2931E: excerpt control-stripping + exact length & +1 truncation.
+            raw = b"abc\x00\x01\x07def"
+            self.assertEqual(_bounded_diagnostic_excerpt(raw, b""), "abc  def")
+            exact = ("x" * _MAX_DIAGNOSTIC_EXCERPT_CHARS).encode("utf-8")
+            self.assertEqual(len(_bounded_diagnostic_excerpt(exact, b"")), _MAX_DIAGNOSTIC_EXCERPT_CHARS)
+            plus_one = ("y" + ("z" * _MAX_DIAGNOSTIC_EXCERPT_CHARS)).encode("utf-8")
+            truncated = _bounded_diagnostic_excerpt(plus_one, b"")
+            self.assertEqual(len(truncated), _MAX_DIAGNOSTIC_EXCERPT_CHARS)
+            self.assertEqual(truncated, "z" * _MAX_DIAGNOSTIC_EXCERPT_CHARS)
+
+            # _normalize_build_spec rejects non-dict build.receipt.
+            with self.assertRaises(CodeSenseiError):
+                _normalize_build_spec({"mode": "required", "receipt": "not-a-dict"})
+
+            # _run_independent_checks_with_diagnostics classifies exit>=128, output_limited, and execution_error.
+            repo, base = _init_repo(root)
+            tree = _git(repo, "rev-parse", "HEAD^{tree}")
+            checks = [
+                {
+                    "check_id": "chk-sig",
+                    "command": [sys.executable, "-c", "raise SystemExit(137)"],
+                    "kind": "behavioral",
+                    "mandatory": True,
+                    "phase": "candidate",
+                    "outcome_ids": ["ac-1"],
+                },
+                {
+                    "check_id": "chk-outlim",
+                    "command": [sys.executable, "-c", "print('x' * 10)"],
+                    "kind": "behavioral",
+                    "mandatory": True,
+                    "phase": "candidate",
+                    "outcome_ids": ["ac-1"],
+                },
+                {
+                    "check_id": "chk-execerr",
+                    "command": [sys.executable, "-c", "print('ok')"],
+                    "kind": "behavioral",
+                    "mandatory": True,
+                    "phase": "candidate",
+                    "outcome_ids": ["ac-1"],
+                },
+            ]
+            from types import SimpleNamespace
+            fake_outlim = SimpleNamespace(
+                exit_code=1, timed_out=False, cancelled=False, output_limited=True, stdout=b"", stderr=b""
+            )
+            _obs, meta = _run_independent_checks_with_diagnostics(repo, [checks[0]], phase="candidate", commit=base, tree=tree)
+            self.assertEqual(meta["chk-sig"]["classification"], "nonrepairable_infra_failure")
+            self.assertEqual(meta["chk-sig"]["reason"], "signal_or_exec_exit")
+            with mock.patch("code_sensei.staged_runner.run_bounded", return_value=fake_outlim):
+                _obs, meta = _run_independent_checks_with_diagnostics(repo, [checks[1]], phase="candidate", commit=base, tree=tree)
+            self.assertEqual(meta["chk-outlim"]["classification"], "nonrepairable_infra_failure")
+            self.assertEqual(meta["chk-outlim"]["reason"], "output_limited")
+            with mock.patch("code_sensei.staged_runner.run_bounded", side_effect=OSError("boom")):
+                _obs, meta = _run_independent_checks_with_diagnostics(repo, [checks[2]], phase="candidate", commit=base, tree=tree)
+            self.assertEqual(meta["chk-execerr"]["classification"], "nonrepairable_infra_failure")
+            self.assertEqual(meta["chk-execerr"]["reason"], "execution_error")
+
+            # RS-6CC5DC: required build with output_path outside permitted_runner_outputs fails cleanly.
+            unperm_root = root / "unperm-build"
+            unperm_root.mkdir()
+            res_unperm, _su, _wtu, _bu = self._run_with_build(
+                unperm_root,
+                op_key="r2-unperm-build",
+                permitted_runner_outputs=[],
+                build={
+                    "mode": "required",
+                    "command": [sys.executable, "build_pkg.py"],
+                    "output_path": "dist/pkg.tar.gz",
+                    "evidence_mode": "actual",
+                },
+            )
+            self.assertFalse(res_unperm["verified_pass"])
+            self.assertIsNone(res_unperm["handoff"])
+            self.assertEqual(res_unperm["build_status"], "failed")
+            self.assertEqual(res_unperm["build_reason"], "build_output_not_permitted")
+
+            # RS-DC24BC: sidecar under permitted_runner_outputs is allowed without leaking into candidate worktree.
+            sidecar_root = root / "sidecar-build"
+            sidecar_root.mkdir()
+            res_sc, _ss, wt_sc, _bs = self._run_with_build(
+                sidecar_root,
+                op_key="r2-sidecar-build",
+                permitted_runner_outputs=["dist/"],
+                build={
+                    "mode": "required",
+                    "command": [
+                        sys.executable,
+                        "-c",
+                        "from pathlib import Path; Path('dist').mkdir(exist_ok=True); "
+                        "Path('dist/pkg.tar.gz').write_bytes(b'ok'); Path('dist/sidecar.txt').write_text('meta')",
+                    ],
+                    "output_path": "dist/pkg.tar.gz",
+                    "evidence_mode": "actual",
+                },
+            )
+            self.assertTrue(res_sc["verified_pass"])
+            self.assertTrue((wt_sc / "dist" / "pkg.tar.gz").is_file())
+            self.assertFalse((wt_sc / "dist" / "sidecar.txt").exists())
+
+            # RS-3D6494: implicit host platform is excluded from task_digest_payload.
+            from code_sensei.staged_runner import _normalize_task
+            t_in = _base_task(build={
+                "mode": "required",
+                "command": [sys.executable, "build_pkg.py"],
+                "output_path": "dist/pkg.tar.gz",
+            })
+            _ti, _ct, _ck, payload_a, _wo, _rb, _bs = _normalize_task(
+                t_in, repository=str(repo), run_id=str(uuid.uuid4()), base_commit=base
+            )
+            self.assertNotIn("platform", payload_a["build"])
+            t_in_exp = _base_task(build={
+                "mode": "required",
+                "command": [sys.executable, "build_pkg.py"],
+                "output_path": "dist/pkg.tar.gz",
+                "platform": "linux-x86_64",
+            })
+            _ti2, _ct2, _ck2, payload_b, _wo2, _rb2, _bs2 = _normalize_task(
+                t_in_exp, repository=str(repo), run_id=str(uuid.uuid4()), base_commit=base
+            )
+            self.assertEqual(payload_b["build"]["platform"], "linux-x86_64")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -212,6 +212,7 @@ def parser():
     p.add_argument("--task")
     p.add_argument("--max-repairs", type=int, default=1)
     p.add_argument("--worktree-output")
+    p.add_argument("--build-receipt")
     p.add_argument("--sanitization-mode", default="sanitize-and-continue", choices=("sanitize-and-continue", "reject"))
     p.add_argument("--timeout-seconds", type=int, default=300)
     p = command("candidate-receipt")
@@ -744,10 +745,13 @@ def main(argv=None):
                         timeout_seconds=args.timeout_seconds,
                         overlay=args.overlay,
                         base_run_id=args.base_run_id,
+                        build_receipt=load_json(args.build_receipt) if args.build_receipt else None,
                     )
                 elif args.action == "replay":
                     if not args.run_id:
                         raise CodeSenseiError("invalid_cli", "staged-workflow replay requires --run-id.", exit_code=2)
+                    if args.build_receipt:
+                        raise CodeSenseiError("invalid_cli", "--build-receipt is not supported for staged-workflow replay.", exit_code=2)
                     result = service.replay_staged_workflow(run_id=args.run_id)
                 else:
                     raise CodeSenseiError("invalid_cli", f"Unsupported staged-workflow action: {args.action!r}.", exit_code=2)

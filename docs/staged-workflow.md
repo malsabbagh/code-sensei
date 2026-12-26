@@ -373,16 +373,174 @@ credentials retained):
   - Unsupported named route: exit `2`, `persona_route_unknown`.
   - Unauthorized file in plan: exit `3`, `stage_scope_violation`.
 
+## Round-2 Check-Triggered Repair, Build Lineage & Exact-Wheel Qualification
+
+Starting from `f4319e7e332a2cabc41ab536eb7187065f48743c`, Round 2 closed two
+code gaps and qualified the exact final wheel built from the frozen `src/`
+tree:
+
+- **Wheel:** `code_sensei-0.1.0a1-py3-none-any.whl` — SHA-256
+  `ccc44ae2645124727c30a63e67d5443820b627575b9baf6fa33cf69c844207f4`.
+- **Normalized sdist (qualified pre-docs build):**
+  `code_sensei-0.1.0a1.tar.gz` — SHA-256
+  `91b086a7b6366ab1e1393fdca65306196c50330561cfef04b6942e0f2dde5fde` (`docs/`
+  are excluded from the `.whl`, so only `.dist-info/*` zip timestamps change
+  when rebuilding the wheel without `SOURCE_DATE_EPOCH`).
+
+### Code changes
+
+1. **Failed mandatory check triggers bounded repair (`staged_runner.py`):**
+   - Candidate checks are classified via
+     `_run_independent_checks_with_diagnostics` (preserving
+     `_run_independent_checks` unchanged) into `"passed"`,
+     `"repairable_product_failure"` (exit `1..125`, trusted observer, no
+     timeout/cancel/output-limit), or `"nonrepairable_infra_failure"` (missing
+     binary, timeout, cancel, output limit, `OSError`, `exit_code` missing,
+     `< 0`, `126`, `127`, or `>= 128`).
+   - Non-repairable mandatory failures stop immediately with
+     `repair_blocked_reason="nonrepairable_check_failure"` and `0` repair
+     iterations.
+   - Repairable mandatory failures dispatch a bounded `Coder` correction with
+     a bounded, control-stripped diagnostic excerpt (`<= 400` chars, sanitized
+     through `SanitizationSession` inside `build_coder_input`) even when
+     `SelfReviewer` reports clean, preserving `repair_trigger`
+     (`"independent_check_failure"`, `"self_review_findings"`, or
+     `"self_review_and_check_failure"`).
+   - When `SelfReviewer` is clean, `attempt >= max_repairs`, and a mandatory
+     check still fails, the runner falls through to `#138` reconciliation so
+     the rejected `IntegrityReceipt/v1` preserves the check discrepancies.
+   - Candidate builds are skipped on failed or non-repairable mandatory checks
+     (`build_status="skipped_check_hold"` when required).
+2. **Native build receipt and lineage binding (`delivery_integrity.py`,
+   `staged_runner.py`, `api.py`, `cli.py`):**
+   - Added `--build-receipt` on `staged-workflow run` and `build_receipt` on
+     `RunService.run_staged_workflow` / `run_staged_workflow` supporting
+     `mode: "not_applicable"` (with reason) or `mode: "required"` (recording
+     and verifying `sensei.code.build-receipt/1.0` in an isolated candidate
+     worktree via `run_bounded`, verifying clean `HEAD`/`tree`/tracked diff,
+     hashing non-empty non-symlink artifact bytes, and binding
+     `build_receipt_digest` and `build_lineage` into `CandidateHandoff/v1`).
+   - Extended `reconcile_delivery_integrity` with `build_required`
+     (`missing_required_build_receipt` hold) and
+     `expected_build_output_sha256` (`stale_or_swapped_receipt` reject on
+     mismatch), and surfaced `build_status` for externally supplied receipts
+     (`"verified"` vs `"mismatched"`). `staged-workflow replay` intentionally
+     reads stored state without accepting `--build-receipt`.
+   - Hardening added after PR `#158` review: required `build.command` executes
+     inside an isolated disposable clone (rejecting `.git` admin changes and
+     unexpected untracked files outside `output_path`), artifact hashing
+     streams regular non-symlink files up to `_MAX_BUILD_ARTIFACT_BYTES`
+     (64 MiB), `verify_build_receipt` always receives the measured artifact
+     digest (`expected_output_sha256` is enforced separately),
+     `artifact_match=False` / lineage mismatch cannot yield `verified_pass` or
+     handoff, `_hash_declared_build_inputs` explicitly rejects symlinks, and
+     hold-path `build_reason` falls back safely.
+
+### Exact-final-wheel qualification results
+
+- **Unit/integration suite (local):** 76/76 passed (`0` skipped) prior to
+  final `platform.system()` and supplied `build_status` edits; 54/54 passed
+  across `test_round2_repair_and_build`, `test_persona_workflow`,
+  `test_staged_runner`, and `test_delivery_integrity` after those edits.
+  `tools/check_dist.py --dist-dir dist` returned `"ok": true`.
+- **Linux Docker (`--network none`, `site-packages` only,
+  `PR_SET_CHILD_SUBREAPER` = `0 1`):** 85 passed, 1 skipped
+  (`test_non_linux_helper_never_releases_target`), 0 failed across
+  `test_linux_lifetime` (including 6 closed-gate driver callback repetitions),
+  `test_round2_repair_and_build`, `test_persona_workflow`,
+  `test_staged_runner`, `test_delivery_integrity`, and `test_build_receipt`.
+  `test_autofix_preservation` passed 3/3 once `/usr/bin/python3` was present.
+- **macOS live Run 1 (default `code.implementation/1` + P0-1 check-triggered
+  repair + P0-2 real archive build):**
+  - `verified_pass: true`, `attempts: 2`, `repairs_performed: 1`,
+    `repair_trigger: "independent_check_failure"`, `new_model_calls: 5`.
+  - Routes: `ImplementationPlanner` requested/observed
+    `claude-code/claude-sonnet-5` (`total_cost_usd="0.0494405"`); attempt-0
+    `Coder` and blind `SelfReviewer` were seeded fixtures; repair `Coder`
+    requested `codex/gpt-5.6-luna` (observed `"unknown"`,
+    `total_cost_usd="unknown"`, `input=24816`, `output=401`, `reasoning=289`);
+    pass-2 `SelfReviewer` requested/observed
+    `claude-code/claude-haiku-4-5-20251001` (`total_cost_usd="0.017149"`).
+  - Build: `build_status: "verified"`, `build_receipt_id: "br-fed8035cbac738e6"`,
+    `build_receipt_digest: "9f51a087f8e809c5a0d8f4798f29ab5b6d57c2628e7969e055fe8c3b8a602d9f"`,
+    `build_output_sha256: "9a00054ea8fb8e2c72261648778eba74c593d99987a546feb1e2384cf854d5f6"`
+    (`archive_bytes_sha256_match: true`,
+    `handoff_build_lineage_matched: true`).
+  - Subject: base `9530b487045ce11dab72f470c9e467c7744bff14`, candidate
+    `3606c2f00ce47d41145b055b9fdae5ffbbb36622`, tree
+    `778d8cee4b0617006af2046fe548b9ae5a216c53`, diff
+    `3364e93c13088e41f9be4da6b05b3cf7a72f5672a2d78047700c37b20e9bf005`,
+    handoff digest
+    `67d60fe7a9c0fff971fba1e0bb07a1a45c1bbee16d023d76c048850429f6ca76`.
+- **macOS live Run 2 (4-persona overlay via installed CLI + P0-2 build):**
+  - `verified_pass: true`, `new_model_calls: 4`,
+    `stage_order: ["ImplementationPlanner", "api-compatibility", "Coder", "SelfReviewer"]`,
+    `overlay_sha256: "f53b9c4cdb5968ccbf62611aaa38e757add1ab3e06ac601102e4897d9b490431"`,
+    `effective_workflow_digest: "3e194312dfc50432244c8abe0b1f772dbf80335f994fc0489e5bbc8dd1bc9858"`.
+  - Routes: `ImplementationPlanner` `claude-code/claude-sonnet-5`
+    (`total_cost_usd="0.03689565"`); `api-compatibility`
+    `claude-code/claude-haiku-4-5-20251001` (`total_cost_usd="0.021447"`);
+    `Coder` `codex/gpt-5.6-luna` (observed/cost `"unknown"`, `input=25130`,
+    `output=243`, `reasoning=137`); `SelfReviewer`
+    `claude-code/claude-sonnet-5` (`total_cost_usd="0.04385625"`).
+  - Build: `build_receipt_id: "br-bea5dafca6e3440c"`,
+    `build_receipt_digest: "9a99269bc66a87a4994a2f80f79e74badc34bedb3e4dfaf3ad38900b387e400e"`,
+    `build_output_sha256: "27e6e7b1d45a94f4c03b9a09c52d1631387d701ef7518cc5f27587e3d19e7264"`
+    (`archive_bytes_sha256_match: true`,
+    `handoff_build_lineage_matched: true`).
+  - Candidate `7a60c459535a198453dfbddcc702ec5994c2ea9f`, handoff digest
+    `57773d6ebf4bed6204bff03d32ce57e3d628f426a24e24439ec1bee9da56836f`.
+- **macOS live Run 3 (mutated advisory prompt `--base-run-id` selective
+  reuse):**
+  - `verified_pass: true`, `reused_stages: ["ImplementationPlanner"]`
+    (`calls: 0`), `executed_stages: ["api-compatibility", "Coder", "SelfReviewer"]`
+    (`new_model_calls: 3`),
+    `effective_workflow_digest: "cbf1a7b657b02c8f7e72f835ab03ec126b8a4f77a6ff63adf201c1a26da25068"`.
+  - Costs: `api-compatibility` `total_cost_usd="0.024792750000000002"`; `Coder`
+    observed/cost `"unknown"` (`input=25239`, `output=302`, `reasoning=196`);
+    `SelfReviewer` `total_cost_usd="0.035909500000000004"`.
+  - Build: `build_receipt_id: "br-fa588009a1c954c8"`,
+    `build_receipt_digest: "ea47589a4cbd3b8908b52e450f7a100fbd77158ecebf765e8d7a92d47c88e9bd"`,
+    `build_output_sha256: "57e021491842dbe3768f0ed8a22b888a421bca8c8ceba38c40f3c98270273365"`.
+  - Candidate `843d1c0959346a469646d7940b6d4efa40fab48d`, handoff digest
+    `896b1b18ab0ab0cd383f8c536e0ebd625eef5d481165f948dc5b05b4553e2cc3`.
+- **macOS live Runs 4a/4b (real vendor CLI held-base to follow-up reuse, zero
+  mocks):**
+  - Run 4a: exit `3`, `status: "held"`, `reason: "repair_exhausted"`,
+    `verified_pass: false`, `handoff: null`, `new_model_calls: 3`,
+    `attempts: 1`.
+  - Run 4b (`--base-run-id` pointing to Run 4a): exit `0`,
+    `status: "verified_pass"`, `reused_stages: ["ImplementationPlanner"]`,
+    `executed_stages: ["Coder", "SelfReviewer"]`, `new_model_calls: 2`,
+    handoff digest
+    `11efc3dee335069aa049a919ccbf9521231e13aa5c842cdae21821d07d45b35f`.
+  - Subject: base `bdfbbb552c03a467c12d70cbb9d784550d4c279d`, candidate
+    `dc0360971bc2bfc9ffe1dca06957ecf85fb84072`, tree
+    `2c14b901da6b33a3d11eb5530e39edef69012250`, diff
+    `3364e93c13088e41f9be4da6b05b3cf7a72f5672a2d78047700c37b20e9bf005`.
+- **macOS Run 5 (unchanged `replay` on Run 2):** `replayed: true`,
+  `new_model_calls: 0`, `handoff_digest_match: true`,
+  `build_receipt_digest_match: true`.
+
 ## Remaining Story Coverage Under Epic #13
 
 This implementation delivers the versioned staged workflow contracts, strict
 allowlisted envelope projections, per-stage routing resolution without hidden
 fallback, task-scoped `SanitizationSession` integration with in-memory
-rehydration, bounded-process live stage runner with bounded repair, `#138`
-reconciliation, frozen `CandidateHandoff/v1` replay, declarative persona overlays
-with advisory specialists and selective stage reuse (Epic #146: #147–#150), and
-durable keyed stage receipts. It does **not** complete:
+rehydration, bounded-process live stage runner with check-triggered and
+self-review bounded repair, `#138` reconciliation with native
+`sensei.code.build-receipt/1.0` lineage binding, frozen `CandidateHandoff/v1`
+replay, declarative persona overlays with advisory specialists and selective
+stage reuse (Epic #146: #147–#150), and durable keyed stage receipts. It does
+**not** complete:
 
-- Cross-platform (Linux/Windows) live multi-stage vendor qualification.
+- Strict paired Linux live-vendor-CLI `handoff-run` qualification with M9
+  `actual_provider` operator-trust receipts (`#12`/`#13`; upstream
+  `codex-cli 0.163.0` reports `reported_model: null` and macOS credentials are
+  not extracted into Docker).
+- Live hosted Autofix canary qualification and authorized expected-head
+  publication (`#122`–`#124` / ReviewSensei `#824`; canary PR `#7` remains
+  unchanged at `3726952e50a32cb159e3c38258a3ceb392a9e364` with zero GitHub
+  Environments and only `OLLAMA_API_KEY` configured).
 - Independent `ReviewSensei` and `QASensei` acceptance gates, which remain
   mandatory after `SelfReviewer`.

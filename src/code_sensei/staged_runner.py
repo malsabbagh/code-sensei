@@ -23,8 +23,10 @@ import copy
 import hashlib
 import json
 import os
+import platform
 import re
 import shutil
+import stat
 import tempfile
 import uuid
 from decimal import Decimal, InvalidOperation
@@ -33,6 +35,7 @@ from typing import Any, Callable, Mapping
 
 from jsonschema import Draft202012Validator
 
+from .build_receipt import record_build_receipt, validate_build_receipt, verify_build_receipt
 from .delivery_integrity import (
     ADMITTED_METHODS,
     CONTRACT_SCHEMA,
@@ -92,6 +95,32 @@ _ALLOWED_USAGE_COST_KEYS = frozenset({
 })
 _MAX_PROVIDER_OUTPUT_BYTES = 8 * 1024 * 1024
 _MAX_CHECK_OUTPUT_BYTES = 4 * 1024 * 1024
+_MAX_DIAGNOSTIC_EXCERPT_CHARS = 400
+_MAX_BUILD_RECIPE_BYTES = 1024 * 1024
+_MAX_BUILD_ARTIFACT_BYTES = 64 * 1024 * 1024
+_BUILD_SCOPES = frozenset({"story", "integrated_feature", "release"})
+_BUILD_STAGES = frozenset({"baseline", "pre_merge", "landed"})
+_BUILD_EVIDENCE_MODES = frozenset({"actual", "fixture"})
+_BUILD_REQUIRED_OPTIONAL_KEYS = frozenset({
+    "mode",
+    "command",
+    "output_path",
+    "output_kind",
+    "scope",
+    "stage",
+    "builder_id",
+    "builder_profile",
+    "platform",
+    "digest_algorithm",
+    "digest_scope",
+    "evidence_mode",
+    "recipe_paths",
+    "materials_paths",
+    "attestation",
+    "expected_output_sha256",
+    "receipt",
+    "timeout_seconds",
+})
 _HEX40 = re.compile(r"^[0-9a-f]{40}$")
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
 _PLACEHOLDER_TOKEN_RE = re.compile(r"<<CS_[A-Z0-9_]+_[1-9]\d*>>")
@@ -135,6 +164,7 @@ _TASK_RUNNER_KEYS = frozenset({
     "admitted_methods",
     "delivery_contract",
     "run_base_checks",
+    "build",
 })
 
 _PREPARED_TASK_KEYS = frozenset({
@@ -738,14 +768,25 @@ def _normalize_task(
         }
 
     run_base_checks = bool(task.get("run_base_checks", "tdd" in admitted_methods))
+    build_spec = _normalize_build_spec(task.get("build"))
+    raw_build = task.get("build")
+    explicit_platform = type(raw_build) is dict and raw_build.get("platform") is not None
+    build_digest_spec = {
+        k: v
+        for k, v in build_spec.items()
+        if k != "receipt" and (k != "platform" or explicit_platform)
+    }
+    if "receipt" in build_spec and build_spec["receipt"] is not None:
+        build_digest_spec["receipt_digest"] = digest(build_spec["receipt"], exclude_digest=False)
     task_digest_payload = {
         "task_input": task_input,
         "checks": checks,
         "contract": contract,
         "writable_outputs": writable_outputs,
         "run_base_checks": run_base_checks,
+        "build": build_digest_spec,
     }
-    return task_input, contract, checks, task_digest_payload, writable_outputs, run_base_checks
+    return task_input, contract, checks, task_digest_payload, writable_outputs, run_base_checks, build_spec
 
 
 def _reobserve_git_repo(repository: str | Path, base_commit: str) -> tuple[Path, str, str]:
@@ -1286,7 +1327,379 @@ def _commit_candidate(worktree: Path, changed_paths: list[str], *, attempt: int)
     return candidate_commit, candidate_tree
 
 
-def _run_independent_checks(
+def _normalize_build_spec(raw_build: Any) -> dict[str, Any]:
+    """Validate optional task.build policy into a closed descriptor."""
+    if raw_build is None:
+        return {"mode": "not_applicable", "reason": "standalone_non_build_task"}
+    if type(raw_build) is not dict:
+        _refuse("stage_projection_invalid", "task.build must be a JSON object.", exit_code=2)
+    mode = raw_build.get("mode")
+    if mode == "not_applicable":
+        extra = set(raw_build) - {"mode", "reason"}
+        reason = raw_build.get("reason")
+        if extra or type(reason) is not str or not reason.strip():
+            _refuse(
+                "stage_projection_invalid",
+                f"task.build (not_applicable) requires non-empty reason and no extra keys (unexpected={sorted(extra)}).",
+                exit_code=2,
+            )
+        return {"mode": "not_applicable", "reason": reason.strip()}
+    if mode != "required":
+        _refuse("stage_projection_invalid", f"Unsupported task.build.mode {mode!r}.", exit_code=2)
+    extra = set(raw_build) - _BUILD_REQUIRED_OPTIONAL_KEYS
+    if extra:
+        _refuse("stage_projection_invalid", f"Unexpected task.build key(s): {sorted(extra)}.", exit_code=2)
+
+    spec: dict[str, Any] = {"mode": "required"}
+    cmd = raw_build.get("command")
+    output_path = raw_build.get("output_path")
+    if cmd is not None:
+        if type(cmd) is not list or not cmd or any(type(part) is not str or not part for part in cmd):
+            _refuse("stage_projection_invalid", "task.build.command must be a non-empty list of strings.", exit_code=2)
+        if output_path is None:
+            _refuse("stage_projection_invalid", "task.build.output_path is required when task.build.command is set.", exit_code=2)
+        spec["command"] = list(cmd)
+    if output_path is not None:
+        spec["output_path"] = _validate_rel_path(output_path, "task.build.output_path", reject_root=True)
+
+    scope = raw_build.get("scope", "story")
+    stage = raw_build.get("stage", "pre_merge")
+    ev_mode = raw_build.get("evidence_mode", "actual")
+    if scope not in _BUILD_SCOPES:
+        _refuse("stage_projection_invalid", f"Unsupported task.build.scope {scope!r}.", exit_code=2)
+    if stage not in _BUILD_STAGES:
+        _refuse("stage_projection_invalid", f"Unsupported task.build.stage {stage!r}.", exit_code=2)
+    if ev_mode not in _BUILD_EVIDENCE_MODES:
+        _refuse("stage_projection_invalid", f"Unsupported task.build.evidence_mode {ev_mode!r}.", exit_code=2)
+    spec["scope"] = scope
+    spec["stage"] = stage
+    spec["evidence_mode"] = ev_mode
+
+    for field, default in (
+        ("output_kind", "archive"),
+        ("builder_id", "code-sensei-local-builder"),
+        ("builder_profile", "staged-candidate-build/1"),
+        ("platform", f"{platform.system().lower()}-{platform.machine()}"),
+        ("digest_algorithm", "sha256"),
+        ("digest_scope", "artifact_bytes"),
+    ):
+        val = raw_build.get(field, default)
+        if type(val) is not str or not val.strip():
+            _refuse("stage_projection_invalid", f"task.build.{field} must be a non-empty string.", exit_code=2)
+        spec[field] = val.strip()
+
+    for list_field in ("recipe_paths", "materials_paths"):
+        raw_list = raw_build.get(list_field, [])
+        if type(raw_list) is not list:
+            _refuse("stage_projection_invalid", f"task.build.{list_field} must be a list of relative paths.", exit_code=2)
+        spec[list_field] = sorted({_validate_rel_path(p, f"task.build.{list_field}", reject_root=True) for p in raw_list})
+
+    if raw_build.get("expected_output_sha256") is not None:
+        exp_sha = raw_build["expected_output_sha256"]
+        if type(exp_sha) is not str or not _HEX64.fullmatch(exp_sha):
+            _refuse("stage_projection_invalid", "task.build.expected_output_sha256 must be a 64-hex SHA-256.", exit_code=2)
+        spec["expected_output_sha256"] = exp_sha
+
+    if raw_build.get("attestation") is not None:
+        if type(raw_build["attestation"]) is not dict:
+            _refuse("stage_projection_invalid", "task.build.attestation must be a JSON object.", exit_code=2)
+        spec["attestation"] = copy.deepcopy(raw_build["attestation"])
+
+    if raw_build.get("receipt") is not None:
+        if type(raw_build["receipt"]) is not dict:
+            _refuse("stage_projection_invalid", "task.build.receipt must be a JSON object.", exit_code=2)
+        spec["receipt"] = copy.deepcopy(raw_build["receipt"])
+
+    t_sec = raw_build.get("timeout_seconds", _DEFAULT_CHECK_TIMEOUT_SECONDS)
+    if type(t_sec) is not int or isinstance(t_sec, bool) or not 1 <= t_sec <= 3600:
+        _refuse("stage_projection_invalid", "task.build.timeout_seconds must be an integer in 1..3600.", exit_code=2)
+    spec["timeout_seconds"] = t_sec
+    return spec
+
+
+def _bounded_diagnostic_excerpt(stderr_bytes: bytes, stdout_bytes: bytes) -> str:
+    """Extract a bounded, control-stripped excerpt from stderr (preferred) or stdout."""
+    raw = stderr_bytes if stderr_bytes.strip() else stdout_bytes
+    if not raw:
+        return ""
+    text = raw.decode("utf-8", errors="replace").replace("\x00", "")
+    cleaned = "".join(ch if (ch >= " " or ch in "\n\t") else " " for ch in text).strip()
+    if len(cleaned) > _MAX_DIAGNOSTIC_EXCERPT_CHARS:
+        return cleaned[-_MAX_DIAGNOSTIC_EXCERPT_CHARS:]
+    return cleaned
+
+
+def _hash_declared_build_inputs(worktree: Path, rel_paths: list[str], fallback: dict[str, Any]) -> str:
+    if not rel_paths:
+        return _sha256_bytes(canonical_bytes(fallback))
+    h = hashlib.sha256()
+    total = 0
+    for rel in sorted(rel_paths):
+        p = _check_worktree_path_safe(worktree, rel)
+        if p.is_symlink() or not p.is_file():
+            _refuse("build_input_missing", f"Declared build input path {rel!r} is missing or not a regular file.", exit_code=3)
+        data = p.read_bytes()
+        total += len(data)
+        if total > _MAX_BUILD_RECIPE_BYTES:
+            _refuse("build_input_limit", "Declared build inputs exceed bounded size limit.", exit_code=3)
+        h.update(rel.encode("utf-8"))
+        h.update(b"\x00")
+        h.update(str(len(data)).encode("ascii"))
+        h.update(b"\x00")
+        h.update(data)
+    return h.hexdigest()
+
+
+def _snapshot_build_git_admin(build_dir: Path) -> dict[str, str] | None:
+    """Return SHA-256 digests of .git admin files inside an isolated build clone."""
+    git_dir = build_dir / ".git"
+    if git_dir.is_symlink() or not git_dir.is_dir():
+        return None
+    snap: dict[str, str] = {}
+    for name in ("HEAD", "config"):
+        entry = git_dir / name
+        if entry.is_symlink() or not entry.is_file():
+            return None
+        snap[name] = _sha256_bytes(entry.read_bytes())
+    return snap
+
+
+def _stream_hash_regular_file(path: Path, *, max_bytes: int) -> tuple[str | None, str | None]:
+    """Stream-hash a regular non-symlink file with a hard byte limit.
+
+    Returns ``(sha256_hex, error_code)``.
+    """
+    try:
+        st = path.lstat()
+    except OSError:
+        return None, "build_output_missing"
+    if not stat.S_ISREG(st.st_mode):
+        return None, "build_output_missing"
+    if st.st_size == 0:
+        return None, "build_output_empty"
+    if st.st_size > max_bytes:
+        return None, "build_output_too_large"
+    h = hashlib.sha256()
+    total = 0
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(path), flags)
+    except OSError:
+        return None, "build_output_missing"
+    try:
+        with os.fdopen(fd, "rb") as handle:
+            while True:
+                chunk = handle.read(65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    return None, "build_output_too_large"
+                h.update(chunk)
+    except OSError:
+        return None, "build_output_missing"
+    if total == 0:
+        return None, "build_output_empty"
+    return h.hexdigest(), None
+
+
+def _execute_and_record_candidate_build(
+    store: Any,
+    *,
+    worktree: Path,
+    base_commit: str,
+    candidate_commit: str,
+    candidate_tree: str,
+    diff_sha256: str,
+    plan_digest: str,
+    task_revision: str,
+    operation_key: str,
+    build_spec: dict[str, Any],
+    external_receipt: dict[str, Any] | None,
+    permitted_runner_outputs: list[str] | None = None,
+) -> tuple[dict[str, Any] | None, str, str, str | None]:
+    """Resolve, execute, verify, and record native build receipt for exact candidate.
+
+    Returns ``(build_receipt_or_none, build_status, build_reason, expected_output_sha256)``.
+    Executes build commands in an isolated disposable clone so candidate worktree
+    files and ``.git`` metadata cannot be mutated, and never fabricates a receipt
+    from prose or a tree hash.
+    """
+    supplied = external_receipt if external_receipt is not None else build_spec.get("receipt")
+    expected_sha = build_spec.get("expected_output_sha256")
+    if supplied is not None:
+        # Validate schema shape strictly; lineage mismatches (stale commit/tree/diff/output)
+        # are passed into reconcile_delivery_integrity so they emit a durable rejected receipt.
+        validated = validate_build_receipt(supplied)
+        return validated, "supplied", "external_build_receipt_supplied", expected_sha
+
+    if build_spec["mode"] == "not_applicable":
+        return None, "not_applicable", build_spec["reason"], None
+
+    if "command" not in build_spec:
+        return None, "missing", "missing_required_build_receipt", expected_sha
+
+    cmd = list(build_spec["command"])
+    env = minimal_environment(runtime_parent=True)
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env["LC_ALL"] = "C"
+    resolved_bin = cmd[0] if os.path.isabs(cmd[0]) else shutil.which(cmd[0], path=env.get("PATH"))
+    if not resolved_bin:
+        return None, "failed", "build_executable_not_found", expected_sha
+
+    output_rel = build_spec["output_path"]
+    if not (permitted_runner_outputs and _path_in_scope(output_rel, permitted_runner_outputs)):
+        return None, "failed", "build_output_not_permitted", expected_sha
+    try:
+        _check_worktree_path_safe(worktree, output_rel)
+    except CodeSenseiError as exc:
+        return None, "failed", f"build_output_unsafe:{exc.code}", expected_sha
+
+    # Hash declared recipe/material inputs from the untouched candidate worktree.
+    try:
+        recipe_sha = _hash_declared_build_inputs(
+            worktree,
+            build_spec["recipe_paths"],
+            {"command": cmd, "output_path": output_rel},
+        )
+        materials_sha = _hash_declared_build_inputs(
+            worktree,
+            build_spec["materials_paths"],
+            {"candidate_tree": candidate_tree, "diff_sha256": diff_sha256},
+        )
+    except CodeSenseiError as exc:
+        return None, "failed", f"build_input_error:{exc.code}", expected_sha
+
+    # Isolate build execution in a fresh disposable clone so build scripts cannot
+    # mutate the candidate worktree or its .git directory.
+    with tempfile.TemporaryDirectory(prefix="cs-build-") as build_tmp:
+        build_dir = Path(build_tmp) / "repo"
+        try:
+            git(worktree, "clone", "--no-hardlinks", str(worktree), str(build_dir), failure_code="git_source_mismatch")
+            git(build_dir, "checkout", "--detach", candidate_commit, failure_code="git_source_mismatch")
+        except (CodeSenseiError, OSError, ProcessBoundaryError) as exc:
+            err_tag = exc.code if isinstance(exc, (CodeSenseiError, ProcessBoundaryError)) else type(exc).__name__
+            return None, "failed", f"build_isolation_error:{err_tag}", expected_sha
+
+        pre_git_snap = _snapshot_build_git_admin(build_dir)
+        if pre_git_snap is None:
+            return None, "failed", "build_mutated_candidate_source", expected_sha
+
+        try:
+            proc = run_bounded(
+                [resolved_bin, *cmd[1:]],
+                cwd=build_dir,
+                env=env,
+                timeout_seconds=build_spec["timeout_seconds"],
+                max_output_bytes=_MAX_CHECK_OUTPUT_BYTES,
+            )
+        except (OSError, ProcessBoundaryError) as exc:
+            err_tag = exc.code if isinstance(exc, ProcessBoundaryError) else type(exc).__name__
+            return None, "failed", f"build_execution_error:{err_tag}", expected_sha
+
+        if proc.timed_out or proc.cancelled or proc.output_limited or proc.exit_code != 0:
+            return None, "failed", f"build_command_failed:exit={proc.exit_code}", expected_sha
+
+        # Verify .git admin metadata, HEAD, tree, tracked diff, and untracked files.
+        post_git_snap = _snapshot_build_git_admin(build_dir)
+        if post_git_snap != pre_git_snap:
+            return None, "failed", "build_mutated_candidate_source", expected_sha
+        post_head = git(build_dir, "-c", "core.fsmonitor=false", "rev-parse", "HEAD", failure_code="git_source_mismatch")
+        post_tree = git(build_dir, "-c", "core.fsmonitor=false", "rev-parse", "HEAD^{tree}", failure_code="git_source_mismatch")
+        dirty_tracked = git(build_dir, "-c", "core.fsmonitor=false", "diff", "--name-only", failure_code="git_source_mismatch")
+        if post_head != candidate_commit or post_tree != candidate_tree or dirty_tracked:
+            return None, "failed", "build_mutated_candidate_source", expected_sha
+        porcelain_raw = git(
+            build_dir,
+            "-c",
+            "core.fsmonitor=false",
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            binary=True,
+            failure_code="git_source_mismatch",
+        )
+        assert isinstance(porcelain_raw, bytes)
+        for entry in porcelain_raw.split(b"\0"):
+            if not entry:
+                continue
+            status_code = entry[:2].decode("ascii", errors="replace")
+            rel_entry = entry[3:].decode("utf-8", errors="replace")
+            allowed_untracked = rel_entry == output_rel or (
+                permitted_runner_outputs and _path_in_scope(rel_entry, permitted_runner_outputs)
+            )
+            if status_code != "??" or not allowed_untracked:
+                return None, "failed", "build_mutated_candidate_source", expected_sha
+
+        try:
+            artifact_path = _check_worktree_path_safe(build_dir, output_rel)
+        except CodeSenseiError as exc:
+            return None, "failed", f"build_output_unsafe:{exc.code}", expected_sha
+        output_sha256, hash_err = _stream_hash_regular_file(artifact_path, max_bytes=_MAX_BUILD_ARTIFACT_BYTES)
+        if hash_err is not None or output_sha256 is None:
+            return None, "failed", hash_err or "build_output_missing", expected_sha
+
+        # Copy only the verified artifact back into the candidate worktree when allowed by scope.
+        if permitted_runner_outputs and _path_in_scope(output_rel, permitted_runner_outputs):
+            try:
+                dest_path = _check_worktree_path_safe(worktree, output_rel)
+                dest_path.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(artifact_path, dest_path)
+            except (CodeSenseiError, OSError) as exc:
+                err_tag = exc.code if isinstance(exc, CodeSenseiError) else type(exc).__name__
+                return None, "failed", f"build_output_copy_error:{err_tag}", expected_sha
+
+    request: dict[str, Any] = {
+        "operation_id": f"{operation_key}:build",
+        "plan_sha256": plan_digest,
+        "revision": task_revision,
+        "scope": build_spec["scope"],
+        "stage": build_spec["stage"],
+        "repository": str(worktree),
+        "base_commit": base_commit,
+        "commit": candidate_commit,
+        "recipe_sha256": recipe_sha,
+        "materials_sha256": materials_sha,
+        "builder_id": build_spec["builder_id"],
+        "builder_profile": build_spec["builder_profile"],
+        "platform": build_spec["platform"],
+        "output_kind": build_spec["output_kind"],
+        "digest_algorithm": build_spec["digest_algorithm"],
+        "digest_scope": build_spec["digest_scope"],
+        "output_sha256": output_sha256,
+        "evidence_mode": build_spec["evidence_mode"],
+    }
+    if "attestation" in build_spec:
+        request["attestation"] = build_spec["attestation"]
+
+    recorded = record_build_receipt(store, request)
+    receipt = recorded["receipt"]
+    verification = verify_build_receipt(
+        receipt,
+        {
+            "observed_artifact_sha256": output_sha256,
+            "output_kind": build_spec["output_kind"],
+            "digest_algorithm": build_spec["digest_algorithm"],
+            "digest_scope": build_spec["digest_scope"],
+        },
+        expected={
+            "base_commit": base_commit,
+            "commit": candidate_commit,
+            "tree": candidate_tree,
+            "diff_sha256": diff_sha256,
+            "output_sha256": output_sha256,
+        },
+        attestation=build_spec.get("attestation"),
+    )
+    if expected_sha is not None and expected_sha != output_sha256:
+        return receipt, "mismatch", "build_output_sha256_mismatch", expected_sha
+    if verification["lineage_status"] == "mismatch" or verification["artifact_match"] is False:
+        return receipt, "mismatch", "build_receipt_verification_mismatch", expected_sha if expected_sha is not None else output_sha256
+    return receipt, "verified", "native_build_receipt_verified", output_sha256
+
+
+def _run_independent_checks_with_diagnostics(
     worktree: Path,
     checks: list[dict[str, Any]],
     *,
@@ -1294,12 +1707,13 @@ def _run_independent_checks(
     commit: str,
     tree: str,
     timeout_seconds: int = _DEFAULT_CHECK_TIMEOUT_SECONDS,
-) -> list[dict[str, Any]]:
+) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
     env = minimal_environment(runtime_parent=True)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     env["LC_ALL"] = "C"
     bounded_timeout = min(max(1, timeout_seconds), 3600)
     observations: list[dict[str, Any]] = []
+    check_meta: dict[str, dict[str, Any]] = {}
     for chk in checks:
         if chk["phase"] != "candidate" and phase == "candidate":
             continue
@@ -1322,6 +1736,12 @@ def _run_independent_checks(
                 "evidence_digest": None,
                 "detail": "check_executable_not_found",
             })
+            check_meta[chk["check_id"]] = {
+                "mandatory": bool(chk["mandatory"]),
+                "classification": "nonrepairable_infra_failure",
+                "reason": "executable_not_found",
+                "excerpt": "",
+            }
             continue
         argv = [resolved_bin, *cmd[1:]]
         try:
@@ -1373,6 +1793,48 @@ def _run_independent_checks(
                 "detail": detail,
             }
             observations.append(obs)
+            if passed:
+                check_meta[chk["check_id"]] = {
+                    "mandatory": bool(chk["mandatory"]),
+                    "classification": "passed",
+                    "reason": "passed",
+                    "excerpt": "",
+                }
+            elif proc.timed_out:
+                check_meta[chk["check_id"]] = {
+                    "mandatory": bool(chk["mandatory"]),
+                    "classification": "nonrepairable_infra_failure",
+                    "reason": "timed_out",
+                    "excerpt": "",
+                }
+            elif proc.cancelled:
+                check_meta[chk["check_id"]] = {
+                    "mandatory": bool(chk["mandatory"]),
+                    "classification": "nonrepairable_infra_failure",
+                    "reason": "cancelled",
+                    "excerpt": "",
+                }
+            elif proc.output_limited:
+                check_meta[chk["check_id"]] = {
+                    "mandatory": bool(chk["mandatory"]),
+                    "classification": "nonrepairable_infra_failure",
+                    "reason": "output_limited",
+                    "excerpt": "",
+                }
+            elif type(exit_code) is int and 1 <= exit_code <= 125:
+                check_meta[chk["check_id"]] = {
+                    "mandatory": bool(chk["mandatory"]),
+                    "classification": "repairable_product_failure",
+                    "reason": "exit_nonzero",
+                    "excerpt": _bounded_diagnostic_excerpt(proc.stderr, proc.stdout),
+                }
+            else:
+                check_meta[chk["check_id"]] = {
+                    "mandatory": bool(chk["mandatory"]),
+                    "classification": "nonrepairable_infra_failure",
+                    "reason": "signal_or_exec_exit",
+                    "excerpt": "",
+                }
         except (OSError, ProcessBoundaryError) as exc:
             err_tag = exc.code if isinstance(exc, ProcessBoundaryError) else type(exc).__name__
             observations.append({
@@ -1389,6 +1851,32 @@ def _run_independent_checks(
                 "evidence_digest": None,
                 "detail": f"check_execution_error={err_tag}",
             })
+            check_meta[chk["check_id"]] = {
+                "mandatory": bool(chk["mandatory"]),
+                "classification": "nonrepairable_infra_failure",
+                "reason": "execution_error",
+                "excerpt": "",
+            }
+    return observations, check_meta
+
+
+def _run_independent_checks(
+    worktree: Path,
+    checks: list[dict[str, Any]],
+    *,
+    phase: str,
+    commit: str,
+    tree: str,
+    timeout_seconds: int = _DEFAULT_CHECK_TIMEOUT_SECONDS,
+) -> list[dict[str, Any]]:
+    observations, _ = _run_independent_checks_with_diagnostics(
+        worktree,
+        checks,
+        phase=phase,
+        commit=commit,
+        tree=tree,
+        timeout_seconds=timeout_seconds,
+    )
     return observations
 
 
@@ -1837,6 +2325,7 @@ def run_staged_workflow(
     overlay: dict[str, Any] | str | Path | None = None,
     overlay_dir: str | Path | None = None,
     base_run_id: str | None = None,
+    build_receipt: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Execute the full live staged workflow with optional overlay, stage reuse, bounded repair, and #138 reconciliation."""
     run_id = _uuid_str(run_id, "run_id")
@@ -1871,13 +2360,18 @@ def run_staged_workflow(
     }
 
     repo_str = str(repository)
-    task_input, contract, checks, task_digest_payload, writable_outputs, run_base_checks = _normalize_task(
+    task_input, contract, checks, task_digest_payload, writable_outputs, run_base_checks, build_spec = _normalize_task(
         task,
         repository=repo_str,
         run_id=run_id,
         base_commit=base_commit,
     )
     repo_label = task_input["repository"]
+    if build_receipt is not None:
+        task_digest_payload = {
+            **task_digest_payload,
+            "external_build_receipt_digest": digest(build_receipt, exclude_digest=False),
+        }
     task_digest = digest(task_digest_payload, exclude_digest=False)
 
     # Idempotent replay check BEFORE any Git subprocess, worktree, or model call.
@@ -2247,6 +2741,8 @@ def run_staged_workflow(
     attempts_run = 0
     repairs_performed = 0
     repair_needed = False
+    last_repair_trigger: str | None = None
+    repair_blocked_reason: str | None = None
     total_rehydrated = 0
     completed_normally = False
 
@@ -2367,7 +2863,7 @@ def run_staged_workflow(
             actual_diff_text = diff_bytes.decode("utf-8", errors="replace")
 
             # Run independent developer checks inside the candidate worktree.
-            candidate_checks = _run_independent_checks(
+            candidate_checks, candidate_check_meta = _run_independent_checks_with_diagnostics(
                 candidate_wt,
                 checks,
                 phase="candidate",
@@ -2600,21 +3096,66 @@ def run_staged_workflow(
                 "prompt_version": reviewer_runtime["prompt_version"],
             }
 
-            repair_needed = (not self_review_artifact["clean"]) or any(
+            sr_repair_needed = (not self_review_artifact["clean"]) or any(
                 item["blocking"] for item in self_review_artifact["findings"]
             )
-            if not repair_needed:
+            nonrepairable_mandatory = [
+                c
+                for c in candidate_checks
+                if candidate_check_meta[c["check_id"]]["mandatory"]
+                and candidate_check_meta[c["check_id"]]["classification"] == "nonrepairable_infra_failure"
+            ]
+            repairable_mandatory_failures = [
+                c
+                for c in candidate_checks
+                if candidate_check_meta[c["check_id"]]["mandatory"]
+                and candidate_check_meta[c["check_id"]]["classification"] == "repairable_product_failure"
+            ]
+
+            if nonrepairable_mandatory:
+                # Non-repairable infrastructure/tool/timeout/signal failures must
+                # hold/incomplete immediately rather than trigger automatic edits.
+                repair_needed = False
+                repair_blocked_reason = "nonrepairable_check_failure"
+                break
+
+            if sr_repair_needed or repairable_mandatory_failures:
+                repair_blocked_reason = None
+                if sr_repair_needed and repairable_mandatory_failures:
+                    last_repair_trigger = "self_review_and_check_failure"
+                elif repairable_mandatory_failures:
+                    last_repair_trigger = "independent_check_failure"
+                else:
+                    last_repair_trigger = "self_review_findings"
+                # If SelfReviewer is clean and no repair attempts remain, fall through
+                # to deterministic #138 reconciliation so the rejected integrity receipt
+                # records mandatory_check_failed / missing_required_outcome discrepancies.
+                if (not sr_repair_needed) and attempt >= max_repairs:
+                    repair_needed = False
+                    break
+                repair_needed = True
+            else:
+                repair_needed = False
+                repair_blocked_reason = None
                 break
 
             if attempt < max_repairs:
                 prior_repair_findings = self_review_artifact
-                failing_check = next((c for c in candidate_checks if c["status"] == "failed"), None)
-                if failing_check is not None:
-                    targeted_diagnostic = {
-                        "diagnostic_id": f"check-fail:{attempt}:{failing_check['check_id']}",
-                        "check_id": failing_check["check_id"],
-                        "summary": f"Independent check {failing_check['check_id']} failed with exit_code={failing_check['exit_code']}.",
+                if repairable_mandatory_failures:
+                    first_fail = repairable_mandatory_failures[0]
+                    fail_meta = candidate_check_meta[first_fail["check_id"]]
+                    outcomes_str = ",".join(first_fail.get("outcome_ids", [])) or "none"
+                    diag_obj: dict[str, Any] = {
+                        "diagnostic_id": f"check-fail:{attempt}:{first_fail['check_id']}",
+                        "check_id": first_fail["check_id"],
+                        "summary": (
+                            f"Independent mandatory check {first_fail['check_id']} failed "
+                            f"with exit_code={first_fail['exit_code']} (outcomes={outcomes_str})."
+                        ),
                     }
+                    if fail_meta.get("excerpt"):
+                        diag_obj["excerpt"] = fail_meta["excerpt"]
+                    targeted_diagnostic = diag_obj
                 else:
                     first_blocking = next(
                         (f for f in self_review_artifact["findings"] if f["blocking"]),
@@ -2685,6 +3226,8 @@ def run_staged_workflow(
                 "max_repairs": max_repairs,
                 "attempts": attempts_run,
                 "repairs_performed": repairs_performed,
+                "repair_trigger": last_repair_trigger,
+                "repair_blocked_reason": repair_blocked_reason,
                 "prepared_task_digest": prep_digest,
                 "plan_digest": plan_digest,
                 "proposal_digest": proposal_artifact["digest"],
@@ -2701,6 +3244,10 @@ def run_staged_workflow(
                 },
                 "integrity_receipt": None,
                 "handoff": None,
+                "build_status": "skipped_repair_exhausted",
+                "build_reason": "repair_exhausted",
+                "build_receipt_digest": None,
+                "build_receipt": None,
                 "worktree_output": persisted_wt_path,
                 "reason": "repair_exhausted",
                 "invariants": {
@@ -2718,8 +3265,40 @@ def run_staged_workflow(
                 },
             }
 
-        # --- Stage 4: Deterministic Reconciliation via #138 ---
+        # --- Stage 4: Optional/Required Native Build Receipt + Deterministic Reconciliation (#138) ---
         git_inv = compute_git_diff_tree_inventory(final_wt, resolved_base, candidate_commit)
+        resolved_build_receipt: dict[str, Any] | None = None
+        build_status = "not_applicable"
+        build_reason = "standalone_non_build_task"
+        expected_build_sha: str | None = None
+        build_required = build_spec["mode"] == "required"
+        if repair_blocked_reason == "nonrepairable_check_failure":
+            # Do not execute a build after a non-repairable check hold; let reconciliation hold cleanly.
+            build_status = "skipped_check_hold" if build_required else "not_applicable"
+            build_reason = "nonrepairable_check_failure" if build_required else build_spec.get("reason", "standalone_non_build_task")
+        elif any(
+            candidate_check_meta[c["check_id"]]["mandatory"]
+            and c["status"] != "passed"
+            for c in candidate_checks
+        ):
+            build_status = "skipped_check_hold" if build_required else "not_applicable"
+            build_reason = "mandatory_check_failed" if build_required else build_spec.get("reason", "standalone_non_build_task")
+        else:
+            resolved_build_receipt, build_status, build_reason, expected_build_sha = _execute_and_record_candidate_build(
+                store,
+                worktree=final_wt,
+                base_commit=resolved_base,
+                candidate_commit=candidate_commit,
+                candidate_tree=git_inv["candidate_tree"],
+                diff_sha256=git_inv["diff_sha256"],
+                plan_digest=plan_digest,
+                task_revision=f"rev-{prepared_task['story_revision']}",
+                operation_key=operation_key,
+                build_spec=build_spec,
+                external_receipt=build_receipt,
+                permitted_runner_outputs=contract.get("permitted_runner_outputs"),
+            )
+
         candidate_spec = {
             "repository_id": repo_label,
             "base_commit": resolved_base,
@@ -2747,6 +3326,16 @@ def run_staged_workflow(
             "summary_prose": coder_wire["summary"],
         }
         all_checks = base_checks + candidate_checks
+        # Prevent a mismatched build verification (e.g., artifact_match=False without an
+        # output_sha256 diff) from yielding verified_pass/handoff while preserving auditability
+        # on the returned build_receipt field.
+        reconcile_build_receipt = resolved_build_receipt
+        if build_status == "mismatch" and (
+            resolved_build_receipt is None
+            or expected_build_sha is None
+            or expected_build_sha == resolved_build_receipt.get("output_sha256")
+        ):
+            reconcile_build_receipt = None
         integrity_receipt = reconcile_delivery_integrity(
             store,
             contract=contract,
@@ -2756,7 +3345,14 @@ def run_staged_workflow(
             claims=claims,
             operation_key=f"{operation_key}:reconcile",
             repository=final_wt,
+            build_receipt=reconcile_build_receipt,
+            build_required=build_required,
+            expected_build_output_sha256=expected_build_sha,
         )
+
+        if build_status == "supplied":
+            reconciled_bl = integrity_receipt["candidate_lineage"]["build_lineage"]
+            build_status = "verified" if (reconciled_bl is not None and reconciled_bl["matched"]) else "mismatched"
 
         handoff: dict[str, Any] | None = None
         if integrity_receipt["status"] == "verified_pass":
@@ -2765,6 +3361,7 @@ def run_staged_workflow(
                 integrity_receipt=integrity_receipt,
                 task_revision=f"rev-{prepared_task['story_revision']}",
                 plan_revision=f"plan-{plan_digest[:12]}",
+                build_receipt=reconcile_build_receipt,
             )
 
         result: dict[str, Any] = {
@@ -2800,6 +3397,8 @@ def run_staged_workflow(
             "max_repairs": max_repairs,
             "attempts": attempts_run,
             "repairs_performed": repairs_performed,
+            "repair_trigger": last_repair_trigger,
+            "repair_blocked_reason": repair_blocked_reason,
             "prepared_task_digest": prep_digest,
             "plan_digest": plan_digest,
             "proposal_digest": proposal_artifact["digest"],
@@ -2814,6 +3413,10 @@ def run_staged_workflow(
                 "rehydrated_placeholders": total_rehydrated,
                 "unmapped_placeholders": 0,
             },
+            "build_status": build_status,
+            "build_reason": build_reason,
+            "build_receipt_digest": integrity_receipt["candidate_lineage"]["build_receipt_digest"],
+            "build_receipt": resolved_build_receipt,
             "integrity_receipt": integrity_receipt,
             "handoff": handoff,
             "worktree_output": persisted_wt_path,
