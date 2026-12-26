@@ -1837,6 +1837,8 @@ def run_staged_workflow(
     overlay: dict[str, Any] | str | Path | None = None,
     overlay_dir: str | Path | None = None,
     base_run_id: str | None = None,
+    before_dispatch: Callable[[], None] | None = None,
+    exact_modify_path: str | None = None,
 ) -> dict[str, Any]:
     """Execute the full live staged workflow with optional overlay, stage reuse, bounded repair, and #138 reconciliation."""
     run_id = _uuid_str(run_id, "run_id")
@@ -2099,6 +2101,8 @@ def run_staged_workflow(
         planner_lims: list[str] = [f"Reused from base_run_id (fingerprint={planner_fp[:12]})."]
         reused_stages.append("ImplementationPlanner")
     else:
+        if before_dispatch is not None:
+            before_dispatch()
         planner_res = _invoke_stage(
             stage="ImplementationPlanner",
             resolved_route=planner_route,
@@ -2304,6 +2308,8 @@ def run_staged_workflow(
                 if "Coder" not in reused_stages:
                     reused_stages.append("Coder")
             else:
+                if before_dispatch is not None:
+                    before_dispatch()
                 coder_res = _invoke_stage(
                     stage="Coder",
                     resolved_route=coder_route,
@@ -2325,6 +2331,11 @@ def run_staged_workflow(
                     executed_stages.append("Coder")
                 upstream_invalidated.add("Coder")
 
+            if exact_modify_path is not None:
+                changes = coder_wire["changes"]
+                if (len(changes) != 1 or changes[0]["path"] != exact_modify_path
+                        or changes[0]["content"] is None):
+                    _refuse("stage_scope_violation", "An exact single-file modification is required.")
             # Clean up previous attempt's isolated worktree before creating a fresh one.
             if final_wt is not None:
                 _remove_worktree(repo_path, final_wt)
@@ -2526,6 +2537,8 @@ def run_staged_workflow(
                 if "SelfReviewer" not in reused_stages:
                     reused_stages.append("SelfReviewer")
             else:
+                if before_dispatch is not None:
+                    before_dispatch()
                 sr_res = _invoke_stage(
                     stage="SelfReviewer",
                     resolved_route=reviewer_route,
