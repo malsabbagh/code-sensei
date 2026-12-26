@@ -1628,7 +1628,12 @@ def _sanitize_reason(text: str) -> str:
     return cleaned[:512]
 
 
-def _append_unique_events(events_path: Path, new_events: Sequence[dict[str, Any]]) -> int:
+def _append_unique_events(
+    events_path: Path,
+    new_events: Sequence[dict[str, Any]],
+    *,
+    projected_time_keys: frozenset[str] = frozenset(),
+) -> int:
     _ensure_private_dir(events_path.parent)
     lock_fd = None
     if os.name == "posix":
@@ -1640,6 +1645,7 @@ def _append_unique_events(events_path: Path, new_events: Sequence[dict[str, Any]
         fcntl.flock(lock_fd, fcntl.LOCK_EX)
     try:
         existing_by_key: dict[str, str] = {}
+        prior_projection_times: dict[str, str] = {}
         lines: list[str] = []
         if events_path.exists() or events_path.is_symlink():
             for raw_line in _read_regular_text_no_symlink(events_path, max_bytes=16 * 1024 * 1024, code="corrupt_event_log").splitlines():
@@ -1650,11 +1656,18 @@ def _append_unique_events(events_path: Path, new_events: Sequence[dict[str, Any]
                 key = _event_key(obj)
                 digest_hex = _sha256_bytes(_canonical_json(obj))
                 existing_by_key[key] = digest_hex
+                if key in projected_time_keys:
+                    prior_projection_times[key] = obj["emitted_at"]
                 lines.append(_canonical_json(obj).decode("utf-8"))
         added = 0
         for ev in new_events:
             validate_event(ev)
             key = _event_key(ev)
+            if key in prior_projection_times:
+                # The first export supplies the emission time when the native
+                # record has none. Preserve it on replay; every other field
+                # still participates in the immutable event comparison.
+                ev = {**ev, "emitted_at": prior_projection_times[key]}
             raw = _canonical_json(ev)
             digest_hex = _sha256_bytes(raw)
             if key in existing_by_key:
@@ -1756,11 +1769,11 @@ def _map_staged_export(
     *,
     run_id: str,
     correlation_id: str,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], frozenset[str]]:
     ckpt_journal = store.setting("staged-workflow-checkpoint:" + run_id)
     live_record = store.setting("staged-workflow-live-run:" + run_id)
     if ckpt_journal is None and live_record is None:
-        return [], []
+        return [], [], frozenset()
 
     ws_id = manifest["workspace_id"]
     repo_id = manifest["repository_id"]
@@ -1775,6 +1788,7 @@ def _map_staged_export(
 
     checkpoints: list[dict[str, Any]] = []
     events: list[dict[str, Any]] = []
+    projected_time_keys: set[str] = set()
     seq_base = 1
 
     if isinstance(ckpt_journal, dict):
@@ -1797,6 +1811,7 @@ def _map_staged_export(
             stage_id = entry.get("workspace_stage_id") or f"code:{stage_key}"
             op_id = entry.get("native_operation_id")
             seq = int(entry.get("sequence", idx))
+            native_time = entry.get("at")
             summary_payload = _redact_stage_projection({
                 "run_id": run_id,
                 "operation_key": ckpt_journal.get("operation_key"),
@@ -1859,7 +1874,7 @@ def _map_staged_export(
                 "redacted_reason": _sanitize_reason(entry.get("reason") or f"code-sensei stage {stage_id} state={ack}"),
                 "contains_secrets": False,
                 "contains_raw_prompt": False,
-                "recorded_at": entry.get("at") or _now(),
+                "recorded_at": native_time or _now(),
             }
             checkpoints.append(ckpt)
             ev_id = f"ev-code-{seq}-{_safe_stage_filename(stage_id)}"
@@ -1883,12 +1898,14 @@ def _map_staged_export(
                 "acknowledgment_state": ack,
                 "next_safe_action": next_action,
                 "summary": _sanitize_reason(f"code-sensei {stage_id} ack={ack} exec={exec_state} next={next_action}"),
-                "emitted_at": entry.get("at") or _now(),
+                "emitted_at": native_time or _now(),
                 "record_authority": "immutable_export",
                 "contains_secrets": False,
                 "contains_raw_prompt": False,
             }
             events.append(ev)
+            if not native_time:
+                projected_time_keys.add(_event_key(ev))
             last_event_id = ev_id
             seq_base = max(seq_base, seq + 1)
 
@@ -1981,8 +1998,11 @@ def _map_staged_export(
             "contains_raw_prompt": False,
         }
         events.append(ev)
+        # This handoff event is synthesized from the frozen run, not a native
+        # checkpoint event with its own timestamp.
+        projected_time_keys.add(_event_key(ev))
 
-    return checkpoints, events
+    return checkpoints, events, frozenset(projected_time_keys)
 
 
 def _map_core_workflow_export(
@@ -2369,7 +2389,9 @@ def export_code_run_to_workspace(
         pending_op = _pending_reconcile_operation_key(store, native_run_id, allow_operation_key=_finalize_operation_key)
         if pending_op is not None:
             _refuse("reconcile_in_progress", "A reconciliation operation is still pending finalization for this run.", exit_code=4)
-        ckpts, events = _map_staged_export(store, manifest, rdir, run_id=native_run_id, correlation_id=corr_id)
+        ckpts, events, projected_time_keys = _map_staged_export(
+            store, manifest, rdir, run_id=native_run_id, correlation_id=corr_id,
+        )
         if not ckpts:
             ckpts, events = _map_core_workflow_export(store, manifest, rdir, run_id=native_run_id, correlation_id=corr_id)
         if not ckpts:
@@ -2433,7 +2455,9 @@ def export_code_run_to_workspace(
             own_store.close()
 
     ckpt_paths = [str(_write_checkpoint_export(rdir, ckpt)) for ckpt in ckpts]
-    events_added = _append_unique_events(rdir / "events" / CODE_EVENTS_FILENAME, events)
+    events_added = _append_unique_events(
+        rdir / "events" / CODE_EVENTS_FILENAME, events, projected_time_keys=projected_time_keys,
+    )
     status = None
     if rebuild_status:
         status = rebuild_code_derived_status(sensei_root, write_to_run_dir=rdir)

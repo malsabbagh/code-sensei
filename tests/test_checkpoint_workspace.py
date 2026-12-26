@@ -243,6 +243,60 @@ class CheckpointWorkspaceTests(unittest.TestCase):
         self.ws_root = self.root / "sensei-ws"
         self.subject_ref = hashlib.sha256(b"subject-v1").hexdigest()
 
+    def test_staged_export_reuses_projection_time_but_rejects_real_event_changes(self) -> None:
+        first_time = "2026-12-26T12:00:01Z"
+        later_time = "2026-12-26T12:00:02Z"
+        for has_native_time in (False, True):
+            with self.subTest(has_native_time=has_native_time):
+                run_id = str(uuid.uuid4())
+                ws = wsc.init_code_run_workspace(
+                    self.ws_root, repository_id="github:demo/staged-export-time",
+                    native_run_id=run_id, subject_ref=self.subject_ref,
+                )
+                entry = {
+                    "workspace_stage_id": "code:attempt", "sequence": 1,
+                    "acknowledgment_state": "acknowledged", "execution_state": "failed",
+                    "effect_certainty": "confirmed", "next_safe_action": "inspect",
+                    "native_operation_id": "native-attempt",
+                }
+                if has_native_time:
+                    entry["at"] = first_time
+                journal = {"operation_key": "staged-export-time", "stages": {"attempt": entry}}
+                with Store(ws["state_dir"]) as store:
+                    store.set_setting(_ckpt_key(run_id), journal)
+                    store.set_setting(f"staged-workflow-live-run:{run_id}", {
+                        "operation_key": "staged-export-time", "handoff_digest": "b" * 64,
+                        "verified_pass": False,
+                    })
+
+                def publish(at: str, **kwargs):
+                    with mock.patch.object(wsc, "_now", return_value=at):
+                        return wsc.export_code_run_to_workspace(
+                            self.ws_root, run_namespace=ws["run_namespace"], **kwargs,
+                        )
+
+                self.assertEqual(publish(first_time)["events_added"], 2)
+                event_file = Path(ws["run_dir"]) / "events" / wsc.CODE_EVENTS_FILENAME
+                first_bytes = event_file.read_bytes()
+                first_events = [json.loads(line) for line in first_bytes.splitlines()]
+                self.assertEqual([row["emitted_at"] for row in first_events], [first_time, first_time])
+
+                self.assertEqual(publish(later_time)["events_added"], 0)
+                self.assertEqual(event_file.read_bytes(), first_bytes)
+                with self.assertRaises(CodeSenseiError) as changed:
+                    publish(later_time, correlation_id="CORR-changed")
+                self.assertEqual(changed.exception.code, "corrupt_event_log")
+                self.assertEqual(event_file.read_bytes(), first_bytes)
+
+                if has_native_time:
+                    entry["at"] = later_time
+                    with Store(ws["state_dir"]) as store:
+                        store.set_setting(_ckpt_key(run_id), journal)
+                    with self.assertRaises(CodeSenseiError) as changed_native:
+                        publish(later_time)
+                    self.assertEqual(changed_native.exception.code, "corrupt_event_log")
+                    self.assertEqual(event_file.read_bytes(), first_bytes)
+
     def test_contract_pin_and_vendored_schemas(self) -> None:
         pin = json.loads(_PIN_PATH.read_text(encoding="utf-8"))
         self.assertEqual(pin["contract_version"], wsc.CONTRACT_VERSION)
