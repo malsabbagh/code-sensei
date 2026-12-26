@@ -748,6 +748,16 @@ class R6RetryAmplificationPilotTests(unittest.TestCase):
         err = self.cli("preview", *self.flags(req, forged_empty, {"app": repo}), ok=False)
         self.assertEqual(err["code"], "architecture_conclusion_mismatch")
 
+        # Hold: proven assessment carrying non-empty unknown_reasons
+        dirty_proven = copy.deepcopy(rep)
+        dirty_proven["retry_assessments"][0]["unknown_reasons"] = ["unresolved_sdk_default"]
+        for f in dirty_proven["findings"]:
+            f["unknown_reasons"] = ["unresolved_sdk_default"]
+        dirty_proven.pop("report_digest")
+        dirty_proven["report_digest"] = h(dirty_proven)
+        err = self.cli("preview", *self.flags(req, dirty_proven, {"app": repo}), ok=False)
+        self.assertEqual(err["code"], "architecture_retry_invalid")
+
     def test_execute_9_to_3_and_scope_enforcement_153_154_155(self):
         repo, baseline = build_single_repo_fixture(self.root)
         req = make_retry_request(repo, baseline)
@@ -919,6 +929,14 @@ class R6RetryAmplificationPilotTests(unittest.TestCase):
         with self.assertRaises(CodeSenseiError) as ctx:
             _qa_row(bad_digest_idx, qa_binding, "after", expected_bound=3)
         self.assertEqual(ctx.exception.code, "architecture_policy_conflict")
+        # (d) missing recognized bound key when expected_bound is required -> raises mismatch
+        no_bound_idx = qa_index("after", 3, 3, "passed", "r-after6", "a-after6", [])
+        chk = no_bound_idx["rules"][0]["evidence"]["checks"][0]
+        del chk["observed"]["proven_bound"]
+        del chk["expected"]["proven_bound"]
+        with self.assertRaises(CodeSenseiError) as ctx:
+            _qa_row(no_bound_idx, qa_binding, "after", expected_bound=3)
+        self.assertEqual(ctx.exception.code, "architecture_qa_mismatch")
 
     def test_coder_touching_client_refused(self):
         repo, baseline = build_single_repo_fixture(self.root)

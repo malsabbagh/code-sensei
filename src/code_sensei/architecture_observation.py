@@ -179,9 +179,10 @@ def _qa_row(index, binding, phase, expected_bound=None):
                     require(expected[limit_key] == binding["retry_policy"]["max_total_attempts"],
                             "architecture_policy_conflict")
             if expected_bound is not None:
-                for bound_key in ("proven_bound", "total_attempts", "attempts", "bound"):
-                    if bound_key in observed:
-                        require(observed[bound_key] == expected_bound, "architecture_qa_mismatch")
+                bound_keys = [k for k in ("proven_bound", "total_attempts", "attempts", "bound") if k in observed]
+                require(bool(bound_keys), "architecture_qa_mismatch")
+                for bound_key in bound_keys:
+                    require(observed[bound_key] == expected_bound, "architecture_qa_mismatch")
         if h(observed) == h(expected):
             require(check["status"] == "passed" and check["reason"] is None, "architecture_qa_incomplete")
         else:

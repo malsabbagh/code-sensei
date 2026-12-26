@@ -130,6 +130,7 @@ def validate_retry_assessment(assessment: dict, rule: dict, *, require_proven: b
     require(assessment.get("active_retry_layers") == active_layers, "architecture_retry_invalid")
     expected = _expected_obligations(policy, factors, product, active_layers)
     require(assessment.get("obligations") == expected, "architecture_retry_invalid")
+    require(assessment.get("unknown_reasons") == [], "architecture_retry_invalid")
     return assessment
 
 

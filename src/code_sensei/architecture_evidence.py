@@ -324,9 +324,9 @@ def preview(args):
                 "architecture_protected_scope")
         require(not re.search(r"(^|[/._-])(tests?|specs?|oracle|baseline|policy|rules?|adr|checks?)([/._-]|$)",
                               target_path, re.I), "architecture_protected_scope")
-        require(not any(f["rule_id"] != rule["rule_id"] and f["scope"] == scope for f in findings.values()),
-                "architecture_conflicting_scope")
-        require(not any(f["rule_id"] != rule["rule_id"] and f["repo_id"] == target_repo and f["scope"] == target_path
+        require(not any(f["rule_id"] != rule["rule_id"] and (f["repo_id"], f["scope"]) == (repo, scope)
+                        for f in findings.values()), "architecture_conflicting_scope")
+        require(not any(f["rule_id"] != rule["rule_id"] and (f["repo_id"], f["scope"]) == (target_repo, target_path)
                         for f in findings.values()), "architecture_conflicting_scope")
         require(not target_path.startswith(("-", ":")) and not any(
             _alias(target_path) == _alias(r["document"]["path"]) and r["document"]["repo_id"] == target_repo
@@ -341,7 +341,8 @@ def preview(args):
         literal = roots[repo] / scope
         require(not re.match(r"^[A-Za-z]:", scope) and literal.resolve(strict=True) == literal,
                 "architecture_protected_scope")
-        require(sum(f["scope"] == scope for f in findings.values()) == 1, "architecture_conflicting_scope")
+        require(sum((f["repo_id"], f["scope"]) == (repo, scope) for f in findings.values()) == 1,
+                "architecture_conflicting_scope")
         require(not scope.startswith(("-", ":")) and not any(
             _alias(scope) == _alias(r["document"]["path"]) and r["document"]["repo_id"] == repo
             for r in rules.values()), "architecture_protected_scope")
