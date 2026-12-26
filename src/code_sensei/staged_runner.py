@@ -806,6 +806,10 @@ def _select_stage_method_refs(resolved_route: dict[str, Any], admitted_methods: 
     return refs
 
 
+_ASSERTION_REPORT = "sensei.code.assertion-failure/1.0"
+_ASSERTION_REPAIR_REASONS = frozenset({"assertion_report", "unittest_assertion_failure"})
+
+
 def _normalize_checks(raw_checks: Any) -> list[dict[str, Any]]:
     if raw_checks is None:
         return []
@@ -816,7 +820,7 @@ def _normalize_checks(raw_checks: Any) -> list[dict[str, Any]]:
     for idx, item in enumerate(raw_checks):
         if type(item) is not dict:
             _refuse("stage_projection_invalid", f"task.checks[{idx}] must be an object.", exit_code=2)
-        allowed = {"check_id", "command", "kind", "outcome_ids", "mandatory", "phase"}
+        allowed = {"check_id", "command", "kind", "outcome_ids", "mandatory", "phase", "repair_evidence"}
         extra = set(item) - allowed
         if extra or "check_id" not in item or "command" not in item:
             _refuse("stage_projection_invalid", f"Invalid task.checks[{idx}] keys (unexpected={sorted(extra)}).", exit_code=2)
@@ -841,6 +845,12 @@ def _normalize_checks(raw_checks: Any) -> list[dict[str, Any]]:
         outcome_ids = item.get("outcome_ids", [])
         if type(outcome_ids) is not list or any(type(o) is not str or not o.strip() for o in outcome_ids):
             _refuse("stage_projection_invalid", f"task.checks[{idx}].outcome_ids must be a list of strings.", exit_code=2)
+        if "repair_evidence" in item and item["repair_evidence"] != _ASSERTION_REPORT:
+            _refuse(
+                "stage_projection_invalid",
+                f"task.checks[{idx}].repair_evidence must be {_ASSERTION_REPORT!r}.",
+                exit_code=2,
+            )
         out.append({
             "check_id": cid,
             "command": list(cmd),
@@ -848,6 +858,7 @@ def _normalize_checks(raw_checks: Any) -> list[dict[str, Any]]:
             "mandatory": mandatory,
             "phase": phase,
             "outcome_ids": sorted(set(outcome_ids)),
+            **({"repair_evidence": _ASSERTION_REPORT} if "repair_evidence" in item else {}),
         })
     return out
 
@@ -1928,6 +1939,63 @@ def _execute_and_record_candidate_build(
     return receipt, "verified", "native_build_receipt_verified", output_sha256
 
 
+def _python_check_entry(argv: list[str]) -> tuple[str, str] | None:
+    """Identify only supported Python script/module forms; do not guess past flags."""
+    if not re.fullmatch(r"(?:python|pypy)(?:[0-9]+(?:\.[0-9]+)?)?(?:\.exe)?", Path(argv[0]).name, re.IGNORECASE):
+        return None
+    for index, arg in enumerate(argv[1:], 1):
+        if arg in {"-B", "-E", "-I", "-O", "-OO", "-q", "-s", "-S", "-u"}:
+            continue
+        if arg == "-m" and index + 1 < len(argv):
+            return "module", argv[index + 1]
+        if arg == "--" and index + 1 < len(argv):
+            return "script", argv[index + 1]
+        if not arg.startswith("-"):
+            return "script", arg
+        return None
+    return None
+
+
+def _unittest_observed_tests(stderr: bytes) -> int | None:
+    matches = re.findall(rb"^Ran ([0-9]{1,8}) tests? in [0-9.]+s\r?$", stderr, re.MULTILINE)
+    return int(matches[0]) if len(matches) == 1 else None
+
+
+def _assertion_failure_reason(
+    chk: dict[str, Any], *, entry: tuple[str, str] | None, exit_code: Any, stdout: bytes, stderr: bytes,
+) -> str | None:
+    if exit_code != 1:
+        return None
+    if chk.get("repair_evidence") == _ASSERTION_REPORT:
+        try:
+            # Opt-in on the frozen check, never on the candidate or model's claim.
+            report = loads(stdout, max_bytes=4096)
+            if (
+                set(report) == {"schema", "check_id", "outcome_ids", "expected", "observed"}
+                and report["schema"] == _ASSERTION_REPORT
+                and report["check_id"] == chk["check_id"]
+                and report["outcome_ids"] == chk["outcome_ids"]
+                and bool(report["outcome_ids"])
+                and canonical_bytes(report["expected"]) != canonical_bytes(report["observed"])
+            ):
+                return "assertion_report"
+        except CodeSenseiError:
+            pass
+        return None
+    if entry == ("module", "unittest") and (_unittest_observed_tests(stderr) or 0) > 0:
+        summary = re.search(rb"^FAILED \(failures=([1-9][0-9]{0,7})(?:, skipped=[0-9]{1,8})?\)\s*\Z", stderr, re.MULTILINE)
+        if summary and len(re.findall(rb"^FAIL: ", stderr, re.MULTILINE)) == int(summary.group(1)):
+            return "unittest_assertion_failure"
+    return None
+
+
+def _is_assertion_failure(meta: dict[str, Any]) -> bool:
+    return (
+        meta["classification"] == "repairable_product_failure"
+        and meta.get("reason") in _ASSERTION_REPAIR_REASONS
+    )
+
+
 def _run_independent_checks_with_diagnostics(
     worktree: Path,
     checks: list[dict[str, Any]],
@@ -1950,7 +2018,15 @@ def _run_independent_checks_with_diagnostics(
             continue
         cmd = list(chk["command"])
         resolved_bin = cmd[0] if os.path.isabs(cmd[0]) else shutil.which(cmd[0], path=env.get("PATH"))
-        if not resolved_bin:
+        argv = [resolved_bin, *cmd[1:]] if resolved_bin else cmd
+        entry = _python_check_entry(argv)
+        unavailable_reason = (
+            "executable_not_found" if not resolved_bin
+            else "python_script_not_found"
+            if entry is not None and entry[0] == "script" and not (worktree / entry[1]).exists()
+            else None
+        )
+        if unavailable_reason:
             observations.append({
                 "check_id": chk["check_id"],
                 "status": "not_observable",
@@ -1963,16 +2039,15 @@ def _run_independent_checks_with_diagnostics(
                 "exit_code": None,
                 "command": " ".join(cmd),
                 "evidence_digest": None,
-                "detail": "check_executable_not_found",
+                "detail": f"check_{unavailable_reason}",
             })
             check_meta[chk["check_id"]] = {
                 "mandatory": bool(chk["mandatory"]),
                 "classification": "nonrepairable_infra_failure",
-                "reason": "executable_not_found",
+                "reason": unavailable_reason,
                 "excerpt": "",
             }
             continue
-        argv = [resolved_bin, *cmd[1:]]
         try:
             proc = run_bounded(
                 argv,
@@ -1985,8 +2060,22 @@ def _run_independent_checks_with_diagnostics(
             stdout_sha = _sha256_bytes(proc.stdout)
             stderr_sha = _sha256_bytes(proc.stderr)
             failed_boundary = proc.timed_out or proc.cancelled or proc.output_limited
-            passed = (not failed_boundary) and (exit_code == 0)
-            status = "passed" if passed else "failed"
+            no_tests = entry == ("module", "unittest") and _unittest_observed_tests(proc.stderr) == 0
+            passed = (not failed_boundary) and (exit_code == 0) and not no_tests
+            status = "passed" if passed else "not_observable" if no_tests else "failed"
+            assertion_reason = None if failed_boundary else _assertion_failure_reason(
+                chk, entry=entry, exit_code=exit_code, stdout=proc.stdout, stderr=proc.stderr,
+            )
+            reason = (
+                "passed" if passed
+                else "timed_out" if proc.timed_out
+                else "cancelled" if proc.cancelled
+                else "output_limited" if proc.output_limited
+                else "no_tests_executed" if no_tests
+                else assertion_reason if assertion_reason
+                else "assertion_evidence_missing" if type(exit_code) is int and 1 <= exit_code <= 125
+                else "signal_or_exec_exit"
+            )
             evidence_digest = _sha256_bytes(canonical_bytes({
                 "check_id": chk["check_id"],
                 "phase": phase,
@@ -1999,9 +2088,11 @@ def _run_independent_checks_with_diagnostics(
                 "output_limited": proc.output_limited,
                 "stdout_sha256": stdout_sha,
                 "stderr_sha256": stderr_sha,
+                "classification_reason": reason,
+                "repair_evidence": chk.get("repair_evidence"),
             }))
             detail = (
-                f"executed=true passed={str(passed).lower()} "
+                f"executed=true passed={str(passed).lower()} reason={reason} "
                 f"timed_out={str(proc.timed_out).lower()} "
                 f"cancelled={str(proc.cancelled).lower()} "
                 f"output_limited={str(proc.output_limited).lower()} "
@@ -2022,48 +2113,16 @@ def _run_independent_checks_with_diagnostics(
                 "detail": detail,
             }
             observations.append(obs)
-            if passed:
-                check_meta[chk["check_id"]] = {
-                    "mandatory": bool(chk["mandatory"]),
-                    "classification": "passed",
-                    "reason": "passed",
-                    "excerpt": "",
-                }
-            elif proc.timed_out:
-                check_meta[chk["check_id"]] = {
-                    "mandatory": bool(chk["mandatory"]),
-                    "classification": "nonrepairable_infra_failure",
-                    "reason": "timed_out",
-                    "excerpt": "",
-                }
-            elif proc.cancelled:
-                check_meta[chk["check_id"]] = {
-                    "mandatory": bool(chk["mandatory"]),
-                    "classification": "nonrepairable_infra_failure",
-                    "reason": "cancelled",
-                    "excerpt": "",
-                }
-            elif proc.output_limited:
-                check_meta[chk["check_id"]] = {
-                    "mandatory": bool(chk["mandatory"]),
-                    "classification": "nonrepairable_infra_failure",
-                    "reason": "output_limited",
-                    "excerpt": "",
-                }
-            elif type(exit_code) is int and 1 <= exit_code <= 125:
-                check_meta[chk["check_id"]] = {
-                    "mandatory": bool(chk["mandatory"]),
-                    "classification": "repairable_product_failure",
-                    "reason": "exit_nonzero",
-                    "excerpt": _bounded_diagnostic_excerpt(proc.stderr, proc.stdout),
-                }
-            else:
-                check_meta[chk["check_id"]] = {
-                    "mandatory": bool(chk["mandatory"]),
-                    "classification": "nonrepairable_infra_failure",
-                    "reason": "signal_or_exec_exit",
-                    "excerpt": "",
-                }
+            check_meta[chk["check_id"]] = {
+                "mandatory": bool(chk["mandatory"]),
+                "classification": (
+                    "passed" if passed
+                    else "repairable_product_failure" if assertion_reason
+                    else "nonrepairable_infra_failure"
+                ),
+                "reason": reason,
+                "excerpt": _bounded_diagnostic_excerpt(proc.stderr, proc.stdout) if assertion_reason else "",
+            }
         except (OSError, ProcessBoundaryError) as exc:
             err_tag = exc.code if isinstance(exc, ProcessBoundaryError) else type(exc).__name__
             observations.append({
@@ -3854,13 +3913,14 @@ def _run_staged_workflow(
                 c
                 for c in candidate_checks
                 if candidate_check_meta[c["check_id"]]["mandatory"]
-                and candidate_check_meta[c["check_id"]]["classification"] == "nonrepairable_infra_failure"
+                and c["status"] != "passed"
+                and not _is_assertion_failure(candidate_check_meta[c["check_id"]])
             ]
             repairable_mandatory_failures = [
                 c
                 for c in candidate_checks
                 if candidate_check_meta[c["check_id"]]["mandatory"]
-                and candidate_check_meta[c["check_id"]]["classification"] == "repairable_product_failure"
+                and _is_assertion_failure(candidate_check_meta[c["check_id"]])
             ]
 
             if nonrepairable_mandatory:

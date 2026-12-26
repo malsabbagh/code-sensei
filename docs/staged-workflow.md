@@ -282,8 +282,9 @@ declarative zero-code-loading overlays (`sensei.code.persona-overlay/1`):
   removed or reordered. Added specialists must use `kind: "advisory/1"` (read-only),
   read only declared ports whose producer order strictly precedes `before`
   (`prepared.*`, `source.snippets`, `plan.*`, `coder.*`), and deliver only to a
-  declared downstream `<Stage>.advice` port. Optional advisory failures emit
-  typed `status: "absent_optional"`; mandatory failures fail closed.
+  declared downstream `<Stage>.advice` port. A confirmed no-send from an
+  optional specialist emits `status: "absent_optional"`; an unknown result
+  remains held, and mandatory failures fail closed.
 - **Zero hidden fallback:** Explicit route objects and `named_routes` refs are
   validated via `resolve_stage_route` (`required_capabilities=("structured_output",)`
   for advisory specialists). Missing refs fail with `persona_route_unknown`;
@@ -403,15 +404,22 @@ tree:
 
 1. **Failed mandatory check triggers bounded repair (`staged_runner.py`):**
    - Candidate checks are classified via
-     `_run_independent_checks_with_diagnostics` (preserving
-     `_run_independent_checks` unchanged) into `"passed"`,
-     `"repairable_product_failure"` (exit `1..125`, trusted observer, no
-     timeout/cancel/output-limit), or `"nonrepairable_infra_failure"` (missing
-     binary, timeout, cancel, output limit, `OSError`, `exit_code` missing,
-     `< 0`, `126`, `127`, or `>= 128`).
-   - Non-repairable mandatory failures stop immediately with
-     `repair_blocked_reason="nonrepairable_check_failure"` and `0` repair
-     iterations.
+     `_run_independent_checks_with_diagnostics` as passed, an evidenced
+     product assertion failure, or non-repairable. A nonzero exit is not
+     proof of an assertion failure. Python `-m unittest` must report run tests
+     and assertion failures without errors. Empty suites are not observable.
+     An opaque command needs an opted-in, trusted check-specific report.
+   - A frozen check may set `"repair_evidence": "sensei.code.assertion-failure/1.0"`.
+     Its trusted driver may exit 1 and emit one JSON object to stdout:
+     `{"schema":"sensei.code.assertion-failure/1.0","check_id":"chk-math","outcome_ids":["ac-add"],"expected":5,"observed":6}`.
+     The check ID and sorted outcome IDs must match the admitted check and
+     the values must differ. A bare exit or diagnostic string is not evidence.
+     Use this contract only for a driver you trust to execute the check and
+     emit the report for real assertion mismatches, not setup failures.
+   - A missing executable or Python driver, collection/setup failure,
+     timeout, interruption, output limit, unproven failure or older retained
+     exit-only failure stops automatic repair and build; no extra model
+     generation is spent on those outcomes.
    - Repairable mandatory failures dispatch a bounded `Coder` correction with
      a bounded, control-stripped diagnostic excerpt (`<= 400` chars, sanitized
      through `SanitizationSession` inside `build_coder_input`) even when
