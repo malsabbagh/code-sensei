@@ -742,6 +742,20 @@ def _coerce_loaded_overlay(
     raise AssertionError("unreachable")
 
 
+def _workflow_body_v1(body: dict[str, Any]) -> dict[str, Any]:
+    """Project the already resolved route, without re-reading mutable settings."""
+    legacy = copy.deepcopy(body)
+    legacy.pop("effective_workflow_digest", None)
+    legacy["schema"] = EFFECTIVE_WORKFLOW_SCHEMA
+    for stage in legacy["stages"]:
+        del stage["route"]["budget"]
+    return legacy
+
+
+def legacy_workflow_digest(effective: dict[str, Any]) -> str:
+    return digest(_workflow_body_v1(effective), exclude_digest=False)
+
+
 def resolve_effective_workflow_runtime(
     config: dict[str, Any],
     *,
@@ -919,11 +933,8 @@ def resolve_effective_workflow_runtime(
             },
         }
 
-    if workflow_version == 1:
-        for stage in stages_public:
-            del stage["route"]["budget"]
     body: dict[str, Any] = {
-        "schema": EFFECTIVE_WORKFLOW_SCHEMA if workflow_version == 1 else EFFECTIVE_WORKFLOW_SCHEMA_V2,
+        "schema": EFFECTIVE_WORKFLOW_SCHEMA_V2,
         "recipe": DEFAULT_RECIPE_ID,
         "overlay_applied": overlay_applied,
         "overlay_sha256": overlay_sha256,
@@ -935,6 +946,8 @@ def resolve_effective_workflow_runtime(
             "fallback_used": False,
         },
     }
+    if workflow_version == 1:
+        body = _workflow_body_v1(body)
     effective = {
         **body,
         "effective_workflow_digest": digest(body, exclude_digest=False),

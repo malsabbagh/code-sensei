@@ -341,7 +341,7 @@ class StagedRunnerTest(unittest.TestCase):
                 item["content"] = f"projected {index}"
             return full
 
-        args = dict(stage="ImplementationPlanner", subject={}, upstream=[], payload=payload)
+        args = dict(stage="ImplementationPlanner", subject={}, upstream=[], payload=payload, input_version=2)
         envelope = _build_envelope(**args, sanitizer=project)
         self.assertEqual(envelope["payload"]["source_coverage"]["files"], 6)
         self.assertLess(len(stage_wire_bytes(envelope)), MAX_STAGE_WIRE_BYTES)
@@ -1214,14 +1214,18 @@ class StagedRunnerTest(unittest.TestCase):
             path.write_text(json.dumps({"clean": True, "summary": "OK", "findings": []}), encoding="utf-8")
             prefix = "\n".join(json.dumps(row) for row in [
                 {"type": "thread.started", "thread_id": "synthetic"},
-                {"type": "turn.started"}, {"type": "turn.completed"},
+                *[{"type": "turn.started"}] * starts, {"type": "turn.completed"},
             ])
             return _proc_result(prefix + "\n" + tail)
 
         with (mock.patch("code_sensei.staged_runner.shutil.which", return_value="/usr/bin/codex"),
               mock.patch("code_sensei.staged_runner.run_bounded", side_effect=fake_run)):
-            for tail in ('{"type":"turn.started"}', '["event"]', 'null', '{"type":'):
-                with self.subTest(tail=tail):
+            starts, tail = 1, ""
+            self.assertTrue(_dispatch_codex(
+                stage="SelfReviewer", model="synthetic", envelope={}, timeout_seconds=30,
+            )["output"]["clean"])
+            for starts, tail in ((2, ""), (1, '{"type":"turn.started"}'), (1, '["event"]'), (1, "null"), (1, '{"type":')):
+                with self.subTest(starts=starts, tail=tail):
                     with self.assertRaises(CodeSenseiError) as caught:
                         _dispatch_codex(stage="SelfReviewer", model="synthetic", envelope={}, timeout_seconds=30)
                     self.assertEqual(caught.exception.code, "stage_output_incomplete")

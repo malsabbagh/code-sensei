@@ -468,6 +468,46 @@ class CheckpointWorkspaceTests(unittest.TestCase):
             self.assertEqual(check_legacy.store_uuid, orig_uuid)
             self.assertEqual(check_legacy.setting("sentinel"), {"ok": True})
 
+    def test_legacy_prelaunch_resumes_only_with_matching_v1_and_proven_no_dispatch(self) -> None:
+        from code_sensei.persona_workflow import explain_staged_workflow
+
+        repo, base = _init_repo(self.root)
+        run_id = str(uuid.uuid4())
+        calls = []
+        args = dict(repository=repo, base_commit=base, config=_config(), task=_task(), run_id=run_id,
+                    operation_key="legacy-before-launch", max_repairs=0, stage_executor=_make_executor(calls))
+
+        def stop(event, entry):
+            if event == "before_launch:ImplementationPlanner":
+                raise _InjectedCrash("intent only")
+
+        with Store(self.root / "state") as store:
+            with self.assertRaises(_InjectedCrash):
+                run_staged_workflow(store, **args, _checkpoint_hook=stop)
+            key = _ckpt_key(run_id)
+            journal = store.setting(key)
+            journal.pop("completion_bindings")
+            v1 = explain_staged_workflow(_config(), repository=repo, max_repairs=0, workflow_version=1)
+            journal["effective_workflow_digest"] = v1["effective_workflow_digest"]
+            for change in ({"dispatched": True}, {"effect_certainty": "unknown"}, {"native_operation_id": "other"}, {}):
+                with self.subTest(change=change):
+                    bad = json.loads(json.dumps(journal))
+                    if change:
+                        bad["stages"]["plan"].update(change)
+                    else:
+                        bad["effective_workflow_digest"] = "a" * 64
+                    store.set_setting(key, bad)
+                    self.assertEqual(reconcile_staged_workflow(store, **args)["state"], "held")
+                    self.assertEqual(store.setting(key), bad)
+                    self.assertEqual(calls, [])
+            store.set_setting(key, journal)
+            result = reconcile_staged_workflow(store, **args)
+            self.assertTrue(result.get("verified_pass"), result.get("reason"))
+            self.assertEqual(store.setting(key)["legacy_effective_workflow_digest"], v1["effective_workflow_digest"])
+            self.assertEqual(store.setting(key)["completion_bindings"], 1)
+            self.assertEqual(replay_staged_workflow(store, run_id=run_id)["new_model_calls"], 0)
+            self.assertEqual(len(calls), 3)
+
     def test_legacy_staged_receipt_holds_without_replacement_or_migration(self) -> None:
         repo, base = _init_repo(self.root)
         run_id = str(uuid.uuid4())

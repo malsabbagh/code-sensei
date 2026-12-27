@@ -56,6 +56,7 @@ from .persona_workflow import (
     ADVISORY_OUTPUT_WIRE_SCHEMA,
     BUILTIN_STAGE_PROMPTS,
     DEFAULT_RECIPE_ID,
+    legacy_workflow_digest,
     project_advisory_reads,
     resolve_effective_workflow_runtime,
 )
@@ -66,6 +67,7 @@ from .staged_evidence import (
     read_pinned_sources as _read_pinned_source_snippets, source_inventory, wire_digest,
 )
 from .staged_workflow import (
+    ASSERTION_JSON_EVIDENCE_SCHEMA,
     STAGES,
     build_advisory_input,
     build_coder_input,
@@ -565,6 +567,41 @@ def _legacy_completion_stage(journal: dict[str, Any]) -> str | None:
     return None
 
 
+def _legacy_planner_intent(journal: dict[str, Any], run_id: str, effective: dict[str, Any]) -> bool:
+    """Recognize the original prepare + never-launched planner checkpoint only."""
+    if ("completion_bindings" in journal or "legacy_effective_workflow_digest" in journal
+            or journal.get("schema") != "sensei.code.staged-checkpoint-journal/1.0"
+            or journal.get("run_id") != run_id or journal.get("advisory_dispatch_journal") != 1
+            or journal.get("sequence") != 3
+            or journal.get("counters") != dict(model_calls=0, check_runs=0, candidate_commits=0, builds=0, handoffs=0)
+            or journal.get("effective_workflow_digest") != legacy_workflow_digest(effective)):
+        return False
+    stages = journal.get("stages")
+    if type(stages) is not dict or set(stages) != {"prepare", "plan"}:
+        return False
+    prepare, plan = stages["prepare"], stages["plan"]
+    if type(prepare) is not dict or type(plan) is not dict:
+        return False
+    op = journal["operation_key"]
+    prep_digest = prepare.get("prepared_task_digest")
+    return (
+        type(prep_digest) is str and _HEX64.fullmatch(prep_digest) is not None
+        and prepare.get("dispatched") is False and plan.get("dispatched") is False
+        and prepare == {
+            "workspace_stage_id": "code:prepare", "sequence": 2, "at": prepare.get("at"),
+            "acknowledgment_state": "acknowledged", "execution_state": "completed",
+            "effect_certainty": "confirmed", "next_safe_action": "replay", "dispatched": False,
+            "native_operation_id": f"{op}:prepare", "prepared_task_digest": prep_digest,
+        }
+        and plan == {
+            "workspace_stage_id": "code:plan", "sequence": 3, "at": plan.get("at"),
+            "acknowledgment_state": "intent_committed", "execution_state": "not_started",
+            "effect_certainty": "not_sent", "next_safe_action": "resume", "dispatched": False,
+            "native_operation_id": f"{op}:plan:0",
+        }
+    )
+
+
 def _read_completed_wire(
     store: Any, entry: dict[str, Any], fp: str, *, cached: bool = False,
 ) -> tuple[dict[str, Any], str]:
@@ -612,6 +649,7 @@ def _stage_input_fingerprint(
         semantic_payload = payload
     return digest({
         "stage_id": stage_id,
+        "input_schema": envelope["schema"],
         "recipe": DEFAULT_RECIPE_ID,
         "subject_repo": envelope["subject"]["repo"],
         "subject_base": envelope["subject"]["base"],
@@ -1378,6 +1416,7 @@ def _dispatch_codex(
 
         stdout_text = proc.stdout.decode("utf-8", errors="replace")
         thread_id: str | None = None
+        turn_started = False
         turn_completed = False
         usage: dict[str, int] = {}
         for line in stdout_text.splitlines():
@@ -1398,6 +1437,11 @@ def _dispatch_codex(
                 raw_tid = event.get("thread_id")
                 if type(raw_tid) is str and raw_tid.strip():
                     thread_id = raw_tid
+            elif etype == "turn.started":
+                if turn_started:
+                    _refuse("stage_output_incomplete", "Codex started a second turn before completing the first.",
+                            effect_outcome="unknown")
+                turn_started = True
             elif etype in ("error", "turn.failed"):
                 _refuse("stage_provider_failed", f"codex reported {etype!r} for stage {stage!r}.", effect_outcome="unknown")
             elif etype == "turn.completed":
@@ -2121,6 +2165,13 @@ def _repair_diagnostic(
         if len(data) != info.get("diagnostic_bytes") or _sha256_bytes(data) != sha:
             _refuse("staged_checks_corrupt", "Mandatory repair evidence does not match its reference.", exit_code=70)
         diagnostic = loads_stage_wire(data) if info["reason"] == "assertion_report" else _diagnostic_text(data)
+        if type(diagnostic) is dict and any(type(diagnostic[k]) in (dict, list) for k in ("expected", "observed")):
+            # Already screened and sanitized as a whole report. Preserve JSON
+            # object keys as assertion data, never as workflow fields.
+            diagnostic = {
+                "schema": ASSERTION_JSON_EVIDENCE_SCHEMA,
+                "report_json": [p.decode("utf-8") for p in projected_utf8_pages(data, MAX_DOCUMENT_BYTES)],
+            }
         items.append({
             "check_id": check["check_id"], "outcome_ids": check["outcome_ids"],
             "evidence_digest": check["evidence_digest"], "diagnostic_sha256": sha,
@@ -2570,7 +2621,7 @@ def _execute_advisory_stage(
         pred_digests.append(worker_proposal["digest"])
 
     adv_envelope = build_advisory_input(
-        _packet_budget=_packet_budget(sid, adv_route, runtime_info),
+        input_version=2, _packet_budget=_packet_budget(sid, adv_route, runtime_info),
         specialist_id=sid,
         role=stage_spec["role"],
         before=stage_spec["before"],
@@ -3036,13 +3087,19 @@ def _run_staged_workflow(
 
     # Validate any existing checkpoint journal pins BEFORE mutating _live_op_key or journal.
     existing_ckpt = store.setting(_ckpt_key(run_id))
+    checkpoint_digest = effective_workflow_digest
+    legacy_intent = _reconcile_ctx is not None and isinstance(existing_ckpt, dict) and _legacy_planner_intent(
+        existing_ckpt, run_id, effective_wf,
+    )
+    if legacy_intent:
+        checkpoint_digest = existing_ckpt["effective_workflow_digest"]
     if isinstance(existing_ckpt, dict) and (
         existing_ckpt.get("operation_key") != operation_key
         or existing_ckpt.get("repo") != repo_label
         or existing_ckpt.get("base_commit") != resolved_base
         or existing_ckpt.get("config_digest") != config_digest
         or existing_ckpt.get("task_digest") != task_digest
-        or existing_ckpt.get("effective_workflow_digest") != effective_workflow_digest
+        or existing_ckpt.get("effective_workflow_digest") != checkpoint_digest
         or existing_ckpt.get("overlay_sha256") != overlay_sha256
         or existing_ckpt.get("authority_digest") != authority_digest
         or existing_ckpt.get("max_repairs") != max_repairs
@@ -3114,11 +3171,13 @@ def _run_staged_workflow(
         base_commit=resolved_base,
         config_digest=config_digest,
         task_digest=task_digest,
-        effective_workflow_digest=effective_workflow_digest,
+        effective_workflow_digest=checkpoint_digest,
         overlay_sha256=overlay_sha256,
         authority_digest=authority_digest,
         max_repairs=max_repairs,
     )
+    if legacy_intent and ckpt_journal != existing_ckpt:
+        _refuse("stage_replay_conflict", "Legacy prelaunch checkpoint changed during recovery.", exit_code=4)
     prepare_already_acked = (
         (ckpt_journal.get("stages") or {}).get("prepare", {}).get("acknowledgment_state") == "acknowledged"
     )
@@ -3143,6 +3202,13 @@ def _run_staged_workflow(
     )
     prepared_task = prep_record["artifact"]
     prep_digest = prepared_task["digest"]
+    if legacy_intent:
+        if ckpt_journal["stages"]["prepare"]["prepared_task_digest"] != prep_digest:
+            _refuse("stage_replay_conflict", "Legacy prepared task changed during recovery.", exit_code=4)
+        # The next durable intent records the new budget and the old identity
+        # together. A refusal before that point leaves the old journal intact.
+        ckpt_journal.update(legacy_effective_workflow_digest=checkpoint_digest,
+                            effective_workflow_digest=effective_workflow_digest, completion_bindings=1)
     if not prepare_already_acked:
         _ckpt_record(
             store,
@@ -3266,7 +3332,7 @@ def _run_staged_workflow(
         else None
     )
     planner_envelope = build_planner_input(
-        _packet_budget=_packet_budget("ImplementationPlanner", planner_route, planner_runtime),
+        input_version=2, _packet_budget=_packet_budget("ImplementationPlanner", planner_route, planner_runtime),
         prepared_task=prepared_task,
         source_snippets=source_snippets,
         qualified_skills=planner_route["qualified_skills"],
@@ -3538,7 +3604,7 @@ def _run_staged_workflow(
                 else None
             )
             coder_envelope = build_coder_input(
-                _packet_budget=_packet_budget("Coder", coder_route, coder_runtime),
+                input_version=2, _packet_budget=_packet_budget("Coder", coder_route, coder_runtime),
                 prepared_task=prepared_task,
                 implementation_plan=plan_artifact,
                 selected_step_ids=selected_step_ids,
@@ -3987,7 +4053,7 @@ def _run_staged_workflow(
                 else None
             )
             sr_envelope = build_self_reviewer_input(
-                _packet_budget=_packet_budget("SelfReviewer", reviewer_route, reviewer_runtime),
+                input_version=2, _packet_budget=_packet_budget("SelfReviewer", reviewer_route, reviewer_runtime),
                 prepared_task=prepared_task,
                 actual_diff=actual_diff_text,
                 candidate_commit=candidate_commit,
@@ -5005,7 +5071,10 @@ def reconcile_staged_workflow(
                                "Use the original CodeSensei version to inspect the interrupted run. "
                                "Do not start a replacement stage.",
                 }
-            if journal.get("effective_workflow_digest") != effective_workflow_digest:
+            if "completion_bindings" not in journal:
+                if not _legacy_planner_intent(journal, run_id, effective_wf):
+                    return held_checkpoint("subject_or_authority_changed")
+            elif journal.get("effective_workflow_digest") != effective_workflow_digest:
                 return held_checkpoint("subject_or_authority_changed")
 
             if advisory_specs and journal.get("advisory_dispatch_journal") != 1:

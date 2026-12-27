@@ -369,6 +369,27 @@ class StagedWorkflowEnvelopeTests(unittest.TestCase):
         self.store.close()
         self.tmp.cleanup()
 
+    def test_projection_keeps_v1_whole_and_pages_only_by_explicit_version(self) -> None:
+        content = "π " * 100000
+        request = {
+            "prepared_task": self.prepared,
+            "source_snippets": [{"path": "src/app.py", "content": content}],
+            "qualified_skills": [_skill("code-sensei-prepare")],
+        }
+        whole = project_stage_input("ImplementationPlanner", request)
+        self.assertEqual(whole["schema"], PLANNER_INPUT_SCHEMA)
+        self.assertNotIn("source_coverage", whole["payload"])
+        self.assertEqual([s["content"] for s in whole["payload"]["source_snippets"]], [content])
+        paged = project_stage_input("ImplementationPlanner", request, input_version=2)
+        self.assertEqual(paged["schema"], "sensei.code.implementation-planner-input/2.0")
+        self.assertEqual(paged["payload"]["source_coverage"]["files"], 1)
+        parts = paged["payload"]["source_snippets"]
+        self.assertGreater(len(parts), 1)
+        self.assertEqual("".join(s["content"] for s in parts), content)
+        self.assertNotEqual(whole["request_digest"], paged["request_digest"])
+        with self.assertRaises(CodeSenseiError):
+            project_stage_input("ImplementationPlanner", request, input_version=True)
+
     def test_common_envelope_and_sentinel_isolation_across_all_stages(self) -> None:
         sentinel = "SENTINEL_NEVER_LEAK_9f8e7d6c"
         tainted_prep = copy.deepcopy(self.prepared)
@@ -1102,6 +1123,12 @@ class StagedWorkflowEndToEndTests(unittest.TestCase):
         rc, proj = _run_cli("staged-workflow", "project", "--stage", "ImplementationPlanner", "--request", str(proj_path), "--json")
         self.assertEqual(rc, 0)
         self.assertEqual(proj["data"]["schema"], PLANNER_INPUT_SCHEMA)
+        self.assertNotIn("source_coverage", proj["data"]["payload"])
+        rc, paged = _run_cli("staged-workflow", "project", "--stage", "ImplementationPlanner",
+                              "--request", str(proj_path), "--input-version", "2", "--json")
+        self.assertEqual(rc, 0)
+        self.assertEqual(paged["data"]["schema"], "sensei.code.implementation-planner-input/2.0")
+        self.assertEqual(paged["data"]["payload"]["source_coverage"]["files"], 1)
 
         # CLI rejects chat_history
         proj_bad = base / "proj-bad.json"

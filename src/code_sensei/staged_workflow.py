@@ -36,7 +36,8 @@ from .llm_routing import (
 )
 from .sanitization import SanitizationSession
 from .validation import (
-    canonical_bytes, digest, loads, screen_sensitive, stage_projection_digest, validate_stage_shape,
+    canonical_bytes, digest, loads, loads_stage_wire, screen_sensitive, stage_projection_digest, stage_wire_bytes,
+    validate_stage_shape,
 )
 
 STAGE_CONFIG_SCHEMA = "sensei.code.staged-workflow-config/1"
@@ -50,6 +51,7 @@ WORKER_PROPOSAL_SCHEMA = "sensei.code.worker-proposal/1.0"
 SELF_REVIEWER_INPUT_SCHEMA = "sensei.code.self-reviewer-input/1.0"
 REPAIR_FINDINGS_SCHEMA = "sensei.code.repair-findings/1.0"
 ADVISORY_INPUT_SCHEMA = "sensei.code.advisory-input/1.0"
+ASSERTION_JSON_EVIDENCE_SCHEMA = "sensei.code.assertion-json-evidence/1.0"
 ADVISORY_OUTPUT_SCHEMA = "sensei.code.advisory-output/1.0"
 
 _ADVICE_ITEM_KEYS = frozenset({
@@ -86,9 +88,10 @@ STAGES = ("ImplementationPlanner", "Coder", "SelfReviewer")
 ALL_STAGE_NAMES = ("PreparedTask", *STAGES)
 
 _STAGE_INPUT_SCHEMAS = {
-    "ImplementationPlanner": PLANNER_INPUT_SCHEMA,
-    "Coder": CODER_INPUT_SCHEMA,
-    "SelfReviewer": SELF_REVIEWER_INPUT_SCHEMA,
+    "ImplementationPlanner": {1: PLANNER_INPUT_SCHEMA, 2: "sensei.code.implementation-planner-input/2.0"},
+    "Coder": {1: CODER_INPUT_SCHEMA, 2: "sensei.code.coder-input/2.0"},
+    "SelfReviewer": {1: SELF_REVIEWER_INPUT_SCHEMA, 2: "sensei.code.self-reviewer-input/2.0"},
+    "Advisory": {1: ADVISORY_INPUT_SCHEMA, 2: "sensei.code.advisory-input/2.0"},
 }
 _STAGE_OUTPUT_SCHEMAS = {
     "PreparedTask": PREPARED_TASK_SCHEMA,
@@ -764,7 +767,18 @@ def _diagnostic_digest(entry: dict[str, Any]) -> str:
     validate_stage_shape(content)
     if type(content) is dict:
         fields = frozenset({"schema", "check_id", "outcome_ids", "expected", "observed"})
-        _check_keys(content, fields, frozenset(), "assertion report")
+        if content.get("schema") == ASSERTION_JSON_EVIDENCE_SCHEMA:
+            _check_keys(content, frozenset({"schema", "report_json"}), frozenset(), "assertion JSON evidence")
+            parts = content["report_json"]
+            if type(parts) is not list or not parts or any(type(p) is not str or not p for p in parts):
+                _refuse("stage_projection_invalid", "Invalid assertion JSON chunks.", exit_code=2)
+            raw = "".join(parts).encode("utf-8")
+            content = loads_stage_wire(raw)
+            if set(content) != fields or stage_wire_bytes(content) != raw:
+                _refuse("stage_projection_invalid", "Expected a canonical assertion report.", exit_code=2)
+            screen_sensitive(content)
+        else:
+            _check_keys(content, fields, frozenset(), "assertion report")
         if (content["schema"] != "sensei.code.assertion-failure/1.0"
                 or content["check_id"] != entry["check_id"]
                 or content["outcome_ids"] != entry["outcome_ids"]):
@@ -952,10 +966,12 @@ def _build_envelope(
     upstream: list[dict[str, str]],
     payload: dict[str, Any],
     sanitizer: Callable[[dict[str, Any]], dict[str, Any]] | None,
-    schema_override: str | None = None,
+    input_version: int = 1,
     is_advisory: bool = False,
     _packet_budget: StageInputBudget = StageInputBudget(),
 ) -> dict[str, Any]:
+    if type(input_version) is not int or input_version not in (1, 2):
+        _refuse("stage_projection_invalid", "input_version must be 1 or 2.", exit_code=2)
     sanitized_payload, _ = _apply_sanitizer(stage, payload, sanitizer, is_advisory=is_advisory)
     # Partition only after the existing whole-field sanitization and screening.
     # All parts travel together in this request, with no additional model calls.
@@ -963,12 +979,12 @@ def _build_envelope(
         "source_snippets" if stage == "ImplementationPlanner" else "read_context"
     )
     ports = sanitized_payload["projected_reads"] if is_advisory else sanitized_payload
-    if source_port in ports:
+    if input_version == 2 and source_port in ports:
         parts, coverage = project_source_batches(ports[source_port])
         ports[source_port] = parts
         sanitized_payload["source_coverage"] = coverage
     body = {
-        "schema": schema_override if schema_override is not None else _STAGE_INPUT_SCHEMAS[stage],
+        "schema": _STAGE_INPUT_SCHEMAS["Advisory" if is_advisory else stage][input_version],
         "stage": stage,
         "subject": subject,
         "upstream": upstream,
@@ -997,7 +1013,7 @@ def preflight_source_input(
         payload["source_snippets" if stage == "ImplementationPlanner" else "read_context"] = snippets
     _build_envelope(
         stage=stage, subject={}, upstream=[], payload=payload, sanitizer=sanitizer,
-        is_advisory=is_advisory, schema_override=ADVISORY_INPUT_SCHEMA if is_advisory else None,
+        is_advisory=is_advisory, input_version=2,
         _packet_budget=budget,
     )
 
@@ -1034,6 +1050,7 @@ def _project_prepared_fields(prepared_task: dict[str, Any], fields: tuple[str, .
 
 def build_planner_input(
     *,
+    input_version: int = 1,
     prepared_task: dict[str, Any],
     source_snippets: list[dict[str, Any]],
     qualified_skills: list[dict[str, Any]] | tuple[dict[str, Any], ...],
@@ -1069,6 +1086,7 @@ def build_planner_input(
         payload["advice"] = norm_advice
     return _build_envelope(
         stage="ImplementationPlanner",
+        input_version=input_version,
         subject={"repo": subject["repo"], "base": subject["base"], "head": None},
         upstream=upstream,
         payload=payload,
@@ -1143,6 +1161,7 @@ def _project_repair_findings(repair_findings: dict[str, Any]) -> tuple[dict[str,
 
 def build_coder_input(
     *,
+    input_version: int = 1,
     prepared_task: dict[str, Any],
     implementation_plan: dict[str, Any],
     selected_step_ids: list[str] | tuple[str, ...],
@@ -1235,6 +1254,7 @@ def build_coder_input(
         payload["advice"] = norm_advice
     return _build_envelope(
         stage="Coder",
+        input_version=input_version,
         subject={"repo": prep_subject["repo"], "base": prep_subject["base"], "head": None},
         upstream=upstream,
         payload=payload,
@@ -1245,6 +1265,7 @@ def build_coder_input(
 
 def build_self_reviewer_input(
     *,
+    input_version: int = 1,
     prepared_task: dict[str, Any],
     actual_diff: str,
     candidate_commit: str,
@@ -1291,6 +1312,7 @@ def build_self_reviewer_input(
         payload["advice"] = norm_advice
     return _build_envelope(
         stage="SelfReviewer",
+        input_version=input_version,
         subject={"repo": prep_subject["repo"], "base": prep_subject["base"], "head": cand},
         upstream=upstream,
         payload=payload,
@@ -1301,6 +1323,7 @@ def build_self_reviewer_input(
 
 def build_advisory_input(
     *,
+    input_version: int = 1,
     specialist_id: str,
     role: str,
     before: str,
@@ -1377,7 +1400,7 @@ def build_advisory_input(
         payload=payload,
         sanitizer=sanitizer,
         _packet_budget=_packet_budget,
-        schema_override=ADVISORY_INPUT_SCHEMA,
+        input_version=input_version,
         is_advisory=True,
     )
 
@@ -1386,6 +1409,7 @@ def project_stage_input(
     stage: str,
     request: dict[str, Any],
     *,
+    input_version: int = 1,
     sanitizer: SanitizationSession | Callable[[dict[str, Any]], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Validate and project a JSON request dict into the outbound envelope for ``stage``."""
@@ -1405,16 +1429,16 @@ def project_stage_input(
         for key in ("prepared_task", "source_snippets", "qualified_skills"):
             if key not in request:
                 _refuse("stage_projection_invalid", f"Missing required field {key!r} for {stage!r}.", exit_code=2)
-        return build_planner_input(sanitizer=sanitizer, **request)
+        return build_planner_input(sanitizer=sanitizer, input_version=input_version, **request)
     if stage == "Coder":
         for key in ("prepared_task", "implementation_plan", "selected_step_ids", "read_context", "writable_outputs", "qualified_skills", "attempt_id"):
             if key not in request:
                 _refuse("stage_projection_invalid", f"Missing required field {key!r} for {stage!r}.", exit_code=2)
-        return build_coder_input(sanitizer=sanitizer, **request)
+        return build_coder_input(sanitizer=sanitizer, input_version=input_version, **request)
     for key in ("prepared_task", "actual_diff", "candidate_commit", "claimed_outcomes", "claimed_effects", "qualified_skills"):
         if key not in request:
             _refuse("stage_projection_invalid", f"Missing required field {key!r} for {stage!r}.", exit_code=2)
-    return build_self_reviewer_input(sanitizer=sanitizer, **request)
+    return build_self_reviewer_input(sanitizer=sanitizer, input_version=input_version, **request)
 
 
 def _state_key(run_id: str) -> str:

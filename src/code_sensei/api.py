@@ -717,10 +717,10 @@ class RunService:
             routing=CodeRouteOverrides.load(repository or Path.cwd()),
         )
 
-    def project_stage_input(self, stage, request, *, sanitizer=None):
+    def project_stage_input(self, stage, request, *, sanitizer=None, input_version=1):
         """Project allowlisted fields into an offline outbound envelope (no live dispatch)."""
         from .staged_workflow import project_stage_input
-        return project_stage_input(stage, request, sanitizer=sanitizer)
+        return project_stage_input(stage, request, sanitizer=sanitizer, input_version=input_version)
 
     def record_implementation_plan(self, **kwargs):
         """Record offline ImplementationPlan/v1 contract metadata (no worktree edit or authority)."""

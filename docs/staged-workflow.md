@@ -140,6 +140,7 @@ preserving unaffected upstream receipts and retaining invalidated history:
 code-sensei --state-dir "$STATE" staged-workflow prepare-task --request task.json --key op-prep --json
 code-sensei staged-workflow resolve-route --config stage-config.json --stage Coder --available-routes routes.json --require-capability edit --json
 code-sensei staged-workflow project --stage ImplementationPlanner --request project-req.json --json
+code-sensei staged-workflow project --stage ImplementationPlanner --request project-req.json --input-version 2 --json
 code-sensei --state-dir "$STATE" staged-workflow record-plan --request plan-rec.json --key op-plan --json
 code-sensei --state-dir "$STATE" staged-workflow record-proposal --request prop-rec.json --key op-prop --json
 code-sensei --state-dir "$STATE" staged-workflow record-self-review --request sr-rec.json --key op-sr --json
@@ -176,6 +177,13 @@ separately configured live stages inside isolated detached Git worktrees:
   `whole_source_utf8_bytes` and reports `required_bytes`, `allowed_bytes`
   and the separate aggregate `max_source_bytes`. Raising the aggregate
   source or prompt budget cannot change the individual string limit.
+- **Versioned stage inputs.** The offline `project` command, service API and
+  `build_*_input` helpers default to `/1.0` envelopes. Each source row holds
+  one whole file and its hash, with no coverage field. Use `--input-version 2`
+  or `input_version=2` to request the runner's `/2.0` format. The runner
+  selects version 2 for built-in and advisory stages and includes the input
+  schema in the reuse fingerprint. This choice is independent of the
+  `explain` output version.
 - **Ordered source batches.** After whole-field sanitization, the runner packs
   complete files into 256 KiB pages. For a larger file, consecutive pieces
   preserve every UTF-8 character and newline. `source_coverage.entries` and
@@ -208,6 +216,11 @@ separately configured live stages inside isolated detached Git worktrees:
   Preserve the journal and its blobs. Use the original CodeSensei version
   to inspect the run. The new reader cannot supply a missing terminal or
   start a replacement stage for that receipt.
+  A legacy journal stopped at the first planner intent can resume when
+  preparation completed, the original workflow and subject still match,
+  all counters are zero and the planner is explicitly recorded as never
+  dispatched. The next intent binds the current budgets and retains
+  `legacy_effective_workflow_digest`. Ambiguous launches stay on hold.
 - **Task-scoped sanitization.** The runner uses one
   `SanitizationSession(task_scope=f"staged-run:{run_id}")` applied across every
   outbound call (Planner, Coder, SelfReviewer, and repair passes) with
@@ -492,9 +505,12 @@ tree:
    - The 4 MiB combined check capture bounds the strict assertion report.
      A repair receives all mandatory failures in `targeted_diagnostic.failures`,
      including each check ID, outcomes, evidence digest, full sanitized report
-     or unittest failure section and its retained blob hash. Reports stay
-     structured JSON. Concatenate a list of text chunks in order without a
-     separator to recover the full sanitized failure. The hash covers the
+     or unittest failure section and its retained blob hash. Reports with
+     scalar values stay inline. For objects and arrays, concatenate the
+     `report_json` strings in `sensei.code.assertion-json-evidence/1.0` in
+     order without a separator, then parse the canonical JSON report.
+     This keeps keys such as `messages` inside the compared data. For a
+     text failure, concatenate the chunks without a separator. The hash covers the
      canonical report or complete UTF-8 text before paging. A single failure
      also has a 400-character compatibility preview. The complete projection
      must fit the input budget. The runner requests a correction even when

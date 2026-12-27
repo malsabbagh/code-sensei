@@ -277,6 +277,8 @@ def parser():
     p.add_argument("--max-repairs", type=int, default=1)
     p.add_argument("--workflow-version", type=int, choices=(1, 2),
                    help="Explain output schema. Version 1 is the default. Version 2 includes stage budgets.")
+    p.add_argument("--input-version", type=int, choices=(1, 2),
+                   help="Project whole files by default (1), or paged source with coverage (2).")
     p.add_argument("--worktree-output")
     p.add_argument("--build-receipt")
     p.add_argument("--sanitization-mode", default="sanitize-and-continue", choices=("sanitize-and-continue", "reject"))
@@ -490,6 +492,8 @@ def main(argv=None):
             return 0
         if args.command == "staged-workflow" and args.workflow_version is not None and args.action != "explain":
             raise CodeSenseiError("invalid_cli", "--workflow-version is only supported for staged-workflow explain.", exit_code=2)
+        if args.command == "staged-workflow" and args.input_version is not None and args.action != "project":
+            raise CodeSenseiError("invalid_cli", "--input-version is only supported for staged-workflow project.", exit_code=2)
         if args.command == "staged-workflow" and args.action in {"resolve-route", "project", "explain"}:
             from .llm_routing import CodeRouteOverrides
             from .staged_workflow import STAGE_CONFIG_SCHEMA
@@ -521,7 +525,7 @@ def main(argv=None):
             else:
                 if not args.stage or not args.request:
                     raise CodeSenseiError("invalid_cli", "staged-workflow project requires --stage and --request.", exit_code=2)
-                result = _project_stage_input(args.stage, load_json(args.request))
+                result = _project_stage_input(args.stage, load_json(args.request), input_version=args.input_version or 1)
             print(canonical_bytes(envelope(args.command, data=result)).decode() if json_output else json.dumps(result, indent=2))
             return 0
         if args.command == "sanitize-context":

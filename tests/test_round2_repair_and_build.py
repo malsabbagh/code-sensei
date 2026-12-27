@@ -295,6 +295,43 @@ class Round2FailedCheckRepairTests(unittest.TestCase):
                     invocation={"max_input_bytes": 3 * 1024 * 1024},
                 )
 
+    def test_assertion_object_keys_are_inert_json_evidence_for_repair(self) -> None:
+        report = {
+            "schema": "sensei.code.assertion-failure/1.0", "check_id": "chk-math", "outcome_ids": ["ac-add"],
+            "expected": {"messages": ["before"]}, "observed": [{"messages": ["after"]}],
+        }
+        with tempfile.TemporaryDirectory(prefix="cs-object-report-") as tmp:
+            root = Path(tmp)
+            repo, _ = _init_repo(root)
+            (repo / "tests" / "check_math.py").write_text(
+                f"print({json.dumps(report)!r})\nraise SystemExit(1)\n", encoding="utf-8",
+            )
+            _git(repo, "add", "tests/check_math.py")
+            _git(repo, "commit", "-m", "Compare structured assertion values")
+            base = _git(repo, "rev-parse", "HEAD")
+
+            def execute(*, stage, envelope, **kwargs):
+                if stage == "ImplementationPlanner":
+                    return _plan_output()
+                if stage == "SelfReviewer":
+                    return _clean_sr()
+                if envelope["payload"].get("targeted_diagnostic"):
+                    item = envelope["payload"]["targeted_diagnostic"]["failures"][0]
+                    evidence = item["diagnostic"]
+                    self.assertEqual(evidence["schema"], "sensei.code.assertion-json-evidence/1.0")
+                    raw = "".join(evidence["report_json"]).encode("utf-8")
+                    self.assertEqual(json.loads(raw), report)
+                    self.assertEqual(_sha256_bytes(raw), item["diagnostic_sha256"])
+                    self.assertEqual(store.get_blob(item["diagnostic_sha256"]), raw)
+                    raise RuntimeError("checked structured evidence")
+                return _coder_output([{"path": "src/math_ops.py", "content": "def add(a, b): return 3\n"}])
+
+            with Store(root / "state") as store, self.assertRaisesRegex(RuntimeError, "checked structured evidence"):
+                run_staged_workflow(
+                    store, repository=repo, base_commit=base, config=_base_config(), task=_base_task(),
+                    run_id=str(uuid.uuid4()), operation_key="object-repair", stage_executor=execute,
+                )
+
     def test_clean_self_review_with_failing_mandatory_check_triggers_bounded_repair(self) -> None:
         with tempfile.TemporaryDirectory(prefix="cs-r2-p01-") as tmp:
             root = Path(tmp)
