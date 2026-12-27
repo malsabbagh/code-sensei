@@ -36,7 +36,7 @@ from .llm_routing import (
 )
 from .sanitization import SanitizationSession
 from .validation import (
-    canonical_bytes, digest, loads, loads_stage_wire, screen_sensitive, stage_projection_digest, stage_wire_bytes,
+    MAX_STAGE_WIRE_BYTES, canonical_bytes, digest, loads, loads_stage_wire, screen_sensitive, stage_projection_digest, stage_wire_bytes,
     validate_stage_shape,
 )
 
@@ -774,7 +774,15 @@ def _diagnostic_digest(entry: dict[str, Any]) -> str:
             parts = content["report_json"]
             if type(parts) is not list or not parts or any(type(p) is not str or not p for p in parts):
                 _refuse("stage_projection_invalid", "Invalid assertion JSON chunks.", exit_code=2)
-            raw = "".join(parts).encode("utf-8")
+            # Validate each page against the remaining UTF-8 byte allowance.
+            # Repeated references must never produce an unbounded joined string.
+            encoded = bytearray()
+            for part in parts:
+                chunk = part.encode("utf-8")
+                if len(chunk) > MAX_STAGE_WIRE_BYTES - len(encoded):
+                    _refuse("document_too_large", "The JSON input exceeds its byte limit.", exit_code=2)
+                encoded.extend(chunk)
+            raw = bytes(encoded)
             content = loads_stage_wire(raw)
             if set(content) != fields or stage_wire_bytes(content) != raw:
                 _refuse("stage_projection_invalid", "Expected a canonical assertion report.", exit_code=2)

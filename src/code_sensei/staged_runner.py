@@ -2181,7 +2181,9 @@ def _retain_check_diagnostics(store: Any, meta: dict[str, Any], sanitizer: Sanit
         if not _is_assertion_failure(info):
             continue
         label = f"check:{check_id}"
-        info["excerpt"] = sanitizer.sanitize_text(info["excerpt"], path_label=f"{label}.preview")
+        info["excerpt"] = sanitizer.sanitize_text(
+            info["excerpt"], path_label=f"{label}.preview",
+        ).replace("<<CS_", "<<CK_")
         if not info["mandatory"]:
             continue
         data = info.pop("assertion_data")
@@ -2194,6 +2196,9 @@ def _retain_check_diagnostics(store: Any, meta: dict[str, Any], sanitizer: Sanit
             safe = _diagnostic_text(raw)
             media_type = "text/plain"
         screen_sensitive(safe)
+        # Check sessions are independent of the source session. Keep their
+        # equality labels distinct and inert, even across UTF-8 page splits.
+        raw = raw.replace(b"<<CS_", b"<<CK_")
         info["diagnostic_sha256"] = store.put_blob(raw, media_type=media_type)["sha256"]
         info["diagnostic_bytes"] = len(raw)
 
@@ -2210,6 +2215,10 @@ def _repair_diagnostic(
         data = store.get_blob(sha)
         if len(data) != info.get("diagnostic_bytes") or _sha256_bytes(data) != sha:
             _refuse("staged_checks_corrupt", "Mandatory repair evidence does not match its reference.", exit_code=70)
+        if b"<<CS_" in data or "<<CS_" in info["excerpt"]:
+            # A legacy checkpoint has no evidence binding these tokens to
+            # the source session. Never reinterpret it or rewrite its digest.
+            _refuse("staged_checks_corrupt", "Unbound check redactions cannot be replayed.", exit_code=70)
         diagnostic = loads_stage_wire(data) if info["reason"] == "assertion_report" else _diagnostic_text(data)
         if type(diagnostic) is dict and any(type(diagnostic[k]) in (dict, list) for k in ("expected", "observed")):
             # Already screened and sanitized as a whole report. Preserve JSON

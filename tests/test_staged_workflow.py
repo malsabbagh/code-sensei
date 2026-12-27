@@ -499,6 +499,27 @@ class StagedWorkflowEnvelopeTests(unittest.TestCase):
         request["targeted_diagnostic"] = {"summary": "Mismatch", "excerpt": "expected 5"}
         self.assertEqual(build_coder_input(**request)["schema"], CODER_INPUT_SCHEMA)
 
+    def test_assertion_chunks_obey_the_byte_limit_before_parsing(self) -> None:
+        from unittest.mock import patch
+        from code_sensei.staged_workflow import ASSERTION_JSON_EVIDENCE_SCHEMA, _diagnostic_digest
+        from code_sensei.validation import MAX_DOCUMENT_BYTES, MAX_STAGE_WIRE_BYTES
+
+        chunk = "π" * (MAX_DOCUMENT_BYTES // 2)
+        parts = [chunk] * (MAX_STAGE_WIRE_BYTES // MAX_DOCUMENT_BYTES)
+        evidence = {"schema": ASSERTION_JSON_EVIDENCE_SCHEMA, "report_json": parts}
+        with patch("code_sensei.staged_workflow.loads_stage_wire", side_effect=AssertionError("parser")) as parse:
+            with self.assertRaisesRegex(AssertionError, "parser"):
+                _diagnostic_digest({"diagnostic": evidence})
+            self.assertEqual(len(parse.call_args.args[0]), MAX_STAGE_WIRE_BYTES)
+            parse.reset_mock()
+            for suffix in ("a", "π"):
+                evidence["report_json"] = parts + [suffix]
+                with self.subTest(suffix=suffix):
+                    with self.assertRaises(CodeSenseiError) as exc:
+                        _diagnostic_digest({"diagnostic": evidence})
+                    self.assertEqual(exc.exception.code, "document_too_large")
+                    parse.assert_not_called()
+
     def test_projected_failure_hash_tracks_the_emitted_diagnostic(self) -> None:
         from code_sensei.staged_workflow import ASSERTION_JSON_EVIDENCE_SCHEMA
 
