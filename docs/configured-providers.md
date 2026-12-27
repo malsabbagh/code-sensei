@@ -311,6 +311,9 @@ does not require the model to produce that much text or increase the configured
 profile's allowance. For example, the request above needs an explicitly
 configured [expanded profile](#one-mib-final-proposals). For a small edit to
 a large existing file, Codex and Antigravity also support `unified-diff/1`.
+The proposal minimum includes both path headers, a hunk and a changed
+line. A shorter complete deletion can set the minimum for a long path.
+This measures the smallest legal response. A useful change may need more.
 There is no automatic change of model, profile or artifact format.
 
 Without `task_limits`, existing `configured-provider-task-plan/1` documents

@@ -780,6 +780,29 @@ class ProviderOwnerTests(unittest.TestCase):
                 native.assert_not_called()
                 self.assertEqual(self.claims(), 0)
 
+    def test_diff_header_only_capacity_stops_before_submission(self):
+        request = self.request(artifact_format="unified-diff/1")
+        headers = "--- /dev/null\n+++ b/new.py\n"
+        def size(patch_text):
+            return len(canonical_bytes({"bundle_digest": "0" * 64, "patch": patch_text}))
+
+        minimum = size(headers + "@@ -0,0 +1 @@\n+\n")
+        with patch.object(owner, "_process") as native:
+            for limit in (size(headers), minimum - 1):
+                self.configure(limits=configuration()["limits"] | {"max_proposal_bytes": limit})
+                budget = self.service.provider_budget("codex", request=request)
+                self.assertEqual(budget["capacity"]["blocking_limits"], ["max_proposal_bytes"])
+                self.assertEqual(budget["capacity"]["required_proposal_bytes"], minimum)
+                for submit in (self.service.prepare_provider_task, self.service.run_provider):
+                    with self.assertRaises(CodeSenseiError) as caught:
+                        submit("codex", request=request)
+                    self.assertEqual(caught.exception.code, "provider_capacity_insufficient")
+            self.configure(limits=configuration()["limits"] | {"max_proposal_bytes": minimum})
+            plan = self.service.prepare_provider_task("codex", request=request)
+            self.assertEqual(plan["artifact_format"], "unified-diff/1")
+            native.assert_not_called()
+            self.assertEqual(self.claims(), 0)
+
     def test_budget_rejects_unsupported_diff_and_counts_structured_output_framing(self):
         self.configure("claude-code", limits=configuration()["limits"] | {"max_record_bytes": 65536})
         with patch.object(owner, "_process") as native:

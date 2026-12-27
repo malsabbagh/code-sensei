@@ -338,17 +338,37 @@ def _diff(plan, response, budget, result_limit):
     return results
 
 
+def _minimum_diff_bytes(plan, path, snapshot):
+    """Measure a one-LF insertion and any shorter complete deletion."""
+    def size(patch):
+        return len(canonical_bytes({"bundle_digest": plan["digest"], "patch": patch}))
+
+    # Insertion at the start works even for an empty or unterminated file.
+    # A metadata-only empty-file change needs two paths, mode and index
+    # records, which are longer than this compact unified form.
+    old = "/dev/null" if snapshot is None else f"a/{path}"
+    insert = size(f"--- {old}\n+++ b/{path}\n@@ -0,0 +1 @@\n+\n")
+    # Deletion can save at most one encoded path and must spell every
+    # removed byte. Avoid building a large deletion that cannot win.
+    if snapshot is None or not 0 < snapshot["bytes"] < len(canonical_bytes(path)):
+        return insert
+    hunk = _replacement_hunks(_snapshot(snapshot), None, _MAX_PATCH_BYTES)
+    if len(hunk) == 2:
+        hunk[0] = b"@@ -1 +0,0 @@\n"  # A count of one can be omitted.
+    deletion = size(f"--- a/{path}\n+++ /dev/null\n" + b"".join(hunk).decode("utf-8"))
+    return min(insert, deletion)
+
+
 def proposal_lower_bound(plan):
     """Minimum canonical bytes even if the answer changes just one declared file.
 
     A new file can be empty. An existing empty file must change (deletion
-    and an LF-only replacement have the same canonical length). For diffs,
-    count only compulsory header bytes and one path, never predicted hunks.
+    and an LF-only replacement have the same canonical length). A unified
+    text change needs complete path headers, a hunk and a changed line.
     """
     outputs = plan["writable_outputs"]
     if plan["artifact_format"] == "unified-diff/1":
-        path = min(outputs, key=len)
-        return len(canonical_bytes({"bundle_digest": plan["digest"], "patch": f"--- a/{path}\n+++ b/\n"}))
+        return min(_minimum_diff_bytes(plan, path, snap) for path, snap in outputs.items())
     return min(len(canonical_bytes({"bundle_digest": plan["digest"],
                                    "changes": {path: None if snap and not snap["bytes"] else ""}}))
                for path, snap in outputs.items())

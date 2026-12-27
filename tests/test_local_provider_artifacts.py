@@ -253,6 +253,22 @@ class ProviderArtifactTests(unittest.TestCase):
         self.assertEqual(proposal_lower_bound(plan),
                          len(canonical_bytes(self.response(plan, {"empty": None}))))
 
+    def test_diff_bound_fits_smallest_complete_add_edit_and_shorter_deletion(self):
+        cases = [
+            ({"new.py": None}, "--- /dev/null\n+++ b/new.py\n@@ -0,0 +1 @@\n+\n"),
+            ({"a": snapshot("")}, "--- a/a\n+++ b/a\n@@ -0,0 +1 @@\n+\n"),
+            ({"a": snapshot("old")}, "--- a/a\n+++ b/a\n@@ -0,0 +1 @@\n+\n"),
+            ({"long-file-name.txt": snapshot("x\n"), "another-longer-file-name.txt": None},
+             "--- a/long-file-name.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-x\n"),
+        ]
+        for outputs, patch_text in cases:
+            with self.subTest(paths=list(outputs)):
+                plan = synthetic_plan(outputs, kind="unified-diff/1")
+                size = len(canonical_bytes(self.response(plan, patch_text)))
+                self.artifact(plan, patch_text, max_proposal_bytes=size)
+                self.rejected(plan, patch_text, max_proposal_bytes=size - 1)
+                self.assertEqual(proposal_lower_bound(plan), size)
+
     def test_expanded_source_limit_reconstructs_complete_large_diff_preimage(self):
         old = "s" * 600000 + "\n"
         plan = synthetic_plan({"a": snapshot(old)}, kind="unified-diff/1")
