@@ -44,7 +44,7 @@ class SuccessorTests(unittest.TestCase):
         self.original_journal=self.journals[0]
 
     def configure(self,seconds,*,legacy=False,**overrides):
-        self.service.configure_provider('muse',{'executable':str(self.binary),'account_home':str(self.home),'muse_home':str(self.data),
+        self.service.configure_provider('muse',{'model':'muse-wonder-full-1.0','reasoning_effort':'high','executable':str(self.binary),'account_home':str(self.home),'muse_home':str(self.data),
             'attempt_seconds':seconds,'max_output_bytes':1048576,'max_proposal_bytes':12288,**overrides})
         if legacy:
             config=self.service._store.setting('provider:muse');config['format']='local-muse-provider/2';config['digest']=digest(config)
@@ -299,7 +299,7 @@ class SuccessorTests(unittest.TestCase):
         with self.assertRaises(CodeSenseiError):self.plan()
         self.configure(360)
         with RunService(self.root/'fresh-state') as fresh:
-            fresh.configure_provider('muse',{'executable':str(self.binary),'account_home':str(self.home),'muse_home':str(self.data),'attempt_seconds':360})
+            fresh.configure_provider('muse',{'model':'muse-wonder-full-1.0','reasoning_effort':'high','executable':str(self.binary),'account_home':str(self.home),'muse_home':str(self.data),'attempt_seconds':360})
             with self.assertRaises(CodeSenseiError):fresh.provider_successor_plan(predecessor=self.original['run_id'])
         with self.assertRaises(CodeSenseiError):self.service.run_provider(request=self.request,output=str(self.root/'ordinary-replay'))
         self.assertEqual(len(self.calls),1);self.assert_original()
@@ -309,7 +309,7 @@ class SuccessorTests(unittest.TestCase):
             self.configure(seconds);self.assertEqual(muse._configuration(self.service._store)['attempt_seconds'],seconds)
         for seconds in (0,721,-1,True,360.0,None):
             with self.subTest(seconds=seconds),self.assertRaises(CodeSenseiError):self.configure(seconds)
-        self.service.configure_provider('muse',{'executable':str(self.binary),'account_home':str(self.home),'muse_home':str(self.data)})
+        self.service.configure_provider('muse',{'model':'muse-wonder-full-1.0','reasoning_effort':'high','executable':str(self.binary),'account_home':str(self.home),'muse_home':str(self.data)})
         config=muse._configuration(self.service._store);self.assertEqual(config['attempt_seconds'],20);self.assertEqual(config['format'],'local-muse-provider/3')
         config['format']='local-muse-provider/2';config['attempt_seconds']=360;config['digest']=digest(config)
         self.service._store.set_setting('provider:muse',config)

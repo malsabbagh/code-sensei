@@ -30,6 +30,9 @@ from typing import Any, Callable
 from jsonschema import Draft202012Validator
 
 from .errors import CodeSenseiError
+from .llm_routing import (
+    STAGED_ROLE_IDS, CodeRouteOverrides, SelectedRoute, require_staged_adapter, route_fields, staged_native_effort,
+)
 from .sanitization import SanitizationSession
 from .validation import canonical_bytes, digest, loads, screen_sensitive
 
@@ -422,18 +425,18 @@ def _normalize_route(raw: Any, label: str) -> dict[str, Any]:
     if type(raw) is not dict:
         _refuse("stage_route_invalid", f"{label} must be a JSON object.", exit_code=2)
     _reject_forbidden_history(raw, label=label)
-    allowed = frozenset({"provider", "model", "route_id", "harness", "profile_id", "route_mode", "qualified", "health", "capabilities"})
+    allowed = frozenset({"provider", "model", "route_id", "harness", "profile_id", "route_mode", "qualified", "health", "capabilities", "reasoning", "provider_options"})
     extra = set(raw) - allowed
     if extra or "provider" not in raw or "model" not in raw:
         _refuse("stage_route_invalid", f"Invalid {label} keys (unexpected={sorted(extra)}).", exit_code=2)
     route_mode = raw.get("route_mode", "deterministic_local")
-    if route_mode not in _ROUTE_MODES:
+    if type(route_mode) is not str or route_mode not in _ROUTE_MODES:
         _refuse("stage_route_invalid", f"{label}.route_mode is unsupported.", exit_code=2)
     qualified = raw.get("qualified", True)
     if type(qualified) is not bool:
         _refuse("stage_route_invalid", f"{label}.qualified must be a boolean.", exit_code=2)
     health = raw.get("health", "healthy")
-    if health not in _HEALTH_VALUES:
+    if type(health) is not str or health not in _HEALTH_VALUES:
         _refuse("stage_route_invalid", f"{label}.health is unsupported.", exit_code=2)
     caps = _nonempty_str_list(raw.get("capabilities", []), f"{label}.capabilities", allow_empty=True, code="stage_route_invalid")
     provider = _nonempty_str(raw["provider"], f"{label}.provider", code="stage_route_invalid")
@@ -443,10 +446,14 @@ def _normalize_route(raw: Any, label: str) -> dict[str, Any]:
         "model": model,
         "route_id": _nonempty_str(raw["route_id"], f"{label}.route_id", code="stage_route_invalid") if "route_id" in raw else f"{provider}/{model}",
         "route_mode": route_mode,
-        "qualified": qualified,
+        # A named profile must carry its own qualification evidence. Preserve
+        # omission through normalization, including the runner's second pass.
+        **({"qualified": qualified} if "qualified" in raw or "profile_id" not in raw else {}),
         "health": health,
         "capabilities": sorted(set(caps)),
     }
+    options = route_fields(raw, label)
+    out.update({k: options[k] for k in ("reasoning", "provider_options") if k in options})
     if "harness" in raw:
         out["harness"] = _nonempty_str(raw["harness"], f"{label}.harness", code="stage_route_invalid")
     if "profile_id" in raw:
@@ -463,7 +470,7 @@ def validate_stage_config(config: dict[str, Any]) -> dict[str, Any]:
     screen_sensitive(config)
     _validate_schema("staged-workflow-config-v1.schema.json", config, code="stage_route_invalid")
 
-    default_route = _normalize_route(config["default_route"], "default_route")
+    default_route = _normalize_route(config["default_route"], "default_route") if "default_route" in config else None
     overrides: dict[str, dict[str, Any]] = {}
     for stage, route in config.get("stage_overrides", {}).items():
         if stage not in STAGES:
@@ -482,7 +489,7 @@ def validate_stage_config(config: dict[str, Any]) -> dict[str, Any]:
 
     normalized: dict[str, Any] = {
         "schema": STAGE_CONFIG_SCHEMA,
-        "default_route": default_route,
+        **({"default_route": default_route} if default_route is not None else {}),
         "stage_overrides": overrides,
         "qualified_skills": skills,
         "method_version": _nonempty_str(config.get("method_version", "1.0"), "method_version", code="stage_route_invalid"),
@@ -502,21 +509,27 @@ def validate_stage_config(config: dict[str, Any]) -> dict[str, Any]:
 
 def _match_available_route(route: dict[str, Any], available_routes: Any) -> tuple[bool, dict[str, Any] | None]:
     target_key = f"{route['provider']}/{route['model']}"
+    matched_label = False
+    matched_entry = None
     for candidate in available_routes:
         if type(candidate) is str:
-            if candidate == target_key or candidate == route.get("route_id"):
-                return True, None
-        elif type(candidate) is dict:
-            if candidate.get("provider") != route["provider"] or candidate.get("model") != route["model"]:
-                continue
-            if "route_id" in candidate and "route_id" in route and candidate["route_id"] != route["route_id"]:
-                # Allow matching explicit route_id when configured directly.
-                if route["route_id"] != target_key:
-                    continue
-            if "harness" in route and "harness" in candidate and candidate["harness"] != route["harness"]:
-                continue
-            return True, candidate
-    return False, None
+            # Legacy pair labels cannot attest availability of a named profile.
+            if "profile_id" not in route and candidate in (target_key, route["route_id"]):
+                matched_label = True
+            continue
+        if type(candidate) is not dict:
+            continue
+        if any(candidate.get(key) != route.get(key) for key in ("provider", "model", "profile_id")):
+            continue
+        if any(key in candidate and candidate[key] != route.get(key) for key in ("route_id", "harness", "route_mode")):
+            continue
+        # Check raw evidence before equality (in Python 1 == True). Keep
+        # omitted fields absent so a partial record only narrows supplied fields.
+        _normalize_route(candidate, "available_route")
+        if matched_entry is not None and matched_entry != candidate:
+            _refuse("stage_route_unavailable", "Conflicting availability records for the same Code profile.")
+        matched_entry = candidate
+    return matched_entry is not None or matched_label, matched_entry
 
 
 def resolve_route_entry(
@@ -529,12 +542,15 @@ def resolve_route_entry(
     method_version: str = "1.0",
     prompt_version: str = "1.0",
     qualified_skills: list[dict[str, str]] | tuple[dict[str, str], ...] = (),
+    selected: SelectedRoute | None = None,
 ) -> dict[str, Any]:
     """Validate and resolve a single normalized or raw route object with zero hidden fallback."""
     norm_route = _normalize_route(route, label)
     req_caps = set(_nonempty_str_list(list(required_capabilities), "required_capabilities", allow_empty=True, code="stage_route_invalid"))
 
-    if not norm_route["qualified"]:
+    if norm_route["route_mode"] == "live_provider":
+        require_staged_adapter(norm_route["provider"])
+    if not norm_route.get("qualified", True):
         _refuse("stage_route_unavailable", f"Resolved {source} for {label!r} is not qualified (no hidden fallback).")
     if norm_route["health"] == "unavailable":
         _refuse("stage_route_unavailable", f"Resolved {source} for {label!r} is unavailable (no hidden fallback).")
@@ -560,11 +576,24 @@ def resolve_route_entry(
             f"Resolved {source} for {label!r} lacks required capabilities {missing_caps} (no hidden fallback).",
         )
 
+    effort_fields: dict[str, str] = {}
+    if selected is not None:
+        effort = staged_native_effort(selected, effective_caps)
+        if effort is not None:
+            effort_fields["native_reasoning_effort"] = effort
+            native_source = selected.provider_options_source if selected.provider_options else selected.reasoning_source
+            if native_source is not None:
+                effort_fields["native_reasoning_source"] = native_source
+        if selected.reasoning is not None:
+            effort_fields["reasoning"] = selected.reasoning
+        if selected.reasoning_source is not None:
+            effort_fields["reasoning_source"] = selected.reasoning_source
     requested_route: dict[str, Any] = {
         "provider": norm_route["provider"],
         "model": norm_route["model"],
         "route_id": norm_route["route_id"],
         "source": source,
+        **effort_fields,
     }
     if "harness" in norm_route:
         requested_route["harness"] = norm_route["harness"]
@@ -586,7 +615,61 @@ def resolve_route_entry(
         "method_version": method_version,
         "prompt_version": prompt_version,
         "requested_route": requested_route,
+        **effort_fields,
     }
+
+
+def select_stage_route_entry(
+    routing: CodeRouteOverrides,
+    stage: str,
+    native_stage: dict[str, Any] | None,
+    native_default: dict[str, Any] | None,
+    native_source: str,
+    *,
+    named_routes: dict[str, dict[str, Any]],
+    available_routes: Any,
+) -> tuple[dict[str, Any], str, SelectedRoute]:
+    """Resolve the pair, then use only capabilities bound to that exact pair."""
+    selected = routing.resolve(stage, native=native_stage, native_default=native_default)
+    source = selected.source
+    if selected.provider_source.startswith("native.") and selected.model_source.startswith("native."):
+        source = native_source if selected.model_source == "native.stage" else "default_route"
+
+    def matches(route: Any) -> bool:
+        return (type(route) is dict and route.get("provider") == selected.provider
+                and route.get("model") == selected.model)
+
+    external_pair = any(source.startswith(("shared.", "env."))
+                        for source in (selected.provider_source, selected.model_source))
+
+    def bind(candidate: dict[str, Any], origin: str) -> tuple[dict[str, Any], str, SelectedRoute]:
+        if external_pair and (not candidate.get("profile_id") or candidate.get("qualified") is not True):
+            _refuse("stage_route_unavailable", "The selected Code role needs an explicitly qualified named profile.")
+        # Native stage/default intent is already resolved. A newly
+        # selected inventory record can supply its own remaining options.
+        bound = selected.with_options(origin, candidate)
+        return copy.deepcopy(candidate), source, bound
+
+    # The first binding for the selected pair owns it even when unusable.
+    # Do not substitute a healthy default for an unqualified role.
+    if matches(native_stage):
+        return bind(native_stage, "native.stage")
+    if matches(native_default):
+        return bind(native_default, "native.tool")
+    # A new pair needs independent evidence. Availability narrows a declared
+    # named binding in resolve_route_entry and cannot change its identity.
+    for origin, entries in (("native.named", named_routes.values()), ("native.available", available_routes or ())):
+        matching = {}
+        for candidate in entries:
+            if matches(candidate):
+                route = _normalize_route(candidate, origin)
+                matching[digest(route)] = route
+        if len(matching) > 1:
+            _refuse("stage_route_unavailable", "Multiple capability records match the selected Code model route.")
+        if matching:
+            return bind(next(iter(matching.values())), origin)
+    _refuse("stage_route_unavailable", "Select capability evidence for the exact requested Code provider/model.")
+    raise AssertionError("unreachable")
 
 
 def resolve_stage_route(
@@ -595,24 +678,22 @@ def resolve_stage_route(
     *,
     available_routes: Any = None,
     required_capabilities: tuple[str, ...] | list[str] = (),
+    routing: CodeRouteOverrides | None = None,
 ) -> dict[str, Any]:
-    """Resolve the exact route for a stage with zero hidden fallback.
-
-    An explicit ``stage_overrides[stage]`` that is unavailable, unqualified, or
-    missing required capabilities fails closed with ``stage_route_unavailable``;
-    it never falls back to ``default_route``.
-    """
+    """Resolve a route without dispatch, preserving explicit plan callers by default."""
     normalized = validate_stage_config(config)
     if stage not in STAGES:
         _refuse("stage_route_invalid", f"Unsupported stage {stage!r}; expected one of {list(STAGES)}.", exit_code=2)
 
-    if stage in normalized["stage_overrides"]:
-        route = copy.deepcopy(normalized["stage_overrides"][stage])
-        source = "stage_override"
-    else:
-        route = copy.deepcopy(normalized["default_route"])
-        source = "default_route"
-
+    route, source, selected = select_stage_route_entry(
+        routing or CodeRouteOverrides.load(environ={}),
+        STAGED_ROLE_IDS[stage],
+        normalized["stage_overrides"].get(stage),
+        normalized.get("default_route"),
+        "stage_override",
+        named_routes=normalized.get("named_routes", {}),
+        available_routes=available_routes,
+    )
     return resolve_route_entry(
         route,
         label=stage,
@@ -622,6 +703,7 @@ def resolve_stage_route(
         method_version=normalized["method_version"],
         prompt_version=normalized["prompt_versions"].get(stage, "1.0"),
         qualified_skills=normalized["qualified_skills"].get(stage, []),
+        selected=selected,
     )
 
 

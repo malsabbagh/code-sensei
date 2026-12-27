@@ -668,6 +668,16 @@ class ProtocolProjectionTests(unittest.TestCase):
             context_sha256=CONTEXT_SHA,
             producer_revision=PRODUCER_REV,
         )
+        for incomplete in ({"state": "proposal_ready"}, {"state": "blocked", "provider": ""}):
+            with self.subTest(operation=incomplete):
+                with self.assertRaises(CodeSenseiError) as missing:
+                    project_provider_checkpoint(incomplete, **common)
+                self.assertEqual(missing.exception.code, "route_unavailable")
+                self.assertEqual(missing.exception.effect_outcome, "not_sent")
+        retained = select_qualified_route("claude-code", mode="fixture")
+        projected = project_provider_checkpoint({"state": "proposal_ready"}, route_selection=retained, **common)
+        self.assertEqual(projected["route"], retained)
+
         awaiting = project_provider_checkpoint({"state": "proposal_ready", "provider": "codex"}, **common)
         self.assertEqual(awaiting["schema"], CHECKPOINT_SCHEMA)
         self.assertEqual(awaiting["checkpoint_status"], "awaiting_candidate_freeze")

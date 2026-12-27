@@ -99,6 +99,11 @@ class RunService:
         from .autofix import capabilities
         return capabilities(self._store)
 
+    def resolve_autofix_route(self, *, repository, provider=None, model=None, reasoning=None, provider_options=None):
+        from .autofix import resolve_route
+        return resolve_route(self._store, repository=repository, provider=provider, model=model,
+                             reasoning=reasoning, provider_options=provider_options)
+
     def autofix_propose(self, *, request, repository):
         from .autofix import propose
         return propose(self._store, request, repository=repository)
@@ -115,42 +120,129 @@ class RunService:
         from .autofix import read
         return read(self._store, request, repository=repository, patch_output=patch_output)
 
-    def provider_context(self, provider="muse", *, output):
+    def provider_context(self, provider=None, *, output):
         """Private local-only startup snapshot, without a remote model request."""
+        if provider is None:
+            raise CodeSenseiError("llm_route_unconfigured", "Select a provider for the context snapshot.")
         if provider != "muse":
             raise CodeSenseiError("provider_unavailable", "This provider has no implemented local task adapter.", exit_code=3)
         from .muse_experimental import context_snapshot
         return context_snapshot(self._store, output=output)
 
-    def provider_budget(self, provider="muse", *, request):
+    def provider_budget(self, provider=None, *, request):
         """Measure the explicit task's native echo lower bound without dispatch."""
+        if provider is None and type(request) is dict and "files" in request:
+            provider = request.get("provider")
+        if not isinstance(provider, str) or not provider:
+            raise CodeSenseiError("llm_route_unconfigured", "Select a budget provider or supply a bound task.")
         if provider != "muse":
             from .local_provider_runtime import budget
             return budget(self._store, provider, request=request)
         from .muse_experimental import budget
         return budget(self._store, request=request)
 
-    def run_provider(self, provider="muse", *, bundle=None, request=None, output=None, operation_key=None,
+    def run_provider(self, provider=None, *, model=None, reasoning=None, provider_options=None,
+                     bundle=None, request=None, output=None, operation_key=None,
                      expected_plan_digest=None, expected_configuration_digest=None, handoff_digest=None):
-        if ((expected_plan_digest is not None or expected_configuration_digest is not None or handoff_digest is not None)
-                and (provider == "muse" or operation_key is None)):
+        from . import local_provider_runtime as owner
+        from .llm_routing import CodeRouteOverrides, PROPOSAL_ROLE
+        from .store import key_check
+
+        explicit = {k: v for k, v in (("provider", provider), ("model", model), ("reasoning", reasoning),
+                                      ("provider_options", provider_options)) if v is not None}
+
+        def verify_bound_effort(bound_provider, bound_model, bound_effort):
+            if reasoning is None and provider_options is None:
+                return
+            bound = CodeRouteOverrides.load(environ={}).resolve(
+                PROPOSAL_ROLE, explicit=explicit,
+                native_default={"provider": bound_provider, "model": bound_model},
+            )
+            bound.assert_profile_effort(bound_effort)
+
+        if (bundle is None) == (request is None):
+            raise CodeSenseiError("provider_task_invalid", "Choose one prepared bundle or request.", exit_code=3)
+        if operation_key is not None:
+            key_check(operation_key)
+            previous = self._store.setting("configured-provider-operation:" + operation_key)
+            if previous is not None:
+                # A route change is never a reason to resubmit a reserved task.
+                # Use only the profile retained by the original native owner.
+                configuration_digest = previous.get("configuration_digest") if isinstance(previous, dict) else None
+                configuration = self._store.setting("provider-config:" + configuration_digest) \
+                    if isinstance(configuration_digest, str) else None
+                if (not isinstance(configuration, dict) or configuration.get("digest") != configuration_digest
+                        or configuration_digest != digest(configuration)
+                        or configuration.get("provider") not in owner.PROVIDERS
+                        or not isinstance(configuration.get("adapter_configuration"), dict)
+                        or not isinstance(configuration["adapter_configuration"].get("model"), str)):
+                    raise CodeSenseiError("provider_history_conflict", "Preserve the original configured operation.",
+                                          exit_code=5, effect_outcome="uncertain")
+                admitted_provider = configuration["provider"]
+                admitted_model = configuration["adapter_configuration"]["model"]
+                if provider not in (None, admitted_provider) or model not in (None, admitted_model):
+                    raise CodeSenseiError("operation_key_conflict", "Use the originally admitted provider and model.",
+                                          exit_code=3)
+                verify_bound_effort(admitted_provider, admitted_model, configuration["adapter_configuration"].get("effort"))
+                return owner.read_operation(
+                    self._store, admitted_provider, request=request, output=output, key=operation_key,
+                    expected_plan_digest=expected_plan_digest,
+                    expected_configuration_digest=expected_configuration_digest, handoff_digest=handoff_digest,
+                )
+
+        # Recognize the supervised request family before requiring its full
+        # valid shape. The strict validator still owns the exact route; neither
+        # command options nor ambient settings can fill a missing request field.
+        if (provider == "muse" or bundle is not None
+                or type(request) is dict and ("files" in request or request.get("provider") == "muse")):
+            from . import muse_experimental as muse
+            from .supervised_pilot import _bundle, _request
+            bound = _bundle(bundle)[1]["request"] if bundle is not None else _request(request)
+            if bound["provider"] != "muse":
+                raise CodeSenseiError("provider_unavailable", "This supervised bundle has no matching adapter.",
+                                      exit_code=3, effect_outcome="not_sent")
+            if provider not in (None, bound["provider"]) or model not in (None, bound["model"]):
+                raise CodeSenseiError("llm_route_incompatible", "Use the model route sealed by the supervised request.",
+                                      exit_code=2, effect_outcome="not_sent")
+            if any(v is not None for v in (expected_plan_digest, expected_configuration_digest, handoff_digest)):
+                raise CodeSenseiError("provider_approval_mismatch", "Approval digests require a keyed configured run.",
+                                      exit_code=3)
+            if operation_key is not None:
+                raise CodeSenseiError("provider_keyed_run_unsupported", "Muse retains its separate one-use run history.",
+                                      exit_code=3)
+            verify_bound_effort(bound["provider"], bound["model"], bound["reasoning_effort"])
+            return muse.run(self._store, bundle=bundle, request=request, output=output)
+
+        if type(request) is not dict:
+            raise CodeSenseiError("provider_task_invalid", "Use a scoped repository request for this provider.", exit_code=3)
+        if operation_key is None and any(v is not None for v in (
+                expected_plan_digest, expected_configuration_digest, handoff_digest)):
             raise CodeSenseiError("provider_approval_mismatch", "Approval digests require a keyed configured run.",
                                   exit_code=3)
-        if provider != "muse":
-            if bundle is not None or request is None:
-                raise CodeSenseiError("provider_task_invalid", "Use a scoped repository request for this provider.", exit_code=3)
-            if operation_key is not None:
-                from .local_provider_runtime import run_once
-                return run_once(self._store, provider, request=request, output=output, key=operation_key,
-                                expected_plan_digest=expected_plan_digest,
-                                expected_configuration_digest=expected_configuration_digest,
-                                handoff_digest=handoff_digest)
-            from .local_provider_runtime import run
-            return run(self._store, provider, request=request, output=output)
+        repository = request.get("repository")
+        # Repository input must be the same selected worktree root the native
+        # owner uses, not a config search through parent or personal paths.
+        routing = CodeRouteOverrides.load(repository if isinstance(repository, (str, Path)) else None)
+        provider = routing.select_provider(PROPOSAL_ROLE, explicit=explicit)
+        config = owner._configuration(self._store, provider)
+        native_model = config["adapter_configuration"]["model"]
+        native_effort = config["adapter_configuration"].get("effort")
+        native_pair = {"provider": provider, "model": native_model}
+        if expected_configuration_digest is not None and config["digest"] == expected_configuration_digest:
+            pinned = {"reasoning": native_effort} if native_effort is not None else {}
+            explicit = native_pair | pinned | explicit
+        selected = routing.resolve(PROPOSAL_ROLE, native_default=native_pair, explicit=explicit)
+        if selected.model != native_model:
+            raise CodeSenseiError("llm_route_incompatible", "Configure an exact native profile for the requested model.",
+                                  exit_code=2, effect_outcome="not_sent")
+        selected.assert_profile_effort(native_effort)
         if operation_key is not None:
-            raise CodeSenseiError("provider_keyed_run_unsupported", "Muse retains its separate one-use run history.", exit_code=3)
-        from .muse_experimental import run
-        return run(self._store, bundle=bundle, request=request, output=output)
+            return owner.run_once(self._store, provider, request=request, output=output, key=operation_key,
+                                  expected_plan_digest=expected_plan_digest,
+                                  expected_configuration_digest=expected_configuration_digest,
+                                  handoff_digest=handoff_digest, _route_configuration_digest=config["digest"])
+        return owner.run(self._store, provider, request=request, output=output,
+                         _route_configuration_digest=config["digest"])
 
     def provider_operation(self, provider, *, request, operation_key, output=None,
                            expected_plan_digest=None, expected_configuration_digest=None, handoff_digest=None,
@@ -162,27 +254,44 @@ class RunService:
                               expected_configuration_digest=expected_configuration_digest,
                               handoff_digest=handoff_digest, include_reservation=include_reservation)
 
-    def provider_successor_plan(self, provider="muse", *, predecessor, reason="timeout"):
+    def _retained_provider(self, run_id):
+        # A history command can select only the provider on the original run.
+        # The owning adapter still validates the complete history and receipt.
+        record = self._store.setting("provider-run:" + run_id) if type(run_id) is str else None
+        if (type(record) is not dict or record.get("run_id") != run_id
+                or type(record.get("provider")) is not str or not record["provider"]):
+            raise CodeSenseiError("llm_route_unconfigured", "Supply the provider or select an existing provider run.")
+        return record["provider"]
+
+    def provider_successor_plan(self, provider=None, *, predecessor, reason="timeout"):
+        if provider is None:
+            provider = self._retained_provider(predecessor)
         if provider != "muse":
             raise CodeSenseiError("provider_unavailable", "This provider has no implemented local task adapter.", exit_code=3)
         from .muse_successor import plan
         return plan(self._store, predecessor=predecessor, reason=reason)
 
-    def provider_successor(self, provider="muse", *, predecessor, key, plan_digest, output, reason="timeout"):
+    def provider_successor(self, provider=None, *, predecessor, key, plan_digest, output, reason="timeout"):
+        if provider is None:
+            provider = self._retained_provider(predecessor)
         if provider != "muse":
             raise CodeSenseiError("provider_unavailable", "This provider has no implemented local task adapter.", exit_code=3)
         from .muse_successor import execute
         return execute(self._store, predecessor=predecessor, key=key, plan_digest=plan_digest, output=output, reason=reason)
 
-    def provider_result_recovery_plan(self, provider="muse", *, run_id):
+    def provider_result_recovery_plan(self, provider=None, *, run_id):
         """Inspect sealed completion evidence without dispatch or staging."""
+        if provider is None:
+            provider = self._retained_provider(run_id)
         if provider != "muse":
             raise CodeSenseiError("provider_unavailable", "This provider has no implemented complete-result recovery adapter.", exit_code=3)
         from .muse_result_recovery import plan
         return plan(self._store, run_id=run_id)
 
-    def recover_provider_result(self, provider="muse", *, run_id, key, plan_digest, output):
+    def recover_provider_result(self, provider=None, *, run_id, key, plan_digest, output):
         """Stage a separately recorded recovered proposal; never run a model."""
+        if provider is None:
+            provider = self._retained_provider(run_id)
         if provider != "muse":
             raise CodeSenseiError("provider_unavailable", "This provider has no implemented complete-result recovery adapter.", exit_code=3)
         from .muse_result_recovery import recover
@@ -596,14 +705,16 @@ class RunService:
         from .staged_workflow import prepare_code_task
         return prepare_code_task(self._store, task_input=task_input, operation_key=operation_key)
 
-    def resolve_stage_route(self, config, stage, *, available_routes=None, required_capabilities=()):
+    def resolve_stage_route(self, config, stage, *, available_routes=None, required_capabilities=(), repository=None):
         """Resolve an exact stage route offline without hidden fallback or dispatch authority."""
-        from .staged_workflow import resolve_stage_route
+        from .llm_routing import CodeRouteOverrides
+        from .staged_workflow import STAGE_CONFIG_SCHEMA, resolve_stage_route
         return resolve_stage_route(
-            config,
+            config if config is not None else {"schema": STAGE_CONFIG_SCHEMA},
             stage,
             available_routes=available_routes,
             required_capabilities=required_capabilities,
+            routing=CodeRouteOverrides.load(repository or Path.cwd()),
         )
 
     def project_stage_input(self, stage, request, *, sanitizer=None):
@@ -636,14 +747,16 @@ class RunService:
         from .staged_workflow import inspect_staged_workflow
         return inspect_staged_workflow(self._store, run_id=run_id)
 
-    def explain_staged_workflow(self, config, *, overlay=None, overlay_dir=None, available_routes=None):
+    def explain_staged_workflow(self, config, *, overlay=None, overlay_dir=None, available_routes=None, repository=None):
         """Inspect the resolved effective staged workflow offline (zero calls, zero writes)."""
         from .persona_workflow import explain_staged_workflow as _explain
+        from .staged_workflow import STAGE_CONFIG_SCHEMA
         return _explain(
-            config,
+            config if config is not None else {"schema": STAGE_CONFIG_SCHEMA},
             overlay=overlay,
             overlay_dir=overlay_dir,
             available_routes=available_routes,
+            repository=repository or Path.cwd(),
         )
 
     def run_staged_workflow(

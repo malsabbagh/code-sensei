@@ -162,7 +162,7 @@ class InterruptedSuccessorTests(unittest.TestCase):
         self.absent = self.enterContext(patch.object(recovery, 'receipt_is_alive', return_value=False))
 
     def configure(self,**changes):
-        return self.service.configure_provider('muse', {'executable':str(self.c.binary),'account_home':str(self.c.home),
+        return self.service.configure_provider('muse', {'model':'muse-wonder-full-1.0','reasoning_effort':'high','executable':str(self.c.binary),'account_home':str(self.c.home),
             'muse_home':str(self.c.data),'attempt_seconds':1440,'capture_profile':'megabyte-proposal',
             'max_output_bytes':67108864,'max_protocol_records':131072,'max_proposal_bytes':1048576,**changes})
 

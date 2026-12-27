@@ -60,7 +60,7 @@ class QualificationShardTests(unittest.TestCase):
         self.assertFalse((tests | docs) - set(inventory['sdist_sources']))
         manifest = set((root / 'MANIFEST.in').read_text().splitlines())
         self.assertTrue({'include ' + path for path in tests | docs} <= manifest)
-        inputs = docs | {'tools/qualify_installed.py', 'tools/qualify_runtime.py',
+        inputs = docs | {'.sensei.yml', 'tools/qualify_installed.py', 'tools/qualify_runtime.py',
                          'tools/qualify_handoff.py', 'requirements-dev.lock'} | {
             path for path in inventory['sdist_sources']
             if path.startswith('tests/') and path not in {'tests/test_distribution.py', 'tests/test_skills.py'}}
@@ -69,6 +69,7 @@ class QualificationShardTests(unittest.TestCase):
             work = Path(directory)
             observed = qualifier.snapshot_harness(root, work)
             qualifier.verify_harness(work, observed)
+            self.assertEqual((work / '.sensei.yml').read_bytes(), (root / '.sensei.yml').read_bytes())
             self.assertEqual({path.relative_to(work).as_posix() for path in (work / 'docs').iterdir()}, docs)
             for path in docs:
                 self.assertEqual((work / path).read_bytes(), (root / path).read_bytes())
@@ -98,7 +99,7 @@ class QualificationShardTests(unittest.TestCase):
         q = self.shards
         binding = {'run_id': '1234', 'run_attempt': '2', 'event': 'pull_request',
                    'source_commit': 'c' * 40, 'source_tree': 'd' * 40,
-                   'source_files': {name: 'a' * 64 for name in ('requirements-dev.lock', *qualifier.HARNESS_DOCS,
+                   'source_files': {name: 'a' * 64 for name in ('.sensei.yml', 'requirements-dev.lock', *qualifier.HARNESS_DOCS,
                        'tools/qualify_installed.py', 'tools/qualify_runtime.py', 'tools/qualify_handoff.py', 'tests/test_a.py')}}
         producer = binding | {'format_version': 1, 'os_profile': system, 'python_profile': python,
             'producer_job_key': f'producer / {system} / Python {python}',
@@ -944,7 +945,7 @@ build-backend = "setuptools.build_meta"
 name = "code-sensei"
 version = "0.1.0a1"
 requires-python = ">=3.11,<3.15"
-dependencies = ["jsonschema>=4.26,<5"]
+dependencies = ["jsonschema>=4.26,<5", "PyYAML>=6.0.3,<7"]
 license = "MIT"
 license-files = ["LICENSE"]
 [project.optional-dependencies]
@@ -1102,7 +1103,7 @@ packages = ["code_sensei"]
             root = Path(directory) / 'source'
             work = Path(directory) / 'work'
             root.mkdir(); work.mkdir()
-            files = {'tools/qualify_installed.py': b'original qualifier', 'requirements-dev.lock': b'original lock',
+            files = {'.sensei.yml': b'schema: 1', 'tools/qualify_installed.py': b'original qualifier', 'requirements-dev.lock': b'original lock',
                      'tools/qualify_runtime.py': b'original runtime qualifier',
                      'tools/qualify_handoff.py': b'original handoff preparation tool',
                      **{path: b'original doc' for path in qualifier.HARNESS_DOCS},
@@ -1113,7 +1114,7 @@ packages = ["code_sensei"]
             (root / 'distribution-inventory.json').write_text(json.dumps({'sdist_sources': sorted(files)}))
             expected = qualifier.snapshot_harness(root, work)
             qualifier.verify_harness(work, expected)
-            for relative in ('qualify_installed.py', 'requirements-dev.lock', 'installed-tests/test_a.py',
+            for relative in ('.sensei.yml', 'qualify_installed.py', 'requirements-dev.lock', 'installed-tests/test_a.py',
                              'tools/qualify_runtime.py',
                              'tools/qualify_handoff.py',
                              *qualifier.HARNESS_DOCS,
@@ -1568,6 +1569,7 @@ packages = ["code_sensei"]
     def test_metadata_rejects_unapproved_contact_and_source_urls(self):
         metadata = (b"Name: code-sensei\nVersion: 0.1.0a1\nRequires-Python: >=3.11,<3.15\n"
                     b"Requires-Dist: jsonschema<5,>=4.26\n"
+                    b"Requires-Dist: PyYAML<7,>=6.0.3\n"
                     b'Requires-Dist: review-sensei==0.9.5; extra == "review"\n'
                     b"Provides-Extra: review\nLicense-Expression: MIT\nLicense-File: LICENSE\n")
         auditor._metadata(metadata)
@@ -1578,6 +1580,7 @@ packages = ["code_sensei"]
     def test_metadata_rejects_missing_substituted_and_duplicate_license_fields(self):
         metadata = (b"Name: code-sensei\nVersion: 0.1.0a1\nRequires-Python: >=3.11,<3.15\n"
                     b"Requires-Dist: jsonschema<5,>=4.26\n"
+                    b"Requires-Dist: PyYAML<7,>=6.0.3\n"
                     b'Requires-Dist: review-sensei==0.9.5; extra == "review"\n'
                     b"Provides-Extra: review\nLicense-Expression: MIT\nLicense-File: LICENSE\n")
         auditor._metadata(metadata)
@@ -1676,7 +1679,7 @@ packages = ["code_sensei"]
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory) / "source"
             root.mkdir()
-            files = {"tools/qualify_installed.py": b"synthetic harness", "requirements-dev.lock": b"first lock",
+            files = {".sensei.yml": b"schema: 1", "tools/qualify_installed.py": b"synthetic harness", "requirements-dev.lock": b"first lock",
                      "tools/qualify_runtime.py": b"first runtime qualifier",
                      "tools/qualify_handoff.py": b"first handoff preparation tool",
                      **{path: b"first doc" for path in qualifier.HARNESS_DOCS},

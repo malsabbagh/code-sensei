@@ -183,6 +183,67 @@ class StagedRunnerTest(unittest.TestCase):
         self.addCleanup(self.store.close)
         self.addCleanup(self._tmp.cleanup)
 
+    def test_native_qualification_omission_preserves_original_replay_identity(self):
+        from code_sensei.staged_workflow import validate_stage_config
+        from code_sensei.validation import digest
+
+        repo, base = _init_repo(self.root)
+        config = _config()
+        config["named_routes"] = {"other": {"provider": "codex", "model": "other"}}
+        named = [config["default_route"], config["stage_overrides"]["Coder"], config["named_routes"]["other"]]
+        for i, route in enumerate(named):
+            route["profile_id"] = f"native-{i}"
+            route["qualified"] = True
+        # Prior receipts normalized an omitted flag to true. That shape is
+        # still needed when matching a historical native-only operation.
+        expected = digest(validate_stage_config(config), exclude_digest=False)
+        for route in named:
+            del route["qualified"]
+        with mock.patch("code_sensei.staged_runner._check_replay", return_value={"replayed": True}) as check:
+            result = run_staged_workflow(
+                self.store, repository=repo, base_commit=base, config=config, task=_task(),
+                run_id=str(uuid.uuid4()), operation_key="original-native-qualification",
+            )
+        self.assertTrue(result["replayed"])
+        self.assertEqual(check.call_args.kwargs["config_digest"], expected)
+
+    def test_explicit_reasoning_requires_exact_stage_capability(self):
+        from code_sensei.llm_routing import CodeRouteOverrides
+        from code_sensei.staged_workflow import resolve_stage_route
+        config = _config()
+        coder = config["stage_overrides"]["Coder"]
+        chosen = CodeRouteOverrides.load(environ={"SENSEI_CODE_CODER_REASONING": "xhigh"})
+        with self.assertRaises(CodeSenseiError) as caught:
+            resolve_stage_route(config, "Coder", routing=chosen)
+        self.assertEqual(caught.exception.code, "llm_route_incompatible")
+        self.assertEqual(caught.exception.effect_outcome, "not_sent")
+        coder["capabilities"].append("reasoning:xhigh")
+        resolved = resolve_stage_route(config, "Coder", routing=chosen)
+        self.assertEqual(resolved["requested_route"]["reasoning"], "xhigh")
+        self.assertEqual(resolved["requested_route"]["native_reasoning_effort"], "xhigh")
+        coder["capabilities"].append("reasoning:off")
+        off = CodeRouteOverrides.load(environ={"SENSEI_CODE_CODER_REASONING": "off"})
+        with self.assertRaises(CodeSenseiError) as unsupported:
+            resolve_stage_route(config, "Coder", routing=off)
+        self.assertEqual(unsupported.exception.code, "llm_route_incompatible")
+
+    def test_new_staged_pair_cannot_inherit_former_capabilities(self):
+        repo, base = _init_repo(self.root)
+        config = _config()
+        (repo / ".sensei.yml").write_text(
+            "schema: 1\nllm:\n  tools:\n    code:\n      stages:\n"
+            "        coder: {provider: codex, model: another-coder}\n",
+            encoding="utf-8",
+        )
+        with mock.patch("code_sensei.staged_runner._invoke_stage") as dispatch:
+            with self.assertRaises(CodeSenseiError) as caught:
+                run_staged_workflow(
+                    self.store, repository=repo, base_commit=base, config=config, task=_task(),
+                    run_id=str(uuid.uuid4()), operation_key="missing-exact-capability",
+                )
+        dispatch.assert_not_called()
+        self.assertEqual(caught.exception.code, "stage_route_unavailable")
+
     def test_full_cycle_with_deliberate_defect_repair_handoff_and_replay(self) -> None:
         repo, base = _init_repo(self.root, with_secret=True)
         run_id = str(uuid.uuid4())
@@ -370,8 +431,18 @@ class StagedRunnerTest(unittest.TestCase):
         self.assertEqual(len(calls), 0)
         self.assertEqual(replayed["handoff"]["digest"], result["handoff"]["digest"])
 
-        # Replay via replay_staged_workflow matches identically.
-        replayed2 = replay_staged_workflow(self.store, run_id=run_id)
+        # Replay consumes the original receipts, not ambient settings; use
+        # the cross-tool fixture's changed-env case against actual durable data.
+        vectors = json.loads((Path(__file__).parent / "fixtures/llm-routing/route-conformance-v1.json").read_bytes())
+        vector = next(item for item in vectors["vectors"] if item["id"] == "replay_retains_original_identity")
+        with mock.patch.dict(os.environ, vector["env_after_admission"]), mock.patch(
+                "code_sensei.llm_routing.CodeRouteOverrides.load") as resolve:
+            replayed2 = replay_staged_workflow(self.store, run_id=run_id)
+        resolve.assert_not_called()
+        admitted = result["stage_receipts"]["Coder"]["receipts"][-1]["requested_route"]
+        replayed_route = replayed2["stage_receipts"]["Coder"]["receipts"][-1]["requested_route"]
+        self.assertEqual(admitted, replayed_route)
+        self.assertEqual(replayed2["new_model_calls"], vector["expect"]["replay_calls"])
         self.assertTrue(replayed2["replayed"])
         self.assertEqual(replayed2["new_model_calls"], 0)
         self.assertEqual(replayed2["handoff"]["digest"], result["handoff"]["digest"])
@@ -620,6 +691,29 @@ class StagedRunnerTest(unittest.TestCase):
             )
         self.assertEqual(ctx.exception.code, "stage_invariant_violation")
 
+    def test_unsupported_late_provider_refuses_before_planning(self):
+        from code_sensei.persona_workflow import explain_staged_workflow
+        repo, base = _init_repo(self.root)
+        config = _config()
+        reviewer = config["stage_overrides"]["SelfReviewer"]
+        reviewer.update(provider="unimplemented", model="test-model", route_mode="live_provider")
+        with self.subTest(command="explain"):
+            with self.assertRaises(CodeSenseiError) as refused:
+                explain_staged_workflow(config, repository=repo)
+            self.assertEqual(refused.exception.code, "stage_route_unavailable")
+        # Even old deterministic configs must have real dispatchers for a
+        # run without an injected executor. Never reach the earlier planner.
+        del reviewer["route_mode"]
+        with mock.patch("code_sensei.staged_runner._invoke_stage", side_effect=AssertionError("unexpected call")) as invoke:
+            with self.assertRaises(CodeSenseiError) as refused:
+                run_staged_workflow(
+                    self.store, repository=repo, base_commit=base, config=config, task=_task(),
+                    run_id=str(uuid.uuid4()), operation_key="unsupported-review",
+                )
+            self.assertEqual(refused.exception.code, "stage_route_unavailable")
+            self.assertEqual(refused.exception.effect_outcome, "not_sent")
+            invoke.assert_not_called()
+
     def test_negative_unavailable_override_has_zero_fallback(self) -> None:
         repo, base = _init_repo(self.root)
         bad_cfg = _config(
@@ -760,10 +854,12 @@ class StagedRunnerTest(unittest.TestCase):
                     model="sonnet",
                     envelope={"stage": "SelfReviewer", "payload": {}},
                     timeout_seconds=30,
+                    reasoning_effort="high",
                 )
         cmd = run_mock.call_args.args[0]
         self.assertIn("--json-schema", cmd)
         self.assertIn("--tools", cmd)
+        self.assertEqual(cmd[cmd.index("--effort") + 1], "high")
         self.assertEqual(out["observed_route"]["model"], "claude-sonnet-4-6")
         self.assertEqual(out["usage_cost"]["total_cost_usd"], "0.0025")
         canonical_bytes(out)
@@ -787,6 +883,7 @@ class StagedRunnerTest(unittest.TestCase):
 
     def test_codex_dispatcher_parses_jsonl_and_reports_unknown_model(self) -> None:
         def fake_run(cmd, **kwargs):
+            self.assertEqual(cmd[cmd.index("-c") + 1], 'model_reasoning_effort="xhigh"')
             out_idx = cmd.index("--output-last-message") + 1
             out_path = Path(cmd[out_idx])
             out_path.write_text(
@@ -806,6 +903,7 @@ class StagedRunnerTest(unittest.TestCase):
                     model="gpt-5.6-luna",
                     envelope={"stage": "SelfReviewer", "payload": {}},
                     timeout_seconds=30,
+                    reasoning_effort="xhigh",
                 )
         self.assertEqual(out["observed_route"], "unknown")
         self.assertEqual(out["usage_cost"]["usage"]["input_tokens"], 200)

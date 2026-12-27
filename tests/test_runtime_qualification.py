@@ -1474,7 +1474,8 @@ runpy.run_path(sys.argv[0],run_name="__main__")
                 requirements = dict(tool._locked_requirements(lock))
                 self.assertEqual(requirements.pop("colorama", None), "0.4.6" if platform == "win32" else None)
                 self.assertEqual(requirements["packaging"], "26.3")
-                self.assertEqual(len(requirements), 11)
+                self.assertEqual(requirements["PyYAML"], "6.0.3")
+                self.assertEqual(len(requirements), 12)
 
     def test_locked_requirement_parser_preserves_markers_and_refuses_invalid_pins(self):
         from packaging.markers import default_environment

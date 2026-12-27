@@ -883,6 +883,29 @@ class PersonaWorkflowRunnerTests(unittest.TestCase):
         ov_file.write_text(json.dumps(ov_doc), encoding="utf-8")
         return ov_file
 
+    def test_custom_advisor_model_override_does_not_change_prompt_only_persona(self):
+        repo, _ = _init_repo(self.root)
+        overlay = self._write_overlay("Compare public routes.", "Read the candidate diff.")
+        doc = json.loads(overlay.read_text())
+        # An actual custom advisor has a route scope. The SelfReviewer prompt
+        # overlay below changes only its prompt, not its independent route.
+        doc["add"][0]["id"] = "dispatch-style"
+        del doc["overrides"]["SelfReviewer"]["route"]
+        overlay.write_text(json.dumps(doc))
+        config = _config()
+        config["named_routes"]["style_model"] = {
+            "provider": "claude-code", "model": "style-mock", "route_id": "style-mock", "profile_id": "style-advisor",
+            "qualified": True, "capabilities": ["structured_output"],
+        }
+        with mock.patch.dict(os.environ, {"SENSEI_CODE_ADVISORY_DISPATCH_STYLE_MODEL": "style-mock"}):
+            explained = explain_staged_workflow(config, overlay=overlay, repository=repo)
+        observed = {stage["id"]: stage["route"] for stage in explained["stages"]}
+        self.assertEqual(observed["dispatch-style"]["model"], "style-mock")
+        self.assertEqual(observed["dispatch-style"]["source"], "provider:native.stage;model:env.stage")
+        self.assertEqual(observed["SelfReviewer"]["model"], "haiku")
+        self.assertEqual(observed["Coder"]["model"], "gpt-5.6-luna")
+        self.assertEqual(explained["invariants"]["calls_performed"], 0)
+
     def _make_executor(self, seen_calls: list[dict], *, fail_adv: bool = False):
         def executor(*, stage, route, envelope, attempt_id, output_schema):
             seen_calls.append({"stage": stage, "route": route, "envelope": envelope, "attempt_id": attempt_id})
@@ -1455,7 +1478,7 @@ class PersonaWorkflowRunnerTests(unittest.TestCase):
         cfg_file.write_text(json.dumps(_config()), encoding="utf-8")
         ov_file = self._write_overlay("CLI prompt.", "CLI SR prompt.")
 
-        rc, out = _run_cli("staged-workflow", "explain", "--config", str(cfg_file), "--json")
+        rc, out = _run_cli("staged-workflow", "explain", "--repository", str(self.root), "--config", str(cfg_file), "--json")
         self.assertEqual(rc, 0)
         self.assertEqual(out["data"]["recipe"], DEFAULT_RECIPE_ID)
         self.assertFalse(out["data"]["overlay_applied"])
@@ -1463,6 +1486,7 @@ class PersonaWorkflowRunnerTests(unittest.TestCase):
 
         rc_ov, out_ov = _run_cli(
             "staged-workflow", "explain",
+            "--repository", str(self.root),
             "--config", str(cfg_file),
             "--overlay", str(ov_file),
             "--json",
@@ -1480,6 +1504,7 @@ class PersonaWorkflowRunnerTests(unittest.TestCase):
         bad_ov.write_text(json.dumps({"recipe": DEFAULT_RECIPE_ID, "bogus": 1}), encoding="utf-8")
         rc_bad, out_bad = _run_cli(
             "staged-workflow", "explain",
+            "--repository", str(self.root),
             "--config", str(cfg_file),
             "--overlay", str(bad_ov),
             "--json",
@@ -1488,7 +1513,7 @@ class PersonaWorkflowRunnerTests(unittest.TestCase):
         self.assertEqual(out_bad["errors"][0]["code"], "persona_overlay_invalid")
 
         with RunService(self.root / "svc-state") as svc:
-            svc_exp = svc.explain_staged_workflow(_config(), overlay=ov_file)
+            svc_exp = svc.explain_staged_workflow(_config(), overlay=ov_file, repository=self.root)
             self.assertEqual(svc_exp["effective_workflow_digest"], out_ov["data"]["effective_workflow_digest"])
 
 

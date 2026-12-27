@@ -629,7 +629,9 @@ def harness_inputs(source_files: Collection[str]) -> set[str]:
     """
     if not HARNESS_DOCS.issubset(source_files):
         raise ValueError("missing installed harness documentation")
-    return {"tools/qualify_installed.py", "tools/qualify_runtime.py", "tools/qualify_handoff.py",
+    if ".sensei.yml" not in source_files:
+        raise ValueError("missing repository routing preferences for installed tests")
+    return {".sensei.yml", "tools/qualify_installed.py", "tools/qualify_runtime.py", "tools/qualify_handoff.py",
             "requirements-dev.lock", *HARNESS_DOCS} | {
         path for path in source_files
         if path.startswith("tests/") and path not in {"tests/test_distribution.py", "tests/test_skills.py"}}
@@ -642,6 +644,8 @@ def snapshot_harness(source: Path, work: Path) -> str:
     values = {relative: (source / relative).read_bytes() for relative in sorted(inputs)}
     (work / "qualify_installed.py").write_bytes(values["tools/qualify_installed.py"])
     (work / "requirements-dev.lock").write_bytes(values["requirements-dev.lock"])
+    # Tests exercise checkout preferences as input, never as wheel defaults.
+    (work / ".sensei.yml").write_bytes(values[".sensei.yml"])
     (work / "tools").mkdir()
     (work / "tools" / "qualify_runtime.py").write_bytes(values["tools/qualify_runtime.py"])
     (work / "tools" / "qualify_handoff.py").write_bytes(values["tools/qualify_handoff.py"])
@@ -711,7 +715,7 @@ def verify_harness(work: Path, expected_sha256: str):
         relative = row['path']
         if not isinstance(relative, str) or Path(relative).is_absolute() or '..' in Path(relative).parts:
             raise ValueError('invalid frozen harness path')
-        if relative in {'tools/qualify_installed.py', 'requirements-dev.lock'}:
+        if relative in {'tools/qualify_installed.py', 'requirements-dev.lock', '.sensei.yml'}:
             paths = [work / Path(relative).name]
         elif relative in HARNESS_DOCS:
             recorded_docs.add(relative)
@@ -734,6 +738,8 @@ def verify_harness(work: Path, expected_sha256: str):
     actual = {str(p.relative_to(work / 'installed-tests')) for p in (work / 'installed-tests').rglob('*') if p.is_file()}
     if installed_paths != actual:
         raise ValueError('frozen installed test inventory changed')
+    if not any(row["path"] == ".sensei.yml" for row in manifest):
+        raise ValueError("missing frozen routing preferences")
     if recorded_docs != HARNESS_DOCS:
         raise ValueError('frozen installed documentation inventory changed')
 

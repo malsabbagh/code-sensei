@@ -139,8 +139,8 @@ def load_json(path: str | Path, *, max_bytes: int = MAX_DOCUMENT_BYTES) -> dict[
     return loads(data, max_bytes=max_bytes)
 
 
-def load_json_list(path: str | Path, *, max_bytes: int = MAX_DOCUMENT_BYTES) -> list[Any]:
-    """Read a strict, bounded UTF-8 JSON array without floats or duplicate keys."""
+def load_json_container(path: str | Path, *, max_bytes: int = MAX_DOCUMENT_BYTES) -> dict[str, Any] | list[Any]:
+    """Read one bounded JSON object or array without floats or duplicate keys."""
     limit = min(max_bytes, MAX_DOCUMENT_BYTES)
     try:
         with Path(path).open("rb") as handle:
@@ -155,9 +155,17 @@ def load_json_list(path: str | Path, *, max_bytes: int = MAX_DOCUMENT_BYTES) -> 
         raise
     except (ValueError, UnicodeError, RecursionError) as exc:
         raise _invalid("The input is not a bounded UTF-8 JSON document.", "invalid_json") from exc
+    if type(value) not in (dict, list):
+        raise _invalid("A JSON object or array root is required.")
+    _bounded(value)
+    return value
+
+
+def load_json_list(path: str | Path, *, max_bytes: int = MAX_DOCUMENT_BYTES) -> list[Any]:
+    """Read a strict, bounded UTF-8 JSON array without floats or duplicate keys."""
+    value = load_json_container(path, max_bytes=max_bytes)
     if type(value) is not list:
         raise _invalid("A JSON array root is required.")
-    _bounded(value)
     return value
 
 
