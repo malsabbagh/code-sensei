@@ -12,6 +12,7 @@ from pathlib import Path
 from . import requirement_handoff as requirements, story_routing as routing
 from .architecture_evidence import closed, document, h, instant, label, manifest, preview, require
 from .errors import CodeSenseiError
+from .llm_routing import CodeRouteOverrides
 from .paths import safe_relative
 from .staged_runner import replay_staged_workflow, run_staged_workflow
 from .staged_workflow import STAGE_CONFIG_SCHEMA, resolve_stage_route
@@ -76,7 +77,11 @@ def _plan(args, view):
     config = _stage_config(route)
     require(all(label(route[k]) for k in ("model", "profile_id", "route_id", "harness", "provider")),
             "no_qualified_route")
-    resolved = [resolve_stage_route(config, stage, required_capabilities=[cap]) for stage, cap in _STAGES]
+    # Preview the same pinned, single-pass budget that the staged runner records.
+    timeout_seconds = 120
+    projection = CodeRouteOverrides.load(environ={}).with_limits({"timeout_seconds": timeout_seconds})
+    resolved = [resolve_stage_route(config, stage, required_capabilities=[cap],
+                                    routing=projection, max_repairs=0) for stage, cap in _STAGES]
     require(route["provider"] in ("codex", "claude-code") and route["route_mode"] == "live_provider"
             and route["harness"] == route["provider"] and route["qualified"] is True
             and route["health"] == "healthy" and {"plan", "edit", "review"} <= set(route["capabilities"]),
@@ -86,7 +91,7 @@ def _plan(args, view):
     require(executable and Path(executable).is_absolute(), "stage_route_unavailable")
     return dict(plan=plan, resolved_routes=resolved, executable=executable, executable_sha256=fingerprint(executable),
                 python=sys.executable, python_sha256=fingerprint(sys.executable),
-                max_attempts=1, max_repairs=0, max_stage_calls=3, timeout_seconds=120,
+                max_attempts=1, max_repairs=0, max_stage_calls=3, timeout_seconds=timeout_seconds,
                 manager_sha256=document(args.manager)[1] if args.manager else None)
 
 

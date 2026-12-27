@@ -109,7 +109,18 @@ def read_pinned_sources(
     snippets = []
     for path, oid, size in selected:
         if size > MAX_DOCUMENT_BYTES:
-            raise capacity_error("source text field", size, MAX_DOCUMENT_BYTES)
+            # The complete source is one JSON string during projection and
+            # screening. Only the sanitized representation may be paged.
+            raise CodeSenseiError(
+                "stage_input_capacity",
+                f"One selected source needs {size} UTF-8 bytes. Whole-file validation and "
+                f"screening allow {MAX_DOCUMENT_BYTES} bytes per string before paging. "
+                f"The aggregate max_source_bytes={max_source_bytes} cannot raise this limit. "
+                "No partial request was sent.",
+                recovery=[{"action": "review_source_file_size", "field": "whole_source_utf8_bytes",
+                           "required_bytes": size, "allowed_bytes": MAX_DOCUMENT_BYTES,
+                           "max_source_bytes": max_source_bytes, "complete": False}],
+            )
         raw = git(repo_path, "cat-file", "blob", oid, binary=True, failure_code="git_source_mismatch")
         if len(raw) != size:
             raise CodeSenseiError("git_source_mismatch", "A pinned source blob differs from its listed size.")

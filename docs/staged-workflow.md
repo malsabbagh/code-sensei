@@ -168,6 +168,14 @@ separately configured live stages inside isolated detached Git worktrees:
   The local manifest records file count, byte totals, path hashes and content
   hashes. `source_coverage.manifest_sha256` identifies the stored manifest.
   The source text remains in the pinned repository.
+- **Whole-file limit before paging.** Each file passes through JSON
+  validation and screening as one UTF-8 string. This preserves the full
+  context across future page boundaries. Each string must fit 1,048,576
+  bytes. For example, a 1,048,577-byte file with a 2 MiB source budget
+  stops before dispatch. The `stage_input_capacity` recovery entry names
+  `whole_source_utf8_bytes` and reports `required_bytes`, `allowed_bytes`
+  and the separate aggregate `max_source_bytes`. Raising the aggregate
+  source or prompt budget cannot change the individual string limit.
 - **Ordered source batches.** After whole-field sanitization, the runner packs
   complete files into 256 KiB pages. For a larger file, consecutive pieces
   preserve every UTF-8 character and newline. `source_coverage.entries` and

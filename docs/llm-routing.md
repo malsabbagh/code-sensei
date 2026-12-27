@@ -157,8 +157,11 @@ require their sealed native profiles.
 
 The stage wire and process capture each have an 8 MiB local ceiling. Public
 v1 documents, individual JSON strings and JSON arrays retain their 1 MiB,
-1 MiB and 4096-item bounds respectively. These byte counts make no prediction
-about provider context capacity. Set `provider_options.claude-code.max_turns`
+1 MiB and 4096-item bounds respectively. Each source file is validated and
+screened as one string [before paging](staged-workflow.md). Increasing
+`max_source_bytes` allows more total source across files. Pages share one
+executor request. These byte counts make no prediction about provider context
+capacity. Set `provider_options.claude-code.max_turns`
 on the exact selected profile for 1–64 Claude turns, default 3. Turns inside
 the CLI are distinct from controller launches and confirmed billable calls.
 

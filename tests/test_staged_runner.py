@@ -224,6 +224,29 @@ class StagedRunnerTest(unittest.TestCase):
                 self.assertEqual(caught.exception.effect_outcome, "not_sent")
                 dispatch.assert_not_called()
 
+    def test_one_multibyte_source_over_the_whole_field_bound_stops_before_paging(self):
+        repo, _ = _init_repo(self.root)
+        raw = ("é" * 524288 + "\n").encode("utf-8")
+        (repo / "src" / "large.txt").write_bytes(raw)
+        _git(repo, "add", "src")
+        _git(repo, "commit", "-m", "One oversized source field")
+        executor = mock.Mock(side_effect=AssertionError("an incomplete request must not be sent"))
+        with self.assertRaises(CodeSenseiError) as caught:
+            run_staged_workflow(
+                self.store, repository=repo, base_commit=_git(repo, "rev-parse", "HEAD"),
+                config=_config(), task=_task(), run_id=str(uuid.uuid4()),
+                operation_key="whole-source-field", stage_executor=executor,
+                invocation={"max_source_bytes": 2097152, "max_input_bytes": 3145728},
+            )
+        error = caught.exception
+        self.assertEqual((error.code, error.effect_outcome), ("stage_input_capacity", "not_sent"))
+        self.assertEqual(error.recovery[0]["field"], "whole_source_utf8_bytes")
+        self.assertEqual(error.recovery[0]["required_bytes"], 1048577)
+        self.assertEqual(error.recovery[0]["allowed_bytes"], 1048576)
+        self.assertEqual(error.recovery[0]["max_source_bytes"], 2097152)
+        self.assertIn("before paging", error.message)
+        executor.assert_not_called()
+
     def test_stage_operational_fields_resolve_independently(self):
         from code_sensei.persona_workflow import explain_staged_workflow
 
