@@ -629,7 +629,7 @@ class ProviderOwnerTests(unittest.TestCase):
             plan = self.service.prepare_provider_task("codex", request=self.request())
             budget = self.service.provider_budget("codex", request=self.request())
             self.assertEqual(plan["digest"], budget["plan_digest"])
-            self.assertEqual(budget["capacity"]["required_workspace_entries"], 2)
+            self.assertEqual(budget["capacity"]["required_workspace_entries"], 1 + owner.codex_git_entry_floor(1))
             self.assertFalse(budget["response_fit_guaranteed"])
             native.assert_not_called()
         self.assertEqual(self.service._store.db.execute("SELECT count(*) FROM settings WHERE name LIKE 'configured-provider-claim:%'").fetchone()[0], 0)
@@ -639,13 +639,16 @@ class ProviderOwnerTests(unittest.TestCase):
         from code_sensei.local_provider_workspace import _MAX_ENTRIES
 
         self.configure()
-        request = self.request(read_paths=[f"ref-{i}" for i in range(_MAX_ENTRIES)],
-                               task_limits={"max_read_paths": _MAX_ENTRIES})
+        # The files and .git itself fit exactly. Even .git/HEAD cannot fit.
+        count = _MAX_ENTRIES - 1
+        request = self.request(read_paths=[f"ref-{i}" for i in range(count)],
+                               task_limits={"max_read_paths": count})
         with (patch.object(workspace, "_git", wraps=workspace._git) as run_git,
               patch.object(owner, "_process") as native, self.assertRaises(CodeSenseiError) as caught):
             self.service.provider_budget("codex", request=request)
         self.assertEqual(caught.exception.code, "provider_capacity_insufficient")
         self.assertIn(f"workspace_entry_limit={_MAX_ENTRIES}", str(caught.exception))
+        self.assertIn(f"at least {count + owner.codex_git_entry_floor(1)} entries", str(caught.exception))
         self.assertFalse(any(c.args[1] in ("ls-tree", "cat-file") for c in run_git.call_args_list))
         native.assert_not_called()
         self.assertEqual(self.claims(), 0)
@@ -657,10 +660,10 @@ class ProviderOwnerTests(unittest.TestCase):
         from code_sensei.cli import main
         from code_sensei.local_provider_workspace import _MAX_ENTRIES
 
-        # Each branch has 31 directories and a file. Two more files share
-        # the first parent chain. A proposed new file is absent at setup.
-        branches = [f"ref{i}/" + "dir/" * 30 for i in range(32)]
-        reads = [base + "doc.txt" for base in branches] + [branches[0] + "other.txt"]
+        # 31 branches of 32 entries and 31 files in a shared directory.
+        # The 1,023 existing entries fit only if Git contents are omitted.
+        branches = [f"ref{i}/" + "dir/" * 30 for i in range(31)]
+        reads = [base + "doc.txt" for base in branches] + [branches[0] + f"other{i}.txt" for i in range(30)]
         existing = branches[0] + "edit.txt"
         for path in [*reads, existing]:
             target = self.repo / path
@@ -682,7 +685,8 @@ class ProviderOwnerTests(unittest.TestCase):
             cap = report["capacity"]
             self.assertEqual(cap["blocking_limits"], ["workspace_entry_limit"])
             self.assertEqual(cap["workspace_entry_limit"], _MAX_ENTRIES)
-            required = len(branches) * 32 + 2 + 1
+            # All files share one Git blob. The new output has no preimage.
+            required = len(branches) * 32 + 31 + owner.codex_git_entry_floor(1, tree_depth=31)
             self.assertEqual(cap["required_workspace_entries"], required)
             self.assertEqual(list(owner.capacity_shortfalls(report["limits"], cap)),
                              [("workspace_entry_limit", _MAX_ENTRIES, required)])
@@ -889,6 +893,9 @@ class ProviderOwnerTests(unittest.TestCase):
 
         def process(config, prepared, invocation, **callbacks):
             workspace = Path(prepared["workspace"])
+            required = budget["capacity"]["required_workspace_entries"]
+            self.assertGreaterEqual(required, 2 * len(references) + 3)  # files, unique blobs, Git, tree, commit
+            self.assertLessEqual(required, sum(1 for _ in workspace.rglob("*")))
             for name, content in references.items():
                 staged = workspace / name
                 self.assertEqual(staged.read_bytes(), content.encode(), name)

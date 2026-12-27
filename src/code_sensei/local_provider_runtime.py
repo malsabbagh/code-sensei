@@ -17,12 +17,12 @@ import uuid
 
 from .artifact_io import read_regular, _parent, _unchanged_directories
 from .errors import CodeSenseiError
-from .local_provider_artifacts import proposal_shapes, validate_response
+from .local_provider_artifacts import _blob, proposal_shapes, validate_response
 from .local_sanitizer import privacy_task
 from .local_provider_capture import PrivateCapture
 from .local_provider_contract import ProviderLimits
-from .local_provider_tasks import (MAX_WRITABLE_PATHS, TASK_DEFAULTS, prepare_task, render_prompt,
-                                   task_limits_for, verify_task)
+from .local_provider_tasks import (MAX_WRITABLE_PATHS, TASK_DEFAULTS, codex_git_entry_floor,
+                                   prepare_task, render_prompt, task_limits_for, verify_task)
 from .process import ProcessBoundaryError, fingerprint, minimal_environment, run_bounded
 from .sanitization import SANITIZATION_MODES, SanitizationSession
 from .store import identifier, key_check, now
@@ -202,12 +202,16 @@ def _observe_request(config, request, *, session, mode, measurements=None):
 
 
 def _workspace_entry_floor(plan):
-    """Count selected files, their distinct parents and the Codex Git directory."""
-    files = sorted(path for role in ("read_context", "writable_outputs")
-                   for path, snapshot in plan[role].items() if snapshot is not None)
-    count = 1  # The workspace also contains .git. Its contents depend on Git.
+    """Count selected files, their distinct parents and mandatory Git entries."""
+    files = {path: snapshot for role in ("read_context", "writable_outputs")
+             for path, snapshot in plan[role].items() if snapshot is not None}
+    # The workspace stores projected bytes, which can differ from source blobs.
+    blobs = {_blob(snapshot["content"].encode()) for snapshot in files.values()}
+    buckets = {oid[:2] for oid in blobs}
+    count = codex_git_entry_floor(len(blobs), object_directories=max(1, len(buckets)),
+                                 tree_depth=max((path.count("/") for path in files), default=0))
     previous = ""
-    for path in files:
+    for path in sorted(files):
         # Sorted paths sharing a directory are adjacent. Count only complete
         # directory prefixes, without allocating a string for every ancestor.
         count += 1 + path.count("/") - os.path.commonprefix((previous, path)).count("/")

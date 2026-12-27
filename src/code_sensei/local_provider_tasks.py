@@ -40,6 +40,15 @@ def _fail(code, message):
     raise CodeSenseiError(code, message, exit_code=3, effect_outcome="not_sent")
 
 
+def codex_git_entry_floor(blob_count, *, object_directories=1, tree_depth=0):
+    """Minimum inventory for the fresh, unpacked Git snapshot made by workspace setup."""
+    fixed = (".git", ".git/HEAD", ".git/config", ".git/index", ".git/refs",
+             ".git/objects", ".git/objects/info", ".git/objects/pack")
+    # The commit and root tree always exist, even for a new output alone.
+    # A deepest path needs a distinct tree at each level. Siblings can share trees.
+    return len(fixed) + object_directories + 2 + tree_depth + blob_count
+
+
 def _text(value, name, maximum=256):
     try:
         size = len(value.encode("utf-8")) if type(value) is str else maximum + 1
@@ -240,10 +249,11 @@ def _observe_raw_plan(repository, *, base_commit, task, provider, model, reasoni
     if provider == "codex":
         from .local_provider_workspace import _MAX_ENTRIES
 
-        # Every read must exist and the workspace also needs its Git directory.
-        if len(reads) + 1 > _MAX_ENTRIES:
+        # Reads must exist. Until observed, they might all share one blob.
+        required = len(reads) + codex_git_entry_floor(int(bool(reads)))
+        if required > _MAX_ENTRIES:
             _fail("provider_capacity_insufficient",
-                  f"The references and Git directory need at least {len(reads) + 1} entries. "
+                  f"The references and Git metadata need at least {required} entries. "
                   f"Codex workspace_entry_limit={_MAX_ENTRIES}. Select a smaller complete scope.")
     from .workspace import git
     observed = _repository(repository)
