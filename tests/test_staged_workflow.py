@@ -461,6 +461,66 @@ class StagedWorkflowEnvelopeTests(unittest.TestCase):
         request["targeted_diagnostic"] = {"summary": "Mismatch", "excerpt": "expected 5"}
         self.assertEqual(build_coder_input(**request)["schema"], CODER_INPUT_SCHEMA)
 
+    def test_projected_failure_hash_tracks_the_emitted_diagnostic(self) -> None:
+        from code_sensei.staged_workflow import ASSERTION_JSON_EVIDENCE_SCHEMA
+
+        failure = {"check_id": "unit-tests", "outcome_ids": ["C1"], "evidence_digest": "a" * 64,
+                   "diagnostic": ["expected ", "π"], "diagnostic_sha256": _sha("expected π")}
+        request = dict(prepared_task=self.prepared, implementation_plan=self.plan, selected_step_ids=["step-1"],
+                       read_context=[], writable_outputs=["src/app.py"], qualified_skills=[], attempt_id="repair",
+                       repair_findings=self.findings, input_version=2,
+                       targeted_diagnostic={"summary": "Mismatch", "failures": [failure]})
+
+        def project(payload):
+            payload["targeted_diagnostic"]["failures"][0]["diagnostic"][1] = "projected"
+            return payload
+
+        envelope = build_coder_input(**request, sanitizer=project)
+        row, = envelope["payload"]["targeted_diagnostic"]["failures"]
+        self.assertEqual(row["diagnostic_sha256"], _sha("expected projected"))
+        self.assertEqual(row["retained_diagnostic_sha256"], _sha("expected π"))
+        self.assertEqual(failure["diagnostic"], ["expected ", "π"])
+        self.assertEqual(failure["diagnostic_sha256"], _sha("expected π"))
+
+        def drop(payload):
+            payload["targeted_diagnostic"]["failures"].clear()
+            return payload
+
+        with self.assertRaises(CodeSenseiError) as lost:
+            build_coder_input(**request, sanitizer=drop)
+        self.assertEqual(lost.exception.code, "stage_projection_invalid")
+
+        def replace_id(payload):
+            payload["targeted_diagnostic"]["failures"][0]["check_id"] = "other"
+            return payload
+
+        with self.assertRaises(CodeSenseiError) as changed:
+            build_coder_input(**request, sanitizer=replace_id)
+        self.assertEqual(changed.exception.code, "stage_projection_invalid")
+
+        report = {"schema": "sensei.code.assertion-failure/1.0", "check_id": "unit-tests",
+                  "outcome_ids": ["C1"], "expected": 5, "observed": "before"}
+        raw = json.dumps(report, sort_keys=True, separators=(",", ":"))
+        failure.update(diagnostic={"schema": ASSERTION_JSON_EVIDENCE_SCHEMA, "report_json": [raw]},
+                       diagnostic_sha256=_sha(raw))
+
+        def project_report(payload):
+            payload["targeted_diagnostic"]["failures"][0]["diagnostic"]["report_json"] = [
+                raw.replace("before", "after")]
+            return payload
+
+        envelope = build_coder_input(**request, sanitizer=project_report)
+        row, = envelope["payload"]["targeted_diagnostic"]["failures"]
+        self.assertEqual(row["diagnostic_sha256"], _sha(raw.replace("before", "after")))
+        self.assertEqual(row["retained_diagnostic_sha256"], _sha(raw))
+        for body in ("[{}]", "null"):
+            failure.update(diagnostic={"schema": ASSERTION_JSON_EVIDENCE_SCHEMA, "report_json": [body]},
+                           diagnostic_sha256=_sha(body))
+            with self.subTest(body=body):
+                with self.assertRaises(CodeSenseiError) as malformed:
+                    build_coder_input(**request)
+                self.assertEqual(malformed.exception.code, "invalid_document")
+
     def test_v2_advisory_normalizes_whole_snippets_before_paging(self) -> None:
         snippet = {"path": "src/app.py", "content": "π " * 100000}
         kwargs = dict(specialist_id="api-compatibility", role="api_advisor", before="Coder",

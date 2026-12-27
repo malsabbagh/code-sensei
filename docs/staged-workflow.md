@@ -529,8 +529,11 @@ tree:
      `report_json` strings in `sensei.code.assertion-json-evidence/1.0` in
      order without a separator, then parse the canonical JSON report.
      This keeps keys such as `messages` inside the compared data. For a
-     text failure, concatenate the chunks without a separator. The hash covers the
-     canonical report or complete UTF-8 text before paging. A single failure
+     text failure, concatenate the chunks without a separator. The field
+     `diagnostic_sha256` covers the canonical report or complete UTF-8 text
+     in the final request. If projection changes those bytes, the original
+     blob reference appears separately as `retained_diagnostic_sha256`.
+     Missing or reordered failure identities stop projection. A single failure
      also has a 400-character compatibility preview. The complete projection
      must fit the input budget. The runner requests a correction even when
      `SelfReviewer` reports clean, preserving `repair_trigger`

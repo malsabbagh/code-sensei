@@ -539,6 +539,8 @@ class Round2FailedCheckRepairTests(unittest.TestCase):
                 ("wrong-outcome", {**original, "outcome_ids": ["different"]}, True, 1, False),
                 ("equal-result", {**original, "observed": 5}, True, 1, False),
                 ("truncated", "{", True, 1, False),
+                ("array-of-objects", [{"observed": "x" * 4097}], True, 1, False),
+                ("null", None, True, 1, False),
                 ("not-declared", original, False, 1, False),
                 ("wrong-exit", original, True, 2, False),
             ]:

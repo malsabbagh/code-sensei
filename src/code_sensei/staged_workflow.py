@@ -836,6 +836,24 @@ def _normalize_diagnostic(value: Any, *, input_version: int) -> dict[str, Any] |
     return out
 
 
+def _bind_projected_diagnostics(original: Any, projected: Any) -> None:
+    """Keep the retained blob reference distinct from the bytes sent to Coder."""
+    before = original.get("failures") if type(original) is dict else None
+    after = projected.get("failures") if type(projected) is dict else None
+    if before is None and not (type(projected) is dict and "failures" in projected):
+        return
+    if type(before) is not list or type(after) is not list or len(after) != len(before):
+        _refuse("stage_projection_invalid", "Projection changed the repair failure inventory.", exit_code=2)
+    for source, row in zip(before, after, strict=True):
+        if (type(row) is not dict or row.keys() != source.keys()
+                or any(row[key] != source[key] for key in source if key != "diagnostic")):
+            _refuse("stage_projection_invalid", "Projection changed the repair evidence identity.", exit_code=2)
+        projected_hash = _diagnostic_digest(row)
+        if projected_hash != row["diagnostic_sha256"]:
+            row["retained_diagnostic_sha256"] = row["diagnostic_sha256"]
+            row["diagnostic_sha256"] = projected_hash
+
+
 def _normalize_claims(items: Any, field: str, allowed_keys: frozenset[str], required_key: str) -> list[dict[str, str] | str]:
     if type(items) not in (list, tuple):
         _refuse("stage_projection_invalid", f"{field} must be a list or tuple.", exit_code=2)
@@ -974,6 +992,8 @@ def _build_envelope(
     if type(input_version) is not int or input_version not in (1, 2):
         _refuse("stage_projection_invalid", "input_version must be 1 or 2.", exit_code=2)
     sanitized_payload, _ = _apply_sanitizer(stage, payload, sanitizer, is_advisory=is_advisory)
+    if stage == "Coder" and not is_advisory and input_version == 2:
+        _bind_projected_diagnostics(payload.get("targeted_diagnostic"), sanitized_payload.get("targeted_diagnostic"))
     # Partition only after the existing whole-field sanitization and screening.
     # All parts travel together in this request, with no additional model calls.
     source_port = "source.snippets" if is_advisory else (
