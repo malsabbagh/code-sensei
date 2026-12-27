@@ -24,6 +24,12 @@ def valid_thread_id(value) -> bool:
     return type(value) is str and _THREAD.fullmatch(value) is not None
 
 
+def minimum_record_costs():
+    """Fixed bytes and proposal copies per JSONL record. The result is a separate file."""
+    return [(len(b'{"thread_id":"a","type":"thread.started"}'), 0),
+            (len(b'{"type":"turn.completed"}'), 0)]
+
+
 class CodexEventDecoder:
     """Observe one invocation; a completed turn alone never establishes success.
 

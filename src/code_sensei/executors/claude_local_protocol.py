@@ -17,7 +17,7 @@ from ..validation import canonical_bytes
 from .claude_local_config import (
     CONTEXTS, EFFORTS, FORMATTER_FORMAT, PROVIDER_ID, check_config_binding, model_name, refuse, validate_config,
 )
-from .claude_local_formatter import FORMATTER, SchemaFormatter
+from .claude_local_formatter import FORMATTER, SchemaFormatter, minimum_record_costs as formatter_costs
 
 _MAX_INTEGER = 2**53 - 1
 
@@ -133,6 +133,17 @@ def _frame(line, *, extended=False):
         raise ValueError
     _shape(value, budget=[65536] if extended else None)
     return value
+
+
+def minimum_record_costs(config, *, session_id, echo_overhead):
+    """Measure the compact native or formatter stream, excluding line endings."""
+    init = {"type": "system", "subtype": "init", "session_id": session_id,
+            "model": config["expected_reported_model"], "tools": []}
+    terminal = {"type": "result", "subtype": "success", "session_id": session_id,
+                "is_error": False, "permission_denials": [], "structured_output": None}
+    if config["format"] == FORMATTER_FORMAT:
+        return formatter_costs(init, terminal, echo_overhead)
+    return [(len(canonical_bytes(init)), 0), (len(canonical_bytes(terminal)) - len(b"null"), 1)]
 
 
 class ClaudeLocalDecoder:
