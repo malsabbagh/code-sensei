@@ -131,7 +131,7 @@ mutate a configured profile. Keyed replay observes the original effort.
 
 ### Staged execution budgets
 
-Use `staged-workflow explain` to inspect each active route's `budget` before
+Use `staged-workflow explain --workflow-version 2` to inspect each active route's `budget` before
 running. Every field shows its requested value, source, default and effective
 limit. An explicit invocation wins, followed by stage, tool and global
 environment settings, the same three scopes in `.sensei.yml`, then native

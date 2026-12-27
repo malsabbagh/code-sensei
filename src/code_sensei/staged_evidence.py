@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import threading
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -142,6 +143,25 @@ def source_inventory(snippets: list[dict[str, str]]) -> dict[str, Any]:
             "entries": rows, "digest": digest(rows)}
 
 
+def projected_utf8_pages(raw: bytes, limit: int) -> Iterator[bytes]:
+    """Split sanitized UTF-8 at code point boundaries, preferring line breaks."""
+    if limit < 4:
+        raise ValueError("A UTF-8 page must fit one Unicode scalar.")
+    if not raw:
+        yield b""
+    start = 0
+    while start < len(raw):
+        stop = min(start + limit, len(raw))
+        if stop < len(raw):
+            while raw[stop] & 0xC0 == 0x80:
+                stop -= 1
+            newline = raw.rfind(b"\n", start + (stop - start) // 2, stop)
+            if newline >= 0:
+                stop = newline + 1
+        yield raw[start:stop]
+        start = stop
+
+
 def project_source_batches(snippets: list[dict[str, str]]) -> tuple[list[dict[str, str]], dict[str, Any]]:
     """Pack complete files first. Split oversized sanitized text at UTF-8 boundaries.
 
@@ -165,21 +185,11 @@ def project_source_batches(snippets: list[dict[str, str]]) -> tuple[list[dict[st
         first = len(pieces)
         if used + len(raw) > DEFAULT_SOURCE_BYTES:
             flush()
-        pos = 0
-        while pos < len(raw) or first == len(pieces):
-            stop = min(pos + DEFAULT_SOURCE_BYTES, len(raw))
-            if stop < len(raw):
-                while raw[stop] & 0xC0 == 0x80:
-                    stop -= 1
-                newline = raw.rfind(b"\n", pos + (stop - pos) // 2, stop)
-                if newline >= 0:
-                    stop = newline + 1
-            chunk = raw[pos:stop]
+        for index, chunk in enumerate(projected_utf8_pages(raw, DEFAULT_SOURCE_BYTES)):
+            if index:
+                flush()
             pieces.append({"path": row["path"], "content": chunk.decode(), "sha256": _sha(chunk)})
             used += len(chunk)
-            pos = stop
-            if pos < len(raw):
-                flush()
         entries.append({"start": first, "stop": len(pieces), "bytes": len(raw),
                         "source_sha256": row["sha256"], "projected_sha256": _sha(raw)})
     flush()

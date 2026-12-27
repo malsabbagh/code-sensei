@@ -369,10 +369,16 @@ observations, not proof of upstream provider deduplication or billing.
 ### CLI Surface
 
 ```sh
-code-sensei staged-workflow explain --config stage-config.json [--overlay overlay.json] [--available-routes routes.json] --json
+code-sensei staged-workflow explain --config stage-config.json [--overlay overlay.json] [--available-routes routes.json] [--workflow-version 2] --json
 code-sensei --state-dir "$STATE" staged-workflow run --repository "$REPO" --base-commit "$BASE" --config stage-config.json [--overlay overlay.json] [--base-run-id "$BASE_RUN"] --task task.json --run-id "$RUN_ID" --key op-live-1 --json
 code-sensei --state-dir "$STATE" staged-workflow replay --run-id "$RUN_ID" --json
 ```
+
+By default, `explain` keeps the closed `sensei.code.effective-workflow/1.0`
+format. Use `--workflow-version 2` or the API keyword `workflow_version=2`
+for `sensei.code.effective-workflow/2.0` with each route's requested,
+default and effective budgets and their sources. Each version hashes its
+own document. Execution and reconciliation bind the version 2 digest.
 
 ### Redacted Installed-Wheel Live #150 Qualification Evidence (macOS)
 
@@ -479,7 +485,10 @@ tree:
    - The 4 MiB combined check capture bounds the strict assertion report.
      A repair receives all mandatory failures in `targeted_diagnostic.failures`,
      including each check ID, outcomes, evidence digest, full sanitized report
-     or unittest failure section and its retained blob hash. A single failure
+     or unittest failure section and its retained blob hash. Reports stay
+     structured JSON. Concatenate a list of text chunks in order without a
+     separator to recover the full sanitized failure. The hash covers the
+     canonical report or complete UTF-8 text before paging. A single failure
      also has a 400-character compatibility preview. The complete projection
      must fit the input budget. The runner requests a correction even when
      `SelfReviewer` reports clean, preserving `repair_trigger`

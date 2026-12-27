@@ -35,7 +35,9 @@ from .llm_routing import (
     OPERATION_FIELDS, STAGED_ROLE_IDS, CodeRouteOverrides, SelectedRoute, require_staged_adapter, route_fields, staged_native_effort,
 )
 from .sanitization import SanitizationSession
-from .validation import canonical_bytes, digest, loads, screen_sensitive, stage_wire_bytes
+from .validation import (
+    canonical_bytes, digest, loads, screen_sensitive, stage_projection_digest, stage_wire_bytes, validate_stage_shape,
+)
 
 STAGE_CONFIG_SCHEMA = "sensei.code.staged-workflow-config/1"
 STATUS_SCHEMA = "sensei.code.staged-workflow-status/1"
@@ -757,6 +759,27 @@ def _normalize_snippets(items: Any, field: str) -> list[dict[str, str]]:
     return normalized
 
 
+def _diagnostic_digest(entry: dict[str, Any]) -> str:
+    content = entry["diagnostic"]
+    validate_stage_shape(content)
+    if type(content) is dict:
+        fields = frozenset({"schema", "check_id", "outcome_ids", "expected", "observed"})
+        _check_keys(content, fields, frozenset(), "assertion report")
+        if (content["schema"] != "sensei.code.assertion-failure/1.0"
+                or content["check_id"] != entry["check_id"]
+                or content["outcome_ids"] != entry["outcome_ids"]):
+            _refuse("stage_projection_invalid", "Mismatched assertion report identity.", exit_code=2)
+        return wire_digest(content)
+    if type(content) is list:
+        if not content or any(type(part) is not str or not part for part in content):
+            _refuse("stage_projection_invalid", "Invalid diagnostic text chunks.", exit_code=2)
+        result = hashlib.sha256()
+        for part in content:
+            result.update(part.encode("utf-8"))
+        return result.hexdigest()
+    return _sha256_text(_nonempty_str(content, "diagnostic"))
+
+
 def _normalize_diagnostic(value: Any) -> dict[str, Any] | str | None:
     if value is None:
         return None
@@ -791,8 +814,7 @@ def _normalize_diagnostic(value: Any) -> dict[str, Any] | str | None:
             check_id = _nonempty_str(entry["check_id"], "check_id")
             _nonempty_str_list(entry["outcome_ids"], "outcome_ids", allow_empty=True)
             _hex(entry["evidence_digest"], _HEX64, "evidence_digest")
-            content = _nonempty_str(entry["diagnostic"], "diagnostic")
-            if check_id in seen or _sha256_text(content) != entry["diagnostic_sha256"]:
+            if check_id in seen or _diagnostic_digest(entry) != entry["diagnostic_sha256"]:
                 _refuse("stage_projection_invalid", "Duplicate or mismatched repair evidence.", exit_code=2)
             seen.add(check_id)
         out["failures"] = copy.deepcopy(items)
@@ -826,7 +848,7 @@ def _apply_sanitizer(
     *,
     is_advisory: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    stage_wire_bytes(payload)
+    validate_stage_shape(payload)
     _reject_forbidden_history(payload, label=f"{stage}.payload")
     if is_advisory:
         allowed_keys = _ADVISORY_PAYLOAD_ALLOWED_KEYS
@@ -859,7 +881,7 @@ def _apply_sanitizer(
         }
     if type(sanitized) is not dict:
         _refuse("stage_projection_invalid", "sanitizer must return a JSON object.", exit_code=2)
-    stage_wire_bytes(sanitized)
+    validate_stage_shape(sanitized)
     _reject_forbidden_history(sanitized, label=f"{stage}.sanitized_payload")
     extra_keys = set(sanitized) - allowed_keys
     if extra_keys:
@@ -951,7 +973,8 @@ def _build_envelope(
         "upstream": upstream,
         "payload": sanitized_payload,
     }
-    envelope = {**body, "request_digest": wire_digest(body)}
+    envelope = {**body, "request_digest": stage_projection_digest(body)}
+    stage_wire_bytes(envelope)
     if set(envelope) != _ENVELOPE_REQUIRED_KEYS:
         _refuse("stage_projection_invalid", "Outbound envelope keys do not match the closed contract.", exit_code=2)
     return envelope
@@ -1280,7 +1303,7 @@ def build_advisory_input(
     read_list = _nonempty_str_list(list(reads), "reads")
     if type(projected_reads) is not dict:
         _refuse("stage_projection_invalid", "projected_reads must be a JSON object.", exit_code=2)
-    stage_wire_bytes(projected_reads)
+    projection_digest = stage_projection_digest(projected_reads)
     _reject_forbidden_history(projected_reads, label=f"{sid}.projected_reads")
     if set(projected_reads) != set(read_list):
         _refuse(
@@ -1297,7 +1320,7 @@ def build_advisory_input(
     upstream = [{
         "artifact_id": prep_id,
         "artifact_digest": prep_digest,
-        "projection_digest": wire_digest(projected_reads),
+        "projection_digest": projection_digest,
     }]
     for idx, ref in enumerate(upstream_artifacts):
         obj = _check_keys(ref, frozenset({"artifact_id", "artifact_digest", "projection_digest"}), frozenset(), f"upstream_artifacts[{idx}]")

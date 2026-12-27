@@ -262,7 +262,7 @@ class StagedRunnerTest(unittest.TestCase):
         env = {"SENSEI_TIMEOUT_SECONDS": "803", "SENSEI_CODE_TIMEOUT_SECONDS": "804",
                "SENSEI_CODE_CODER_TIMEOUT_SECONDS": "3601", "SENSEI_CODE_MAX_RETRIES": "0"}
         with mock.patch.dict(os.environ, env, clear=True):
-            wf = explain_staged_workflow(cfg, repository=self.root)
+            wf = explain_staged_workflow(cfg, repository=self.root, workflow_version=2)
             plan, coder, review = [s["route"]["budget"] for s in wf["stages"]]
             self.assertEqual(plan["timeout_seconds"]["effective"], 804)
             self.assertEqual(coder["timeout_seconds"]["effective"], 3601)
@@ -270,7 +270,8 @@ class StagedRunnerTest(unittest.TestCase):
             self.assertEqual(coder["max_input_bytes"]["source"], "native.tool")
             self.assertEqual(coder["max_calls"]["effective"], 1)
             self.assertEqual(review["max_retries"]["effective"], 0)
-            other = explain_staged_workflow(cfg, repository=self.root, invocation={"timeout_seconds": 3602})
+            other = explain_staged_workflow(cfg, repository=self.root, invocation={"timeout_seconds": 3602},
+                                            workflow_version=2)
             self.assertNotEqual(other["effective_workflow_digest"], wf["effective_workflow_digest"])
             budget = other["stages"][1]["route"]["budget"]
             self.assertEqual(budget["timeout_seconds"], {
@@ -300,8 +301,10 @@ class StagedRunnerTest(unittest.TestCase):
 
     def test_prompt_limit_uses_the_complete_projected_source_not_raw_json(self):
         repo, _ = _init_repo(self.root)
-        raw = "synthetic-contact-atlas-long-sample@example.invalid\n" * 600
+        local_part = "synthetic-contact-atlas-long-sample"
+        raw = f"{local_part}@example.invalid\n" * 600
         limit = 24000
+        self.assertEqual(len(raw.encode()), 31200)
         self.assertGreater(len(raw.encode()), limit)
         (repo / "src" / "contacts.txt").write_text(raw, encoding="utf-8")
         _git(repo, "add", "src")
@@ -320,12 +323,37 @@ class StagedRunnerTest(unittest.TestCase):
         self.assertNotIn("example.invalid", projected["content"])
         self.assertEqual(len(projected["content"].splitlines()), 600)
 
+    def test_wire_limit_applies_after_whole_source_projection(self):
+        from code_sensei.staged_workflow import _build_envelope
+        from code_sensei.validation import MAX_STAGE_WIRE_BYTES, stage_wire_bytes
+
+        content = "\n" * 800000
+        snippets = [{"path": f"file{i}", "content": content,
+                     "sha256": hashlib.sha256(content.encode()).hexdigest()} for i in range(6)]
+        payload = {"source_snippets": snippets, "chat_history_included": False}
+        self.assertLess(sum(len(s["content"].encode()) for s in snippets), MAX_STAGE_WIRE_BYTES)
+        self.assertGreater(len(json.dumps(payload).encode()), MAX_STAGE_WIRE_BYTES)
+
+        def project(full):
+            for index, item in enumerate(full["source_snippets"]):
+                self.assertEqual(item["content"], content)
+                item["content"] = f"projected {index}"
+            return full
+
+        args = dict(stage="ImplementationPlanner", subject={}, upstream=[], payload=payload)
+        envelope = _build_envelope(**args, sanitizer=project)
+        self.assertEqual(envelope["payload"]["source_coverage"]["files"], 6)
+        self.assertLess(len(stage_wire_bytes(envelope)), MAX_STAGE_WIRE_BYTES)
+        with self.assertRaises(CodeSenseiError) as overflow:
+            _build_envelope(**args, sanitizer=lambda full: full)
+        self.assertEqual(overflow.exception.code, "document_too_large")
+
     def test_stage_limits_fail_before_launch_and_turns_follow_the_profile(self):
         from code_sensei.persona_workflow import explain_staged_workflow
 
         cfg = _config()
         cfg["stage_overrides"]["ImplementationPlanner"]["provider_options"] = {"claude-code": {"max_turns": 7}}
-        wf = explain_staged_workflow(cfg)
+        wf = explain_staged_workflow(cfg, workflow_version=2)
         limits = [row["route"]["budget"] for row in wf["stages"]]
         self.assertEqual(limits[0]["max_turns"]["effective"], 7)
         self.assertNotIn("max_turns", limits[1])
@@ -1133,17 +1161,20 @@ class StagedRunnerTest(unittest.TestCase):
         def fake_run(cmd, **kwargs):
             path = Path(cmd[cmd.index("--output-last-message") + 1])
             path.write_text(json.dumps({"clean": True, "summary": "OK", "findings": []}), encoding="utf-8")
-            return _proc_result("\n".join(json.dumps(row) for row in [
+            prefix = "\n".join(json.dumps(row) for row in [
                 {"type": "thread.started", "thread_id": "synthetic"},
-                {"type": "turn.started"}, {"type": "turn.completed"}, {"type": "turn.started"},
-            ]))
+                {"type": "turn.started"}, {"type": "turn.completed"},
+            ])
+            return _proc_result(prefix + "\n" + tail)
 
         with (mock.patch("code_sensei.staged_runner.shutil.which", return_value="/usr/bin/codex"),
               mock.patch("code_sensei.staged_runner.run_bounded", side_effect=fake_run)):
-            with self.assertRaises(CodeSenseiError) as caught:
-                _dispatch_codex(stage="SelfReviewer", model="synthetic", envelope={}, timeout_seconds=30)
-        self.assertEqual(caught.exception.code, "stage_output_incomplete")
-        self.assertEqual(caught.exception.effect_outcome, "unknown")
+            for tail in ('{"type":"turn.started"}', '["event"]', 'null', '{"type":'):
+                with self.subTest(tail=tail):
+                    with self.assertRaises(CodeSenseiError) as caught:
+                        _dispatch_codex(stage="SelfReviewer", model="synthetic", envelope={}, timeout_seconds=30)
+                    self.assertEqual(caught.exception.code, "stage_output_incomplete")
+                    self.assertEqual(caught.exception.effect_outcome, "unknown")
 
     def test_codex_dispatcher_parses_jsonl_and_reports_unknown_model(self) -> None:
         def fake_run(cmd, **kwargs):

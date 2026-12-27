@@ -217,7 +217,34 @@ def _meta(stage: str, route: dict[str, Any]) -> dict[str, Any]:
 
 
 class Round2FailedCheckRepairTests(unittest.TestCase):
+    def test_large_text_repair_retains_exact_order_and_whole_digest(self):
+        from code_sensei.sanitization import SanitizationSession
+        from code_sensei.staged_runner import _repair_diagnostic, _retain_check_diagnostics
+        from code_sensei.staged_workflow import _normalize_diagnostic
+        from code_sensei.validation import MAX_DOCUMENT_BYTES
+
+        with tempfile.TemporaryDirectory() as tmp, Store(Path(tmp) / "state") as store:
+            original = "failure line π\n" * 70000
+            self.assertGreater(len(original.encode()), MAX_DOCUMENT_BYTES)
+            meta = {"unit": {"classification": "repairable_product_failure", "mandatory": True,
+                             "reason": "unittest_assertion_failure", "excerpt": "failure",
+                             "assertion_data": original}}
+            _retain_check_diagnostics(store, meta, SanitizationSession(task_scope="synthetic-check"))
+            check = {"check_id": "unit", "outcome_ids": ["ac-add"], "evidence_digest": "1" * 64}
+            diagnostic = _repair_diagnostic(store, 0, [check], meta)
+            item = _normalize_diagnostic(diagnostic)["failures"][0]
+            chunks = item["diagnostic"]
+            self.assertGreater(len(chunks), 1)
+            self.assertEqual("".join(chunks), original)
+            self.assertTrue(all(0 < len(part.encode()) <= MAX_DOCUMENT_BYTES for part in chunks))
+            self.assertEqual(store.get_blob(item["diagnostic_sha256"]), original.encode())
+            diagnostic["failures"][0]["diagnostic"].pop()
+            with self.assertRaises(CodeSenseiError):
+                _normalize_diagnostic(diagnostic)
+
     def test_all_mandatory_reports_survive_repair_projection_and_checkpoint(self) -> None:
+        from code_sensei.validation import MAX_DOCUMENT_BYTES, stage_wire_bytes
+
         with tempfile.TemporaryDirectory(prefix="cs-repair-evidence-") as tmp:
             root = Path(tmp)
             repo, _ = _init_repo(root)
@@ -228,7 +255,7 @@ class Round2FailedCheckRepairTests(unittest.TestCase):
                     "import sys, json\n"
                     "print('ancillary log', file=sys.stderr)\n"
                     f"print(json.dumps(dict(schema='sensei.code.assertion-failure/1.0', check_id='{name}', "
-                    "outcome_ids=['ac-add'], expected='start-' + 'x'*5000 + '-end', observed=3)))\n"
+                    "outcome_ids=['ac-add'], expected='start-' + 'x '*270000 + '-end', observed='y '*270000)))\n"
                     "raise SystemExit(1)\n", encoding="utf-8",
                 )
                 checks.append({**_base_task()["checks"][0], "check_id": name,
@@ -249,10 +276,14 @@ class Round2FailedCheckRepairTests(unittest.TestCase):
                     diag = envelope["payload"]["targeted_diagnostic"]
                     self.assertEqual([f["check_id"] for f in diag["failures"]], ["first", "last"])
                     for item in diag["failures"]:
-                        self.assertIn("start-" + "x"*5000 + "-end", item["diagnostic"])
-                        self.assertEqual(hashlib.sha256(item["diagnostic"].encode()).hexdigest(),
-                                         item["diagnostic_sha256"])
-                        self.assertEqual(store.get_blob(item["diagnostic_sha256"]), item["diagnostic"].encode())
+                        report = item["diagnostic"]
+                        self.assertEqual(report["check_id"], item["check_id"])
+                        self.assertEqual(report["expected"], "start-" + "x "*270000 + "-end")
+                        self.assertEqual(report["observed"], "y " * 270000)
+                        raw = stage_wire_bytes(report)
+                        self.assertGreater(len(raw), MAX_DOCUMENT_BYTES)
+                        self.assertEqual(hashlib.sha256(raw).hexdigest(), item["diagnostic_sha256"])
+                        self.assertEqual(store.get_blob(item["diagnostic_sha256"]), raw)
                     raise RuntimeError("checked repair projection")
                 seen.append(stage)
                 return _coder_output([{"path": "src/math_ops.py", "content": "def add(a, b): return 3\n"}])
@@ -261,6 +292,7 @@ class Round2FailedCheckRepairTests(unittest.TestCase):
                 run_staged_workflow(
                     store, repository=repo, base_commit=base, config=_base_config(), task=_base_task(checks=checks),
                     run_id=str(uuid.uuid4()), operation_key="all-failures", stage_executor=execute,
+                    invocation={"max_input_bytes": 3 * 1024 * 1024},
                 )
 
     def test_clean_self_review_with_failing_mandatory_check_triggers_bounded_repair(self) -> None:

@@ -1483,6 +1483,14 @@ class PersonaWorkflowRunnerTests(unittest.TestCase):
         self.assertEqual(out["data"]["recipe"], DEFAULT_RECIPE_ID)
         self.assertFalse(out["data"]["overlay_applied"])
         self.assertEqual(out["data"]["invariants"]["calls_performed"], 0)
+        self.assertEqual(out["data"]["schema"], "sensei.code.effective-workflow/1.0")
+        self.assertTrue(all("budget" not in s["route"] for s in out["data"]["stages"]))
+        rc_v2, v2 = _run_cli("staged-workflow", "explain", "--repository", str(self.root),
+                             "--config", str(cfg_file), "--workflow-version", "2", "--json")
+        self.assertEqual(rc_v2, 0)
+        self.assertEqual(v2["data"]["schema"], "sensei.code.effective-workflow/2.0")
+        self.assertTrue(all("budget" in s["route"] for s in v2["data"]["stages"]))
+        self.assertNotEqual(v2["data"]["effective_workflow_digest"], out["data"]["effective_workflow_digest"])
 
         rc_ov, out_ov = _run_cli(
             "staged-workflow", "explain",
@@ -1515,6 +1523,8 @@ class PersonaWorkflowRunnerTests(unittest.TestCase):
         with RunService(self.root / "svc-state") as svc:
             svc_exp = svc.explain_staged_workflow(_config(), overlay=ov_file, repository=self.root)
             self.assertEqual(svc_exp["effective_workflow_digest"], out_ov["data"]["effective_workflow_digest"])
+            self.assertEqual(svc.explain_staged_workflow(_config(), repository=self.root, workflow_version=2),
+                             v2["data"])
 
 
 

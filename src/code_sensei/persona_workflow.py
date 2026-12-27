@@ -57,6 +57,7 @@ from .validation import canonical_bytes, digest, loads, screen_sensitive
 DEFAULT_RECIPE_ID = "code.implementation/1"
 OVERLAY_SCHEMA = "sensei.code.persona-overlay/1"
 EFFECTIVE_WORKFLOW_SCHEMA = "sensei.code.effective-workflow/1.0"
+EFFECTIVE_WORKFLOW_SCHEMA_V2 = "sensei.code.effective-workflow/2.0"
 ADVISORY_KIND = "advisory/1"
 
 MAX_OVERLAY_BYTES = 64 * 1024
@@ -751,12 +752,16 @@ def resolve_effective_workflow_runtime(
     invocation: dict[str, int] | None = None,
     max_repairs: int = 1,
     routing: CodeRouteOverrides | None = None,
+    workflow_version: int = 2,
 ) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
     """Resolve both the public effective-workflow document and internal prompt runtime map.
 
     Prompt texts are returned ONLY in the second element for trusted execution
-    and are never embedded in the public ``effective-workflow/1.0`` document.
+    and are never embedded in either public workflow document. Execution
+    and reconciliation use version 2 so budgets are part of replay identity.
     """
+    if type(workflow_version) is not int or workflow_version not in (1, 2):
+        _refuse("stage_projection_invalid", "workflow_version must be 1 or 2.")
     norm_config = validate_stage_config(config)
     loaded = _coerce_loaded_overlay(overlay, overlay_dir=overlay_dir)
     overlay_applied = loaded is not None
@@ -914,8 +919,11 @@ def resolve_effective_workflow_runtime(
             },
         }
 
+    if workflow_version == 1:
+        for stage in stages_public:
+            del stage["route"]["budget"]
     body: dict[str, Any] = {
-        "schema": EFFECTIVE_WORKFLOW_SCHEMA,
+        "schema": EFFECTIVE_WORKFLOW_SCHEMA if workflow_version == 1 else EFFECTIVE_WORKFLOW_SCHEMA_V2,
         "recipe": DEFAULT_RECIPE_ID,
         "overlay_applied": overlay_applied,
         "overlay_sha256": overlay_sha256,
@@ -931,7 +939,7 @@ def resolve_effective_workflow_runtime(
         **body,
         "effective_workflow_digest": digest(body, exclude_digest=False),
     }
-    _validate_schema("effective-workflow-v1.schema.json", effective, code="persona_overlay_invalid")
+    _validate_schema(f"effective-workflow-v{workflow_version}.schema.json", effective, code="persona_overlay_invalid")
     return effective, runtime_prompts
 
 
@@ -944,8 +952,9 @@ def resolve_effective_workflow(
     repository: str | Path | None = None,
     invocation: dict[str, int] | None = None,
     max_repairs: int = 1,
+    workflow_version: int = 1,
 ) -> dict[str, Any]:
-    """Resolve the closed public ``sensei.code.effective-workflow/1.0`` plan."""
+    """Keep the original public plan by default. Version 2 includes budgets."""
     effective, _ = resolve_effective_workflow_runtime(
         config,
         overlay=overlay,
@@ -953,6 +962,7 @@ def resolve_effective_workflow(
         available_routes=available_routes,
         repository=repository,
         invocation=invocation, max_repairs=max_repairs,
+        workflow_version=workflow_version,
     )
     return effective
 
@@ -966,6 +976,7 @@ def explain_staged_workflow(
     repository: str | Path | None = None,
     invocation: dict[str, int] | None = None,
     max_repairs: int = 1,
+    workflow_version: int = 1,
 ) -> dict[str, Any]:
     """Offline, zero-call, zero-write inspection of the effective staged workflow."""
     return resolve_effective_workflow(
@@ -975,6 +986,7 @@ def explain_staged_workflow(
         available_routes=available_routes,
         repository=repository,
         invocation=invocation, max_repairs=max_repairs,
+        workflow_version=workflow_version,
     )
 
 

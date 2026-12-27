@@ -106,6 +106,21 @@ def stage_wire_bytes(value: Any) -> bytes:
     return _canonical_document(value, MAX_STAGE_WIRE_BYTES)
 
 
+def validate_stage_shape(value: Any) -> None:
+    """Check strict types, depth, counts and individual fields before projection."""
+    _bounded(value)
+
+
+def stage_projection_digest(value: Any) -> str:
+    """Bind the canonical pre-projection input without materializing a wire packet."""
+    validate_stage_shape(value)
+    encoder = json.JSONEncoder(ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    result = hashlib.sha256()
+    for fragment in encoder.iterencode(value):
+        result.update(fragment.encode("utf-8"))
+    return result.hexdigest()
+
+
 def _canonical_document(value: Any, limit: int) -> bytes:
     _bounded(value)
     try:

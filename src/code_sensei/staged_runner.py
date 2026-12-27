@@ -62,7 +62,7 @@ from .persona_workflow import (
 from .process import ProcessBoundaryError, minimal_environment, run_bounded
 from .sanitization import SANITIZATION_MODES, SanitizationSession
 from .staged_evidence import (
-    DEFAULT_CLAUDE_TURNS, DEFAULT_STAGE_TIMEOUT, capacity_error,
+    DEFAULT_CLAUDE_TURNS, DEFAULT_STAGE_TIMEOUT, capacity_error, projected_utf8_pages,
     read_pinned_sources as _read_pinned_source_snippets, source_inventory, wire_digest,
 )
 from .staged_workflow import (
@@ -1383,6 +1383,9 @@ def _dispatch_codex(
             text = line.strip()
             if not text:
                 continue
+            if turn_completed:
+                _refuse("stage_output_incomplete", "Codex emitted a record after turn.completed.",
+                        effect_outcome="unknown")
             try:
                 event = _parse_json_no_floats_to_str(text)
             except ValueError:
@@ -1390,9 +1393,6 @@ def _dispatch_codex(
             if type(event) is not dict:
                 continue
             etype = event.get("type")
-            if turn_completed:
-                _refuse("stage_output_incomplete", "Codex emitted an event after turn.completed.",
-                        effect_outcome="unknown")
             if etype == "thread.started":
                 raw_tid = event.get("thread_id")
                 if type(raw_tid) is str and raw_tid.strip():
@@ -2077,6 +2077,13 @@ def _is_assertion_failure(meta: dict[str, Any]) -> bool:
     )
 
 
+def _diagnostic_text(raw: bytes) -> str | list[str]:
+    """Page already sanitized UTF-8 text without changing any diagnostic bytes."""
+    if len(raw) <= MAX_DOCUMENT_BYTES:
+        return raw.decode("utf-8")
+    return [chunk.decode("utf-8") for chunk in projected_utf8_pages(raw, MAX_DOCUMENT_BYTES)]
+
+
 def _retain_check_diagnostics(store: Any, meta: dict[str, Any], sanitizer: SanitizationSession) -> None:
     """Persist only the locally sanitized evidence for admitted assertion failures."""
     for check_id, info in meta.items():
@@ -2090,11 +2097,13 @@ def _retain_check_diagnostics(store: Any, meta: dict[str, Any], sanitizer: Sanit
         if type(data) is dict:
             safe = sanitizer.sanitize_structure(data, path_label=label)
             raw = stage_wire_bytes(safe)
+            media_type = "application/json"
         else:
-            safe = sanitizer.sanitize_text(data, path_label=label)
-            raw = safe.encode()
+            raw = sanitizer.sanitize_text(data, path_label=label).encode("utf-8")
+            safe = _diagnostic_text(raw)
+            media_type = "text/plain"
         screen_sensitive(safe)
-        info["diagnostic_sha256"] = store.put_blob(raw, media_type="text/plain")["sha256"]
+        info["diagnostic_sha256"] = store.put_blob(raw, media_type=media_type)["sha256"]
         info["diagnostic_bytes"] = len(raw)
 
 
@@ -2110,12 +2119,11 @@ def _repair_diagnostic(
         data = store.get_blob(sha)
         if len(data) != info.get("diagnostic_bytes") or _sha256_bytes(data) != sha:
             _refuse("staged_checks_corrupt", "Mandatory repair evidence does not match its reference.", exit_code=70)
-        if len(data) > MAX_DOCUMENT_BYTES:
-            raise capacity_error("diagnostic text field", len(data), MAX_DOCUMENT_BYTES)
+        diagnostic = loads_stage_wire(data) if info["reason"] == "assertion_report" else _diagnostic_text(data)
         items.append({
             "check_id": check["check_id"], "outcome_ids": check["outcome_ids"],
             "evidence_digest": check["evidence_digest"], "diagnostic_sha256": sha,
-            "diagnostic": data.decode("utf-8"),
+            "diagnostic": diagnostic,
         })
     result = {
         "diagnostic_id": f"check-fail:{attempt}",
