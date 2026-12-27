@@ -121,8 +121,23 @@ def _verify_routes(route, stages, resolved):
                 harness=first["requested_route"]["harness"], profile_id=first["requested_route"]["profile_id"])
 
 
+def require_repair_coverage(request, repair_repo):
+    """A report assesses only rules owned by its subject repository."""
+    if repair_repo != request["repo_id"] and any(
+        rule["repo_id"] == repair_repo for rule in request["baseline"]["rules"]
+    ):
+        raise CodeSenseiError(
+            "architecture_incomplete",
+            "The edited repository owns rules outside the audit subject. "
+            "The current report cannot establish their before and after coverage.",
+            exit_code=3,
+        )
+
+
 def prepare(args):
     view = preview(args)
+    if view.get("retry_repair") is not None:
+        require_repair_coverage(view["request"], view["retry_repair"]["repo_id"])
     if args.plan:
         key_check(args.key)
         view["authorization_subject"] = _plan(args, view)

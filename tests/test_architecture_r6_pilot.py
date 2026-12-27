@@ -283,6 +283,7 @@ def make_retry_request(repo: Path, baseline: dict, *, repo_id: str | None = None
 
 def make_retry_report(repos: dict[str, Path], request: dict, layer_retries: dict[str, int], *,
                       bound_status: str = "proven", predicate: str = "5xx_timeout",
+                      owner_flags: dict[str, str] | None = None,
                       previous_bound: int | None = None, comparison_status: str = "introduced") -> dict:
     rule = request["baseline"]["rules"][0]
     policy = rule["retry_policy"]
@@ -340,6 +341,11 @@ def make_retry_report(repos: dict[str, Path], request: dict, layer_retries: dict
             backoff="not_applicable" if active_layers == 0 else "pass",
             jitter="not_applicable" if active_layers == 0 else "pass",
         )
+        if owner_flags:
+            owner = next(f for f in factors if f["is_owner"])
+            owner.update(owner_flags)
+            for flag, value in owner_flags.items():
+                obligations[flag] = {"disabled": "fail", "unknown": "unknown"}[value]
         unknown_reasons = []
         execution = "completed"
         cov_status = "assessed"
@@ -658,6 +664,49 @@ class R6RetryAmplificationPilotTests(unittest.TestCase):
             args.extend(["--repo", f"{repo_id}={path}"])
         return args
 
+    def test_preview_projects_owner_obligations_after_service_repair(self):
+        repo, baseline = build_single_repo_fixture(self.root)
+        repos = {"app": repo}
+        retries = {"gateway": 0, "service": 2, "http-client": 2}
+        for flag in ("jitter", "backoff", "retry_layers"):
+            with self.subTest(flag=flag):
+                policy = copy.deepcopy(baseline)
+                flags = {}
+                if flag == "retry_layers":
+                    policy["rules"][0]["retry_policy"]["max_retry_layers"] = 0
+                else:
+                    flags[flag] = "disabled"
+                req = make_retry_request(repo, policy)
+                rep = make_retry_report(repos, req, retries, owner_flags=flags)
+                repair = self.cli("preview", *self.flags(req, rep, repos))["retry_repair"]
+                self.assertEqual(repair["expected_bound_after_repair"], 3)
+                self.assertFalse(repair["repair_scope_complete"])
+                self.assertTrue(repair["requires_separate_approval"])
+                self.assertEqual(repair["projected_obligations"][flag], "fail")
+                self.assertEqual(repair["projected_obligations"]["owner"], "pass")
+                self.assertEqual([f["layer"] for f in repair["remaining_violations"]], ["http-client"])
+        self.assertFalse(self.calls.exists())
+
+    def test_full_audit_holds_unknown_required_flags_on_another_retry_rule(self):
+        repo, baseline = build_single_repo_fixture(self.root)
+        repos = {"app": repo}
+        second = copy.deepcopy(baseline["rules"][0])
+        second["rule_id"] = second["retry_policy"]["id"] = "RESILIENCE-002"
+        baseline["rules"].append(second)
+        req = make_retry_request(repo, baseline)
+        for flag in ("backoff", "jitter"):
+            with self.subTest(flag=flag):
+                report = make_retry_report(repos, req, {"gateway": 0, "service": 2, "http-client": 2})
+                other = make_retry_report(repos, req, {"gateway": 0, "service": 0, "http-client": 2},
+                                          owner_flags={flag: "unknown"})
+                for section in ("coverage", "retry_assessments"):
+                    report[section].append(dict(other[section][0], rule_id=second["rule_id"]))
+                del report["report_digest"]
+                report["report_digest"] = h(report)
+                err = self.cli("preview", *self.flags(req, report, repos), ok=False)
+                self.assertEqual(err["code"], "architecture_incomplete")
+        self.assertFalse(self.calls.exists())
+
     def test_preview_holds_and_zero_effects_152(self):
         repo, baseline = build_single_repo_fixture(self.root)
         req = make_retry_request(repo, baseline)
@@ -908,8 +957,23 @@ class R6RetryAmplificationPilotTests(unittest.TestCase):
         self.assertEqual(ctx.exception.code, "architecture_build_mismatch")
 
         # Negative control: smaller count with mismatched policy/budget cannot qualify.
-        # (a) observed budget differs from policy limit (3) -> fails transition
-        mismatched_after = _qa_row(qa_index("after", 2, 9, "failed", "r-after2", "a-after2", []),
+        # (a) Both phases must describe the frozen policy even when a check failed.
+        for phase, bound, ids in (("before", 9, before_ids), ("after", 2, [])):
+            for field in ("observed_limit", "observed_digest", "missing_digest"):
+                with self.subTest(phase=phase, field=field):
+                    bad = qa_index(phase, bound, 3, "failed", "r-bad", "a-bad", ids)
+                    check = bad["rules"][0]["evidence"]["checks"][0]
+                    if field == "observed_limit":
+                        check["observed"]["max_total_attempts"] = 9
+                    elif field == "observed_digest":
+                        check["observed"]["policy_digest"] = h("other-policy")
+                    else:
+                        for side in ("observed", "expected"):
+                            del check[side]["policy_digest"]
+                    with self.assertRaises(CodeSenseiError) as ctx:
+                        _qa_row(bad, qa_binding, phase, expected_bound=bound)
+                    self.assertEqual(ctx.exception.code, "architecture_policy_conflict")
+        mismatched_after = _qa_row(qa_index("after", 2, 3, "failed", "r-after2", "a-after2", []),
                                    qa_binding, "after", expected_bound=2)
         mismatched_after.update(phase="after", verifier_sha256=h("qa"))
         self.assertEqual(_qa_transition(before_qa, mismatched_after), "failed")
@@ -1108,6 +1172,35 @@ class R6RetryAmplificationPilotTests(unittest.TestCase):
         self.assertEqual(m_observed["status"], "passed")
         self.assertEqual(m_observed["retry_assessment"]["before_bound"], 9)
         self.assertEqual(m_observed["retry_assessment"]["after_bound"], 3)
+
+        # A gateway report alone cannot cover a rule owned by the edited service.
+        sibling = copy.deepcopy(m_base)
+        sibling["rules"].append({
+            "rule_id": "SERVICE-001", "repo_id": "service", "kind": "forbidden_import",
+            "scope": ["service/billing.py"], "target": "obsolete", "peer": "",
+            "document": sibling["rules"][0]["document"], "expected": "No obsolete imports.",
+        })
+        before = make_retry_request(repos["gateway"], sibling, repo_id="gateway", snapshot=m_req["snapshot"])
+        before_report = make_retry_report(repos, before, {"gateway": 2, "service": 2, "client": 0})
+        err = self.cli("preview", *self.flags(before, before_report, repos), ok=False)
+        self.assertEqual(err["code"], "architecture_incomplete")
+        # A previously saved view must also stop during observation.
+        sibling_view = dict(m_view9, request=before, report_digest=before_report["report_digest"],
+                            finding=before_report["findings"][0])
+        after = make_retry_request(repos["gateway"], sibling, repo_id="gateway", snapshot=m_after_snap,
+                                   evaluated_at="2026-12-26T01:00:00Z")
+        after_report = make_retry_report(m_after_repos, after, {"gateway": 2, "service": 0, "client": 0},
+                                         previous_bound=9, comparison_status="resolved")
+        args = SimpleNamespace(
+            request=write(self.root / "sibling.request.json", after),
+            report=write(self.root / "sibling.report.json", after_report),
+            approved_baseline=before["baseline_digest"], report_digest=after_report["report_digest"],
+        )
+        with (patch("code_sensei.architecture_observation._replay", return_value=(h("review"), {})) as replay,
+              self.assertRaises(CodeSenseiError) as ctx):
+            _review({}, args, sibling_view, m_fake_result, self.root, before_report)
+        self.assertEqual(ctx.exception.code, "architecture_incomplete")
+        replay.assert_not_called()
 
 
 if __name__ == "__main__":

@@ -207,18 +207,30 @@ def select_retry_repair(finding: dict, rule: dict, assessment: dict, entries: di
         for f in non_owner_retrying
         if f is not target
     ]
-    expected_after = assessment["proven_bound"] // target["normalized_attempts"]
-    if not remaining and expected_after > policy["max_total_attempts"]:
+    projected = [dict(f, normalized_attempts=1) if f is target else f for f in factors]
+    expected_after = math.prod(f["normalized_attempts"] for f in projected)
+    active_after = sum(f["normalized_attempts"] > 1 for f in projected)
+    obligations = _expected_obligations(policy, projected, expected_after, active_after)
+    owner_reasons = []
+    if owner["normalized_attempts"] > policy["max_total_attempts"]:
+        owner_reasons.append("owner_exceeds_budget")
+    if owner["normalized_attempts"] > 1:
+        if policy["max_retry_layers"] == 0:
+            owner_reasons.append("owner_exceeds_retry_layers")
+        for flag in ("backoff", "jitter"):
+            if policy[f"require_{flag}"] and owner[flag] != "enabled":
+                owner_reasons.append(f"owner_{flag}_{owner[flag]}")
+    for reason in owner_reasons:
         remaining.append(
             dict(
                 layer=owner["layer"],
                 repo_id=owner["repo"],
                 path=owner_path,
                 normalized_attempts=owner["normalized_attempts"],
-                reason="owner_exceeds_budget",
+                reason=reason,
             )
         )
-    complete = (not remaining) and expected_after <= policy["max_total_attempts"]
+    complete = all(value in ("pass", "not_applicable") for value in obligations.values())
     doc = rule["document"]
     excluded = sorted(
         {f"{f['repo']}:{safe_relative(f['file'])}" for f in factors if f is not target}
@@ -240,6 +252,7 @@ def select_retry_repair(finding: dict, rule: dict, assessment: dict, entries: di
         max_retry_layers=policy["max_retry_layers"],
         original_bound=assessment["proven_bound"],
         expected_bound_after_repair=expected_after,
+        projected_obligations=obligations,
         repair_scope_complete=complete,
         requires_separate_approval=bool(remaining) or not complete,
         remaining_violations=remaining,

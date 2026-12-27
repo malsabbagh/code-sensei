@@ -233,7 +233,8 @@ def audit(request, report, baseline, approved, report_pin, roots):
     for rid, rule in rules.items():
         if rule["repo_id"] == subject and rule["kind"] == "retry_amplification":
             require((subject, rid) in assessments, "architecture_incomplete")
-            validate_retry_assessment(assessments[(subject, rid)], rule, require_proven=True)
+            assessment = validate_retry_assessment(assessments[(subject, rid)], rule, require_proven=True)
+            require("unknown" not in assessment["obligations"].values(), "architecture_incomplete")
     findings = unique(report["findings"], lambda f: f["finding_id"])
     unique(report["findings"], lambda f: (
         f["rule_id"], f["scope"],

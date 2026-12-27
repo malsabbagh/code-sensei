@@ -6,7 +6,14 @@ import tempfile
 from pathlib import Path
 
 from .architecture_evidence import audit, document, h, instant, require, sha, unique
-from .architecture_repair import _blob, _name, _save, fingerprint, read
+from .architecture_repair import (
+    _blob,
+    _name,
+    _save,
+    fingerprint,
+    read,
+    require_repair_coverage,
+)
 from .process import ProcessBoundaryError, minimal_environment, run_bounded
 from .validation import MAX_DOCUMENT_BYTES, canonical_bytes, loads
 
@@ -98,6 +105,7 @@ def _review(pending, args, view, result, work, original_report):
     candidate_roots[repair_repo] = Path(result["portable"]["repository"])
     identities, entries, rules, coverage, findings = audit(
         request, report, original["baseline"], args.approved_baseline, args.report_digest, candidate_roots)
+    require_repair_coverage(original, repair_repo)
     if repair_repo != repo and expected.get("repair_path"):
         require(expected["repair_path"] in entries.get(repair_repo, {}), "architecture_reaudit_mismatch")
     require(identities == view["repository_identities"] and report["analyzer_version"] == view["analyzer_version"],
@@ -179,12 +187,13 @@ def _qa_row(index, binding, phase, expected_bound=None):
         require(check["required"] is True and type(observed) is dict and type(expected) is dict
                 and observed.keys() == expected.keys() and expected, "architecture_qa_incomplete")
         if binding.get("policy_digest") is not None:
-            if "policy_digest" in expected:
-                require(expected["policy_digest"] == binding["policy_digest"], "architecture_policy_conflict")
+            require(expected.get("policy_digest") == observed.get("policy_digest") == binding["policy_digest"],
+                    "architecture_policy_conflict")
             limit_keys = [k for k in ("max_total_attempts", "limit") if k in expected]
             require(bool(limit_keys), "architecture_policy_conflict")
             for limit_key in limit_keys:
-                require(expected[limit_key] == binding["retry_policy"]["max_total_attempts"],
+                require(type(expected[limit_key]) is int and type(observed[limit_key]) is int
+                        and expected[limit_key] == observed[limit_key] == binding["retry_policy"]["max_total_attempts"],
                         "architecture_policy_conflict")
             if expected_bound is not None:
                 bound_keys = [k for k in ("proven_bound", "total_attempts") if k in observed]
