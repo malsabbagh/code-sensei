@@ -415,6 +415,37 @@ class StagedWorkflowEnvelopeTests(unittest.TestCase):
         self.assertEqual(result["data"], project_stage_input("ImplementationPlanner", request, input_version=2))
         self.assertEqual(result["data"]["payload"]["source_coverage"]["files"], 2)
 
+    def test_in_memory_projection_measures_the_final_wire_but_cli_bounds_ingress(self) -> None:
+        from code_sensei.validation import MAX_STAGE_WIRE_BYTES, stage_wire_bytes
+
+        content = "\n" * 800000
+        request = {
+            "prepared_task": self.prepared,
+            "source_snippets": [{"path": f"src/{i}.py", "content": content} for i in range(6)],
+            "qualified_skills": [_skill("code-sensei-prepare")],
+        }
+        path = Path(self.tmp.name) / "oversized-request.json"
+        path.write_bytes(json.dumps(request).encode())
+        self.assertGreater(path.stat().st_size, MAX_STAGE_WIRE_BYTES)
+        rc, result = _run_cli("staged-workflow", "project", "--stage", "ImplementationPlanner",
+                              "--input-version", "2", "--request", str(path), "--json")
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(result["errors"][0]["code"], "document_too_large")
+
+        def project(payload):
+            for row in payload["source_snippets"]:
+                self.assertEqual(row["content"], content)
+                row["content"] = row["path"]
+            return payload
+
+        envelope = project_stage_input("ImplementationPlanner", request, input_version=2, sanitizer=project)
+        self.assertLess(len(stage_wire_bytes(envelope)), MAX_STAGE_WIRE_BYTES)
+        self.assertEqual([row["content"] for row in envelope["payload"]["source_snippets"]],
+                         [row["path"] for row in request["source_snippets"]])
+        with self.assertRaises(CodeSenseiError) as caught:
+            project_stage_input("ImplementationPlanner", request, input_version=2, sanitizer=lambda value: value)
+        self.assertEqual(caught.exception.code, "stage_input_capacity")
+
     def test_full_repair_failures_require_a_v2_coder_envelope(self) -> None:
         failure = {"check_id": "unit-tests", "outcome_ids": ["C1"], "evidence_digest": "a" * 64,
                    "diagnostic": "expected 5", "diagnostic_sha256": _sha("expected 5")}

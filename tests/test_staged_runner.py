@@ -422,6 +422,12 @@ class StagedRunnerTest(unittest.TestCase):
         fp = "a" * 64
         entry = {"wire_blob_sha": wire_sha, **_completion(fp, wire_sha, "end_turn")}
         self.assertEqual(_read_completed_wire(self.store, entry, fp)[0]["findings"], [])
+        qualified = "structured_output.tool_use"
+        saved = {**entry, **_completion(fp, wire_sha, qualified)}
+        self.assertEqual(_read_completed_wire(self.store, saved, fp)[1], qualified)
+        with self.assertRaises(CodeSenseiError) as bare:
+            _read_completed_wire(self.store, {**entry, **_completion(fp, wire_sha, "tool_use")}, fp)
+        self.assertEqual(bare.exception.code, "stage_output_incomplete")
         for change, expected in (({}, "b" * 64), ({"finish_reason": "length"}, fp),
                                  ({"completion_digest": "0"*64}, fp)):
             with self.assertRaises(CodeSenseiError):
@@ -1221,19 +1227,62 @@ class StagedRunnerTest(unittest.TestCase):
                     self.assertEqual(command[command.index("--max-turns") + 1], "7")
                     self.assertEqual(run.call_args.kwargs["timeout_seconds"], 3601)
 
+    def test_terminal_reasons_must_agree_and_tool_use_requires_completed_claude_output(self):
+        from code_sensei.staged_runner import _invoke_stage
+
+        output = {"summary": "complete", "findings": [], "clean": True}
+        args = dict(stage="SelfReviewer", model="synthetic", envelope={}, timeout_seconds=30)
+        init = {"type": "system", "subtype": "init", "tools": ["StructuredOutput"]}
+        success = {"type": "result", "subtype": "success", "is_error": False, "structured_output": output}
+        tool = {"stop_reason": "tool_use", "terminal_reason": "completed"}
+        with mock.patch("code_sensei.staged_runner.shutil.which", return_value="claude"):
+            for fields, expected in ((tool, "structured_output.tool_use"),
+                                     ({"finish_reason": "end_turn", "stop_reason": "end_turn"}, "end_turn"),
+                                     (dict(tool, finish_reason="end_turn"), None),
+                                     ({"terminal_reason": "length", "finish_reason": "end_turn"}, None),
+                                     ({"stop_reason": "tool_use"}, None), ({"stop_reason": "turn.completed"}, None)):
+                stream = "\n".join(map(json.dumps, (init, success | fields)))
+                with self.subTest(fields=fields), mock.patch(
+                    "code_sensei.staged_runner.run_bounded", return_value=_proc_result(stream),
+                ):
+                    if expected:
+                        self.assertEqual(_dispatch_claude_code(**args)["finish_reason"], expected)
+                    else:
+                        with self.assertRaises(CodeSenseiError) as caught:
+                            _dispatch_claude_code(**args)
+                        self.assertEqual(caught.exception.code, "stage_output_incomplete")
+            with mock.patch("code_sensei.staged_runner.run_bounded",
+                            return_value=_proc_result(json.dumps(success | tool))):
+                with self.assertRaises(CodeSenseiError) as caught:
+                    _dispatch_claude_code(**args)
+                self.assertEqual(caught.exception.code, "stage_output_incomplete")
+
+        for fields in (tool, {"finish_reason": "structured_output.tool_use"},
+                       {"status": "in_progress", "finish_reason": "stop"},
+                       {"finish_reason": "completed", "stop_reason": "stop"}):
+            executor = mock.Mock(return_value={"output": output, **fields})
+            with self.subTest(custom=fields):
+                with self.assertRaises(CodeSenseiError) as caught:
+                    _invoke_stage(stage="SelfReviewer", resolved_route={}, envelope={}, stage_executor=executor,
+                                  sanitizer=mock.Mock(), sanitization_mode="sanitize-and-continue",
+                                  attempt_id="synthetic", timeout_seconds=30)
+                self.assertEqual((caught.exception.code, caught.exception.effect_outcome),
+                                 ("stage_output_incomplete", "unknown"))
+                executor.assert_called_once()
+
     def test_codex_rejects_an_unfinished_turn_after_valid_empty_findings(self):
         def fake_run(cmd, **kwargs):
             path = Path(cmd[cmd.index("--output-last-message") + 1])
             path.write_text(json.dumps({"clean": True, "summary": "OK", "findings": []}), encoding="utf-8")
             prefix = "\n".join(json.dumps(row) for row in [
                 {"type": "thread.started", "thread_id": "synthetic"},
-                *[{"type": "turn.started"}] * starts, *between, {"type": "turn.completed"},
+                *[{"type": "turn.started"}] * starts, *between, {"type": "turn.completed", **terminal},
             ])
             return _proc_result(prefix + "\n" + tail)
 
         with (mock.patch("code_sensei.staged_runner.shutil.which", return_value="/usr/bin/codex"),
               mock.patch("code_sensei.staged_runner.run_bounded", side_effect=fake_run)):
-            starts, tail, between = 1, "", []
+            starts, tail, between, terminal = 1, "", [], {}
             self.assertTrue(_dispatch_codex(
                 stage="SelfReviewer", model="synthetic", envelope={}, timeout_seconds=30,
             )["output"]["clean"])
@@ -1245,6 +1294,13 @@ class StagedRunnerTest(unittest.TestCase):
                     self.assertEqual(caught.exception.code, "stage_output_incomplete")
                     self.assertEqual(caught.exception.effect_outcome, "unknown")
             starts, tail = 1, ""
+            for terminal in ({"stop_reason": "tool_use"}, {"finish_reason": "end_turn"},
+                             {"stop_reason": "stop", "finish_reason": "completed"}):
+                with self.subTest(terminal=terminal):
+                    with self.assertRaises(CodeSenseiError) as caught:
+                        _dispatch_codex(stage="SelfReviewer", model="synthetic", envelope={}, timeout_seconds=30)
+                    self.assertEqual(caught.exception.code, "stage_output_incomplete")
+            terminal = {}
             for between in ([None], [{"type": "thread.started", "thread_id": "other"}]):
                 with self.subTest(between=between), self.assertRaises(CodeSenseiError) as caught:
                     _dispatch_codex(stage="SelfReviewer", model="synthetic", envelope={}, timeout_seconds=30)

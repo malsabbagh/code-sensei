@@ -1428,7 +1428,9 @@ def project_stage_input(
     if type(request) is not dict:
         _refuse("stage_projection_invalid", "Projection request must be a JSON object.", exit_code=2)
     if input_version == 2:
-        stage_wire_bytes(request)
+        # CLI files have a separate ingress bound. An in-memory projection
+        # is charged for the returned envelope, including its digest.
+        validate_stage_shape(request)
     else:
         _reject_floats_and_non_json(request)
     _reject_forbidden_history(request, label=f"{stage} projection request")

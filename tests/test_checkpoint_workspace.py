@@ -508,6 +508,36 @@ class CheckpointWorkspaceTests(unittest.TestCase):
             self.assertEqual(replay_staged_workflow(store, run_id=run_id)["new_model_calls"], 0)
             self.assertEqual(len(calls), 3)
 
+    def test_captured_predecessor_planner_intent_resumes_only_once(self) -> None:
+        # Captured from 5e0dc2ef4fb0ea69c66282bcc11c07b400a152b3 at
+        # before_launch:ImplementationPlanner, with the synthetic inputs below.
+        path = Path(__file__).parent / "fixtures" / "staged-prelaunch-5e0dc2e.json"
+        journal = json.loads(path.read_text(encoding="utf-8"))
+        stamp = "2021-11-04T12:34:56+00:00"
+        with mock.patch.dict(os.environ, GIT_AUTHOR_DATE=stamp, GIT_COMMITTER_DATE=stamp,
+                             GIT_AUTHOR_NAME="Test", GIT_COMMITTER_NAME="Test",
+                             GIT_AUTHOR_EMAIL="test@example.com", GIT_COMMITTER_EMAIL="test@example.com",
+                             GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_DEFAULT_HASH="sha1"):
+            repo, base = _init_repo(self.root)
+        self.assertEqual(base, journal["base_commit"])
+        task = _task()
+        task["repository"] = "legacy-demo"
+        task["checks"][0]["command"][0] = "python3"
+        calls = []
+        run_id = journal["run_id"]
+        args = dict(repository=repo, base_commit=base, config=_config(), task=task, run_id=run_id,
+                    operation_key=journal["operation_key"], max_repairs=0, stage_executor=_make_executor(calls))
+        with Store(self.root / "state") as store:
+            store.set_setting(_ckpt_key(run_id), journal)
+            result = reconcile_staged_workflow(store, **args)
+            self.assertTrue(result.get("verified_pass"), result.get("reason"))
+            saved = store.setting(_ckpt_key(run_id))
+            self.assertEqual(saved["stages"]["plan"]["native_operation_id"],
+                             journal["stages"]["plan"]["native_operation_id"])
+            self.assertEqual(saved["legacy_effective_workflow_digest"], journal["effective_workflow_digest"])
+            self.assertEqual(reconcile_staged_workflow(store, **args)["new_model_calls"], 0)
+            self.assertEqual([call["stage"] for call in calls], ["ImplementationPlanner", "Coder", "SelfReviewer"])
+
     def test_legacy_prepare_only_journals_resume_without_an_invented_launch(self) -> None:
         from code_sensei.persona_workflow import explain_staged_workflow
 

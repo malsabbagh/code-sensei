@@ -446,6 +446,7 @@ include tests/fixtures/reviewsensei/approved.yml
 include tests/fixtures/reviewsensei/clean.json
 include tests/fixtures/runtime-prior-contracts.json
 include tests/fixtures/runtime_canary.py
+include tests/fixtures/staged-prelaunch-5e0dc2e.json
 include tests/fixtures/tiny_project/calc.py
 include tests/fixtures/tiny_project/test_calc.py
 include tests/fixtures/v1-canonical.json

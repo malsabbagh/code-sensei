@@ -1,0 +1,47 @@
+{
+  "advisory_dispatch_journal": 1,
+  "authority_digest": null,
+  "base_commit": "cfee559edbacd1154af5e3743c13f4ddf15aa3ef",
+  "config_digest": "c532439df97599c9d76d030106e413a19d95e58c8374719482dc74f8d1db7850",
+  "counters": {
+    "builds": 0,
+    "candidate_commits": 0,
+    "check_runs": 0,
+    "handoffs": 0,
+    "model_calls": 0
+  },
+  "effective_workflow_digest": "d3122d62ad703daafa112555d3938ce0e4cc69c536aa8a040fbde05e3ee85444",
+  "max_repairs": 0,
+  "operation_key": "actual-legacy",
+  "overlay_sha256": null,
+  "repo": "legacy-demo",
+  "run_id": "093ed421-038b-4503-8b54-1ae6f687c63b",
+  "schema": "sensei.code.staged-checkpoint-journal/1.0",
+  "sequence": 3,
+  "stages": {
+    "plan": {
+      "acknowledgment_state": "intent_committed",
+      "at": "2026-12-27T19:24:33Z",
+      "dispatched": false,
+      "effect_certainty": "not_sent",
+      "execution_state": "not_started",
+      "native_operation_id": "actual-legacy:plan:0",
+      "next_safe_action": "resume",
+      "sequence": 3,
+      "workspace_stage_id": "code:plan"
+    },
+    "prepare": {
+      "acknowledgment_state": "acknowledged",
+      "at": "2026-12-27T19:24:33Z",
+      "dispatched": false,
+      "effect_certainty": "confirmed",
+      "execution_state": "completed",
+      "native_operation_id": "actual-legacy:prepare",
+      "next_safe_action": "replay",
+      "prepared_task_digest": "3e768a409fdcf950366dbdd201f3885588c0601f867b5f811950613ef19ee10a",
+      "sequence": 2,
+      "workspace_stage_id": "code:prepare"
+    }
+  },
+  "task_digest": "8a68bc382e9674ce393bafb9a87ee17acffc7ca3800b2944644d80de328e2555"
+}

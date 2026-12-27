@@ -538,13 +538,22 @@ def _ckpt_record(
     return entry
 
 
-def _finish_reason(result: dict[str, Any], default: str) -> str:
+_CODEX_TERMINALS = ("turn.completed", "completed", "stop")
+_CLAUDE_TERMINALS = ("success", "end_turn", "stop_sequence", "stop", "completed")
+_STAGE_TERMINALS = _CODEX_TERMINALS + _CLAUDE_TERMINALS
+_CLAUDE_STRUCTURED_TERMINAL = "structured_output.tool_use"
+_RECORDED_TERMINALS = (*_STAGE_TERMINALS, _CLAUDE_STRUCTURED_TERMINAL)
+
+
+def _finish_reason(
+    result: dict[str, Any], default: str, *, allowed: tuple[str, ...] = _STAGE_TERMINALS,
+) -> str:
     """A valid JSON body cannot repair a truncated or contradictory terminal."""
     reasons = [result[key] for key in ("finish_reason", "stop_reason") if result.get(key) is not None]
     if (result.get("truncated") or result.get("incomplete_details") is not None
-            or result.get("status") in ("incomplete", "failed", "cancelled")
-            or any(r not in ("stop", "end_turn", "stop_sequence", "success", "completed",
-                             "turn.completed", "tool_use") for r in reasons)):
+            or result.get("terminal_reason") not in (None, "completed", "success")
+            or result.get("status") not in (None, "complete", "completed", "success", "succeeded")
+            or any(r not in allowed or r != reasons[0] for r in reasons)):
         _refuse("stage_output_incomplete", "Stage did not report a complete result. Preserve the original operation.",
                 effect_outcome="unknown")
     return reasons[0] if reasons else default
@@ -628,7 +637,7 @@ def _read_completed_wire(
             or any(entry.get(k) != v for k, v in _completion(fp, sha, reason).items())):
         _refuse("staged_workflow_corrupt", "Saved result does not match its input and terminal.", exit_code=70)
     if reason != "absent_optional" or entry.get("advisory_status") != "absent_optional":
-        _finish_reason(entry, "completed")
+        _finish_reason(entry, "completed", allowed=_RECORDED_TERMINALS)
     return loads_stage_wire(store.get_blob(sha)), reason
 
 
@@ -1322,12 +1331,19 @@ def _dispatch_claude_code(
     if result_event.get("is_error") is True or result_event.get("subtype") != "success":
         _refuse("stage_provider_failed", f"claude-code reported an error result for stage {stage!r}.", effect_outcome="unknown")
 
-    finish_reason = _finish_reason(result_event, "success")
     structured = result_event.get("structured_output")
+    allowed = _CLAUDE_TERMINALS
+    if (init_tools == ["StructuredOutput"] and result_event.get("is_error") is False
+            and result_event.get("terminal_reason") == "completed" and type(structured) is dict):
+        allowed = (*allowed, "tool_use")
+    finish_reason = _finish_reason(result_event, "success", allowed=allowed)
     if type(structured) is not dict:
         _refuse("stage_artifact_invalid", f"claude-code returned missing or invalid structured_output for stage {stage!r}.", exit_code=2)
     # Re-parse numeric strings if any? Structured output conforms to strict JSON schema without floats.
     output = _validate_output_schema(stage, structured, output_schema=wire_schema)
+    if finish_reason == "tool_use":
+        # A bare tool request must never replay as a completed stage.
+        finish_reason = _CLAUDE_STRUCTURED_TERMINAL
 
     usage = _sanitize_usage_dict(result_event.get("usage"))
     cost_raw = result_event.get("total_cost_usd")
@@ -1470,7 +1486,7 @@ def _dispatch_codex(
                 if not turn_started:
                     _refuse("stage_output_incomplete", "Codex completed a turn without a matching start.",
                             effect_outcome="unknown")
-                finish_reason = _finish_reason(event, "turn.completed")
+                finish_reason = _finish_reason(event, "turn.completed", allowed=_CODEX_TERMINALS)
                 turn_completed = True
                 usage = _sanitize_usage_dict(event.get("usage"))
 
@@ -1589,7 +1605,7 @@ def _invoke_stage(
         if limits["max_input_bytes"]["effective"] != MAX_DOCUMENT_BYTES:
             extra_kwargs["max_input_bytes"] = limits["max_input_bytes"]["effective"]
     result = dispatch(stage=stage, model=model, envelope=envelope, timeout_seconds=timeout_seconds, **extra_kwargs)
-    result["finish_reason"] = _finish_reason(result, "completed")
+    result["finish_reason"] = _finish_reason(result, "completed", allowed=_RECORDED_TERMINALS)
     return result
 
 

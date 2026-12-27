@@ -185,9 +185,11 @@ separately configured live stages inside isolated detached Git worktrees:
   selects version 2 for built-in and advisory stages and includes the input
   schema in the reuse fingerprint. This choice is independent of the
   `explain` output version. Version 1 uses the original 1 MiB public JSON
-  limit. Version 2 reads requests and writes responses up to 8 MiB each,
-  including the command wrapper when `--json` is used. Serialization stops
-  before appending the first fragment that would exceed the limit.
+  limit. The version 2 CLI bounds both request files and responses at 8 MiB
+  each, including the response wrapper when `--json` is used. The Python API
+  checks the shape of an in-memory request before projection and applies the
+  wire limit to the complete projected envelope. Serialization stops before
+  appending the first fragment that would exceed the limit.
 - **Ordered source batches.** After whole-field sanitization, the runner packs
   complete files into 256 KiB pages. For a larger file, consecutive pieces
   preserve every UTF-8 character and newline. `source_coverage.entries` and
@@ -215,8 +217,12 @@ separately configured live stages inside isolated detached Git worktrees:
   their respective processes.
 - **Completion evidence.** Each saved stage binds its semantic input, route,
   budget, output hash and terminal reason. Truncation, missing output and
-  contradictory terminal events cannot supply clean findings. A completed
-  review with an empty findings array remains valid. Replay reads the frozen
+  contradictory terminal events cannot supply clean findings. Declared
+  `finish_reason` and `stop_reason` must agree. A bare `tool_use` cannot
+  complete a stage. Claude can report it with a successful, explicitly
+  completed `StructuredOutput` result that passes the output schema. The
+  saved reason is then `structured_output.tool_use`. A completed review
+  with an empty findings array remains valid. Replay reads the frozen
   manifest and completion records without launching a model.
   An interrupted journal with output bytes from before completion records
   existed returns `legacy_stage_completion_unrecorded` during reconciliation.

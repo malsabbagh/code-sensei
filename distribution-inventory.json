@@ -772,6 +772,7 @@
     "tests/fixtures/reviewsensei/clean.json",
     "tests/fixtures/runtime-prior-contracts.json",
     "tests/fixtures/runtime_canary.py",
+    "tests/fixtures/staged-prelaunch-5e0dc2e.json",
     "tests/fixtures/tiny_project/calc.py",
     "tests/fixtures/tiny_project/test_calc.py",
     "tests/fixtures/v1-canonical.json",
