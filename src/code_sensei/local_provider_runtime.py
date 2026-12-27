@@ -251,10 +251,11 @@ def _capacity(store, config, plan, *, output=None):
             if required != shape.minimum_bytes:
                 _, blocked, needed, wire, patch_bytes = measure(shape, required)
             choices.append((blocked, needed, wire, patch_bytes))
-    # A string or a hunk always provides an extensible shape. Prefer a
-    # complete fit, then the least proposal and capture capacity required.
+    # Report the requirements of a single achievable response. If none fit,
+    # prefer fewer shortfalls and, on a tie, keep the existing patch profile.
     blocked, needed, wire, patch_bytes = min(choices, key=lambda item: (
-        bool(item[0]), item[1]["max_proposal_bytes"], item[1]["max_output_bytes"]))
+        len(item[0]), "patch_limit_bytes" in item[0],
+        item[1]["max_proposal_bytes"], item[1]["max_output_bytes"], item[3]))
     return {"envelope_lower_bound_bytes": shapes[0].minimum_bytes,
             "required_proposal_bytes": needed["max_proposal_bytes"],
             "proposal_ceiling_bytes": ceiling,
@@ -314,7 +315,7 @@ def prepare(store, provider, *, request, _sanitization_session=None, _sanitizati
         reasons = ", ".join(f"{key}={actual} requires at least {required}"
                             for key, actual, required in capacity_shortfalls(config["limits"], capacity))
         _fail("provider_capacity_insufficient",
-              f"{config['format']} cannot represent this task. {reasons}. "
+              f"{config['format']} cannot represent this task. For the selected response, {reasons}. "
               "Review provider-budget and explicitly select sufficient local capacity before submission.")
     prompt = _outbound_prompt(plan)
     if _prompt_out is not None:

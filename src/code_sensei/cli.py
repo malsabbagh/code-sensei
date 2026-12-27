@@ -1108,7 +1108,7 @@ def main(argv=None):
                 sizes = source[phase]
                 print(f"{sizes['snapshot_bytes']} {phase} source bytes, "
                       f"{sizes['largest_snapshot_bytes']} bytes in the largest {phase} file")
-            print(f"Canonical proposal requires at least {cap['required_proposal_bytes']} bytes. "
+            print(f"The selected response requires {cap['required_proposal_bytes']} canonical proposal bytes. "
                   f"The local ceiling is {cap['proposal_ceiling_bytes']} bytes.")
             for key, actual, required in capacity_shortfalls(result["limits"], cap):
                 print(f"Blocked by {key}={actual}. Requires at least {required}.")

@@ -345,8 +345,11 @@ does not include file contents. Preparation also measures the rendered
 prompt, including the instructions, JSON wrapper and final newline. A plan
 that fits on its own can still exceed the input packet limit. The runner
 sends the exact prompt bytes measured during its fresh preparation.
-`capacity.blocking_limits` names the settings that cannot fit even the
-required minimum. The CLI returns 3 for this hold. Preparation and submission
+If no response fits, `capacity.blocking_limits` names the shortfalls for
+one candidate that meets the requested reservation. The planner selects
+the candidate with the fewest shortfalls, preferring one within the
+existing patch limit on ties. Other edits can have different requirements.
+The CLI returns 3 for this hold. Preparation and submission
 also refuse the task before a claim. The minimum includes required native
 records and their line endings. Codex adds a separate result file. Claude
 includes its session and result fields, and its optional schema formatter

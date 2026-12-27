@@ -287,6 +287,27 @@ class ProviderArtifactTests(unittest.TestCase):
         self.assertIsNone(actual.to_dict()["files"][0]["after"])
         self.rejected(plan, extended, max_proposal_bytes=minimum)
 
+    def test_blocked_reservation_prefers_a_path_inside_the_existing_patch_limit(self):
+        from code_sensei.local_provider_runtime import _capacity
+        from test_local_provider_adapters import configuration
+
+        plan = synthetic_plan({"a": snapshot("x " * 519999 + "x\n"), "longer-name.txt": None})
+        plan.update(format=FORMAT_V2, task_limits={"max_file_bytes": MAX_DOCUMENT_BYTES,
+                                                 "max_snapshot_bytes": MAX_DOCUMENT_BYTES,
+                                                 "min_proposal_bytes": 65536})
+        plan["digest"] = digest(plan)
+        config = configuration()
+        config["limits"]["max_proposal_bytes"] = 65535
+        short = _capacity(None, config, plan)
+        self.assertEqual(short["blocking_limits"], ["max_proposal_bytes"])
+        self.assertEqual(short["required_proposal_bytes"], 65536)
+        self.assertLessEqual(short["required_patch_bytes"], short["patch_limit_bytes"])
+        config["limits"]["max_proposal_bytes"] = 65536
+        self.assertEqual(_capacity(None, config, plan)["blocking_limits"], [])
+        minimum = len(canonical_bytes(self.response(plan, {"longer-name.txt": "\n"})))
+        replacement = {"longer-name.txt": "x" * (65536 - minimum) + "\n"}
+        self.assertEqual(len(self.artifact(plan, replacement).patch_bytes), short["required_patch_bytes"])
+
     def test_compact_diff_reservation_checks_normalized_context_and_other_offsets(self):
         from code_sensei.local_provider_runtime import _capacity
         from test_local_provider_adapters import configuration
