@@ -339,7 +339,8 @@ sources, source sizes, configured limits, profile ceilings, local deadline,
 record and aggregate capture costs, and the independent patch limit.
 `source.original` and `source.projected` each report `snapshot_bytes` and
 `largest_snapshot_bytes` for the same selected files before and after task
-sanitization. Both measurements must fit the source limits. The size report
+sanitization. Both measurements must fit the source limits. Projection stops
+at the first file that exceeds the shared total across both roles. The size report
 does not include file contents. Preparation also measures the rendered
 prompt, including the instructions, JSON wrapper and final newline. A plan
 that fits on its own can still exceed the input packet limit. The runner

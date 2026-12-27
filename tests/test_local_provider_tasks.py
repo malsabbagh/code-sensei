@@ -128,6 +128,25 @@ class ProviderTaskTests(unittest.TestCase):
                       writable_paths=[f"change-{i}" for i in range(33)])
         self.assertEqual(caught.exception.code, "provider_task_scope_invalid")
 
+    def test_projected_aggregate_stops_at_first_cross_role_overflow(self):
+        (self.root / "z.py").write_text("z\n")
+        self.git("add", "z.py")
+        self.git("commit", "-m", "Later output must not be projected on overflow")
+        self.base = self.git("rev-parse", "HEAD")
+        seen = []
+
+        def expand(text, *, path_label):
+            seen.append(path_label)
+            return "π" * 40 if path_label == "writable_outputs:target.py" else text
+
+        session = SanitizationSession(task_scope="synthetic-expansion")
+        with patch.object(session, "sanitize_text", side_effect=expand), self.assertRaises(CodeSenseiError) as caught:
+            self.plan(writable_paths=["target.py", "z.py"], sanitization_mode="sanitize-and-continue",
+                      sanitization_session=session, task_limits={"max_file_bytes": 90, "max_snapshot_bytes": 100})
+        self.assertIn("max_snapshot_bytes", str(caught.exception))
+        self.assertEqual(caught.exception.effect_outcome, "not_sent")
+        self.assertEqual(seen, ["task", "read_context:reference.txt", "writable_outputs:target.py"])
+
     def test_reader_rejects_a_plan_one_byte_over_only_after_sealing(self):
         import hashlib
         from code_sensei.local_provider_tasks import _intent

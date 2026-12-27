@@ -269,6 +269,18 @@ class ProviderArtifactTests(unittest.TestCase):
                 self.rejected(plan, patch_text, max_proposal_bytes=size - 1)
                 self.assertEqual(proposal_lower_bound(plan), size)
 
+    def test_shorter_deletion_can_grow_one_byte_via_its_hunk_header(self):
+        plan = synthetic_plan({"long-file-name.txt": snapshot("x\n")}, kind="unified-diff/1")
+        compact = "--- a/long-file-name.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-x\n"
+        extended = compact.replace(" @@\n", " @@ \n")
+        minimum = proposal_lower_bound(plan)
+        self.assertEqual(len(canonical_bytes(self.response(plan, extended))), minimum + 1)
+        original = self.artifact(plan, compact, max_proposal_bytes=minimum)
+        actual = self.artifact(plan, extended, max_proposal_bytes=minimum + 1)
+        self.assertEqual(actual.patch_bytes, original.patch_bytes)
+        self.assertIsNone(actual.to_dict()["files"][0]["after"])
+        self.rejected(plan, extended, max_proposal_bytes=minimum)
+
     def test_expanded_source_limit_reconstructs_complete_large_diff_preimage(self):
         old = "s" * 600000 + "\n"
         plan = synthetic_plan({"a": snapshot(old)}, kind="unified-diff/1")

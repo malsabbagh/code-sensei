@@ -264,6 +264,7 @@ def prepare_task(repository, *, base_commit, task, provider, model, reasoning_ef
             task_scope=f"prepare:{provider}:{base_commit}"
         )
         plan["task"] = session.sanitize_text(plan["task"], path_label="task")
+        projected_bytes = 0
         for role in ("read_context", "writable_outputs"):
             group = plan[role]
             for rel_path in sorted(group):
@@ -276,14 +277,15 @@ def prepare_task(repository, *, base_commit, task, provider, model, reasoning_ef
                 if sanitized_content != snapshot["content"]:
                     raw = sanitized_content.encode("utf-8")
                     _check_size(len(raw), limits["max_file_bytes"], "max_file_bytes")
-                    group[rel_path] = {
+                    snapshot = {
                         **snapshot,
                         "content": sanitized_content,
                         "sha256": hashlib.sha256(raw).hexdigest(),
                         "bytes": len(raw),
                     }
-        total = _snapshot_sizes(plan)["snapshot_bytes"]
-        _check_size(total, limits["max_snapshot_bytes"], "max_snapshot_bytes")
+                projected_bytes += snapshot["bytes"]
+                _check_size(projected_bytes, limits["max_snapshot_bytes"], "max_snapshot_bytes")
+                group[rel_path] = snapshot
     else:
         screen_sensitive({k: v for k, v in plan.items() if k != "repository_identity"})
     if _measurements is not None:

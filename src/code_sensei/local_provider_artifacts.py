@@ -371,7 +371,8 @@ def proposal_shapes(plan):
     """Return the distinct legal sizes and echo costs relevant to capacity."""
     outputs = plan["writable_outputs"]
     if plan["artifact_format"] == "unified-diff/1":
-        # The hunk suffix can carry plain text. No formatter echoes diffs.
+        # Even a deletion accepts an optional hunk heading. One space
+        # after the closing @@ adds one byte without changing removed text.
         size = min(_minimum_diff_bytes(plan, path, snap) for path, snap in outputs.items())
         return [ProposalShape(size, 0, True)]
 
