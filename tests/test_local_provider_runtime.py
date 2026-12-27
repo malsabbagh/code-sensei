@@ -629,9 +629,49 @@ class ProviderOwnerTests(unittest.TestCase):
             plan = self.service.prepare_provider_task("codex", request=self.request())
             budget = self.service.provider_budget("codex", request=self.request())
             self.assertEqual(plan["digest"], budget["plan_digest"])
+            self.assertEqual(budget["capacity"]["required_workspace_entries"], 2)
             self.assertFalse(budget["response_fit_guaranteed"])
             native.assert_not_called()
         self.assertEqual(self.service._store.db.execute("SELECT count(*) FROM settings WHERE name LIKE 'configured-provider-claim:%'").fetchone()[0], 0)
+
+    def test_codex_budget_counts_distinct_snapshot_entries_before_workspace_setup(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+
+        from code_sensei.cli import main
+        from code_sensei.local_provider_workspace import _MAX_ENTRIES
+
+        # Each branch has 31 directories and a file. Two more files share
+        # the first parent chain. A proposed new file is absent at setup.
+        branches = [f"ref{i}/" + "dir/" * 30 for i in range(32)]
+        reads = [base + "doc.txt" for base in branches] + [branches[0] + "other.txt"]
+        existing = branches[0] + "edit.txt"
+        for path in [*reads, existing]:
+            target = self.repo / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text("example\n")
+        self.git("add", ".")
+        self.git("commit", "-m", "Nested reference set")
+        self.base = self.git("rev-parse", "HEAD")
+        self.configure()
+        request = self.request(read_paths=reads, writable_paths=[existing, "new/path.txt"],
+                               task_limits={"max_read_paths": len(reads)})
+        task = self.root / "request.json"
+        task.write_text(json.dumps(request))
+        args = ["--state-dir", str(self.root / "state"), "--json", "provider-budget", "codex", "--request", str(task)]
+        with (patch.object(owner, "_process") as native, redirect_stdout(StringIO()) as out):
+            self.assertEqual(main(args), 3)
+            report = json.loads(out.getvalue())["data"]
+            self.assertEqual(report["state"], "blocked")
+            cap = report["capacity"]
+            self.assertEqual(cap["blocking_limits"], ["workspace_entry_limit"])
+            self.assertEqual(cap["workspace_entry_limit"], _MAX_ENTRIES)
+            required = len(branches) * 32 + 2 + 1
+            self.assertEqual(cap["required_workspace_entries"], required)
+            self.assertEqual(list(owner.capacity_shortfalls(report["limits"], cap)),
+                             [("workspace_entry_limit", _MAX_ENTRIES, required)])
+            native.assert_not_called()
+        self.assertEqual(self.claims(), 0)
 
     def test_budget_exposes_legacy_capacity_and_holds_before_submission(self):
         self.configure()
@@ -981,6 +1021,7 @@ class ProviderOwnerTests(unittest.TestCase):
             data = json.loads(ok.getvalue())["data"]
             self.assertEqual(data["limits"]["attempt_seconds"], 720)
             self.assertEqual(data["effective_timeout_ceiling_seconds"], 23)
+            self.assertNotIn("workspace_entry_limit", data["capacity"])
             self.assertEqual(data["capacity"]["blocking_limits"], [])
             self.assertFalse(data["response_fit_guaranteed"])
             self.assertNotIn("Public reference.", ok.getvalue())

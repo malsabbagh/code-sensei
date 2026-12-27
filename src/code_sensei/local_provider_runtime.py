@@ -201,6 +201,20 @@ def _observe_request(config, request, *, session, mode, measurements=None):
         _measurements=measurements)
 
 
+def _workspace_entry_floor(plan):
+    """Count selected files, their distinct parents and the Codex Git directory."""
+    files = sorted(path for role in ("read_context", "writable_outputs")
+                   for path, snapshot in plan[role].items() if snapshot is not None)
+    count = 1  # The workspace also contains .git. Its contents depend on Git.
+    previous = ""
+    for path in files:
+        # Sorted paths sharing a directory are adjacent. Count only complete
+        # directory prefixes, without allocating a string for every ancestor.
+        count += 1 + path.count("/") - os.path.commonprefix((previous, path)).count("/")
+        previous = path
+    return count
+
+
 def _capacity(store, config, plan, *, output=None):
     """Prove impossible local envelopes only. Actual provider framing can cost more."""
     _adapters().check_artifact_format(config["provider"], plan["artifact_format"])
@@ -265,7 +279,15 @@ def _capacity(store, config, plan, *, output=None):
     blocked, needed, wire, patch_bytes = min(choices, key=lambda item: (
         len(item[0]), "patch_limit_bytes" in item[0],
         item[1]["max_proposal_bytes"], item[1]["max_output_bytes"], item[3]))
-    return {"envelope_lower_bound_bytes": shapes[0].minimum_bytes,
+    workspace_limits = {}
+    if config["provider"] == "codex":
+        from .local_provider_workspace import _MAX_ENTRIES
+
+        entries = _workspace_entry_floor(plan)
+        workspace_limits = {"workspace_entry_limit": _MAX_ENTRIES, "required_workspace_entries": entries}
+        if entries > _MAX_ENTRIES:
+            blocked.append("workspace_entry_limit")
+    return {**workspace_limits, "envelope_lower_bound_bytes": shapes[0].minimum_bytes,
             "required_proposal_bytes": needed["max_proposal_bytes"],
             "proposal_ceiling_bytes": ceiling,
             "result_wire_limit_bytes": wire, "separate_result_file": separate,
@@ -280,6 +302,8 @@ def capacity_shortfalls(limits, capacity):
     for name in capacity["blocking_limits"]:
         if name == "patch_limit_bytes":
             yield name, capacity["patch_limit_bytes"], capacity["required_patch_bytes"]
+        elif name == "workspace_entry_limit":
+            yield name, capacity[name], capacity["required_workspace_entries"]
         else:
             yield name, limits[name], capacity["required_minimum"][name]
 
@@ -323,9 +347,11 @@ def prepare(store, provider, *, request, _sanitization_session=None, _sanitizati
     if capacity["blocking_limits"]:
         reasons = ", ".join(f"{key}={actual} requires at least {required}"
                             for key, actual, required in capacity_shortfalls(config["limits"], capacity))
+        guidance = ("Select a smaller complete workspace before submission."
+                    if "workspace_entry_limit" in capacity["blocking_limits"] else
+                    "Review provider-budget and explicitly select sufficient local capacity before submission.")
         _fail("provider_capacity_insufficient",
-              f"{config['format']} cannot represent this task. For the selected response, {reasons}. "
-              "Review provider-budget and explicitly select sufficient local capacity before submission.")
+              f"{config['format']} cannot represent this task. {reasons}. {guidance}")
     prompt = _outbound_prompt(plan)
     if _prompt_out is not None:
         _prompt_out.append(prompt)

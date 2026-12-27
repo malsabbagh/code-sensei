@@ -306,6 +306,15 @@ metadata and JSON escaping. The selected provider's workspace limits also
 apply. A limit on references does not change the writable paths. Preparation
 fails on overflow, without shortening a file or omitting a selected reference.
 
+For Codex, `capacity.workspace_entry_limit` is the existing 1,024-entry
+workspace inventory limit. `capacity.required_workspace_entries` counts
+each selected file that exists, each distinct parent directory and the
+`.git` directory. A new output with no preimage adds no entry during
+preparation. Git also creates internal files, so this count is a lower
+bound. If the lower bound exceeds the inventory limit, `provider-budget`
+returns 3 and preparation stops before creating a workspace. Raising
+`max_read_paths` cannot change this limit.
+
 `min_proposal_bytes` asks for local capacity for the canonical response. It
 does not require the model to produce that much text or increase the configured
 profile's allowance. For example, the request above needs an explicitly
