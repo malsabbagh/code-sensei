@@ -30,7 +30,7 @@ from typing import Any, Callable
 from jsonschema import Draft202012Validator
 
 from .errors import CodeSenseiError
-from .llm_routing import STAGED_ROLE_IDS, CodeRouteOverrides
+from .llm_routing import STAGED_ROLE_IDS, CodeRouteOverrides, SelectedRoute, route_fields, staged_native_effort
 from .sanitization import SanitizationSession
 from .validation import canonical_bytes, digest, loads, screen_sensitive
 
@@ -423,7 +423,7 @@ def _normalize_route(raw: Any, label: str) -> dict[str, Any]:
     if type(raw) is not dict:
         _refuse("stage_route_invalid", f"{label} must be a JSON object.", exit_code=2)
     _reject_forbidden_history(raw, label=label)
-    allowed = frozenset({"provider", "model", "route_id", "harness", "profile_id", "route_mode", "qualified", "health", "capabilities"})
+    allowed = frozenset({"provider", "model", "route_id", "harness", "profile_id", "route_mode", "qualified", "health", "capabilities", "reasoning", "provider_options"})
     extra = set(raw) - allowed
     if extra or "provider" not in raw or "model" not in raw:
         _refuse("stage_route_invalid", f"Invalid {label} keys (unexpected={sorted(extra)}).", exit_code=2)
@@ -448,6 +448,8 @@ def _normalize_route(raw: Any, label: str) -> dict[str, Any]:
         "health": health,
         "capabilities": sorted(set(caps)),
     }
+    options = route_fields(raw, label)
+    out.update({k: options[k] for k in ("reasoning", "provider_options") if k in options})
     if "harness" in raw:
         out["harness"] = _nonempty_str(raw["harness"], f"{label}.harness", code="stage_route_invalid")
     if "profile_id" in raw:
@@ -530,6 +532,7 @@ def resolve_route_entry(
     method_version: str = "1.0",
     prompt_version: str = "1.0",
     qualified_skills: list[dict[str, str]] | tuple[dict[str, str], ...] = (),
+    selected: SelectedRoute | None = None,
 ) -> dict[str, Any]:
     """Validate and resolve a single normalized or raw route object with zero hidden fallback."""
     norm_route = _normalize_route(route, label)
@@ -561,11 +564,24 @@ def resolve_route_entry(
             f"Resolved {source} for {label!r} lacks required capabilities {missing_caps} (no hidden fallback).",
         )
 
+    effort_fields: dict[str, str] = {}
+    if selected is not None:
+        effort = staged_native_effort(selected, effective_caps)
+        if effort is not None:
+            effort_fields["native_reasoning_effort"] = effort
+            native_source = selected.provider_options_source if selected.provider_options else selected.reasoning_source
+            if native_source is not None:
+                effort_fields["native_reasoning_source"] = native_source
+        if selected.reasoning is not None:
+            effort_fields["reasoning"] = selected.reasoning
+        if selected.reasoning_source is not None:
+            effort_fields["reasoning_source"] = selected.reasoning_source
     requested_route: dict[str, Any] = {
         "provider": norm_route["provider"],
         "model": norm_route["model"],
         "route_id": norm_route["route_id"],
         "source": source,
+        **effort_fields,
     }
     if "harness" in norm_route:
         requested_route["harness"] = norm_route["harness"]
@@ -587,6 +603,7 @@ def resolve_route_entry(
         "method_version": method_version,
         "prompt_version": prompt_version,
         "requested_route": requested_route,
+        **effort_fields,
     }
 
 
@@ -599,7 +616,7 @@ def select_stage_route_entry(
     *,
     named_routes: dict[str, dict[str, Any]],
     available_routes: Any,
-) -> tuple[dict[str, Any], str]:
+) -> tuple[dict[str, Any], str, SelectedRoute]:
     """Resolve the pair, then use only capabilities bound to that exact pair."""
     selected = routing.resolve(stage, native=native_stage, native_default=native_default)
     source = selected.source
@@ -612,7 +629,7 @@ def select_stage_route_entry(
 
     for candidate in (native_stage, native_default):
         if matches(candidate):
-            return copy.deepcopy(candidate), source
+            return copy.deepcopy(candidate), source, selected
     # A different pair cannot inherit another model's harness, profile, health,
     # or capabilities. It must have its own declared capability evidence.
     matches_by_digest: dict[str, dict[str, Any]] = {}
@@ -623,7 +640,7 @@ def select_stage_route_entry(
     if len(matches_by_digest) > 1:
         _refuse("stage_route_unavailable", "Multiple capability records match the selected Code model route.")
     if matches_by_digest:
-        return next(iter(matches_by_digest.values())), source
+        return next(iter(matches_by_digest.values())), source, selected
     _refuse("stage_route_unavailable", "Select capability evidence for the exact requested Code provider/model.")
     raise AssertionError("unreachable")
 
@@ -641,7 +658,7 @@ def resolve_stage_route(
     if stage not in STAGES:
         _refuse("stage_route_invalid", f"Unsupported stage {stage!r}; expected one of {list(STAGES)}.", exit_code=2)
 
-    route, source = select_stage_route_entry(
+    route, source, selected = select_stage_route_entry(
         routing or CodeRouteOverrides.load(environ={}),
         STAGED_ROLE_IDS[stage],
         normalized["stage_overrides"].get(stage),
@@ -659,6 +676,7 @@ def resolve_stage_route(
         method_version=normalized["method_version"],
         prompt_version=normalized["prompt_versions"].get(stage, "1.0"),
         qualified_skills=normalized["qualified_skills"].get(stage, []),
+        selected=selected,
     )
 
 

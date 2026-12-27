@@ -676,7 +676,7 @@ def _resolve_route_spec(
         native_route = norm_config["stage_overrides"].get(default_to_stage_override)
         native_source = "stage_override"
     role = STAGED_ROLE_IDS[default_to_stage_override] if default_to_stage_override else f"advisory-{stage_label}"
-    raw_route, source = select_stage_route_entry(
+    raw_route, source, selected = select_stage_route_entry(
         routing,
         role,
         native_route,
@@ -694,6 +694,7 @@ def _resolve_route_spec(
         method_version=norm_config["method_version"],
         prompt_version=norm_config["prompt_versions"].get(stage_label, "1.0"),
         qualified_skills=norm_config["qualified_skills"].get(stage_label, []),
+        selected=selected,
     )
     return resolved, source
 
@@ -710,6 +711,7 @@ def _format_public_route(resolved: dict[str, Any], source: str) -> dict[str, Any
         "health": resolved["health"],
         "fallback_used": False,
     }
+    out.update({k: resolved[k] for k in ("reasoning", "reasoning_source", "native_reasoning_effort", "native_reasoning_source") if k in resolved})
     req = resolved.get("requested_route", {})
     if "harness" in req:
         out["harness"] = req["harness"]

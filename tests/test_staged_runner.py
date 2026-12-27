@@ -183,6 +183,26 @@ class StagedRunnerTest(unittest.TestCase):
         self.addCleanup(self.store.close)
         self.addCleanup(self._tmp.cleanup)
 
+    def test_explicit_reasoning_requires_exact_stage_capability(self):
+        from code_sensei.llm_routing import CodeRouteOverrides
+        from code_sensei.staged_workflow import resolve_stage_route
+        config = _config()
+        coder = config["stage_overrides"]["Coder"]
+        chosen = CodeRouteOverrides.load(environ={"SENSEI_CODE_CODER_REASONING": "xhigh"})
+        with self.assertRaises(CodeSenseiError) as caught:
+            resolve_stage_route(config, "Coder", routing=chosen)
+        self.assertEqual(caught.exception.code, "llm_route_incompatible")
+        self.assertEqual(caught.exception.effect_outcome, "not_sent")
+        coder["capabilities"].append("reasoning:xhigh")
+        resolved = resolve_stage_route(config, "Coder", routing=chosen)
+        self.assertEqual(resolved["requested_route"]["reasoning"], "xhigh")
+        self.assertEqual(resolved["requested_route"]["native_reasoning_effort"], "xhigh")
+        coder["capabilities"].append("reasoning:off")
+        off = CodeRouteOverrides.load(environ={"SENSEI_CODE_CODER_REASONING": "off"})
+        with self.assertRaises(CodeSenseiError) as unsupported:
+            resolve_stage_route(config, "Coder", routing=off)
+        self.assertEqual(unsupported.exception.code, "llm_route_incompatible")
+
     def test_new_staged_pair_cannot_inherit_former_capabilities(self):
         repo, base = _init_repo(self.root)
         config = _config()
@@ -787,10 +807,12 @@ class StagedRunnerTest(unittest.TestCase):
                     model="sonnet",
                     envelope={"stage": "SelfReviewer", "payload": {}},
                     timeout_seconds=30,
+                    reasoning_effort="high",
                 )
         cmd = run_mock.call_args.args[0]
         self.assertIn("--json-schema", cmd)
         self.assertIn("--tools", cmd)
+        self.assertEqual(cmd[cmd.index("--effort") + 1], "high")
         self.assertEqual(out["observed_route"]["model"], "claude-sonnet-4-6")
         self.assertEqual(out["usage_cost"]["total_cost_usd"], "0.0025")
         canonical_bytes(out)
@@ -814,6 +836,7 @@ class StagedRunnerTest(unittest.TestCase):
 
     def test_codex_dispatcher_parses_jsonl_and_reports_unknown_model(self) -> None:
         def fake_run(cmd, **kwargs):
+            self.assertEqual(cmd[cmd.index("-c") + 1], 'model_reasoning_effort="xhigh"')
             out_idx = cmd.index("--output-last-message") + 1
             out_path = Path(cmd[out_idx])
             out_path.write_text(
@@ -833,6 +856,7 @@ class StagedRunnerTest(unittest.TestCase):
                     model="gpt-5.6-luna",
                     envelope={"stage": "SelfReviewer", "payload": {}},
                     timeout_seconds=30,
+                    reasoning_effort="xhigh",
                 )
         self.assertEqual(out["observed_route"], "unknown")
         self.assertEqual(out["usage_cost"]["usage"]["input_tokens"], 200)

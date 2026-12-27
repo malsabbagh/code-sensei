@@ -564,6 +564,7 @@ def _stage_input_fingerprint(
             "route_id": resolved_route["route_id"],
             "harness": req_route.get("harness"),
             "profile_id": req_route.get("profile_id"),
+            **{k: req_route[k] for k in ("reasoning", "native_reasoning_effort") if k in req_route},
         },
         "qualified_skills": qualified_skills,
         "semantic_payload_digest": digest(semantic_payload, exclude_digest=False),
@@ -1129,6 +1130,7 @@ def _dispatch_claude_code(
     timeout_seconds: int,
     output_schema: dict[str, Any] | None = None,
     system_instruction: str | None = None,
+    reasoning_effort: str | None = None,
 ) -> dict[str, Any]:
     claude_bin = executable_pin[0] if executable_pin is not None else shutil.which("claude")
     if not claude_bin:
@@ -1152,6 +1154,8 @@ def _dispatch_claude_code(
         "--strict-mcp-config",
         "--mcp-config", mcp_cfg,
     ]
+    if reasoning_effort is not None:
+        cmd += ["--effort", reasoning_effort]
     prompt = _format_stage_prompt(stage, envelope, system_instruction=system_instruction)
     stdin_bytes = prompt.encode("utf-8")
     if len(stdin_bytes) > 1024 * 1024:
@@ -1273,6 +1277,7 @@ def _dispatch_codex(
     timeout_seconds: int,
     output_schema: dict[str, Any] | None = None,
     system_instruction: str | None = None,
+    reasoning_effort: str | None = None,
 ) -> dict[str, Any]:
     codex_bin = executable_pin[0] if executable_pin is not None else shutil.which("codex")
     if not codex_bin:
@@ -1295,6 +1300,8 @@ def _dispatch_codex(
             "--output-last-message", str(out_file),
             "-",
         ]
+        if reasoning_effort is not None:
+            cmd[2:2] = ["-c", "model_reasoning_effort=" + json.dumps(reasoning_effort)]
         stdin_bytes = prompt.encode("utf-8")
         if len(stdin_bytes) > 1024 * 1024:
             _refuse("stage_provider_failed", f"Prompt for stage {stage!r} exceeds bounded stdin limit.", exit_code=3)
@@ -1439,6 +1446,8 @@ def _invoke_stage(
     provider = resolved_route["provider"]
     model = resolved_route["model"]
     extra_kwargs: dict[str, Any] = {}
+    if "native_reasoning_effort" in resolved_route:
+        extra_kwargs["reasoning_effort"] = resolved_route["native_reasoning_effort"]
     if executable_pin is not None:
         extra_kwargs["executable_pin"] = executable_pin
     if stage not in STAGE_OUTPUT_SCHEMAS or wire_schema != STAGE_OUTPUT_SCHEMAS[stage]:

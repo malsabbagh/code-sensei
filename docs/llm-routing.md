@@ -51,7 +51,7 @@ Review consumer, not this Code configuration.
 
 ## Stage scopes
 
-| Model-backed use | YAML stage key | Env suffix before `_PROVIDER` / `_MODEL` |
+| Model-backed use | YAML stage key | Env suffix before `_PROVIDER` / `_MODEL` / `_REASONING` |
 | --- | --- | --- |
 | Planning | `implementation-planner` | `IMPLEMENTATION_PLANNER` |
 | Coding, including repairs | `coder` | `CODER` |
@@ -87,6 +87,35 @@ environment variables. Offline projections and reads do not need a route.
 Use the explicit staged replay command to read original receipts after model
 configuration changes; interrupted runs with changed inputs cannot silently
 reroute or repeat an uncertain call.
+
+## Reasoning and adapter-specific options
+
+Use `reasoning: low`, `medium`, or `high` with a provider/model that
+actually supports it. `off` requests disabling reasoning; it is not
+equivalent to leaving reasoning unspecified and is rejected when the profile
+cannot turn reasoning off. Additional native levels are available only if the
+selected adapter and exact profile declare support. For example, use
+`SENSEI_REASONING=medium`, `SENSEI_CODE_REASONING=high`, or
+`SENSEI_CODE_CODER_REASONING=xhigh`. A lower route's reasoning or native
+options do not transfer to a different provider or model.
+
+Optional provider-specific settings are scoped by provider in YAML or in an
+explicit invocation, not supplied as arbitrary environment flags. Code accepts
+`provider_options: {codex: {reasoning_effort: xhigh}}` for a qualified Codex
+route; it rejects unknown selected options and conflicts with an explicit
+`reasoning` intent. `run` and `autofix route` accept `--reasoning LEVEL`
+and `--provider-options FILE.json`, where the JSON file contains the
+provider-keyed map itself. A standalone or AutoFix selection must match the
+existing sealed profile effort exactly; changing a model or effort does not
+mutate a configured profile. Keyed replay observes the original effort.
+
+For staged calls, the exact native route must declare a matching
+`reasoning:<level>` capability, for example `reasoning:xhigh` alongside
+`edit`. Code carries the validated setting into the known Codex or Claude
+CLI parameter and retained route receipt. This is requested effort, not
+independent proof of actual backend effort. Missing capability fails before
+any model call; there is no downgrade. No override changes a pre-approved
+architecture plan or already-sealed Muse/AutoFix request.
 
 Code's existing account-backed Codex CLI and separately qualified native
 profiles are not a direct first-party OpenAI API-key adapter. Selecting

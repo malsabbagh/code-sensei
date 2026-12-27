@@ -69,6 +69,47 @@ llm:
         with self.assertRaises(CodeSenseiError):
             self.resolve(env=env | {"SENSEI_CODE_CODER_MODEL": "different"}, native=original)
 
+    def test_reasoning_precedence_and_options_do_not_cross_model_changes(self):
+        self.write_routes("""schema: 1
+llm:
+  default: {provider: codex, model: model-one, reasoning: low}
+  tools:
+    code:
+      default: {provider: codex, model: model-one, reasoning: low}
+      stages:
+        coder:
+          provider: codex
+          model: model-one
+          reasoning: medium
+          provider_options:
+            codex: {reasoning_effort: medium}
+""")
+        routes = self.resolve(
+            env={"SENSEI_REASONING": "high", "SENSEI_CODE_REASONING": "low",
+                 "SENSEI_CODE_CODER_REASONING": "xhigh"},
+            explicit={"reasoning": "medium"},
+        )
+        self.assertEqual((routes.reasoning, routes.reasoning_source, routes.explicit_native_effort()),
+                         ("medium", "invocation", "medium"))
+        selected = self.resolve(env={"SENSEI_CODE_CODER_MODEL": "model-two"})
+        self.assertEqual(selected.model, "model-two")
+        self.assertIsNone(selected.reasoning)
+        self.assertIsNone(selected.provider_options)
+        with self.assertRaises(CodeSenseiError) as incompatible:
+            self.resolve(env={"SENSEI_CODE_CODER_REASONING": "high"}).explicit_native_effort()
+        self.assertEqual(incompatible.exception.code, "llm_route_incompatible")
+
+    def test_reasoning_off_is_not_the_same_as_unset_or_unsupported(self):
+        original = {"provider": "codex", "model": "native"}
+        self.assertIsNone(self.resolve(native=original).explicit_native_effort())
+        turned_off = self.resolve(native=original, env={"SENSEI_REASONING": "off"})
+        self.assertEqual(turned_off.explicit_native_effort(), "none")
+        turned_off.assert_profile_effort("none")
+        self.write_routes("schema: 1\nllm:\n  default: {provider: codex, model: native, reasoning: off}\n")
+        self.assertEqual(self.resolve().reasoning, "off")
+        with self.assertRaises(CodeSenseiError):
+            turned_off.assert_profile_effort(None)
+
     def test_duplicate_yaml_route_key_is_invalid(self):
         self.write_routes("schema: 1\nllm:\n  default:\n    provider: codex\n    model: old\n    model: new\n")
         with self.assertRaises(CodeSenseiError):

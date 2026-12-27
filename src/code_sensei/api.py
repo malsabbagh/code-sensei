@@ -99,9 +99,10 @@ class RunService:
         from .autofix import capabilities
         return capabilities(self._store)
 
-    def resolve_autofix_route(self, *, repository, provider=None, model=None):
+    def resolve_autofix_route(self, *, repository, provider=None, model=None, reasoning=None, provider_options=None):
         from .autofix import resolve_route
-        return resolve_route(self._store, repository=repository, provider=provider, model=model)
+        return resolve_route(self._store, repository=repository, provider=provider, model=model,
+                             reasoning=reasoning, provider_options=provider_options)
 
     def autofix_propose(self, *, request, repository):
         from .autofix import propose
@@ -134,11 +135,24 @@ class RunService:
         from .muse_experimental import budget
         return budget(self._store, request=request)
 
-    def run_provider(self, provider=None, *, model=None, bundle=None, request=None, output=None, operation_key=None,
+    def run_provider(self, provider=None, *, model=None, reasoning=None, provider_options=None,
+                     bundle=None, request=None, output=None, operation_key=None,
                      expected_plan_digest=None, expected_configuration_digest=None, handoff_digest=None):
         from . import local_provider_runtime as owner
         from .llm_routing import CodeRouteOverrides, PROPOSAL_ROLE
         from .store import key_check
+
+        explicit = {k: v for k, v in (("provider", provider), ("model", model), ("reasoning", reasoning),
+                                      ("provider_options", provider_options)) if v is not None}
+
+        def verify_bound_effort(bound_provider, bound_model, bound_effort):
+            if reasoning is None and provider_options is None:
+                return
+            bound = CodeRouteOverrides.load(environ={}).resolve(
+                PROPOSAL_ROLE, explicit=explicit,
+                native_default={"provider": bound_provider, "model": bound_model},
+            )
+            bound.assert_profile_effort(bound_effort)
 
         if (bundle is None) == (request is None):
             raise CodeSenseiError("provider_task_invalid", "Choose one prepared bundle or request.", exit_code=3)
@@ -163,6 +177,7 @@ class RunService:
                 if provider not in (None, admitted_provider) or model not in (None, admitted_model):
                     raise CodeSenseiError("operation_key_conflict", "Use the originally admitted provider and model.",
                                           exit_code=3)
+                verify_bound_effort(admitted_provider, admitted_model, configuration["adapter_configuration"].get("effort"))
                 return owner.read_operation(
                     self._store, admitted_provider, request=request, output=output, key=operation_key,
                     expected_plan_digest=expected_plan_digest,
@@ -187,6 +202,7 @@ class RunService:
             if operation_key is not None:
                 raise CodeSenseiError("provider_keyed_run_unsupported", "Muse retains its separate one-use run history.",
                                       exit_code=3)
+            verify_bound_effort(bound["provider"], bound["model"], bound["reasoning_effort"])
             return muse.run(self._store, bundle=bundle, request=request, output=output)
 
         if type(request) is not dict:
@@ -195,7 +211,6 @@ class RunService:
                 expected_plan_digest, expected_configuration_digest, handoff_digest)):
             raise CodeSenseiError("provider_approval_mismatch", "Approval digests require a keyed configured run.",
                                   exit_code=3)
-        explicit = {k: v for k, v in (("provider", provider), ("model", model)) if v is not None}
         repository = request.get("repository")
         # Repository input must be the same selected worktree root the native
         # owner uses, not a config search through parent or personal paths.
@@ -203,13 +218,16 @@ class RunService:
         provider = routing.select_provider(PROPOSAL_ROLE, explicit=explicit)
         config = owner._configuration(self._store, provider)
         native_model = config["adapter_configuration"]["model"]
+        native_effort = config["adapter_configuration"].get("effort")
         native_pair = {"provider": provider, "model": native_model}
         if expected_configuration_digest is not None and config["digest"] == expected_configuration_digest:
-            explicit = native_pair | explicit
+            pinned = {"reasoning": native_effort} if native_effort is not None else {}
+            explicit = native_pair | pinned | explicit
         selected = routing.resolve(PROPOSAL_ROLE, native_default=native_pair, explicit=explicit)
         if selected.model != native_model:
             raise CodeSenseiError("llm_route_incompatible", "Configure an exact native profile for the requested model.",
                                   exit_code=2, effect_outcome="not_sent")
+        selected.assert_profile_effort(native_effort)
         if operation_key is not None:
             return owner.run_once(self._store, provider, request=request, output=output, key=operation_key,
                                   expected_plan_digest=expected_plan_digest,

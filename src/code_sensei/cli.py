@@ -114,6 +114,8 @@ def parser():
         if action == "route":
             p.add_argument("--provider")
             p.add_argument("--model")
+            p.add_argument("--reasoning")
+            p.add_argument("--provider-options", metavar="JSON_FILE")
         if action in {"baseline", "verify"}:
             p.add_argument("--oracle", required=True)
             p.add_argument("--read-only", action="store_true", help="Verify stored observations without running a check")
@@ -145,7 +147,8 @@ def parser():
     p.add_argument("--request", required=True)
     p.add_argument("--key", required=True)
     p.add_argument("--output", help="Original output selection, for identity only")
-    p = command("run"); p.add_argument("--provider"); p.add_argument("--model"); p.add_argument("--output")
+    p = command("run"); p.add_argument("--provider"); p.add_argument("--model"); p.add_argument("--reasoning"); p.add_argument("--output")
+    p.add_argument("--provider-options", metavar="JSON_FILE")
     approval_flags(p)
     p.add_argument("--key", help="Reserve a stable handle for a configured Codex, Claude Code or Antigravity request")
     task = p.add_mutually_exclusive_group(required=True); task.add_argument("--bundle"); task.add_argument("--request")
@@ -720,7 +723,10 @@ def main(argv=None):
                 if args.action == "capabilities":
                     result = service.autofix_capabilities()
                 elif args.action == "route":
-                    result = service.resolve_autofix_route(repository=args.repository, provider=args.provider, model=args.model)
+                    result = service.resolve_autofix_route(
+                        repository=args.repository, provider=args.provider, model=args.model, reasoning=args.reasoning,
+                        provider_options=load_json(args.provider_options) if args.provider_options else None,
+                    )
                 else:
                     from .autofix_contract import load_request
                     request = load_request(args.request)
@@ -753,6 +759,8 @@ def main(argv=None):
                     result, reservation = result
             elif cmd in {"run", "supervised-pilot-run"}:
                 result = service.run_provider(getattr(args, "provider", None), model=getattr(args, "model", None),
+                    reasoning=getattr(args, "reasoning", None),
+                    provider_options=load_json(args.provider_options) if getattr(args, "provider_options", None) else None,
                     bundle=getattr(args, "bundle", None),
                     request=load_json(args.request) if getattr(args, "request", None) else None, output=args.output,
                     operation_key=getattr(args, "key", None),

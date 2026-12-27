@@ -102,6 +102,26 @@ class ProviderOwnerTests(unittest.TestCase):
         self.assertEqual(repeated["configuration_digest"], result["configuration_digest"])
         self.assertEqual(self.claims(), 1)
 
+    def test_proposal_effort_must_match_existing_profile_and_is_frozen_on_replay(self):
+        profile = self.configure()
+        effort = profile["reasoning_effort"]
+        with patch.object(owner, "_process") as process:
+            with self.assertRaises(CodeSenseiError) as caught:
+                self.service.run_provider("codex", reasoning="off", request=self.request())
+        process.assert_not_called()
+        self.assertEqual(caught.exception.code, "llm_route_incompatible")
+        with patch.dict(os.environ, {"SENSEI_CODE_PROPOSAL_REASONING": effort}), \
+                patch.object(owner, "_process", side_effect=self.process) as process:
+            original = self.service.run_provider("codex", request=self.request(), operation_key="effort")
+        self.assertEqual(original["state"], "proposal_ready")
+        argv = process.call_args.args[2]["argv"]
+        self.assertIn("model_reasoning_effort=" + json.dumps(effort), argv)
+        with patch.dict(os.environ, {"SENSEI_CODE_PROPOSAL_REASONING": "off"}), \
+                patch.object(owner, "_process") as process:
+            replay = self.service.run_provider("codex", request=self.request(), operation_key="effort")
+        process.assert_not_called()
+        self.assertEqual(replay["run_id"], original["run_id"])
+
     def test_proposal_provider_change_cannot_use_a_different_profile_model(self):
         self.configure()
         with patch.dict(os.environ, {"SENSEI_CODE_PROPOSAL_MODEL": "different"}), \

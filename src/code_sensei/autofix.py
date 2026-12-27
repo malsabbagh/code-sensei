@@ -88,11 +88,12 @@ def capabilities(store):
     return result
 
 
-def resolve_route(store, *, repository, provider=None, model=None):
+def resolve_route(store, *, repository, provider=None, model=None, reasoning=None, provider_options=None):
     """Preview an exact available binding for a new sealed request; no calls."""
     from .llm_routing import AUTOFIX_ROLE, CodeRouteOverrides
 
-    explicit = {k: v for k, v in (("provider", provider), ("model", model)) if v is not None}
+    explicit = {k: v for k, v in (("provider", provider), ("model", model), ("reasoning", reasoning),
+                                  ("provider_options", provider_options)) if v is not None}
     routing = CodeRouteOverrides.load(repository)
     selected_provider = routing.select_provider(AUTOFIX_ROLE, explicit=explicit)
     profile = next((profile for profile in capabilities(store)["profiles"]
@@ -105,7 +106,10 @@ def resolve_route(store, *, repository, provider=None, model=None):
     if selected.model != profile["model"]:
         raise CodeSenseiError("llm_route_incompatible", "Configure an exact native AutoFix profile for the requested model.",
                               exit_code=2, effect_outcome="not_sent")
-    return {**profile, "source": selected.source}
+    selected.assert_profile_effort(profile["effort"])
+    return {**profile, "source": selected.source,
+            **({"reasoning": selected.reasoning, "reasoning_source": selected.reasoning_source}
+               if selected.reasoning is not None else {})}
 
 
 @dataclass(frozen=True)

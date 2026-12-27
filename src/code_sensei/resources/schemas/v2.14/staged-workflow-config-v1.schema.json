@@ -51,6 +51,8 @@
       "properties": {
         "provider": {"type": "string", "minLength": 1},
         "model": {"type": "string", "minLength": 1},
+        "reasoning": {"type": "string", "minLength": 1},
+        "provider_options": {"type": "object"},
         "route_id": {"type": "string", "minLength": 1},
         "harness": {"type": "string", "minLength": 1},
         "profile_id": {"type": "string", "minLength": 1},

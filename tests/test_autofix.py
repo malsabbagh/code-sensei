@@ -184,6 +184,13 @@ class AutofixInstalledTests(unittest.TestCase):
         selected = self.cli("autofix", "route", "--repository", self.repo)
         self.assertEqual(selected["configuration_sha256"], profile["configuration_sha256"])
         self.assertEqual(selected["source"], "env.stage")
+        effort = profile["effort"]
+        self.env["SENSEI_CODE_AUTOFIX_PROPOSAL_REASONING"] = effort
+        selected = self.cli("autofix", "route", "--repository", self.repo)
+        self.assertEqual(selected["reasoning"], effort)
+        self.assertEqual(selected["reasoning_source"], "env.stage")
+        unsupported = self.cli("autofix", "route", "--repository", self.repo, "--reasoning", "off", expected=2)
+        self.assertEqual(unsupported["errors"][0]["code"], "llm_route_incompatible")
         rejected = self.cli("autofix", "route", "--repository", self.repo, "--model", "other", expected=2)
         self.assertEqual(rejected["errors"][0]["code"], "llm_route_incompatible")
         self.assertEqual(self.count(), 0)
