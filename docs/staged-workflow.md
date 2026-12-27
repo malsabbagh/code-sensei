@@ -80,10 +80,24 @@ exact six-key outbound envelope:
 - `stage_overrides`: optional per-stage route overrides keyed by `ImplementationPlanner`, `Coder`, `SelfReviewer`
 - `qualified_skills`: optional per-stage pinned `[{skill_id, version, sha256}]`
 
-`resolve_stage_route` evaluates the explicit stage override when present, otherwise
-`default_route`. If the resolved route is unavailable, unqualified, or missing any
-required capability, resolution fails closed with `stage_route_unavailable` and
-never falls back to `default_route` or another provider/model.
+For an ordinary stage, [routing precedence](llm-routing.md) puts the process
+environment and the repository YAML ahead of native configuration. Native
+selection uses the stage override first, then `default_route`. A stage binding
+that matches the selected pair owns the role even if a general profile uses
+that pair too. An unqualified or unavailable binding, a missing required
+capability or ambiguous evidence returns `stage_route_unavailable` before
+dispatch. Live runs also check every mandatory dispatcher before planning.
+
+`--available-routes` accepts a JSON array or an object with a `routes` array.
+A named profile matches only a record with the same provider, model and
+`profile_id`. A legacy pair label can describe only an unnamed native route.
+For a YAML or environment selection, supply explicit qualification and the
+capabilities for each role. For example, the following synthetic record can
+describe a coder, with the model ID preserved exactly.
+
+```json
+[{"provider":"codex","model":"example@revision+build","profile_id":"coder","qualified":true,"capabilities":["edit"]}]
+```
 
 ## Common Stage Receipt & Durable Idempotency
 

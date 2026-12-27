@@ -49,6 +49,7 @@ from .delivery_integrity import (
     verify_delivery_integrity_receipt,
 )
 from .errors import CodeSenseiError
+from .llm_routing import CodeRouteOverrides
 from .persona_workflow import (
     ADVISORY_KIND,
     ADVISORY_OUTPUT_WIRE_SCHEMA,
@@ -563,6 +564,7 @@ def _stage_input_fingerprint(
             "route_id": resolved_route["route_id"],
             "harness": req_route.get("harness"),
             "profile_id": req_route.get("profile_id"),
+            **{k: req_route[k] for k in ("reasoning", "native_reasoning_effort") if k in req_route},
         },
         "qualified_skills": qualified_skills,
         "semantic_payload_digest": digest(semantic_payload, exclude_digest=False),
@@ -1128,6 +1130,7 @@ def _dispatch_claude_code(
     timeout_seconds: int,
     output_schema: dict[str, Any] | None = None,
     system_instruction: str | None = None,
+    reasoning_effort: str | None = None,
 ) -> dict[str, Any]:
     claude_bin = executable_pin[0] if executable_pin is not None else shutil.which("claude")
     if not claude_bin:
@@ -1151,6 +1154,8 @@ def _dispatch_claude_code(
         "--strict-mcp-config",
         "--mcp-config", mcp_cfg,
     ]
+    if reasoning_effort is not None:
+        cmd += ["--effort", reasoning_effort]
     prompt = _format_stage_prompt(stage, envelope, system_instruction=system_instruction)
     stdin_bytes = prompt.encode("utf-8")
     if len(stdin_bytes) > 1024 * 1024:
@@ -1272,6 +1277,7 @@ def _dispatch_codex(
     timeout_seconds: int,
     output_schema: dict[str, Any] | None = None,
     system_instruction: str | None = None,
+    reasoning_effort: str | None = None,
 ) -> dict[str, Any]:
     codex_bin = executable_pin[0] if executable_pin is not None else shutil.which("codex")
     if not codex_bin:
@@ -1294,6 +1300,8 @@ def _dispatch_codex(
             "--output-last-message", str(out_file),
             "-",
         ]
+        if reasoning_effort is not None:
+            cmd[2:2] = ["-c", "model_reasoning_effort=" + json.dumps(reasoning_effort)]
         stdin_bytes = prompt.encode("utf-8")
         if len(stdin_bytes) > 1024 * 1024:
             _refuse("stage_provider_failed", f"Prompt for stage {stage!r} exceeds bounded stdin limit.", exit_code=3)
@@ -1381,6 +1389,16 @@ def _dispatch_codex(
     }
 
 
+def _stage_dispatcher(provider: str) -> Callable[..., dict[str, Any]]:
+    """Look up an implementation without choosing a provider or running it."""
+    if provider == "claude-code":
+        return _dispatch_claude_code
+    if provider == "codex":
+        return _dispatch_codex
+    _refuse("stage_route_unavailable", "The selected provider has no built-in staged dispatcher.")
+    raise AssertionError("unreachable")
+
+
 def _invoke_stage(
     *,
     executable_pin: tuple[str, str] | None = None,
@@ -1438,6 +1456,8 @@ def _invoke_stage(
     provider = resolved_route["provider"]
     model = resolved_route["model"]
     extra_kwargs: dict[str, Any] = {}
+    if "native_reasoning_effort" in resolved_route:
+        extra_kwargs["reasoning_effort"] = resolved_route["native_reasoning_effort"]
     if executable_pin is not None:
         extra_kwargs["executable_pin"] = executable_pin
     if stage not in STAGE_OUTPUT_SCHEMAS or wire_schema != STAGE_OUTPUT_SCHEMAS[stage]:
@@ -1446,27 +1466,8 @@ def _invoke_stage(
         stage not in _STAGE_SYSTEM_INSTRUCTIONS or system_instruction != _STAGE_SYSTEM_INSTRUCTIONS[stage]
     ):
         extra_kwargs["system_instruction"] = system_instruction
-    if provider == "claude-code":
-        return _dispatch_claude_code(
-            stage=stage,
-            model=model,
-            envelope=envelope,
-            timeout_seconds=timeout_seconds,
-            **extra_kwargs,
-        )
-    if provider == "codex":
-        return _dispatch_codex(
-            stage=stage,
-            model=model,
-            envelope=envelope,
-            timeout_seconds=timeout_seconds,
-            **extra_kwargs,
-        )
-    _refuse(
-        "stage_route_unavailable",
-        f"Provider {provider!r} for stage {stage!r} has no built-in live dispatcher (no hidden fallback).",
-    )
-    raise AssertionError("unreachable")
+    dispatch = _stage_dispatcher(provider)
+    return dispatch(stage=stage, model=model, envelope=envelope, timeout_seconds=timeout_seconds, **extra_kwargs)
 
 
 def _normalize_and_validate_stage_output(
@@ -2253,6 +2254,16 @@ def _load_frozen_run_blob(store: Any, record: Any, run_id: str) -> dict[str, Any
     return frozen
 
 
+def _stage_config_digest(normalized: dict[str, Any]) -> str:
+    """Keep the v1 receipt shape without inferring qualification at admission."""
+    receipt = copy.deepcopy(normalized)
+    for route in (receipt.get("default_route"), *receipt["stage_overrides"].values(),
+                  *receipt.get("named_routes", {}).values()):
+        if route is not None:
+            route.setdefault("qualified", True)
+    return digest(receipt, exclude_digest=False)
+
+
 def _check_replay(
     store: Any,
     *,
@@ -2727,6 +2738,7 @@ def _run_staged_workflow(
     before_dispatch: Callable[[], None] | None = None,
     exact_modify_path: str | None = None,
     executable_pin: tuple[str, str] | None = None,
+    _resolved_workflow: tuple[dict[str, Any], dict[str, dict[str, Any]]] | None = None,
 ) -> dict[str, Any]:
     """Execute the full live staged workflow with optional overlay, stage reuse, bounded repair, and #138 reconciliation."""
     run_id = _uuid_str(run_id, "run_id")
@@ -2747,15 +2759,18 @@ def _run_staged_workflow(
         _refuse("stage_projection_invalid", "timeout_seconds must be a positive integer.", exit_code=2)
 
     norm_config = validate_stage_config(config)
-    config_digest = digest(norm_config, exclude_digest=False)
+    config_digest = _stage_config_digest(norm_config)
 
     # Resolve effective workflow (default or overlaid) upfront BEFORE any Git
     # worktree or model call — zero hidden fallback guaranteed.
-    effective_wf, runtime_map = resolve_effective_workflow_runtime(
+    # A guarded architecture plan already has an explicit approved route.
+    effective_wf, runtime_map = _resolved_workflow or resolve_effective_workflow_runtime(
         norm_config,
         overlay=overlay,
         overlay_dir=overlay_dir,
         available_routes=available_routes,
+        repository=repository,
+        routing=CodeRouteOverrides.load(environ={}) if executable_pin is not None else None,
     )
     if os.name != "posix" and any(s["kind"] == ADVISORY_KIND for s in effective_wf["stages"]):
         _refuse("staged_dispatch_guard_unavailable", "Advisory dispatch requires the owned process guard.")
@@ -2818,6 +2833,12 @@ def _run_staged_workflow(
             )
             if replayed is not None:
                 return replayed
+    # Preserve historical replay. For a new live execution, reject a missing
+    # mandatory adapter before any earlier stage can incur a call.
+    if stage_executor is None:
+        for spec in effective_wf["stages"]:
+            if spec["mandatory"]:
+                _stage_dispatcher(resolved_routes[spec["id"]]["provider"])
     rec_ctx = _reconcile_ctx or {}
 
     # Validate base_run_id (if supplied) strictly against (repo_label, base_commit)
@@ -4594,13 +4615,15 @@ def reconcile_staged_workflow(
     key_check(operation_key)
 
     norm_config = validate_stage_config(config)
-    config_digest = digest(norm_config, exclude_digest=False)
-    effective_wf, _ = resolve_effective_workflow_runtime(
+    config_digest = _stage_config_digest(norm_config)
+    resolved_workflow = resolve_effective_workflow_runtime(
         norm_config,
         overlay=overlay,
         overlay_dir=overlay_dir,
         available_routes=available_routes,
+        repository=repository,
     )
+    effective_wf, _ = resolved_workflow
     advisory_specs = {s["id"]: s for s in effective_wf["stages"] if s["kind"] == ADVISORY_KIND}
     overlay_sha256 = effective_wf["overlay_sha256"]
     effective_workflow_digest = effective_wf["effective_workflow_digest"]
@@ -5056,6 +5079,7 @@ def reconcile_staged_workflow(
                 resume_interrupted=True,
                 _checkpoint_hook=_checkpoint_hook,
                 _reconcile_ctx={"stages": stages},
+                _resolved_workflow=resolved_workflow,
             )
             after_counters = dict((store.setting(_ckpt_key(run_id)) or {}).get("counters") or {})
             res["reconciled"] = True

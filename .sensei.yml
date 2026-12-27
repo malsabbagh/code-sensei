@@ -1,0 +1,13 @@
+schema: 1
+llm:
+  tools:
+    code:
+      # Code-owned staged preference, not native profile enrollment or
+      # evidence of a live account/model. An exact qualified profile is
+      # required before any of these stages can dispatch.
+      stages:
+        implementation-planner: {provider: codex, model: gpt-6.2-sol}
+        coder: {provider: codex, model: gpt-6.2-sol}
+        self-reviewer: {provider: codex, model: gpt-6.2-sol}
+      # Standalone proposal and AutoFix keep their independently configured
+      # native bindings. No optional adviser or independent Review is enabled.

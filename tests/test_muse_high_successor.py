@@ -81,6 +81,24 @@ class MuseHighSuccessorTests(unittest.TestCase):
         self.fixture.configure()
         self.assert_original()
 
+    def test_supervised_route_requires_sealed_fields_and_rejects_cross_provider(self):
+        from code_sensei import local_provider_runtime as owner
+        original = self.high_manifest["request"]
+        missing = {key: value for key, value in original.items() if key != "model"}
+        output = str(self.root / "invalid-sealed-route")
+        with patch.object(muse, "run") as muse_dispatch, patch.object(owner, "run") as other_dispatch, \
+                patch.object(successor, "guard_effort_replay") as guard:
+            with self.assertRaises(CodeSenseiError) as malformed:
+                self.service.run_provider("muse", model=original["model"], request=missing, output=output)
+            self.assertEqual(malformed.exception.code, "pilot_request_invalid")
+            with self.assertRaises(CodeSenseiError) as mismatched:
+                self.service.run_provider("codex", request=original, output=output)
+            self.assertEqual(mismatched.exception.code, "llm_route_incompatible")
+        muse_dispatch.assert_not_called()
+        other_dispatch.assert_not_called()
+        guard.assert_not_called()
+        self.assertFalse(Path(output).exists())
+
     def test_plan_binds_only_explicit_high_amendment_without_storing_or_dispatching(self):
         with patch.object(muse, "run_foreground_experiment", side_effect=AssertionError("model-free plan")):
             proof = self.plan()
