@@ -598,6 +598,16 @@ class ProviderOwnerTests(unittest.TestCase):
         self.configure()
         with patch.object(owner, "_process", side_effect=self.process):
             first = self.service.run_provider("codex", request=self.request())
+        expanded = self.request(task_limits={"max_read_paths": 33, "min_proposal_bytes": 4096})
+        with patch.object(owner, "_process") as spawn:
+            budget = self.service.provider_budget("codex", request=expanded)
+            self.assertEqual(budget["capacity"]["blocking_limits"], [])
+            self.assertNotEqual(budget["plan_digest"], first["request_digest"])
+            with self.assertRaises(CodeSenseiError) as caught:
+                self.service.run_provider("codex", request=expanded)
+            self.assertEqual(caught.exception.code, "provider_already_submitted")
+            spawn.assert_not_called()
+            self.assertEqual(self.claims(), 1)
         with patch.object(owner, "_process") as spawn:
             with self.assertRaises(CodeSenseiError) as caught:
                 self.service.run_provider("codex", request=self.request(artifact_format="unified-diff/1"))
