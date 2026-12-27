@@ -17,7 +17,8 @@ jobs:
   producer:
     name: producer / ${{ matrix.os }} / Python ${{ matrix.python }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    # The macOS behavior suite can use nearly 30 minutes before standalone tests and retention.
+    timeout-minutes: ${{ matrix.os == 'macos-15' && 35 || 30 }}
     strategy:
       fail-fast: false
       matrix:
