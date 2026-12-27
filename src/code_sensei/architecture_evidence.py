@@ -277,13 +277,13 @@ def audit(request, report, baseline, approved, report_pin, roots):
     return identities, entries, rules, coverage, findings
 
 
-def manager_binding(wrapper, request, finding, request_sha, report_sha):
+def manager_binding(wrapper, request, finding, request_sha, report_sha, *, target_repo, target_path):
     closed(wrapper, "schema proposal proposal_sha256 approval")
     prop = wrapper["proposal"]
     closed(prop, "project_id run_id role repository_id finding_id rule_id paths objective "
                  "request_sha256 report_sha256 baseline_sha256 vector_sha256")
-    expected = dict(project_id=request["project_id"], role="code", repository_id=request["repo_id"],
-                    finding_id=finding["finding_id"], rule_id=finding["rule_id"], paths=[finding["scope"]],
+    expected = dict(project_id=request["project_id"], role="code", repository_id=target_repo,
+                    finding_id=finding["finding_id"], rule_id=finding["rule_id"], paths=[target_path],
                     request_sha256=request_sha, report_sha256=report_sha,
                     baseline_sha256=request["baseline_digest"], vector_sha256=h(request["snapshot"]))
     require(wrapper["schema"] == "sensei.manager.architecture.followup/1.0"
@@ -314,6 +314,7 @@ def preview(args):
     require(finding and finding["disposition"] == "confirmed_drift", "architecture_not_confirmed")
     rule = rules[finding["rule_id"]]
     repo, scope = request["repo_id"], safe_relative(finding["scope"])
+    target_repo, target_path = repo, scope
     retry_repair = None
     sibling_findings = None
     if rule["kind"] == "retry_amplification":
@@ -350,7 +351,8 @@ def preview(args):
             for r in rules.values()), "architecture_protected_scope")
         proposed_scope = [dict(path=scope, operation="modify", blob=entries[repo][scope])]
     if args.manager:
-        manager_binding(document(args.manager)[0], request, finding, req_sha, rep_sha)
+        manager_binding(document(args.manager)[0], request, finding, req_sha, rep_sha,
+                        target_repo=target_repo, target_path=target_path)
     selected = coverage.get((rule["rule_id"], scope))
     require(selected is not None, "architecture_coverage_mismatch")
     result = dict(schema="sensei.code.architecture-preview/1.0", request=request,

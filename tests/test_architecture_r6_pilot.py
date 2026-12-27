@@ -514,15 +514,15 @@ def make_plan(root: Path, view: dict, *, key: str = "r6-pilot", repo_name: str =
     )
 
 
-def make_manager(root: Path, req: dict, rep: dict, finding: dict) -> dict:
+def make_manager(root: Path, req: dict, rep: dict, finding: dict, *, target_repo: str, target_path: str) -> dict:
     proposal = dict(
         project_id=req["project_id"],
         run_id="r6-mgr",
         role="code",
-        repository_id=req["repo_id"],
+        repository_id=target_repo,
         finding_id=finding["finding_id"],
         rule_id=finding["rule_id"],
-        paths=[finding["scope"]],
+        paths=[target_path],
         objective=finding["expected"],
         request_sha256=fingerprint(root / "request.json"),
         report_sha256=fingerprint(root / "report.json"),
@@ -707,6 +707,57 @@ class R6RetryAmplificationPilotTests(unittest.TestCase):
                 self.assertEqual(err["code"], "architecture_incomplete")
         self.assertFalse(self.calls.exists())
 
+    def test_retry_requires_one_non_owner_service_in_a_separate_file(self):
+        from code_sensei.architecture_retry import select_retry_repair
+        from code_sensei.errors import CodeSenseiError
+
+        repo, baseline = build_single_repo_fixture(self.root, gateway_retries=2, service_retries=0)
+        req = make_retry_request(repo, baseline)
+        rep = make_retry_report({"app": repo}, req, {"gateway": 2, "service": 0, "http-client": 2})
+        error = self.cli("preview", *self.flags(req, rep, {"app": repo}), ok=False)
+        self.assertEqual(error["code"], "architecture_retry_scope_unsupported")
+
+        # An excluded layer sharing the proposed file cannot be isolated by a path allowlist.
+        rep = make_retry_report({"app": repo}, req, {"gateway": 0, "service": 2, "http-client": 2})
+        for index, excluded_path in ((0, "service.py"), (0, "Service.py"), (2, "SERVICE.py")):
+            with self.subTest(index=index, path=excluded_path):
+                rule = copy.deepcopy(baseline["rules"][0])
+                assessment = copy.deepcopy(rep["retry_assessments"][0])
+                rule["retry_policy"]["path"][index]["module"] = excluded_path
+                assessment["ordered_factors"][index]["file"] = excluded_path
+                with self.assertRaises(CodeSenseiError) as held:
+                    select_retry_repair(rep["findings"][0], rule, assessment, {"app": {"service.py": "a" * 40}}, "app")
+                self.assertEqual(held.exception.code, "architecture_protected_scope")
+        self.assertFalse(self.state.exists())
+        self.assertFalse(self.calls.exists())
+
+    def test_manager_approval_must_match_the_service_repository_and_path(self):
+        repos, _, req = build_multi_repo_fixture(self.root / "multi")
+        rep = make_retry_report(repos, req, {"gateway": 2, "service": 2, "client": 2})
+        args = self.flags(req, rep, repos)
+        finding = rep["findings"][0]
+        manager = self.root / "manager.json"
+        for repo, path in (("gateway", finding["scope"]), ("gateway", "service/billing.py"),
+                           ("service", finding["scope"])):
+            with self.subTest(repo=repo, path=path):
+                write(manager, make_manager(self.root, req, rep, finding, target_repo=repo, target_path=path))
+                error = self.cli("preview", *args, "--manager", str(manager), ok=False)
+                self.assertEqual(error["code"], "architecture_manager_mismatch")
+        valid = make_manager(self.root, req, rep, finding, target_repo="service", target_path="service/billing.py")
+        write(manager, valid)
+        view = self.cli("preview", *args, "--manager", str(manager))
+        self.assertEqual(view["retry_repair"]["repo_id"], "service")
+        self.assertEqual([item["path"] for item in view["proposed_scope"]], ["service/billing.py"])
+        for field in (valid, valid["approval"]):
+            with self.subTest(approval=field is valid["approval"]):
+                field["proposal_sha256"] = "0" * 64
+                write(manager, valid)
+                error = self.cli("preview", *args, "--manager", str(manager), ok=False)
+                self.assertEqual(error["code"], "architecture_manager_mismatch")
+                field["proposal_sha256"] = h(valid["proposal"])
+        self.assertFalse(self.state.exists())
+        self.assertFalse(self.calls.exists())
+
     def test_preview_holds_and_zero_effects_152(self):
         repo, baseline = build_single_repo_fixture(self.root)
         req = make_retry_request(repo, baseline)
@@ -728,8 +779,13 @@ class R6RetryAmplificationPilotTests(unittest.TestCase):
         )
         self.assertFalse(view["delivery_authorized"])
 
-        # Manager-coordinated preview matches standalone preview.
-        manager = write(self.root / "manager.json", make_manager(self.root, req, rep, rep["findings"][0]))
+        # A gateway approval cannot authorize service.py even within the same repository.
+        finding = rep["findings"][0]
+        wrong = make_manager(self.root, req, rep, finding, target_repo="app", target_path=finding["scope"])
+        manager = write(self.root / "manager.json", wrong)
+        error = self.cli("preview", *args, "--manager", str(manager), ok=False)
+        self.assertEqual(error["code"], "architecture_manager_mismatch")
+        write(manager, make_manager(self.root, req, rep, finding, target_repo="app", target_path="service.py"))
         coordinated = self.cli("preview", *args, "--manager", str(manager))
         self.assertEqual(view, coordinated)
 

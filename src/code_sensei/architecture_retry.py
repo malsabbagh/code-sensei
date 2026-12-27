@@ -172,6 +172,8 @@ def is_retry_assessment_passing(assessment: dict, rule: dict) -> bool:
 
 
 def select_retry_repair(finding: dict, rule: dict, assessment: dict, entries: dict, subject: str) -> dict:
+    from .architecture_evidence import _alias
+
     validate_retry_assessment(assessment, rule, require_proven=True)
     policy = rule["retry_policy"]
     factors = assessment["ordered_factors"]
@@ -179,23 +181,19 @@ def select_retry_repair(finding: dict, rule: dict, assessment: dict, entries: di
     require(len(owners) == 1, "architecture_ambiguous_owner")
     owner = owners[0]
     non_owner_retrying = [f for f in factors if not f["is_owner"] and f["normalized_attempts"] > 1]
-    require(non_owner_retrying, "architecture_retry_scope_unsupported")
-    if len(non_owner_retrying) == 1:
-        target = non_owner_retrying[0]
-    else:
-        by_service = [f for f in non_owner_retrying if f["layer"] == "service"]
-        by_subject = [f for f in non_owner_retrying if f["repo"] == subject]
-        if len(by_service) == 1:
-            target = by_service[0]
-        elif len(by_subject) == 1:
-            target = by_subject[0]
-        else:
-            require(False, "architecture_ambiguous_repair_target")
+    services = [f for f in non_owner_retrying if f["layer"] == "service"]
+    require(services, "architecture_retry_scope_unsupported")
+    require(len(services) == 1, "architecture_ambiguous_repair_target")
+    target = services[0]
     target_repo = target["repo"]
     target_path = safe_relative(target["file"])
     require(target_path in entries.get(target_repo, {}), "architecture_missing_endpoint")
     owner_path = safe_relative(owner["file"])
-    require((target_repo, target_path) != (owner["repo"], owner_path), "architecture_protected_scope")
+    # A file grant cannot distinguish service code from an excluded layer in the same file.
+    require(not any(
+        f is not target and f["repo"] == target_repo and _alias(safe_relative(f["file"])) == _alias(target_path)
+        for f in factors
+    ), "architecture_protected_scope")
     remaining = [
         dict(
             layer=f["layer"],
