@@ -232,7 +232,7 @@ class Round2FailedCheckRepairTests(unittest.TestCase):
             _retain_check_diagnostics(store, meta, SanitizationSession(task_scope="synthetic-check"))
             check = {"check_id": "unit", "outcome_ids": ["ac-add"], "evidence_digest": "1" * 64}
             diagnostic = _repair_diagnostic(store, 0, [check], meta)
-            item = _normalize_diagnostic(diagnostic)["failures"][0]
+            item = _normalize_diagnostic(diagnostic, input_version=2)["failures"][0]
             chunks = item["diagnostic"]
             self.assertGreater(len(chunks), 1)
             self.assertEqual("".join(chunks), original)
@@ -240,7 +240,7 @@ class Round2FailedCheckRepairTests(unittest.TestCase):
             self.assertEqual(store.get_blob(item["diagnostic_sha256"]), original.encode())
             diagnostic["failures"][0]["diagnostic"].pop()
             with self.assertRaises(CodeSenseiError):
-                _normalize_diagnostic(diagnostic)
+                _normalize_diagnostic(diagnostic, input_version=2)
 
     def test_all_mandatory_reports_survive_repair_projection_and_checkpoint(self) -> None:
         from code_sensei.validation import MAX_DOCUMENT_BYTES, stage_wire_bytes
@@ -556,6 +556,23 @@ class Round2FailedCheckRepairTests(unittest.TestCase):
                     self.assertEqual(obs[0]["status"], "failed")
                     self.assertTrue(obs[0]["evidence_digest"])
                     self.assertEqual(meta["chk-math"]["reason"], "assertion_report" if proved else "assertion_evidence_missing")
+
+    def test_unittest_invalid_utf8_in_failure_section_is_not_repair_evidence(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="cs-invalid-unittest-") as tmp:
+            repo, base = _init_repo(Path(tmp))
+            check = {**_base_task()["checks"][0], "command": [sys.executable, "-m", "unittest"]}
+            del check["repair_evidence"]
+            raw = b"FAIL: test_one\nAssertionError: \xff\nRan 1 test in 0.01s\nFAILED (failures=1)\n"
+            proc = mock.Mock(stdout=b"", stderr=raw, exit_code=1, timed_out=False, cancelled=False, output_limited=False)
+            with mock.patch("code_sensei.staged_runner.run_bounded", return_value=proc):
+                observed, meta = _run_independent_checks_with_diagnostics(
+                    repo, [check], phase="candidate", commit=base, tree=_git(repo, "rev-parse", "HEAD^{tree}"),
+                )
+            self.assertEqual(observed[0]["status"], "failed")
+            self.assertIn(_sha256_bytes(raw), observed[0]["detail"])
+            self.assertEqual(meta["chk-math"]["classification"], "nonrepairable_infra_failure")
+            self.assertEqual(meta["chk-math"]["reason"], "assertion_evidence_invalid_utf8")
+            self.assertNotIn("assertion_data", meta["chk-math"])
 
     def test_unittest_assertion_not_import_or_collection_error(self) -> None:
         with tempfile.TemporaryDirectory(prefix="cs-r2-unittest-evidence-") as tmp:

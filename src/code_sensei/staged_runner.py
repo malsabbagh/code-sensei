@@ -2112,11 +2112,11 @@ def _unittest_observed_tests(stderr: bytes) -> int | None:
     return int(matches[0]) if len(matches) == 1 else None
 
 
-def _assertion_failure_reason(
+def _assertion_failure_evidence(
     chk: dict[str, Any], *, entry: tuple[str, str] | None, exit_code: Any, stdout: bytes, stderr: bytes,
-) -> str | None:
+) -> tuple[str | None, dict[str, Any] | str | None]:
     if exit_code != 1:
-        return None
+        return None, None
     if chk.get("repair_evidence") == _ASSERTION_REPORT:
         try:
             # Opt-in on the frozen check, never on the candidate or model's claim.
@@ -2129,15 +2129,20 @@ def _assertion_failure_reason(
                 and bool(report["outcome_ids"])
                 and stage_wire_bytes(report["expected"]) != stage_wire_bytes(report["observed"])
             ):
-                return "assertion_report"
+                return "assertion_report", report
         except CodeSenseiError:
             pass
-        return None
+        return None, None
     if entry == ("module", "unittest") and (_unittest_observed_tests(stderr) or 0) > 0:
         summary = re.search(rb"^FAILED \(failures=([1-9][0-9]{0,7})(?:, skipped=[0-9]{1,8})?\)\s*\Z", stderr, re.MULTILINE)
         if summary and len(re.findall(rb"^FAIL: ", stderr, re.MULTILINE)) == int(summary.group(1)):
-            return "unittest_assertion_failure"
-    return None
+            start = re.search(rb"^FAIL: ", stderr, re.MULTILINE)
+            assert start is not None
+            try:
+                return "unittest_assertion_failure", stderr[start.start():].decode("utf-8")
+            except UnicodeDecodeError:
+                return "assertion_evidence_invalid_utf8", None
+    return None, None
 
 
 def _is_assertion_failure(meta: dict[str, Any]) -> bool:
@@ -2281,7 +2286,7 @@ def _run_independent_checks_with_diagnostics(
             no_tests = entry == ("module", "unittest") and _unittest_observed_tests(proc.stderr) == 0
             passed = (not failed_boundary) and (exit_code == 0) and not no_tests
             status = "passed" if passed else "not_observable" if no_tests else "failed"
-            assertion_reason = None if failed_boundary else _assertion_failure_reason(
+            assertion_reason, assertion_data = (None, None) if failed_boundary else _assertion_failure_evidence(
                 chk, entry=entry, exit_code=exit_code, stdout=proc.stdout, stderr=proc.stderr,
             )
             reason = (
@@ -2335,22 +2340,14 @@ def _run_independent_checks_with_diagnostics(
                 "mandatory": bool(chk["mandatory"]),
                 "classification": (
                     "passed" if passed
-                    else "repairable_product_failure" if assertion_reason
+                    else "repairable_product_failure" if assertion_data is not None
                     else "nonrepairable_infra_failure"
                 ),
                 "reason": reason,
-                "excerpt": _bounded_diagnostic_excerpt(proc.stderr, proc.stdout) if assertion_reason else "",
+                "excerpt": _bounded_diagnostic_excerpt(proc.stderr, proc.stdout) if assertion_data is not None else "",
             }
-            if assertion_reason and chk["mandatory"] and phase == "candidate":
-                # The opt-in report is stdout. Arbitrary stderr must not replace
-                # its assertion. Unittest's admitted failure sections are stderr.
-                if assertion_reason == "assertion_report":
-                    data = loads_stage_wire(proc.stdout, max_bytes=_MAX_CHECK_OUTPUT_BYTES)
-                else:
-                    start = re.search(rb"^FAIL: ", proc.stderr, re.MULTILINE)
-                    assert start is not None
-                    data = proc.stderr[start.start():].decode("utf-8", errors="replace")
-                check_meta[chk["check_id"]]["assertion_data"] = data
+            if assertion_data is not None and chk["mandatory"] and phase == "candidate":
+                check_meta[chk["check_id"]]["assertion_data"] = assertion_data
         except (OSError, ProcessBoundaryError) as exc:
             err_tag = exc.code if isinstance(exc, ProcessBoundaryError) else type(exc).__name__
             observations.append({

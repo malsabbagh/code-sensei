@@ -23,6 +23,7 @@ from code_sensei.staged_workflow import (
     SELF_REVIEWER_INPUT_SCHEMA,
     STAGE_CONFIG_SCHEMA,
     WORKER_PROPOSAL_SCHEMA,
+    build_advisory_input,
     build_coder_input,
     build_planner_input,
     build_self_reviewer_input,
@@ -413,6 +414,41 @@ class StagedWorkflowEnvelopeTests(unittest.TestCase):
         self.assertGreater(len(stage_wire_bytes(result)), MAX_DOCUMENT_BYTES)
         self.assertEqual(result["data"], project_stage_input("ImplementationPlanner", request, input_version=2))
         self.assertEqual(result["data"]["payload"]["source_coverage"]["files"], 2)
+
+    def test_full_repair_failures_require_a_v2_coder_envelope(self) -> None:
+        failure = {"check_id": "unit-tests", "outcome_ids": ["C1"], "evidence_digest": "a" * 64,
+                   "diagnostic": "expected 5", "diagnostic_sha256": _sha("expected 5")}
+        request = dict(prepared_task=self.prepared, implementation_plan=self.plan, selected_step_ids=["step-1"],
+                       read_context=[], writable_outputs=["src/app.py"], qualified_skills=[], attempt_id="repair",
+                       repair_findings=self.findings,
+                       targeted_diagnostic={"summary": "Mismatch", "failures": [failure]})
+        with self.assertRaises(CodeSenseiError) as caught:
+            build_coder_input(**request)
+        self.assertEqual(caught.exception.code, "stage_projection_invalid")
+        v2 = build_coder_input(**request, input_version=2)
+        self.assertEqual(v2["payload"]["targeted_diagnostic"]["failures"], [failure])
+        request["targeted_diagnostic"] = {"summary": "Mismatch", "excerpt": "expected 5"}
+        self.assertEqual(build_coder_input(**request)["schema"], CODER_INPUT_SCHEMA)
+
+    def test_v2_advisory_normalizes_whole_snippets_before_paging(self) -> None:
+        snippet = {"path": "src/app.py", "content": "π " * 100000}
+        kwargs = dict(specialist_id="api-compatibility", role="api_advisor", before="Coder",
+                      deliver_to="Coder.advice", reads=["source.snippets"], prepared_task=self.prepared,
+                      projected_reads={"source.snippets": [snippet]}, qualified_skills=[], input_version=2)
+        envelope = build_advisory_input(**kwargs)
+        payload = envelope["payload"]
+        pieces = payload["projected_reads"]["source.snippets"]
+        self.assertGreater(len(pieces), 1)
+        self.assertEqual("".join(p["content"] for p in pieces), snippet["content"])
+        sha = _sha(snippet["content"])
+        self.assertEqual(payload["source_coverage"]["entries"][0]["source_sha256"], sha)
+        self.assertNotIn("sha256", snippet)
+        snippet["sha256"] = sha
+        self.assertEqual(build_advisory_input(**kwargs), envelope)
+        snippet["sha256"] = "a" * 64
+        with self.assertRaises(CodeSenseiError) as caught:
+            build_advisory_input(**kwargs)
+        self.assertEqual(caught.exception.code, "stage_projection_invalid")
 
     def test_common_envelope_and_sentinel_isolation_across_all_stages(self) -> None:
         sentinel = "SENTINEL_NEVER_LEAK_9f8e7d6c"

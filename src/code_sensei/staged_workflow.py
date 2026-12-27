@@ -169,7 +169,7 @@ _TASK_INPUT_OPTIONAL = frozenset({
 _SNIPPET_REQUIRED = frozenset({"path", "content"})
 _SNIPPET_OPTIONAL = frozenset({"sha256"})
 _SKILL_KEYS = frozenset({"skill_id", "version", "sha256"})
-_DIAGNOSTIC_KEYS = frozenset({"diagnostic_id", "check_id", "summary", "path", "line", "excerpt", "failures"})
+_DIAGNOSTIC_KEYS = frozenset({"diagnostic_id", "check_id", "summary", "path", "line", "excerpt"})
 _CLAIMED_OUTCOME_KEYS = frozenset({"criterion_id", "claim", "evidence_ref"})
 _CLAIMED_EFFECT_KEYS = frozenset({"effect", "target", "status"})
 
@@ -794,14 +794,15 @@ def _diagnostic_digest(entry: dict[str, Any]) -> str:
     return _sha256_text(_nonempty_str(content, "diagnostic"))
 
 
-def _normalize_diagnostic(value: Any) -> dict[str, Any] | str | None:
+def _normalize_diagnostic(value: Any, *, input_version: int) -> dict[str, Any] | str | None:
     if value is None:
         return None
     if type(value) is str:
         if not value.strip():
             _refuse("stage_projection_invalid", "targeted_diagnostic string must be non-empty.", exit_code=2)
         return value
-    obj = _check_keys(value, frozenset({"summary"}), _DIAGNOSTIC_KEYS - {"summary"}, "targeted_diagnostic")
+    allowed = _DIAGNOSTIC_KEYS | {"failures"} if input_version == 2 else _DIAGNOSTIC_KEYS
+    obj = _check_keys(value, frozenset({"summary"}), allowed - {"summary"}, "targeted_diagnostic")
     out: dict[str, Any] = {"summary": _nonempty_str(obj["summary"], "targeted_diagnostic.summary")}
     if "diagnostic_id" in obj:
         out["diagnostic_id"] = _nonempty_str(obj["diagnostic_id"], "targeted_diagnostic.diagnostic_id")
@@ -1212,7 +1213,7 @@ def build_coder_input(
     refs = _nonempty_str_list(list(method_refs), "method_refs", allow_empty=True)
     att_id = _nonempty_str(attempt_id, "attempt_id")
     pver = _nonempty_str(prompt_version, "prompt_version")
-    diag = _normalize_diagnostic(targeted_diagnostic)
+    diag = _normalize_diagnostic(targeted_diagnostic, input_version=input_version)
 
     upstream = [
         {
@@ -1343,7 +1344,7 @@ def build_advisory_input(
     _packet_budget: StageInputBudget = StageInputBudget(),
     **unexpected: Any,
 ) -> dict[str, Any]:
-    """Build a closed 6-key ``sensei.code.advisory-input/1.0`` outbound envelope.
+    """Build a closed six-key advisory envelope for the selected input version.
 
     Programmatic specialist projector used by ``persona_workflow`` and
     ``staged_runner``. ``project_stage_input`` retains its closed built-in
@@ -1359,6 +1360,11 @@ def build_advisory_input(
     read_list = _nonempty_str_list(list(reads), "reads")
     if type(projected_reads) is not dict:
         _refuse("stage_projection_invalid", "projected_reads must be a JSON object.", exit_code=2)
+    if input_version == 2 and "source.snippets" in projected_reads:
+        projected_reads = {
+            **projected_reads,
+            "source.snippets": _normalize_snippets(projected_reads["source.snippets"], "source.snippets"),
+        }
     projection_digest = stage_projection_digest(projected_reads)
     _reject_forbidden_history(projected_reads, label=f"{sid}.projected_reads")
     if set(projected_reads) != set(read_list):

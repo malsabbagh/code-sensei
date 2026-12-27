@@ -195,6 +195,9 @@ separately configured live stages inside isolated detached Git worktrees:
   snippet list. Join each file's pieces in order. Every page travels in the
   same request. A capacity error identifies the required and allowed bytes
   so the operator can choose an explicit budget or a narrower task.
+  For v2 advisory `source.snippets`, supply the path and complete content
+  for each file. As with Planner and Coder, the projector computes a missing
+  SHA-256 and rejects a supplied digest that does not match the source.
   No partial plan or additional launch is used to cover an overflow.
   The `max_source_bytes` budget applies to the original file bytes. The
   `max_input_bytes` budget applies to the complete prompt after sanitization,
@@ -509,7 +512,11 @@ tree:
      exit-only failure stops automatic repair and build; no extra model
      generation is spent on those outcomes.
    - The 4 MiB combined check capture bounds the strict assertion report.
-     A repair receives all mandatory failures in `targeted_diagnostic.failures`,
+     The unittest failure section must decode as strict UTF-8. Invalid
+     bytes retain the raw stream digest in the check observation and stop
+     automatic repair with `assertion_evidence_invalid_utf8`.
+     The v1 Coder accepts only its original diagnostic fields. The runner's
+     v2 Coder receives all mandatory failures in `targeted_diagnostic.failures`,
      including each check ID, outcomes, evidence digest, full sanitized report
      or unittest failure section and its retained blob hash. Reports with
      scalar values stay inline. For objects and arrays, concatenate the
