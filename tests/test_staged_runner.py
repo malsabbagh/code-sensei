@@ -1186,6 +1186,19 @@ class StagedRunnerTest(unittest.TestCase):
         with self.assertRaises(CodeSenseiError):
             canonical_bytes(message)
 
+    def test_wire_serialization_stops_at_the_first_excess_fragment(self):
+        from code_sensei import validation
+
+        def fragments(value):
+            yield b"x" * validation.MAX_STAGE_WIRE_BYTES
+            yield b"!"
+            self.fail("serializer kept reading after reaching the limit")
+
+        with mock.patch.object(validation, "_stage_fragments", fragments):
+            with self.assertRaises(CodeSenseiError) as too_large:
+                validation.stage_wire_bytes({})
+            self.assertEqual(too_large.exception.code, "document_too_large")
+
     def test_incomplete_terminal_cannot_approve_empty_findings(self):
         result = {"type": "result", "subtype": "success",
                   "structured_output": {"summary": "complete", "findings": [], "clean": True}}
@@ -1214,22 +1227,29 @@ class StagedRunnerTest(unittest.TestCase):
             path.write_text(json.dumps({"clean": True, "summary": "OK", "findings": []}), encoding="utf-8")
             prefix = "\n".join(json.dumps(row) for row in [
                 {"type": "thread.started", "thread_id": "synthetic"},
-                *[{"type": "turn.started"}] * starts, {"type": "turn.completed"},
+                *[{"type": "turn.started"}] * starts, *between, {"type": "turn.completed"},
             ])
             return _proc_result(prefix + "\n" + tail)
 
         with (mock.patch("code_sensei.staged_runner.shutil.which", return_value="/usr/bin/codex"),
               mock.patch("code_sensei.staged_runner.run_bounded", side_effect=fake_run)):
-            starts, tail = 1, ""
+            starts, tail, between = 1, "", []
             self.assertTrue(_dispatch_codex(
                 stage="SelfReviewer", model="synthetic", envelope={}, timeout_seconds=30,
             )["output"]["clean"])
-            for starts, tail in ((2, ""), (1, '{"type":"turn.started"}'), (1, '["event"]'), (1, "null"), (1, '{"type":')):
+            for starts, tail in ((0, ""), (2, ""), (1, '{"type":"turn.started"}'), (1, '["event"]'),
+                                 (1, "null"), (1, '{"type":')):
                 with self.subTest(starts=starts, tail=tail):
                     with self.assertRaises(CodeSenseiError) as caught:
                         _dispatch_codex(stage="SelfReviewer", model="synthetic", envelope={}, timeout_seconds=30)
                     self.assertEqual(caught.exception.code, "stage_output_incomplete")
                     self.assertEqual(caught.exception.effect_outcome, "unknown")
+            starts, tail = 1, ""
+            for between in ([None], [{"type": "thread.started", "thread_id": "other"}]):
+                with self.subTest(between=between), self.assertRaises(CodeSenseiError) as caught:
+                    _dispatch_codex(stage="SelfReviewer", model="synthetic", envelope={}, timeout_seconds=30)
+                self.assertEqual(caught.exception.code, "stage_output_incomplete")
+                self.assertEqual(caught.exception.effect_outcome, "unknown")
 
     def test_codex_dispatcher_parses_jsonl_and_reports_unknown_model(self) -> None:
         def fake_run(cmd, **kwargs):
@@ -1242,6 +1262,7 @@ class StagedRunnerTest(unittest.TestCase):
             )
             stdout = "\n".join([
                 json.dumps({"type": "thread.started", "thread_id": "thr-abc"}),
+                json.dumps({"type": "turn.started"}),
                 json.dumps({"type": "turn.completed", "usage": {"input_tokens": 200, "output_tokens": 30}}),
             ])
             return _proc_result(stdout, exit_code=0)

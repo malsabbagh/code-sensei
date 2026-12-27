@@ -113,6 +113,7 @@ else:
     assert stage == "SelfReviewer"
     value = dict(summary="Review complete", clean=True, findings=[])
 Path(sys.argv[sys.argv.index("--output-last-message")+1]).write_text(json.dumps(value))
+print('{"type":"turn.started"}')
 print('{"type":"turn.completed"}')
 ''')
     binary.chmod(0o700)

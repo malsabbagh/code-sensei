@@ -37,7 +37,8 @@ and screened for recognizable credentials. Persistence reuses `Store.put_blob` a
 
 Every stage projection (`build_planner_input`, `build_coder_input`,
 `build_self_reviewer_input`, or `code-sensei staged-workflow project`) emits the
-exact six-key outbound envelope:
+same six keys. The example shows the default offline v1 envelope.
+Explicit v2 and runner projections use the corresponding `/2.0` schema.
 
 ```json
 {
@@ -183,7 +184,10 @@ separately configured live stages inside isolated detached Git worktrees:
   or `input_version=2` to request the runner's `/2.0` format. The runner
   selects version 2 for built-in and advisory stages and includes the input
   schema in the reuse fingerprint. This choice is independent of the
-  `explain` output version.
+  `explain` output version. Version 1 uses the original 1 MiB public JSON
+  limit. Version 2 reads requests and writes responses up to 8 MiB each,
+  including the command wrapper when `--json` is used. Serialization stops
+  before appending the first fragment that would exceed the limit.
 - **Ordered source batches.** After whole-field sanitization, the runner packs
   complete files into 256 KiB pages. For a larger file, consecutive pieces
   preserve every UTF-8 character and newline. `source_coverage.entries` and
@@ -216,11 +220,13 @@ separately configured live stages inside isolated detached Git worktrees:
   Preserve the journal and its blobs. Use the original CodeSensei version
   to inspect the run. The new reader cannot supply a missing terminal or
   start a replacement stage for that receipt.
-  A legacy journal stopped at the first planner intent can resume when
-  preparation completed, the original workflow and subject still match,
-  all counters are zero and the planner is explicitly recorded as never
-  dispatched. The next intent binds the current budgets and retains
-  `legacy_effective_workflow_digest`. Ambiguous launches stay on hold.
+  Legacy initialization, preparation intent, preparation acknowledgment
+  and the first unsent planner intent can resume when the exact journal
+  prefix, original workflow and subject match and all counters are zero.
+  Recovery verifies any acknowledged preparation against the retained
+  prepared task. If base checks could already have run without a receipt,
+  or a launch is ambiguous, recovery holds. The next intent binds the
+  current budgets and retains `legacy_effective_workflow_digest`.
 - **Task-scoped sanitization.** The runner uses one
   `SanitizationSession(task_scope=f"staged-run:{run_id}")` applied across every
   outbound call (Planner, Coder, SelfReviewer, and repair passes) with
@@ -229,7 +235,7 @@ separately configured live stages inside isolated detached Git worktrees:
   leaves the outbound placeholder sequence identical to fresh execution.
 - **Built-in live dispatchers:**
   - `claude-code`: invokes `claude --print --input-format text --output-format stream-json --verbose --json-schema <strict-schema> --model <model> --permission-mode dontAsk --tools "" --max-turns 3 --no-session-persistence --no-chrome --strict-mcp-config --mcp-config '{"mcpServers":{}}'` via bounded `code_sensei.process.run_bounded` (`minimal_environment(runtime_parent=True)`). Accepts `tools: ["StructuredOutput"]` in `system/init` (rejects any other tool), parses exact decimal cost strings without Python floats, and fails closed on non-zero exit, timeout, error result, missing `structured_output`, or schema violation.
-  - `codex`: invokes `codex exec --json --sandbox read-only --skip-git-repo-check --model <model> --output-schema <schema_file> --output-last-message <out_file> -` via bounded `code_sensei.process.run_bounded` (`minimal_environment(runtime_parent=True)`). Parses `thread.started` and `turn.completed`, keeps `observed_route: "unknown"` (Codex JSONL does not report model name), and validates strict JSON from `<out_file>`.
+  - The `codex` dispatcher invokes `codex exec --json --sandbox read-only --skip-git-repo-check --model <model> --output-schema <schema_file> --output-last-message <out_file> -` via bounded `code_sensei.process.run_bounded` (`minimal_environment(runtime_parent=True)`). It requires exactly one `turn.started` followed by one terminal `turn.completed` before reading strict JSON from `<out_file>`. The observed route stays `unknown` because the stream omits the model name.
   - Unsupported or unavailable routes fail closed with `stage_route_unavailable`
     (zero hidden fallback to `default_route`).
 - **Placeholder rehydration on write-back:** Before writing Coder `changes` into

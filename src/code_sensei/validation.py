@@ -103,7 +103,15 @@ def canonical_bytes(value: Any) -> bytes:
 
 def stage_wire_bytes(value: Any) -> bytes:
     """Encode an aggregate stage envelope or a captured, replayable wire result."""
-    return _canonical_document(value, MAX_STAGE_WIRE_BYTES)
+    encoded = bytearray()
+    try:
+        for part in _stage_fragments(value):
+            if len(part) > MAX_STAGE_WIRE_BYTES - len(encoded):
+                raise _invalid("The document exceeds the byte limit.", "document_too_large")
+            encoded.extend(part)
+    except (ValueError, TypeError, UnicodeError, RecursionError) as exc:
+        raise _invalid("The value cannot be represented as strict canonical JSON.") from exc
+    return bytes(encoded)
 
 
 def validate_stage_shape(value: Any) -> None:
@@ -176,13 +184,22 @@ def _loads_object(data: str | bytes, limit: int) -> dict[str, Any]:
     return value
 
 
-def load_json(path: str | Path, *, max_bytes: int = MAX_DOCUMENT_BYTES) -> dict[str, Any]:
+def _read_object_file(path: str | Path, limit: int) -> dict[str, Any]:
     try:
         with Path(path).open("rb") as handle:
-            data = handle.read(min(max_bytes, MAX_DOCUMENT_BYTES) + 1)
+            data = handle.read(limit + 1)
     except OSError as exc:
         raise CodeSenseiError("document_unreadable", "The requested JSON document cannot be read.") from exc
-    return loads(data, max_bytes=max_bytes)
+    return _loads_object(data, limit)
+
+
+def load_json(path: str | Path, *, max_bytes: int = MAX_DOCUMENT_BYTES) -> dict[str, Any]:
+    return _read_object_file(path, min(max_bytes, MAX_DOCUMENT_BYTES))
+
+
+def load_stage_wire(path: str | Path) -> dict[str, Any]:
+    """Read an explicitly versioned stage request without widening public JSON."""
+    return _read_object_file(path, MAX_STAGE_WIRE_BYTES)
 
 
 def load_json_container(path: str | Path, *, max_bytes: int = MAX_DOCUMENT_BYTES) -> dict[str, Any] | list[Any]:

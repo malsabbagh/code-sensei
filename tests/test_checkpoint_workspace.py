@@ -508,6 +508,47 @@ class CheckpointWorkspaceTests(unittest.TestCase):
             self.assertEqual(replay_staged_workflow(store, run_id=run_id)["new_model_calls"], 0)
             self.assertEqual(len(calls), 3)
 
+    def test_legacy_prepare_only_journals_resume_without_an_invented_launch(self) -> None:
+        from code_sensei.persona_workflow import explain_staged_workflow
+
+        repo, base = _init_repo(self.root)
+        v1 = explain_staged_workflow(_config(), repository=repo, max_repairs=0, workflow_version=1)
+        for sequence in (0, 1, 2):
+            with self.subTest(sequence=sequence), Store(self.root / f"state-{sequence}") as store:
+                calls = []
+                run_id = str(uuid.uuid4())
+                key = _ckpt_key(run_id)
+                args = dict(repository=repo, base_commit=base, config=_config(), task=_task(), run_id=run_id,
+                            operation_key=f"legacy-prepare-{sequence}", max_repairs=0, stage_executor=_make_executor(calls))
+                save = store.set_setting
+
+                def stop(name, value):
+                    save(name, value)
+                    if name == key and value["sequence"] == sequence:
+                        raise _InjectedCrash("before planner intent")
+
+                with mock.patch.object(store, "set_setting", side_effect=stop), self.assertRaises(_InjectedCrash):
+                    run_staged_workflow(store, **args)
+                self.assertEqual(calls, [])
+                journal = store.setting(key)
+                journal.pop("completion_bindings")
+                journal["effective_workflow_digest"] = v1["effective_workflow_digest"]
+                save(key, journal)
+                if sequence == 2:
+                    corrupt = json.loads(json.dumps(journal))
+                    corrupt["stages"]["prepare"]["prepared_task_digest"] = "f" * 64
+                    save(key, corrupt)
+                    with self.assertRaisesRegex(CodeSenseiError, "prepared task changed"):
+                        reconcile_staged_workflow(store, **args)
+                    self.assertEqual(store.setting(key), corrupt)
+                    self.assertEqual(calls, [])
+                    save(key, journal)
+                result = reconcile_staged_workflow(store, **args)
+                self.assertTrue(result.get("verified_pass"), result.get("reason"))
+                self.assertEqual(store.setting(key)["legacy_effective_workflow_digest"], v1["effective_workflow_digest"])
+                self.assertEqual(len(calls), 3)
+                self.assertEqual(replay_staged_workflow(store, run_id=run_id)["new_model_calls"], 0)
+
     def test_legacy_staged_receipt_holds_without_replacement_or_migration(self) -> None:
         repo, base = _init_repo(self.root)
         run_id = str(uuid.uuid4())
@@ -569,13 +610,26 @@ class CheckpointWorkspaceTests(unittest.TestCase):
         with Store(self.root / "state") as store:
             with self.assertRaises(_InjectedCrash):
                 run_staged_workflow(store, **args, _checkpoint_hook=stop)
-            checks = store.setting(_ckpt_key(args["run_id"]))["stages"]["checks:0"]
+            stages = store.setting(_ckpt_key(args["run_id"]))["stages"]
+            saved_review = stages["self-review:0"]
+            self.assertEqual(saved_review["acknowledgment_state"], "receipt_staged")
+            checks = stages["checks:0"]
             meta = json.loads(store.get_blob(checks["checks_blob_sha"]))["candidate_check_meta"]["chk-greet"]
             self.assertEqual(meta["reason"], "assertion_report")
             self.assertNotIn(b"example.invalid", store.get_blob(meta["diagnostic_sha256"]))
             with mock.patch("code_sensei.staged_runner._run_independent_checks_with_diagnostics") as repeated:
                 receipt = reconcile_staged_workflow(store, **args)
                 repeated.assert_not_called()
+            restored = store.setting(_ckpt_key(args["run_id"]))["stages"]["self-review:0"]
+            self.assertEqual(restored["acknowledgment_state"], "acknowledged")
+            for key in ("wire_blob_sha", "input_fingerprint", "completion_digest", "finish_reason"):
+                self.assertEqual(receipt["stage_completions"]["self-review:0"][key], saved_review[key])
+            self.assertTrue(receipt["reconciled"])
+            self.assertEqual(receipt["status"], "rejected")
+            self.assertEqual(receipt["repair_trigger"], "independent_check_failure")
+            self.assertEqual(receipt["integrity_receipt"]["status"], "rejected")
+            self.assertEqual([(c["check_id"], c["status"]) for c in receipt["candidate_checks"]],
+                             [("chk-greet", "failed")])
             self.assertEqual(receipt["new_model_calls"], 0)
             self.assertFalse(receipt["verified_pass"])
             self.assertEqual([item["stage"] for item in calls], ["ImplementationPlanner", "Coder", "SelfReviewer"])

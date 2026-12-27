@@ -390,6 +390,30 @@ class StagedWorkflowEnvelopeTests(unittest.TestCase):
         with self.assertRaises(CodeSenseiError):
             project_stage_input("ImplementationPlanner", request, input_version=True)
 
+    def test_projection_cli_and_api_honor_the_selected_aggregate_wire_limit(self) -> None:
+        from code_sensei.validation import MAX_DOCUMENT_BYTES, stage_wire_bytes
+
+        request = {
+            "prepared_task": self.prepared,
+            "source_snippets": [{"path": f"src/{name}.py", "content": name * 540000} for name in ("a", "b")],
+            "qualified_skills": [_skill("code-sensei-prepare")],
+        }
+        path = Path(self.tmp.name) / "projection-request.json"
+        path.write_bytes(stage_wire_bytes(request))
+        self.assertGreater(path.stat().st_size, MAX_DOCUMENT_BYTES)
+        args = ("staged-workflow", "project", "--stage", "ImplementationPlanner", "--request", str(path), "--json")
+        rc, result = _run_cli(*args)
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(result["errors"][0]["code"], "document_too_large")
+        with self.assertRaises(CodeSenseiError) as caught:
+            build_planner_input(**request)
+        self.assertEqual(caught.exception.code, "document_too_large")
+        rc, result = _run_cli(*args, "--input-version", "2")
+        self.assertEqual(rc, 0, result.get("errors"))
+        self.assertGreater(len(stage_wire_bytes(result)), MAX_DOCUMENT_BYTES)
+        self.assertEqual(result["data"], project_stage_input("ImplementationPlanner", request, input_version=2))
+        self.assertEqual(result["data"]["payload"]["source_coverage"]["files"], 2)
+
     def test_common_envelope_and_sentinel_isolation_across_all_stages(self) -> None:
         sentinel = "SENTINEL_NEVER_LEAK_9f8e7d6c"
         tainted_prep = copy.deepcopy(self.prepared)

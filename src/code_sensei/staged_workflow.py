@@ -990,8 +990,12 @@ def _build_envelope(
         "upstream": upstream,
         "payload": sanitized_payload,
     }
-    envelope = {**body, "request_digest": stage_projection_digest(body)}
-    _packet_budget.require(stage, envelope)
+    if input_version == 1:
+        envelope = {**body, "request_digest": digest(body, exclude_digest=False)}
+        canonical_bytes(envelope)  # The returned document must also fit with its digest.
+    else:
+        envelope = {**body, "request_digest": stage_projection_digest(body)}
+        _packet_budget.require(stage, envelope)
     if set(envelope) != _ENVELOPE_REQUIRED_KEYS:
         _refuse("stage_projection_invalid", "Outbound envelope keys do not match the closed contract.", exit_code=2)
     return envelope
@@ -1417,7 +1421,10 @@ def project_stage_input(
         _refuse("stage_route_invalid", f"Unsupported stage {stage!r}; expected one of {list(STAGES)}.", exit_code=2)
     if type(request) is not dict:
         _refuse("stage_projection_invalid", "Projection request must be a JSON object.", exit_code=2)
-    _reject_floats_and_non_json(request)
+    if input_version == 2:
+        stage_wire_bytes(request)
+    else:
+        _reject_floats_and_non_json(request)
     _reject_forbidden_history(request, label=f"{stage} projection request")
     if sanitizer is None:
         screen_sensitive(request)

@@ -525,7 +525,14 @@ def main(argv=None):
             else:
                 if not args.stage or not args.request:
                     raise CodeSenseiError("invalid_cli", "staged-workflow project requires --stage and --request.", exit_code=2)
-                result = _project_stage_input(args.stage, load_json(args.request), input_version=args.input_version or 1)
+                if args.input_version == 2:
+                    from .validation import load_stage_wire, stage_wire_bytes
+
+                    result = _project_stage_input(args.stage, load_stage_wire(args.request), input_version=2)
+                    output = envelope(args.command, data=result) if json_output else result
+                    print(stage_wire_bytes(output).decode("utf-8"))
+                    return 0
+                result = _project_stage_input(args.stage, load_json(args.request))
             print(canonical_bytes(envelope(args.command, data=result)).decode() if json_output else json.dumps(result, indent=2))
             return 0
         if args.command == "sanitize-context":
