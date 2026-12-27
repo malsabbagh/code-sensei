@@ -7,6 +7,7 @@ The current lock/qualification inventory records:
 | Component | Version | Declared/included license |
 | --- | --- | --- |
 | jsonschema | 4.26.0 | MIT |
+| PyYAML | 6.0.3 | MIT |
 | attrs | 26.1.0 | MIT |
 | jsonschema-specifications | 2025.9.1 | MIT |
 | referencing | 0.37.0 | MIT |

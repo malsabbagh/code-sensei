@@ -73,6 +73,68 @@ class ProviderOwnerTests(unittest.TestCase):
         value["adapter_configuration"]["executable"] = {"path":str(self.exe),"sha256":self.sha,"version":"0.163.0"}
         return value
 
+    def test_unconfigured_proposal_refuses_before_owner(self):
+        self.configure()
+        # Configuring an available runtime isn't selecting it as a default.
+        with patch.dict(os.environ, {}, clear=True), patch.object(owner, "_process") as native:
+            with self.assertRaises(CodeSenseiError) as caught:
+                self.service.run_provider(request=self.request())
+        native.assert_not_called()
+        self.assertEqual(caught.exception.code, "llm_route_unconfigured")
+        self.assertEqual(self.claims(), 0)
+
+    def test_shared_proposal_route_is_frozen_on_keyed_replay(self):
+        profile = self.configure()
+        (self.repo / ".sensei.yml").write_text(
+            "schema: 1\nllm:\n  tools:\n    code:\n      stages:\n"
+            "        proposal: {provider: codex, model: " + profile["model"] + "}\n",
+            encoding="utf-8",
+        )
+        with patch.object(owner, "_process", side_effect=self.process) as native:
+            result = self.service.run_provider(request=self.request(), operation_key="routed-once")
+        native.assert_called_once()
+        self.assertEqual(result["state"], "proposal_ready")
+        with patch.dict(os.environ, {"SENSEI_PROVIDER": "openai-compatible", "SENSEI_MODEL": "other"}), \
+                patch.object(owner, "_process") as native:
+            repeated = self.service.run_provider(request=self.request(), operation_key="routed-once")
+        native.assert_not_called()
+        self.assertEqual(repeated["run_id"], result["run_id"])
+        self.assertEqual(repeated["configuration_digest"], result["configuration_digest"])
+        self.assertEqual(self.claims(), 1)
+
+    def test_proposal_effort_must_match_existing_profile_and_is_frozen_on_replay(self):
+        profile = self.configure()
+        effort = profile["reasoning_effort"]
+        with patch.object(owner, "_process") as process:
+            with self.assertRaises(CodeSenseiError) as caught:
+                self.service.run_provider("codex", reasoning="off", request=self.request())
+        process.assert_not_called()
+        self.assertEqual(caught.exception.code, "llm_route_incompatible")
+        with patch.dict(os.environ, {"SENSEI_CODE_PROPOSAL_REASONING": effort}), \
+                patch.object(owner, "_process", side_effect=self.process) as process:
+            original = self.service.run_provider("codex", request=self.request(), operation_key="effort")
+        self.assertEqual(original["state"], "proposal_ready")
+        argv = process.call_args.args[2]["argv"]
+        self.assertIn("model_reasoning_effort=" + json.dumps(effort), argv)
+        with patch.dict(os.environ, {"SENSEI_CODE_PROPOSAL_REASONING": "off"}), \
+                patch.object(owner, "_process") as process:
+            replay = self.service.run_provider("codex", request=self.request(), operation_key="effort")
+        vector_path = Path(__file__).parent / "fixtures/llm-routing/provider-capability-v1/vectors.json"
+        vector = next(v for v in json.loads(vector_path.read_bytes())["resolution"] if v["id"] == "retained-operation")
+        self.assertEqual(process.call_count, vector["expect"]["new_provider_calls"])
+        self.assertEqual(vector["expect"]["receipt_route"], "original")
+        self.assertEqual(replay["run_id"], original["run_id"])
+        self.assertEqual(replay["configuration_digest"], original["configuration_digest"])
+
+    def test_proposal_provider_change_cannot_use_a_different_profile_model(self):
+        self.configure()
+        with patch.dict(os.environ, {"SENSEI_CODE_PROPOSAL_MODEL": "different"}), \
+                patch.object(owner, "_process") as native, self.assertRaises(CodeSenseiError) as caught:
+            self.service.run_provider("codex", request=self.request())
+        self.assertEqual(caught.exception.code, "llm_route_incompatible")
+        native.assert_not_called()
+        self.assertEqual(self.claims(), 0)
+
     def test_explicit_native_route_uses_the_same_owner_and_persists_requested_not_proven_identity(self):
         config = self.route_configuration()
         view = self.service.configure_provider("codex",config)

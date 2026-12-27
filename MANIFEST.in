@@ -644,3 +644,15 @@ include tests/architecture_pilot.py
 include docs/adr/0035-architecture-repair.md
 include docs/architecture-repair.md
 include tests/fixtures/architecture/qa-frozen.json
+include src/code_sensei/llm_routing.py
+include docs/llm-routing.md
+include tests/fixtures/llm-routing/route-conformance-v1.json
+include tests/test_llm_routing.py
+include .sensei.yml
+include src/code_sensei/integrations/openai_proposal.py
+include src/code_sensei/integrations/openai_proposal_owner.py
+include tests/test_openai_proposal.py
+include tests/test_openai_proposal_owner.py
+include src/code_sensei/resources/llm/capabilities.json
+include src/code_sensei/resources/llm/staged-adapters-v1.json
+include tests/fixtures/llm-routing/provider-capability-v1/vectors.json
