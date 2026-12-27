@@ -427,7 +427,7 @@ def run(store, provider, *, request, output=None, _run_id=None, _admit=None, _de
         _prompt_out=rendered,
         _sanitization_session=sanitization_session if sanitization_mode == "sanitize-and-continue" else None,
         _sanitization_mode=sanitization_mode,
-        _route_configuration_digest=_route_configuration_digest,
+        _route_configuration_digest=config["digest"],
     )
     if _admit is not None:
         _admit(config, plan)

@@ -3,6 +3,7 @@
 No vendor executable, network, credentials or historical State is used.
 """
 import hashlib
+from functools import partial
 import json
 import os
 from pathlib import Path
@@ -507,7 +508,7 @@ class ProviderOwnerTests(unittest.TestCase):
         for key in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "HTTPS_PROXY", "API_TOKEN"):
             self.assertNotIn(key, env)
 
-    def process(self, config, prepared, invocation, *, output_chunk, cancelled, spawned):
+    def process(self, config, prepared, invocation, *, output_chunk, cancelled, spawned, new_text="answer = 42\n"):
         self.calls.append(prepared)
         raw_chunk = output_chunk
         observed = 0
@@ -517,7 +518,7 @@ class ProviderOwnerTests(unittest.TestCase):
             raw_chunk(stream, data)
         receipt = ProcessReceipt("synthetic-invocation", 100, 100, 101, 1234567, self.sha)
         spawned(receipt)
-        response = {"bundle_digest": prepared["bundle_digest"], "changes": {"new.py": "answer = 42\n"}}
+        response = {"bundle_digest": prepared["bundle_digest"], "changes": {"new.py": new_text}}
         provider = prepared["provider"]
         if provider == "codex":
             output_chunk("stdout", wire({"type": "thread.started", "thread_id": "synthetic-session"},
@@ -708,6 +709,25 @@ class ProviderOwnerTests(unittest.TestCase):
             native.assert_not_called()
             self.assertEqual(self.claims(), 0)
 
+    def test_runtime_rejects_a_larger_limit_between_launch_and_preparation_reads(self):
+        store = self.service._store
+        limits = configuration()["limits"]
+        self.configure(format="configured-provider-profile/4", native_roots={}, limits=limits)
+        original = owner._configuration(store, "codex")
+        self.configure(format="configured-provider-profile/4", native_roots={},
+                       limits=limits | {"max_proposal_bytes": 1048576})
+        expanded = owner._configuration(store, "codex")
+        request = self.request(task_limits={"min_proposal_bytes": 65537})
+        # Direct runtime callers need not supply a route digest.
+        with (patch.object(owner, "_configuration", side_effect=[original, expanded]),
+              patch.object(owner, "_process", side_effect=self.process) as native):
+            with self.assertRaises(CodeSenseiError) as caught:
+                owner.run(store, "codex", request=request)
+        self.assertEqual(caught.exception.code, "provider_configuration_changed")
+        self.assertEqual(caught.exception.effect_outcome, "not_sent")
+        native.assert_not_called()
+        self.assertEqual(self.claims(), 0)
+
     def test_explicit_capacity_reaches_the_workspace_and_original_profile_limit_is_preserved(self):
         raw = "public example\n" * 18000
         (self.repo / "reference.txt").write_text(raw)
@@ -729,11 +749,20 @@ class ProviderOwnerTests(unittest.TestCase):
         self.assertEqual(budget["capacity"]["patch_limit_bytes"], 4194304)
         self.assertEqual(budget["capacity"]["blocking_limits"], [])
         self.assertEqual(budget["limits"]["attempt_seconds"], 720)
-        with (patch.object(owner, "_process", side_effect=self.process),
+        response = {"bundle_digest": budget["plan_digest"], "changes": {"new.py": "\n"}}
+        new_text = "x" * (65537 - len(canonical_bytes(response))) + "\n"
+        response["changes"]["new.py"] = new_text
+        expected = canonical_bytes(response)
+        self.assertEqual(len(expected), 65537)
+        with (patch.object(owner, "_process", side_effect=partial(self.process, new_text=new_text)),
               patch.object(owner, "render_prompt", wraps=owner.render_prompt) as render):
             result = self.service.run_provider("codex", request=request)
         render.assert_called_once()
         self.assertEqual(result["state"], "proposal_ready")
+        reference = result["observation"]["structured_result_reference"]
+        self.assertEqual(result["capture"]["streams"]["result"]["retained_bytes"], len(expected))
+        self.assertEqual((Path(result["output"]) / reference["path"]).read_bytes(), expected)
+        self.assertTrue(Path(result["proposal_path"]).read_bytes().endswith(b"\n+" + new_text.encode()))
         self.assertEqual(result["request_digest"], budget["plan_digest"])
         self.assertEqual(self.calls[0]["remaining_budget"], budget["limits"])
         self.assertEqual((Path(self.calls[0]["workspace"]) / "reference.txt").read_text(), raw)
