@@ -30,11 +30,12 @@ from typing import Any, Callable
 from jsonschema import Draft202012Validator
 
 from .errors import CodeSenseiError
+from .staged_evidence import project_source_batches, stage_budget, wire_digest
 from .llm_routing import (
-    STAGED_ROLE_IDS, CodeRouteOverrides, SelectedRoute, require_staged_adapter, route_fields, staged_native_effort,
+    OPERATION_FIELDS, STAGED_ROLE_IDS, CodeRouteOverrides, SelectedRoute, require_staged_adapter, route_fields, staged_native_effort,
 )
 from .sanitization import SanitizationSession
-from .validation import canonical_bytes, digest, loads, screen_sensitive
+from .validation import canonical_bytes, digest, loads, screen_sensitive, stage_wire_bytes
 
 STAGE_CONFIG_SCHEMA = "sensei.code.staged-workflow-config/1"
 STATUS_SCHEMA = "sensei.code.staged-workflow-status/1"
@@ -163,7 +164,7 @@ _TASK_INPUT_OPTIONAL = frozenset({
 _SNIPPET_REQUIRED = frozenset({"path", "content"})
 _SNIPPET_OPTIONAL = frozenset({"sha256"})
 _SKILL_KEYS = frozenset({"skill_id", "version", "sha256"})
-_DIAGNOSTIC_KEYS = frozenset({"diagnostic_id", "check_id", "summary", "path", "line", "excerpt"})
+_DIAGNOSTIC_KEYS = frozenset({"diagnostic_id", "check_id", "summary", "path", "line", "excerpt", "failures"})
 _CLAIMED_OUTCOME_KEYS = frozenset({"criterion_id", "claim", "evidence_ref"})
 _CLAIMED_EFFECT_KEYS = frozenset({"effect", "target", "status"})
 
@@ -425,7 +426,7 @@ def _normalize_route(raw: Any, label: str) -> dict[str, Any]:
     if type(raw) is not dict:
         _refuse("stage_route_invalid", f"{label} must be a JSON object.", exit_code=2)
     _reject_forbidden_history(raw, label=label)
-    allowed = frozenset({"provider", "model", "route_id", "harness", "profile_id", "route_mode", "qualified", "health", "capabilities", "reasoning", "provider_options"})
+    allowed = frozenset({"provider", "model", "route_id", "harness", "profile_id", "route_mode", "qualified", "health", "capabilities", "reasoning", "provider_options", *OPERATION_FIELDS})
     extra = set(raw) - allowed
     if extra or "provider" not in raw or "model" not in raw:
         _refuse("stage_route_invalid", f"Invalid {label} keys (unexpected={sorted(extra)}).", exit_code=2)
@@ -453,7 +454,7 @@ def _normalize_route(raw: Any, label: str) -> dict[str, Any]:
         "capabilities": sorted(set(caps)),
     }
     options = route_fields(raw, label)
-    out.update({k: options[k] for k in ("reasoning", "provider_options") if k in options})
+    out.update({k: options[k] for k in ("reasoning", "provider_options", *OPERATION_FIELDS) if k in options})
     if "harness" in raw:
         out["harness"] = _nonempty_str(raw["harness"], f"{label}.harness", code="stage_route_invalid")
     if "profile_id" in raw:
@@ -581,7 +582,8 @@ def resolve_route_entry(
         effort = staged_native_effort(selected, effective_caps)
         if effort is not None:
             effort_fields["native_reasoning_effort"] = effort
-            native_source = selected.provider_options_source if selected.provider_options else selected.reasoning_source
+            native_source = (selected.provider_options_source if "reasoning_effort" in (selected.provider_options or {})
+                             else selected.reasoning_source)
             if native_source is not None:
                 effort_fields["native_reasoning_source"] = native_source
         if selected.reasoning is not None:
@@ -679,6 +681,7 @@ def resolve_stage_route(
     available_routes: Any = None,
     required_capabilities: tuple[str, ...] | list[str] = (),
     routing: CodeRouteOverrides | None = None,
+    max_repairs: int = 1,
 ) -> dict[str, Any]:
     """Resolve a route without dispatch, preserving explicit plan callers by default."""
     normalized = validate_stage_config(config)
@@ -694,7 +697,7 @@ def resolve_stage_route(
         named_routes=normalized.get("named_routes", {}),
         available_routes=available_routes,
     )
-    return resolve_route_entry(
+    resolved = resolve_route_entry(
         route,
         label=stage,
         source=source,
@@ -705,6 +708,11 @@ def resolve_stage_route(
         qualified_skills=normalized["qualified_skills"].get(stage, []),
         selected=selected,
     )
+    if routing is not None:
+        if type(max_repairs) is not int or max_repairs < 0:
+            _refuse("stage_projection_invalid", "max_repairs must be a non-negative integer.", exit_code=2)
+        resolved["budget"] = stage_budget(selected, launches=1 if stage == "ImplementationPlanner" else 1 + max_repairs)
+    return resolved
 
 
 def _extract_subject(artifact: dict[str, Any], label: str) -> dict[str, Any]:
@@ -772,6 +780,22 @@ def _normalize_diagnostic(value: Any) -> dict[str, Any] | str | None:
         if type(obj["excerpt"]) is not str:
             _refuse("stage_projection_invalid", "targeted_diagnostic.excerpt must be a string.", exit_code=2)
         out["excerpt"] = obj["excerpt"]
+    if "failures" in obj:
+        items = obj["failures"]
+        if type(items) is not list or not items:
+            _refuse("stage_projection_invalid", "Expected non-empty repair failures.", exit_code=2)
+        fields = frozenset({"check_id", "outcome_ids", "evidence_digest", "diagnostic_sha256", "diagnostic"})
+        seen = set()
+        for entry in items:
+            _check_keys(entry, fields, frozenset(), "targeted_diagnostic.failures")
+            check_id = _nonempty_str(entry["check_id"], "check_id")
+            _nonempty_str_list(entry["outcome_ids"], "outcome_ids", allow_empty=True)
+            _hex(entry["evidence_digest"], _HEX64, "evidence_digest")
+            content = _nonempty_str(entry["diagnostic"], "diagnostic")
+            if check_id in seen or _sha256_text(content) != entry["diagnostic_sha256"]:
+                _refuse("stage_projection_invalid", "Duplicate or mismatched repair evidence.", exit_code=2)
+            seen.add(check_id)
+        out["failures"] = copy.deepcopy(items)
     return out
 
 
@@ -802,7 +826,7 @@ def _apply_sanitizer(
     *,
     is_advisory: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    _reject_floats_and_non_json(payload)
+    stage_wire_bytes(payload)
     _reject_forbidden_history(payload, label=f"{stage}.payload")
     if is_advisory:
         allowed_keys = _ADVISORY_PAYLOAD_ALLOWED_KEYS
@@ -835,7 +859,7 @@ def _apply_sanitizer(
         }
     if type(sanitized) is not dict:
         _refuse("stage_projection_invalid", "sanitizer must return a JSON object.", exit_code=2)
-    _reject_floats_and_non_json(sanitized)
+    stage_wire_bytes(sanitized)
     _reject_forbidden_history(sanitized, label=f"{stage}.sanitized_payload")
     extra_keys = set(sanitized) - allowed_keys
     if extra_keys:
@@ -910,6 +934,16 @@ def _build_envelope(
     is_advisory: bool = False,
 ) -> dict[str, Any]:
     sanitized_payload, _ = _apply_sanitizer(stage, payload, sanitizer, is_advisory=is_advisory)
+    # Partition only after the existing whole-field sanitization and screening.
+    # All parts travel together in this request, with no additional model calls.
+    source_port = "source.snippets" if is_advisory else (
+        "source_snippets" if stage == "ImplementationPlanner" else "read_context"
+    )
+    ports = sanitized_payload["projected_reads"] if is_advisory else sanitized_payload
+    if source_port in ports:
+        parts, coverage = project_source_batches(ports[source_port])
+        ports[source_port] = parts
+        sanitized_payload["source_coverage"] = coverage
     body = {
         "schema": schema_override if schema_override is not None else _STAGE_INPUT_SCHEMAS[stage],
         "stage": stage,
@@ -917,7 +951,7 @@ def _build_envelope(
         "upstream": upstream,
         "payload": sanitized_payload,
     }
-    envelope = {**body, "request_digest": digest(body, exclude_digest=False)}
+    envelope = {**body, "request_digest": wire_digest(body)}
     if set(envelope) != _ENVELOPE_REQUIRED_KEYS:
         _refuse("stage_projection_invalid", "Outbound envelope keys do not match the closed contract.", exit_code=2)
     return envelope
@@ -1246,7 +1280,7 @@ def build_advisory_input(
     read_list = _nonempty_str_list(list(reads), "reads")
     if type(projected_reads) is not dict:
         _refuse("stage_projection_invalid", "projected_reads must be a JSON object.", exit_code=2)
-    _reject_floats_and_non_json(projected_reads)
+    stage_wire_bytes(projected_reads)
     _reject_forbidden_history(projected_reads, label=f"{sid}.projected_reads")
     if set(projected_reads) != set(read_list):
         _refuse(
@@ -1263,7 +1297,7 @@ def build_advisory_input(
     upstream = [{
         "artifact_id": prep_id,
         "artifact_digest": prep_digest,
-        "projection_digest": digest(projected_reads, exclude_digest=False),
+        "projection_digest": wire_digest(projected_reads),
     }]
     for idx, ref in enumerate(upstream_artifacts):
         obj = _check_keys(ref, frozenset({"artifact_id", "artifact_digest", "projection_digest"}), frozenset(), f"upstream_artifacts[{idx}]")

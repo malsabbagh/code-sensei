@@ -161,6 +161,26 @@ separately configured live stages inside isolated detached Git worktrees:
   matches replay immediately with `replayed: true` and `new_model_calls: 0`;
   mutated subjects fail closed with `stage_subject_mismatch`, and mutated
   config/task/`max_repairs` fail closed with `stage_replay_conflict`.
+- **Complete source coverage.** The runner inventories the pinned regular
+  UTF-8 files under `read_scope` and `permitted_write_scope` before the first
+  stage. Each declared read scope must match a file. A write-only path may be
+  new. Missing, binary, nonregular and over-budget selections stop execution.
+  The local manifest records file count, byte totals, path hashes and content
+  hashes. `source_coverage.manifest_sha256` identifies the stored manifest.
+  The source text remains in the pinned repository.
+- **Ordered source batches.** After whole-field sanitization, the runner packs
+  complete files into 256 KiB pages. For a larger file, consecutive pieces
+  preserve every UTF-8 character and newline. `source_coverage.entries` and
+  `batches` refer to half-open `[start, stop)` ranges in the stage's ordered
+  snippet list. Join each file's pieces in order. Every page travels in the
+  same request. A capacity error identifies the required and allowed bytes
+  so the operator can choose an explicit budget or a narrower task.
+  No partial plan or additional launch is used to cover an overflow.
+- **Completion evidence.** Each saved stage binds its semantic input, route,
+  budget, output hash and terminal reason. Truncation, missing output and
+  contradictory terminal events cannot supply clean findings. A completed
+  review with an empty findings array remains valid. Replay reads the frozen
+  manifest and completion records without launching a model.
 - **Single task-scoped sanitizer:** Creates one
   `SanitizationSession(task_scope=f"staged-run:{run_id}")` applied across every
   outbound call (Planner, Coder, SelfReviewer, and repair passes) with
@@ -434,9 +454,12 @@ tree:
      timeout, interruption, output limit, unproven failure or older retained
      exit-only failure stops automatic repair and build; no extra model
      generation is spent on those outcomes.
-   - Repairable mandatory failures dispatch a bounded `Coder` correction with
-     a bounded, control-stripped diagnostic excerpt (`<= 400` chars, sanitized
-     through `SanitizationSession` inside `build_coder_input`) even when
+   - The 4 MiB combined check capture bounds the strict assertion report.
+     A repair receives all mandatory failures in `targeted_diagnostic.failures`,
+     including each check ID, outcomes, evidence digest, full sanitized report
+     or unittest failure section and its retained blob hash. A single failure
+     also has a 400-character compatibility preview. The complete projection
+     must fit the input budget. The runner requests a correction even when
      `SelfReviewer` reports clean, preserving `repair_trigger`
      (`"independent_check_failure"`, `"self_review_findings"`, or
      `"self_review_and_check_failure"`).

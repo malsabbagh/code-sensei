@@ -37,6 +37,21 @@
               "provider": {"type": "string", "minLength": 1},
               "model": {"type": "string", "minLength": 1},
               "reasoning": {"type": "string", "minLength": 1},
+              "budget": {
+                "type": "object",
+                "propertyNames": {"enum": ["timeout_seconds", "max_source_bytes", "max_input_bytes", "max_output_tokens", "max_calls", "max_retries", "max_turns"]},
+                "additionalProperties": {
+                  "type": "object",
+                  "properties": {
+                    "requested": {"type": ["integer", "null"], "minimum": 0},
+                    "effective": {"type": ["integer", "null"], "minimum": 0},
+                    "default": {"type": ["integer", "null"], "minimum": 0},
+                    "source": {"type": "string", "minLength": 1}
+                  },
+                  "required": ["requested", "effective", "default", "source"],
+                  "additionalProperties": false
+                }
+              },
               "reasoning_source": {"type": "string", "minLength": 1},
               "native_reasoning_effort": {"type": "string", "minLength": 1},
               "native_reasoning_source": {"type": "string", "minLength": 1},

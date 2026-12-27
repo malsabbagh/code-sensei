@@ -747,7 +747,7 @@ class RunService:
         from .staged_workflow import inspect_staged_workflow
         return inspect_staged_workflow(self._store, run_id=run_id)
 
-    def explain_staged_workflow(self, config, *, overlay=None, overlay_dir=None, available_routes=None, repository=None):
+    def explain_staged_workflow(self, config, *, overlay=None, overlay_dir=None, available_routes=None, repository=None, invocation=None, max_repairs=1):
         """Inspect the resolved effective staged workflow offline (zero calls, zero writes)."""
         from .persona_workflow import explain_staged_workflow as _explain
         from .staged_workflow import STAGE_CONFIG_SCHEMA
@@ -757,6 +757,7 @@ class RunService:
             overlay_dir=overlay_dir,
             available_routes=available_routes,
             repository=repository or Path.cwd(),
+            invocation=invocation, max_repairs=max_repairs,
         )
 
     def run_staged_workflow(
@@ -773,7 +774,8 @@ class RunService:
         stage_executor=None,
         available_routes=None,
         sanitization_mode="sanitize-and-continue",
-        timeout_seconds=300,
+        timeout_seconds=None,
+        invocation=None,
         overlay=None,
         overlay_dir=None,
         base_run_id=None,
@@ -798,6 +800,7 @@ class RunService:
             available_routes=available_routes,
             sanitization_mode=sanitization_mode,
             timeout_seconds=timeout_seconds,
+            invocation=invocation,
             overlay=overlay,
             overlay_dir=overlay_dir,
             base_run_id=base_run_id,
@@ -827,7 +830,8 @@ class RunService:
         original_status_probe=None,
         available_routes=None,
         sanitization_mode="sanitize-and-continue",
-        timeout_seconds=300,
+        timeout_seconds=None,
+        invocation=None,
         overlay=None,
         overlay_dir=None,
         build_receipt=None,
@@ -852,6 +856,7 @@ class RunService:
             available_routes=available_routes,
             sanitization_mode=sanitization_mode,
             timeout_seconds=timeout_seconds,
+            invocation=invocation,
             overlay=overlay,
             overlay_dir=overlay_dir,
             build_receipt=build_receipt,

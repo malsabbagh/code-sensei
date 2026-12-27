@@ -30,6 +30,7 @@ from typing import Any
 
 from .errors import CodeSenseiError
 from .llm_routing import STAGED_ROLE_IDS, CodeRouteOverrides
+from .staged_evidence import stage_budget
 from .staged_workflow import (
     ADVISORY_INPUT_SCHEMA,
     ADVISORY_OUTPUT_SCHEMA,
@@ -657,6 +658,7 @@ def _resolve_route_spec(
     available_routes: Any,
     required_capabilities: tuple[str, ...],
     routing: CodeRouteOverrides,
+    launches: int,
 ) -> tuple[dict[str, Any], str]:
     """Resolve an overlay's native route underneath the common override layers."""
     named_routes = norm_config.get("named_routes", {})
@@ -696,12 +698,14 @@ def _resolve_route_spec(
         qualified_skills=norm_config["qualified_skills"].get(stage_label, []),
         selected=selected,
     )
+    resolved["budget"] = stage_budget(selected, launches=launches)
     return resolved, source
 
 
 def _format_public_route(resolved: dict[str, Any], source: str) -> dict[str, Any]:
     out: dict[str, Any] = {
         "provider": resolved["provider"],
+        "budget": copy.deepcopy(resolved["budget"]),
         "model": resolved["model"],
         "route_id": resolved["route_id"],
         "route_mode": resolved["route_mode"],
@@ -744,6 +748,8 @@ def resolve_effective_workflow_runtime(
     overlay_dir: str | Path | None = None,
     available_routes: Any = None,
     repository: str | Path | None = None,
+    invocation: dict[str, int] | None = None,
+    max_repairs: int = 1,
     routing: CodeRouteOverrides | None = None,
 ) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
     """Resolve both the public effective-workflow document and internal prompt runtime map.
@@ -760,6 +766,10 @@ def resolve_effective_workflow_runtime(
     if routing is None:
         routing = CodeRouteOverrides.load(repository, stages=tuple(f"advisory-{spec['id']}" for spec in ov_add))
 
+
+    if type(max_repairs) is not int or max_repairs < 0:
+        _refuse("stage_projection_invalid", "max_repairs must be a non-negative integer.")
+    routing = routing.with_limits(invocation)
 
     # Group advisory additions by their `before` built-in stage, preserving declaration order.
     adds_before: dict[str, list[dict[str, Any]]] = {name: [] for name in BUILTIN_STAGES}
@@ -784,6 +794,7 @@ def resolve_effective_workflow_runtime(
                 available_routes=available_routes,
                 required_capabilities=("structured_output",),
                 routing=routing,
+                launches=1 + max_repairs if builtin_name == "SelfReviewer" else 1,
             )
             public_route = _format_public_route(resolved_r, r_source)
             producers_ordered: list[str] = []
@@ -842,6 +853,7 @@ def resolve_effective_workflow_runtime(
             available_routes=available_routes,
             required_capabilities=req_caps,
             routing=routing,
+            launches=1 if builtin_name == "ImplementationPlanner" else 1 + max_repairs,
         )
         public_route = _format_public_route(resolved_r, r_source)
 
@@ -930,6 +942,8 @@ def resolve_effective_workflow(
     overlay_dir: str | Path | None = None,
     available_routes: Any = None,
     repository: str | Path | None = None,
+    invocation: dict[str, int] | None = None,
+    max_repairs: int = 1,
 ) -> dict[str, Any]:
     """Resolve the closed public ``sensei.code.effective-workflow/1.0`` plan."""
     effective, _ = resolve_effective_workflow_runtime(
@@ -938,6 +952,7 @@ def resolve_effective_workflow(
         overlay_dir=overlay_dir,
         available_routes=available_routes,
         repository=repository,
+        invocation=invocation, max_repairs=max_repairs,
     )
     return effective
 
@@ -949,6 +964,8 @@ def explain_staged_workflow(
     overlay_dir: str | Path | None = None,
     available_routes: Any = None,
     repository: str | Path | None = None,
+    invocation: dict[str, int] | None = None,
+    max_repairs: int = 1,
 ) -> dict[str, Any]:
     """Offline, zero-call, zero-write inspection of the effective staged workflow."""
     return resolve_effective_workflow(
@@ -957,6 +974,7 @@ def explain_staged_workflow(
         overlay_dir=overlay_dir,
         available_routes=available_routes,
         repository=repository,
+        invocation=invocation, max_repairs=max_repairs,
     )
 
 

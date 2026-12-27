@@ -36,6 +36,9 @@ SCHEMA_NAMES = (
     "effect-intent", "command-result", "runtime-profile",
 )
 MAX_DOCUMENT_BYTES = 1_048_576
+# The CLI wire is a separate, bounded transport. Settings, public artifacts,
+# individual strings and non-stage JSON readers keep the original v1 limits.
+MAX_STAGE_WIRE_BYTES = 8 * MAX_DOCUMENT_BYTES
 MAX_DEPTH = 64
 _SECRETS = (
     re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----"),
@@ -95,12 +98,21 @@ def _bounded(value: Any, depth: int = 0) -> None:
 
 def canonical_bytes(value: Any) -> bytes:
     """Return canonical UTF-8 bytes; this does not imply schema admission."""
+    return _canonical_document(value, MAX_DOCUMENT_BYTES)
+
+
+def stage_wire_bytes(value: Any) -> bytes:
+    """Encode an aggregate stage envelope or a captured, replayable wire result."""
+    return _canonical_document(value, MAX_STAGE_WIRE_BYTES)
+
+
+def _canonical_document(value: Any, limit: int) -> bytes:
     _bounded(value)
     try:
         result = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
     except (ValueError, TypeError, UnicodeError, RecursionError) as exc:
         raise _invalid("The value cannot be represented as strict canonical JSON.") from exc
-    if len(result) > MAX_DOCUMENT_BYTES:
+    if len(result) > limit:
         raise _invalid("The document exceeds the byte limit.", "document_too_large")
     return result
 
@@ -112,11 +124,20 @@ def digest(value: Any, *, exclude_digest: bool = True) -> str:
 
 
 def loads(data: str | bytes, *, max_bytes: int = MAX_DOCUMENT_BYTES) -> dict[str, Any]:
+    return _loads_object(data, min(max_bytes, MAX_DOCUMENT_BYTES))
+
+
+def loads_stage_wire(data: str | bytes, *, max_bytes: int = MAX_STAGE_WIRE_BYTES) -> dict[str, Any]:
+    """Read the same bounded stage object admitted by stage_wire_bytes."""
+    return _loads_object(data, min(max_bytes, MAX_STAGE_WIRE_BYTES))
+
+
+def _loads_object(data: str | bytes, limit: int) -> dict[str, Any]:
     if not isinstance(data, (str, bytes)):
         raise _invalid("JSON text or UTF-8 bytes are required.")
     try:
         raw = data if isinstance(data, bytes) else data.encode("utf-8")
-        if len(raw) > min(max_bytes, MAX_DOCUMENT_BYTES):
+        if len(raw) > limit:
             raise _invalid("The JSON input exceeds its byte limit.", "document_too_large")
         decoded = raw.decode("utf-8", errors="strict")
         value = json.loads(decoded, object_pairs_hook=_pairs, parse_float=_no_float, parse_constant=_no_float)

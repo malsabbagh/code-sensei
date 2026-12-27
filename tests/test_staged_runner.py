@@ -183,6 +183,165 @@ class StagedRunnerTest(unittest.TestCase):
         self.addCleanup(self.store.close)
         self.addCleanup(self._tmp.cleanup)
 
+    def test_pinned_source_covers_large_file_and_late_paths(self):
+        from code_sensei.staged_runner import _read_pinned_source_snippets
+
+        repo, _ = _init_repo(self.root)
+        wide = ("é" * 117_184).encode("utf-8")
+        (repo / "src" / "a.txt").write_bytes(wide)
+        for index in range(100):
+            (repo / "src" / f"z-{index:03}.txt").write_text(str(index), encoding="utf-8")
+        _git(repo, "add", "src")
+        _git(repo, "commit", "-m", "Large source fixture")
+        base = _git(repo, "rev-parse", "HEAD")
+        (repo / "src" / "a.txt").write_bytes(b"uncommitted")
+        rows = _read_pinned_source_snippets(repo, base, ["src", "src/a.txt"])
+        self.assertEqual(len(rows), 102)
+        self.assertEqual(rows[0]["content"].encode(), wide)
+        self.assertEqual(rows[0]["sha256"], hashlib.sha256(wide).hexdigest())
+        self.assertEqual(rows[-1]["content"], "99")
+
+    def test_incomplete_source_refuses_before_any_stage(self):
+        repo, _ = _init_repo(self.root)
+        selected = repo / "src" / "a.txt"
+        dispatch = mock.Mock(side_effect=AssertionError("no partial dispatch"))
+        for raw, code in (
+            (b"x" * (256 * 1024 + 1), "stage_input_capacity"),
+            (b"not\x00text", "stage_source_unsupported"),
+            (b"invalid \xff", "stage_source_unsupported"),
+        ):
+            with self.subTest(code=code, size=len(raw)):
+                selected.write_bytes(raw)
+                _git(repo, "add", "src")
+                _git(repo, "commit", "-m", "Unsupported source fixture")
+                with self.assertRaises(CodeSenseiError) as caught:
+                    run_staged_workflow(
+                        self.store, repository=repo, base_commit=_git(repo, "rev-parse", "HEAD"),
+                        config=_config(), task=_task(), run_id=str(uuid.uuid4()),
+                        operation_key=f"source-{len(raw)}", stage_executor=dispatch,
+                    )
+                self.assertEqual(caught.exception.code, code)
+                self.assertEqual(caught.exception.effect_outcome, "not_sent")
+                dispatch.assert_not_called()
+
+    def test_stage_operational_fields_resolve_independently(self):
+        from code_sensei.persona_workflow import explain_staged_workflow
+
+        cfg = _config()
+        cfg["default_route"]["max_input_bytes"] = 600_000
+        cfg["stage_overrides"]["Coder"]["timeout_seconds"] = 900
+        (self.root / ".sensei.yml").write_text(
+            "schema: 1\nllm:\n  default:\n    timeout_seconds: 801\n"
+            "  tools:\n    code:\n      default:\n        max_source_bytes: 500000\n"
+            "      stages:\n        coder:\n          timeout_seconds: 802\n"
+            "          max_calls: 1\n", encoding="utf-8",
+        )
+        env = {"SENSEI_TIMEOUT_SECONDS": "803", "SENSEI_CODE_TIMEOUT_SECONDS": "804",
+               "SENSEI_CODE_CODER_TIMEOUT_SECONDS": "3601", "SENSEI_CODE_MAX_RETRIES": "0"}
+        with mock.patch.dict(os.environ, env, clear=True):
+            wf = explain_staged_workflow(cfg, repository=self.root)
+            plan, coder, review = [s["route"]["budget"] for s in wf["stages"]]
+            self.assertEqual(plan["timeout_seconds"]["effective"], 804)
+            self.assertEqual(coder["timeout_seconds"]["effective"], 3601)
+            self.assertEqual(coder["max_source_bytes"]["source"], "shared.tool")
+            self.assertEqual(coder["max_input_bytes"]["source"], "native.tool")
+            self.assertEqual(coder["max_calls"]["effective"], 1)
+            self.assertEqual(review["max_retries"]["effective"], 0)
+            other = explain_staged_workflow(cfg, repository=self.root, invocation={"timeout_seconds": 3602})
+            self.assertNotEqual(other["effective_workflow_digest"], wf["effective_workflow_digest"])
+            budget = other["stages"][1]["route"]["budget"]
+            self.assertEqual(budget["timeout_seconds"], {
+                "requested": 3602, "effective": 3602, "default": 300, "source": "invocation",
+            })
+
+    def test_large_context_reaches_one_complete_planner_launch_with_opt_in(self):
+        repo, _ = _init_repo(self.root)
+        for n in range(5):
+            (repo / "src" / f"wide{n}.txt").write_text("some fixture lines\n" * 12_000, encoding="utf-8")
+        _git(repo, "add", "src")
+        _git(repo, "commit", "-m", "Selected source pages")
+        settings = {"max_source_bytes": 2_000_000, "max_input_bytes": 2_000_000}
+        executor = mock.Mock(side_effect=RuntimeError("stop after inspection"))
+        with self.assertRaisesRegex(RuntimeError, "stop after inspection"):
+            run_staged_workflow(
+                self.store, repository=repo, base_commit=_git(repo, "rev-parse", "HEAD"),
+                config=_config(), task=_task(), run_id=str(uuid.uuid4()),
+                operation_key="many-sources", stage_executor=executor, invocation=settings,
+            )
+        executor.assert_called_once()
+        payload = executor.call_args.kwargs["envelope"]["payload"]
+        seen = {row["path"] for row in payload["source_snippets"]}
+        self.assertTrue({f"src/wide{n}.txt" for n in range(5)} <= seen)
+        self.assertEqual(payload["source_coverage"]["files"], len(seen))
+        self.assertGreater(len(payload["source_coverage"]["batches"]), 1)
+
+    def test_stage_limits_fail_before_launch_and_turns_follow_the_profile(self):
+        from code_sensei.persona_workflow import explain_staged_workflow
+
+        cfg = _config()
+        cfg["stage_overrides"]["ImplementationPlanner"]["provider_options"] = {"claude-code": {"max_turns": 7}}
+        wf = explain_staged_workflow(cfg)
+        limits = [row["route"]["budget"] for row in wf["stages"]]
+        self.assertEqual(limits[0]["max_turns"]["effective"], 7)
+        self.assertNotIn("max_turns", limits[1])
+        self.assertEqual(limits[2]["max_turns"]["effective"], 3)
+        repo, base = _init_repo(self.root)
+        executor = mock.Mock(side_effect=AssertionError("unexpected launch"))
+        for index, (limits, error) in enumerate((
+            ({"max_calls": 0}, "stage_call_capacity"),
+            ({"max_input_bytes": 1}, "stage_input_capacity"),
+            ({"max_output_tokens": 1024}, "llm_route_incompatible"),
+            ({"max_retries": -1}, "llm_route_invalid"),
+            ({"max_input_bytes": True}, "llm_route_invalid"),
+        )):
+            with self.subTest(limits=limits), self.assertRaises(CodeSenseiError) as caught:
+                run_staged_workflow(
+                    self.store, repository=repo, base_commit=base, config=cfg, task=_task(),
+                    run_id=str(uuid.uuid4()), operation_key=f"capacity-{index}", stage_executor=executor,
+                    invocation=limits,
+                )
+            self.assertEqual(caught.exception.code, error)
+        executor.assert_not_called()
+
+    def test_completed_stage_rejects_different_input_or_finish_reason(self):
+        from code_sensei.staged_runner import _completion, _read_completed_wire
+
+        wire_sha = self.store.put_blob(b'{"clean":true,"findings":[],"summary":"clean"}')["sha256"]
+        fp = "a" * 64
+        entry = {"wire_blob_sha": wire_sha, **_completion(fp, wire_sha, "end_turn")}
+        self.assertEqual(_read_completed_wire(self.store, entry, fp)[0]["findings"], [])
+        for change, expected in (({}, "b" * 64), ({"finish_reason": "length"}, fp),
+                                 ({"completion_digest": "0"*64}, fp)):
+            with self.assertRaises(CodeSenseiError):
+                _read_completed_wire(self.store, {**entry, **change}, expected)
+
+    def test_source_batches_cover_one_request_with_no_duplicate_bytes(self):
+        from code_sensei.staged_evidence import project_source_batches
+
+        files = {"a": "first\n", "b": "ب" * 160_001, "c": "", "d": "last\n"}
+        snippets = [
+            {"path": path, "content": body, "sha256": hashlib.sha256(body.encode()).hexdigest()}
+            for path, body in files.items()
+        ]
+        pieces, manifest = project_source_batches(snippets)
+        self.assertTrue(manifest["complete"])
+        self.assertEqual(manifest["files"], 4)
+        self.assertEqual(manifest["source_bytes"], sum(len(t.encode()) for t in files.values()))
+        self.assertGreater(len(manifest["batches"]), 1)
+        self.assertEqual(
+            [i for b in manifest["batches"] for i in range(b["start"], b["stop"])],
+            list(range(len(pieces))),
+        )
+        for path, content in files.items():
+            selected = [piece for piece in pieces if piece["path"] == path]
+            self.assertTrue(selected)
+            self.assertEqual("".join(row["content"] for row in selected), content)
+            self.assertTrue(all(row["sha256"] == hashlib.sha256(row["content"].encode()).hexdigest() for row in selected))
+        self.assertEqual(manifest, project_source_batches(snippets)[1])
+        changed = copy.deepcopy(snippets)
+        changed[-1]["content"] = "new"
+        self.assertNotEqual(manifest["digest"], project_source_batches(changed)[1]["digest"])
+
     def test_native_qualification_omission_preserves_original_replay_identity(self):
         from code_sensei.staged_workflow import validate_stage_config
         from code_sensei.validation import digest
@@ -395,6 +554,13 @@ class StagedRunnerTest(unittest.TestCase):
         self.assertEqual(result["attempts"], 2)
         self.assertEqual(result["repairs_performed"], 1)
         self.assertEqual(result["total_model_calls"], 5)  # 1 planner + 2 coder + 2 self-reviewer
+        inventory = json.loads(self.store.get_blob(result["source_coverage"]["manifest_sha256"]))
+        self.assertTrue(inventory["complete"])
+        self.assertEqual(inventory["files"], len(inventory["entries"]))
+        self.assertEqual(len(result["stage_completions"]), 5)
+        for terminal in result["stage_completions"].values():
+            self.assertEqual(terminal["finish_reason"], "completed")
+            self.assertEqual(len(terminal["completion_digest"]), 64)
         self.assertEqual(len(calls), 5)
         self.assertIsNotNone(result["handoff"])
         self.assertFalse(result["handoff"]["qa_passed"])
@@ -880,6 +1046,43 @@ class StagedRunnerTest(unittest.TestCase):
                 with self.assertRaises(CodeSenseiError) as ctx:
                     _dispatch_claude_code(stage="SelfReviewer", model="sonnet", envelope={}, timeout_seconds=30)
         self.assertEqual(ctx.exception.code, "stage_provider_failed")
+
+    def test_staged_wire_cap_is_distinct_from_public_documents(self):
+        from code_sensei.validation import MAX_DOCUMENT_BYTES, loads, loads_stage_wire, stage_wire_bytes
+
+        message = {"summary": "x" * (MAX_DOCUMENT_BYTES - len(b'{"summary":""}') + 1)}
+        raw = stage_wire_bytes(message)
+        self.assertEqual(len(raw), MAX_DOCUMENT_BYTES + 1)
+        self.assertEqual(loads_stage_wire(raw), message)
+        for invalid in (b'{"value":1,"value":2}', b'{"float":0.1}', b'{"n":NaN}', b"{"):
+            with self.assertRaises(CodeSenseiError):
+                loads_stage_wire(invalid)
+        with self.assertRaises(CodeSenseiError):
+            loads(raw)
+        with self.assertRaises(CodeSenseiError):
+            canonical_bytes(message)
+
+    def test_incomplete_terminal_cannot_approve_empty_findings(self):
+        result = {"type": "result", "subtype": "success",
+                  "structured_output": {"summary": "complete", "findings": [], "clean": True}}
+        with mock.patch("code_sensei.staged_runner.shutil.which", return_value="/usr/bin/claude"):
+            for reason in ("end_turn", "max_tokens", "length", "incomplete"):
+                with self.subTest(reason=reason), mock.patch(
+                    "code_sensei.staged_runner.run_bounded",
+                    return_value=_proc_result(json.dumps({**result, "stop_reason": reason})),
+                ) as run:
+                    args = dict(stage="SelfReviewer", model="sonnet", envelope={}, timeout_seconds=3601, max_turns=7)
+                    if reason == "end_turn":
+                        output = _dispatch_claude_code(**args)
+                        self.assertTrue(output["output"]["clean"])
+                        self.assertEqual(output["finish_reason"], reason)
+                    else:
+                        with self.assertRaises(CodeSenseiError) as caught:
+                            _dispatch_claude_code(**args)
+                        self.assertEqual(caught.exception.code, "stage_output_incomplete")
+                    command = run.call_args.args[0]
+                    self.assertEqual(command[command.index("--max-turns") + 1], "7")
+                    self.assertEqual(run.call_args.kwargs["timeout_seconds"], 3601)
 
     def test_codex_dispatcher_parses_jsonl_and_reports_unknown_model(self) -> None:
         def fake_run(cmd, **kwargs):

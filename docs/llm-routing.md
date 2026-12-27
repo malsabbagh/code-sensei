@@ -129,6 +129,39 @@ provider-keyed map itself. A standalone or AutoFix selection must match the
 existing sealed profile effort exactly; changing a model or effort does not
 mutate a configured profile. Keyed replay observes the original effort.
 
+### Staged execution budgets
+
+Use `staged-workflow explain` to inspect each active route's `budget` before
+running. Every field shows its requested value, source, default and effective
+limit. An explicit invocation wins, followed by stage, tool and global
+environment settings, the same three scopes in `.sensei.yml`, then native
+stage and default routes. Selecting a new model preserves independent limits.
+Use integer values in YAML and decimal integers in the environment.
+
+| Field | Default and behavior |
+| --- | --- |
+| `max_source_bytes` | 262144 bytes of selected Git text. All stages reading source must have room for the entire selection. |
+| `max_input_bytes` | 1048576 bytes for the full encoded stage prompt, including instructions, escaping and metadata. |
+| `timeout_seconds` | 300 seconds per CLI launch. An explicit timeout must fit the platform timer. Check and build processes have independent deadlines. |
+| `max_calls` | One launch per stage occurrence, including one for each permitted correction. A smaller ceiling limits repair passes. Zero blocks launch. |
+| `max_retries` | Zero automatic provider retries. A higher ceiling never grants a replay. `--max-repairs` independently bounds corrections after a completed stage. |
+| `max_output_tokens` | Unset. These native staged CLIs have no qualified wire token control. Supplying it fails before launch. |
+
+For example, `SENSEI_CODE_MAX_SOURCE_BYTES=3145728` with
+`SENSEI_CODE_MAX_INPUT_BYTES=4194304` allows up to 3 MiB of selected text
+inside a 4 MiB prompt. `SENSEI_CODE_CODER_TIMEOUT_SECONDS=600` can give just
+the coder a longer deadline. The CLI equivalents are `--max-source-bytes`,
+`--max-input-bytes` and `--timeout-seconds`. Use stage-specific settings if
+standalone proposals share the same environment. Those operations still
+require their sealed native profiles.
+
+The stage wire and process capture each have an 8 MiB local ceiling. Public
+v1 documents, individual JSON strings and JSON arrays retain their 1 MiB,
+1 MiB and 4096-item bounds respectively. These byte counts make no prediction
+about provider context capacity. Set `provider_options.claude-code.max_turns`
+on the exact selected profile for 1–64 Claude turns, default 3. Turns inside
+the CLI are distinct from controller launches and confirmed billable calls.
+
 The [staged adapter manifest](../src/code_sensei/resources/llm/staged-adapters-v1.json)
 lists the effort levels each CLI can express. It supplies no models or
 defaults. For staged calls, the exact native route must declare a matching

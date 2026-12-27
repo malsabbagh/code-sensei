@@ -278,7 +278,9 @@ def parser():
     p.add_argument("--worktree-output")
     p.add_argument("--build-receipt")
     p.add_argument("--sanitization-mode", default="sanitize-and-continue", choices=("sanitize-and-continue", "reject"))
-    p.add_argument("--timeout-seconds", type=int, default=300)
+    from .llm_routing import OPERATION_FIELDS
+    for field in OPERATION_FIELDS:
+        p.add_argument("--" + field.replace("_", "-"), type=int)
     p.add_argument("--workspace-namespace")
     p.add_argument("--authority-digest")
     ws = command("workspace")
@@ -418,6 +420,12 @@ def _load_review_envelope_args(args):
     }
 
 
+def _stage_invocation(args):
+    from .llm_routing import OPERATION_FIELDS
+
+    return {key: getattr(args, key) for key in OPERATION_FIELDS if getattr(args, key) is not None}
+
+
 def main(argv=None):
     arguments = list(sys.argv[1:] if argv is None else argv)
     json_output = "--json" in arguments or "--jsonl" in arguments
@@ -491,6 +499,7 @@ def main(argv=None):
                     overlay=args.overlay,
                     available_routes=avail,
                     repository=repo,
+                    invocation=_stage_invocation(args), max_repairs=args.max_repairs,
                 )
             elif args.action == "resolve-route":
                 if not args.stage:
@@ -501,7 +510,8 @@ def main(argv=None):
                     args.stage,
                     available_routes=avail,
                     required_capabilities=tuple(args.required_capabilities),
-                    routing=CodeRouteOverrides.load(repo),
+                    routing=CodeRouteOverrides.load(repo).with_limits(_stage_invocation(args)),
+                    max_repairs=args.max_repairs,
                 )
             else:
                 if not args.stage or not args.request:
@@ -975,7 +985,7 @@ def main(argv=None):
                         worktree_output=args.worktree_output,
                         available_routes=avail,
                         sanitization_mode=args.sanitization_mode,
-                        timeout_seconds=args.timeout_seconds,
+                        invocation=_stage_invocation(args),
                         overlay=args.overlay,
                         base_run_id=args.base_run_id,
                         build_receipt=load_json(args.build_receipt) if args.build_receipt else None,
@@ -1001,7 +1011,7 @@ def main(argv=None):
                         worktree_output=args.worktree_output,
                         available_routes=avail,
                         sanitization_mode=args.sanitization_mode,
-                        timeout_seconds=args.timeout_seconds,
+                        invocation=_stage_invocation(args),
                         overlay=args.overlay,
                         build_receipt=load_json(args.build_receipt) if args.build_receipt else None,
                         authority_digest=args.authority_digest,
