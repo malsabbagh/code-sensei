@@ -184,9 +184,11 @@ class RunService:
                     expected_configuration_digest=expected_configuration_digest, handoff_digest=handoff_digest,
                 )
 
-        # The original supervised request/bundle supplies its own exact route.
-        # It never derives the pair from ambient settings.
-        if bundle is not None or (type(request) is dict and {"provider", "model", "files"} <= request.keys()):
+        # Recognize the supervised request family before requiring its full
+        # valid shape. The strict validator still owns the exact route; neither
+        # command options nor ambient settings can fill a missing request field.
+        if (provider == "muse" or bundle is not None
+                or type(request) is dict and ("files" in request or request.get("provider") == "muse")):
             from . import muse_experimental as muse
             from .supervised_pilot import _bundle, _request
             bound = _bundle(bundle)[1]["request"] if bundle is not None else _request(request)
