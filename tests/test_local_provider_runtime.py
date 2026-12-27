@@ -3,7 +3,6 @@
 No vendor executable, network, credentials or historical State is used.
 """
 import hashlib
-from functools import partial
 import json
 import os
 from pathlib import Path
@@ -801,20 +800,26 @@ class ProviderOwnerTests(unittest.TestCase):
 
     def test_explicit_capacity_reaches_the_workspace_and_original_profile_limit_is_preserved(self):
         raw = "public example\n" * 18000
-        (self.repo / "reference.txt").write_text(raw)
+        references = {"reference.txt": raw, "second.txt": "second example\n" * 18000}
+        references.update({f"read-{i}.txt": f"selected {i}\n" for i in range(31)})
+        for name, content in references.items():
+            (self.repo / name).write_bytes(content.encode())
+        total = sum(len(content.encode()) for content in references.values())
         self.git("add", ".")
-        self.git("commit", "-m", "Synthetic reference larger than 256 KiB")
+        self.git("commit", "-m", "33 references exceeding the default file and total allowances")
         self.base = self.git("rev-parse", "HEAD")
         self.configure(format="configured-provider-profile/4", native_roots={}, limits={
             **configuration()["limits"], "max_proposal_bytes": 1048576, "max_record_bytes": 4194304})
         with self.assertRaises(CodeSenseiError) as caught:
             self.service.provider_budget("codex", request=self.request())
         self.assertEqual(caught.exception.code, "provider_task_snapshot_limit")
-        request = self.request(task_limits={"max_file_bytes": len(raw), "min_proposal_bytes": 65537})
+        request = self.request(read_paths=list(references), task_limits={
+            "max_read_paths": 33, "max_file_bytes": len(raw), "max_snapshot_bytes": total,
+            "min_proposal_bytes": 65537})
         budget = self.service.provider_budget("codex", request=request)
-        self.assertEqual(budget["source"]["original"]["snapshot_bytes"], len(raw))
+        self.assertEqual(budget["source"]["original"]["snapshot_bytes"], total)
         self.assertEqual(budget["source"]["original"], budget["source"]["projected"])
-        self.assertEqual(budget["source"]["read_paths"], 1)
+        self.assertEqual(budget["source"]["read_paths"], 33)
         self.assertEqual(budget["source"]["writable_paths"], 1)
         self.assertEqual(budget["capacity"]["proposal_ceiling_bytes"], 1048576)
         self.assertEqual(budget["capacity"]["patch_limit_bytes"], 4194304)
@@ -825,7 +830,16 @@ class ProviderOwnerTests(unittest.TestCase):
         response["changes"]["new.py"] = new_text
         expected = canonical_bytes(response)
         self.assertEqual(len(expected), 65537)
-        with (patch.object(owner, "_process", side_effect=partial(self.process, new_text=new_text)),
+
+        def process(config, prepared, invocation, **callbacks):
+            workspace = Path(prepared["workspace"])
+            for name, content in references.items():
+                staged = workspace / name
+                self.assertEqual(staged.read_bytes(), content.encode(), name)
+                self.assertEqual(staged.stat().st_mode & 0o222, 0, name)
+            return self.process(config, prepared, invocation, new_text=new_text, **callbacks)
+
+        with (patch.object(owner, "_process", side_effect=process),
               patch.object(owner, "render_prompt", wraps=owner.render_prompt) as render):
             result = self.service.run_provider("codex", request=request)
         render.assert_called_once()
@@ -836,7 +850,7 @@ class ProviderOwnerTests(unittest.TestCase):
         self.assertTrue(Path(result["proposal_path"]).read_bytes().endswith(b"\n+" + new_text.encode()))
         self.assertEqual(result["request_digest"], budget["plan_digest"])
         self.assertEqual(self.calls[0]["remaining_budget"], budget["limits"])
-        self.assertEqual((Path(self.calls[0]["workspace"]) / "reference.txt").read_text(), raw)
+        self.assertEqual(len(self.calls), 1)
 
     def test_impossible_result_record_or_protocol_count_consumes_no_submission(self):
         for field, value in (("max_record_bytes", 32), ("max_proposal_bytes", 4),
