@@ -45,7 +45,7 @@ def _count(value):
     return type(value) is int and value >= 0
 
 
-def minimum_record_costs(init, terminal, outputs):
+def minimum_record_costs(init, terminal, echo_overhead):
     """Minimum bytes and proposal copies for the four required formatter records."""
     init = dict(init, uuid="1", claude_code_version=FORMATTER_VERSION,
                 tools=[FORMATTER], permissionMode="dontAsk", mcp_servers=[], plugins=[], skills=[],
@@ -62,11 +62,8 @@ def minimum_record_costs(init, terminal, outputs):
     terminal = dict(terminal, uuid="4", api_error_status=None, terminal_reason="completed",
                     stop_reason="tool_use", num_turns=2, result="", modelUsage={FORMATTER_MODEL: model_usage},
                     usage={"iterations": [], "server_tool_use": {"web_search_requests": 0, "web_fetch_requests": 0}})
-    # The result echoes the proposal as a JSON string. At minimum three
-    # keys and the digest need quotes. Creating a file also needs a string.
-    escapes = 8 if any(s is not None for s in outputs.values()) else 10
     return [(len(canonical_bytes(init)), 0), (len(canonical_bytes(call)) - len(b"null"), 1),
-            (len(canonical_bytes(ack)), 0), (len(canonical_bytes(terminal)) - len(b"null") + escapes, 2)]
+            (len(canonical_bytes(ack)), 0), (len(canonical_bytes(terminal)) - len(b"null") + echo_overhead, 2)]
 
 
 class SchemaFormatter:

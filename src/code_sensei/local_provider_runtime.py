@@ -214,7 +214,7 @@ def _capacity(store, config, plan, *, output=None):
         root = (store.root / "provider-output" / str(uuid.UUID(int=0)) if output is None
                 else _destination(output))
         workspace = root / "workspace"
-    costs = _adapters().minimum_record_costs(config, plan, workspace)
+    costs = _adapters().minimum_record_costs(config, plan, workspace, reserve=required)
     separate = config["provider"] == "codex"
     capture_overhead = sum(fixed + 1 for fixed, _ in costs)
     copies = sum(count for _, count in costs) + int(separate)

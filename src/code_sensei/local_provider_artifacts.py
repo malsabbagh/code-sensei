@@ -359,6 +359,26 @@ def _minimum_diff_bytes(plan, path, snapshot):
     return min(insert, deletion)
 
 
+def minimum_replacement_cost(plan, *, reserve=0):
+    """Return canonical bytes and JSON echo overhead for the same legal change."""
+    bundle = plan["digest"] if "digest" in plan else plan["bundle_digest"]
+
+    def cost(path, replacement):
+        raw = canonical_bytes({"bundle_digest": bundle, "changes": {path: replacement}})
+        escapes = len(canonical_bytes(raw.decode("utf-8"))) - len(raw) - 2
+        return max(reserve, len(raw)), escapes
+
+    candidates = []
+    for path, snapshot in plan["writable_outputs"].items():
+        if snapshot is None or snapshot["bytes"]:
+            candidates.append(cost(path, ""))
+        if snapshot is not None:
+            # Deleting an empty file costs as much as replacing it with LF
+            # and needs fewer escapes in the formatter's echoed JSON string.
+            candidates.append(cost(path, None))
+    return min(candidates)
+
+
 def proposal_lower_bound(plan):
     """Minimum canonical bytes even if the answer changes just one declared file.
 
@@ -369,9 +389,7 @@ def proposal_lower_bound(plan):
     outputs = plan["writable_outputs"]
     if plan["artifact_format"] == "unified-diff/1":
         return min(_minimum_diff_bytes(plan, path, snap) for path, snap in outputs.items())
-    return min(len(canonical_bytes({"bundle_digest": plan["digest"],
-                                   "changes": {path: None if snap and not snap["bytes"] else ""}}))
-               for path, snap in outputs.items())
+    return minimum_replacement_cost(plan)[0]
 
 
 def validate_response(plan, response, *, max_proposal_bytes=65536, max_patch_bytes=1048576):

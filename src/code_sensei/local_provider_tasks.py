@@ -309,6 +309,8 @@ def validate_plan(plan):
             or plan.get("manual_application_required") is not True or plan.get("automatic_retry_allowed") is not False
             or plan.get("snapshot_provenance") != "observed-selected-git"):
         _fail("provider_task_plan_invalid", "A closed versioned task plan is required.")
+    # The sealed document includes the digest field that digest(plan)
+    # omits. Bound the entire plan before validating its component fields.
     canonical_bytes(plan)
     for key in ("read_context", "writable_outputs"):
         if type(plan[key]) is not dict:

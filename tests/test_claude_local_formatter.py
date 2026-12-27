@@ -72,7 +72,11 @@ class ClaudeFormatterTests(unittest.TestCase):
 
     def test_four_required_records_match_the_compact_formatter_budget(self):
         from code_sensei.local_provider_adapters import minimum_record_costs
+        from code_sensei.local_provider_runtime import _capacity
 
+        # A deletion uses fewer escaped quotes but the path makes it much
+        # larger than the empty creation. The two minima cannot be combined.
+        self.b["writable_outputs"]["much-longer-existing-filename.txt"] = {"bytes": 4, "content": "old\n"}
         init, call, ack, result = copy.deepcopy([self.init, self.call, self.ack, self.result])
         proposal = {"bundle_digest": self.b["bundle_digest"], "changes": {"new.txt": ""}}
         for index, event in enumerate((init, call, ack, result)):
@@ -90,6 +94,15 @@ class ClaudeFormatterTests(unittest.TestCase):
         frames = list(map(canonical_bytes, (init, call, ack, result)))
         self.assertEqual([fixed + count * len(canonical_bytes(proposal)) for fixed, count in costs],
                          list(map(len, frames)))
+        plan = {"digest": self.b["bundle_digest"], "artifact_format": "file-replacements/1",
+                "writable_outputs": self.b["writable_outputs"]}
+        total = sum(map(len, frames)) + 4
+        cfg = self.cfg | {"limits": self.cfg["limits"] | {"max_output_bytes": total}}
+        report = _capacity(None, cfg, plan)
+        self.assertEqual(report["required_minimum"]["max_output_bytes"], total)
+        self.assertEqual(report["blocking_limits"], [])
+        cfg["limits"]["max_output_bytes"] -= 1
+        self.assertEqual(_capacity(None, cfg, plan)["blocking_limits"], ["max_output_bytes"])
         native = decoder(self.cfg, self.b, self.cfg["limits"] | {
             "max_record_bytes": max(map(len, frames)), "max_protocol_records": 4,
             "max_output_bytes": sum(map(len, frames)) + 4})

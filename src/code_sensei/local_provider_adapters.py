@@ -309,7 +309,7 @@ def proposal_schema(config, binding):
     return _binding(config, binding)[1]
 
 
-def minimum_record_costs(config, plan, workspace):
+def minimum_record_costs(config, plan, workspace, *, reserve=0):
     """Return (fixed UTF-8 bytes, proposal copies) per mandatory JSONL record.
 
     Omit optional telemetry and whitespace. The controller adds one LF for
@@ -342,7 +342,9 @@ def minimum_record_costs(config, plan, workspace):
                     "is_error": False, "permission_denials": [], "structured_output": None}
         if cfg["format"] == FORMATTER_FORMAT:
             from .executors.claude_local_formatter import minimum_record_costs as formatter_costs
-            return formatter_costs(init, terminal, plan["writable_outputs"])
+            from .local_provider_artifacts import minimum_replacement_cost
+            _, echo_overhead = minimum_replacement_cost(plan, reserve=reserve)
+            return formatter_costs(init, terminal, echo_overhead)
     return [(len(canonical_bytes(init)), 0), (len(canonical_bytes(terminal)) - len(b"null"), 1)]
 
 
