@@ -878,11 +878,12 @@ class ProviderOwnerTests(unittest.TestCase):
             native.assert_not_called()
             self.assertEqual(self.claims(), 0)
 
-    def test_embedded_native_minima_are_decodable_and_one_byte_less_holds(self):
+    def test_native_minima_are_decodable_and_one_byte_less_holds(self):
         size = len(canonical_bytes({"bundle_digest": "0" * 64, "changes": {"new.py": "answer = 42\n"}}))
         request = self.request(task_limits={"min_proposal_bytes": size})
-        for provider in ("claude-code", "antigravity"):
+        for provider in ("codex", "claude-code", "antigravity"):
             with self.subTest(provider=provider):
+                separate = size if provider == "codex" else 0
                 self.configure(provider)
                 report = self.service.provider_budget(provider, request=request)
                 required = report["capacity"]["required_minimum"]
@@ -899,7 +900,10 @@ class ProviderOwnerTests(unittest.TestCase):
                         self.assertEqual(self.claims(), previous)
 
                 def compact(init, terminal):
-                    if provider == "claude-code":
+                    if provider == "codex":
+                        init["thread_id"] = "a"
+                        terminal.pop("usage")
+                    elif provider == "claude-code":
                         init.pop("parent_tool_use_id")
                         terminal.pop("parent_tool_use_id")
                     else:
@@ -907,9 +911,9 @@ class ProviderOwnerTests(unittest.TestCase):
                         terminal["result"].update(conversation_id="a", response="")
                         terminal["result"].pop("duration_seconds")
                     records = [canonical_bytes(init), canonical_bytes(terminal)]
-                    self.assertEqual(max(map(len, records)), required["max_record_bytes"])
+                    self.assertEqual(max(separate, *map(len, records)), required["max_record_bytes"])
                     stream = b"".join(line + b"\n" for line in records)
-                    self.assertEqual(len(stream), required["max_output_bytes"])
+                    self.assertEqual(len(stream) + separate, required["max_output_bytes"])
                     return stream
 
                 self.configure(provider, limits=limits)
@@ -925,6 +929,9 @@ class ProviderOwnerTests(unittest.TestCase):
                     result = self.service.run_provider(provider, request=request)
                 self.assertEqual(result["state"], "proposal_ready")
                 self.assertEqual(self.claims(), previous + 1)
+                streams = result["capture"]["streams"]
+                self.assertEqual(streams["result"]["retained_bytes"], separate)
+                self.assertEqual(streams["stdout"]["retained_bytes"] + separate, required["max_output_bytes"])
 
     def test_budget_cli_reports_short_native_timeout_and_required_headroom_without_dispatch(self):
         from contextlib import redirect_stdout
