@@ -358,6 +358,20 @@ actually occupy. A deletion and an empty string have fixed sizes. A larger
 replacement must also fit its final LF and the escaping in its echoed copy.
 If the requested reservation falls between legal sizes, the report shows
 the next size that can satisfy it.
+For `file-replacements/1` the planner also measures the generated Git
+headers, all removed bytes, line prefixes and any missing-newline marker.
+`capacity.required_patch_bytes` gives the patch size for the chosen
+reservation, including any escaping needed to fit the patch and the
+corresponding formatter echo cost. A tab occupies two bytes in canonical
+JSON and one byte of patch content. When even the most compact replacement
+would exceed `capacity.patch_limit_bytes`, that limit appears in
+`blocking_limits` before submission. The planner considers each writable
+path independently. A deletion has a fixed response size.
+For `unified-diff/1` the estimate includes the normalized context around
+the measured edit. When the first insertion cannot fit, the planner also
+checks later positions. Hunk headings can grow without changing the
+normalized patch. The validator checks the actual context and reconstructed
+changes against the profile's patch limit.
 Additional native events, framing, escaping and the actual response can
 consume more. Model context and final fit remain unknown.
 

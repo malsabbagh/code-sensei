@@ -53,11 +53,17 @@ class ProviderArtifactTests(unittest.TestCase):
             self.artifact(plan, changes, **kw)
 
     def test_replacement_new_edit_delete_empty_and_no_final_lf_preimages(self):
+        from code_sensei.local_provider_artifacts import _replacement_patch_bytes
+
         plan = synthetic_plan({"edit.txt": snapshot("old\n", "100755"), "delete.txt": snapshot("last"),
                                "empty-delete.txt": snapshot(""), "empty-new.txt": None, "new.txt": None})
         changes = {"edit.txt": "new\n", "delete.txt": None, "empty-delete.txt": None,
                    "empty-new.txt": "", "new.txt": "created\n"}
         artifact = self.artifact(plan, changes)
+        self.assertEqual(len(artifact.patch_bytes), sum(
+            _replacement_patch_bytes(path, plan["writable_outputs"][path], value)
+            for path, value in changes.items()
+        ))
         manifest = artifact.to_dict()
         entries = {f["path"]: f for f in manifest["files"]}
         self.assertEqual(entries["edit.txt"]["after"]["mode"], "100755")
@@ -280,6 +286,32 @@ class ProviderArtifactTests(unittest.TestCase):
         self.assertEqual(actual.patch_bytes, original.patch_bytes)
         self.assertIsNone(actual.to_dict()["files"][0]["after"])
         self.rejected(plan, extended, max_proposal_bytes=minimum)
+
+    def test_compact_diff_reservation_checks_normalized_context_and_other_offsets(self):
+        from code_sensei.local_provider_runtime import _capacity
+        from test_local_provider_adapters import configuration
+
+        path = "p/" * 405 + "x"
+        header = f"--- a/{path}\n+++ b/{path}\n"
+        first = header + "@@ -0,0 +1 @@\n+\n"
+        last = header + "@@ -4,0 +5 @@\n+\n"
+        for tail in ("", "a\nb\nc\n"):
+            with self.subTest(tail=tail):
+                old = "x " * 522999 + "x\n" + tail
+                plan = synthetic_plan({path: snapshot(old)}, kind="unified-diff/1")
+                plan.update(format=FORMAT_V2, task_limits={"max_file_bytes": MAX_DOCUMENT_BYTES,
+                                                         "max_snapshot_bytes": MAX_DOCUMENT_BYTES})
+                plan["digest"] = digest(plan)
+                self.rejected(plan, first)
+                capacity = _capacity(None, configuration(), plan)
+                if tail:
+                    self.assertEqual(capacity["blocking_limits"], [])
+                    self.assertEqual(capacity["required_patch_bytes"], len(self.artifact(plan, last).patch_bytes))
+                else:
+                    self.assertEqual(capacity["blocking_limits"], ["patch_limit_bytes"])
+                    self.assertEqual(capacity["proposal_ceiling_bytes"], 0)
+                    larger = self.artifact(plan, first, max_patch_bytes=4 * MAX_DOCUMENT_BYTES)
+                    self.assertEqual(capacity["required_patch_bytes"], len(larger.patch_bytes))
 
     def test_expanded_source_limit_reconstructs_complete_large_diff_preimage(self):
         old = "s" * 600000 + "\n"

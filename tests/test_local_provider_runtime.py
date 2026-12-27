@@ -645,6 +645,52 @@ class ProviderOwnerTests(unittest.TestCase):
             native.assert_not_called()
         self.assertEqual(self.claims(), 0)
 
+    def test_replacement_reservation_includes_the_generated_patch_before_submission(self):
+        from code_sensei.local_provider_artifacts import validate_response
+
+        raw = "x " * 519999 + "x\n"
+        path = "large.txt"
+        (self.repo / path).write_bytes(raw.encode())
+        self.git("add", path)
+        self.git("commit", "-m", "A long single line")
+        self.base = self.git("rev-parse", "HEAD")
+        self.configure()
+        limits = {"max_file_bytes": len(raw), "max_snapshot_bytes": len(raw)}
+        request = self.request(read_paths=[], writable_paths=[path], task_limits=limits)
+        with patch.object(owner, "_process") as native:
+            plan = self.service.prepare_provider_task("codex", request=request)
+            response = {"bundle_digest": plan["digest"], "changes": {path: "\n"}}
+            minimum_patch = len(validate_response(plan, response).patch_bytes)
+            spare = 1048576 - minimum_patch
+            # A tab needs two canonical JSON bytes and a single patch byte.
+            response["changes"][path] = "\t" * spare + "\n"
+            reachable = len(canonical_bytes(response))
+            self.assertLess(reachable, 65536)
+            self.assertEqual(len(validate_response(plan, response).patch_bytes), 1048576)
+            response["changes"][path] = "\t" * spare + "x\n"
+            self.assertEqual(len(canonical_bytes(response)), reachable + 1)
+            with self.assertRaisesRegex(CodeSenseiError, "generated patch"):
+                validate_response(plan, response)
+            for reserve in (65536, reachable + 1, reachable):
+                with self.subTest(reserve=reserve):
+                    request["task_limits"] = limits | {"min_proposal_bytes": reserve}
+                    report = self.service.provider_budget("codex", request=request)
+                    cap = report["capacity"]
+                    self.assertEqual(cap["proposal_ceiling_bytes"], reachable)
+                    if reserve == reachable:
+                        self.assertEqual(cap["blocking_limits"], [])
+                        self.assertEqual(report["state"], "measured")
+                        continue
+                    self.assertEqual(cap["blocking_limits"], ["patch_limit_bytes"])
+                    self.assertEqual(cap["required_patch_bytes"], minimum_patch + spare + (reserve - reachable + 1) // 2)
+                    for submit in (self.service.prepare_provider_task, self.service.run_provider):
+                        with self.assertRaises(CodeSenseiError) as caught:
+                            submit("codex", request=request)
+                        self.assertEqual(caught.exception.code, "provider_capacity_insufficient")
+                        self.assertIn("patch_limit_bytes=1048576", str(caught.exception))
+            self.assertEqual(self.claims(), 0)
+            native.assert_not_called()
+
     def test_preparation_budget_and_run_all_require_the_complete_rendered_prompt(self):
         from contextlib import redirect_stdout
         from io import StringIO

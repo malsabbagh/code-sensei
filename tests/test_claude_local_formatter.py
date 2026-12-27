@@ -88,6 +88,18 @@ class ClaudeFormatterTests(unittest.TestCase):
         self.b["writable_outputs"] = {p: {"bytes": 0, "content": ""} for p in ("a", "b")}
         self._check_compact_budget({"a": None, "b": None}, reserve=True)
 
+    def test_patch_constrained_replacement_accounts_for_escaping_in_the_echo(self):
+        from code_sensei.local_provider_artifacts import _replacement_patch_bytes
+
+        path = "large.txt"
+        old = "x " * 519999 + "x\n"
+        snapshot = {"bytes": len(old), "content": old}
+        self.b["writable_outputs"] = {path: snapshot}
+        spare = 1048576 - _replacement_patch_bytes(path, snapshot, "\n")
+        # At this reservation seven escaped bytes are necessary to fit
+        # the patch. The formatter must also fit their second encoding.
+        self._check_compact_budget({path: "x" * (spare - 7) + "\t" * 7 + "\n"}, reserve=True)
+
     def _check_compact_budget(self, changes, *, reserve=False):
         from code_sensei.local_provider_adapters import minimum_record_costs
         from code_sensei.local_provider_runtime import _capacity
