@@ -185,6 +185,8 @@ class ProviderTaskTests(unittest.TestCase):
             self.assertEqual(caught.exception.code, "provider_task_snapshot_limit")
 
     def test_explicit_source_limits_cover_every_selected_file_before_and_after_projection(self):
+        from code_sensei import workspace
+
         paths = [f"ref-{i}.txt" for i in range(33)]
         for i, path in enumerate(paths):
             (self.root / path).write_text("x" * (262145 if i < 2 else 1))
@@ -197,15 +199,39 @@ class ProviderTaskTests(unittest.TestCase):
         with self.assertRaises(CodeSenseiError) as caught:
             self.plan(**kwargs)
         self.assertEqual(caught.exception.code, "provider_task_scope_invalid")
-        for key in limits:
-            with self.subTest(key=key), self.assertRaises(CodeSenseiError) as caught:
-                self.plan(**kwargs, task_limits=limits | {key: limits[key] - 1})
-            self.assertIn(key, str(caught.exception))
-        plan = self.plan(**kwargs, task_limits=limits, sanitization_mode="sanitize-and-continue")
+        with patch.object(workspace, "_git", wraps=workspace._git) as refused:
+            for key in limits:
+                with self.subTest(key=key), self.assertRaises(CodeSenseiError) as caught:
+                    self.plan(**kwargs, task_limits=limits | {key: limits[key] - 1})
+                self.assertIn(key, str(caught.exception))
+            self.assertFalse(any(c.args[1] == "cat-file" for c in refused.call_args_list))
+        with patch.object(workspace, "_git", wraps=workspace._git) as run_git:
+            plan = self.plan(**kwargs, task_limits=limits, sanitization_mode="sanitize-and-continue")
+        commands = [c.args[1] for c in run_git.call_args_list]
+        self.assertEqual(commands.count("ls-tree"), 1)
+        self.assertEqual(commands.count("cat-file"), 1)
         self.assertEqual(set(plan["read_context"]), set(paths))
         self.assertEqual(sum(v["bytes"] for v in plan["read_context"].values()), total)
         verify_task(plan, repository=self.root, sanitization_mode="sanitize-and-continue")
         self.assertIn(b"ref-32.txt", render_prompt(plan))
+
+    def test_long_literal_path_batches_preserve_each_snapshot_and_role(self):
+        from code_sensei import workspace
+
+        contents = {f"ref-{i:03d}-" + "a" * 222: ("", "π\n", "last line")[i % 3] for i in range(140)}
+        for path, content in contents.items():
+            (self.root / path).write_text(content, encoding="utf-8")
+        self.git("add", ".")
+        self.git("commit", "-m", "Long reference list")
+        self.base = self.git("rev-parse", "HEAD")
+        with patch.object(workspace, "_git", wraps=workspace._git) as run_git:
+            plan = self.plan(read_paths=list(reversed(contents)), task_limits={"max_read_paths": len(contents)})
+        commands = [c.args[1] for c in run_git.call_args_list]
+        self.assertEqual(commands.count("ls-tree"), 2)
+        self.assertEqual(commands.count("cat-file"), 1)
+        self.assertEqual({p: s["content"] for p, s in plan["read_context"].items()}, contents)
+        self.assertIsNone(plan["writable_outputs"]["new.py"])
+        self.assertEqual(plan["writable_outputs"]["target.py"]["content"], "answer = 1\n")
 
     def test_rendered_provider_prompt_projects_private_text(self):
         plan = self.plan(task="Contact avery.person@example.invalid about this sample.")

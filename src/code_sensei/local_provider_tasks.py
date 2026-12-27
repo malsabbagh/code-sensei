@@ -7,6 +7,7 @@ rechecking a plan; no untrusted document chooses a filesystem root.
 from __future__ import annotations
 
 import hashlib
+from io import BytesIO
 import os
 from pathlib import Path
 import re
@@ -122,26 +123,80 @@ def _check_size(size, limit, field):
               "The complete plan and prompt must each fit one MiB.")
 
 
-def _snapshot(root, commit, relative, *, writable, limits, used):
+def _path_batches(paths):
+    """Bound each literal Git argument list without limiting the selected scope."""
+    batch, size = [], 0
+    for path in paths:
+        width = len(os.fsencode(":(literal)" + path)) + 1
+        if batch and size + width > 32 * 1024:
+            yield batch
+            batch, size = [], 0
+        batch.append(path)
+        size += width
+    if batch:
+        yield batch
+
+
+def _tree_entries(root, commit, paths):
     from .workspace import git
-    path = contained_path(root, relative)
-    raw = git(root, "ls-tree", "-z", commit, "--", ":(literal)" + relative, binary=True)
-    if not raw:
-        if not writable or path.exists() or path.is_symlink():
-            _fail("provider_task_snapshot_missing", "Read inputs must be tracked; new outputs must actually be absent.")
-        require_absent(root, relative)
-        return None
-    records = raw.split(b"\0")
-    if len(records) != 2 or records[-1]:
-        _fail("provider_task_snapshot_invalid", "A selected path must name one Git blob.")
-    header, name = records[0].split(b"\t", 1)
-    mode, kind, oid = header.decode("ascii").split(" ")
-    if name.decode("utf-8") != relative or kind != "blob" or mode not in {"100644", "100755"}:
-        _fail("provider_task_snapshot_invalid", "Only regular tracked text blobs are supported.")
-    size = int(git(root, "cat-file", "-s", oid))
-    _check_size(size, limits["max_file_bytes"], "max_file_bytes")
-    _check_size(used + size, limits["max_snapshot_bytes"], "max_snapshot_bytes")
-    data = git(root, "cat-file", "blob", oid, binary=True)
+
+    entries = {}
+    for batch in _path_batches(paths):
+        names = {os.fsencode(path): path for path in batch}
+        raw = git(root, "ls-tree", "-l", "-z", commit, "--",
+                  *(":(literal)" + path for path in batch), binary=True)
+        records = raw.split(b"\0")
+        if records.pop():
+            _fail("provider_task_snapshot_invalid", "Incomplete Git metadata for selected paths.")
+        for record in records:
+            header, _, name = record.partition(b"\t")
+            path = names.pop(name, None)
+            fields = header.split()
+            if path is None or len(fields) != 4:
+                _fail("provider_task_snapshot_invalid", "A selected path must name one Git blob.")
+            mode, kind, oid, size = fields
+            if (kind != b"blob" or mode not in {b"100644", b"100755"}
+                    or not re.fullmatch(rb"[a-f0-9]{40}", oid) or not size.isdigit()):
+                _fail("provider_task_snapshot_invalid", "Only regular tracked text blobs are supported.")
+            entries[path] = (mode.decode("ascii"), oid.decode("ascii"), int(size))
+    return entries
+
+
+def _snapshots(root, commit, reads, writes, limits):
+    """Size every selected file before fetching one bounded stream of blobs."""
+    from .workspace import _git
+
+    paths = {name: contained_path(root, name) for name in reads + writes}
+    entries = _tree_entries(root, commit, paths)
+    used = 0
+    for name, path in paths.items():
+        if name not in entries:
+            if name not in writes or path.exists() or path.is_symlink():
+                _fail("provider_task_snapshot_missing", "Read inputs must be tracked; new outputs must actually be absent.")
+            require_absent(root, name)
+            continue
+        size = entries[name][2]
+        _check_size(size, limits["max_file_bytes"], "max_file_bytes")
+        used += size
+        _check_size(used, limits["max_snapshot_bytes"], "max_snapshot_bytes")
+
+    snapshots = dict.fromkeys(paths)
+    if entries:
+        query = b"".join(oid.encode("ascii") + b"\n" for _, oid, _ in entries.values())
+        stream = BytesIO(_git(root, "cat-file", "--batch", data=query).stdout)
+        for name, (mode, oid, size) in entries.items():
+            if stream.readline() != f"{oid} blob {size}\n".encode("ascii"):
+                _fail("provider_task_snapshot_changed", "Git blob metadata changed during observation.")
+            data = stream.read(size)
+            if stream.read(1) != b"\n":
+                _fail("provider_task_snapshot_changed", "Incomplete Git blob during observation.")
+            snapshots[name] = _snapshot(root, name, mode, oid, size, data, limits)
+        if stream.read(1):
+            _fail("provider_task_snapshot_changed", "Unexpected data after the selected Git blobs.")
+    return {name: snapshots[name] for name in reads}, {name: snapshots[name] for name in writes}
+
+
+def _snapshot(root, relative, mode, oid, size, data, limits):
     if len(data) != size or hashlib.sha1(b"blob " + str(size).encode("ascii") + b"\0" + data).hexdigest() != oid:
         _fail("provider_task_snapshot_changed", "Git blob size changed during observation.")
     sha = hashlib.sha256(data).hexdigest()
@@ -182,18 +237,20 @@ def _observe_raw_plan(repository, *, base_commit, task, provider, model, reasoni
     options = {} if task_limits is None else {"task_limits": task_limits}
     limits = task_limits_for(options)
     reads, writes = _scope(read_paths, writable_paths, limits)
+    if provider == "codex":
+        from .local_provider_workspace import _MAX_ENTRIES
+
+        # Every read must exist and the workspace also needs its Git directory.
+        if len(reads) + 1 > _MAX_ENTRIES:
+            _fail("provider_capacity_insufficient",
+                  f"The references and Git directory need at least {len(reads) + 1} entries. "
+                  f"Codex workspace_entry_limit={_MAX_ENTRIES}. Select a smaller complete scope.")
     from .workspace import git
     observed = _repository(repository)
     if observed["head"] != base_commit:
         _fail("provider_task_base_changed", "The selected checkout differs from the intended base commit.")
     root = Path(observed["path"])
-    before, outputs, used = {}, {}, 0
-    for paths, group, writable in ((reads, before, False), (writes, outputs, True)):
-        for path in paths:
-            snapshot = _snapshot(root, base_commit, path, writable=writable, limits=limits, used=used)
-            group[path] = snapshot
-            if snapshot is not None:
-                used += snapshot["bytes"]
+    before, outputs = _snapshots(root, base_commit, reads, writes, limits)
     if _repository(root) != observed:
         _fail("provider_task_base_changed", "Repository identity changed during snapshot observation.")
     return {"format": FORMAT_V2 if options else FORMAT,

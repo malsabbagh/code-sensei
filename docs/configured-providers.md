@@ -313,7 +313,14 @@ each selected file that exists, each distinct parent directory and the
 preparation. Git also creates internal files, so this count is a lower
 bound. If the lower bound exceeds the inventory limit, `provider-budget`
 returns 3 and preparation stops before creating a workspace. Raising
-`max_read_paths` cannot change this limit.
+`max_read_paths` cannot change this limit. If the references alone
+leave no entry for Git, the CLI returns `provider_capacity_insufficient`
+before reading any blobs.
+
+Preparation looks up the selected literal paths in groups and checks
+each file size and their combined size before reading the blob contents.
+It counts identical files separately toward the snapshot limit. Long path
+lists use additional Git queries and retain every selected path.
 
 `min_proposal_bytes` asks for local capacity for the canonical response. It
 does not require the model to produce that much text or increase the configured

@@ -634,6 +634,22 @@ class ProviderOwnerTests(unittest.TestCase):
             native.assert_not_called()
         self.assertEqual(self.service._store.db.execute("SELECT count(*) FROM settings WHERE name LIKE 'configured-provider-claim:%'").fetchone()[0], 0)
 
+    def test_codex_rejects_an_impossible_reference_count_before_observation(self):
+        from code_sensei import workspace
+        from code_sensei.local_provider_workspace import _MAX_ENTRIES
+
+        self.configure()
+        request = self.request(read_paths=[f"ref-{i}" for i in range(_MAX_ENTRIES)],
+                               task_limits={"max_read_paths": _MAX_ENTRIES})
+        with (patch.object(workspace, "_git", wraps=workspace._git) as run_git,
+              patch.object(owner, "_process") as native, self.assertRaises(CodeSenseiError) as caught):
+            self.service.provider_budget("codex", request=request)
+        self.assertEqual(caught.exception.code, "provider_capacity_insufficient")
+        self.assertIn(f"workspace_entry_limit={_MAX_ENTRIES}", str(caught.exception))
+        self.assertFalse(any(c.args[1] in ("ls-tree", "cat-file") for c in run_git.call_args_list))
+        native.assert_not_called()
+        self.assertEqual(self.claims(), 0)
+
     def test_codex_budget_counts_distinct_snapshot_entries_before_workspace_setup(self):
         from contextlib import redirect_stdout
         from io import StringIO
