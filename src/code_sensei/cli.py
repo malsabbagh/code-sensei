@@ -1098,6 +1098,8 @@ def main(argv=None):
             for provider in result["providers"]:
                 print(f"{provider['provider']}  {provider['model']}")
         elif cmd == "provider-budget" and "capacity" in result:
+            from .local_provider_runtime import capacity_shortfalls
+
             cap, source = result["capacity"], result["source"]
             print(f"{result['provider']}  {result['profile']}  {result['effective_timeout_ceiling_seconds']}s maximum")
             print(f"{source['read_paths']} references, {source['writable_paths']} writable paths, "
@@ -1108,8 +1110,8 @@ def main(argv=None):
                       f"{sizes['largest_snapshot_bytes']} bytes in the largest {phase} file")
             print(f"Canonical proposal requires at least {cap['required_proposal_bytes']} bytes. "
                   f"The local ceiling is {cap['proposal_ceiling_bytes']} bytes.")
-            for key in cap["blocking_limits"]:
-                print(f"Blocked by {key}={result['limits'][key]}. Requires at least {cap['required_minimum'][key]}.")
+            for key, actual, required in capacity_shortfalls(result["limits"], cap):
+                print(f"Blocked by {key}={actual}. Requires at least {required}.")
             print("No submission made. Actual response size and provider context fit remain unknown.")
         elif cmd == "doctor":
             print("doctor: production dispatch blocked")

@@ -265,6 +265,15 @@ def _capacity(store, config, plan, *, output=None):
             "blocking_limits": blocked}
 
 
+def capacity_shortfalls(limits, capacity):
+    """Yield the name, effective limit and requirement for each local blocker."""
+    for name in capacity["blocking_limits"]:
+        if name == "patch_limit_bytes":
+            yield name, capacity["patch_limit_bytes"], capacity["required_patch_bytes"]
+        else:
+            yield name, limits[name], capacity["required_minimum"][name]
+
+
 def _record_capacity(selected, costs, required, separate):
     capture_overhead = sum(fixed + 1 for fixed, _ in costs)
     copies = sum(count for _, count in costs) + int(separate)
@@ -302,10 +311,8 @@ def prepare(store, provider, *, request, _sanitization_session=None, _sanitizati
     plan = _observe_request(config, request, session=_sanitization_session, mode=_sanitization_mode)
     capacity = _capacity(store, config, plan, output=_output)
     if capacity["blocking_limits"]:
-        actual = config["limits"] | {"patch_limit_bytes": capacity["patch_limit_bytes"]}
-        minimum = capacity["required_minimum"] | {"patch_limit_bytes": capacity["required_patch_bytes"]}
-        reasons = ", ".join(f"{k}={actual[k]} requires at least {minimum[k]}"
-                            for k in capacity["blocking_limits"])
+        reasons = ", ".join(f"{key}={actual} requires at least {required}"
+                            for key, actual, required in capacity_shortfalls(config["limits"], capacity))
         _fail("provider_capacity_insufficient",
               f"{config['format']} cannot represent this task. {reasons}. "
               "Review provider-budget and explicitly select sufficient local capacity before submission.")

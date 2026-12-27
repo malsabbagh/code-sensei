@@ -646,6 +646,9 @@ class ProviderOwnerTests(unittest.TestCase):
         self.assertEqual(self.claims(), 0)
 
     def test_replacement_reservation_includes_the_generated_patch_before_submission(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+        from code_sensei.cli import main
         from code_sensei.local_provider_artifacts import validate_response
 
         raw = "x " * 519999 + "x\n"
@@ -683,6 +686,18 @@ class ProviderOwnerTests(unittest.TestCase):
                         continue
                     self.assertEqual(cap["blocking_limits"], ["patch_limit_bytes"])
                     self.assertEqual(cap["required_patch_bytes"], minimum_patch + spare + (reserve - reachable + 1) // 2)
+                    if reserve == 65536:
+                        task = self.root / "task.json"
+                        task.write_text(json.dumps(request), encoding="utf-8")
+                        args = ["--state-dir", str(self.root / "state"), "provider-budget", "codex",
+                                "--request", str(task)]
+                        with redirect_stdout(StringIO()) as text:
+                            self.assertEqual(main(args), 3)
+                        self.assertIn(f"Blocked by patch_limit_bytes=1048576. Requires at least {cap['required_patch_bytes']}.",
+                                      text.getvalue())
+                        with redirect_stdout(StringIO()) as wire:
+                            self.assertEqual(main(["--json", *args]), 3)
+                        self.assertEqual(json.loads(wire.getvalue())["data"]["capacity"], cap)
                     for submit in (self.service.prepare_provider_task, self.service.run_provider):
                         with self.assertRaises(CodeSenseiError) as caught:
                             submit("codex", request=request)
