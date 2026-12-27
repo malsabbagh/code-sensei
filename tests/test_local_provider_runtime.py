@@ -644,6 +644,70 @@ class ProviderOwnerTests(unittest.TestCase):
             native.assert_not_called()
         self.assertEqual(self.claims(), 0)
 
+    def test_preparation_budget_and_run_all_require_the_complete_rendered_prompt(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+        from code_sensei.cli import main
+        from code_sensei.validation import MAX_DOCUMENT_BYTES
+
+        self.configure()
+
+        def source(unescaped):
+            # Keep raw lengths constant. Each quote adds one byte of JSON escaping.
+            (self.repo / "reference.txt").write_text('"' * (524288 - unescaped) + "x" * unescaped)
+            self.git("add", ".")
+            self.git("commit", "-m", "Measure escaped prompt")
+            self.base = self.git("rev-parse", "HEAD")
+            return self.request(task_limits={"max_file_bytes": 524288})
+
+        with patch.object(owner, "_process") as native:
+            probe = self.service.prepare_provider_task("codex", request=source(4096))
+            request = source(4096 - (MAX_DOCUMENT_BYTES - len(canonical_bytes(probe))))
+            local = owner.prepare_task(self.repo, base_commit=self.base, task=request["task"],
+                provider="codex", model="synthetic-model", reasoning_effort="high",
+                read_paths=request["read_paths"], writable_paths=request["writable_paths"],
+                task_limits=request["task_limits"])
+            self.assertEqual(len(canonical_bytes(local)), MAX_DOCUMENT_BYTES)
+            for method in (self.service.prepare_provider_task, self.service.provider_budget, self.service.run_provider):
+                with self.subTest(method=method.__name__):
+                    with self.assertRaises(CodeSenseiError) as caught:
+                        method("codex", request=request)
+                    self.assertEqual(caught.exception.code, "provider_prompt_too_large")
+                    self.assertEqual(caught.exception.effect_outcome, "not_sent")
+            path = self.root / "oversize.json"
+            path.write_text(json.dumps(request))
+            with redirect_stdout(StringIO()) as output:
+                rc = main(["--state-dir", str(self.root / "state"), "--json",
+                           "prepare-provider-task", "codex", "--request", str(path)])
+            self.assertEqual(rc, 3)
+            self.assertEqual(json.loads(output.getvalue())["errors"][0]["code"], "provider_prompt_too_large")
+            native.assert_not_called()
+            self.assertEqual(self.claims(), 0)
+
+    def test_budget_distinguishes_original_and_projected_snapshot_sizes(self):
+        self.configure()
+        raw = b"synthetic-contact-atlas-long-sample@example.invalid\n" * 4
+        (self.repo / "reference.txt").write_bytes(raw)
+        (self.repo / "existing.py").write_bytes(b"line\n")
+        self.git("add", ".")
+        self.git("commit", "-m", "Compare aggregate and largest input sizes")
+        self.base = self.git("rev-parse", "HEAD")
+        request = self.request(sanitization_mode="sanitize-and-continue", writable_paths=["existing.py", "new.py"])
+        with patch.object(owner, "_process") as native:
+            plan = self.service.prepare_provider_task("codex", request=request)
+            report = self.service.provider_budget("codex", request=request)
+            projected = plan["read_context"]["reference.txt"]["bytes"]
+            self.assertLess(projected, len(raw))
+            self.assertEqual(report["source"]["original"],
+                             {"snapshot_bytes": len(raw) + 5, "largest_snapshot_bytes": len(raw)})
+            self.assertEqual(report["source"]["projected"],
+                             {"snapshot_bytes": projected + 5, "largest_snapshot_bytes": projected})
+            self.assertNotIn("example.invalid", json.dumps(report))
+            self.assertNotIn("reference.txt", json.dumps(report["source"]))
+            self.assertEqual(report["plan_digest"], plan["digest"])
+            native.assert_not_called()
+            self.assertEqual(self.claims(), 0)
+
     def test_explicit_capacity_reaches_the_workspace_and_original_profile_limit_is_preserved(self):
         raw = "public example\n" * 18000
         (self.repo / "reference.txt").write_text(raw)
@@ -657,15 +721,18 @@ class ProviderOwnerTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, "provider_task_snapshot_limit")
         request = self.request(task_limits={"max_file_bytes": len(raw), "min_proposal_bytes": 65537})
         budget = self.service.provider_budget("codex", request=request)
-        self.assertEqual(budget["source"]["snapshot_bytes"], len(raw))
+        self.assertEqual(budget["source"]["original"]["snapshot_bytes"], len(raw))
+        self.assertEqual(budget["source"]["original"], budget["source"]["projected"])
         self.assertEqual(budget["source"]["read_paths"], 1)
         self.assertEqual(budget["source"]["writable_paths"], 1)
         self.assertEqual(budget["capacity"]["proposal_ceiling_bytes"], 1048576)
         self.assertEqual(budget["capacity"]["patch_limit_bytes"], 4194304)
         self.assertEqual(budget["capacity"]["blocking_limits"], [])
         self.assertEqual(budget["limits"]["attempt_seconds"], 720)
-        with patch.object(owner, "_process", side_effect=self.process):
+        with (patch.object(owner, "_process", side_effect=self.process),
+              patch.object(owner, "render_prompt", wraps=owner.render_prompt) as render):
             result = self.service.run_provider("codex", request=request)
+        render.assert_called_once()
         self.assertEqual(result["state"], "proposal_ready")
         self.assertEqual(result["request_digest"], budget["plan_digest"])
         self.assertEqual(self.calls[0]["remaining_budget"], budget["limits"])
@@ -714,6 +781,8 @@ class ProviderOwnerTests(unittest.TestCase):
                 self.assertEqual(main(args), 3)
             self.assertIn("Blocked by max_proposal_bytes=65536", blocked.getvalue())
             self.assertIn("23s maximum", blocked.getvalue())
+            self.assertIn("original source bytes", blocked.getvalue())
+            self.assertIn("projected source bytes", blocked.getvalue())
             task.write_text(json.dumps(self.request()))
             with redirect_stdout(StringIO()) as ok:
                 self.assertEqual(main(["--json", *args]), 0)

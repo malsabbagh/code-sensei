@@ -181,7 +181,7 @@ def _resolve_sanitization_mode(request, override=None):
     return mode
 
 
-def _observe_request(config, request, *, session, mode):
+def _observe_request(config, request, *, session, mode, measurements=None):
     if type(request) is not dict:
         _fail("provider_task_invalid", "Supply a scoped repository task request.")
     required = {"repository", "base_commit", "task", "writable_paths"}
@@ -197,7 +197,8 @@ def _observe_request(config, request, *, session, mode):
         reasoning_effort=inner.get("effort"), context_policy=inner["context"],
         writable_paths=request["writable_paths"], read_paths=request.get("read_paths", []),
         artifact_format=request.get("artifact_format", "file-replacements/1"),
-        sanitization_mode=sanitization_mode, sanitization_session=session, task_limits=request.get("task_limits"))
+        sanitization_mode=sanitization_mode, sanitization_session=session, task_limits=request.get("task_limits"),
+        _measurements=measurements)
 
 
 def _capacity(config, plan):
@@ -228,8 +229,14 @@ def _capacity(config, plan):
             "blocking_limits": [key for key, minimum_value in needed.items() if selected[key] < minimum_value]}
 
 
+def _outbound_prompt(plan):
+    # One projection of the prepared plan, including instructions, framing and final LF.
+    with privacy_task():
+        return render_prompt(plan)
+
+
 def prepare(store, provider, *, request, _sanitization_session=None, _sanitization_mode=None,
-            _route_configuration_digest=None):
+            _route_configuration_digest=None, _prompt_out=None):
     """Observe explicit source roles. No output, claim or provider subprocess."""
     config = _configuration(store, provider)
     if _route_configuration_digest is not None and config["digest"] != _route_configuration_digest:
@@ -242,6 +249,9 @@ def prepare(store, provider, *, request, _sanitization_session=None, _sanitizati
         _fail("provider_capacity_insufficient",
               f"{config['format']} cannot represent this task. {reasons}. "
               "Review provider-budget and explicitly select sufficient local capacity before submission.")
+    prompt = _outbound_prompt(plan)
+    if _prompt_out is not None:
+        _prompt_out.append(prompt)
     return plan
 
 
@@ -250,14 +260,12 @@ def budget(store, provider, *, request):
     _check_native_roots(store, config)
     sanitization_mode = _resolve_sanitization_mode(request)
     session = SanitizationSession(task_scope=f"budget:{provider}")
-    plan = _observe_request(config, request, mode=sanitization_mode,
+    sizes = {}
+    plan = _observe_request(config, request, mode=sanitization_mode, measurements=sizes,
                             session=session if sanitization_mode == "sanitize-and-continue" else None)
-    with privacy_task():
-        prompt = render_prompt(plan)
+    prompt = _outbound_prompt(plan)
     limits = ProviderLimits.from_dict(config["limits"])
     chosen = plan.get("task_limits", {})
-    snapshots = [s["bytes"] for role in ("read_context", "writable_outputs")
-                 for s in plan[role].values() if s is not None]
     native_timeout = config["adapter_configuration"].get("print_timeout_seconds")
     capacity = _capacity(config, plan)
     return {"provider": provider, "model_free": True, "controller_submissions": 0,
@@ -269,8 +277,7 @@ def budget(store, provider, *, request):
                                    "default": TASK_DEFAULTS[key],
                                    "source": "request.task_limits" if key in chosen else "default"}
                             for key, value in task_limits_for(plan).items()},
-            "source": {"snapshot_bytes": sum(snapshots), "largest_snapshot_bytes": max(snapshots, default=0),
-                       "read_paths": len(plan["read_context"]), "writable_paths": len(plan["writable_outputs"]),
+            "source": {**sizes, "read_paths": len(plan["read_context"]), "writable_paths": len(plan["writable_outputs"]),
                        "plan_bytes": len(canonical_bytes(plan))},
             "capacity": capacity,
             "native_print_timeout_seconds": native_timeout,
@@ -412,19 +419,20 @@ def run(store, provider, *, request, output=None, _run_id=None, _admit=None, _de
     else:
         # In reject mode do not invoke any caller-supplied sanitizer backend.
         sanitization_session = SanitizationSession(task_scope=f"provider-run:{provider}:{run_id}")
+    rendered = []
     plan = prepare(
         store,
         provider,
         request=request,
+        _prompt_out=rendered,
         _sanitization_session=sanitization_session if sanitization_mode == "sanitize-and-continue" else None,
         _sanitization_mode=sanitization_mode,
         _route_configuration_digest=_route_configuration_digest,
     )
     if _admit is not None:
         _admit(config, plan)
-    # In sanitize-and-continue mode, plan is already sanitized once by prepare().
-    with privacy_task():
-        prompt = render_prompt(plan)
+    # Dispatch the exact bytes measured during this fresh preparation.
+    prompt, = rendered
     limits = ProviderLimits.from_dict(config["limits"])
     _check_executables(config)
     # Budget or artifact-format changes do not create fresh dispatch authority.

@@ -1101,7 +1101,11 @@ def main(argv=None):
             cap, source = result["capacity"], result["source"]
             print(f"{result['provider']}  {result['profile']}  {result['effective_timeout_ceiling_seconds']}s maximum")
             print(f"{source['read_paths']} references, {source['writable_paths']} writable paths, "
-                  f"{source['snapshot_bytes']} source bytes, {result['prompt_bytes']} prompt bytes")
+                  f"{result['prompt_bytes']} prompt bytes")
+            for phase in ("original", "projected"):
+                sizes = source[phase]
+                print(f"{sizes['snapshot_bytes']} {phase} source bytes, "
+                      f"{sizes['largest_snapshot_bytes']} bytes in the largest {phase} file")
             print(f"Canonical proposal requires at least {cap['required_proposal_bytes']} bytes. "
                   f"The local ceiling is {cap['proposal_ceiling_bytes']} bytes.")
             for key in cap["blocking_limits"]:

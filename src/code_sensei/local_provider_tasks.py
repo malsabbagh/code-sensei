@@ -228,10 +228,16 @@ def _provenance(plan):
     }
 
 
+def _snapshot_sizes(plan):
+    sizes = [s["bytes"] for role in ("read_context", "writable_outputs")
+             for s in plan[role].values() if s is not None]
+    return {"snapshot_bytes": sum(sizes), "largest_snapshot_bytes": max(sizes, default=0)}
+
+
 def prepare_task(repository, *, base_commit, task, provider, model, reasoning_effort,
                  writable_paths, read_paths=(), backend=None, context_policy="include",
                  artifact_format="file-replacements/1", sanitization_mode="reject",
-                 sanitization_session=None, task_limits=None):
+                 sanitization_session=None, task_limits=None, _measurements=None):
     """Observe clean selected Git text and explicit outputs; perform no writes."""
     if type(sanitization_mode) is not str or sanitization_mode not in SANITIZATION_MODES:
         _fail("provider_task_invalid", "Select a supported sanitization mode.")
@@ -249,6 +255,9 @@ def prepare_task(repository, *, base_commit, task, provider, model, reasoning_ef
         artifact_format=artifact_format,
         task_limits=task_limits,
     )
+    # Keep pre-projection counts out of the sealed plan and the model packet.
+    if _measurements is not None:
+        _measurements["original"] = _snapshot_sizes(plan)
     if sanitization_mode == "sanitize-and-continue":
         limits = task_limits_for(plan)
         session = sanitization_session or SanitizationSession(
@@ -273,11 +282,12 @@ def prepare_task(repository, *, base_commit, task, provider, model, reasoning_ef
                         "sha256": hashlib.sha256(raw).hexdigest(),
                         "bytes": len(raw),
                     }
-        total = sum(x["bytes"] for role in ("read_context", "writable_outputs")
-                    for x in plan[role].values() if x is not None)
+        total = _snapshot_sizes(plan)["snapshot_bytes"]
         _check_size(total, limits["max_snapshot_bytes"], "max_snapshot_bytes")
     else:
         screen_sensitive({k: v for k, v in plan.items() if k != "repository_identity"})
+    if _measurements is not None:
+        _measurements["projected"] = _snapshot_sizes(plan)
     try:
         plan["intent_digest"] = _intent(plan)
         plan["digest"] = digest(plan)

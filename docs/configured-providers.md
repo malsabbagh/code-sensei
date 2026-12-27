@@ -334,6 +334,13 @@ Run `code-sensei --json provider-budget PROVIDER --request task.json` before
 dispatch. The report shows the requested task options, effective values and
 sources, source sizes, configured limits, profile ceilings, local deadline,
 record and aggregate capture costs, and the independent patch limit.
+`source.original` and `source.projected` each report `snapshot_bytes` and
+`largest_snapshot_bytes` for the same selected files before and after task
+sanitization. Both measurements must fit the source limits. The size report
+does not include file contents. Preparation also measures the rendered
+prompt, including the instructions, JSON wrapper and final newline. A plan
+that fits on its own can still exceed the input packet limit. The runner
+sends the exact prompt bytes measured during its fresh preparation.
 `capacity.blocking_limits` names the settings that cannot fit even the
 required minimum. The CLI returns 3 for this hold. Preparation and submission
 also refuse the task before a claim. A successful measurement gives a lower
