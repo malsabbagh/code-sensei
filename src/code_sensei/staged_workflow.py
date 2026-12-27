@@ -30,13 +30,13 @@ from typing import Any, Callable
 from jsonschema import Draft202012Validator
 
 from .errors import CodeSenseiError
-from .staged_evidence import project_source_batches, stage_budget, wire_digest
+from .staged_evidence import StageInputBudget, project_source_batches, stage_budget, wire_digest
 from .llm_routing import (
     OPERATION_FIELDS, STAGED_ROLE_IDS, CodeRouteOverrides, SelectedRoute, require_staged_adapter, route_fields, staged_native_effort,
 )
 from .sanitization import SanitizationSession
 from .validation import (
-    canonical_bytes, digest, loads, screen_sensitive, stage_projection_digest, stage_wire_bytes, validate_stage_shape,
+    canonical_bytes, digest, loads, screen_sensitive, stage_projection_digest, validate_stage_shape,
 )
 
 STAGE_CONFIG_SCHEMA = "sensei.code.staged-workflow-config/1"
@@ -954,6 +954,7 @@ def _build_envelope(
     sanitizer: Callable[[dict[str, Any]], dict[str, Any]] | None,
     schema_override: str | None = None,
     is_advisory: bool = False,
+    _packet_budget: StageInputBudget = StageInputBudget(),
 ) -> dict[str, Any]:
     sanitized_payload, _ = _apply_sanitizer(stage, payload, sanitizer, is_advisory=is_advisory)
     # Partition only after the existing whole-field sanitization and screening.
@@ -974,10 +975,31 @@ def _build_envelope(
         "payload": sanitized_payload,
     }
     envelope = {**body, "request_digest": stage_projection_digest(body)}
-    stage_wire_bytes(envelope)
+    _packet_budget.require(stage, envelope)
     if set(envelope) != _ENVELOPE_REQUIRED_KEYS:
         _refuse("stage_projection_invalid", "Outbound envelope keys do not match the closed contract.", exit_code=2)
     return envelope
+
+
+def preflight_source_input(
+    stage: str, snippets: list[dict[str, str]], *, is_advisory: bool,
+    sanitizer: SanitizationSession, budget: StageInputBudget,
+) -> None:
+    """Measure only mandatory projected source and fixed envelope fields.
+
+    No upstream output is known yet. The real projection checks the full
+    subject, upstream identities, task fields and generated evidence again.
+    """
+    payload: dict[str, Any] = {"chat_history_included": False}
+    if is_advisory:
+        payload["projected_reads"] = {"source.snippets": snippets}
+    else:
+        payload["source_snippets" if stage == "ImplementationPlanner" else "read_context"] = snippets
+    _build_envelope(
+        stage=stage, subject={}, upstream=[], payload=payload, sanitizer=sanitizer,
+        is_advisory=is_advisory, schema_override=ADVISORY_INPUT_SCHEMA if is_advisory else None,
+        _packet_budget=budget,
+    )
 
 
 def _reject_extra_kwargs(stage: str, unexpected: dict[str, Any]) -> None:
@@ -1018,6 +1040,7 @@ def build_planner_input(
     prompt_version: str = "1.0",
     advice: list[dict[str, Any]] | None = None,
     sanitizer: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+    _packet_budget: StageInputBudget = StageInputBudget(),
     **unexpected: Any,
 ) -> dict[str, Any]:
     """Build a closed, sentinel-isolated outbound envelope for ImplementationPlanner."""
@@ -1050,6 +1073,7 @@ def build_planner_input(
         upstream=upstream,
         payload=payload,
         sanitizer=sanitizer,
+        _packet_budget=_packet_budget,
     )
 
 
@@ -1132,6 +1156,7 @@ def build_coder_input(
     prompt_version: str = "1.0",
     advice: list[dict[str, Any]] | None = None,
     sanitizer: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+    _packet_budget: StageInputBudget = StageInputBudget(),
     **unexpected: Any,
 ) -> dict[str, Any]:
     """Build a closed, sentinel-isolated outbound envelope for Coder (initial or repair pass)."""
@@ -1214,6 +1239,7 @@ def build_coder_input(
         upstream=upstream,
         payload=payload,
         sanitizer=sanitizer,
+        _packet_budget=_packet_budget,
     )
 
 
@@ -1228,6 +1254,7 @@ def build_self_reviewer_input(
     prompt_version: str = "1.0",
     advice: list[dict[str, Any]] | None = None,
     sanitizer: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+    _packet_budget: StageInputBudget = StageInputBudget(),
     **unexpected: Any,
 ) -> dict[str, Any]:
     """Build a closed, sentinel-isolated outbound envelope for SelfReviewer."""
@@ -1268,6 +1295,7 @@ def build_self_reviewer_input(
         upstream=upstream,
         payload=payload,
         sanitizer=sanitizer,
+        _packet_budget=_packet_budget,
     )
 
 
@@ -1285,6 +1313,7 @@ def build_advisory_input(
     candidate_commit: str | None = None,
     prompt_version: str = "1.0",
     sanitizer: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+    _packet_budget: StageInputBudget = StageInputBudget(),
     **unexpected: Any,
 ) -> dict[str, Any]:
     """Build a closed 6-key ``sensei.code.advisory-input/1.0`` outbound envelope.
@@ -1347,6 +1376,7 @@ def build_advisory_input(
         upstream=upstream,
         payload=payload,
         sanitizer=sanitizer,
+        _packet_budget=_packet_budget,
         schema_override=ADVISORY_INPUT_SCHEMA,
         is_advisory=True,
     )

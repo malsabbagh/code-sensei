@@ -111,13 +111,23 @@ def validate_stage_shape(value: Any) -> None:
     _bounded(value)
 
 
-def stage_projection_digest(value: Any) -> str:
-    """Bind the canonical pre-projection input without materializing a wire packet."""
+def _stage_fragments(value: Any) -> Iterator[bytes]:
     validate_stage_shape(value)
     encoder = json.JSONEncoder(ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
-    result = hashlib.sha256()
     for fragment in encoder.iterencode(value):
-        result.update(fragment.encode("utf-8"))
+        yield fragment.encode("utf-8")
+
+
+def stage_wire_size(value: Any) -> int:
+    """Measure complete canonical bytes even if the packet cannot be sent."""
+    return sum(len(fragment) for fragment in _stage_fragments(value))
+
+
+def stage_projection_digest(value: Any) -> str:
+    """Bind the canonical pre-projection input without materializing a wire packet."""
+    result = hashlib.sha256()
+    for fragment in _stage_fragments(value):
+        result.update(fragment)
     return result.hexdigest()
 
 

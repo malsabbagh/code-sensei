@@ -187,6 +187,11 @@ separately configured live stages inside isolated detached Git worktrees:
   The `max_source_bytes` budget applies to the original file bytes. The
   `max_input_bytes` budget applies to the complete prompt after sanitization,
   paging, JSON encoding and framing, including the stage instruction.
+  Before the first launch the runner checks that each source-reading stage
+  can fit its projected source and fixed framing. A refusal identifies the
+  stage and reports `lower_bound: true` while upstream results are unknown.
+  Each stage checks the complete packet again before dispatch. The standalone
+  projection reports the required wire bytes and the 8 MiB wire ceiling.
 - **Independent check deadlines.** Each base or candidate check has a
   300-second default. Set `task.check_timeout_seconds` to a positive integer
   to choose a different deadline for both phases. The task digest binds this
@@ -203,10 +208,12 @@ separately configured live stages inside isolated detached Git worktrees:
   Preserve the journal and its blobs. Use the original CodeSensei version
   to inspect the run. The new reader cannot supply a missing terminal or
   start a replacement stage for that receipt.
-- **Single task-scoped sanitizer:** Creates one
+- **Task-scoped sanitization.** The runner uses one
   `SanitizationSession(task_scope=f"staged-run:{run_id}")` applied across every
   outbound call (Planner, Coder, SelfReviewer, and repair passes) with
-  `chat_history_included: false`.
+  `chat_history_included: false`. Local size previews and retained assertion
+  diagnostics use separate sessions. Restoring an already sanitized check
+  leaves the outbound placeholder sequence identical to fresh execution.
 - **Built-in live dispatchers:**
   - `claude-code`: invokes `claude --print --input-format text --output-format stream-json --verbose --json-schema <strict-schema> --model <model> --permission-mode dontAsk --tools "" --max-turns 3 --no-session-persistence --no-chrome --strict-mcp-config --mcp-config '{"mcpServers":{}}'` via bounded `code_sensei.process.run_bounded` (`minimal_environment(runtime_parent=True)`). Accepts `tools: ["StructuredOutput"]` in `system/init` (rejects any other tool), parses exact decimal cost strings without Python floats, and fails closed on non-zero exit, timeout, error result, missing `structured_output`, or schema violation.
   - `codex`: invokes `codex exec --json --sandbox read-only --skip-git-repo-check --model <model> --output-schema <schema_file> --output-last-message <out_file> -` via bounded `code_sensei.process.run_bounded` (`minimal_environment(runtime_parent=True)`). Parses `thread.started` and `turn.completed`, keeps `observed_route: "unknown"` (Codex JSONL does not report model name), and validates strict JSON from `<out_file>`.

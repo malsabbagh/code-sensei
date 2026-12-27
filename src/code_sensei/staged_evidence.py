@@ -4,12 +4,13 @@ from __future__ import annotations
 import hashlib
 import threading
 from collections.abc import Iterator
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from .errors import CodeSenseiError
 from .llm_routing import SelectedRoute
-from .validation import MAX_DOCUMENT_BYTES, MAX_STAGE_WIRE_BYTES, canonical_bytes, digest, stage_wire_bytes
+from .validation import MAX_DOCUMENT_BYTES, MAX_STAGE_WIRE_BYTES, canonical_bytes, digest, stage_wire_bytes, stage_wire_size
 from .workspace import git
 
 # A page is a local presentation unit. It is neither a model context window
@@ -59,15 +60,39 @@ def _sha(raw: bytes) -> str:
     return hashlib.sha256(raw).hexdigest()
 
 
-def capacity_error(field: str, needed: int, allowed: int, *, files: int | None = None) -> CodeSenseiError:
+def capacity_error(field: str, needed: int, allowed: int, *, files: int | None = None,
+                   stage: str | None = None, lower_bound: bool = False) -> CodeSenseiError:
     count = f" across {files} selected files" if files is not None else ""
+    subject = f"Stage {stage}" if stage else "Complete staged evidence"
+    qualifier = "at least " if lower_bound else ""
     return CodeSenseiError(
         "stage_input_capacity",
-        f"Complete staged evidence requires {needed} bytes{count}. "
+        f"{subject} requires {qualifier}{needed} bytes{count}. "
         f"{field} allows {allowed} bytes. No partial request was sent.",
         recovery=[{"action": "review_input_capacity", "field": field, "required_bytes": needed,
-                   "allowed_bytes": allowed, "complete": False}],
+                   "allowed_bytes": allowed, "complete": False,
+                   **({"stage": stage, "lower_bound": lower_bound} if stage else {})}],
     )
+
+
+@dataclass(frozen=True)
+class StageInputBudget:
+    """Standalone projections use the wire limit. Launches include the native framing."""
+
+    max_input_bytes: int | None = None
+    framing_bytes: int = 0
+    lower_bound: bool = False
+
+    def require(self, stage: str, envelope: dict[str, Any]) -> None:
+        wire_size = stage_wire_size(envelope)
+        if self.max_input_bytes is not None:
+            size = wire_size + self.framing_bytes
+            if size > self.max_input_bytes:
+                raise capacity_error("max_input_bytes", size, self.max_input_bytes,
+                                     stage=stage, lower_bound=self.lower_bound)
+        if wire_size > MAX_STAGE_WIRE_BYTES:
+            raise capacity_error("stage_wire_bytes", wire_size, MAX_STAGE_WIRE_BYTES,
+                                 stage=stage, lower_bound=self.lower_bound)
 
 
 def read_pinned_sources(

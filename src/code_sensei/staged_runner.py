@@ -62,7 +62,7 @@ from .persona_workflow import (
 from .process import ProcessBoundaryError, minimal_environment, run_bounded
 from .sanitization import SANITIZATION_MODES, SanitizationSession
 from .staged_evidence import (
-    DEFAULT_CLAUDE_TURNS, DEFAULT_STAGE_TIMEOUT, capacity_error, projected_utf8_pages,
+    DEFAULT_CLAUDE_TURNS, DEFAULT_STAGE_TIMEOUT, StageInputBudget, projected_utf8_pages,
     read_pinned_sources as _read_pinned_source_snippets, source_inventory, wire_digest,
 )
 from .staged_workflow import (
@@ -72,6 +72,7 @@ from .staged_workflow import (
     build_planner_input,
     build_self_reviewer_input,
     inspect_staged_workflow,
+    preflight_source_input,
     prepare_code_task,
     record_advisory_output,
     record_coder_proposal,
@@ -1116,14 +1117,13 @@ def _format_stage_prompt(stage: str, envelope: dict[str, Any], *, system_instruc
     )
 
 
-def _require_packet_capacity(
-    stage: str, route: dict[str, Any], envelope: dict[str, Any], runtime: dict[str, Any],
-) -> None:
-    """Measure the fully escaped, sanitized packet before recording a launch."""
-    allowed = route["budget"]["max_input_bytes"]["effective"]
-    size = len(_format_stage_prompt(stage, envelope, system_instruction=runtime["prompt_text"]).encode())
-    if size > allowed:
-        raise capacity_error("max_input_bytes", size, allowed)
+def _packet_budget(
+    stage: str, route: dict[str, Any], runtime: dict[str, Any], *, lower_bound: bool = False,
+) -> StageInputBudget:
+    """Count native instructions and separators using the actual launch renderer."""
+    empty = _format_stage_prompt(stage, {}, system_instruction=runtime["prompt_text"])
+    return StageInputBudget(route["budget"]["max_input_bytes"]["effective"],
+                            len(empty.encode("utf-8")) - len(b"{}"), lower_bound)
 
 
 def _provider_environment() -> dict[str, str]:
@@ -1235,6 +1235,9 @@ def _dispatch_claude_code(
         text = line.strip()
         if not text:
             continue
+        if result_event is not None:
+            _refuse("stage_output_incomplete", "Claude emitted a record after its terminal result.",
+                    effect_outcome="unknown")
         try:
             event = _parse_json_no_floats_to_str(text)
         except ValueError:
@@ -1257,8 +1260,6 @@ def _dispatch_claude_code(
                 if unexpected:
                     _refuse("stage_provider_failed", f"claude-code exposed unexpected tools {unexpected} for stage {stage!r}.", effect_outcome="unknown")
         elif etype == "result":
-            if result_event is not None:
-                _refuse("stage_output_incomplete", "Multiple Claude terminal events.", effect_outcome="unknown")
             result_event = event
 
     if result_event is None:
@@ -2569,6 +2570,7 @@ def _execute_advisory_stage(
         pred_digests.append(worker_proposal["digest"])
 
     adv_envelope = build_advisory_input(
+        _packet_budget=_packet_budget(sid, adv_route, runtime_info),
         specialist_id=sid,
         role=stage_spec["role"],
         before=stage_spec["before"],
@@ -2582,7 +2584,6 @@ def _execute_advisory_stage(
         prompt_version=runtime_info["prompt_version"],
         sanitizer=sanitizer,
     )
-    _require_packet_capacity(sid, adv_route, adv_envelope, runtime_info)
     fp = _stage_input_fingerprint(
         stage_id=sid,
         prompt_sha256=runtime_info["prompt_sha256"],
@@ -3058,15 +3059,10 @@ def _run_staged_workflow(
         _refuse("stage_projection_invalid", "read_scope must be a list.", exit_code=2)
     reads = tuple(_validate_rel_path(p, "task.read_scope") for p in task_input.get("read_scope", []))
     specs = effective_wf["stages"]
-    source_budgets = [s["route"]["budget"] for s in specs
-                      if s["id"] in ("ImplementationPlanner", "Coder") or "source.snippets" in s.get("reads", ())]
+    source_stages = {s["id"] for s in specs
+                     if s["id"] in ("ImplementationPlanner", "Coder") or "source.snippets" in s.get("reads", ())}
     if any(s["route"]["budget"]["max_calls"]["effective"] == 0 for s in specs):
         _refuse("stage_call_capacity", "A selected stage has no permitted launches.", exit_code=2)
-    for spec in specs:
-        # Upstream results are not known yet. Even the fixed framing and
-        # instruction must fit every selected stage before the first launch.
-        stage_id = spec["id"]
-        _require_packet_capacity(stage_id, resolved_routes[stage_id], {}, runtime_map[stage_id])
     repair_limit = min([max_repairs] + [
         s["route"]["budget"]["max_calls"]["effective"] - 1 for s in specs
         if s["id"] in ("Coder", "SelfReviewer") or s.get("before") == "SelfReviewer"
@@ -3074,10 +3070,20 @@ def _run_staged_workflow(
     allow_read = sorted(set(reads) | set(task_input["permitted_write_scope"]))
     source_snippets = _read_pinned_source_snippets(
         repo_path, resolved_base, allow_read, required_reads=reads,
-        max_source_bytes=min(b["max_source_bytes"]["effective"] for b in source_budgets),
+        max_source_bytes=min(resolved_routes[s]["budget"]["max_source_bytes"]["effective"] for s in source_stages),
     )
-    # max_source_bytes bounds the raw input. Only each complete projected
-    # packet can establish whether that stage's max_input_bytes is sufficient.
+    # No preview may advance the session used by the actual outbound calls.
+    for spec in specs:
+        stage_id = spec["id"]
+        budget = _packet_budget(stage_id, resolved_routes[stage_id], runtime_map[stage_id], lower_bound=True)
+        if stage_id in source_stages:
+            preflight_source_input(
+                stage_id, source_snippets, is_advisory=spec["kind"] == ADVISORY_KIND,
+                sanitizer=SanitizationSession(task_scope=f"staged-run:{run_id}:preview:{stage_id}"),
+                budget=budget,
+            )
+        else:
+            budget.require(stage_id, {})
     inventory = source_inventory(source_snippets)
     source_coverage = {k: v for k, v in inventory.items() if k != "entries"}
     source_coverage["manifest_sha256"] = store.put_blob(canonical_bytes(inventory))["sha256"]
@@ -3260,6 +3266,7 @@ def _run_staged_workflow(
         else None
     )
     planner_envelope = build_planner_input(
+        _packet_budget=_packet_budget("ImplementationPlanner", planner_route, planner_runtime),
         prepared_task=prepared_task,
         source_snippets=source_snippets,
         qualified_skills=planner_route["qualified_skills"],
@@ -3267,7 +3274,6 @@ def _run_staged_workflow(
         advice=planner_advice,
         sanitizer=sanitizer,
     )
-    _require_packet_capacity("ImplementationPlanner", planner_route, planner_envelope, planner_runtime)
     planner_fp = _stage_input_fingerprint(
         stage_id="ImplementationPlanner",
         prompt_sha256=planner_runtime["prompt_sha256"],
@@ -3532,6 +3538,7 @@ def _run_staged_workflow(
                 else None
             )
             coder_envelope = build_coder_input(
+                _packet_budget=_packet_budget("Coder", coder_route, coder_runtime),
                 prepared_task=prepared_task,
                 implementation_plan=plan_artifact,
                 selected_step_ids=selected_step_ids,
@@ -3546,7 +3553,6 @@ def _run_staged_workflow(
                 advice=coder_advice,
                 sanitizer=sanitizer,
             )
-            _require_packet_capacity("Coder", coder_route, coder_envelope, coder_runtime)
             coder_fp = _stage_input_fingerprint(
                 stage_id="Coder",
                 prompt_sha256=coder_runtime["prompt_sha256"],
@@ -3791,7 +3797,7 @@ def _run_staged_workflow(
             actual_diff_text = diff_bytes.decode("utf-8", errors="replace")
 
             # Run independent developer checks inside the candidate worktree (or reconcile retained verified checks).
-            checks_spec_digest = digest({"checks": checks, "timeout_seconds": timeout_seconds}, exclude_digest=False)
+            checks_spec_digest = digest({"checks": checks, "timeout_seconds": check_timeout}, exclude_digest=False)
             pre_checks = (rec_ctx.get("stages") or {}).get(f"checks:{attempt}")
             if (
                 isinstance(pre_checks, dict)
@@ -3813,7 +3819,10 @@ def _run_staged_workflow(
                     tree=candidate_tree,
                     timeout_seconds=check_timeout,
                 )
-                _retain_check_diagnostics(store, candidate_check_meta, sanitizer)
+                # Checkpointed diagnostics are already sanitized on replay.
+                # Do not advance the outbound session only on fresh execution.
+                _retain_check_diagnostics(store, candidate_check_meta, SanitizationSession(
+                    task_scope=f"staged-run:{run_id}:checks:{attempt}"))
                 checks_blob_sha = store.put_blob(
                     canonical_bytes({
                         "candidate_checks": candidate_checks,
@@ -3978,6 +3987,7 @@ def _run_staged_workflow(
                 else None
             )
             sr_envelope = build_self_reviewer_input(
+                _packet_budget=_packet_budget("SelfReviewer", reviewer_route, reviewer_runtime),
                 prepared_task=prepared_task,
                 actual_diff=actual_diff_text,
                 candidate_commit=candidate_commit,
@@ -3988,7 +3998,6 @@ def _run_staged_workflow(
                 advice=sr_advice,
                 sanitizer=sanitizer,
             )
-            _require_packet_capacity("SelfReviewer", reviewer_route, sr_envelope, reviewer_runtime)
             sr_fp = _stage_input_fingerprint(
                 stage_id="SelfReviewer",
                 prompt_sha256=reviewer_runtime["prompt_sha256"],

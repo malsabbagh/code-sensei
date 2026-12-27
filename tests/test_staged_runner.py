@@ -324,6 +324,7 @@ class StagedRunnerTest(unittest.TestCase):
         self.assertEqual(len(projected["content"].splitlines()), 600)
 
     def test_wire_limit_applies_after_whole_source_projection(self):
+        from code_sensei.staged_runner import _format_stage_prompt, _packet_budget
         from code_sensei.staged_workflow import _build_envelope
         from code_sensei.validation import MAX_STAGE_WIRE_BYTES, stage_wire_bytes
 
@@ -346,7 +347,45 @@ class StagedRunnerTest(unittest.TestCase):
         self.assertLess(len(stage_wire_bytes(envelope)), MAX_STAGE_WIRE_BYTES)
         with self.assertRaises(CodeSenseiError) as overflow:
             _build_envelope(**args, sanitizer=lambda full: full)
-        self.assertEqual(overflow.exception.code, "document_too_large")
+        self.assertEqual(overflow.exception.code, "stage_input_capacity")
+        detail = overflow.exception.recovery[0]
+        self.assertEqual(detail["field"], "stage_wire_bytes")
+        self.assertEqual(detail["allowed_bytes"], MAX_STAGE_WIRE_BYTES)
+        self.assertGreater(detail["required_bytes"], 9600000)
+        self.assertFalse(detail["complete"])
+        route = {"budget": {"max_input_bytes": {"effective": 7500000}}}
+        runtime = {"prompt_text": "π instruction"}
+        budget = _packet_budget(args["stage"], route, runtime)
+        with self.assertRaises(CodeSenseiError) as framed:
+            _build_envelope(**args, sanitizer=lambda full: full, _packet_budget=budget)
+        prompt = _format_stage_prompt(args["stage"], {}, system_instruction=runtime["prompt_text"])
+        expected = detail["required_bytes"] + len(prompt.encode()) - 2
+        recovery = framed.exception.recovery[0]
+        self.assertEqual((recovery["field"], recovery["required_bytes"], recovery["allowed_bytes"]),
+                         ("max_input_bytes", expected, 7500000))
+
+    def test_coder_source_alone_can_block_before_planner_without_raw_size_guess(self):
+        repo, _ = _init_repo(self.root)
+        raw = ("π line\n" * 6000).encode()
+        (repo / "src" / "complete.txt").write_bytes(raw)
+        _git(repo, "add", "src")
+        _git(repo, "commit", "-m", "Complete source must fit downstream reader")
+        cfg = _config()
+        cfg["stage_overrides"]["Coder"]["max_input_bytes"] = 24000
+        executor = mock.Mock(side_effect=AssertionError("unexpected planner launch"))
+        run_id = str(uuid.uuid4())
+        with self.assertRaises(CodeSenseiError) as caught:
+            run_staged_workflow(
+                self.store, repository=repo, base_commit=_git(repo, "rev-parse", "HEAD"), config=cfg, task=_task(),
+                run_id=run_id, operation_key="downstream-budget", stage_executor=executor,
+            )
+        self.assertEqual(caught.exception.code, "stage_input_capacity")
+        detail = caught.exception.recovery[0]
+        self.assertEqual((detail["stage"], detail["field"], detail["allowed_bytes"]),
+                         ("Coder", "max_input_bytes", 24000))
+        self.assertGreater(detail["required_bytes"], len(raw))
+        self.assertTrue(detail["lower_bound"])
+        executor.assert_not_called()
 
     def test_stage_limits_fail_before_launch_and_turns_follow_the_profile(self):
         from code_sensei.persona_workflow import explain_staged_workflow
@@ -1062,6 +1101,18 @@ class StagedRunnerTest(unittest.TestCase):
             )
         self.assertEqual(ctx.exception.code, "sanitization_rejected")
         self.assertFalse(invoked)
+
+    def test_claude_rejects_any_record_after_clean_result(self):
+        terminal = json.dumps({"type": "result", "subtype": "success", "is_error": False,
+                               "structured_output": {"clean": True, "summary": "clean", "findings": []}})
+        for tail in ('{"type":"assistant"}', "[]", "null", '{"type":', terminal):
+            stream = _proc_result(terminal + "\n\n" + tail, exit_code=0)
+            with self.subTest(tail=tail), mock.patch("code_sensei.staged_runner.shutil.which", return_value="claude"), \
+                    mock.patch("code_sensei.staged_runner.run_bounded", return_value=stream):
+                with self.assertRaises(CodeSenseiError) as caught:
+                    _dispatch_claude_code(stage="SelfReviewer", model="sonnet", envelope={}, timeout_seconds=30)
+                self.assertEqual((caught.exception.code, caught.exception.effect_outcome),
+                                 ("stage_output_incomplete", "unknown"))
 
     def test_claude_code_dispatcher_parses_structured_output_tool(self) -> None:
         lines = [

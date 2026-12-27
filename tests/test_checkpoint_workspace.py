@@ -502,6 +502,44 @@ class CheckpointWorkspaceTests(unittest.TestCase):
                 self.assertEqual(store.setting(_ckpt_key(run_id)), journal)
                 self.assertEqual(store.get_blob(stage["wire_blob_sha"]), original)
 
+    def test_saved_review_stays_replayable_after_sanitized_check_diagnostics(self):
+        repo, base = _init_repo(self.root)
+        task = _task()
+        check = task["checks"][0]
+        check["repair_evidence"] = "sensei.code.assertion-failure/1.0"
+        check["command"] = [sys.executable, "-B", "-c",
+                            "import json; print(json.dumps(dict(schema='sensei.code.assertion-failure/1.0', "
+                            "check_id='chk-greet', outcome_ids=['C1'], expected='old', "
+                            "observed='observation'+chr(64)+'example.invalid'))); raise SystemExit(1)"]
+        calls = []
+        execute = _make_executor(calls)
+
+        def executor(**kwargs):
+            response = execute(**kwargs)
+            if kwargs["stage"] == "Coder":
+                response["output"]["changes"][0]["content"] += "# review" + chr(64) + "example.invalid\n"
+            return response
+
+        def stop(event, entry):
+            if event == "after_result_before_receipt:SelfReviewer":
+                raise _InjectedCrash("review saved")
+
+        args = dict(repository=repo, base_commit=base, config=_config(), task=task, run_id=str(uuid.uuid4()),
+                    operation_key="diagnostic-replay", max_repairs=0, stage_executor=executor)
+        with Store(self.root / "state") as store:
+            with self.assertRaises(_InjectedCrash):
+                run_staged_workflow(store, **args, _checkpoint_hook=stop)
+            checks = store.setting(_ckpt_key(args["run_id"]))["stages"]["checks:0"]
+            meta = json.loads(store.get_blob(checks["checks_blob_sha"]))["candidate_check_meta"]["chk-greet"]
+            self.assertEqual(meta["reason"], "assertion_report")
+            self.assertNotIn(b"example.invalid", store.get_blob(meta["diagnostic_sha256"]))
+            with mock.patch("code_sensei.staged_runner._run_independent_checks_with_diagnostics") as repeated:
+                receipt = reconcile_staged_workflow(store, **args)
+                repeated.assert_not_called()
+            self.assertEqual(receipt["new_model_calls"], 0)
+            self.assertFalse(receipt["verified_pass"])
+            self.assertEqual([item["stage"] for item in calls], ["ImplementationPlanner", "Coder", "SelfReviewer"])
+
     def test_provider_deadlines_do_not_change_base_or_candidate_check_timeouts(self) -> None:
         from code_sensei import staged_runner
         repo, base = _init_repo(self.root)
@@ -516,10 +554,15 @@ class CheckpointWorkspaceTests(unittest.TestCase):
                     task = {**_task(), "run_base_checks": True}
                     if check_timeout is not None:
                         task["check_timeout_seconds"] = check_timeout
+                    run_id = str(uuid.uuid4())
                     with mock.patch.object(staged_runner, "run_bounded", wraps=staged_runner.run_bounded) as run:
                         run_staged_workflow(store, repository=repo, base_commit=base, config=_config(), task=task,
-                                            run_id=str(uuid.uuid4()), operation_key=f"separate-{source}", max_repairs=0,
+                                            run_id=run_id, operation_key=f"separate-{source}", max_repairs=0,
                                             stage_executor=executor, invocation=overrides)
+                    saved = store.setting(_ckpt_key(run_id))["stages"]["checks:0"]
+                    self.assertEqual(saved["checks_spec_digest"], digest(
+                        {"checks": staged_runner._normalize_checks(task["checks"]),
+                         "timeout_seconds": check_timeout or 300}, exclude_digest=False))
                     self.assertEqual([c.kwargs["timeout_seconds"] for c in run.call_args_list],
                                      [check_timeout or 300] * 2)
                     self.assertEqual([c.kwargs["route"]["budget"]["timeout_seconds"]["effective"]
