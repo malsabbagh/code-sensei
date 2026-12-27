@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import hashlib
+from itertools import combinations
 import json
 import re
 
@@ -359,24 +360,45 @@ def _minimum_diff_bytes(plan, path, snapshot):
     return min(insert, deletion)
 
 
-def minimum_replacement_cost(plan, *, reserve=0):
-    """Return canonical bytes and JSON echo overhead for the same legal change."""
-    bundle = plan["digest"] if "digest" in plan else plan["bundle_digest"]
+@dataclass(frozen=True, order=True)
+class ProposalShape:
+    minimum_bytes: int
+    echo_overhead: int
+    can_grow: bool
 
-    def cost(path, replacement):
-        raw = canonical_bytes({"bundle_digest": bundle, "changes": {path: replacement}})
+
+def proposal_shapes(plan):
+    """Return the distinct legal sizes and echo costs relevant to capacity."""
+    outputs = plan["writable_outputs"]
+    if plan["artifact_format"] == "unified-diff/1":
+        # The hunk suffix can carry plain text. No formatter echoes diffs.
+        size = min(_minimum_diff_bytes(plan, path, snap) for path, snap in outputs.items())
+        return [ProposalShape(size, 0, True)]
+
+    def measure(changes, *, can_grow=False):
+        raw = canonical_bytes({"bundle_digest": plan["digest"], "changes": changes})
         escapes = len(canonical_bytes(raw.decode("utf-8"))) - len(raw) - 2
-        return max(reserve, len(raw)), escapes
+        return ProposalShape(len(raw), escapes, can_grow)
 
-    candidates = []
-    for path, snapshot in plan["writable_outputs"].items():
+    candidates = set()
+    existing = []
+    for path, snapshot in outputs.items():
         if snapshot is None or snapshot["bytes"]:
-            candidates.append(cost(path, ""))
+            candidates.add(measure({path: ""}))
         if snapshot is not None:
-            # Deleting an empty file costs as much as replacing it with LF
-            # and needs fewer escapes in the formatter's echoed JSON string.
-            candidates.append(cost(path, None))
-    return min(candidates)
+            candidates.add(measure({path: None}))
+            existing.append(path)
+        # A nonempty replacement ends in LF. Plain ASCII before that LF
+        # can reach any larger size without increasing the escape count.
+        first = "x\n" if snapshot is not None and snapshot["content"] == "\n" else "\n"
+        candidates.add(measure({path: first}, can_grow=True))
+
+    # Two deletions can echo more cheaply than one LF-terminated string.
+    # Every other multi-path response has at least as many escapes and
+    # bytes as an extensible one-path replacement. Paths are literal ASCII.
+    for left, right in combinations(existing, 2):
+        candidates.add(measure({left: None, right: None}))
+    return sorted(candidates)
 
 
 def proposal_lower_bound(plan):
@@ -386,10 +408,7 @@ def proposal_lower_bound(plan):
     and an LF-only replacement have the same canonical length). A unified
     text change needs complete path headers, a hunk and a changed line.
     """
-    outputs = plan["writable_outputs"]
-    if plan["artifact_format"] == "unified-diff/1":
-        return min(_minimum_diff_bytes(plan, path, snap) for path, snap in outputs.items())
-    return minimum_replacement_cost(plan)[0]
+    return proposal_shapes(plan)[0].minimum_bytes
 
 
 def validate_response(plan, response, *, max_proposal_bytes=65536, max_patch_bytes=1048576):

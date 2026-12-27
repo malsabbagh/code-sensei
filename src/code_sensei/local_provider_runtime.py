@@ -17,7 +17,7 @@ import uuid
 
 from .artifact_io import read_regular, _parent, _unchanged_directories
 from .errors import CodeSenseiError
-from .local_provider_artifacts import proposal_lower_bound, validate_response
+from .local_provider_artifacts import proposal_shapes, validate_response
 from .local_sanitizer import privacy_task
 from .local_provider_capture import PrivateCapture
 from .local_provider_contract import ProviderLimits
@@ -205,8 +205,8 @@ def _capacity(store, config, plan, *, output=None):
     """Prove impossible local envelopes only. Actual provider framing can cost more."""
     _adapters().check_artifact_format(config["provider"], plan["artifact_format"])
     selected = config["limits"]
-    minimum = proposal_lower_bound(plan)
-    required = max(minimum, task_limits_for(plan)["min_proposal_bytes"])
+    shapes = proposal_shapes(plan)
+    reserve = task_limits_for(plan)["min_proposal_bytes"]
     # The default run directory has fixed UUID width. Antigravity must echo
     # the actual workspace and schema, including any custom output path.
     workspace = None
@@ -214,8 +214,37 @@ def _capacity(store, config, plan, *, output=None):
         root = (store.root / "provider-output" / str(uuid.UUID(int=0)) if output is None
                 else _destination(output))
         workspace = root / "workspace"
-    costs = _adapters().minimum_record_costs(config, plan, workspace, reserve=required)
     separate = config["provider"] == "codex"
+    by_echo = {}
+    choices = []
+    ceiling = 0
+    for shape in shapes:
+        if shape.echo_overhead not in by_echo:
+            by_echo[shape.echo_overhead] = _adapters().minimum_record_costs(
+                config, plan, workspace, echo_overhead=shape.echo_overhead)
+        costs = by_echo[shape.echo_overhead]
+        required = max(shape.minimum_bytes, reserve) if shape.can_grow else shape.minimum_bytes
+        limit, wire, needed = _record_capacity(selected, costs, required, separate)
+        if limit >= shape.minimum_bytes:
+            ceiling = max(ceiling, limit if shape.can_grow else shape.minimum_bytes)
+        if required >= reserve:
+            blocked = [key for key, amount in needed.items() if selected[key] < amount]
+            choices.append((blocked, needed, wire))
+    # A string or a hunk always provides an extensible shape. Prefer a
+    # complete fit, then the least proposal and capture capacity required.
+    blocked, needed, wire = min(choices, key=lambda item: (
+        bool(item[0]), item[1]["max_proposal_bytes"], item[1]["max_output_bytes"]))
+    return {"envelope_lower_bound_bytes": shapes[0].minimum_bytes,
+            "required_proposal_bytes": needed["max_proposal_bytes"],
+            "proposal_ceiling_bytes": ceiling,
+            "result_wire_limit_bytes": wire, "separate_result_file": separate,
+            "patch_limit_bytes": _adapters().patch_limit(config["format"]),
+            "prompt_limit_bytes": MAX_DOCUMENT_BYTES, "plan_limit_bytes": MAX_DOCUMENT_BYTES,
+            "max_writable_paths": MAX_WRITABLE_PATHS, "required_minimum": needed,
+            "blocking_limits": blocked}
+
+
+def _record_capacity(selected, costs, required, separate):
     capture_overhead = sum(fixed + 1 for fixed, _ in costs)
     copies = sum(count for _, count in costs) + int(separate)
     largest_record = max(fixed + count * required for fixed, count in costs)
@@ -234,13 +263,7 @@ def _capacity(store, config, plan, *, output=None):
         ceiling = 0
     needed = {"max_proposal_bytes": required, "max_record_bytes": largest_record,
               "max_output_bytes": required * copies + capture_overhead, "max_protocol_records": len(costs)}
-    return {"envelope_lower_bound_bytes": minimum, "required_proposal_bytes": required,
-            "proposal_ceiling_bytes": max(0, ceiling),
-            "result_wire_limit_bytes": wire, "separate_result_file": separate,
-            "patch_limit_bytes": _adapters().patch_limit(config["format"]),
-            "prompt_limit_bytes": MAX_DOCUMENT_BYTES, "plan_limit_bytes": MAX_DOCUMENT_BYTES,
-            "max_writable_paths": MAX_WRITABLE_PATHS, "required_minimum": needed,
-            "blocking_limits": [key for key, minimum_value in needed.items() if selected[key] < minimum_value]}
+    return max(0, ceiling), wire, needed
 
 
 def _outbound_prompt(plan):

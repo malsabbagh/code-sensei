@@ -352,6 +352,11 @@ includes its session and result fields, and its optional schema formatter
 requires four records and an escaped copy of the proposal. Antigravity echoes
 the schema and workspace in its initialization record. The budget uses the
 default output directory. A custom output path is measured before submission.
+The reported minimum and ceiling use the response sizes each change can
+actually occupy. A deletion and an empty string have fixed sizes. A larger
+replacement must also fit its final LF and the escaping in its echoed copy.
+If the requested reservation falls between legal sizes, the report shows
+the next size that can satisfy it.
 Additional native events, framing, escaping and the actual response can
 consume more. Model context and final fit remain unknown.
 

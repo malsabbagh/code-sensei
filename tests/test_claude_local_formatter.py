@@ -71,14 +71,30 @@ class ClaudeFormatterTests(unittest.TestCase):
         return dec.finish(exit_code)
 
     def test_four_required_records_match_the_compact_formatter_budget(self):
-        from code_sensei.local_provider_adapters import minimum_record_costs
-        from code_sensei.local_provider_runtime import _capacity
-
         # A deletion uses fewer escaped quotes but the path makes it much
         # larger than the empty creation. The two minima cannot be combined.
         self.b["writable_outputs"]["much-longer-existing-filename.txt"] = {"bytes": 4, "content": "old\n"}
+        self._check_compact_budget({"new.txt": ""})
+
+    def test_requested_bytes_cannot_extend_a_fixed_size_deletion(self):
+        self.b["writable_outputs"] = {"empty.txt": {"bytes": 0, "content": ""}}
+        self._check_compact_budget({"empty.txt": "larger\n"}, reserve=True)
+
+    def test_deletion_can_still_be_the_exact_admissible_size(self):
+        self.b["writable_outputs"] = {"empty.txt": {"bytes": 0, "content": ""}}
+        self._check_compact_budget({"empty.txt": None}, reserve=True)
+
+    def test_two_deletions_may_fit_when_a_replacement_of_that_size_does_not(self):
+        self.b["writable_outputs"] = {p: {"bytes": 0, "content": ""} for p in ("a", "b")}
+        self._check_compact_budget({"a": None, "b": None}, reserve=True)
+
+    def _check_compact_budget(self, changes, *, reserve=False):
+        from code_sensei.local_provider_adapters import minimum_record_costs
+        from code_sensei.local_provider_runtime import _capacity
+
         init, call, ack, result = copy.deepcopy([self.init, self.call, self.ack, self.result])
-        proposal = {"bundle_digest": self.b["bundle_digest"], "changes": {"new.txt": ""}}
+        proposal = {"bundle_digest": self.b["bundle_digest"], "changes": changes}
+        size = len(canonical_bytes(proposal))
         for index, event in enumerate((init, call, ack, result)):
             event["uuid"] = str(index)
         call["timestamp"] = ack["timestamp"] = 0
@@ -90,19 +106,28 @@ class ClaudeFormatterTests(unittest.TestCase):
         usage = result["modelUsage"][self.selected]
         for key in usage.keys() - {"canonicalModel", "provider"}:
             usage[key] = 0
-        costs = minimum_record_costs(self.cfg, self.b, None)
         frames = list(map(canonical_bytes, (init, call, ack, result)))
-        self.assertEqual([fixed + count * len(canonical_bytes(proposal)) for fixed, count in costs],
-                         list(map(len, frames)))
+        echo_overhead = len(canonical_bytes(result["result"])) - size - 2
+        costs = minimum_record_costs(self.cfg, self.b, None, echo_overhead=echo_overhead)
+        self.assertEqual([fixed + count * size for fixed, count in costs], list(map(len, frames)))
         plan = {"digest": self.b["bundle_digest"], "artifact_format": "file-replacements/1",
                 "writable_outputs": self.b["writable_outputs"]}
+        if reserve:
+            plan["task_limits"] = {"min_proposal_bytes": size}
         total = sum(map(len, frames)) + 4
-        cfg = self.cfg | {"limits": self.cfg["limits"] | {"max_output_bytes": total}}
+        cfg = self.cfg | {"limits": self.cfg["limits"] | {"max_output_bytes": total,
+                                                        "max_record_bytes": max(map(len, frames))}}
         report = _capacity(None, cfg, plan)
+        self.assertEqual(report["required_minimum"]["max_record_bytes"], max(map(len, frames)))
+        self.assertEqual(report["required_proposal_bytes"], size)
+        self.assertEqual(report["proposal_ceiling_bytes"], size)
         self.assertEqual(report["required_minimum"]["max_output_bytes"], total)
         self.assertEqual(report["blocking_limits"], [])
-        cfg["limits"]["max_output_bytes"] -= 1
-        self.assertEqual(_capacity(None, cfg, plan)["blocking_limits"], ["max_output_bytes"])
+        for key in ("max_output_bytes", "max_record_bytes"):
+            short = cfg | {"limits": cfg["limits"] | {key: cfg["limits"][key] - 1}}
+            held = _capacity(None, short, plan)
+            self.assertIn(key, held["blocking_limits"])
+            self.assertLess(held["proposal_ceiling_bytes"], size)
         native = decoder(self.cfg, self.b, self.cfg["limits"] | {
             "max_record_bytes": max(map(len, frames)), "max_protocol_records": 4,
             "max_output_bytes": sum(map(len, frames)) + 4})
