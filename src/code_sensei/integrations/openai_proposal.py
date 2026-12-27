@@ -1,6 +1,6 @@
 """Passive OpenAI Responses proposal codec with a fixture transport seam.
 
-There is intentionally no HTTP client, URL, credential discovery, provider
+There is intentionally no HTTP client, endpoint override, credential discovery, provider
 registration, durable dispatch owner, or CLI entry point in this module.
 """
 from __future__ import annotations
@@ -22,6 +22,7 @@ from ..validation import MAX_DOCUMENT_BYTES, canonical_bytes, digest, loads, scr
 PROVIDER = "openai"
 BACKEND = "openai-responses"
 PROFILE_ID = "openai.responses.text.v1"
+ENDPOINT = "https://api.openai.com/v1/responses"
 _CATALOG_SCHEMA = "sensei.provider-capability-catalog/1"
 _PORTABLE_EFFORTS = frozenset({"off", "low", "medium", "high"})
 _MODEL = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,255}\Z")
@@ -44,7 +45,7 @@ def _catalog() -> tuple[str, dict[str, tuple[frozenset[str], dict[str, str]]]]:
         if (value["schema"] != _CATALOG_SCHEMA or value["status"] != "documented-contract-not-live-qualified"
                 or profile["provider_identity"] != PROVIDER
                 or profile["api"] != "responses" or profile["scope"] != "structured text; no tools"
-                or profile["endpoint"] != "https://api.openai.com/v1/responses"
+                or profile["endpoint"] != ENDPOINT
                 or profile["effort_field"] != "reasoning.effort"
                 or profile["output_budget_field"] != "max_output_tokens"):
             raise ValueError("inconsistent Responses catalog profile")
@@ -248,30 +249,18 @@ def _usage(response: dict, max_output: int) -> dict | None:
     return usage
 
 
-def run_fixture(plan: dict, *, selected: SelectedRoute, profile: ResponsesProfile,
-                transport: Callable[[bytes], FixtureResponse]) -> FixtureProposal:
-    """Run one passive fixture exchange and return frozen manual proposal bytes.
-
-    The callable must be supplied by a test/helper as an in-process fixture.
-    This seam does not own real dispatch, prove source truth, or stage evidence
-    as a native configured-provider run.
-    """
-    if not callable(transport):
-        _refuse("openai_proposal_transport_required", "Supply an explicit in-process Responses fixture.")
-    protected_plan = loads(canonical_bytes(plan))
-    payload, request_route = _prepare(protected_plan, selected, profile)
-    profile_digest = digest(asdict(profile) | {
+def _profile_digest(profile: ResponsesProfile, request_route: dict) -> str:
+    return digest(asdict(profile) | {
         "format": "openai-responses-fixture-profile/1", "provider": PROVIDER, "backend": BACKEND,
         "capability_profile": PROFILE_ID, "capability_catalog_sha256": request_route["capability_catalog_sha256"],
         "accepted_reported_models": sorted(profile.accepted_reported_models),
         "reasoning_efforts": sorted(profile.reasoning_efforts),
     })
-    try:
-        reply = transport(payload)
-    except TimeoutError:
-        _refuse("openai_proposal_transport_timeout", "The Responses fixture did not complete.", exchanged=True)
-    except Exception:
-        _refuse("openai_proposal_transport_error", "The Responses fixture transport failed.", exchanged=True)
+
+
+def _decode(protected_plan: dict, profile: ResponsesProfile, request_route: dict,
+            reply: FixtureResponse) -> tuple[ProposedArtifact, str, dict | None]:
+    """Validate one bounded reply independently of dispatch authority or storage."""
     if type(reply) is not FixtureResponse or type(reply.status_code) is not int or reply.status_code != 200:
         _refuse("openai_proposal_transport_status", "The Responses fixture did not return a successful exchange.", exchanged=True)
     response = _envelope(reply.body, profile.max_response_bytes)
@@ -292,6 +281,29 @@ def run_fixture(plan: dict, *, selected: SelectedRoute, profile: ResponsesProfil
                                      max_patch_bytes=profile.max_patch_bytes)
     except CodeSenseiError:
         _refuse("openai_proposal_artifact_invalid", "The structured proposal failed its exact Code plan validation.", exchanged=True)
+    return artifact, model, _usage(response, request_route["max_output_tokens"])
+
+
+def run_fixture(plan: dict, *, selected: SelectedRoute, profile: ResponsesProfile,
+                transport: Callable[[bytes], FixtureResponse]) -> FixtureProposal:
+    """Run one passive fixture exchange and return frozen manual proposal bytes.
+
+    The callable must be supplied by a test/helper as an in-process fixture.
+    This seam does not own real dispatch, prove source truth, or stage evidence
+    as a native configured-provider run.
+    """
+    if not callable(transport):
+        _refuse("openai_proposal_transport_required", "Supply an explicit in-process Responses fixture.")
+    protected_plan = loads(canonical_bytes(plan))
+    payload, request_route = _prepare(protected_plan, selected, profile)
+    profile_digest = _profile_digest(profile, request_route)
+    try:
+        reply = transport(payload)
+    except TimeoutError:
+        _refuse("openai_proposal_transport_timeout", "The Responses fixture did not complete.", exchanged=True)
+    except Exception:
+        _refuse("openai_proposal_transport_error", "The Responses fixture transport failed.", exchanged=True)
+    artifact, model, usage = _decode(protected_plan, profile, request_route, reply)
     observed = {"provider": PROVIDER, "backend": BACKEND, "model": model,
                 "effective_reasoning_effort": None}
     receipt = {"format": "openai-proposal-fixture-receipt/1", "evidence_mode": "fixture-only",
@@ -299,7 +311,7 @@ def run_fixture(plan: dict, *, selected: SelectedRoute, profile: ResponsesProfil
                "request_sha256": hashlib.sha256(payload).hexdigest(),
                "response_envelope_sha256": hashlib.sha256(reply.body).hexdigest(),
                "proposal_digest": artifact.to_dict()["digest"], "requested_route": request_route,
-               "observed_route": observed, "reported_usage": _usage(response, request_route["max_output_tokens"]),
+               "observed_route": observed, "reported_usage": usage,
                "controller_fixture_exchanges": 1, "production_dispatch_allowed": False,
                "execution_allowed": False, "acceptance_allowed": False, "automatic_retry_allowed": False}
     return FixtureProposal(artifact, canonical_bytes({**receipt, "digest": digest(receipt)}))
