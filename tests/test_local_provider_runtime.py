@@ -623,6 +623,109 @@ class ProviderOwnerTests(unittest.TestCase):
             native.assert_not_called()
         self.assertEqual(self.service._store.db.execute("SELECT count(*) FROM settings WHERE name LIKE 'configured-provider-claim:%'").fetchone()[0], 0)
 
+    def test_budget_exposes_legacy_capacity_and_holds_before_submission(self):
+        self.configure()
+        request = self.request(task_limits={"min_proposal_bytes": 65537})
+        with patch.object(owner, "_process") as native:
+            budget = self.service.provider_budget("codex", request=request)
+            self.assertEqual(budget["profile"], "configured-provider-profile/1")
+            self.assertEqual(budget["capacity"]["blocking_limits"], ["max_proposal_bytes"])
+            self.assertEqual(budget["capacity"]["required_proposal_bytes"], 65537)
+            self.assertEqual(budget["capacity"]["proposal_ceiling_bytes"], 65536)
+            self.assertEqual(budget["capacity"]["patch_limit_bytes"], 1048576)
+            self.assertFalse(budget["response_fit_guaranteed"])
+            self.assertEqual(budget["task_limits"]["min_proposal_bytes"]["source"], "request.task_limits")
+            self.assertEqual(budget["task_limits"]["max_read_paths"]["source"], "default")
+            with self.assertRaises(CodeSenseiError) as caught:
+                self.service.run_provider("codex", request=request)
+            self.assertEqual(caught.exception.code, "provider_capacity_insufficient")
+            self.assertIn("65537", str(caught.exception))
+            self.assertIn("65536", str(caught.exception))
+            native.assert_not_called()
+        self.assertEqual(self.claims(), 0)
+
+    def test_explicit_capacity_reaches_the_workspace_and_original_profile_limit_is_preserved(self):
+        raw = "public example\n" * 18000
+        (self.repo / "reference.txt").write_text(raw)
+        self.git("add", ".")
+        self.git("commit", "-m", "Synthetic reference larger than 256 KiB")
+        self.base = self.git("rev-parse", "HEAD")
+        self.configure(format="configured-provider-profile/4", native_roots={}, limits={
+            **configuration()["limits"], "max_proposal_bytes": 1048576, "max_record_bytes": 4194304})
+        with self.assertRaises(CodeSenseiError) as caught:
+            self.service.provider_budget("codex", request=self.request())
+        self.assertEqual(caught.exception.code, "provider_task_snapshot_limit")
+        request = self.request(task_limits={"max_file_bytes": len(raw), "min_proposal_bytes": 65537})
+        budget = self.service.provider_budget("codex", request=request)
+        self.assertEqual(budget["source"]["snapshot_bytes"], len(raw))
+        self.assertEqual(budget["source"]["read_paths"], 1)
+        self.assertEqual(budget["source"]["writable_paths"], 1)
+        self.assertEqual(budget["capacity"]["proposal_ceiling_bytes"], 1048576)
+        self.assertEqual(budget["capacity"]["patch_limit_bytes"], 4194304)
+        self.assertEqual(budget["capacity"]["blocking_limits"], [])
+        self.assertEqual(budget["limits"]["attempt_seconds"], 720)
+        with patch.object(owner, "_process", side_effect=self.process):
+            result = self.service.run_provider("codex", request=request)
+        self.assertEqual(result["state"], "proposal_ready")
+        self.assertEqual(result["request_digest"], budget["plan_digest"])
+        self.assertEqual(self.calls[0]["remaining_budget"], budget["limits"])
+        self.assertEqual((Path(self.calls[0]["workspace"]) / "reference.txt").read_text(), raw)
+
+    def test_impossible_result_record_or_protocol_count_consumes_no_submission(self):
+        for field, value in (("max_record_bytes", 32), ("max_proposal_bytes", 4),
+                             ("max_protocol_records", 1)):
+            with self.subTest(field=field), patch.object(owner, "_process") as native:
+                self.configure(limits=configuration()["limits"] | {field: value})
+                budget = self.service.provider_budget("codex", request=self.request())
+                self.assertIn(field, budget["capacity"]["blocking_limits"])
+                with self.assertRaises(CodeSenseiError) as caught:
+                    self.service.run_provider("codex", request=self.request())
+                self.assertEqual(caught.exception.code, "provider_capacity_insufficient")
+                native.assert_not_called()
+                self.assertEqual(self.claims(), 0)
+
+    def test_budget_rejects_unsupported_diff_and_counts_structured_output_framing(self):
+        self.configure("claude-code", limits=configuration()["limits"] | {"max_record_bytes": 65536})
+        with patch.object(owner, "_process") as native:
+            with self.assertRaises(CodeSenseiError) as caught:
+                self.service.provider_budget("claude-code", request=self.request(artifact_format="unified-diff/1"))
+            self.assertEqual(caught.exception.code, "local_provider_artifact_format_unsupported")
+            request = self.request(task_limits={"min_proposal_bytes": 65536})
+            data = self.service.provider_budget("claude-code", request=request)
+            self.assertEqual(data["capacity"]["blocking_limits"], ["max_record_bytes"])
+            self.assertLess(data["capacity"]["proposal_ceiling_bytes"], 65536)
+            self.assertEqual(data["state"], "blocked")
+            native.assert_not_called()
+            self.assertEqual(self.claims(), 0)
+
+    def test_budget_cli_reports_short_native_timeout_and_required_headroom_without_dispatch(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+        from code_sensei.cli import main
+
+        inner = configuration("antigravity")["adapter_configuration"]
+        inner["print_timeout_seconds"] = 23
+        self.configure("antigravity", adapter_configuration=inner)
+        task = self.root / "task.json"
+        args = ["--state-dir", str(self.root / "state"), "provider-budget", "antigravity", "--request", str(task)]
+        with patch.object(owner, "_process") as native:
+            task.write_text(json.dumps(self.request(task_limits={"min_proposal_bytes": 65537})))
+            with redirect_stdout(StringIO()) as blocked:
+                self.assertEqual(main(args), 3)
+            self.assertIn("Blocked by max_proposal_bytes=65536", blocked.getvalue())
+            self.assertIn("23s maximum", blocked.getvalue())
+            task.write_text(json.dumps(self.request()))
+            with redirect_stdout(StringIO()) as ok:
+                self.assertEqual(main(["--json", *args]), 0)
+            data = json.loads(ok.getvalue())["data"]
+            self.assertEqual(data["limits"]["attempt_seconds"], 720)
+            self.assertEqual(data["effective_timeout_ceiling_seconds"], 23)
+            self.assertEqual(data["capacity"]["blocking_limits"], [])
+            self.assertFalse(data["response_fit_guaranteed"])
+            self.assertNotIn("Public reference.", ok.getvalue())
+            native.assert_not_called()
+            self.assertEqual(self.claims(), 0)
+
     def test_binary_change_and_invalid_scope_stop_before_claim(self):
         self.configure()
         self.exe.write_bytes(b"changed")

@@ -20,7 +20,7 @@ import time
 
 from .artifact_io import _parent, _unchanged_directories, read_regular, stage_regular
 from .errors import CodeSenseiError
-from .local_provider_tasks import MAX_FILE_BYTES, validate_plan
+from .local_provider_tasks import task_limits_for, validate_plan
 from .process import ProcessBoundaryError, fingerprint, run_bounded
 from .validation import canonical_bytes, digest
 
@@ -266,6 +266,7 @@ def _inventory(root_fd, *, private=True):
 
 def _files(plan, workspace, inventory):
     selected = _selected(plan)
+    file_limit = task_limits_for(plan)["max_file_bytes"]
     expected_files = {path for path, (_, snapshot) in selected.items() if snapshot is not None}
     expected_dirs = {str(parent) for path in expected_files for parent in Path(path).parents if str(parent) != "."}
     actual_files = {path for path, item in inventory.items() if item["kind"] == "file" and not path.startswith(".git/")}
@@ -280,7 +281,7 @@ def _files(plan, workspace, inventory):
             files[path] = {"role": role, "snapshot": None}
         else:
             mode = 0o500 if snapshot["git_mode"] == "100755" else 0o400
-            raw = read_regular(workspace, path, max_bytes=MAX_FILE_BYTES, expected_sha256=snapshot["sha256"],
+            raw = read_regular(workspace, path, max_bytes=file_limit, expected_sha256=snapshot["sha256"],
                                expected_bytes=snapshot["bytes"], expected_mode=mode, private=True)
             files[path] = {"role": role, "snapshot": {"sha256": hashlib.sha256(raw).hexdigest(),
                 "bytes": len(raw), "git_mode": snapshot["git_mode"], "identity": inventory[path]}}
@@ -413,6 +414,8 @@ def _effective_plan(plan, sanitization_session):
     if sanitization_session is None:
         return plan
     changed = False
+    limits = task_limits_for(plan)
+    total = 0
     roles = {}
     for role in ("read_context", "writable_outputs"):
         updated = {}
@@ -425,7 +428,7 @@ def _effective_plan(plan, sanitization_session):
             )
             if sanitized != snapshot["content"]:
                 raw = sanitized.encode("utf-8")
-                if len(raw) > MAX_FILE_BYTES:
+                if len(raw) > limits["max_file_bytes"]:
                     _fail()
                 updated[path] = {
                     **snapshot,
@@ -436,6 +439,9 @@ def _effective_plan(plan, sanitization_session):
                 changed = True
             else:
                 updated[path] = snapshot
+            total += updated[path]["bytes"]
+            if total > limits["max_snapshot_bytes"]:
+                _fail()
         roles[role] = updated
     if not changed:
         return plan

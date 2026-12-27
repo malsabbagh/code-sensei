@@ -275,14 +275,49 @@ Codex, Antigravity, and Claude use the same repository request shape:
 ```
 
 The required keys are `repository`, `base_commit`, `task`, and `writable_paths`.
-`read_paths` defaults to an empty list; `artifact_format` defaults to
+`read_paths` defaults to an empty list. `artifact_format` defaults to
 `file-replacements/1`. Preparation observes an exact clean Git base and the
-selected regular UTF-8 text files. It supports at most 32 paths per role,
-256 KiB per source file, and 512 KiB combined snapshots. Read inputs must be
+selected regular UTF-8 text files. The defaults allow 32 read-only references,
+256 KiB per source file and 512 KiB combined snapshots. The native response
+schema separately binds at most 32 writable paths. Read inputs must be
 tracked. A new writable output must actually be absent and appears as `null` in
 the prepared plan's `writable_outputs`. Read-only references never grant write
 permission. Protected paths, traversal, symlinks, duplicate/case aliases, and
 ancestor aliases are refused. Unselected repository files are not snapshots.
+
+For a larger reference set or a required proposal allowance, add a `task_limits`
+object to the request. Only set the fields the task needs.
+
+```json
+{
+  "task_limits": {
+    "max_read_paths": 80,
+    "max_file_bytes": 400000,
+    "max_snapshot_bytes": 700000,
+    "min_proposal_bytes": 100000
+  }
+}
+```
+
+Each supplied integer must be positive. The JSON container limit is 4,096
+references. Each byte setting is bounded by 1 MiB. The complete serialized
+plan and the complete projected prompt must each fit within 1 MiB, including
+metadata and JSON escaping. The selected provider's workspace limits also
+apply. A limit on references does not change the writable paths. Preparation
+fails on overflow, without shortening a file or omitting a selected reference.
+
+`min_proposal_bytes` asks for local capacity for the canonical response. It
+does not require the model to produce that much text or increase the configured
+profile's allowance. For example, the request above needs an explicitly
+configured [expanded profile](#one-mib-final-proposals). For a small edit to
+a large existing file, Codex and Antigravity also support `unified-diff/1`.
+There is no automatic change of model, profile or artifact format.
+
+Without `task_limits`, existing `configured-provider-task-plan/1` documents
+retain their original fields and digest. An explicit selection produces
+`configured-provider-task-plan/2`, with those options covered by the plan
+digest. Changing capacity alone preserves the logical task identity and
+cannot create another submission.
 
 The source API sequence is:
 
@@ -295,6 +330,16 @@ The source API sequence is:
 
 The corresponding CLI commands are `configure-provider`, `prepare-provider-task`,
 `provider-budget`, `run --provider`, `status`, `result`, `cancel`, and `reconcile`.
+Run `code-sensei --json provider-budget PROVIDER --request task.json` before
+dispatch. The report shows the requested task options, effective values and
+sources, source sizes, configured limits, profile ceilings, local deadline,
+record and aggregate capture costs, and the independent patch limit.
+`capacity.blocking_limits` names the settings that cannot fit even the
+required minimum. The CLI returns 3 for this hold. Preparation and submission
+also refuse the task before a claim. A successful measurement gives a lower
+bound on required space. Additional native events, framing, escaping and the
+actual response can consume more. Model context and final fit remain unknown.
+
 Use an independently chosen operation key and the currently observed revision for
 each control operation. A repeated matching operation returns its retained receipt;
 a stale revision or conflicting reuse fails. Interrupted cancellation publication
@@ -623,9 +668,10 @@ default and preserve explicit shorter values. No capture, record or proposal
 limit grows with the deadline. For Antigravity also set its explicit
 `adapter_configuration.print_timeout_seconds`; the lower of that value and the
 remaining shared deadline applies. Codex and Claude use the shared owner deadline.
-Smaller supported finite limits may be selected; capture checkpoint capacity is
+Smaller supported finite limits may be selected. Capture checkpoint capacity is
 also finite. The stdin packet is capped at 1 MiB. The generated patch has a separate
-1 MiB bound. A small unified diff can edit a preimage larger than 64 KiB without
+1 MiB bound for profiles `/1` through `/3` and a 4 MiB bound for `/4` and `/5`.
+A small unified diff can edit a preimage larger than 64 KiB without
 returning the whole file; the independent validator checks exact hunk positions,
 counts, context, and reconstructed hashes, then emits ordinary Git-compatible
 context. Claude currently refuses `unified-diff/1` before a submission claim.

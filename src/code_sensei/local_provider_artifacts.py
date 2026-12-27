@@ -12,7 +12,7 @@ import json
 import re
 
 from .errors import CodeSenseiError
-from .local_provider_tasks import MAX_SNAPSHOT_BYTES, validate_plan
+from .local_provider_tasks import task_limits_for, validate_plan
 from .validation import MAX_DOCUMENT_BYTES, canonical_bytes, digest
 
 _MAX_PATCH_BYTES = 4 * 1024 * 1024
@@ -122,7 +122,7 @@ def _remaining_output(after, remaining):
 
 def _replacements(plan, response, budget, result_limit):
     changes = response["changes"]
-    if type(changes) is not dict or not 1 <= len(changes) <= 32:
+    if type(changes) is not dict or not 1 <= len(changes) <= len(plan["writable_outputs"]):
         _fail("A proposal must contain a bounded nonempty change map.")
     results = []
     remaining = budget
@@ -338,6 +338,22 @@ def _diff(plan, response, budget, result_limit):
     return results
 
 
+def proposal_lower_bound(plan):
+    """Minimum canonical bytes even if the answer changes just one declared file.
+
+    A new file can be empty. An existing empty file must change (deletion
+    and an LF-only replacement have the same canonical length). For diffs,
+    count only compulsory header bytes and one path, never predicted hunks.
+    """
+    outputs = plan["writable_outputs"]
+    if plan["artifact_format"] == "unified-diff/1":
+        path = min(outputs, key=len)
+        return len(canonical_bytes({"bundle_digest": plan["digest"], "patch": f"--- a/{path}\n+++ b/\n"}))
+    return min(len(canonical_bytes({"bundle_digest": plan["digest"],
+                                   "changes": {path: None if snap and not snap["bytes"] else ""}}))
+               for path, snap in outputs.items())
+
+
 def validate_response(plan, response, *, max_proposal_bytes=65536, max_patch_bytes=1048576):
     """Validate atomically and return review bytes; perform no IO or application.
 
@@ -362,7 +378,7 @@ def validate_response(plan, response, *, max_proposal_bytes=65536, max_patch_byt
         _fail("The canonical proposal exceeds its explicit byte limit.")
     if type(response["bundle_digest"]) is not str or response["bundle_digest"] != plan["digest"]:
         _fail("The proposal does not bind to the exact task plan.")
-    result_limit = MAX_SNAPSHOT_BYTES + max_proposal_bytes
+    result_limit = task_limits_for(plan)["max_snapshot_bytes"] + max_proposal_bytes
     if plan["artifact_format"] == "file-replacements/1":
         results = _replacements(plan, response, max_patch_bytes, result_limit)
     else:

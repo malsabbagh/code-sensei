@@ -100,6 +100,75 @@ class ProviderTaskTests(unittest.TestCase):
         self.assertNotEqual(old["digest"], new["digest"])
         self.assertIn(b"unified diff", render_prompt(new))
 
+    def test_explicit_task_limits_bind_the_plan_without_renewing_an_intent(self):
+        original = self.plan()
+        limits = {"max_read_paths": 33, "min_proposal_bytes": 65537}
+        expanded = self.plan(task_limits=limits)
+        self.assertEqual(original["format"], "configured-provider-task-plan/1")
+        self.assertNotIn("task_limits", original)
+        self.assertEqual(expanded["format"], "configured-provider-task-plan/2")
+        self.assertEqual(original["intent_digest"], expanded["intent_digest"])
+        self.assertNotEqual(original["digest"], expanded["digest"])
+        limits["max_read_paths"] = 7
+        self.assertEqual(expanded["task_limits"]["max_read_paths"], 33)
+        self.assertEqual(verify_task(expanded, repository=self.root), expanded)
+        expanded["task_limits"]["max_read_paths"] = 7
+        with self.assertRaises(CodeSenseiError):
+            validate_plan(expanded)
+
+    def test_task_limits_are_closed_and_do_not_change_output_roles(self):
+        for limits in ({}, [], {"max_snapshot_bytes": True}, {"max_file_bytes": 0},
+                       {"min_proposal_bytes": 1048577}, {"max_read_paths": 4097},
+                       {"max_writable_paths": 50}, {"max_proposal_bytes": 1048576}):
+            with self.subTest(limits=limits), self.assertRaises(CodeSenseiError) as caught:
+                self.plan(task_limits=limits)
+            self.assertEqual(caught.exception.code, "provider_task_limits_invalid")
+        with self.assertRaises(CodeSenseiError) as caught:
+            self.plan(task_limits={"max_read_paths": 33},
+                      writable_paths=[f"change-{i}" for i in range(33)])
+        self.assertEqual(caught.exception.code, "provider_task_scope_invalid")
+
+    def test_json_escaping_still_has_to_fit_the_complete_plan(self):
+        (self.root / "reference.txt").write_text('"' * 524288)
+        self.git("add", ".")
+        self.git("commit", "-m", "Escaped source data")
+        self.base = self.git("rev-parse", "HEAD")
+        with self.assertRaises(CodeSenseiError) as caught:
+            self.plan(writable_paths=["new.py"], task_limits={"max_file_bytes": 524288})
+        self.assertEqual(caught.exception.code, "provider_task_plan_limit")
+        self.assertEqual(caught.exception.effect_outcome, "not_sent")
+
+    def test_source_limits_apply_to_sanitized_content_too(self):
+        session = SanitizationSession(task_scope="synthetic-bounded-projection")
+        with patch.object(session, "sanitize_text", return_value="projected text" * 10):
+            with self.assertRaises(CodeSenseiError) as caught:
+                self.plan(task_limits={"max_file_bytes": 100}, sanitization_mode="sanitize-and-continue",
+                          sanitization_session=session)
+            self.assertEqual(caught.exception.code, "provider_task_snapshot_limit")
+
+    def test_explicit_source_limits_cover_every_selected_file_before_and_after_projection(self):
+        paths = [f"ref-{i}.txt" for i in range(33)]
+        for i, path in enumerate(paths):
+            (self.root / path).write_text("x" * (262145 if i < 2 else 1))
+        self.git("add", ".")
+        self.git("commit", "-m", "Selected references")
+        self.base = self.git("rev-parse", "HEAD")
+        total = 2 * 262145 + 31
+        limits = {"max_read_paths": 33, "max_file_bytes": 262145, "max_snapshot_bytes": total}
+        kwargs = {"read_paths": paths, "writable_paths": ["new.py"]}
+        with self.assertRaises(CodeSenseiError) as caught:
+            self.plan(**kwargs)
+        self.assertEqual(caught.exception.code, "provider_task_scope_invalid")
+        for key in limits:
+            with self.subTest(key=key), self.assertRaises(CodeSenseiError) as caught:
+                self.plan(**kwargs, task_limits=limits | {key: limits[key] - 1})
+            self.assertIn(key, str(caught.exception))
+        plan = self.plan(**kwargs, task_limits=limits, sanitization_mode="sanitize-and-continue")
+        self.assertEqual(set(plan["read_context"]), set(paths))
+        self.assertEqual(sum(v["bytes"] for v in plan["read_context"].values()), total)
+        verify_task(plan, repository=self.root, sanitization_mode="sanitize-and-continue")
+        self.assertIn(b"ref-32.txt", render_prompt(plan))
+
     def test_rendered_provider_prompt_projects_private_text(self):
         plan = self.plan(task="Contact avery.person@example.invalid about this sample.")
         prompt = render_prompt(plan)

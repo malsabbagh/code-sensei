@@ -11,8 +11,8 @@ import tempfile
 import unittest
 
 from code_sensei.errors import CodeSenseiError
-from code_sensei.local_provider_artifacts import validate_response
-from code_sensei.local_provider_tasks import FORMAT, _intent
+from code_sensei.local_provider_artifacts import proposal_lower_bound, validate_response
+from code_sensei.local_provider_tasks import FORMAT, FORMAT_V2, _intent
 from code_sensei.validation import MAX_DOCUMENT_BYTES, canonical_bytes, digest, loads
 
 
@@ -241,6 +241,30 @@ class ProviderArtifactTests(unittest.TestCase):
         for entry, addition in zip(files, additions):
             self.assertLessEqual(entry["after"]["bytes"], 2 * cap)
             self.assertEqual(entry["after"]["sha256"], hashlib.sha256((source + addition).encode()).hexdigest())
+
+    def test_smallest_real_replacement_can_change_just_one_of_many_outputs(self):
+        plan = synthetic_plan({"short": None, "another-long-name": snapshot("old\n")})
+        replacement = self.response(plan, {"short": ""})
+        minimum = proposal_lower_bound(plan)
+        self.assertEqual(len(canonical_bytes(replacement)), minimum)
+        validate_response(plan, replacement, max_proposal_bytes=minimum)
+        self.rejected(plan, {"short": ""}, max_proposal_bytes=minimum - 1)
+        plan = synthetic_plan({"empty": snapshot("")})
+        self.assertEqual(proposal_lower_bound(plan),
+                         len(canonical_bytes(self.response(plan, {"empty": None}))))
+
+    def test_expanded_source_limit_reconstructs_complete_large_diff_preimage(self):
+        old = "s" * 600000 + "\n"
+        plan = synthetic_plan({"a": snapshot(old)}, kind="unified-diff/1")
+        plan.update(format=FORMAT_V2, task_limits={"max_file_bytes": len(old), "max_snapshot_bytes": len(old)})
+        plan["digest"] = digest(plan)
+        diff = "--- a/a\n+++ b/a\n@@ -1,0 +2 @@\n+added\n"
+        response = self.response(plan, diff)
+        self.assertLess(proposal_lower_bound(plan), len(canonical_bytes(response)))
+        artifact = validate_response(plan, response)
+        after = artifact.to_dict()["files"][0]["after"]
+        self.assertEqual(after["bytes"], len(old) + 6)
+        self.assertEqual(after["sha256"], hashlib.sha256((old + "added\n").encode()).hexdigest())
 
     def test_legacy_default_canonical_boundary_and_patch_bytes_are_unchanged(self):
         plan = synthetic_plan({"new.txt": None})
