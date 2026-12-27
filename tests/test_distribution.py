@@ -944,7 +944,7 @@ build-backend = "setuptools.build_meta"
 name = "code-sensei"
 version = "0.1.0a1"
 requires-python = ">=3.11,<3.15"
-dependencies = ["jsonschema>=4.26,<5"]
+dependencies = ["jsonschema>=4.26,<5", "PyYAML>=6.0.3,<7"]
 license = "MIT"
 license-files = ["LICENSE"]
 [project.optional-dependencies]
