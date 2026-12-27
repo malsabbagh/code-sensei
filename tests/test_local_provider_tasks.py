@@ -128,6 +128,25 @@ class ProviderTaskTests(unittest.TestCase):
                       writable_paths=[f"change-{i}" for i in range(33)])
         self.assertEqual(caught.exception.code, "provider_task_scope_invalid")
 
+    def test_reader_rejects_a_plan_one_byte_over_only_after_sealing(self):
+        import hashlib
+        from code_sensei.local_provider_tasks import _intent
+        from code_sensei.validation import MAX_DOCUMENT_BYTES, canonical_bytes
+
+        plan = self.plan(task_limits={"max_file_bytes": MAX_DOCUMENT_BYTES,
+                                      "max_snapshot_bytes": MAX_DOCUMENT_BYTES})
+        snap = plan["read_context"]["reference.txt"]
+        snap["bytes"] = MAX_DOCUMENT_BYTES
+        snap["content"] = ""
+        size = MAX_DOCUMENT_BYTES + 1 - len(canonical_bytes(plan))
+        snap.update(content="x" * size, bytes=size, sha256=hashlib.sha256(b"x" * size).hexdigest())
+        plan["intent_digest"] = _intent(plan)
+        plan["digest"] = digest(plan)
+        self.assertEqual(len(json.dumps(plan, separators=(",", ":")).encode()), MAX_DOCUMENT_BYTES + 1)
+        with self.assertRaises(CodeSenseiError) as caught:
+            validate_plan(plan)
+        self.assertEqual(caught.exception.code, "document_too_large")
+
     def test_json_escaping_still_has_to_fit_the_complete_plan(self):
         (self.root / "reference.txt").write_text('"' * 524288)
         self.git("add", ".")

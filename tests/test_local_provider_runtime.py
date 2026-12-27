@@ -794,6 +794,54 @@ class ProviderOwnerTests(unittest.TestCase):
             native.assert_not_called()
             self.assertEqual(self.claims(), 0)
 
+    def test_embedded_native_minima_are_decodable_and_one_byte_less_holds(self):
+        size = len(canonical_bytes({"bundle_digest": "0" * 64, "changes": {"new.py": "answer = 42\n"}}))
+        request = self.request(task_limits={"min_proposal_bytes": size})
+        for provider in ("claude-code", "antigravity"):
+            with self.subTest(provider=provider):
+                self.configure(provider)
+                report = self.service.provider_budget(provider, request=request)
+                required = report["capacity"]["required_minimum"]
+                limits = report["limits"] | required
+                previous = self.claims()
+                for key in ("max_record_bytes", "max_output_bytes"):
+                    self.configure(provider, limits=limits | {key: required[key] - 1})
+                    with patch.object(owner, "_process") as native:
+                        with self.assertRaises(CodeSenseiError) as caught:
+                            self.service.run_provider(provider, request=request)
+                        self.assertEqual(caught.exception.code, "provider_capacity_insufficient")
+                        self.assertIn(key, str(caught.exception))
+                        native.assert_not_called()
+                        self.assertEqual(self.claims(), previous)
+
+                def compact(init, terminal):
+                    if provider == "claude-code":
+                        init.pop("parent_tool_use_id")
+                        terminal.pop("parent_tool_use_id")
+                    else:
+                        init["conversation_id"] = "a"
+                        terminal["result"].update(conversation_id="a", response="")
+                        terminal["result"].pop("duration_seconds")
+                    records = [canonical_bytes(init), canonical_bytes(terminal)]
+                    self.assertEqual(max(map(len, records)), required["max_record_bytes"])
+                    stream = b"".join(line + b"\n" for line in records)
+                    self.assertEqual(len(stream), required["max_output_bytes"])
+                    return stream
+
+                self.configure(provider, limits=limits)
+                if provider == "antigravity":
+                    longer = str(self.root / ("longer-output-" * 14))
+                    with patch.object(owner, "_process") as native, self.assertRaises(CodeSenseiError) as caught:
+                        self.service.run_provider(provider, request=request, output=longer)
+                    self.assertEqual(caught.exception.code, "provider_capacity_insufficient")
+                    native.assert_not_called()
+                    self.assertEqual(self.claims(), previous)
+                with (patch(__name__ + ".wire", side_effect=compact),
+                      patch.object(owner, "_process", side_effect=self.process)):
+                    result = self.service.run_provider(provider, request=request)
+                self.assertEqual(result["state"], "proposal_ready")
+                self.assertEqual(self.claims(), previous + 1)
+
     def test_budget_cli_reports_short_native_timeout_and_required_headroom_without_dispatch(self):
         from contextlib import redirect_stdout
         from io import StringIO

@@ -23,7 +23,7 @@ from .provider_wire import loads_wire
 from .executors.antigravity_native import NativeAntigravityConfig, plan_native_turn
 from .executors.antigravity_native_protocol import NativeAntigravityDecoder, checked_native_schema
 from .executors.claude_local import create_adapter
-from .executors.claude_local_config import absolute_path, executable, model_name
+from .executors.claude_local_config import FORMATTER_FORMAT, absolute_path, executable, model_name
 from .executors.claude_local_protocol import response_schema
 from .executors.codex_protocol import CodexEventDecoder
 from .executors.codex_route import normalize_route, route_overrides, SUPPORTED_CLIENT_VERSIONS
@@ -307,6 +307,43 @@ def proposal_schema(config, binding):
     """Schema bytes must be materialized by the owner before a Codex claim."""
     config = _configuration(config)
     return _binding(config, binding)[1]
+
+
+def minimum_record_costs(config, plan, workspace):
+    """Return (fixed UTF-8 bytes, proposal copies) per mandatory JSONL record.
+
+    Omit optional telemetry and whitespace. The controller adds one LF for
+    each record and counts the separate Codex result against total capture.
+    """
+    provider = config["provider"]
+    cfg = config["adapter_configuration"]
+    # Only the encoded width matters. Real run and attempt IDs are UUIDs.
+    identity = "00000000-0000-4000-8000-000000000000"
+    if provider == "codex":
+        return [(len(b'{"thread_id":"a","type":"thread.started"}'), 0),
+                (len(b'{"type":"turn.completed"}'), 0)]
+    if provider == "antigravity":
+        _, schema = _binding(config, {
+            "provider": provider, "run_id": identity, "attempt_id": identity,
+            "requested_model": plan["model"], "requested_effort": plan["reasoning_effort"],
+            "context_policy": plan["context_policy"], "bundle_digest": plan["digest"],
+            "writable_outputs": plan["writable_outputs"], "artifact_format": plan["artifact_format"],
+        })
+        init = {"event": "init", "conversation_id": "a", "init": {
+            "cwd": str(workspace), "model": plan["model"], "tools": [],
+            "permission_mode": "request-review", "json_schema": schema}}
+        terminal = {"event": "result", "result": {
+            "conversation_id": "a", "status": "SUCCESS", "response": "", "num_turns": 1,
+            "structured_output": None}}
+    else:
+        init = {"type": "system", "subtype": "init", "session_id": identity,
+                "model": cfg["expected_reported_model"], "tools": []}
+        terminal = {"type": "result", "subtype": "success", "session_id": identity,
+                    "is_error": False, "permission_denials": [], "structured_output": None}
+        if cfg["format"] == FORMATTER_FORMAT:
+            from .executors.claude_local_formatter import minimum_record_costs as formatter_costs
+            return formatter_costs(init, terminal, plan["writable_outputs"])
+    return [(len(canonical_bytes(init)), 0), (len(canonical_bytes(terminal)) - len(b"null"), 1)]
 
 
 def adapter_invocation(config, prepared, prompt):

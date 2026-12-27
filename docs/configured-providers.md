@@ -343,9 +343,14 @@ that fits on its own can still exceed the input packet limit. The runner
 sends the exact prompt bytes measured during its fresh preparation.
 `capacity.blocking_limits` names the settings that cannot fit even the
 required minimum. The CLI returns 3 for this hold. Preparation and submission
-also refuse the task before a claim. A successful measurement gives a lower
-bound on required space. Additional native events, framing, escaping and the
-actual response can consume more. Model context and final fit remain unknown.
+also refuse the task before a claim. The minimum includes required native
+records and their line endings. Codex adds a separate result file. Claude
+includes its session and result fields, and its optional schema formatter
+requires four records and an escaped copy of the proposal. Antigravity echoes
+the schema and workspace in its initialization record. The budget uses the
+default output directory. A custom output path is measured before submission.
+Additional native events, framing, escaping and the actual response can
+consume more. Model context and final fit remain unknown.
 
 Use an independently chosen operation key and the currently observed revision for
 each control operation. A repeated matching operation returns its retained receipt;

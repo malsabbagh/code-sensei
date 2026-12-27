@@ -201,27 +201,41 @@ def _observe_request(config, request, *, session, mode, measurements=None):
         _measurements=measurements)
 
 
-def _capacity(config, plan):
+def _capacity(store, config, plan, *, output=None):
     """Prove impossible local envelopes only. Actual provider framing can cost more."""
     _adapters().check_artifact_format(config["provider"], plan["artifact_format"])
     selected = config["limits"]
     minimum = proposal_lower_bound(plan)
     required = max(minimum, task_limits_for(plan)["min_proposal_bytes"])
-    # All three decoders require separate initialization and terminal records.
-    # Codex writes a separate result file counted against the same capture.
-    # Claude and Antigravity embed the object in a structured_output field.
+    # The default run directory has fixed UUID width. Antigravity must echo
+    # the actual workspace and schema, including any custom output path.
+    workspace = None
+    if config["provider"] == "antigravity":
+        root = (store.root / "provider-output" / str(uuid.UUID(int=0)) if output is None
+                else _destination(output))
+        workspace = root / "workspace"
+    costs = _adapters().minimum_record_costs(config, plan, workspace)
     separate = config["provider"] == "codex"
-    record_overhead = 0 if separate else len(b'{"structured_output":}')
-    capture_overhead = (len(b'{"type":"thread.started","thread_id":""}\n{"type":"turn.completed"}\n')
-                        if separate else record_overhead + len(b"{}\n\n"))
+    capture_overhead = sum(fixed + 1 for fixed, _ in costs)
+    copies = sum(count for _, count in costs) + int(separate)
+    largest_record = max(fixed + count * required for fixed, count in costs)
     wire = selected["max_record_bytes"]
     if separate:
         wire = min(wire, _adapters().MAX_CODEX_RESULT_BYTES)
-    needed = {"max_proposal_bytes": required, "max_record_bytes": required + record_overhead,
-              "max_output_bytes": required + capture_overhead, "max_protocol_records": 2}
+        largest_record = max(largest_record, required)
+    ceiling = min(selected["max_proposal_bytes"], wire,
+                  (selected["max_output_bytes"] - capture_overhead) // copies)
+    for fixed, count in costs:
+        if count:
+            ceiling = min(ceiling, (wire - fixed) // count)
+        elif fixed > wire:
+            ceiling = 0
+    if selected["max_protocol_records"] < len(costs):
+        ceiling = 0
+    needed = {"max_proposal_bytes": required, "max_record_bytes": largest_record,
+              "max_output_bytes": required * copies + capture_overhead, "max_protocol_records": len(costs)}
     return {"envelope_lower_bound_bytes": minimum, "required_proposal_bytes": required,
-            "proposal_ceiling_bytes": max(0, min(selected["max_proposal_bytes"], wire - record_overhead,
-                                                selected["max_output_bytes"] - capture_overhead)),
+            "proposal_ceiling_bytes": max(0, ceiling),
             "result_wire_limit_bytes": wire, "separate_result_file": separate,
             "patch_limit_bytes": _adapters().patch_limit(config["format"]),
             "prompt_limit_bytes": MAX_DOCUMENT_BYTES, "plan_limit_bytes": MAX_DOCUMENT_BYTES,
@@ -236,13 +250,13 @@ def _outbound_prompt(plan):
 
 
 def prepare(store, provider, *, request, _sanitization_session=None, _sanitization_mode=None,
-            _route_configuration_digest=None, _prompt_out=None):
+            _route_configuration_digest=None, _prompt_out=None, _output=None):
     """Observe explicit source roles. No output, claim or provider subprocess."""
     config = _configuration(store, provider)
     if _route_configuration_digest is not None and config["digest"] != _route_configuration_digest:
         _fail("provider_configuration_changed", "The selected model configuration changed before planning.")
     plan = _observe_request(config, request, session=_sanitization_session, mode=_sanitization_mode)
-    capacity = _capacity(config, plan)
+    capacity = _capacity(store, config, plan, output=_output)
     if capacity["blocking_limits"]:
         reasons = ", ".join(f"{k}={config['limits'][k]} requires at least {capacity['required_minimum'][k]}"
                             for k in capacity["blocking_limits"])
@@ -267,7 +281,7 @@ def budget(store, provider, *, request):
     limits = ProviderLimits.from_dict(config["limits"])
     chosen = plan.get("task_limits", {})
     native_timeout = config["adapter_configuration"].get("print_timeout_seconds")
-    capacity = _capacity(config, plan)
+    capacity = _capacity(store, config, plan)
     return {"provider": provider, "model_free": True, "controller_submissions": 0,
             "state": "blocked" if capacity["blocking_limits"] else "measured",
             "profile": config["format"], "configuration_digest": config["digest"],
@@ -425,6 +439,7 @@ def run(store, provider, *, request, output=None, _run_id=None, _admit=None, _de
         provider,
         request=request,
         _prompt_out=rendered,
+        _output=output,
         _sanitization_session=sanitization_session if sanitization_mode == "sanitize-and-continue" else None,
         _sanitization_mode=sanitization_mode,
         _route_configuration_digest=config["digest"],
@@ -809,6 +824,7 @@ def run_once(store, provider, *, request, output, key,
         store,
         provider,
         request=request,
+        _output=output,
         _sanitization_session=sanitization_session if sanitization_mode == "sanitize-and-continue" else None,
         _sanitization_mode=sanitization_mode,
         _route_configuration_digest=_route_configuration_digest,

@@ -70,6 +70,32 @@ class ClaudeFormatterTests(unittest.TestCase):
             self.assertEqual(exc.effect_outcome, "uncertain")
         return dec.finish(exit_code)
 
+    def test_four_required_records_match_the_compact_formatter_budget(self):
+        from code_sensei.local_provider_adapters import minimum_record_costs
+
+        init, call, ack, result = copy.deepcopy([self.init, self.call, self.ack, self.result])
+        proposal = {"bundle_digest": self.b["bundle_digest"], "changes": {"new.txt": ""}}
+        for index, event in enumerate((init, call, ack, result)):
+            event["uuid"] = str(index)
+        call["timestamp"] = ack["timestamp"] = 0
+        call["message"].update(id="a", usage={"input_tokens": 0, "output_tokens": 0})
+        call["message"]["content"][0].update(id="call_a", input=proposal)
+        ack["message"]["content"][0]["tool_use_id"] = "call_a"
+        result.update(structured_output=proposal, result=canonical_bytes(proposal).decode())
+        del result["usage"]["output_tokens"]
+        usage = result["modelUsage"][self.selected]
+        for key in usage.keys() - {"canonicalModel", "provider"}:
+            usage[key] = 0
+        costs = minimum_record_costs(self.cfg, self.b, None)
+        frames = list(map(canonical_bytes, (init, call, ack, result)))
+        self.assertEqual([fixed + count * len(canonical_bytes(proposal)) for fixed, count in costs],
+                         list(map(len, frames)))
+        native = decoder(self.cfg, self.b, self.cfg["limits"] | {
+            "max_record_bytes": max(map(len, frames)), "max_protocol_records": 4,
+            "max_output_bytes": sum(map(len, frames)) + 4})
+        native.feed("stdout", b"\n".join(frames) + b"\n")
+        self.assertEqual(native.finish(0)["structured_result"], proposal)
+
     def test_one_bound_formatter_proposal_through_owned_projection(self):
         plan = adapter_invocation(self.cfg, self.b, b"synthetic")
         self.assertEqual(plan["argv"][plan["argv"].index("--tools") + 1], "")
