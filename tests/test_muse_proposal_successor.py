@@ -18,7 +18,7 @@ import test_muse_malformed_successor as fixtures
 def fixture(*, size=33000, mutation=None, response=None):
     class Fixture(fixtures.MalformedSuccessorTests):
         def make_original(self):
-            self.service.configure_provider('muse', {'executable':str(self.fixture.binary),
+            self.service.configure_provider('muse', {'model':'muse-wonder-full-1.0','executable':str(self.fixture.binary),
                 'account_home':str(self.fixture.home),'muse_home':str(self.fixture.data),
                 'capture_profile':'megabyte-proposal','attempt_seconds':1440,'max_proposal_bytes':32768,
                 'response_contract':schema.CONTRACT})

@@ -38,7 +38,7 @@ class EnvelopeTests(unittest.TestCase):
         self.native=self.root/'native';self.native.write_text('Non-executed native fixture.\n');self.native.chmod(0o700)
         self.home=self.root/'home';self.home.mkdir();self.data=self.root/'data/muse';self.data.mkdir(parents=True)
         self.service=self.enterContext(RunService(self.root/'state'))
-        self.input={'executable':str(self.native),'account_home':str(self.home),'muse_home':str(self.data)}
+        self.input={'model':'muse-wonder-full-1.0','executable':str(self.native),'account_home':str(self.home),'muse_home':str(self.data)}
 
     def test_fixed_opt_in_profile_and_typed_bounds(self):
         self.service.configure_provider('muse',{**self.input,'capture_profile':'implementation'})
@@ -163,7 +163,7 @@ class CaptureSuccessorTests(unittest.TestCase):
                 output_limited=True,failure_code=None,to_dict=lambda:info)
         with patch.object(muse,'run_foreground_experiment',side_effect=overflow):self.c.original_at(720,max_proposal_bytes=65536)
         self.original=self.c.original
-        self.service.configure_provider('muse',{'executable':str(self.c.binary),'account_home':str(self.c.home),
+        self.service.configure_provider('muse',{'model':'muse-wonder-full-1.0','executable':str(self.c.binary),'account_home':str(self.c.home),
             'muse_home':str(self.c.data),'capture_profile':'implementation'})
 
     def plan(self,record=None,reason='capture'):
@@ -204,7 +204,7 @@ class CaptureSuccessorTests(unittest.TestCase):
         def changed(argv,**options):
             callback=options['on_spawn']
             def gate(receipt):
-                self.service.configure_provider('muse',{'executable':str(self.c.binary),'account_home':str(self.c.home),
+                self.service.configure_provider('muse',{'model':'muse-wonder-full-1.0','executable':str(self.c.binary),'account_home':str(self.c.home),
                     'muse_home':str(self.c.data),'capture_profile':'implementation','context':'native-only'})
                 callback(receipt)
             options['on_spawn']=gate;return owner(argv,**options)

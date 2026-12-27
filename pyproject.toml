@@ -10,7 +10,7 @@ readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
 requires-python = ">=3.11,<3.15"
-dependencies = ["jsonschema>=4.26,<5"]
+dependencies = ["jsonschema>=4.26,<5", "PyYAML>=6.0.3,<7"]
 
 [project.optional-dependencies]
 review = ["review-sensei==0.9.5"]

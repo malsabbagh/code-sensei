@@ -183,6 +183,23 @@ class StagedRunnerTest(unittest.TestCase):
         self.addCleanup(self.store.close)
         self.addCleanup(self._tmp.cleanup)
 
+    def test_new_staged_pair_cannot_inherit_former_capabilities(self):
+        repo, base = _init_repo(self.root)
+        config = _config()
+        (repo / ".sensei.yml").write_text(
+            "schema: 1\nllm:\n  tools:\n    code:\n      stages:\n"
+            "        coder: {provider: codex, model: another-coder}\n",
+            encoding="utf-8",
+        )
+        with mock.patch("code_sensei.staged_runner._invoke_stage") as dispatch:
+            with self.assertRaises(CodeSenseiError) as caught:
+                run_staged_workflow(
+                    self.store, repository=repo, base_commit=base, config=config, task=_task(),
+                    run_id=str(uuid.uuid4()), operation_key="missing-exact-capability",
+                )
+        dispatch.assert_not_called()
+        self.assertEqual(caught.exception.code, "stage_route_unavailable")
+
     def test_full_cycle_with_deliberate_defect_repair_handoff_and_replay(self) -> None:
         repo, base = _init_repo(self.root, with_secret=True)
         run_id = str(uuid.uuid4())
@@ -370,8 +387,18 @@ class StagedRunnerTest(unittest.TestCase):
         self.assertEqual(len(calls), 0)
         self.assertEqual(replayed["handoff"]["digest"], result["handoff"]["digest"])
 
-        # Replay via replay_staged_workflow matches identically.
-        replayed2 = replay_staged_workflow(self.store, run_id=run_id)
+        # Replay consumes the original receipts, not ambient settings; use
+        # the cross-tool fixture's changed-env case against actual durable data.
+        vectors = json.loads((Path(__file__).parent / "fixtures/llm-routing/route-conformance-v1.json").read_bytes())
+        vector = next(item for item in vectors["vectors"] if item["id"] == "replay_retains_original_identity")
+        with mock.patch.dict(os.environ, vector["env_after_admission"]), mock.patch(
+                "code_sensei.llm_routing.CodeRouteOverrides.load") as resolve:
+            replayed2 = replay_staged_workflow(self.store, run_id=run_id)
+        resolve.assert_not_called()
+        admitted = result["stage_receipts"]["Coder"]["receipts"][-1]["requested_route"]
+        replayed_route = replayed2["stage_receipts"]["Coder"]["receipts"][-1]["requested_route"]
+        self.assertEqual(admitted, replayed_route)
+        self.assertEqual(replayed2["new_model_calls"], vector["expect"]["replay_calls"])
         self.assertTrue(replayed2["replayed"])
         self.assertEqual(replayed2["new_model_calls"], 0)
         self.assertEqual(replayed2["handoff"]["digest"], result["handoff"]["digest"])

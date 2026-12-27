@@ -49,6 +49,7 @@ from .delivery_integrity import (
     verify_delivery_integrity_receipt,
 )
 from .errors import CodeSenseiError
+from .llm_routing import CodeRouteOverrides
 from .persona_workflow import (
     ADVISORY_KIND,
     ADVISORY_OUTPUT_WIRE_SCHEMA,
@@ -2727,6 +2728,7 @@ def _run_staged_workflow(
     before_dispatch: Callable[[], None] | None = None,
     exact_modify_path: str | None = None,
     executable_pin: tuple[str, str] | None = None,
+    _resolved_workflow: tuple[dict[str, Any], dict[str, dict[str, Any]]] | None = None,
 ) -> dict[str, Any]:
     """Execute the full live staged workflow with optional overlay, stage reuse, bounded repair, and #138 reconciliation."""
     run_id = _uuid_str(run_id, "run_id")
@@ -2751,11 +2753,14 @@ def _run_staged_workflow(
 
     # Resolve effective workflow (default or overlaid) upfront BEFORE any Git
     # worktree or model call — zero hidden fallback guaranteed.
-    effective_wf, runtime_map = resolve_effective_workflow_runtime(
+    # A guarded architecture plan already has an explicit approved route.
+    effective_wf, runtime_map = _resolved_workflow or resolve_effective_workflow_runtime(
         norm_config,
         overlay=overlay,
         overlay_dir=overlay_dir,
         available_routes=available_routes,
+        repository=repository,
+        routing=CodeRouteOverrides.load(environ={}) if executable_pin is not None else None,
     )
     if os.name != "posix" and any(s["kind"] == ADVISORY_KIND for s in effective_wf["stages"]):
         _refuse("staged_dispatch_guard_unavailable", "Advisory dispatch requires the owned process guard.")
@@ -4595,12 +4600,14 @@ def reconcile_staged_workflow(
 
     norm_config = validate_stage_config(config)
     config_digest = digest(norm_config, exclude_digest=False)
-    effective_wf, _ = resolve_effective_workflow_runtime(
+    resolved_workflow = resolve_effective_workflow_runtime(
         norm_config,
         overlay=overlay,
         overlay_dir=overlay_dir,
         available_routes=available_routes,
+        repository=repository,
     )
+    effective_wf, _ = resolved_workflow
     advisory_specs = {s["id"]: s for s in effective_wf["stages"] if s["kind"] == ADVISORY_KIND}
     overlay_sha256 = effective_wf["overlay_sha256"]
     effective_workflow_digest = effective_wf["effective_workflow_digest"]
@@ -5056,6 +5063,7 @@ def reconcile_staged_workflow(
                 resume_interrupted=True,
                 _checkpoint_hook=_checkpoint_hook,
                 _reconcile_ctx={"stages": stages},
+                _resolved_workflow=resolved_workflow,
             )
             after_counters = dict((store.setting(_ckpt_key(run_id)) or {}).get("counters") or {})
             res["reconciled"] = True

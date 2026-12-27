@@ -66,7 +66,7 @@ class ExperimentalMuseTests(unittest.TestCase):
         self.calls=[]
 
     def configure(self,**values):
-        return self.service.configure_provider('muse',{'executable':str(self.binary),'account_home':str(self.home),'muse_home':str(self.data),**values})
+        return self.service.configure_provider('muse',{'model':'muse-wonder-full-1.0','executable':str(self.binary),'account_home':str(self.home),'muse_home':str(self.data),**values})
 
     def journal_rows(self):
         return [{'payload': {'kind': 'metadata', 'record': {'provider_id': 'meta', 'model_id': 'muse-wonder-full-1.0'}}},
@@ -868,7 +868,7 @@ class ExperimentalMuseTests(unittest.TestCase):
 
     def test_cli_configure_and_run_use_same_normal_service(self):
         from code_sensei.cli import main
-        config=self.root/'config.json';config.write_bytes(canonical_bytes({'executable':str(self.binary),'account_home':str(self.home),'muse_home':str(self.data)}))
+        config=self.root/'config.json';config.write_bytes(canonical_bytes({'model':'muse-wonder-full-1.0','executable':str(self.binary),'account_home':str(self.home),'muse_home':str(self.data)}))
         def cli(args):
             output=io.StringIO()
             with contextlib.redirect_stdout(output):code=main(['--json','--state-dir',str(self.root/'state'),*args])

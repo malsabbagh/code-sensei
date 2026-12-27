@@ -88,6 +88,26 @@ def capabilities(store):
     return result
 
 
+def resolve_route(store, *, repository, provider=None, model=None):
+    """Preview an exact available binding for a new sealed request; no calls."""
+    from .llm_routing import AUTOFIX_ROLE, CodeRouteOverrides
+
+    explicit = {k: v for k, v in (("provider", provider), ("model", model)) if v is not None}
+    routing = CodeRouteOverrides.load(repository)
+    selected_provider = routing.select_provider(AUTOFIX_ROLE, explicit=explicit)
+    profile = next((profile for profile in capabilities(store)["profiles"]
+                    if profile["provider"] == selected_provider), None)
+    if profile is None or not profile["available"]:
+        raise CodeSenseiError("llm_route_incompatible", "No available native AutoFix profile matches the selected provider.",
+                              exit_code=2, effect_outcome="not_sent")
+    native = {key: profile[key] for key in ("provider", "model")}
+    selected = routing.resolve(AUTOFIX_ROLE, native_default=native, explicit=explicit)
+    if selected.model != profile["model"]:
+        raise CodeSenseiError("llm_route_incompatible", "Configure an exact native AutoFix profile for the requested model.",
+                              exit_code=2, effect_outcome="not_sent")
+    return {**profile, "source": selected.source}
+
+
 @dataclass(frozen=True)
 class _Binding:
     request: dict

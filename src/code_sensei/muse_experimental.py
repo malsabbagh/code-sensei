@@ -103,7 +103,9 @@ def configure(store, value):
     native_roots["XDG_DATA_HOME"] = str(muse_home.parent)
     if not home.is_dir():
         _fail("provider_config_invalid", "Select the existing account HOME directory.")
-    model = value.get("model", "muse-wonder-full-1.0")
+    model = value.get("model")
+    if model is None:
+        _fail("llm_route_unconfigured", "Configure an explicit model for the native Muse proposal profile.")
     effort = value.get("reasoning_effort", "high")
     context = value.get("context", "include")
     profile = value.get("capture_profile")

@@ -180,9 +180,12 @@ def _resolve_sanitization_mode(request, override=None):
     return mode
 
 
-def prepare(store, provider, *, request, _sanitization_session=None, _sanitization_mode=None):
+def prepare(store, provider, *, request, _sanitization_session=None, _sanitization_mode=None,
+            _route_configuration_digest=None):
     """Observe explicit source roles. No output, claim or provider subprocess."""
     config = _configuration(store, provider)
+    if _route_configuration_digest is not None and config["digest"] != _route_configuration_digest:
+        _fail("provider_configuration_changed", "The selected model configuration changed before planning.")
     if type(request) is not dict:
         _fail("provider_task_invalid", "Supply a scoped repository task request.")
     required = {"repository", "base_commit", "task", "writable_paths"}
@@ -325,7 +328,8 @@ def _execute_codex(config, prepared, *, workspace, output_dir, owner, mode, thre
 
 
 def run(store, provider, *, request, output=None, _run_id=None, _admit=None, _deadline_ms=None,
-        _sanitization_backend=None, _sanitization_session=None, _sanitization_mode=None, _restriction_hook=None):
+        _sanitization_backend=None, _sanitization_session=None, _sanitization_mode=None, _restriction_hook=None,
+        _route_configuration_digest=None):
     """Internal reserved runs supply a UUID, an idempotent gate and a UTC epoch-ms deadline together."""
     if any(value is not None for value in (_run_id, _admit, _deadline_ms)):
         try:
@@ -341,6 +345,8 @@ def run(store, provider, *, request, output=None, _run_id=None, _admit=None, _de
         _fail("provider_platform_unsupported", "The configured process owner currently supports macOS and Linux.")
     sanitization_mode = _resolve_sanitization_mode(request, _sanitization_mode)
     config = _configuration(store, provider)
+    if _route_configuration_digest is not None and config["digest"] != _route_configuration_digest:
+        _fail("provider_configuration_changed", "The selected model configuration changed before launch.")
     native_binding = _check_native_roots(store, config)
     run_id, attempt = _run_id or identifier(), identifier()
     if sanitization_mode == "sanitize-and-continue":
@@ -358,6 +364,7 @@ def run(store, provider, *, request, output=None, _run_id=None, _admit=None, _de
         request=request,
         _sanitization_session=sanitization_session if sanitization_mode == "sanitize-and-continue" else None,
         _sanitization_mode=sanitization_mode,
+        _route_configuration_digest=_route_configuration_digest,
     )
     if _admit is not None:
         _admit(config, plan)
@@ -716,7 +723,8 @@ def read_operation(store, provider, *, request, output, key,
 
 def run_once(store, provider, *, request, output, key,
              expected_plan_digest=None, expected_configuration_digest=None, handoff_digest=None, _autofix=None,
-             _sanitization_session=None, _sanitization_backend=None, _sanitization_mode=None, _restriction_hook=None):
+             _sanitization_session=None, _sanitization_backend=None, _sanitization_mode=None, _restriction_hook=None,
+             _route_configuration_digest=None):
     """Reserve an ordinary implementation handle before the first external effect."""
     expected = (expected_plan_digest, expected_configuration_digest)
     subject = None if _autofix is None else _autofix.request_sha256
@@ -727,6 +735,8 @@ def run_once(store, provider, *, request, output, key,
                                 expected=expected, handoff_digest=handoff_digest, autofix_digest=subject)
     sanitization_mode = _resolve_sanitization_mode(request, _sanitization_mode)
     config = _configuration(store, provider)
+    if _route_configuration_digest is not None and config["digest"] != _route_configuration_digest:
+        _fail("provider_configuration_changed", "The selected model configuration changed before reservation.")
     sanitization_session = _sanitization_session
     if sanitization_session is None and sanitization_mode == "sanitize-and-continue":
         sanitization_session = SanitizationSession(
@@ -740,6 +750,7 @@ def run_once(store, provider, *, request, output, key,
         request=request,
         _sanitization_session=sanitization_session if sanitization_mode == "sanitize-and-continue" else None,
         _sanitization_mode=sanitization_mode,
+        _route_configuration_digest=_route_configuration_digest,
     )
     with store.transaction() as db:
         previous = store.setting(name)
@@ -776,4 +787,5 @@ def run_once(store, provider, *, request, output, key,
                _sanitization_backend=_sanitization_backend,
                _sanitization_session=sanitization_session,
                _sanitization_mode=sanitization_mode,
-               _restriction_hook=_restriction_hook)
+               _restriction_hook=_restriction_hook,
+               _route_configuration_digest=_route_configuration_digest)

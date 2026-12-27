@@ -29,6 +29,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 from .errors import CodeSenseiError
+from .llm_routing import STAGED_ROLE_IDS, CodeRouteOverrides
 from .staged_workflow import (
     ADVISORY_INPUT_SCHEMA,
     ADVISORY_OUTPUT_SCHEMA,
@@ -47,7 +48,7 @@ from .staged_workflow import (
     _sha256_text,
     _validate_schema,
     resolve_route_entry,
-    resolve_stage_route,
+    select_stage_route_entry,
     validate_stage_config,
 )
 from .validation import canonical_bytes, digest, loads, screen_sensitive
@@ -655,56 +656,46 @@ def _resolve_route_spec(
     default_to_stage_override: str | None,
     available_routes: Any,
     required_capabilities: tuple[str, ...],
+    routing: CodeRouteOverrides,
 ) -> tuple[dict[str, Any], str]:
-    """Resolve a route via shared route validation with zero silent fallback."""
+    """Resolve an overlay's native route underneath the common override layers."""
     named_routes = norm_config.get("named_routes", {})
-    if route_spec is not None:
-        if type(route_spec) is str:
-            if route_spec not in named_routes:
-                _refuse(
-                    "persona_route_unknown",
-                    f"Unknown named_routes reference {route_spec!r} for stage {stage_label!r}.",
-                    exit_code=2,
-                )
-            raw_route = copy.deepcopy(named_routes[route_spec])
-            source = f"named_route:{route_spec}"
-        else:
-            raw_route = copy.deepcopy(route_spec)
-            source = "persona_overlay"
-        resolved = resolve_route_entry(
-            raw_route,
-            label=stage_label,
-            source=source,
-            available_routes=available_routes,
-            required_capabilities=required_capabilities,
-            method_version=norm_config["method_version"],
-            prompt_version=norm_config["prompt_versions"].get(stage_label, "1.0"),
-            qualified_skills=norm_config["qualified_skills"].get(stage_label, []),
-        )
-        return resolved, source
-
-    if default_to_stage_override is not None:
-        resolved = resolve_stage_route(
-            norm_config,
-            default_to_stage_override,
-            available_routes=available_routes,
-            required_capabilities=required_capabilities,
-        )
-        return resolved, resolved["source"]
-
-    # Advisory specialist without explicit route defaults to config["default_route"].
-    default_route = copy.deepcopy(norm_config["default_route"])
+    if type(route_spec) is str:
+        if route_spec not in named_routes:
+            _refuse(
+                "persona_route_unknown",
+                f"Unknown named_routes reference {route_spec!r} for stage {stage_label!r}.",
+                exit_code=2,
+            )
+        native_route = named_routes[route_spec]
+        native_source = f"named_route:{route_spec}"
+    elif route_spec is not None:
+        native_route = route_spec
+        native_source = "persona_overlay"
+    else:
+        native_route = norm_config["stage_overrides"].get(default_to_stage_override)
+        native_source = "stage_override"
+    role = STAGED_ROLE_IDS[default_to_stage_override] if default_to_stage_override else f"advisory-{stage_label}"
+    raw_route, source = select_stage_route_entry(
+        routing,
+        role,
+        native_route,
+        norm_config.get("default_route"),
+        native_source,
+        named_routes=named_routes,
+        available_routes=available_routes,
+    )
     resolved = resolve_route_entry(
-        default_route,
+        raw_route,
         label=stage_label,
-        source="default_route",
+        source=source,
         available_routes=available_routes,
         required_capabilities=required_capabilities,
         method_version=norm_config["method_version"],
-        prompt_version="1.0",
-        qualified_skills=(),
+        prompt_version=norm_config["prompt_versions"].get(stage_label, "1.0"),
+        qualified_skills=norm_config["qualified_skills"].get(stage_label, []),
     )
-    return resolved, "default_route"
+    return resolved, source
 
 
 def _format_public_route(resolved: dict[str, Any], source: str) -> dict[str, Any]:
@@ -750,6 +741,8 @@ def resolve_effective_workflow_runtime(
     overlay: dict[str, Any] | str | Path | None = None,
     overlay_dir: str | Path | None = None,
     available_routes: Any = None,
+    repository: str | Path | None = None,
+    routing: CodeRouteOverrides | None = None,
 ) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
     """Resolve both the public effective-workflow document and internal prompt runtime map.
 
@@ -762,6 +755,9 @@ def resolve_effective_workflow_runtime(
     overlay_sha256 = loaded["overlay_sha256"] if loaded is not None else None
     ov_overrides = loaded["overrides"] if loaded is not None else {}
     ov_add = loaded["add"] if loaded is not None else []
+    if routing is None:
+        routing = CodeRouteOverrides.load(repository, stages=tuple(f"advisory-{spec['id']}" for spec in ov_add))
+
 
     # Group advisory additions by their `before` built-in stage, preserving declaration order.
     adds_before: dict[str, list[dict[str, Any]]] = {name: [] for name in BUILTIN_STAGES}
@@ -785,6 +781,7 @@ def resolve_effective_workflow_runtime(
                 default_to_stage_override=None,
                 available_routes=available_routes,
                 required_capabilities=("structured_output",),
+                routing=routing,
             )
             public_route = _format_public_route(resolved_r, r_source)
             producers_ordered: list[str] = []
@@ -842,6 +839,7 @@ def resolve_effective_workflow_runtime(
             default_to_stage_override=builtin_name,
             available_routes=available_routes,
             required_capabilities=req_caps,
+            routing=routing,
         )
         public_route = _format_public_route(resolved_r, r_source)
 
@@ -929,6 +927,7 @@ def resolve_effective_workflow(
     overlay: dict[str, Any] | str | Path | None = None,
     overlay_dir: str | Path | None = None,
     available_routes: Any = None,
+    repository: str | Path | None = None,
 ) -> dict[str, Any]:
     """Resolve the closed public ``sensei.code.effective-workflow/1.0`` plan."""
     effective, _ = resolve_effective_workflow_runtime(
@@ -936,6 +935,7 @@ def resolve_effective_workflow(
         overlay=overlay,
         overlay_dir=overlay_dir,
         available_routes=available_routes,
+        repository=repository,
     )
     return effective
 
@@ -946,6 +946,7 @@ def explain_staged_workflow(
     overlay: dict[str, Any] | str | Path | None = None,
     overlay_dir: str | Path | None = None,
     available_routes: Any = None,
+    repository: str | Path | None = None,
 ) -> dict[str, Any]:
     """Offline, zero-call, zero-write inspection of the effective staged workflow."""
     return resolve_effective_workflow(
@@ -953,6 +954,7 @@ def explain_staged_workflow(
         overlay=overlay,
         overlay_dir=overlay_dir,
         available_routes=available_routes,
+        repository=repository,
     )
 
 

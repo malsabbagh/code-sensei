@@ -67,6 +67,9 @@ The [handoff guide](docs/handoff-campaign.md) includes the opt-in configured
 phase commands, their host and route limits, and the installed candidate
 receipt that Manager can retain after a manually reviewed proposal.
 
+See [explicit LLM routing](docs/llm-routing.md) for local, repository, tool,
+and per-stage selection and precedence.
+
 ## Run a configured Muse provider
 
 Create a local JSON config containing the direct native executable path. Muse keeps

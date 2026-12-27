@@ -175,6 +175,19 @@ class AutofixInstalledTests(unittest.TestCase):
         log = self.root / "count"
         return len(log.read_text().splitlines()) if log.exists() else 0
 
+    def test_autofix_route_selects_exact_profile_without_calling(self):
+        profile, = self.cli("autofix", "capabilities")["profiles"]
+        result = self.cli("autofix", "route", "--repository", self.repo, expected=2)
+        self.assertEqual(result["errors"][0]["code"], "llm_route_unconfigured")
+        self.env["SENSEI_CODE_AUTOFIX_PROPOSAL_PROVIDER"] = profile["provider"]
+        self.env["SENSEI_CODE_AUTOFIX_PROPOSAL_MODEL"] = profile["model"]
+        selected = self.cli("autofix", "route", "--repository", self.repo)
+        self.assertEqual(selected["configuration_sha256"], profile["configuration_sha256"])
+        self.assertEqual(selected["source"], "env.stage")
+        rejected = self.cli("autofix", "route", "--repository", self.repo, "--model", "other", expected=2)
+        self.assertEqual(rejected["errors"][0]["code"], "llm_route_incompatible")
+        self.assertEqual(self.count(), 0)
+
     def test_installed_capabilities_do_not_dispatch_initialize_or_default(self):
         missing = self.root / "missing"
         self.cli("autofix", "capabilities", state=missing, expected=4)

@@ -30,6 +30,7 @@ from typing import Any, Callable
 from jsonschema import Draft202012Validator
 
 from .errors import CodeSenseiError
+from .llm_routing import STAGED_ROLE_IDS, CodeRouteOverrides
 from .sanitization import SanitizationSession
 from .validation import canonical_bytes, digest, loads, screen_sensitive
 
@@ -463,7 +464,7 @@ def validate_stage_config(config: dict[str, Any]) -> dict[str, Any]:
     screen_sensitive(config)
     _validate_schema("staged-workflow-config-v1.schema.json", config, code="stage_route_invalid")
 
-    default_route = _normalize_route(config["default_route"], "default_route")
+    default_route = _normalize_route(config["default_route"], "default_route") if "default_route" in config else None
     overrides: dict[str, dict[str, Any]] = {}
     for stage, route in config.get("stage_overrides", {}).items():
         if stage not in STAGES:
@@ -482,7 +483,7 @@ def validate_stage_config(config: dict[str, Any]) -> dict[str, Any]:
 
     normalized: dict[str, Any] = {
         "schema": STAGE_CONFIG_SCHEMA,
-        "default_route": default_route,
+        **({"default_route": default_route} if default_route is not None else {}),
         "stage_overrides": overrides,
         "qualified_skills": skills,
         "method_version": _nonempty_str(config.get("method_version", "1.0"), "method_version", code="stage_route_invalid"),
@@ -589,30 +590,66 @@ def resolve_route_entry(
     }
 
 
+def select_stage_route_entry(
+    routing: CodeRouteOverrides,
+    stage: str,
+    native_stage: dict[str, Any] | None,
+    native_default: dict[str, Any] | None,
+    native_source: str,
+    *,
+    named_routes: dict[str, dict[str, Any]],
+    available_routes: Any,
+) -> tuple[dict[str, Any], str]:
+    """Resolve the pair, then use only capabilities bound to that exact pair."""
+    selected = routing.resolve(stage, native=native_stage, native_default=native_default)
+    source = selected.source
+    if selected.provider_source.startswith("native.") and selected.model_source.startswith("native."):
+        source = native_source if selected.model_source == "native.stage" else "default_route"
+
+    def matches(route: Any) -> bool:
+        return (type(route) is dict and route.get("provider") == selected.provider
+                and route.get("model") == selected.model)
+
+    for candidate in (native_stage, native_default):
+        if matches(candidate):
+            return copy.deepcopy(candidate), source
+    # A different pair cannot inherit another model's harness, profile, health,
+    # or capabilities. It must have its own declared capability evidence.
+    matches_by_digest: dict[str, dict[str, Any]] = {}
+    for candidate in [*named_routes.values(), *(available_routes or ())]:
+        if matches(candidate):
+            route = _normalize_route(candidate, "available_route")
+            matches_by_digest[digest(route)] = route
+    if len(matches_by_digest) > 1:
+        _refuse("stage_route_unavailable", "Multiple capability records match the selected Code model route.")
+    if matches_by_digest:
+        return next(iter(matches_by_digest.values())), source
+    _refuse("stage_route_unavailable", "Select capability evidence for the exact requested Code provider/model.")
+    raise AssertionError("unreachable")
+
+
 def resolve_stage_route(
     config: dict[str, Any],
     stage: str,
     *,
     available_routes: Any = None,
     required_capabilities: tuple[str, ...] | list[str] = (),
+    routing: CodeRouteOverrides | None = None,
 ) -> dict[str, Any]:
-    """Resolve the exact route for a stage with zero hidden fallback.
-
-    An explicit ``stage_overrides[stage]`` that is unavailable, unqualified, or
-    missing required capabilities fails closed with ``stage_route_unavailable``;
-    it never falls back to ``default_route``.
-    """
+    """Resolve a route without dispatch, preserving explicit plan callers by default."""
     normalized = validate_stage_config(config)
     if stage not in STAGES:
         _refuse("stage_route_invalid", f"Unsupported stage {stage!r}; expected one of {list(STAGES)}.", exit_code=2)
 
-    if stage in normalized["stage_overrides"]:
-        route = copy.deepcopy(normalized["stage_overrides"][stage])
-        source = "stage_override"
-    else:
-        route = copy.deepcopy(normalized["default_route"])
-        source = "default_route"
-
+    route, source = select_stage_route_entry(
+        routing or CodeRouteOverrides.load(environ={}),
+        STAGED_ROLE_IDS[stage],
+        normalized["stage_overrides"].get(stage),
+        normalized.get("default_route"),
+        "stage_override",
+        named_routes=normalized.get("named_routes", {}),
+        available_routes=available_routes,
+    )
     return resolve_route_entry(
         route,
         label=stage,

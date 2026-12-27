@@ -48,7 +48,7 @@ class ExpandedCaptureTests(unittest.TestCase):
         self.configure()
 
     def configure(self, **changes):
-        return self.service.configure_provider('muse', {'executable': str(self.c.binary), 'account_home': str(self.c.home),
+        return self.service.configure_provider('muse', {'model':'muse-wonder-full-1.0','executable': str(self.c.binary), 'account_home': str(self.c.home),
             'muse_home': str(self.c.data), 'capture_profile': 'megabyte-proposal', 'attempt_seconds': 1440, **changes})
 
     def overflow(self, argv, **options):

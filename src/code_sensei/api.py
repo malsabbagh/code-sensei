@@ -99,6 +99,10 @@ class RunService:
         from .autofix import capabilities
         return capabilities(self._store)
 
+    def resolve_autofix_route(self, *, repository, provider=None, model=None):
+        from .autofix import resolve_route
+        return resolve_route(self._store, repository=repository, provider=provider, model=model)
+
     def autofix_propose(self, *, request, repository):
         from .autofix import propose
         return propose(self._store, request, repository=repository)
@@ -130,27 +134,89 @@ class RunService:
         from .muse_experimental import budget
         return budget(self._store, request=request)
 
-    def run_provider(self, provider="muse", *, bundle=None, request=None, output=None, operation_key=None,
+    def run_provider(self, provider=None, *, model=None, bundle=None, request=None, output=None, operation_key=None,
                      expected_plan_digest=None, expected_configuration_digest=None, handoff_digest=None):
-        if ((expected_plan_digest is not None or expected_configuration_digest is not None or handoff_digest is not None)
-                and (provider == "muse" or operation_key is None)):
+        from . import local_provider_runtime as owner
+        from .llm_routing import CodeRouteOverrides, PROPOSAL_ROLE
+        from .store import key_check
+
+        if (bundle is None) == (request is None):
+            raise CodeSenseiError("provider_task_invalid", "Choose one prepared bundle or request.", exit_code=3)
+        if operation_key is not None:
+            key_check(operation_key)
+            previous = self._store.setting("configured-provider-operation:" + operation_key)
+            if previous is not None:
+                # A route change is never a reason to resubmit a reserved task.
+                # Use only the profile retained by the original native owner.
+                configuration_digest = previous.get("configuration_digest") if isinstance(previous, dict) else None
+                configuration = self._store.setting("provider-config:" + configuration_digest) \
+                    if isinstance(configuration_digest, str) else None
+                if (not isinstance(configuration, dict) or configuration.get("digest") != configuration_digest
+                        or configuration_digest != digest(configuration)
+                        or configuration.get("provider") not in owner.PROVIDERS
+                        or not isinstance(configuration.get("adapter_configuration"), dict)
+                        or not isinstance(configuration["adapter_configuration"].get("model"), str)):
+                    raise CodeSenseiError("provider_history_conflict", "Preserve the original configured operation.",
+                                          exit_code=5, effect_outcome="uncertain")
+                admitted_provider = configuration["provider"]
+                admitted_model = configuration["adapter_configuration"]["model"]
+                if provider not in (None, admitted_provider) or model not in (None, admitted_model):
+                    raise CodeSenseiError("operation_key_conflict", "Use the originally admitted provider and model.",
+                                          exit_code=3)
+                return owner.read_operation(
+                    self._store, admitted_provider, request=request, output=output, key=operation_key,
+                    expected_plan_digest=expected_plan_digest,
+                    expected_configuration_digest=expected_configuration_digest, handoff_digest=handoff_digest,
+                )
+
+        # The original supervised request/bundle supplies its own exact route.
+        # It never derives the pair from ambient settings.
+        if bundle is not None or (type(request) is dict and {"provider", "model", "files"} <= request.keys()):
+            from . import muse_experimental as muse
+            from .supervised_pilot import _bundle, _request
+            bound = _bundle(bundle)[1]["request"] if bundle is not None else _request(request)
+            if bound["provider"] != "muse":
+                raise CodeSenseiError("provider_unavailable", "This supervised bundle has no matching adapter.",
+                                      exit_code=3, effect_outcome="not_sent")
+            if provider not in (None, bound["provider"]) or model not in (None, bound["model"]):
+                raise CodeSenseiError("llm_route_incompatible", "Use the model route sealed by the supervised request.",
+                                      exit_code=2, effect_outcome="not_sent")
+            if any(v is not None for v in (expected_plan_digest, expected_configuration_digest, handoff_digest)):
+                raise CodeSenseiError("provider_approval_mismatch", "Approval digests require a keyed configured run.",
+                                      exit_code=3)
+            if operation_key is not None:
+                raise CodeSenseiError("provider_keyed_run_unsupported", "Muse retains its separate one-use run history.",
+                                      exit_code=3)
+            return muse.run(self._store, bundle=bundle, request=request, output=output)
+
+        if type(request) is not dict:
+            raise CodeSenseiError("provider_task_invalid", "Use a scoped repository request for this provider.", exit_code=3)
+        if operation_key is None and any(v is not None for v in (
+                expected_plan_digest, expected_configuration_digest, handoff_digest)):
             raise CodeSenseiError("provider_approval_mismatch", "Approval digests require a keyed configured run.",
                                   exit_code=3)
-        if provider != "muse":
-            if bundle is not None or request is None:
-                raise CodeSenseiError("provider_task_invalid", "Use a scoped repository request for this provider.", exit_code=3)
-            if operation_key is not None:
-                from .local_provider_runtime import run_once
-                return run_once(self._store, provider, request=request, output=output, key=operation_key,
-                                expected_plan_digest=expected_plan_digest,
-                                expected_configuration_digest=expected_configuration_digest,
-                                handoff_digest=handoff_digest)
-            from .local_provider_runtime import run
-            return run(self._store, provider, request=request, output=output)
+        explicit = {k: v for k, v in (("provider", provider), ("model", model)) if v is not None}
+        repository = request.get("repository")
+        # Repository input must be the same selected worktree root the native
+        # owner uses, not a config search through parent or personal paths.
+        routing = CodeRouteOverrides.load(repository if isinstance(repository, (str, Path)) else None)
+        provider = routing.select_provider(PROPOSAL_ROLE, explicit=explicit)
+        config = owner._configuration(self._store, provider)
+        native_model = config["adapter_configuration"]["model"]
+        native_pair = {"provider": provider, "model": native_model}
+        if expected_configuration_digest is not None and config["digest"] == expected_configuration_digest:
+            explicit = native_pair | explicit
+        selected = routing.resolve(PROPOSAL_ROLE, native_default=native_pair, explicit=explicit)
+        if selected.model != native_model:
+            raise CodeSenseiError("llm_route_incompatible", "Configure an exact native profile for the requested model.",
+                                  exit_code=2, effect_outcome="not_sent")
         if operation_key is not None:
-            raise CodeSenseiError("provider_keyed_run_unsupported", "Muse retains its separate one-use run history.", exit_code=3)
-        from .muse_experimental import run
-        return run(self._store, bundle=bundle, request=request, output=output)
+            return owner.run_once(self._store, provider, request=request, output=output, key=operation_key,
+                                  expected_plan_digest=expected_plan_digest,
+                                  expected_configuration_digest=expected_configuration_digest,
+                                  handoff_digest=handoff_digest, _route_configuration_digest=config["digest"])
+        return owner.run(self._store, provider, request=request, output=output,
+                         _route_configuration_digest=config["digest"])
 
     def provider_operation(self, provider, *, request, operation_key, output=None,
                            expected_plan_digest=None, expected_configuration_digest=None, handoff_digest=None,
@@ -596,14 +662,16 @@ class RunService:
         from .staged_workflow import prepare_code_task
         return prepare_code_task(self._store, task_input=task_input, operation_key=operation_key)
 
-    def resolve_stage_route(self, config, stage, *, available_routes=None, required_capabilities=()):
+    def resolve_stage_route(self, config, stage, *, available_routes=None, required_capabilities=(), repository=None):
         """Resolve an exact stage route offline without hidden fallback or dispatch authority."""
-        from .staged_workflow import resolve_stage_route
+        from .llm_routing import CodeRouteOverrides
+        from .staged_workflow import STAGE_CONFIG_SCHEMA, resolve_stage_route
         return resolve_stage_route(
-            config,
+            config if config is not None else {"schema": STAGE_CONFIG_SCHEMA},
             stage,
             available_routes=available_routes,
             required_capabilities=required_capabilities,
+            routing=CodeRouteOverrides.load(repository or Path.cwd()),
         )
 
     def project_stage_input(self, stage, request, *, sanitizer=None):
@@ -636,14 +704,16 @@ class RunService:
         from .staged_workflow import inspect_staged_workflow
         return inspect_staged_workflow(self._store, run_id=run_id)
 
-    def explain_staged_workflow(self, config, *, overlay=None, overlay_dir=None, available_routes=None):
+    def explain_staged_workflow(self, config, *, overlay=None, overlay_dir=None, available_routes=None, repository=None):
         """Inspect the resolved effective staged workflow offline (zero calls, zero writes)."""
         from .persona_workflow import explain_staged_workflow as _explain
+        from .staged_workflow import STAGE_CONFIG_SCHEMA
         return _explain(
-            config,
+            config if config is not None else {"schema": STAGE_CONFIG_SCHEMA},
             overlay=overlay,
             overlay_dir=overlay_dir,
             available_routes=available_routes,
+            repository=repository or Path.cwd(),
         )
 
     def run_staged_workflow(

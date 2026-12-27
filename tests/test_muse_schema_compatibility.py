@@ -73,6 +73,7 @@ class SchemaCompatibilityTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary).resolve()
             base = {"executable": "/bin/true", "account_home": str(root), "muse_home": str(root / "muse")}
+            base["model"] = "muse-wonder-full-1.0"
             cases = [{"capture_profile": "implementation", "response_contract": schema.CONTRACT},
                      {"capture_profile": "megabyte-proposal", "response_contract": "json-schema-file-changes/2"},
                      {"capture_profile": "megabyte-proposal", "max_output_bytes": 4194304},

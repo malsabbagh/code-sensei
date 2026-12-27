@@ -104,12 +104,16 @@ def parser():
     p = command("prepare-provider-task"); p.add_argument("provider"); p.add_argument("--request", required=True)
     p.add_argument("--existing-state", action="store_true", help=inspect_help)
     autofix = command("autofix").add_subparsers(dest="action", required=True)
-    for action in ("capabilities", "propose", "read", "baseline", "verify"):
+    for action in ("capabilities", "route", "propose", "read", "baseline", "verify"):
         p = autofix.add_parser(action)
         p.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
         if action != "capabilities":
-            p.add_argument("--request", required=True)
             p.add_argument("--repository", required=True)
+        if action not in {"capabilities", "route"}:
+            p.add_argument("--request", required=True)
+        if action == "route":
+            p.add_argument("--provider")
+            p.add_argument("--model")
         if action in {"baseline", "verify"}:
             p.add_argument("--oracle", required=True)
             p.add_argument("--read-only", action="store_true", help="Verify stored observations without running a check")
@@ -141,7 +145,7 @@ def parser():
     p.add_argument("--request", required=True)
     p.add_argument("--key", required=True)
     p.add_argument("--output", help="Original output selection, for identity only")
-    p = command("run"); p.add_argument("--provider", default="muse"); p.add_argument("--output")
+    p = command("run"); p.add_argument("--provider"); p.add_argument("--model"); p.add_argument("--output")
     approval_flags(p)
     p.add_argument("--key", help="Reserve a stable handle for a configured Codex, Claude Code or Antigravity request")
     task = p.add_mutually_exclusive_group(required=True); task.add_argument("--bundle"); task.add_argument("--request")
@@ -462,10 +466,11 @@ def main(argv=None):
             print(canonical_bytes(envelope(args.command, data=result)).decode() if json_output else json.dumps(result, indent=2))
             return 0
         if args.command == "staged-workflow" and args.action in {"resolve-route", "project", "explain"}:
+            from .llm_routing import CodeRouteOverrides
+            from .staged_workflow import STAGE_CONFIG_SCHEMA
             from .staged_workflow import project_stage_input as _project_stage_input, resolve_stage_route as _resolve_stage_route
+            repo = args.repository or Path.cwd()
             if args.action == "explain":
-                if not args.config:
-                    raise CodeSenseiError("invalid_cli", "staged-workflow explain requires --config.", exit_code=2)
                 avail = load_json(args.available_routes) if args.available_routes else None
                 if isinstance(avail, dict):
                     if "routes" not in avail or type(avail["routes"]) is not list:
@@ -475,13 +480,14 @@ def main(argv=None):
                     raise CodeSenseiError("invalid_cli", "--available-routes must be a JSON list or an object with a 'routes' list.", exit_code=2)
                 from .persona_workflow import explain_staged_workflow as _explain_staged_workflow
                 result = _explain_staged_workflow(
-                    load_json(args.config),
+                    load_json(args.config) if args.config else {"schema": STAGE_CONFIG_SCHEMA},
                     overlay=args.overlay,
                     available_routes=avail,
+                    repository=repo,
                 )
             elif args.action == "resolve-route":
-                if not args.config or not args.stage:
-                    raise CodeSenseiError("invalid_cli", "staged-workflow resolve-route requires --config and --stage.", exit_code=2)
+                if not args.stage:
+                    raise CodeSenseiError("invalid_cli", "staged-workflow resolve-route requires --stage.", exit_code=2)
                 avail = load_json(args.available_routes) if args.available_routes else None
                 if isinstance(avail, dict):
                     if "routes" not in avail or type(avail["routes"]) is not list:
@@ -490,10 +496,11 @@ def main(argv=None):
                 elif avail is not None and type(avail) is not list:
                     raise CodeSenseiError("invalid_cli", "--available-routes must be a JSON list or an object with a 'routes' list.", exit_code=2)
                 result = _resolve_stage_route(
-                    load_json(args.config),
+                    load_json(args.config) if args.config else {"schema": STAGE_CONFIG_SCHEMA},
                     args.stage,
                     available_routes=avail,
                     required_capabilities=tuple(args.required_capabilities),
+                    routing=CodeRouteOverrides.load(repo),
                 )
             else:
                 if not args.stage or not args.request:
@@ -705,13 +712,15 @@ def main(argv=None):
             else:
                 chosen_state_dir = str(Path(effective_sensei_root) / "code-sensei" / "v1" / "native-state")
         with RunService(chosen_state_dir, _lookup_only=lookup, _existing_only=direct,
-                        _inspect_only=inspect or (direct and args.action == "capabilities")) as service:
+                        _inspect_only=inspect or (direct and args.action in {"capabilities", "route"})) as service:
             cmd = args.command
             mutation = {"operation_key": getattr(args, "key", None), "expected_revision": getattr(args, "expected_revision", None)}
             if cmd == "configure-provider": result = service.configure_provider(args.provider, load_json(args.config))
             elif cmd == "autofix":
                 if args.action == "capabilities":
                     result = service.autofix_capabilities()
+                elif args.action == "route":
+                    result = service.resolve_autofix_route(repository=args.repository, provider=args.provider, model=args.model)
                 else:
                     from .autofix_contract import load_request
                     request = load_request(args.request)
@@ -743,7 +752,8 @@ def main(argv=None):
                 if args.include_reservation:
                     result, reservation = result
             elif cmd in {"run", "supervised-pilot-run"}:
-                result = service.run_provider(getattr(args, "provider", "muse"), bundle=getattr(args, "bundle", None),
+                result = service.run_provider(getattr(args, "provider", None), model=getattr(args, "model", None),
+                    bundle=getattr(args, "bundle", None),
                     request=load_json(args.request) if getattr(args, "request", None) else None, output=args.output,
                     operation_key=getattr(args, "key", None),
                     expected_plan_digest=getattr(args, "expected_plan_digest", None),
@@ -940,10 +950,11 @@ def main(argv=None):
                         raise CodeSenseiError("invalid_cli", "staged-workflow status requires --run-id.", exit_code=2)
                     result = service.staged_workflow_status(run_id=args.run_id)
                 elif args.action == "run":
-                    if not all((args.repository, args.base_commit, args.config, args.task, args.run_id, args.key)):
+                    from .staged_workflow import STAGE_CONFIG_SCHEMA
+                    if not all((args.repository, args.base_commit, args.task, args.run_id, args.key)):
                         raise CodeSenseiError(
                             "invalid_cli",
-                            "staged-workflow run requires --repository, --base-commit, --config, --task, --run-id, and --key.",
+                            "staged-workflow run requires --repository, --base-commit, --task, --run-id, and --key.",
                             exit_code=2,
                         )
                     avail = load_json(args.available_routes) if args.available_routes else None
@@ -956,7 +967,7 @@ def main(argv=None):
                     result = service.run_staged_workflow(
                         repository=args.repository,
                         base_commit=args.base_commit,
-                        config=load_json(args.config),
+                        config=load_json(args.config) if args.config else {"schema": STAGE_CONFIG_SCHEMA},
                         task=load_json(args.task),
                         run_id=args.run_id,
                         operation_key=args.key,
@@ -973,7 +984,8 @@ def main(argv=None):
                         workspace_run_namespace=args.workspace_namespace,
                     )
                 elif args.action == "reconcile":
-                    required = ("config", "task", "repository", "base_commit", "run_id", "key")
+                    from .staged_workflow import STAGE_CONFIG_SCHEMA
+                    required = ("task", "repository", "base_commit", "run_id", "key")
                     missing = [name for name in required if not getattr(args, name)]
                     if missing:
                         raise CodeSenseiError("invalid_cli", f"staged-workflow reconcile missing required argument(s): {', '.join(missing)}.", exit_code=2)
@@ -988,7 +1000,7 @@ def main(argv=None):
                         run_id=args.run_id,
                         repository=args.repository,
                         base_commit=args.base_commit,
-                        config=load_json(args.config),
+                        config=load_json(args.config) if args.config else {"schema": STAGE_CONFIG_SCHEMA},
                         task=load_json(args.task),
                         operation_key=args.key,
                         max_repairs=args.max_repairs,
