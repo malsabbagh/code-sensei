@@ -894,7 +894,7 @@ class PersonaWorkflowRunnerTests(unittest.TestCase):
         overlay.write_text(json.dumps(doc))
         config = _config()
         config["named_routes"]["style_model"] = {
-            "provider": "claude-code", "model": "style-mock", "route_id": "style-mock",
+            "provider": "claude-code", "model": "style-mock", "route_id": "style-mock", "profile_id": "style-advisor",
             "qualified": True, "capabilities": ["structured_output"],
         }
         with mock.patch.dict(os.environ, {"SENSEI_CODE_ADVISORY_DISPATCH_STYLE_MODEL": "style-mock"}):

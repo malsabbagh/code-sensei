@@ -183,6 +183,30 @@ class StagedRunnerTest(unittest.TestCase):
         self.addCleanup(self.store.close)
         self.addCleanup(self._tmp.cleanup)
 
+    def test_native_qualification_omission_preserves_original_replay_identity(self):
+        from code_sensei.staged_workflow import validate_stage_config
+        from code_sensei.validation import digest
+
+        repo, base = _init_repo(self.root)
+        config = _config()
+        config["named_routes"] = {"other": {"provider": "codex", "model": "other"}}
+        named = [config["default_route"], config["stage_overrides"]["Coder"], config["named_routes"]["other"]]
+        for i, route in enumerate(named):
+            route["profile_id"] = f"native-{i}"
+            route["qualified"] = True
+        # Prior receipts normalized an omitted flag to true. That shape is
+        # still needed when matching a historical native-only operation.
+        expected = digest(validate_stage_config(config), exclude_digest=False)
+        for route in named:
+            del route["qualified"]
+        with mock.patch("code_sensei.staged_runner._check_replay", return_value={"replayed": True}) as check:
+            result = run_staged_workflow(
+                self.store, repository=repo, base_commit=base, config=config, task=_task(),
+                run_id=str(uuid.uuid4()), operation_key="original-native-qualification",
+            )
+        self.assertTrue(result["replayed"])
+        self.assertEqual(check.call_args.kwargs["config_digest"], expected)
+
     def test_explicit_reasoning_requires_exact_stage_capability(self):
         from code_sensei.llm_routing import CodeRouteOverrides
         from code_sensei.staged_workflow import resolve_stage_route
@@ -666,6 +690,29 @@ class StagedRunnerTest(unittest.TestCase):
                 stage_executor=executor,
             )
         self.assertEqual(ctx.exception.code, "stage_invariant_violation")
+
+    def test_unsupported_late_provider_refuses_before_planning(self):
+        from code_sensei.persona_workflow import explain_staged_workflow
+        repo, base = _init_repo(self.root)
+        config = _config()
+        reviewer = config["stage_overrides"]["SelfReviewer"]
+        reviewer.update(provider="unimplemented", model="test-model", route_mode="live_provider")
+        with self.subTest(command="explain"):
+            with self.assertRaises(CodeSenseiError) as refused:
+                explain_staged_workflow(config, repository=repo)
+            self.assertEqual(refused.exception.code, "stage_route_unavailable")
+        # Even old deterministic configs must have real dispatchers for a
+        # run without an injected executor. Never reach the earlier planner.
+        del reviewer["route_mode"]
+        with mock.patch("code_sensei.staged_runner._invoke_stage", side_effect=AssertionError("unexpected call")) as invoke:
+            with self.assertRaises(CodeSenseiError) as refused:
+                run_staged_workflow(
+                    self.store, repository=repo, base_commit=base, config=config, task=_task(),
+                    run_id=str(uuid.uuid4()), operation_key="unsupported-review",
+                )
+            self.assertEqual(refused.exception.code, "stage_route_unavailable")
+            self.assertEqual(refused.exception.effect_outcome, "not_sent")
+            invoke.assert_not_called()
 
     def test_negative_unavailable_override_has_zero_fallback(self) -> None:
         repo, base = _init_repo(self.root)

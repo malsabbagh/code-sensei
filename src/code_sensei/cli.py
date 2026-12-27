@@ -11,7 +11,17 @@ import time
 
 from . import __version__
 from .errors import CodeSenseiError
-from .validation import canonical_bytes, load_json, load_json_list
+from .validation import canonical_bytes, load_json, load_json_container, load_json_list
+
+
+def _available_routes(path):
+    if path is None:
+        return None
+    document = load_json_container(path)
+    routes = document.get("routes") if isinstance(document, dict) else document
+    if not isinstance(routes, list):
+        raise CodeSenseiError("invalid_cli", "--available-routes requires a list or an object with a 'routes' list.")
+    return routes
 
 
 def _host_commands(parser):
@@ -99,8 +109,8 @@ def parser():
     p = command("configure-provider"); p.add_argument("provider"); p.add_argument("--config", required=True)
     inspect_help = "Open the explicitly selected existing State read-only, without initialization."
     command("providers").add_argument("--existing-state", action="store_true", help=inspect_help)
-    p = command("provider-context"); p.add_argument("provider", nargs="?", default="muse"); p.add_argument("--output", required=True)
-    p = command("provider-budget"); p.add_argument("provider", nargs="?", default="muse"); p.add_argument("--request", required=True)
+    p = command("provider-context"); p.add_argument("provider", nargs="?"); p.add_argument("--output", required=True)
+    p = command("provider-budget"); p.add_argument("provider", nargs="?"); p.add_argument("--request", required=True)
     p = command("prepare-provider-task"); p.add_argument("provider"); p.add_argument("--request", required=True)
     p.add_argument("--existing-state", action="store_true", help=inspect_help)
     autofix = command("autofix").add_subparsers(dest="action", required=True)
@@ -129,12 +139,12 @@ def parser():
         p.add_argument("--proposal", required=True)
         if action == "apply":
             p.add_argument("--push", action="store_true")
-    p = command("provider-successor-plan"); p.add_argument("provider", nargs="?", default="muse"); p.add_argument("--predecessor", required=True)
+    p = command("provider-successor-plan"); p.add_argument("provider", nargs="?"); p.add_argument("--predecessor", required=True)
     p.add_argument("--reason", choices=("timeout","capture","interrupted","interrupted-high","malformed-response","proposal-limit"), default="timeout")
-    p = command("provider-successor"); p.add_argument("provider", nargs="?", default="muse"); p.add_argument("--predecessor", required=True); p.add_argument("--key", required=True); p.add_argument("--plan-digest", required=True); p.add_argument("--output", required=True)
+    p = command("provider-successor"); p.add_argument("provider", nargs="?"); p.add_argument("--predecessor", required=True); p.add_argument("--key", required=True); p.add_argument("--plan-digest", required=True); p.add_argument("--output", required=True)
     p.add_argument("--reason", choices=("timeout","capture","interrupted","interrupted-high","malformed-response","proposal-limit"), default="timeout")
-    p = command("provider-result-recovery-plan"); p.add_argument("provider", nargs="?", default="muse"); p.add_argument("--run-id", required=True)
-    p = command("provider-result-recover"); p.add_argument("provider", nargs="?", default="muse"); p.add_argument("--run-id", required=True); p.add_argument("--key", required=True); p.add_argument("--plan-digest", required=True); p.add_argument("--output", required=True)
+    p = command("provider-result-recovery-plan"); p.add_argument("provider", nargs="?"); p.add_argument("--run-id", required=True)
+    p = command("provider-result-recover"); p.add_argument("provider", nargs="?"); p.add_argument("--run-id", required=True); p.add_argument("--key", required=True); p.add_argument("--plan-digest", required=True); p.add_argument("--output", required=True)
     def approval_flags(parser):
         parser.add_argument("--handoff-digest", help="Pre-dispatch Manager subject SHA-256. Requires both approvals.")
         parser.add_argument("--expected-plan-digest", help="Prepared plan SHA-256. Requires a key and expected configuration.")
@@ -474,13 +484,7 @@ def main(argv=None):
             from .staged_workflow import project_stage_input as _project_stage_input, resolve_stage_route as _resolve_stage_route
             repo = args.repository or Path.cwd()
             if args.action == "explain":
-                avail = load_json(args.available_routes) if args.available_routes else None
-                if isinstance(avail, dict):
-                    if "routes" not in avail or type(avail["routes"]) is not list:
-                        raise CodeSenseiError("invalid_cli", "--available-routes JSON object must contain a 'routes' list.", exit_code=2)
-                    avail = avail["routes"]
-                elif avail is not None and type(avail) is not list:
-                    raise CodeSenseiError("invalid_cli", "--available-routes must be a JSON list or an object with a 'routes' list.", exit_code=2)
+                avail = _available_routes(args.available_routes)
                 from .persona_workflow import explain_staged_workflow as _explain_staged_workflow
                 result = _explain_staged_workflow(
                     load_json(args.config) if args.config else {"schema": STAGE_CONFIG_SCHEMA},
@@ -491,13 +495,7 @@ def main(argv=None):
             elif args.action == "resolve-route":
                 if not args.stage:
                     raise CodeSenseiError("invalid_cli", "staged-workflow resolve-route requires --stage.", exit_code=2)
-                avail = load_json(args.available_routes) if args.available_routes else None
-                if isinstance(avail, dict):
-                    if "routes" not in avail or type(avail["routes"]) is not list:
-                        raise CodeSenseiError("invalid_cli", "--available-routes JSON object must contain a 'routes' list.", exit_code=2)
-                    avail = avail["routes"]
-                elif avail is not None and type(avail) is not list:
-                    raise CodeSenseiError("invalid_cli", "--available-routes must be a JSON list or an object with a 'routes' list.", exit_code=2)
+                avail = _available_routes(args.available_routes)
                 result = _resolve_stage_route(
                     load_json(args.config) if args.config else {"schema": STAGE_CONFIG_SCHEMA},
                     args.stage,
@@ -965,13 +963,7 @@ def main(argv=None):
                             "staged-workflow run requires --repository, --base-commit, --task, --run-id, and --key.",
                             exit_code=2,
                         )
-                    avail = load_json(args.available_routes) if args.available_routes else None
-                    if isinstance(avail, dict):
-                        if "routes" not in avail or type(avail["routes"]) is not list:
-                            raise CodeSenseiError("invalid_cli", "--available-routes JSON object must contain a 'routes' list.", exit_code=2)
-                        avail = avail["routes"]
-                    elif avail is not None and type(avail) is not list:
-                        raise CodeSenseiError("invalid_cli", "--available-routes must be a JSON list or an object with a 'routes' list.", exit_code=2)
+                    avail = _available_routes(args.available_routes)
                     result = service.run_staged_workflow(
                         repository=args.repository,
                         base_commit=args.base_commit,
@@ -997,13 +989,7 @@ def main(argv=None):
                     missing = [name for name in required if not getattr(args, name)]
                     if missing:
                         raise CodeSenseiError("invalid_cli", f"staged-workflow reconcile missing required argument(s): {', '.join(missing)}.", exit_code=2)
-                    avail = load_json(args.available_routes) if args.available_routes else None
-                    if isinstance(avail, dict):
-                        if "routes" not in avail or type(avail["routes"]) is not list:
-                            raise CodeSenseiError("invalid_cli", "--available-routes JSON object must contain a 'routes' list.", exit_code=2)
-                        avail = avail["routes"]
-                    elif avail is not None and type(avail) is not list:
-                        raise CodeSenseiError("invalid_cli", "--available-routes must be a JSON list or an object with a 'routes' list.", exit_code=2)
+                    avail = _available_routes(args.available_routes)
                     result = service.reconcile_staged_workflow(
                         run_id=args.run_id,
                         repository=args.repository,

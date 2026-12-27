@@ -1389,6 +1389,16 @@ def _dispatch_codex(
     }
 
 
+def _stage_dispatcher(provider: str) -> Callable[..., dict[str, Any]]:
+    """Look up an implementation without choosing a provider or running it."""
+    if provider == "claude-code":
+        return _dispatch_claude_code
+    if provider == "codex":
+        return _dispatch_codex
+    _refuse("stage_route_unavailable", "The selected provider has no built-in staged dispatcher.")
+    raise AssertionError("unreachable")
+
+
 def _invoke_stage(
     *,
     executable_pin: tuple[str, str] | None = None,
@@ -1456,27 +1466,8 @@ def _invoke_stage(
         stage not in _STAGE_SYSTEM_INSTRUCTIONS or system_instruction != _STAGE_SYSTEM_INSTRUCTIONS[stage]
     ):
         extra_kwargs["system_instruction"] = system_instruction
-    if provider == "claude-code":
-        return _dispatch_claude_code(
-            stage=stage,
-            model=model,
-            envelope=envelope,
-            timeout_seconds=timeout_seconds,
-            **extra_kwargs,
-        )
-    if provider == "codex":
-        return _dispatch_codex(
-            stage=stage,
-            model=model,
-            envelope=envelope,
-            timeout_seconds=timeout_seconds,
-            **extra_kwargs,
-        )
-    _refuse(
-        "stage_route_unavailable",
-        f"Provider {provider!r} for stage {stage!r} has no built-in live dispatcher (no hidden fallback).",
-    )
-    raise AssertionError("unreachable")
+    dispatch = _stage_dispatcher(provider)
+    return dispatch(stage=stage, model=model, envelope=envelope, timeout_seconds=timeout_seconds, **extra_kwargs)
 
 
 def _normalize_and_validate_stage_output(
@@ -2263,6 +2254,16 @@ def _load_frozen_run_blob(store: Any, record: Any, run_id: str) -> dict[str, Any
     return frozen
 
 
+def _stage_config_digest(normalized: dict[str, Any]) -> str:
+    """Keep the v1 receipt shape without inferring qualification at admission."""
+    receipt = copy.deepcopy(normalized)
+    for route in (receipt.get("default_route"), *receipt["stage_overrides"].values(),
+                  *receipt.get("named_routes", {}).values()):
+        if route is not None:
+            route.setdefault("qualified", True)
+    return digest(receipt, exclude_digest=False)
+
+
 def _check_replay(
     store: Any,
     *,
@@ -2758,7 +2759,7 @@ def _run_staged_workflow(
         _refuse("stage_projection_invalid", "timeout_seconds must be a positive integer.", exit_code=2)
 
     norm_config = validate_stage_config(config)
-    config_digest = digest(norm_config, exclude_digest=False)
+    config_digest = _stage_config_digest(norm_config)
 
     # Resolve effective workflow (default or overlaid) upfront BEFORE any Git
     # worktree or model call — zero hidden fallback guaranteed.
@@ -2832,6 +2833,12 @@ def _run_staged_workflow(
             )
             if replayed is not None:
                 return replayed
+    # Preserve historical replay. For a new live execution, reject a missing
+    # mandatory adapter before any earlier stage can incur a call.
+    if stage_executor is None:
+        for spec in effective_wf["stages"]:
+            if spec["mandatory"]:
+                _stage_dispatcher(resolved_routes[spec["id"]]["provider"])
     rec_ctx = _reconcile_ctx or {}
 
     # Validate base_run_id (if supplied) strictly against (repo_label, base_commit)
@@ -4608,7 +4615,7 @@ def reconcile_staged_workflow(
     key_check(operation_key)
 
     norm_config = validate_stage_config(config)
-    config_digest = digest(norm_config, exclude_digest=False)
+    config_digest = _stage_config_digest(norm_config)
     resolved_workflow = resolve_effective_workflow_runtime(
         norm_config,
         overlay=overlay,

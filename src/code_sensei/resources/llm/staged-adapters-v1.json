@@ -1,0 +1,7 @@
+{
+  "schema": "sensei.code.staged-adapters/1",
+  "reasoning_efforts": {
+    "claude-code": ["low", "medium", "high", "xhigh", "max"],
+    "codex": ["low", "medium", "high", "xhigh"]
+  }
+}

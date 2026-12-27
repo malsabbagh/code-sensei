@@ -10,7 +10,9 @@ import os
 import re
 import stat
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from functools import cache
+from importlib import resources
 from pathlib import Path
 from typing import Any
 
@@ -33,11 +35,9 @@ _FIELDS = ("provider", "model", "reasoning")
 _ROUTE_KEYS = {*_FIELDS, "provider_options"}
 _ENV_FIELDS = tuple(field.upper() for field in _FIELDS)
 _LEVELS = frozenset({"off", "low", "medium", "high", "none", "minimal", "xhigh", "max", "ultra"})
-_STAGE_NATIVE_EFFORTS = {
-    "codex": frozenset({"low", "medium", "high", "xhigh"}),
-    "claude-code": frozenset({"low", "medium", "high", "xhigh", "max"}),
-}
 _LABEL = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,255}$")
+# Native adapter model names may include a revision or build suffix.
+_MODEL_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:/@+-]{0,255}$")
 _STAGE_ID = re.compile(r"^[a-z][a-z0-9_-]{0,79}$")
 
 
@@ -59,7 +59,8 @@ def route_fields(value: dict[str, Any], label: str) -> dict[str, Any]:
         if field not in value:
             continue
         field_value = value[field]
-        if type(field_value) is not str or not _LABEL.fullmatch(field_value):
+        pattern = _MODEL_ID if field == "model" else _LABEL
+        if type(field_value) is not str or not pattern.fullmatch(field_value):
             _invalid(f"{label}.{field} must be an explicit nonempty route identifier.")
         if field == "reasoning" and field_value not in _LEVELS:
             _invalid(f"{label}.reasoning must be a documented portable or provider-native level.")
@@ -160,6 +161,18 @@ class SelectedRoute:
     reasoning_source: str | None = None
     provider_options: dict[str, Any] | None = None
     provider_options_source: str | None = None
+
+    def with_options(self, source: str, route: dict[str, Any]) -> SelectedRoute:
+        """Fill unbound intent from a compatible layer, preserving pair provenance."""
+        if route.get("provider", self.provider) != self.provider or route.get("model", self.model) != self.model:
+            return self
+        result = self
+        if self.reasoning is None and "reasoning" in route:
+            result = replace(result, reasoning=route["reasoning"], reasoning_source=source)
+        if self.provider_options is None and self.provider in route.get("provider_options", {}):
+            result = replace(result, provider_options=route["provider_options"][self.provider],
+                             provider_options_source=source)
+        return result
 
     def explicit_native_effort(self) -> str | None:
         """Translate only declared aliases; never silently downgrade intent."""
@@ -309,19 +322,38 @@ class CodeRouteOverrides:
                                         if "provider" in route), None)
             if compatible_provider != provider:
                 _invalid("A changed provider requires an explicitly compatible model.", code="llm_route_incompatible")
-        reasoning, reasoning_source, options, options_source = None, None, None, None
+        selected = SelectedRoute(provider, model, provider_source, model_source)
         for source, route in layers:
-            # Explicit options attached to a different pair never leak. An
-            # unbound portable intent is allowed, but must still qualify for
-            # the exact model in the selected native adapter.
-            if route.get("provider", provider) != provider or route.get("model", model) != model:
-                continue
-            if reasoning is None and "reasoning" in route:
-                reasoning, reasoning_source = route["reasoning"], source
-            if options is None and provider in route.get("provider_options", {}):
-                options, options_source = route["provider_options"][provider], source
-        return SelectedRoute(provider, model, provider_source, model_source,
-                             reasoning, reasoning_source, options, options_source)
+            selected = selected.with_options(source, route)
+            # The selected native role owns all its options. A general
+            # profile on the same pair cannot supply missing intent.
+            if source == "native.stage" and (route.get("provider"), route.get("model")) == (provider, model):
+                break
+        return selected
+
+
+@cache
+def _staged_adapters() -> dict[str, frozenset[str]]:
+    """Read packaged adapter limits. This file contains no models or preferences."""
+    try:
+        raw = resources.files("code_sensei.resources").joinpath("llm/staged-adapters-v1.json").read_bytes()
+        doc = loads(raw, max_bytes=_MAX_ROUTE_BYTES)
+    except (OSError, CodeSenseiError) as exc:
+        raise CodeSenseiError("llm_route_invalid", "Cannot read the staged adapter manifest.") from exc
+    if set(doc) != {"schema", "reasoning_efforts"} or doc["schema"] != "sensei.code.staged-adapters/1":
+        _invalid("The staged adapter manifest has an unsupported schema.")
+    adapters = _object(doc["reasoning_efforts"], "reasoning_efforts")
+    for provider, levels in adapters.items():
+        if (not _LABEL.fullmatch(provider) or type(levels) is not list
+                or any(type(level) is not str or level not in _LEVELS - {"off"} for level in levels)
+                or len(set(levels)) != len(levels)):
+            _invalid("The staged adapter manifest contains an invalid entry.")
+    return {provider: frozenset(levels) for provider, levels in adapters.items()}
+
+
+def require_staged_adapter(provider: str) -> None:
+    if provider not in _staged_adapters():
+        raise CodeSenseiError("stage_route_unavailable", "The selected provider has no staged adapter.", exit_code=3)
 
 
 def staged_native_effort(selected: SelectedRoute, capabilities: set[str]) -> str | None:
@@ -329,7 +361,7 @@ def staged_native_effort(selected: SelectedRoute, capabilities: set[str]) -> str
     effort = selected.explicit_native_effort()
     if effort is None:
         return None
-    if (effort not in _STAGE_NATIVE_EFFORTS.get(selected.provider, ())
+    if (effort not in _staged_adapters().get(selected.provider, ())
             or f"reasoning:{selected.reasoning or effort}" not in capabilities):
         _invalid("The exact staged provider and model do not qualify this reasoning level.",
                  code="llm_route_incompatible")

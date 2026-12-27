@@ -654,4 +654,5 @@ include src/code_sensei/integrations/openai_proposal_owner.py
 include tests/test_openai_proposal.py
 include tests/test_openai_proposal_owner.py
 include src/code_sensei/resources/llm/capabilities.json
+include src/code_sensei/resources/llm/staged-adapters-v1.json
 include tests/fixtures/llm-routing/provider-capability-v1/vectors.json

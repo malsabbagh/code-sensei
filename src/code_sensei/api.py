@@ -120,15 +120,21 @@ class RunService:
         from .autofix import read
         return read(self._store, request, repository=repository, patch_output=patch_output)
 
-    def provider_context(self, provider="muse", *, output):
+    def provider_context(self, provider=None, *, output):
         """Private local-only startup snapshot, without a remote model request."""
+        if provider is None:
+            raise CodeSenseiError("llm_route_unconfigured", "Select a provider for the context snapshot.")
         if provider != "muse":
             raise CodeSenseiError("provider_unavailable", "This provider has no implemented local task adapter.", exit_code=3)
         from .muse_experimental import context_snapshot
         return context_snapshot(self._store, output=output)
 
-    def provider_budget(self, provider="muse", *, request):
+    def provider_budget(self, provider=None, *, request):
         """Measure the explicit task's native echo lower bound without dispatch."""
+        if provider is None and type(request) is dict and "files" in request:
+            provider = request.get("provider")
+        if not isinstance(provider, str) or not provider:
+            raise CodeSenseiError("llm_route_unconfigured", "Select a budget provider or supply a bound task.")
         if provider != "muse":
             from .local_provider_runtime import budget
             return budget(self._store, provider, request=request)
@@ -248,27 +254,44 @@ class RunService:
                               expected_configuration_digest=expected_configuration_digest,
                               handoff_digest=handoff_digest, include_reservation=include_reservation)
 
-    def provider_successor_plan(self, provider="muse", *, predecessor, reason="timeout"):
+    def _retained_provider(self, run_id):
+        # A history command can select only the provider on the original run.
+        # The owning adapter still validates the complete history and receipt.
+        record = self._store.setting("provider-run:" + run_id) if type(run_id) is str else None
+        if (type(record) is not dict or record.get("run_id") != run_id
+                or type(record.get("provider")) is not str or not record["provider"]):
+            raise CodeSenseiError("llm_route_unconfigured", "Supply the provider or select an existing provider run.")
+        return record["provider"]
+
+    def provider_successor_plan(self, provider=None, *, predecessor, reason="timeout"):
+        if provider is None:
+            provider = self._retained_provider(predecessor)
         if provider != "muse":
             raise CodeSenseiError("provider_unavailable", "This provider has no implemented local task adapter.", exit_code=3)
         from .muse_successor import plan
         return plan(self._store, predecessor=predecessor, reason=reason)
 
-    def provider_successor(self, provider="muse", *, predecessor, key, plan_digest, output, reason="timeout"):
+    def provider_successor(self, provider=None, *, predecessor, key, plan_digest, output, reason="timeout"):
+        if provider is None:
+            provider = self._retained_provider(predecessor)
         if provider != "muse":
             raise CodeSenseiError("provider_unavailable", "This provider has no implemented local task adapter.", exit_code=3)
         from .muse_successor import execute
         return execute(self._store, predecessor=predecessor, key=key, plan_digest=plan_digest, output=output, reason=reason)
 
-    def provider_result_recovery_plan(self, provider="muse", *, run_id):
+    def provider_result_recovery_plan(self, provider=None, *, run_id):
         """Inspect sealed completion evidence without dispatch or staging."""
+        if provider is None:
+            provider = self._retained_provider(run_id)
         if provider != "muse":
             raise CodeSenseiError("provider_unavailable", "This provider has no implemented complete-result recovery adapter.", exit_code=3)
         from .muse_result_recovery import plan
         return plan(self._store, run_id=run_id)
 
-    def recover_provider_result(self, provider="muse", *, run_id, key, plan_digest, output):
+    def recover_provider_result(self, provider=None, *, run_id, key, plan_digest, output):
         """Stage a separately recorded recovered proposal; never run a model."""
+        if provider is None:
+            provider = self._retained_provider(run_id)
         if provider != "muse":
             raise CodeSenseiError("provider_unavailable", "This provider has no implemented complete-result recovery adapter.", exit_code=3)
         from .muse_result_recovery import recover

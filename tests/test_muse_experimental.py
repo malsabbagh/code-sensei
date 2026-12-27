@@ -792,7 +792,7 @@ class ExperimentalMuseTests(unittest.TestCase):
                'run_context_messages':[{'id':'skills_catalog','source':'skills','text':'Synthetic public catalog.'}]}
         with patch.object(muse.sys,'platform','darwin'),patch.object(muse,'run_foreground_experiment',side_effect=self.process),\
              patch.object(muse,'_journal',return_value=([],[event],{})):
-            result=self.service.provider_context(output=str(self.root/'context'))
+            result=self.service.provider_context("muse", output=str(self.root/'context'))
         self.assertTrue(result['model_free']);self.assertEqual(result['context'],'include')
         self.assertEqual(len(self.calls),1)
         self.assertEqual(self.calls[0][0][self.calls[0][0].index('--provider')+1],'echo')
@@ -818,12 +818,12 @@ class ExperimentalMuseTests(unittest.TestCase):
                'run_context_messages':[{'id':'rules_file','source':'rules_file','text':text}]}
         with patch.object(muse.sys,'platform','darwin'),patch.object(muse,'run_foreground_experiment',side_effect=self.process),\
              patch.object(muse,'_journal',return_value=([],[event],{})):
-            result=self.service.provider_context(output=str(self.root/'rules-context'))
+            result=self.service.provider_context("muse", output=str(self.root/'rules-context'))
         self.assertTrue(result['model_free']);self.assertNotIn('--no-foreign-personal-context',self.calls[0][0])
         event['run_context_messages'][0]['text']='Changed synthetic rule.'
         with patch.object(muse.sys,'platform','darwin'),patch.object(muse,'run_foreground_experiment',side_effect=self.process),\
              patch.object(muse,'_journal',return_value=([],[event],{})),self.assertRaises(CodeSenseiError) as exc:
-            self.service.provider_context(output=str(self.root/'changed-context'))
+            self.service.provider_context("muse", output=str(self.root/'changed-context'))
         self.assertEqual(exc.exception.code,'provider_context_changed')
 
     def test_native_decoder_accepts_one_bound_final_json_and_fenced_json(self):

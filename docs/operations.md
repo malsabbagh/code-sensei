@@ -830,8 +830,9 @@ code-sensei status RUN_ID
 code-sensei result RUN_ID
 ```
 
-The provider config requires `executable` (direct native binary). Optional fields
-are `account_home`, `muse_home`, `model`, `reasoning_effort`, `context`,
+The provider config requires `executable` (direct native binary) and an
+explicit `model`. Optional fields are `account_home`, `muse_home`,
+`reasoning_effort`, `context`,
 `attempt_seconds`, `max_output_bytes`, `max_proposal_bytes`, `catalog_digest`, `context_hashes`,
 `public_context_hashes`, `capture_profile` and `native_roots`. `native_roots` preserves selected
 XDG_CONFIG_HOME, XDG_DATA_HOME, XDG_STATE_HOME and XDG_CACHE_HOME directories;

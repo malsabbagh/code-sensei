@@ -39,11 +39,13 @@ llm:
 
 This project's checked-in [`.sensei.yml`](../.sensei.yml) prefers the
 explicit `codex/gpt-6.2-sol` pair for Code-owned planning, coding, and
-self-review. This is a **selection preference, not an enrolled native
-profile or evidence that the model served a live run**. A YAML-selected
-staged model still needs matching qualified native capability metadata with
-an explicit profile ID before it can dispatch. A preference by itself,
-mismatched model, or unstated profile results in a typed no-call error.
+self-review. **The preference alone cannot dispatch a call.** A staged
+provider or model selected by YAML or environment requires an exact native
+profile with a `profile_id`, explicit `qualified: true` and the capabilities
+for the role. This applies even if the environment repeats a YAML value.
+A missing, mismatched or unavailable profile returns a typed error before
+dispatch. Reusing a provider and model across roles does not share effort
+settings or qualification between different profiles.
 Standalone proposals and AutoFix retain their separately selected native
 bindings; the file does not activate optional advisors, independent Review,
 a reasoning tier, or the first-party OpenAI API. A repository checkout or
@@ -90,6 +92,10 @@ a flag, a route variable, the repository YAML or the sealed request. An
 installed/configured adapter alone does not select a default. The existing
 Muse adapter requires an explicit model in its configure-provider JSON;
 its supervised request or bundle already fixes the provider and model.
+Pass the provider to `provider-context`. For `provider-budget`, pass it
+explicitly or use a supervised task that specifies it. Successor and recovery
+commands can read the provider from the original run. Missing history
+cannot select Muse or any other adapter.
 
 For a new AutoFix request, `code-sensei --state-dir STATE autofix route
 --repository REPO --json` selects an available exact profile and emits its
@@ -122,7 +128,9 @@ provider-keyed map itself. A standalone or AutoFix selection must match the
 existing sealed profile effort exactly; changing a model or effort does not
 mutate a configured profile. Keyed replay observes the original effort.
 
-For staged calls, the exact native route must declare a matching
+The [staged adapter manifest](../src/code_sensei/resources/llm/staged-adapters-v1.json)
+lists the effort levels each CLI can express. It supplies no models or
+defaults. For staged calls, the exact native route must declare a matching
 `reasoning:<level>` capability, for example `reasoning:xhigh` alongside
 `edit`. Code carries the validated setting into the known Codex or Claude
 CLI parameter and retained route receipt. This is requested effort, not

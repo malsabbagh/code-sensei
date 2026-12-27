@@ -43,6 +43,39 @@ llm:
         (self.repo / ".sensei.yml").unlink()
         self.assertEqual(self.resolve(env={"SENSEI_MODEL": "  "}, native=original).model, "native-coder")
 
+    def test_staged_capabilities_are_nonselecting_and_require_matching_dispatchers(self):
+        from importlib.resources import files
+        from code_sensei.llm_routing import staged_native_effort
+        from code_sensei.staged_runner import _stage_dispatcher
+        from code_sensei.validation import loads
+
+        data = loads(files("code_sensei.resources").joinpath("llm/staged-adapters-v1.json").read_bytes())
+        self.assertEqual(set(data), {"schema", "reasoning_efforts"})
+        self.assertEqual(data["schema"], "sensei.code.staged-adapters/1")
+        self.assertEqual(set(data["reasoning_efforts"]), {"codex", "claude-code"})
+        with self.assertRaises(CodeSenseiError) as missing:
+            self.resolve()
+        self.assertEqual(missing.exception.code, "llm_route_unconfigured")
+        for provider, levels in data["reasoning_efforts"].items():
+            self.assertTrue(callable(_stage_dispatcher(provider)))
+            for level in levels:
+                with self.subTest(provider=provider, level=level):
+                    selected = self.resolve(native={"provider": provider, "model": "user-model", "reasoning": level})
+                    self.assertEqual(staged_native_effort(selected, {"reasoning:" + level}), level)
+                    with self.assertRaises(CodeSenseiError) as unqualified:
+                        staged_native_effort(selected, set())
+                    self.assertEqual(unqualified.exception.code, "llm_route_incompatible")
+
+    def test_native_model_spelling_survives_route_resolution(self):
+        for model in ("demo@release", "demo+release", "demo/sub:7"):
+            native = {"provider": "codex", "model": model}
+            with self.subTest(model=model):
+                self.assertEqual(self.resolve(native=native).model, model)
+                self.assertEqual(self.resolve(env={"SENSEI_MODEL": model}, native=native).model, model)
+        for field in ("SENSEI_CODE_PROVIDER", "SENSEI_CODE_CODER_REASONING"):
+            with self.subTest(field=field), self.assertRaises(CodeSenseiError):
+                self.resolve(env={field: "invalid+name"}, native=native)
+
     def test_missing_route_and_conflicting_provider_are_refused(self):
         for env, native in (({}, None), ({"SENSEI_PROVIDER": "codex"}, None),
                             ({"SENSEI_PROVIDER": "openai-compatible"}, {"provider": "codex", "model": "codex-model"})):
@@ -249,3 +282,178 @@ class RepositoryDefaultsTests(unittest.TestCase):
         self.assertEqual(resolved["model"], "gpt-6.2-sol")
         self.assertEqual(resolved["requested_route"]["profile_id"], "declared-native-profile")
         self.assertFalse(resolved["fallback_used"])
+
+
+class StageProfileTests(unittest.TestCase):
+    def setUp(self):
+        from code_sensei.staged_workflow import STAGE_CONFIG_SCHEMA
+
+        self.root_dir = TemporaryDirectory()
+        self.addCleanup(self.root_dir.cleanup)
+        self.repo = Path(self.root_dir.name)
+        (self.repo / ".sensei.yml").write_text(
+            "schema: 1\nllm:\n  default: {provider: codex, model: shared-model}\n",
+            encoding="utf-8",
+        )
+        self.profile = {
+            "provider": "codex", "model": "shared-model", "profile_id": "general",
+            "qualified": True, "capabilities": ["edit", "plan", "review", "reasoning:medium", "reasoning:high"],
+        }
+        self.coder = self.profile | {"profile_id": "coder"}
+        self.config = {"schema": STAGE_CONFIG_SCHEMA, "default_route": self.profile,
+                       "stage_overrides": {"Coder": self.coder}}
+
+    def resolve(self, *, env=None, available=None):
+        from code_sensei.staged_workflow import resolve_stage_route
+
+        return resolve_stage_route(
+            self.config, "Coder", required_capabilities=("edit",), available_routes=available,
+            routing=CodeRouteOverrides.load(self.repo, environ=env or {}),
+        )
+
+    def test_explicit_coder_binding_cannot_fall_through_to_general_profile(self):
+        self.assertEqual(self.resolve()["requested_route"]["profile_id"], "coder")
+        for invalid in (self.coder | {"qualified": False}, self.coder | {"health": "unavailable"},
+                        {k: v for k, v in self.coder.items() if k != "qualified"},
+                        {k: v for k, v in self.coder.items() if k != "profile_id"}):
+            self.config["stage_overrides"]["Coder"] = invalid
+            for env in ({}, {"SENSEI_CODE_CODER_MODEL": "shared-model"},
+                        {"SENSEI_CODE_PROVIDER": "codex", "SENSEI_CODE_MODEL": "shared-model"}):
+                with self.subTest(profile=invalid, env=env):
+                    with self.assertRaises(CodeSenseiError) as caught:
+                        self.resolve(env=env)
+                    self.assertEqual(caught.exception.code, "stage_route_unavailable")
+                    self.assertEqual(caught.exception.effect_outcome, "not_sent")
+
+    def test_availability_is_bound_to_the_selected_profile_and_is_order_independent(self):
+        other = self.profile | {"capabilities": ["review"]}
+        for available in ([other, self.coder], [self.coder, other]):
+            with self.subTest(available=available):
+                self.assertEqual(self.resolve(available=available)["requested_route"]["profile_id"], "coder")
+        self.coder["capabilities"] = []
+        for available in ([self.profile], [self.coder | {"capabilities": ["edit"]}, self.coder],
+                          [self.profile, self.coder], [self.coder, self.profile]):
+            with self.subTest(available=available):
+                with self.assertRaises(CodeSenseiError) as caught:
+                    self.resolve(available=available)
+                self.assertEqual(caught.exception.code, "stage_route_unavailable")
+                self.assertEqual(caught.exception.effect_outcome, "not_sent")
+
+    def test_malformed_availability_cannot_qualify_a_selected_profile(self):
+        for invalid in ({"qualified": 1}, {"qualified": "false"}, {"health": "unknown"},
+                        {"health": []}, {"route_mode": []}):
+            with self.subTest(invalid=invalid):
+                with self.assertRaises(CodeSenseiError) as caught:
+                    self.resolve(available=[self.coder | invalid])
+                self.assertIn(caught.exception.code, {"stage_route_invalid", "stage_route_unavailable"})
+                self.assertEqual(caught.exception.effect_outcome, "not_sent")
+        del self.config["stage_overrides"]
+        del self.config["default_route"]
+        for key in ("health", "route_mode"):
+            with self.subTest(key=key):
+                with self.assertRaises(CodeSenseiError) as caught:
+                    self.resolve(available=[self.coder | {key: []}])
+                self.assertEqual(caught.exception.code, "stage_route_invalid")
+
+    def test_direct_role_resolution_retains_only_the_selected_profiles_intent(self):
+        routes = CodeRouteOverrides.load(environ={"SENSEI_CODE_CODER_MODEL": "shared-model"})
+        default = self.profile | {"reasoning": "medium", "provider_options": {"codex": {"reasoning_effort": "medium"}}}
+        selected = routes.resolve("coder", native=self.coder, native_default=default)
+        self.assertEqual(selected.model_source, "env.stage")
+        self.assertEqual(selected.provider_source, "native.stage")
+        self.assertIsNone(selected.reasoning)
+        self.assertIsNone(selected.provider_options)
+        selected = routes.resolve("coder", native_default=default)
+        self.assertEqual(selected.reasoning_source, "native.tool")
+        self.assertEqual(selected.provider_options_source, "native.tool")
+        self.assertEqual(selected.explicit_native_effort(), "medium")
+
+    def test_native_options_belong_to_one_profile_even_when_the_pair_is_identical(self):
+        self.profile["provider_options"] = {"codex": {"reasoning_effort": "medium"}}
+        self.assertNotIn("native_reasoning_effort", self.resolve())
+        self.coder["reasoning"] = "high"
+        self.assertEqual(self.resolve()["native_reasoning_effort"], "high")
+        self.coder["provider_options"] = self.profile["provider_options"]
+        with self.assertRaises(CodeSenseiError) as conflict:
+            self.resolve()
+        self.assertEqual(conflict.exception.code, "llm_route_incompatible")
+
+    def test_selected_named_profile_options_are_honored_and_validated(self):
+        for inventory in ("named_routes", "available_routes"):
+            with self.subTest(inventory=inventory):
+                self.config = {"schema": self.config["schema"]}
+                record = self.coder | {"reasoning": "medium"}
+                available = None
+                if inventory == "named_routes":
+                    self.config["named_routes"] = {"chosen": record}
+                else:
+                    available = [record]
+                result = self.resolve(available=available)
+                self.assertEqual(result["requested_route"]["native_reasoning_effort"], "medium")
+                self.assertEqual(result["source"], "shared.global")
+                high = self.resolve(available=available, env={"SENSEI_CODE_REASONING": "high"})
+                self.assertEqual(high["native_reasoning_effort"], "high")
+                self.assertEqual(high["reasoning_source"], "env.tool")
+                record["provider_options"] = {"codex": {"unknown": True}}
+                with self.assertRaises(CodeSenseiError) as unsupported:
+                    self.resolve(available=available)
+                self.assertEqual(unsupported.exception.code, "llm_route_incompatible")
+
+    def test_cli_inventory_accepts_lists_and_wrapped_lists_but_rejects_invalid_inputs(self):
+        import json
+        from test_staged_workflow import _run_cli
+
+        available = self.repo / "available.json"
+        for action in ("resolve-route", "explain"):
+            argv = ["staged-workflow", action, "--repository", str(self.repo), "--json",
+                    "--available-routes", str(available)]
+            if action == "resolve-route":
+                argv += ["--stage", "Coder", "--require-capability", "edit"]
+            for value in ([self.profile], {"routes": [self.profile]}):
+                with self.subTest(action=action, form=type(value).__name__):
+                    available.write_text(json.dumps(value), encoding="utf-8")
+                    code, result = _run_cli(*argv)
+                    self.assertEqual(code, 0, result.get("errors"))
+                    self.assertTrue(result["ok"])
+            for invalid in ('{"routes": [], "routes": []}', '[{"model": 1.5}]', '{"routes": 42}'):
+                with self.subTest(action=action, invalid=invalid):
+                    available.write_text(invalid, encoding="utf-8")
+                    code, result = _run_cli(*argv)
+                    self.assertEqual(code, 2)
+                    self.assertEqual(result["errors"][0]["effect_outcome"], "not_sent")
+
+
+class ProviderCommandTests(unittest.TestCase):
+    def test_no_cli_provider_is_synthesized_for_a_missing_argument(self):
+        from code_sensei.cli import parser
+        cli = parser()
+        for argv in (
+            ["provider-context", "--output", "out"],
+            ["provider-budget", "--request", "task"],
+            ["provider-successor-plan", "--predecessor", "run"],
+            ["provider-successor", "--predecessor", "run", "--key", "key", "--plan-digest", "digest", "--output", "out"],
+            ["provider-result-recovery-plan", "--run-id", "run"],
+            ["provider-result-recover", "--run-id", "run", "--key", "key", "--plan-digest", "digest", "--output", "out"],
+        ):
+            with self.subTest(command=argv[0]):
+                self.assertIsNone(cli.parse_args(argv).provider)
+                self.assertEqual(cli.parse_args([argv[0], "muse", *argv[1:]]).provider, "muse")
+
+    def test_missing_request_and_history_never_choose_an_adapter(self):
+        from unittest.mock import patch
+        from code_sensei.api import RunService
+
+        with TemporaryDirectory() as root, RunService(Path(root).resolve() / "state") as service:
+            run_id = str(uuid4())
+            for command, args in (
+                (service.provider_context, {"output": str(Path(root) / "out")}),
+                (service.provider_budget, {"request": {"repository": root}}),
+                (service.provider_successor_plan, {"predecessor": run_id}),
+                (service.provider_result_recovery_plan, {"run_id": run_id}),
+            ):
+                with self.subTest(command=command.__name__), patch.dict("os.environ", {}, clear=True):
+                    with self.assertRaises(CodeSenseiError) as refused:
+                        command(**args)
+                    self.assertEqual(refused.exception.code, "llm_route_unconfigured")
+                    self.assertEqual(refused.exception.effect_outcome, "not_sent")
+            self.assertFalse((Path(root) / "out").exists())
