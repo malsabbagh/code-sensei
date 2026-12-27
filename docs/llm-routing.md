@@ -142,7 +142,7 @@ Use integer values in YAML and decimal integers in the environment.
 | --- | --- |
 | `max_source_bytes` | 262144 bytes of selected Git text. All stages reading source must have room for the entire selection. |
 | `max_input_bytes` | 1048576 bytes for the full encoded stage prompt, including instructions, escaping and metadata. |
-| `timeout_seconds` | 300 seconds per CLI launch. An explicit timeout must fit the platform timer. Check and build processes have independent deadlines. |
+| `timeout_seconds` | 300 seconds per provider CLI launch. An explicit timeout must fit the platform timer. Use `task.check_timeout_seconds` for independent checks and `task.build.timeout_seconds` for the build. |
 | `max_calls` | One launch per stage occurrence, including one for each permitted correction. A smaller ceiling limits repair passes. Zero blocks launch. |
 | `max_retries` | Zero automatic provider retries. A higher ceiling never grants a replay. `--max-repairs` independently bounds corrections after a completed stage. |
 | `max_output_tokens` | Unset. These native staged CLIs have no qualified wire token control. Supplying it fails before launch. |

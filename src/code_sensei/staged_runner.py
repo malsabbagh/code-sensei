@@ -138,6 +138,9 @@ _HEX40 = re.compile(r"^[0-9a-f]{40}$")
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
 _PLACEHOLDER_TOKEN_RE = re.compile(r"<<CS_[A-Z0-9_]+_[1-9]\d*>>")
 _DEFAULT_CHECK_TIMEOUT_SECONDS = 120
+# Preserve the historical 300-second staged check window independently of
+# the selected model runner. Standalone check and build defaults are separate.
+_DEFAULT_WORKFLOW_CHECK_TIMEOUT_SECONDS = 300
 _TRUSTED_OBSERVER = "code-sensei-runner"
 _ALLOWED_CLAUDE_INIT_TOOLS = frozenset({"StructuredOutput"})
 _PSTACK_METHODS = frozenset({"prove-it-works", "test-behavior", "test-behavior-not-implementation", "tdd"})
@@ -173,6 +176,7 @@ _TASK_RUNNER_KEYS = frozenset({
     "admitted_methods",
     "delivery_contract",
     "run_base_checks",
+    "check_timeout_seconds",
     "build",
 })
 
@@ -459,6 +463,7 @@ def _ckpt_init(
     journal = {
         "schema": "sensei.code.staged-checkpoint-journal/1.0",
         "advisory_dispatch_journal": 1,
+        "completion_bindings": 1,
         "run_id": run_id,
         "operation_key": operation_key,
         "repo": repo,
@@ -545,6 +550,18 @@ def _finish_reason(result: dict[str, Any], default: str) -> str:
 def _completion(fingerprint: str, sha: str, reason: str) -> dict[str, str]:
     fields = {"input_fingerprint": fingerprint, "finish_reason": reason}
     return {**fields, "completion_digest": digest({**fields, "wire_sha256": sha})}
+
+
+def _legacy_completion_stage(journal: dict[str, Any]) -> str | None:
+    """Older journals recorded output bytes without the terminal or its binding."""
+    if "completion_bindings" in journal or type(journal.get("stages")) is not dict:
+        return None
+    for key, entry in journal["stages"].items():
+        if (type(entry) is dict and entry.get("acknowledgment_state") in ("receipt_staged", "acknowledged")
+                and type(entry.get("wire_blob_sha")) is str and _HEX64.fullmatch(entry["wire_blob_sha"])
+                and "finish_reason" not in entry and "completion_digest" not in entry):
+            return key
+    return None
 
 
 def _read_completed_wire(
@@ -1039,6 +1056,9 @@ def _normalize_task(
         }
 
     run_base_checks = bool(task.get("run_base_checks", "tdd" in admitted_methods))
+    check_timeout = task.get("check_timeout_seconds", _DEFAULT_WORKFLOW_CHECK_TIMEOUT_SECONDS)
+    if type(check_timeout) is not int or not 1 <= check_timeout <= threading.TIMEOUT_MAX:
+        _refuse("stage_projection_invalid", "task.check_timeout_seconds must fit the platform timer range.", exit_code=2)
     build_spec = _normalize_build_spec(task.get("build"))
     raw_build = task.get("build")
     explicit_platform = type(raw_build) is dict and raw_build.get("platform") is not None
@@ -1055,6 +1075,7 @@ def _normalize_task(
         "contract": contract,
         "writable_outputs": writable_outputs,
         "run_base_checks": run_base_checks,
+        **({"check_timeout_seconds": check_timeout} if "check_timeout_seconds" in task else {}),
         "build": build_digest_spec,
     }
     return task_input, contract, checks, task_digest_payload, writable_outputs, run_base_checks, build_spec
@@ -1369,6 +1390,9 @@ def _dispatch_codex(
             if type(event) is not dict:
                 continue
             etype = event.get("type")
+            if turn_completed:
+                _refuse("stage_output_incomplete", "Codex emitted an event after turn.completed.",
+                        effect_outcome="unknown")
             if etype == "thread.started":
                 raw_tid = event.get("thread_id")
                 if type(raw_tid) is str and raw_tid.strip():
@@ -1376,8 +1400,6 @@ def _dispatch_codex(
             elif etype in ("error", "turn.failed"):
                 _refuse("stage_provider_failed", f"codex reported {etype!r} for stage {stage!r}.", effect_outcome="unknown")
             elif etype == "turn.completed":
-                if turn_completed:
-                    _refuse("stage_output_incomplete", "Multiple Codex terminal events.", effect_outcome="unknown")
                 finish_reason = _finish_reason(event, "turn.completed")
                 turn_completed = True
                 usage = _sanitize_usage_dict(event.get("usage"))
@@ -2921,6 +2943,7 @@ def _run_staged_workflow(
             "external_build_receipt_digest": digest(build_receipt, exclude_digest=False),
         }
     task_digest = digest(task_digest_payload, exclude_digest=False)
+    check_timeout = task_digest_payload.get("check_timeout_seconds", _DEFAULT_WORKFLOW_CHECK_TIMEOUT_SECONDS)
 
     # Idempotent replay check BEFORE any Git subprocess, worktree, or model call.
     if _reconcile_ctx is None and not resume_interrupted:
@@ -3045,10 +3068,8 @@ def _run_staged_workflow(
         repo_path, resolved_base, allow_read, required_reads=reads,
         max_source_bytes=min(b["max_source_bytes"]["effective"] for b in source_budgets),
     )
-    encoded_source_bytes = len(stage_wire_bytes(source_snippets))
-    min_input = min(b["max_input_bytes"]["effective"] for b in source_budgets)
-    if encoded_source_bytes > min_input:
-        raise capacity_error("max_input_bytes", encoded_source_bytes, min_input, files=len(source_snippets))
+    # max_source_bytes bounds the raw input. Only each complete projected
+    # packet can establish whether that stage's max_input_bytes is sufficient.
     inventory = source_inventory(source_snippets)
     source_coverage = {k: v for k, v in inventory.items() if k != "entries"}
     source_coverage["manifest_sha256"] = store.put_blob(canonical_bytes(inventory))["sha256"]
@@ -3138,7 +3159,7 @@ def _run_staged_workflow(
                     phase="base",
                     commit=resolved_base,
                     tree=base_tree,
-                    timeout_seconds=timeout_seconds,
+                    timeout_seconds=check_timeout,
                 )
             finally:
                 _remove_worktree(repo_path, base_wt)
@@ -3782,7 +3803,7 @@ def _run_staged_workflow(
                     phase="candidate",
                     commit=candidate_commit,
                     tree=candidate_tree,
-                    timeout_seconds=timeout_seconds,
+                    timeout_seconds=check_timeout,
                 )
                 _retain_check_diagnostics(store, candidate_check_meta, sanitizer)
                 checks_blob_sha = store.put_blob(
@@ -4934,35 +4955,7 @@ def reconcile_staged_workflow(
             if not isinstance(journal, dict):
                 _refuse("staged_checkpoint_not_found", f"No checkpoint journal found for run {run_id!r}.", exit_code=3)
 
-            # Verify original subject/config/task/overlay/authority pins strictly.
-            if (
-                journal.get("operation_key") != operation_key
-                or journal.get("repo") != repo_label
-                or journal.get("base_commit") != base_commit
-                or journal.get("config_digest") != config_digest
-                or journal.get("task_digest") != task_digest
-                or journal.get("effective_workflow_digest") != effective_workflow_digest
-                or journal.get("overlay_sha256") != overlay_sha256
-                or journal.get("max_repairs") != max_repairs
-                or (journal.get("authority_digest") is not None and journal.get("authority_digest") != authority_digest)
-                or (journal.get("authority_digest") is None and authority_digest is not None)
-            ):
-                return {
-                    "state": "held",
-                    "status": "held",
-                    "run_id": run_id,
-                    "operation_key": operation_key,
-                    "acknowledgment_state": "unknown",
-                    "next_safe_action": "hold",
-                    "reason": "subject_or_authority_changed",
-                    "new_model_calls": 0,
-                    "new_checks": 0,
-                    "new_builds": 0,
-                    "new_handoffs": 0,
-                    "reconciled": False,
-                }
-
-            def held_advisory(reason: str, stage_key: str | None = None) -> dict[str, Any]:
+            def held_checkpoint(reason: str, stage_key: str | None = None) -> dict[str, Any]:
                 return {
                     "state": "held", "status": "held", "run_id": run_id,
                     "operation_key": operation_key, "held_stage": stage_key,
@@ -4971,16 +4964,43 @@ def reconcile_staged_workflow(
                     "new_builds": 0, "new_handoffs": 0, "reconciled": False,
                 }
 
+            # Verify original subject/config/task/overlay/authority pins strictly.
+            if (
+                journal.get("operation_key") != operation_key
+                or journal.get("repo") != repo_label
+                or journal.get("base_commit") != base_commit
+                or journal.get("config_digest") != config_digest
+                or journal.get("task_digest") != task_digest
+                or journal.get("overlay_sha256") != overlay_sha256
+                or journal.get("max_repairs") != max_repairs
+                or (journal.get("authority_digest") is not None and journal.get("authority_digest") != authority_digest)
+                or (journal.get("authority_digest") is None and authority_digest is not None)
+            ):
+                return held_checkpoint("subject_or_authority_changed")
+
+            # Pre-budget workflow digests also differ. Identify an unbound
+            # receipt before reporting that generic mismatch. Never replay it.
+            legacy_stage = _legacy_completion_stage(journal)
+            if legacy_stage is not None:
+                return {
+                    **held_checkpoint("legacy_stage_completion_unrecorded", legacy_stage),
+                    "message": "This checkpoint predates terminal evidence. Preserve the journal and blobs. "
+                               "Use the original CodeSensei version to inspect the interrupted run. "
+                               "Do not start a replacement stage.",
+                }
+            if journal.get("effective_workflow_digest") != effective_workflow_digest:
+                return held_checkpoint("subject_or_authority_changed")
+
             if advisory_specs and journal.get("advisory_dispatch_journal") != 1:
                 # Old incomplete runs may have sent advice without any checkpoint
                 # entry. Do not enroll them retroactively or infer no send.
-                return held_advisory("legacy_advisory_dispatch_untracked")
+                return held_checkpoint("legacy_advisory_dispatch_untracked")
             stages: dict[str, dict[str, Any]] = dict(journal.get("stages") or {})
             for key, entry in stages.items():
                 if key.startswith("advisory:") and _advisory_checkpoint_spec(
                     key, entry, advisory_specs, operation_key, max_repairs,
                 ) is None:
-                    return held_advisory("advisory_checkpoint_mismatch", key)
+                    return held_checkpoint("advisory_checkpoint_mismatch", key)
 
             # Verify all persisted blobs before proceeding; missing/corrupt blobs hold.
             blob_fields = ("wire_blob_sha", "checks_blob_sha", "build_receipt_blob_sha", "integrity_receipt_blob_sha")

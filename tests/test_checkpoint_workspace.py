@@ -468,6 +468,63 @@ class CheckpointWorkspaceTests(unittest.TestCase):
             self.assertEqual(check_legacy.store_uuid, orig_uuid)
             self.assertEqual(check_legacy.setting("sentinel"), {"ok": True})
 
+    def test_legacy_staged_receipt_holds_without_replacement_or_migration(self) -> None:
+        repo, base = _init_repo(self.root)
+        run_id = str(uuid.uuid4())
+        calls = []
+        args = dict(repository=repo, base_commit=base, config=_config(), task=_task(), run_id=run_id,
+                    operation_key="legacy-interrupted", max_repairs=0, stage_executor=_make_executor(calls))
+
+        def stop(event, entry):
+            if event == "after_result_before_receipt:ImplementationPlanner":
+                raise _InjectedCrash("result saved")
+
+        with Store(self.root / "state") as store:
+            with self.assertRaises(_InjectedCrash):
+                run_staged_workflow(store, **args, _checkpoint_hook=stop)
+            journal = store.setting(_ckpt_key(run_id))
+            journal.pop("completion_bindings", None)
+            stage = journal["stages"]["plan"]
+            self.assertEqual(stage["acknowledgment_state"], "receipt_staged")
+            for key in ("input_fingerprint", "finish_reason", "completion_digest"):
+                stage.pop(key, None)
+            original = store.get_blob(stage["wire_blob_sha"])
+            # Prior workflows also predate the budget in the effective workflow digest.
+            for fingerprint in (journal["effective_workflow_digest"], "a" * 64):
+                journal["effective_workflow_digest"] = fingerprint
+                store.set_setting(_ckpt_key(run_id), journal)
+                held = reconcile_staged_workflow(store, **args)
+                self.assertEqual(held["state"], "held")
+                self.assertEqual(held["reason"], "legacy_stage_completion_unrecorded")
+                self.assertIn("original CodeSensei version", held["message"])
+                self.assertEqual(held["new_model_calls"], 0)
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(store.setting(_ckpt_key(run_id)), journal)
+                self.assertEqual(store.get_blob(stage["wire_blob_sha"]), original)
+
+    def test_provider_deadlines_do_not_change_base_or_candidate_check_timeouts(self) -> None:
+        from code_sensei import staged_runner
+        repo, base = _init_repo(self.root)
+        with Store(self.root / "state") as store:
+            for source, overrides, env, check_timeout in (
+                ("invocation", {"timeout_seconds": 30}, {}, None),
+                ("env", {}, {"SENSEI_CODE_TIMEOUT_SECONDS": "30"}, None),
+                ("task", {"timeout_seconds": 30}, {}, 45),
+            ):
+                with self.subTest(source=source), mock.patch.dict(os.environ, env, clear=False):
+                    executor = mock.Mock(side_effect=_make_executor([]))
+                    task = {**_task(), "run_base_checks": True}
+                    if check_timeout is not None:
+                        task["check_timeout_seconds"] = check_timeout
+                    with mock.patch.object(staged_runner, "run_bounded", wraps=staged_runner.run_bounded) as run:
+                        run_staged_workflow(store, repository=repo, base_commit=base, config=_config(), task=task,
+                                            run_id=str(uuid.uuid4()), operation_key=f"separate-{source}", max_repairs=0,
+                                            stage_executor=executor, invocation=overrides)
+                    self.assertEqual([c.kwargs["timeout_seconds"] for c in run.call_args_list],
+                                     [check_timeout or 300] * 2)
+                    self.assertEqual([c.kwargs["route"]["budget"]["timeout_seconds"]["effective"]
+                                      for c in executor.call_args_list], [30, 30, 30])
+
     def test_all_six_interruption_points_and_double_replay(self) -> None:
         # 1. Crash BEFORE model launch (intent_committed, dispatched=False) -> eligible to complete once.
         repo1, base1 = _init_repo(self.root)

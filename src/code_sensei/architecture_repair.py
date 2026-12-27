@@ -327,6 +327,7 @@ def execute(store, args):
                           preview_sha256=_blob(store, view), original_report_sha256=report_sha,
                           retained_report_sha256=_blob(store, report))
             model, attempt, task = _admit(store, view, run)
+            task["check_timeout_seconds"] = auth["timeout_seconds"]
             record["attempt_id"] = attempt
             claim = canonical_bytes(dict(sha256=_blob(store, record))).decode()
             with store.transaction() as db:

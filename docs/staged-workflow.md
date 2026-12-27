@@ -184,11 +184,25 @@ separately configured live stages inside isolated detached Git worktrees:
   same request. A capacity error identifies the required and allowed bytes
   so the operator can choose an explicit budget or a narrower task.
   No partial plan or additional launch is used to cover an overflow.
+  The `max_source_bytes` budget applies to the original file bytes. The
+  `max_input_bytes` budget applies to the complete prompt after sanitization,
+  paging, JSON encoding and framing, including the stage instruction.
+- **Independent check deadlines.** Each base or candidate check has a
+  300-second default. Set `task.check_timeout_seconds` to a positive integer
+  to choose a different deadline for both phases. The task digest binds this
+  setting. The architecture repair workflow keeps its 120-second check
+  deadline. Stage provider timeouts and `task.build.timeout_seconds` apply to
+  their respective processes.
 - **Completion evidence.** Each saved stage binds its semantic input, route,
   budget, output hash and terminal reason. Truncation, missing output and
   contradictory terminal events cannot supply clean findings. A completed
   review with an empty findings array remains valid. Replay reads the frozen
   manifest and completion records without launching a model.
+  An interrupted journal with output bytes from before completion records
+  existed returns `legacy_stage_completion_unrecorded` during reconciliation.
+  Preserve the journal and its blobs. Use the original CodeSensei version
+  to inspect the run. The new reader cannot supply a missing terminal or
+  start a replacement stage for that receipt.
 - **Single task-scoped sanitizer:** Creates one
   `SanitizationSession(task_scope=f"staged-run:{run_id}")` applied across every
   outbound call (Planner, Coder, SelfReviewer, and repair passes) with

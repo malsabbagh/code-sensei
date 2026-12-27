@@ -298,6 +298,28 @@ class StagedRunnerTest(unittest.TestCase):
         self.assertEqual(payload["source_coverage"]["files"], len(seen))
         self.assertGreater(len(payload["source_coverage"]["batches"]), 1)
 
+    def test_prompt_limit_uses_the_complete_projected_source_not_raw_json(self):
+        repo, _ = _init_repo(self.root)
+        raw = "synthetic-contact-atlas-long-sample@example.invalid\n" * 600
+        limit = 24000
+        self.assertGreater(len(raw.encode()), limit)
+        (repo / "src" / "contacts.txt").write_text(raw, encoding="utf-8")
+        _git(repo, "add", "src")
+        _git(repo, "commit", "-m", "Public placeholder fixture")
+        executor = mock.Mock(side_effect=RuntimeError("stop after measured prompt"))
+        with self.assertRaisesRegex(RuntimeError, "stop after measured prompt"):
+            run_staged_workflow(
+                self.store, repository=repo, base_commit=_git(repo, "rev-parse", "HEAD"),
+                config=_config(), task=_task(), run_id=str(uuid.uuid4()), operation_key="projected-budget",
+                stage_executor=executor, invocation={"max_input_bytes": limit},
+            )
+        executor.assert_called_once()
+        payload = executor.call_args.kwargs["envelope"]["payload"]
+        self.assertTrue(payload["source_coverage"]["complete"])
+        projected = next(r for r in payload["source_snippets"] if r["path"] == "src/contacts.txt")
+        self.assertNotIn("example.invalid", projected["content"])
+        self.assertEqual(len(projected["content"].splitlines()), 600)
+
     def test_stage_limits_fail_before_launch_and_turns_follow_the_profile(self):
         from code_sensei.persona_workflow import explain_staged_workflow
 
@@ -1106,6 +1128,22 @@ class StagedRunnerTest(unittest.TestCase):
                     command = run.call_args.args[0]
                     self.assertEqual(command[command.index("--max-turns") + 1], "7")
                     self.assertEqual(run.call_args.kwargs["timeout_seconds"], 3601)
+
+    def test_codex_rejects_an_unfinished_turn_after_valid_empty_findings(self):
+        def fake_run(cmd, **kwargs):
+            path = Path(cmd[cmd.index("--output-last-message") + 1])
+            path.write_text(json.dumps({"clean": True, "summary": "OK", "findings": []}), encoding="utf-8")
+            return _proc_result("\n".join(json.dumps(row) for row in [
+                {"type": "thread.started", "thread_id": "synthetic"},
+                {"type": "turn.started"}, {"type": "turn.completed"}, {"type": "turn.started"},
+            ]))
+
+        with (mock.patch("code_sensei.staged_runner.shutil.which", return_value="/usr/bin/codex"),
+              mock.patch("code_sensei.staged_runner.run_bounded", side_effect=fake_run)):
+            with self.assertRaises(CodeSenseiError) as caught:
+                _dispatch_codex(stage="SelfReviewer", model="synthetic", envelope={}, timeout_seconds=30)
+        self.assertEqual(caught.exception.code, "stage_output_incomplete")
+        self.assertEqual(caught.exception.effect_outcome, "unknown")
 
     def test_codex_dispatcher_parses_jsonl_and_reports_unknown_model(self) -> None:
         def fake_run(cmd, **kwargs):
