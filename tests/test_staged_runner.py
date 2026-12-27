@@ -22,7 +22,7 @@ from code_sensei.staged_runner import (
     replay_staged_workflow,
     run_staged_workflow,
 )
-from code_sensei.staged_workflow import STAGE_CONFIG_SCHEMA
+from code_sensei.staged_workflow import STAGE_CONFIG_SCHEMA, STAGE_CONFIG_SCHEMA_V2
 from code_sensei.store import Store
 from code_sensei.errors import CodeSenseiError
 from code_sensei.validation import canonical_bytes
@@ -251,6 +251,7 @@ class StagedRunnerTest(unittest.TestCase):
         from code_sensei.persona_workflow import explain_staged_workflow
 
         cfg = _config()
+        cfg["schema"] = STAGE_CONFIG_SCHEMA_V2
         cfg["default_route"]["max_input_bytes"] = 600_000
         cfg["stage_overrides"]["Coder"]["timeout_seconds"] = 900
         (self.root / ".sensei.yml").write_text(
@@ -371,6 +372,7 @@ class StagedRunnerTest(unittest.TestCase):
         _git(repo, "add", "src")
         _git(repo, "commit", "-m", "Complete source must fit downstream reader")
         cfg = _config()
+        cfg["schema"] = STAGE_CONFIG_SCHEMA_V2
         cfg["stage_overrides"]["Coder"]["max_input_bytes"] = 24000
         executor = mock.Mock(side_effect=AssertionError("unexpected planner launch"))
         run_id = str(uuid.uuid4())
@@ -1191,6 +1193,20 @@ class StagedRunnerTest(unittest.TestCase):
             loads(raw)
         with self.assertRaises(CodeSenseiError):
             canonical_bytes(message)
+
+    def test_wire_encoding_failures_use_the_same_typed_refusal_for_every_consumer(self):
+        from code_sensei import validation
+
+        for consume in (validation.stage_wire_bytes, validation.stage_wire_size, validation.stage_projection_digest):
+            with self.subTest(consumer=consume.__name__):
+                for value, code in ((10**5000, "invalid_number"), (chr(0xd800), "invalid_encoding")):
+                    with self.assertRaises(CodeSenseiError) as error:
+                        consume({"value": value})
+                    self.assertEqual(error.exception.code, code)
+                with mock.patch.object(validation.json.JSONEncoder, "iterencode", side_effect=ValueError("encode")):
+                    with self.assertRaises(CodeSenseiError) as error:
+                        consume({"value": 1})
+                    self.assertEqual(error.exception.code, "invalid_document")
 
     def test_wire_serialization_stops_at_the_first_excess_fragment(self):
         from code_sensei import validation

@@ -104,13 +104,10 @@ def canonical_bytes(value: Any) -> bytes:
 def stage_wire_bytes(value: Any) -> bytes:
     """Encode an aggregate stage envelope or a captured, replayable wire result."""
     encoded = bytearray()
-    try:
-        for part in _stage_fragments(value):
-            if len(part) > MAX_STAGE_WIRE_BYTES - len(encoded):
-                raise _invalid("The document exceeds the byte limit.", "document_too_large")
-            encoded.extend(part)
-    except (ValueError, TypeError, UnicodeError, RecursionError) as exc:
-        raise _invalid("The value cannot be represented as strict canonical JSON.") from exc
+    for part in _stage_fragments(value):
+        if len(part) > MAX_STAGE_WIRE_BYTES - len(encoded):
+            raise _invalid("The document exceeds the byte limit.", "document_too_large")
+        encoded.extend(part)
     return bytes(encoded)
 
 
@@ -121,9 +118,12 @@ def validate_stage_shape(value: Any) -> None:
 
 def _stage_fragments(value: Any) -> Iterator[bytes]:
     validate_stage_shape(value)
-    encoder = json.JSONEncoder(ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
-    for fragment in encoder.iterencode(value):
-        yield fragment.encode("utf-8")
+    try:
+        encoder = json.JSONEncoder(ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        for fragment in encoder.iterencode(value):
+            yield fragment.encode("utf-8")
+    except (ValueError, TypeError, UnicodeError, RecursionError) as exc:
+        raise _invalid("The value cannot be represented as strict canonical JSON.") from exc
 
 
 def stage_wire_size(value: Any) -> int:

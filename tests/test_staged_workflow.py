@@ -391,6 +391,44 @@ class StagedWorkflowEnvelopeTests(unittest.TestCase):
         with self.assertRaises(CodeSenseiError):
             project_stage_input("ImplementationPlanner", request, input_version=True)
 
+    def test_v2_coverage_requires_the_ordered_selected_inventory_before_paging(self) -> None:
+        files = [{"path": "src/app.py", "content": "first"}, {"path": "src/other.py", "content": "next"}]
+        common = {"prepared_task": self.prepared, "input_version": 2, "qualified_skills": []}
+        builds = (
+            (build_planner_input, {"source_snippets": files}, "source_snippets"),
+            (build_coder_input, {
+                "implementation_plan": self.plan, "selected_step_ids": ["step-1"], "read_context": files,
+                "writable_outputs": ["src/app.py"], "attempt_id": "review",
+            }, "read_context"),
+            (build_advisory_input, {
+                "specialist_id": "api-compatibility", "role": "api_advisor", "before": "Coder",
+                "deliver_to": "Coder.advice", "reads": ["source.snippets"], "projected_reads": {"source.snippets": files},
+            }, "source.snippets"),
+        )
+
+        def project(port, change):
+            def transform(payload):
+                ports = payload.get("projected_reads", payload)
+                ports[port] = change(ports[port])
+                return payload
+            return transform
+
+        changes = {"drop": lambda rows: rows[:-1], "reorder": lambda rows: rows[::-1],
+                   "duplicate": lambda rows: [rows[0], rows[0]],
+                   "hash": lambda rows: [dict(rows[0], sha256="f" * 64), rows[1]]}
+        for build, args, port in builds:
+            for label, change in changes.items():
+                with self.subTest(port=port, change=label):
+                    with self.assertRaises(CodeSenseiError) as lost:
+                        build(**common, **args, sanitizer=project(port, change))
+                    self.assertEqual(lost.exception.code, "stage_projection_invalid")
+            transform = project(port, lambda rows: [dict(rows[0], content="updated"), rows[1]])
+            payload = build(**common, **args, sanitizer=transform)["payload"]
+            self.assertEqual(payload["source_coverage"]["files"], 2)
+            first = payload["source_coverage"]["entries"][0]
+            self.assertEqual(first["source_sha256"], _sha("first"))
+            self.assertEqual(first["projected_sha256"], _sha("updated"))
+
     def test_projection_cli_and_api_honor_the_selected_aggregate_wire_limit(self) -> None:
         from code_sensei.validation import MAX_DOCUMENT_BYTES, stage_wire_bytes
 

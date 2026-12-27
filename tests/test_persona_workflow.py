@@ -215,6 +215,35 @@ class PersonaRecipeAndOverlayTests(unittest.TestCase):
         self.root = Path(self.tmp.name)
         self.addCleanup(self.tmp.cleanup)
 
+    def test_native_route_budgets_require_explicit_config_and_overlay_v2(self) -> None:
+        cfg = _config()
+        cfg["default_route"]["max_input_bytes"] = 900_000
+        route = dict(cfg["stage_overrides"]["Coder"], max_input_bytes=721_000)
+        overlay = {"recipe": DEFAULT_RECIPE_ID, "overrides": {"Coder": {"route": route}}}
+        with self.assertRaises(CodeSenseiError) as config_error:
+            validate_stage_config(cfg)
+        self.assertEqual(config_error.exception.code, "stage_route_invalid")
+        for old in (overlay, dict(overlay, schema=OVERLAY_SCHEMA)):
+            with self.subTest(schema=old.get("schema")), self.assertRaises(CodeSenseiError) as overlay_error:
+                validate_persona_overlay(old)
+            self.assertEqual(overlay_error.exception.code, "persona_overlay_invalid")
+        cfg["schema"] = "sensei.code.staged-workflow-config/2"
+        overlay["schema"] = "sensei.code.persona-overlay/2"
+        self.assertEqual(validate_stage_config(cfg)["schema"], cfg["schema"])
+        self.assertEqual(validate_persona_overlay(overlay)["schema"], overlay["schema"])
+        config_path = self.root / "config.json"
+        overlay_path = self.root / "overlay.json"
+        config_path.write_text(json.dumps(cfg), encoding="utf-8")
+        overlay_path.write_text(json.dumps(overlay), encoding="utf-8")
+        rc, out = _run_cli(
+            "staged-workflow", "explain", "--repository", str(self.root),
+            "--config", str(config_path), "--overlay", str(overlay_path), "--workflow-version", "2", "--json",
+        )
+        self.assertEqual(rc, 0, out)
+        actual = {s["id"]: s["route"]["budget"]["max_input_bytes"]["effective"] for s in out["data"]["stages"]}
+        self.assertEqual(actual, {"ImplementationPlanner": 900_000, "Coder": 721_000, "SelfReviewer": 900_000})
+        self.assertEqual(out["data"]["invariants"]["calls_performed"], 0)
+
     def test_single_source_of_truth_and_default_explain(self) -> None:
         # staged_runner shares the exact canonical prompt dictionary.
         self.assertIs(_STAGE_SYSTEM_INSTRUCTIONS, BUILTIN_STAGE_PROMPTS)

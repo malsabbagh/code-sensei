@@ -2,7 +2,7 @@
 
 Defines the packaged default recipe ``code.implementation/1`` as the single
 source of truth for built-in stage prompts and port metadata, plus safe
-zero-code-loading overlays (``sensei.code.persona-overlay/1``) that can:
+zero-code-loading overlays (``sensei.code.persona-overlay/1`` and ``/2``) that can:
 - Override built-in stage ``prompt``, ``prompt_version``, ``route``, or
   ``qualified_skills`` without removing or reordering mandatory stages.
 - Add read-only ``advisory/1`` specialist stages strictly before a built-in
@@ -56,6 +56,7 @@ from .validation import canonical_bytes, digest, loads, screen_sensitive
 
 DEFAULT_RECIPE_ID = "code.implementation/1"
 OVERLAY_SCHEMA = "sensei.code.persona-overlay/1"
+OVERLAY_SCHEMA_V2 = "sensei.code.persona-overlay/2"
 EFFECTIVE_WORKFLOW_SCHEMA = "sensei.code.effective-workflow/1.0"
 EFFECTIVE_WORKFLOW_SCHEMA_V2 = "sensei.code.effective-workflow/2.0"
 ADVISORY_KIND = "advisory/1"
@@ -442,10 +443,11 @@ def validate_persona_overlay(
     if extra_top:
         _refuse("persona_overlay_invalid", f"Unexpected top-level overlay key(s): {sorted(extra_top)}.", exit_code=2)
 
-    if "schema" in overlay and overlay["schema"] != OVERLAY_SCHEMA:
+    overlay_schema = overlay.get("schema", OVERLAY_SCHEMA)
+    if overlay_schema not in (OVERLAY_SCHEMA, OVERLAY_SCHEMA_V2):
         _refuse(
             "persona_overlay_invalid",
-            f"Unsupported overlay schema {overlay['schema']!r}; expected {OVERLAY_SCHEMA!r}.",
+            f"Unsupported overlay schema {overlay_schema!r}. Expected {OVERLAY_SCHEMA!r} or {OVERLAY_SCHEMA_V2!r}.",
             exit_code=2,
         )
 
@@ -631,17 +633,18 @@ def validate_persona_overlay(
 
     # Validate against packaged schema after semantic checks using a prompt-path-only copy.
     schema_doc: dict[str, Any] = {
-        "schema": OVERLAY_SCHEMA,
+        "schema": overlay_schema,
         "recipe": DEFAULT_RECIPE_ID,
     }
     if "overrides" in overlay:
         schema_doc["overrides"] = copy.deepcopy(overlay["overrides"])
     if "add" in overlay:
         schema_doc["add"] = copy.deepcopy(overlay["add"])
-    _validate_schema("persona-overlay-v1.schema.json", schema_doc, code="persona_overlay_invalid")
+    version = "v2" if overlay_schema == OVERLAY_SCHEMA_V2 else "v1"
+    _validate_schema(f"persona-overlay-{version}.schema.json", schema_doc, code="persona_overlay_invalid")
 
     return {
-        "schema": OVERLAY_SCHEMA,
+        "schema": overlay_schema,
         "recipe": DEFAULT_RECIPE_ID,
         "overlay_sha256": computed_overlay_sha,
         "overrides": norm_overrides,

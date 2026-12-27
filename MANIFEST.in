@@ -285,9 +285,11 @@ include src/code_sensei/resources/schemas/v2.14/implementation-plan-v1.schema.js
 include src/code_sensei/resources/schemas/v2.14/integrity-receipt.schema.json
 include src/code_sensei/resources/schemas/v2.14/local-sanitization.schema.json
 include src/code_sensei/resources/schemas/v2.14/persona-overlay-v1.schema.json
+include src/code_sensei/resources/schemas/v2.14/persona-overlay-v2.schema.json
 include src/code_sensei/resources/schemas/v2.14/prepared-task-v1.schema.json
 include src/code_sensei/resources/schemas/v2.14/repair-findings-v1.schema.json
 include src/code_sensei/resources/schemas/v2.14/staged-workflow-config-v1.schema.json
+include src/code_sensei/resources/schemas/v2.14/staged-workflow-config-v2.schema.json
 include src/code_sensei/resources/schemas/v2.14/worker-proposal-v1.schema.json
 include src/code_sensei/resources/schemas/v2.2/capabilities-view.schema.json
 include src/code_sensei/resources/schemas/v2.2/check-binding.schema.json

@@ -41,6 +41,7 @@ from .validation import (
 )
 
 STAGE_CONFIG_SCHEMA = "sensei.code.staged-workflow-config/1"
+STAGE_CONFIG_SCHEMA_V2 = "sensei.code.staged-workflow-config/2"
 STATUS_SCHEMA = "sensei.code.staged-workflow-status/1"
 CODE_TASK_INPUT_SCHEMAS = frozenset({"sensei.code.code-task-input/1", "CodeTaskInput/v1"})
 PREPARED_TASK_SCHEMA = "sensei.code.prepared-task/1.0"
@@ -474,7 +475,8 @@ def validate_stage_config(config: dict[str, Any]) -> dict[str, Any]:
     _reject_floats_and_non_json(config)
     _reject_forbidden_history(config, label="stage_config")
     screen_sensitive(config)
-    _validate_schema("staged-workflow-config-v1.schema.json", config, code="stage_route_invalid")
+    version = "v2" if config.get("schema") == STAGE_CONFIG_SCHEMA_V2 else "v1"
+    _validate_schema(f"staged-workflow-config-{version}.schema.json", config, code="stage_route_invalid")
 
     default_route = _normalize_route(config["default_route"], "default_route") if "default_route" in config else None
     overrides: dict[str, dict[str, Any]] = {}
@@ -494,7 +496,7 @@ def validate_stage_config(config: dict[str, Any]) -> dict[str, Any]:
         prompt_versions[stage] = _nonempty_str(ver, f"prompt_versions.{stage}", code="stage_route_invalid")
 
     normalized: dict[str, Any] = {
-        "schema": STAGE_CONFIG_SCHEMA,
+        "schema": config["schema"],
         **({"default_route": default_route} if default_route is not None else {}),
         "stage_overrides": overrides,
         "qualified_skills": skills,
@@ -999,11 +1001,22 @@ def _build_envelope(
     source_port = "source.snippets" if is_advisory else (
         "source_snippets" if stage == "ImplementationPlanner" else "read_context"
     )
-    ports = sanitized_payload["projected_reads"] if is_advisory else sanitized_payload
-    if input_version == 2 and source_port in ports:
-        parts, coverage = project_source_batches(ports[source_port])
-        ports[source_port] = parts
-        sanitized_payload["source_coverage"] = coverage
+    if input_version == 2:
+        selected = payload["projected_reads"] if is_advisory else payload
+        ports = sanitized_payload.get("projected_reads") if is_advisory else sanitized_payload
+        if type(ports) is not dict:
+            _refuse("stage_projection_invalid", "Projection omitted the declared reads.", exit_code=2)
+        if source_port in selected or source_port in ports:
+            original, projected = selected.get(source_port), ports.get(source_port)
+            if type(original) is not list or type(projected) is not list or len(original) != len(projected):
+                _refuse("stage_projection_invalid", "Projection changed the source file inventory.", exit_code=2)
+            for before, after in zip(original, projected, strict=True):
+                if (type(after) is not dict or type(after.get("content")) is not str
+                        or after.get("path") != before["path"] or after.get("sha256") != before["sha256"]):
+                    _refuse("stage_projection_invalid", "Projection changed an ordered source identity.", exit_code=2)
+            parts, coverage = project_source_batches(projected)
+            ports[source_port] = parts
+            sanitized_payload["source_coverage"] = coverage
     body = {
         "schema": _STAGE_INPUT_SCHEMAS["Advisory" if is_advisory else stage][input_version],
         "stage": stage,

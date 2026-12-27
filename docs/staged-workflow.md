@@ -24,6 +24,9 @@ CodeTaskInput/v1 -> PreparedTask/v1
 | Artifact / Config | Schema ID | File |
 | --- | --- | --- |
 | Routing & skill config | `sensei.code.staged-workflow-config/1` | `staged-workflow-config-v1.schema.json` |
+| Routing & skill config with budgets | `sensei.code.staged-workflow-config/2` | `staged-workflow-config-v2.schema.json` |
+| Persona overlay | `sensei.code.persona-overlay/1` | `persona-overlay-v1.schema.json` |
+| Persona overlay with budgets | `sensei.code.persona-overlay/2` | `persona-overlay-v2.schema.json` |
 | Prepared task | `sensei.code.prepared-task/1.0` | `prepared-task-v1.schema.json` |
 | Implementation plan | `sensei.code.implementation-plan/1.0` | `implementation-plan-v1.schema.json` |
 | Coder proposal | `sensei.code.worker-proposal/1.0` | `worker-proposal-v1.schema.json` |
@@ -190,8 +193,11 @@ separately configured live stages inside isolated detached Git worktrees:
   checks the shape of an in-memory request before projection and applies the
   wire limit to the complete projected envelope. Serialization stops before
   appending the first fragment that would exceed the limit.
-- **Ordered source batches.** After whole-field sanitization, the runner packs
-  complete files into 256 KiB pages. For a larger file, consecutive pieces
+- **Ordered source batches.** Before paging, the runner checks the projected
+  rows against the selected file count, ordered paths and source hashes.
+  Content can change during projection. A missing, duplicated or reordered
+  source stops the request. The runner packs complete files into 256 KiB
+  pages. For a larger file, consecutive pieces
   preserve every UTF-8 character and newline. `source_coverage.entries` and
   `batches` refer to half-open `[start, stop)` ranges in the stage's ordered
   snippet list. Join each file's pieces in order. Every page travels in the
@@ -414,6 +420,14 @@ format. Use `--workflow-version 2` or the API keyword `workflow_version=2`
 for `sensei.code.effective-workflow/2.0` with each route's requested,
 default and effective budgets and their sources. Each version hashes its
 own document. Execution and reconciliation bind the version 2 digest.
+
+Choose the input schema independently for each file. To set `timeout_seconds`,
+`max_source_bytes`, `max_input_bytes`, `max_output_tokens`, `max_calls` or
+`max_retries` directly on a native route, set the config's `schema` to
+`sensei.code.staged-workflow-config/2` or the overlay's `schema` to
+`sensei.code.persona-overlay/2` in the file carrying those fields.
+Version 1 files and overlays with no schema retain their original field sets.
+The `--workflow-version` flag selects the explanation format only.
 
 ### Redacted Installed-Wheel Live #150 Qualification Evidence (macOS)
 

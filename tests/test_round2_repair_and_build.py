@@ -34,6 +34,7 @@ from code_sensei.staged_runner import (
     _normalize_build_spec,
     _run_independent_checks_with_diagnostics,
     _stream_hash_regular_file,
+    reconcile_staged_workflow,
     replay_staged_workflow,
     run_staged_workflow,
 )
@@ -253,6 +254,9 @@ class Round2FailedCheckRepairTests(unittest.TestCase):
                 script = repo / "tests" / f"{name}.py"
                 script.write_text(
                     "import sys, json\n"
+                    "sys.path.insert(0, 'src')\n"
+                    "from math_ops import add\n"
+                    "if add(2, 3) == 5: raise SystemExit(0)\n"
                     "print('ancillary log', file=sys.stderr)\n"
                     f"print(json.dumps(dict(schema='sensei.code.assertion-failure/1.0', check_id='{name}', "
                     "outcome_ids=['ac-add'], expected='start-' + 'x '*270000 + '-end', observed='y '*270000)))\n"
@@ -263,16 +267,24 @@ class Round2FailedCheckRepairTests(unittest.TestCase):
             _git(repo, "add", "tests")
             _git(repo, "commit", "-m", "Two failing mandatory checks")
             base = _git(repo, "rev-parse", "HEAD")
-            store = Store(root / "state")
-            self.addCleanup(store.close)
-            seen = []
+            calls = []
+            run_id = str(uuid.uuid4())
+
+            def crash_before_repair(event, entry):
+                if event == "before_launch:Coder" and entry["native_operation_id"] == "all-failures:coder:1":
+                    self.assertFalse(entry["dispatched"])
+                    raise RuntimeError("repair intent saved")
 
             def execute(*, stage, envelope, **kwargs):
+                calls.append(stage)
                 if stage == "ImplementationPlanner":
-                    return _plan_output()
+                    plan = _plan_output()
+                    plan["steps"][0]["verification_checks"] = ["first", "last"]
+                    return plan
                 if stage == "SelfReviewer":
                     return _clean_sr()
-                if seen:
+                content = "def add(a, b): return 3\n"
+                if calls.count("Coder") > 1:
                     diag = envelope["payload"]["targeted_diagnostic"]
                     self.assertEqual([f["check_id"] for f in diag["failures"]], ["first", "last"])
                     for item in diag["failures"]:
@@ -284,16 +296,27 @@ class Round2FailedCheckRepairTests(unittest.TestCase):
                         self.assertGreater(len(raw), MAX_DOCUMENT_BYTES)
                         self.assertEqual(hashlib.sha256(raw).hexdigest(), item["diagnostic_sha256"])
                         self.assertEqual(store.get_blob(item["diagnostic_sha256"]), raw)
-                    raise RuntimeError("checked repair projection")
-                seen.append(stage)
-                return _coder_output([{"path": "src/math_ops.py", "content": "def add(a, b): return 3\n"}])
+                    content = "def add(a, b): return a + b\n"
+                proposal = _coder_output([{"path": "src/math_ops.py", "content": content}])
+                proposal["claimed_checks"] = ["first", "last"]
+                return proposal
 
-            with self.assertRaisesRegex(RuntimeError, "checked repair projection"):
-                run_staged_workflow(
-                    store, repository=repo, base_commit=base, config=_base_config(), task=_base_task(checks=checks),
-                    run_id=str(uuid.uuid4()), operation_key="all-failures", stage_executor=execute,
-                    invocation={"max_input_bytes": 3 * 1024 * 1024},
-                )
+            args = {
+                "repository": repo, "base_commit": base, "config": _base_config(), "task": _base_task(checks=checks),
+                "run_id": run_id, "operation_key": "all-failures", "stage_executor": execute, "max_repairs": 1,
+                "invocation": {"max_input_bytes": 3 * 1024 * 1024},
+            }
+            with Store(root / "state") as store:
+                with self.assertRaisesRegex(RuntimeError, "repair intent saved"):
+                    run_staged_workflow(store, **args, _checkpoint_hook=crash_before_repair)
+                self.assertEqual(calls.count("Coder"), 1)
+            with Store(root / "state") as store:
+                result = reconcile_staged_workflow(store, **args)
+                self.assertTrue(result["verified_pass"])
+                self.assertEqual(result["repairs_performed"], 1)
+                self.assertEqual(replay_staged_workflow(store, run_id=run_id)["new_model_calls"], 0)
+            self.assertEqual(calls.count("ImplementationPlanner"), 1)
+            self.assertEqual(calls.count("Coder"), 2)
 
     def test_assertion_object_keys_are_inert_json_evidence_for_repair(self) -> None:
         report = {
