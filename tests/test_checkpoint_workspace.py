@@ -1,6 +1,7 @@
 """Comprehensive conformance and recovery tests for CodeSensei #139 / Manager #124."""
 from __future__ import annotations
 
+from contextlib import ExitStack
 import hashlib
 import io
 import json
@@ -296,6 +297,46 @@ class CheckpointWorkspaceTests(unittest.TestCase):
                         publish(later_time)
                     self.assertEqual(changed_native.exception.code, "corrupt_event_log")
                     self.assertEqual(event_file.read_bytes(), first_bytes)
+
+    def test_core_and_provider_fallback_reuse_projection_time(self) -> None:
+        first_time = "2026-12-26T12:00:01Z"
+        later_time = "2026-12-26T12:00:02Z"
+        for source in ("core", "provider"):
+            with self.subTest(source=source), ExitStack() as stack:
+                run_id = str(uuid.uuid4())
+                ws = wsc.init_code_run_workspace(
+                    self.ws_root, repository_id="github:demo/fallback-export-time",
+                    native_run_id=run_id, subject_ref=self.subject_ref,
+                )
+                if source == "core":
+                    # A legacy timestamp-less row from the native event reader.
+                    stack.enter_context(mock.patch.object(Store, "run", return_value={
+                        "run_id": run_id, "state": "created", "revision": 1,
+                    }))
+                    stack.enter_context(mock.patch.object(Store, "events", return_value=[{
+                        "event_id": "native-created", "seq": 1, "type": "run.created",
+                    }]))
+                    kind = "code.workflow.run.created"
+                else:
+                    with Store(ws["state_dir"]) as store:
+                        store.set_setting(f"provider-run:{run_id}", {
+                            "format": "configured-provider-run/1", "state": "blocked", "revision": 1,
+                        })
+                    kind = "code.provider_run.blocked.v1"
+
+                def publish(at: str):
+                    with mock.patch.object(wsc, "_now", return_value=at):
+                        return wsc.export_code_run_to_workspace(
+                            self.ws_root, run_namespace=ws["run_namespace"],
+                        )
+
+                self.assertEqual(publish(first_time)["events_added"], 1)
+                event_file = Path(ws["run_dir"]) / "events" / wsc.CODE_EVENTS_FILENAME
+                first_bytes = event_file.read_bytes()
+                row = json.loads(first_bytes)
+                self.assertEqual((row["event_kind"], row["emitted_at"]), (kind, first_time))
+                self.assertEqual(publish(later_time)["events_added"], 0)
+                self.assertEqual(event_file.read_bytes(), first_bytes)
 
     def test_contract_pin_and_vendored_schemas(self) -> None:
         pin = json.loads(_PIN_PATH.read_text(encoding="utf-8"))

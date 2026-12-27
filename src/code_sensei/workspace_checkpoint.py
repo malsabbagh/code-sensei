@@ -1769,11 +1769,12 @@ def _map_staged_export(
     *,
     run_id: str,
     correlation_id: str,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]], frozenset[str]]:
+    projected_time_keys: set[str] | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     ckpt_journal = store.setting("staged-workflow-checkpoint:" + run_id)
     live_record = store.setting("staged-workflow-live-run:" + run_id)
     if ckpt_journal is None and live_record is None:
-        return [], [], frozenset()
+        return [], []
 
     ws_id = manifest["workspace_id"]
     repo_id = manifest["repository_id"]
@@ -1788,7 +1789,6 @@ def _map_staged_export(
 
     checkpoints: list[dict[str, Any]] = []
     events: list[dict[str, Any]] = []
-    projected_time_keys: set[str] = set()
     seq_base = 1
 
     if isinstance(ckpt_journal, dict):
@@ -1904,7 +1904,7 @@ def _map_staged_export(
                 "contains_raw_prompt": False,
             }
             events.append(ev)
-            if not native_time:
+            if projected_time_keys is not None and not native_time:
                 projected_time_keys.add(_event_key(ev))
             last_event_id = ev_id
             seq_base = max(seq_base, seq + 1)
@@ -2000,9 +2000,10 @@ def _map_staged_export(
         events.append(ev)
         # This handoff event is synthesized from the frozen run, not a native
         # checkpoint event with its own timestamp.
-        projected_time_keys.add(_event_key(ev))
+        if projected_time_keys is not None:
+            projected_time_keys.add(_event_key(ev))
 
-    return checkpoints, events, frozenset(projected_time_keys)
+    return checkpoints, events
 
 
 def _map_core_workflow_export(
@@ -2012,6 +2013,7 @@ def _map_core_workflow_export(
     *,
     run_id: str,
     correlation_id: str,
+    projected_time_keys: set[str] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     try:
         run = store.run(run_id)
@@ -2165,6 +2167,7 @@ def _map_core_workflow_export(
     for nev in native_events:
         ev_id = str(nev["event_id"])[:128]
         ev_type = nev["type"]
+        native_time = nev.get("at")
         if ev_type == "effect.unknown":
             ev_ack = "unknown"
         elif ev_type in {"attempt.started", "attempt.dispatched", "effect.dispatched"}:
@@ -2190,7 +2193,7 @@ def _map_core_workflow_export(
             ev_next = "inspect" if authority_mode == "read_only_replica" else "replay"
         else:
             ev_next = "inspect"
-        events.append({
+        ev = {
             "schema": SCHEMA_EVENT,
             "contract_version": CONTRACT_VERSION,
             "workspace_id": ws_id,
@@ -2210,11 +2213,14 @@ def _map_core_workflow_export(
             "acknowledgment_state": ev_ack,
             "next_safe_action": ev_next,
             "summary": _sanitize_reason(f"native workflow event {nev['type']} (seq={nev['seq']})"),
-            "emitted_at": nev.get("at") or _now(),
+            "emitted_at": native_time or _now(),
             "record_authority": "immutable_export",
             "contains_secrets": False,
             "contains_raw_prompt": False,
-        })
+        }
+        events.append(ev)
+        if projected_time_keys is not None and not native_time:
+            projected_time_keys.add(_event_key(ev))
         prev_ev_id = ev_id
     return [ckpt], events
 
@@ -2226,6 +2232,7 @@ def _map_provider_run_export(
     *,
     run_id: str,
     correlation_id: str,
+    projected_time_keys: set[str] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     record = store.setting("provider-run:" + run_id)
     if type(record) is not dict:
@@ -2242,6 +2249,7 @@ def _map_provider_run_export(
         freshness["mode"] = "offline_archive"
 
     state = record.get("state", "unknown")
+    native_time = record.get("at")
     if state == "proposal_ready":
         ack, exec_state, eff_cert, next_action = "acknowledged", "completed", "confirmed", "inspect" if authority_mode == "read_only_replica" else "replay"
     elif state in {"failed", "blocked"}:
@@ -2302,7 +2310,7 @@ def _map_provider_run_export(
         "redacted_reason": _sanitize_reason(f"configured provider run state={state}"),
         "contains_secrets": False,
         "contains_raw_prompt": False,
-        "recorded_at": record.get("at") or _now(),
+        "recorded_at": native_time or _now(),
     }
     ev = {
         "schema": SCHEMA_EVENT,
@@ -2324,11 +2332,13 @@ def _map_provider_run_export(
         "acknowledgment_state": ack,
         "next_safe_action": next_action,
         "summary": _sanitize_reason(f"configured provider run state={state}"),
-        "emitted_at": record.get("at") or _now(),
+        "emitted_at": native_time or _now(),
         "record_authority": "immutable_export",
         "contains_secrets": False,
         "contains_raw_prompt": False,
     }
+    if projected_time_keys is not None and not native_time:
+        projected_time_keys.add(_event_key(ev))
     return [ckpt], [ev]
 
 
@@ -2389,13 +2399,21 @@ def export_code_run_to_workspace(
         pending_op = _pending_reconcile_operation_key(store, native_run_id, allow_operation_key=_finalize_operation_key)
         if pending_op is not None:
             _refuse("reconcile_in_progress", "A reconciliation operation is still pending finalization for this run.", exit_code=4)
-        ckpts, events, projected_time_keys = _map_staged_export(
+        projected_time_keys: set[str] = set()
+        ckpts, events = _map_staged_export(
             store, manifest, rdir, run_id=native_run_id, correlation_id=corr_id,
+            projected_time_keys=projected_time_keys,
         )
         if not ckpts:
-            ckpts, events = _map_core_workflow_export(store, manifest, rdir, run_id=native_run_id, correlation_id=corr_id)
+            ckpts, events = _map_core_workflow_export(
+                store, manifest, rdir, run_id=native_run_id, correlation_id=corr_id,
+                projected_time_keys=projected_time_keys,
+            )
         if not ckpts:
-            ckpts, events = _map_provider_run_export(store, manifest, rdir, run_id=native_run_id, correlation_id=corr_id)
+            ckpts, events = _map_provider_run_export(
+                store, manifest, rdir, run_id=native_run_id, correlation_id=corr_id,
+                projected_time_keys=projected_time_keys,
+            )
         if not ckpts:
             summary_payload = _redact_stage_projection({
                 "run_id": native_run_id,
@@ -2456,7 +2474,7 @@ def export_code_run_to_workspace(
 
     ckpt_paths = [str(_write_checkpoint_export(rdir, ckpt)) for ckpt in ckpts]
     events_added = _append_unique_events(
-        rdir / "events" / CODE_EVENTS_FILENAME, events, projected_time_keys=projected_time_keys,
+        rdir / "events" / CODE_EVENTS_FILENAME, events, projected_time_keys=frozenset(projected_time_keys),
     )
     status = None
     if rebuild_status:
