@@ -6,7 +6,9 @@ registration, durable dispatch owner, or CLI entry point in this module.
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, replace
+import functools
 import hashlib
+from importlib import resources
 import json
 import re
 from typing import Callable
@@ -19,6 +21,9 @@ from ..validation import MAX_DOCUMENT_BYTES, canonical_bytes, digest, loads, scr
 
 PROVIDER = "openai"
 BACKEND = "openai-responses"
+PROFILE_ID = "openai.responses.text.v1"
+_CATALOG_SCHEMA = "sensei.provider-capability-catalog/1"
+_PORTABLE_EFFORTS = frozenset({"off", "low", "medium", "high"})
 _MODEL = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,255}\Z")
 _EFFORTS = frozenset({"none", "minimal", "low", "medium", "high", "xhigh", "max"})
 _UNSPECIFIED = "unspecified"  # Explicit plan stamp for omission; not a native effort.
@@ -27,6 +32,39 @@ _METADATA_DECIMAL = object()
 
 def _refuse(code: str, message: str, *, exchanged: bool = False) -> None:
     raise CodeSenseiError(code, message, exit_code=3, effect_outcome="uncertain" if exchanged else "not_sent") from None
+
+
+@functools.lru_cache(maxsize=1)
+def _catalog() -> tuple[str, dict[str, tuple[frozenset[str], dict[str, str]]]]:
+    """Read bundled, non-selecting capability data for this exact protocol."""
+    try:
+        data = resources.files("code_sensei.resources").joinpath("llm", "capabilities.json").read_bytes()
+        value = loads(data, max_bytes=65536)
+        profile = value["profiles"][PROFILE_ID]
+        if (value["schema"] != _CATALOG_SCHEMA or value["status"] != "documented-contract-not-live-qualified"
+                or profile["provider_identity"] != PROVIDER
+                or profile["api"] != "responses" or profile["scope"] != "structured text; no tools"
+                or profile["endpoint"] != "https://api.openai.com/v1/responses"
+                or profile["effort_field"] != "reasoning.effort"
+                or profile["output_budget_field"] != "max_output_tokens"):
+            raise ValueError("inconsistent Responses catalog profile")
+        models = {}
+        for row in value["models"]:
+            if row["profile"] != PROFILE_ID:
+                continue
+            model, native, portable = row["model"], row["native_efforts"], row["portable_to_native"]
+            if (not _MODEL.fullmatch(model) or model in models
+                    or type(native) is not list or any(level not in _EFFORTS for level in native)
+                    or len(set(native)) != len(native) or type(portable) is not dict
+                    or not portable.keys() <= _PORTABLE_EFFORTS
+                    or any(level not in native for level in portable.values())):
+                raise ValueError("inconsistent Responses catalog model capability")
+            models[model] = (frozenset(native), dict(portable))
+        if not models:
+            raise ValueError("empty Responses catalog")
+    except (OSError, CodeSenseiError, TypeError, ValueError, KeyError):
+        _refuse("openai_proposal_catalog_invalid", "The bundled Responses capability catalog is unavailable or invalid.")
+    return hashlib.sha256(data).hexdigest(), models
 
 
 @dataclass(frozen=True, slots=True)
@@ -94,10 +132,15 @@ def _prepare(plan: dict, selected: SelectedRoute, profile: ResponsesProfile) -> 
         _refuse("openai_proposal_option_unsupported", "The Responses fixture received an unsupported provider option.")
     reasoning_options = {k: options[k] for k in ("reasoning_effort",) if k in options}
     requested_effort = replace(selected, provider_options=reasoning_options).explicit_native_effort()
+    catalog_sha, capabilities = _catalog()
+    supported, portable = capabilities.get(profile.model, (frozenset(), {}))
+    if selected.reasoning in _PORTABLE_EFFORTS and portable.get(selected.reasoning) != requested_effort:
+        _refuse("openai_proposal_reasoning_unsupported", "The selected Responses model does not support this portable reasoning intent.")
     bound_effort = plan["reasoning_effort"]
     if requested_effort is None and bound_effort == _UNSPECIFIED:
         effort = None
-    elif bound_effort in profile.reasoning_efforts and requested_effort in (None, bound_effort):
+    elif (bound_effort in supported and bound_effort in profile.reasoning_efforts
+          and requested_effort in (None, bound_effort)):
         effort = bound_effort
     else:
         _refuse("openai_proposal_reasoning_unsupported", "The reasoning intent is not bound and supported by this exact model.")
@@ -123,6 +166,8 @@ def _prepare(plan: dict, selected: SelectedRoute, profile: ResponsesProfile) -> 
     if len(payload) > profile.max_request_bytes:
         _refuse("openai_proposal_request_limit", "The rendered proposal request exceeds its explicit byte limit.")
     route = {"provider": PROVIDER, "backend": BACKEND, "model": profile.model,
+             "capability_profile": PROFILE_ID, "capability_catalog_schema": _CATALOG_SCHEMA,
+             "capability_catalog_sha256": catalog_sha,
              "reasoning": selected.reasoning, "reasoning_effort": effort,
              "reasoning_source": selected.reasoning_source or ("plan" if effort else None),
              "provider_options_source": selected.provider_options_source, "max_output_tokens": max_output}
@@ -217,6 +262,7 @@ def run_fixture(plan: dict, *, selected: SelectedRoute, profile: ResponsesProfil
     payload, request_route = _prepare(protected_plan, selected, profile)
     profile_digest = digest(asdict(profile) | {
         "format": "openai-responses-fixture-profile/1", "provider": PROVIDER, "backend": BACKEND,
+        "capability_profile": PROFILE_ID, "capability_catalog_sha256": request_route["capability_catalog_sha256"],
         "accepted_reported_models": sorted(profile.accepted_reported_models),
         "reasoning_efforts": sorted(profile.reasoning_efforts),
     })

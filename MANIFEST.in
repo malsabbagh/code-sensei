@@ -651,3 +651,5 @@ include tests/test_llm_routing.py
 include .sensei.yml
 include src/code_sensei/integrations/openai_proposal.py
 include tests/test_openai_proposal.py
+include src/code_sensei/resources/llm/capabilities.json
+include tests/fixtures/llm-routing/provider-capability-v1/vectors.json

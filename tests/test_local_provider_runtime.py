@@ -119,8 +119,12 @@ class ProviderOwnerTests(unittest.TestCase):
         with patch.dict(os.environ, {"SENSEI_CODE_PROPOSAL_REASONING": "off"}), \
                 patch.object(owner, "_process") as process:
             replay = self.service.run_provider("codex", request=self.request(), operation_key="effort")
-        process.assert_not_called()
+        vector_path = Path(__file__).parent / "fixtures/llm-routing/provider-capability-v1/vectors.json"
+        vector = next(v for v in json.loads(vector_path.read_bytes())["resolution"] if v["id"] == "retained-operation")
+        self.assertEqual(process.call_count, vector["expect"]["new_provider_calls"])
+        self.assertEqual(vector["expect"]["receipt_route"], "original")
         self.assertEqual(replay["run_id"], original["run_id"])
+        self.assertEqual(replay["configuration_digest"], original["configuration_digest"])
 
     def test_proposal_provider_change_cannot_use_a_different_profile_model(self):
         self.configure()

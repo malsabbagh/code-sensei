@@ -144,6 +144,14 @@ not resolve gateway aliases, read API keys, connect to any endpoint, or
 register with a runtime. No staged dispatcher, GitHub Action, CLI verb, or
 native REVIEW integration can reach this fixture seam.
 
+The shared [capability catalog](../src/code_sensei/resources/llm/capabilities.json)
+is versioned, non-selecting adapter data. A specified effort needs both the
+matching Responses model row and the fixture profile's exact capability.
+An omitted effort does not select a level or reject an otherwise explicitly
+selected model merely because the model is absent from this minimal
+catalog. The fixture receipt binds the catalog version and digest.
+Code does not have a Chat Completions proposal adapter.
+
 The fixture wire uses the [Responses structured-output contract](https://developers.openai.com/api/docs/guides/structured-outputs?api-mode=responses):
 `text.format` with exactly a bundle digest and patch, explicit
 `max_output_tokens`, no sampling parameters, and no tool or previous-turn
