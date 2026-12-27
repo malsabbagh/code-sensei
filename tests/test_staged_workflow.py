@@ -1071,6 +1071,7 @@ class StagedWorkflowEndToEndTests(unittest.TestCase):
 
         rc, route = _run_cli(
             "staged-workflow", "resolve-route",
+            "--repository", str(base),
             "--config", str(cfg_path),
             "--stage", "ImplementationPlanner",
             "--available-routes", str(avail_path),
@@ -1083,6 +1084,7 @@ class StagedWorkflowEndToEndTests(unittest.TestCase):
         # CLI fails closed when explicit override unavailable
         rc_bad, err_bad = _run_cli(
             "staged-workflow", "resolve-route",
+            "--repository", str(base),
             "--config", str(cfg_path),
             "--stage", "SelfReviewer",
             "--available-routes", str(avail_path),

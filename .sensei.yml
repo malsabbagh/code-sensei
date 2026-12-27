@@ -1,0 +1,9 @@
+schema: 1
+llm:
+  tools:
+    code:
+      # An exact native or Responses model profile has not been approved for
+      # this repository's default. Preserve explicit operator selections;
+      # missing live routes refuse rather than choosing an account or model.
+      default: {}
+      stages: {}

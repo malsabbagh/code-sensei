@@ -1478,7 +1478,7 @@ class PersonaWorkflowRunnerTests(unittest.TestCase):
         cfg_file.write_text(json.dumps(_config()), encoding="utf-8")
         ov_file = self._write_overlay("CLI prompt.", "CLI SR prompt.")
 
-        rc, out = _run_cli("staged-workflow", "explain", "--config", str(cfg_file), "--json")
+        rc, out = _run_cli("staged-workflow", "explain", "--repository", str(self.root), "--config", str(cfg_file), "--json")
         self.assertEqual(rc, 0)
         self.assertEqual(out["data"]["recipe"], DEFAULT_RECIPE_ID)
         self.assertFalse(out["data"]["overlay_applied"])
@@ -1486,6 +1486,7 @@ class PersonaWorkflowRunnerTests(unittest.TestCase):
 
         rc_ov, out_ov = _run_cli(
             "staged-workflow", "explain",
+            "--repository", str(self.root),
             "--config", str(cfg_file),
             "--overlay", str(ov_file),
             "--json",
@@ -1503,6 +1504,7 @@ class PersonaWorkflowRunnerTests(unittest.TestCase):
         bad_ov.write_text(json.dumps({"recipe": DEFAULT_RECIPE_ID, "bogus": 1}), encoding="utf-8")
         rc_bad, out_bad = _run_cli(
             "staged-workflow", "explain",
+            "--repository", str(self.root),
             "--config", str(cfg_file),
             "--overlay", str(bad_ov),
             "--json",
@@ -1511,7 +1513,7 @@ class PersonaWorkflowRunnerTests(unittest.TestCase):
         self.assertEqual(out_bad["errors"][0]["code"], "persona_overlay_invalid")
 
         with RunService(self.root / "svc-state") as svc:
-            svc_exp = svc.explain_staged_workflow(_config(), overlay=ov_file)
+            svc_exp = svc.explain_staged_workflow(_config(), overlay=ov_file, repository=self.root)
             self.assertEqual(svc_exp["effective_workflow_digest"], out_ov["data"]["effective_workflow_digest"])
 
 

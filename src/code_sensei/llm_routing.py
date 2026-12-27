@@ -39,7 +39,6 @@ _STAGE_NATIVE_EFFORTS = {
 }
 _LABEL = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,255}$")
 _STAGE_ID = re.compile(r"^[a-z][a-z0-9_-]{0,79}$")
-_EXPLICIT_OPENAI_MODEL = re.compile(r"^(gpt-[1-9]|o[1-9](?:-|$))")
 
 
 def _invalid(message: str, *, code: str = "llm_route_invalid") -> None:
@@ -310,8 +309,6 @@ class CodeRouteOverrides:
                                         if "provider" in route), None)
             if compatible_provider != provider:
                 _invalid("A changed provider requires an explicitly compatible model.", code="llm_route_incompatible")
-        if provider in {"cloud-ollama", "local-ollama"} and _EXPLICIT_OPENAI_MODEL.match(model):
-            _invalid("The selected model is incompatible with the selected provider.", code="llm_route_incompatible")
         reasoning, reasoning_source, options, options_source = None, None, None, None
         for source, route in layers:
             # Explicit options attached to a different pair never leak. An

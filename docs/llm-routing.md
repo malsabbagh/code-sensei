@@ -37,6 +37,19 @@ llm:
         advisory-compatibility: {provider: codex, model: compatibility-model}
 ```
 
+This project's checked-in [`.sensei.yml`](../.sensei.yml) reserves the Code
+scopes without changing the configured native provider, model, or account.
+The [historical staged run](staged-workflow.md#redacted-installed-wheel-live-acceptance-evidence-macos)
+is useful fixture evidence, not approval to enroll those accounts or
+reuse the requested Codex model, whose actual identity was unobserved.
+For instance, a repository can select `{provider: codex, model: gpt-6.2-sol}`
+for a stage **after** enrolling that exact native profile. That pair is not
+a checked-in execution default. Without an explicitly selected and
+qualified route, live calls fail before dispatch. No independent Review,
+optional advisor, reasoning level, or OpenAI API route is enabled by this
+file. A repository checkout or source distribution can provide the YAML;
+it is not baked into the runtime wheel.
+
 A local checkout and an installed CLI apply the same precedence. POSIX shells
 use e.g. `export SENSEI_CODE_CODER_MODEL=implementation-model`; PowerShell uses
 `$env:SENSEI_CODE_CODER_MODEL = 'implementation-model'`. Repository variables in
@@ -120,3 +133,25 @@ architecture plan or already-sealed Muse/AutoFix request.
 Code's existing account-backed Codex CLI and separately qualified native
 profiles are not a direct first-party OpenAI API-key adapter. Selecting
 `openai-compatible` here does not create that adapter or authorize it.
+
+
+### Offline first-party Responses fixture
+
+The private `integrations.openai_proposal` seam has only an injected synthetic
+transport. It takes a pinned `openai` Responses profile, an already shaped
+Code proposal plan, and an explicit unified-diff representation. It does
+not resolve gateway aliases, read API keys, connect to any endpoint, or
+register with a runtime. No staged dispatcher, GitHub Action, CLI verb, or
+native REVIEW integration can reach this fixture seam.
+
+The fixture wire uses the [Responses structured-output contract](https://developers.openai.com/api/docs/guides/structured-outputs?api-mode=responses):
+`text.format` with exactly a bundle digest and patch, explicit
+`max_output_tokens`, no sampling parameters, and no tool or previous-turn
+inputs. Output tokens include [reported reasoning usage](https://developers.openai.com/api/docs/guides/reasoning);
+the fixture does not prove real token costs, retention, service qualification,
+or use of a configured account. Exactly one completed assistant proposal is
+accepted. Errors, incomplete output, refusal, a different observed model, and
+unsupported options stop without a fallback. The normalized result is an
+immutable, manual-review proposal; it is not an executable or an approved
+candidate. A real Responses owner remains a separate design and qualification
+gate, including repository rechecks and an owned dispatch/settlement receipt.

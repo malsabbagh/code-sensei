@@ -648,3 +648,6 @@ include src/code_sensei/llm_routing.py
 include docs/llm-routing.md
 include tests/fixtures/llm-routing/route-conformance-v1.json
 include tests/test_llm_routing.py
+include .sensei.yml
+include src/code_sensei/integrations/openai_proposal.py
+include tests/test_openai_proposal.py

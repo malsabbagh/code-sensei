@@ -122,7 +122,7 @@ class CrossToolRouteConformance(unittest.TestCase):
         import json
         import yaml
         from code_sensei.staged_workflow import (
-            STAGE_CONFIG_SCHEMA, prepare_code_task, project_stage_input, validate_stage_config,
+            STAGE_CONFIG_SCHEMA, prepare_code_task, project_stage_input, resolve_stage_route, validate_stage_config,
         )
         from code_sensei.store import Store
         from test_staged_workflow import _task_input
@@ -185,10 +185,23 @@ class CrossToolRouteConformance(unittest.TestCase):
                         explicit=vector.get("invocation"),
                     )
 
-                if "error" in expected:
+                if expected.get("error") == "incompatible_model":
+                    # Names alone are not capability evidence. The exact
+                    # native paired record only supports the configured model.
+                    selected = select()
+                    self.assertEqual(selected.provider, vector["env"]["SENSEI_PROVIDER"])
+                    self.assertEqual(selected.model, vector["env"]["SENSEI_TOOL_STAGE_MODEL"])
+                    native = {"schema": STAGE_CONFIG_SCHEMA, "default_route": {
+                        "provider": vector["env"]["SENSEI_PROVIDER"],
+                        "model": vector["env"]["SENSEI_MODEL"],
+                    }}
+                    with self.assertRaises(CodeSenseiError) as refused:
+                        resolve_stage_route(native, "Coder", routing=CodeRouteOverrides.load(temp, environ=env))
+                    self.assertEqual(refused.exception.code, "stage_route_unavailable")
+                    self.assertEqual(refused.exception.effect_outcome, "not_sent")
+                elif "error" in expected:
                     codes = {
                         "missing_or_incompatible_model": "llm_route_incompatible",
-                        "incompatible_model": "llm_route_incompatible",
                         "missing_provider": "llm_route_unconfigured",
                         "missing_model": "llm_route_unconfigured",
                         "stage_id_collision": "llm_route_invalid",
@@ -200,3 +213,19 @@ class CrossToolRouteConformance(unittest.TestCase):
                 else:
                     actual = select()
                     self.assertEqual({key: getattr(actual, key) for key in expected}, expected)
+
+
+class RepositoryDefaultsTests(unittest.TestCase):
+    def test_active_repository_yaml_does_not_enroll_a_model_or_create_a_default_route(self):
+        root = Path(__file__).resolve().parents[1]
+        self.assertTrue((root / ".sensei.yml").is_file())
+        routes = CodeRouteOverrides.load(root, environ={}, stages=())
+        native = {"provider": "codex", "model": "explicit-native"}
+        for stage in ("implementation-planner", "coder", "self-reviewer", "proposal", "autofix-proposal"):
+            with self.subTest(stage=stage):
+                chosen = routes.resolve(stage, native=native)
+                self.assertEqual((chosen.provider, chosen.model, chosen.source),
+                                 ("codex", "explicit-native", "native.stage"))
+                with self.assertRaises(CodeSenseiError) as refusal:
+                    routes.resolve(stage)
+                self.assertEqual(refusal.exception.code, "llm_route_unconfigured")
