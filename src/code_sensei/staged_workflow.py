@@ -627,21 +627,31 @@ def select_stage_route_entry(
         return (type(route) is dict and route.get("provider") == selected.provider
                 and route.get("model") == selected.model)
 
+    repo_preference = selected.model_source.startswith("shared.")
+
+    def admits_preference(candidate: dict[str, Any]) -> bool:
+        if not repo_preference:
+            return True
+        profile_id = candidate.get("profile_id")
+        return type(profile_id) is str and bool(profile_id.strip()) and candidate.get("qualified") is True
+
     for candidate in (native_stage, native_default):
-        if matches(candidate):
+        if matches(candidate) and admits_preference(candidate):
             return copy.deepcopy(candidate), source, selected
     # A different pair cannot inherit another model's harness, profile, health,
     # or capabilities. It must have its own declared capability evidence.
     matches_by_digest: dict[str, dict[str, Any]] = {}
     for candidate in [*named_routes.values(), *(available_routes or ())]:
-        if matches(candidate):
+        if matches(candidate) and admits_preference(candidate):
             route = _normalize_route(candidate, "available_route")
             matches_by_digest[digest(route)] = route
     if len(matches_by_digest) > 1:
         _refuse("stage_route_unavailable", "Multiple capability records match the selected Code model route.")
     if matches_by_digest:
         return next(iter(matches_by_digest.values())), source, selected
-    _refuse("stage_route_unavailable", "Select capability evidence for the exact requested Code provider/model.")
+    _refuse("stage_route_unavailable",
+            "Select an exact qualified native profile for the repository's Code model preference."
+            if repo_preference else "Select capability evidence for the exact requested Code provider/model.")
     raise AssertionError("unreachable")
 
 

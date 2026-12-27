@@ -37,18 +37,18 @@ llm:
         advisory-compatibility: {provider: codex, model: compatibility-model}
 ```
 
-This project's checked-in [`.sensei.yml`](../.sensei.yml) reserves the Code
-scopes without changing the configured native provider, model, or account.
-The [historical staged run](staged-workflow.md#redacted-installed-wheel-live-acceptance-evidence-macos)
-is useful fixture evidence, not approval to enroll those accounts or
-reuse the requested Codex model, whose actual identity was unobserved.
-For instance, a repository can select `{provider: codex, model: gpt-6.2-sol}`
-for a stage **after** enrolling that exact native profile. That pair is not
-a checked-in execution default. Without an explicitly selected and
-qualified route, live calls fail before dispatch. No independent Review,
-optional advisor, reasoning level, or OpenAI API route is enabled by this
-file. A repository checkout or source distribution can provide the YAML;
-it is not baked into the runtime wheel.
+This project's checked-in [`.sensei.yml`](../.sensei.yml) prefers the
+explicit `codex/gpt-6.2-sol` pair for Code-owned planning, coding, and
+self-review. This is a **selection preference, not an enrolled native
+profile or evidence that the model served a live run**. A YAML-selected
+staged model still needs matching qualified native capability metadata with
+an explicit profile ID before it can dispatch. A preference by itself,
+mismatched model, or unstated profile results in a typed no-call error.
+Standalone proposals and AutoFix retain their separately selected native
+bindings; the file does not activate optional advisors, independent Review,
+a reasoning tier, or the first-party OpenAI API. A repository checkout or
+source distribution can provide the YAML; it is not baked into the runtime
+wheel.
 
 A local checkout and an installed CLI apply the same precedence. POSIX shells
 use e.g. `export SENSEI_CODE_CODER_MODEL=implementation-model`; PowerShell uses

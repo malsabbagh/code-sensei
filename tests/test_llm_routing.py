@@ -216,16 +216,36 @@ class CrossToolRouteConformance(unittest.TestCase):
 
 
 class RepositoryDefaultsTests(unittest.TestCase):
-    def test_active_repository_yaml_does_not_enroll_a_model_or_create_a_default_route(self):
+    def test_active_repository_staged_preferences_require_an_exact_qualified_profile(self):
+        from code_sensei.staged_workflow import STAGE_CONFIG_SCHEMA, resolve_stage_route
         root = Path(__file__).resolve().parents[1]
-        self.assertTrue((root / ".sensei.yml").is_file())
         routes = CodeRouteOverrides.load(root, environ={}, stages=())
         native = {"provider": "codex", "model": "explicit-native"}
-        for stage in ("implementation-planner", "coder", "self-reviewer", "proposal", "autofix-proposal"):
+        for stage in ("implementation-planner", "coder", "self-reviewer"):
             with self.subTest(stage=stage):
                 chosen = routes.resolve(stage, native=native)
                 self.assertEqual((chosen.provider, chosen.model, chosen.source),
-                                 ("codex", "explicit-native", "native.stage"))
-                with self.assertRaises(CodeSenseiError) as refusal:
-                    routes.resolve(stage)
-                self.assertEqual(refusal.exception.code, "llm_route_unconfigured")
+                                 ("codex", "gpt-6.2-sol", "shared.stage"))
+        for stage in ("proposal", "autofix-proposal"):
+            chosen = routes.resolve(stage, native=native)
+            self.assertEqual((chosen.provider, chosen.model, chosen.source),
+                             ("codex", "explicit-native", "native.stage"))
+            with self.assertRaises(CodeSenseiError) as refusal:
+                routes.resolve(stage)
+            self.assertEqual(refusal.exception.code, "llm_route_unconfigured")
+
+        config = {"schema": STAGE_CONFIG_SCHEMA}
+        availability = {"provider": "codex", "model": "gpt-6.2-sol", "capabilities": ["edit"], "qualified": True}
+        for evidence in ([], [availability], [availability | {"profile_id": "mock", "qualified": False}]):
+            with self.assertRaises(CodeSenseiError) as refusal:
+                resolve_stage_route(config, "Coder", routing=routes, available_routes=evidence,
+                                    required_capabilities=("edit",))
+            self.assertEqual(refusal.exception.code, "stage_route_unavailable")
+            self.assertEqual(refusal.exception.effect_outcome, "not_sent")
+
+        resolved = resolve_stage_route(config, "Coder", routing=routes,
+                                       available_routes=[availability | {"profile_id": "declared-native-profile"}],
+                                       required_capabilities=("edit",))
+        self.assertEqual(resolved["model"], "gpt-6.2-sol")
+        self.assertEqual(resolved["requested_route"]["profile_id"], "declared-native-profile")
+        self.assertFalse(resolved["fallback_used"])
