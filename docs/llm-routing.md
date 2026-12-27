@@ -90,8 +90,9 @@ the selected route and capability metadata are supplied by other explicit
 inputs. Standalone `run --request REQ.json` requires a provider selected by
 a flag, a route variable, the repository YAML or the sealed request. An
 installed/configured adapter alone does not select a default. The existing
-Muse adapter requires an explicit model in its configure-provider JSON;
-its supervised request or bundle already fixes the provider and model.
+Muse adapter requires explicit `model` and `reasoning_effort` values in its
+configure-provider JSON. Both must agree with the supervised request or
+bundle. An existing saved profile retains its original values.
 Pass the provider to `provider-context`. For `provider-budget`, pass it
 explicitly or use a supervised task that specifies it. Successor and recovery
 commands can read the provider from the original run. Missing history

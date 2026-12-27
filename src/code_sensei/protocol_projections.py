@@ -183,7 +183,7 @@ def project_provider_checkpoint(
     and keeps ``candidate_observed`` pending independent acceptance.
     """
     if route_selection is None:
-        provider = operation_result.get("provider") or "codex"
+        provider = operation_result.get("provider")
         route_selection = select_qualified_route(provider, mode="fixture")
 
     task = project_task(

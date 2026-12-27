@@ -22,7 +22,7 @@ class MalformedSuccessorTests(unittest.TestCase):
         self.fixture = self.helper.fixture.c
         self.root, self.service = self.helper.root, self.helper.service
         self.store = self.service._store
-        self.service.configure_provider('muse', {'model':'muse-wonder-full-1.0','executable':str(self.fixture.binary),
+        self.service.configure_provider('muse', {'model':'muse-wonder-full-1.0','reasoning_effort':'high','executable':str(self.fixture.binary),
             'account_home':str(self.fixture.home),'muse_home':str(self.fixture.data),
             'capture_profile':'megabyte-proposal','attempt_seconds':1440,'max_proposal_bytes':32768})
         self.config = self.store.setting('provider:muse')
@@ -197,7 +197,7 @@ class MalformedSuccessorTests(unittest.TestCase):
         fixture.assert_original()
 
     def test_ordinary_schema_run_is_opt_in_and_model_free_budget_uses_projected_prompt(self):
-        self.service.configure_provider('muse', {'model':'muse-wonder-full-1.0','executable':str(self.fixture.binary),
+        self.service.configure_provider('muse', {'model':'muse-wonder-full-1.0','reasoning_effort':'high','executable':str(self.fixture.binary),
             'account_home':str(self.fixture.home),'muse_home':str(self.fixture.data),
             'capture_profile':'megabyte-proposal','attempt_seconds':1440,'max_proposal_bytes':32768,
             'response_contract':schema.CONTRACT})
