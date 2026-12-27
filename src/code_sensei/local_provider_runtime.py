@@ -218,8 +218,8 @@ def _capacity(store, config, plan, *, output=None):
     separate = config["provider"] == "codex"
     by_echo = {}
 
-    def measure(shape, size):
-        patch_bytes, extra = shape.patch_cost(size, patch_limit)
+    def measure(shape, size, *, patch_target=patch_limit):
+        patch_bytes, extra = shape.patch_cost(size, patch_target)
         echo = shape.echo_overhead + extra
         if echo not in by_echo:
             by_echo[echo] = _adapters().minimum_record_costs(config, plan, workspace, echo_overhead=echo)
@@ -251,6 +251,15 @@ def _capacity(store, config, plan, *, output=None):
             if required != shape.minimum_bytes:
                 _, blocked, needed, wire, patch_bytes = measure(shape, required)
             choices.append((blocked, needed, wire, patch_bytes))
+            if patch_bytes >= patch_limit:
+                # At the patch boundary a less escaped proposal can avoid
+                # wire shortfalls. Each escape traded for two plain bytes
+                # saves one echo byte and costs one extra patch byte.
+                over = max(needed[key] - selected[key] for key in ("max_record_bytes", "max_output_bytes"))
+                if over > 0:
+                    # Compare diagnostics only. Both candidates are checked
+                    # against the original limits and cannot raise the ceiling.
+                    choices.append(measure(shape, required, patch_target=patch_bytes + over)[1:])
     # Report the requirements of a single achievable response. If none fit,
     # prefer fewer shortfalls and, on a tie, keep the existing patch profile.
     blocked, needed, wire, patch_bytes = min(choices, key=lambda item: (

@@ -100,6 +100,38 @@ class ClaudeFormatterTests(unittest.TestCase):
         # the patch. The formatter must also fit their second encoding.
         self._check_compact_budget({path: "x" * (spare - 7) + "\t" * 7 + "\n"}, reserve=True)
 
+    def test_impossible_patch_does_not_manufacture_formatter_wire_shortfalls(self):
+        from code_sensei.local_provider_adapters import minimum_record_costs
+        from code_sensei.local_provider_artifacts import _replacement_patch_bytes
+        from code_sensei.local_provider_runtime import _capacity
+
+        path = "large.txt"
+        old = "x " * 519999 + "x\n"
+        snapshot = {"bytes": len(old), "content": old}
+        spare = 1048576 - _replacement_patch_bytes(path, snapshot, "\n")
+        # Even an all-tab prefix overflows by one patch byte. Replacing one
+        # tab with two ASCII characters saves a byte in the echoed record.
+        text = "xx" + "\t" * spare + "\n"
+        raw = canonical_bytes({"bundle_digest": self.b["bundle_digest"], "changes": {path: text}})
+        size = len(raw)
+        echo = len(canonical_bytes(raw.decode())) - size - 2
+        plan = {"digest": self.b["bundle_digest"], "artifact_format": "file-replacements/1",
+                "writable_outputs": {path: snapshot},
+                "task_limits": {"max_file_bytes": len(old), "max_snapshot_bytes": len(old),
+                                "min_proposal_bytes": size}}
+        costs = minimum_record_costs(self.cfg, plan, None, echo_overhead=echo)
+        records = [fixed + copies * size for fixed, copies in costs]
+        limits = self.cfg["limits"] | {"max_record_bytes": max(records), "max_output_bytes": sum(records) + 4}
+        report = _capacity(None, self.cfg | {"limits": limits}, plan)
+        self.assertEqual(report["blocking_limits"], ["patch_limit_bytes"])
+        self.assertEqual(report["required_patch_bytes"], report["patch_limit_bytes"] + 2)
+        self.assertEqual(report["required_patch_bytes"], _replacement_patch_bytes(path, snapshot, text))
+        self.assertEqual(report["required_minimum"]["max_record_bytes"], max(records))
+        self.assertEqual(report["required_minimum"]["max_output_bytes"], sum(records) + 4)
+        self.assertLess(report["proposal_ceiling_bytes"], size)
+        larger = self.cfg | {"limits": limits, "format": "configured-provider-profile/4"}
+        self.assertEqual(_capacity(None, larger, plan)["blocking_limits"], [])
+
     def _check_compact_budget(self, changes, *, reserve=False):
         from code_sensei.local_provider_adapters import minimum_record_costs
         from code_sensei.local_provider_runtime import _capacity
