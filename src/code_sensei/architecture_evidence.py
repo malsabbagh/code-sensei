@@ -230,11 +230,13 @@ def audit(request, report, baseline, approved, report_pin, roots):
                 "architecture_incomplete")
         _evidence(row, rules[rid], roots, entries, lengths)
     assessments = unique(report.get("retry_assessments") or [], lambda a: (a["repo_id"], a["rule_id"]))
-    for rid, rule in rules.items():
-        if rule["repo_id"] == subject and rule["kind"] == "retry_amplification":
-            require((subject, rid) in assessments, "architecture_incomplete")
-            assessment = validate_retry_assessment(assessments[(subject, rid)], rule, require_proven=True)
-            require("unknown" not in assessment["obligations"].values(), "architecture_incomplete")
+    required_assessments = {(subject, rid) for rid, rule in rules.items()
+                            if rule["repo_id"] == subject and rule["kind"] == "retry_amplification"}
+    require(required_assessments <= assessments.keys(), "architecture_incomplete")
+    require(assessments.keys() == required_assessments, "architecture_coverage_mismatch")
+    for (_, rid), row in assessments.items():
+        assessment = validate_retry_assessment(row, rules[rid], require_proven=True)
+        require("unknown" not in assessment["obligations"].values(), "architecture_incomplete")
     findings = unique(report["findings"], lambda f: f["finding_id"])
     unique(report["findings"], lambda f: (
         f["rule_id"], f["scope"],

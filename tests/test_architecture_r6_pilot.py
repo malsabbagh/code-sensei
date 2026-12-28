@@ -613,6 +613,8 @@ def build_multi_repo_fixture(root: Path):
 
 class R6SchemaContractTests(unittest.TestCase):
     def test_frozen_golden_fixtures_validate_against_vendored_schemas(self):
+        # These historical wire examples have no accompanying Git trees.
+        # The pilot below audits current, source-backed producer evidence.
         v = validators()
         baseline = json.loads((R6_FIX / "baseline.json").read_bytes())
         v["baseline"].validate(baseline)
@@ -678,6 +680,15 @@ class R6RetryAmplificationPilotTests(unittest.TestCase):
             candidate["report_digest"] = h(candidate)
             audit(req, candidate, baseline, req["baseline_digest"], candidate["report_digest"], repos)
 
+        for override in ({"rule_id": "UNKNOWN-001"}, {"repo_id": "other"}):
+            with self.subTest(extra_assessment=override):
+                extra = copy.deepcopy(report)
+                rows = extra["retry_assessments"]
+                rows.append(dict(rows[0], **override))
+                with self.assertRaises(CodeSenseiError) as ctx:
+                    check(extra)
+                self.assertEqual(ctx.exception.code, "architecture_coverage_mismatch")
+
         for case, code in (("missing", "architecture_missing_endpoint"), ("line", "architecture_line_mismatch"),
                            ("null", "architecture_line_mismatch"), ("blob", "architecture_blob_mismatch")):
             with self.subTest(case=case):
@@ -695,7 +706,8 @@ class R6RetryAmplificationPilotTests(unittest.TestCase):
 
         # A native layer may have separate call, loop and configuration anchors.
         for service in (0, 2):
-            native = make_retry_report(repos, req, {"gateway": 0, "service": service, "http-client": 2})
+            native = make_retry_report(repos, req, {"gateway": 0, "service": service, "http-client": 2},
+                                       previous_bound=9 if service == 0 else None, comparison_status="resolved")
             anchors = native["findings"][0]["evidence"] if native["findings"] else native["coverage"][0]["evidence"]
             self.assertNotEqual(anchors[-1]["line"], 1)
             expanded = [*anchors[:-1], dict(anchors[-1], line=1, end_line=1), anchors[-1]]
@@ -1162,6 +1174,22 @@ class R6RetryAmplificationPilotTests(unittest.TestCase):
                 with self.assertRaises(CodeSenseiError) as ctx:
                     _qa_row(mixed, qa_binding, "after", expected_bound=3)
                 self.assertEqual(ctx.exception.code, "architecture_qa_incomplete")
+        # True compares equal to one in Python. Both sides must be integer evidence.
+        for key in ("proven_bound", "total_attempts"):
+            for observed, expected in ((True, True), (True, 1), (1, True), (1, 1)):
+                with self.subTest(key=key, observed=observed, expected=expected):
+                    status = "passed" if type(observed) is type(expected) else "failed"
+                    row = qa_index("after", 1, 3, status, "r-one", "a-one", [])
+                    check = row["rules"][0]["evidence"]["checks"][0]
+                    for field, value in (("observed", observed), ("expected", expected)):
+                        del check[field]["proven_bound"]
+                        check[field][key] = value
+                    if type(observed) is int and type(expected) is int:
+                        self.assertEqual(_qa_row(row, qa_binding, "after", expected_bound=1)["status"], "passed")
+                    else:
+                        with self.assertRaises(CodeSenseiError) as ctx:
+                            _qa_row(row, qa_binding, "after", expected_bound=1)
+                        self.assertEqual(ctx.exception.code, "architecture_qa_mismatch")
         # (f) missing explicit limit key ("max_total_attempts" or "limit") in expected rejected
         no_limit_idx = qa_index("after", 3, 3, "passed", "r-after8", "a-after8", [])
         chk = no_limit_idx["rules"][0]["evidence"]["checks"][0]

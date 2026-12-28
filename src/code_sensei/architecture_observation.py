@@ -223,7 +223,8 @@ def _qa_row(index, binding, phase, expected_bound=None):
                 bound_keys = [k for k in ("proven_bound", "total_attempts") if k in observed]
                 require(bool(bound_keys), "architecture_qa_mismatch")
                 for bound_key in bound_keys:
-                    require(observed[bound_key] == expected_bound, "architecture_qa_mismatch")
+                    require(type(observed[bound_key]) is int and type(expected[bound_key]) is int
+                            and observed[bound_key] == expected_bound, "architecture_qa_mismatch")
         if h(observed) == h(expected):
             require(check["status"] == "passed" and check["reason"] is None, "architecture_qa_incomplete")
         else:
