@@ -5,6 +5,7 @@ import math
 from itertools import groupby
 
 from .architecture_evidence import h, require
+from .errors import CodeSenseiError
 from .paths import safe_relative
 
 RETRY_OBLIGATIONS = ("budget", "retry_layers", "owner", "backoff", "jitter")
@@ -147,7 +148,13 @@ def validate_retry_anchors(assessment: dict, anchors: list[dict]) -> None:
         return [endpoint for endpoint, _ in groupby((repo, path) for repo, path, _ in rows)]
 
     # Native reports may cite the call, loop and configuration separately.
-    require(modules(factors) == modules(witnesses), "architecture_missing_endpoint")
+    if modules(factors) != modules(witnesses):
+        raise CodeSenseiError(
+            "architecture_missing_endpoint",
+            "Retry repair requires ordered source evidence for every layer, including aligned rules. "
+            "Run a standalone full audit with ReviewSensei 0.9.11 or a compatible full-path producer.",
+            exit_code=3,
+        )
     remaining = iter(witnesses)
     for factor in factors:
         require(type(factor[2]) is int and factor in remaining, "architecture_line_mismatch")

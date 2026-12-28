@@ -1077,6 +1077,17 @@ class R6RetryAmplificationPilotTests(unittest.TestCase):
         self.assertFalse(self.calls.exists())
         self.assertFalse(self.state.exists())
 
+        # The schema permits an unknown invocation. A producer cannot prove it
+        # or replay a claimed bound without the service entry.
+        unnamed = copy.deepcopy(baseline)
+        del unnamed["rules"][0]["retry_policy"]["path"][1]["entry"]
+        unnamed_req = make_retry_request(repo, unnamed)
+        claimed = make_retry_report({"app": repo}, unnamed_req, {"gateway": 0, "service": 2, "http-client": 2})
+        err = self.cli("preview", *self.flags(unnamed_req, claimed, {"app": repo}), ok=False)
+        self.assertEqual(err["code"], "architecture_retry_entry_required")
+        self.assertFalse(self.calls.exists())
+        self.assertFalse(self.state.exists())
+
         # Hold: unknown_bound (partial report)
         unk = make_retry_report({"app": repo}, req, {"gateway": 0, "service": 2, "http-client": 2},
                                 bound_status="unknown")
@@ -1312,7 +1323,7 @@ class R6RetryAmplificationPilotTests(unittest.TestCase):
                     _qa_row(malformed, qa_binding, "after", expected_bound=3)
                 self.assertEqual(ctx.exception.code, "architecture_qa_final_error_required")
 
-        # A named policy entry is mandatory, but v1 permits module-only policies.
+        # Check saved candidates, including those created before preview required an entry.
         for named in (True, False):
             binding = copy.deepcopy(qa_binding)
             if not named:
@@ -1324,12 +1335,9 @@ class R6RetryAmplificationPilotTests(unittest.TestCase):
             final = no_entry["rules"][0]["evidence"]["checks"][1]
             for key in ("expected", "observed"):
                 del final[key]["entry"]
-            if named:
-                with self.assertRaises(CodeSenseiError) as ctx:
-                    _qa_row(no_entry, binding, "after", expected_bound=3)
-                self.assertEqual(ctx.exception.code, "architecture_qa_final_error_required")
-            else:
-                self.assertEqual(_qa_row(no_entry, binding, "after", expected_bound=3)["status"], "passed")
+            with self.assertRaises(CodeSenseiError) as ctx:
+                _qa_row(no_entry, binding, "after", expected_bound=3)
+            self.assertEqual(ctx.exception.code, "architecture_qa_final_error_required")
 
         # A failing row alone cannot demonstrate recovery with a different oracle.
         moved = qa_index("before", 9, 3, "failed", "r-before", "a-before", before_ids)
@@ -1609,6 +1617,24 @@ class R6RetryAmplificationPilotTests(unittest.TestCase):
         ]
         before_sha = fingerprint(self.root / "report.json")
         after_sha = fingerprint(after_report_path)
+
+        # Recreate the historical standalone 1.json coverage shape with real Git
+        # pins. Matching factor names do not supply the missing module witnesses.
+        historical = json.loads((R6_FIX / "1.json").read_bytes())
+        self.assertIsNone(historical["retry_assessments"][0]["comparison"])
+        narrow = copy.deepcopy(m_after_rep)
+        row = narrow["coverage"][0]
+        row["evidence"] = row["evidence"][:1]
+        self.assertEqual([(a["repo_id"], a["path"]) for a in row["evidence"]],
+                         [(a["repo_id"], a["path"]) for a in historical["coverage"][0]["evidence"]])
+        del narrow["report_digest"]
+        narrow["report_digest"] = h(narrow)
+        narrow_args = observe_args.copy()
+        narrow_args[narrow_args.index("--report") + 1] = str(write(self.root / "narrow.json", narrow))
+        narrow_args[narrow_args.index("--report-digest") + 1] = narrow["report_digest"]
+        error = self.cli("observe", *narrow_args, ok=False)
+        self.assertEqual(error["code"], "architecture_missing_endpoint")
+        self.assertIn("full-path producer", error["message"])
 
         before = observe_service_failure(repos)
         after = observe_service_failure(m_after_repos)

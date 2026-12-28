@@ -196,9 +196,8 @@ def _qa_final_error(binding, phase, observed, expected):
         "dependency": policy.get("dependency"),
         "repair_repo_id": binding.get("repair_repo_id"),
         "repair_path": binding.get("repair_path"),
+        "entry": steps[0].get("entry"),
     }
-    if "entry" in steps[0]:
-        boundary["entry"] = steps[0]["entry"]
     require(all(type(value) is str and value.strip() and expected.get(key) == observed.get(key) == value
                 for key, value in boundary.items()), "architecture_qa_final_error_required")
     # A gateway can translate distinct downstream errors to the same public exception.

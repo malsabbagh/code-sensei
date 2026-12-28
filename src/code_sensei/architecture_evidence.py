@@ -244,6 +244,15 @@ def audit(request, report, baseline, approved, report_pin, roots):
     require(assessments.keys() == required_assessments, "architecture_coverage_mismatch")
     for (_, rid), row in assessments.items():
         assessment = validate_retry_assessment(row, rules[rid], require_proven=True)
+        # The v1 wire schema also represents unknown paths. The static producer
+        # cannot establish a proven invocation for a layer with no named entry.
+        if any(not label(step.get("entry")) for step in rules[rid]["retry_policy"]["path"]):
+            raise CodeSenseiError(
+                "architecture_retry_entry_required",
+                "A proven retry path needs a named entry at each layer. "
+                "Obtain a complete policy and rerun the standalone architecture audit.",
+                exit_code=3,
+            )
         require("unknown" not in assessment["obligations"].values(), "architecture_incomplete")
     findings = unique(report["findings"], lambda f: f["finding_id"])
     unique(report["findings"], lambda f: (

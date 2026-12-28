@@ -6,6 +6,10 @@ Use this opt-in profile for one confirmed ReviewSensei architecture finding on a
 
 For retry amplification, start with a standalone full audit. A comparison export cannot be replayed independently. Preview returns `architecture_standalone_audit_required` before dispatch if the report includes comparison history. Rerun `architecture-audit` without `--compare`. The pilot also rejects a `non_retryable` factor that claims more than one attempt.
 
+Use [ReviewSensei 0.9.11](https://github.com/malsabbagh/review-sensei/tree/9edf136d9387e802df6c7ef33f9a76f8a2e94340) or a compatible full-path producer. Name the `entry` point for each retry layer. The static analyzer needs those names to prove the calls. A report claiming a proven path without them returns `architecture_retry_entry_required`.
+
+The analyzer version alone cannot establish coverage. Every aligned retry rule needs ordered source evidence for all its factors, including any peer service and client. The historical `r6/1.json` illustrates the v1 wire format. Its gateway-only row cannot be replayed as a current full-path audit. If Code reports `architecture_missing_endpoint` for that shape, regenerate the report from the pinned source trees.
+
 Use an installed Code CLI on macOS or Linux. Keep State private and outside every source tree. Supply the current approved baseline file, its independently approved canonical digest, the exact request and report from Review, and a trusted report digest. Read the report pin from the trusted audit receipt or operator record. A digest copied from an untrusted submission establishes no provenance.
 
 ```bash
@@ -66,7 +70,7 @@ One [story route](story-routing.md) reserves one attempt of three controller cal
 
 ReviewSensei's `--verify` rebuilds one snapshot at a time. Code compares the two standalone reports, including each retry layer's evidence and the attempt bound. At least one required QA check must report `proven_bound` or `total_attempts` with the frozen policy digest and limit. All required check IDs and expected values must match across phases.
 
-For a retry repair, freeze a `FinalError` check for the policy's `operation` and `dependency`. Both expected and observed values must identify the edited `repair_repo_id` and `repair_path`, plus the repaired layer's `entry` when the policy names one. Record the original caller-visible `error` class and stable `error_code`. Require `propagated_last_failure` to be true on the candidate. The oracle must compare the failure leaving the edited layer with the final failure injected downstream. A gateway can report the same error class and code even when the service has replaced the exception. A replacement leaves QA failed even at the correct count.
+For a retry repair, freeze a `FinalError` check for the policy's `operation` and `dependency`. Both expected and observed values must identify the edited `repair_repo_id`, `repair_path` and the repaired layer's named `entry`. Record the original caller-visible `error` class and stable `error_code`. Require `propagated_last_failure` to be true on the candidate. The oracle must compare the failure leaving the edited layer with the final failure injected downstream. A gateway can report the same error class and code even when the service has replaced the exception. A replacement leaves QA failed even at the correct count.
 
 The CodeSensei retry test uses an offline QA protocol double. An attempt-budget export alone cannot prove final-error propagation. The installed single-repository pilot below covers a different rule. Native cross-repository retry QA remains unverified.
 
