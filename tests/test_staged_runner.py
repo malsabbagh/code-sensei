@@ -484,6 +484,20 @@ class StagedRunnerTest(unittest.TestCase):
             with self.assertRaises(CodeSenseiError):
                 _read_completed_wire(self.store, {**entry, **change}, expected)
 
+    def test_source_paging_stops_before_appending_a_row_over_the_wire_limit(self):
+        from code_sensei import staged_evidence as evidence
+        from code_sensei.errors import CodeSenseiError
+
+        content = "é" * 4
+        rows = [{"content": content, "path": str(i), "sha256": "a" * 64} for i in range(3)]
+        with mock.patch.object(evidence, "MAX_STAGE_WIRE_BYTES", 16), mock.patch.object(
+            evidence, "projected_utf8_pages", wraps=evidence.projected_utf8_pages,
+        ) as pages:
+            with self.assertRaises(CodeSenseiError) as failure:
+                evidence.project_source_batches(rows)
+            self.assertEqual(failure.exception.code, "stage_input_capacity")
+            self.assertEqual(pages.call_count, 2)
+
     def test_source_batches_cover_one_request_with_no_duplicate_bytes(self):
         from code_sensei.staged_evidence import project_source_batches
 

@@ -207,6 +207,11 @@ def project_source_batches(snippets: list[dict[str, str]]) -> tuple[list[dict[st
     for row in snippets:
         raw = row["content"].encode()
         total += len(raw)
+        # These are the sanitized bytes. Even before JSON framing, the
+        # complete packet cannot fit if this prefix exceeds the wire limit.
+        if total > MAX_STAGE_WIRE_BYTES:
+            raise capacity_error("stage_wire_bytes", total, MAX_STAGE_WIRE_BYTES,
+                                 files=len(snippets), lower_bound=True)
         first = len(pieces)
         if used + len(raw) > DEFAULT_SOURCE_BYTES:
             flush()

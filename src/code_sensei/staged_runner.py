@@ -2194,10 +2194,9 @@ def _retain_check_diagnostics(store: Any, meta: dict[str, Any], sanitizer: Sanit
         if not _is_assertion_failure(info):
             continue
         label = f"check:{check_id}"
-        info["excerpt"] = sanitizer.sanitize_text(
-            info["excerpt"], path_label=f"{label}.preview",
-        ).replace("<<CS_", "<<CK_")
         if not info["mandatory"]:
+            # No full assertion was admitted for this optional check.
+            info["excerpt"] = ""
             continue
         data = info.pop("assertion_data")
         if type(data) is dict:
@@ -2212,6 +2211,16 @@ def _retain_check_diagnostics(store: Any, meta: dict[str, Any], sanitizer: Sanit
         # Check sessions are independent of the source session. Keep their
         # equality labels distinct and inert, even across UTF-8 page splits.
         raw = raw.replace(b"<<CS_", b"<<CK_")
+        # Only truncate the fully sanitized diagnostic. A raw suffix can
+        # split an address or another private value before it is recognized.
+        stderr = info.pop("assertion_stderr", None)
+        preview = raw
+        if stderr is not None:
+            # A structured report can have a separate human-readable summary.
+            safe_summary = sanitizer.sanitize_text(stderr, path_label=f"{label}.preview")
+            screen_sensitive(safe_summary)
+            preview = safe_summary.replace("<<CS_", "<<CK_").encode("utf-8")
+        info["excerpt"] = _bounded_diagnostic_excerpt(preview, b"")
         info["diagnostic_sha256"] = store.put_blob(raw, media_type=media_type)["sha256"]
         info["diagnostic_bytes"] = len(raw)
 
@@ -2382,10 +2391,12 @@ def _run_independent_checks_with_diagnostics(
                     else "nonrepairable_infra_failure"
                 ),
                 "reason": reason,
-                "excerpt": _bounded_diagnostic_excerpt(proc.stderr, proc.stdout) if assertion_data is not None else "",
+                "excerpt": "",
             }
             if assertion_data is not None and chk["mandatory"] and phase == "candidate":
                 check_meta[chk["check_id"]]["assertion_data"] = assertion_data
+                if type(assertion_data) is dict and proc.stderr.strip():
+                    check_meta[chk["check_id"]]["assertion_stderr"] = proc.stderr.decode("utf-8", "replace")
         except (OSError, ProcessBoundaryError) as exc:
             err_tag = exc.code if isinstance(exc, ProcessBoundaryError) else type(exc).__name__
             observations.append({

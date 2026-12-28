@@ -218,6 +218,33 @@ def _meta(stage: str, route: dict[str, Any]) -> dict[str, Any]:
 
 
 class Round2FailedCheckRepairTests(unittest.TestCase):
+    def test_preview_truncates_only_the_sanitized_diagnostic(self):
+        from code_sensei.sanitization import SanitizationSession
+        from code_sensei.staged_runner import (
+            _MAX_DIAGNOSTIC_EXCERPT_CHARS, _bounded_diagnostic_excerpt, _retain_check_diagnostics,
+        )
+
+        address = "privatefixture@example.invalid"
+        suffix = "@example.invalid "
+        report = "FAIL " + address + " " + "x" * (_MAX_DIAGNOSTIC_EXCERPT_CHARS - len(suffix))
+        partial = _bounded_diagnostic_excerpt(report.encode(), b"")
+        self.assertTrue(partial.startswith(suffix))
+        with tempfile.TemporaryDirectory() as tmp, Store(Path(tmp) / "state") as store:
+            info = {"mandatory": True, "classification": "repairable_product_failure",
+                    "reason": "unittest_assertion_failure", "excerpt": partial, "assertion_data": report}
+            _retain_check_diagnostics(store, {"unit": info}, SanitizationSession(task_scope="check"))
+            retained = store.get_blob(info["diagnostic_sha256"])
+            self.assertEqual(info["excerpt"], _bounded_diagnostic_excerpt(retained, b""))
+            self.assertNotIn("example.invalid", info["excerpt"])
+            self.assertNotIn(address.encode(), retained)
+            structured = {"mandatory": True, "classification": "repairable_product_failure",
+                          "reason": "assertion_report", "assertion_data": {"expected": 1, "observed": 2},
+                          "assertion_stderr": report, "excerpt": partial}
+            _retain_check_diagnostics(store, {"unit": structured}, SanitizationSession(task_scope="check"))
+            self.assertEqual(structured["excerpt"], info["excerpt"])
+            self.assertNotIn("assertion_stderr", structured)
+            self.assertNotIn("example.invalid", json.dumps(structured))
+
     def test_retained_check_redactions_cannot_resolve_to_source_values(self):
         from code_sensei.sanitization import SanitizationSession
         from code_sensei.staged_runner import _repair_diagnostic, _retain_check_diagnostics
