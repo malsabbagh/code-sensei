@@ -629,7 +629,13 @@ class ProviderOwnerTests(unittest.TestCase):
             plan = self.service.prepare_provider_task("codex", request=self.request())
             budget = self.service.provider_budget("codex", request=self.request())
             self.assertEqual(plan["digest"], budget["plan_digest"])
-            self.assertEqual(budget["capacity"]["required_workspace_entries"], 1 + owner.codex_git_entry_floor(1))
+            blobs, trees = owner._projected_git_objects(
+                {**plan["read_context"], **{p: s for p, s in plan["writable_outputs"].items() if s is not None}}
+            )
+            buckets = {oid[:2] for oid in blobs | trees}
+            self.assertEqual(budget["capacity"]["required_workspace_entries"],
+                             1 + owner.codex_git_entry_floor(len(blobs), object_directories=len(buckets),
+                                                             tree_count=len(trees)))
             self.assertFalse(budget["response_fit_guaranteed"])
             native.assert_not_called()
         self.assertEqual(self.service._store.db.execute("SELECT count(*) FROM settings WHERE name LIKE 'configured-provider-claim:%'").fetchone()[0], 0)
@@ -685,13 +691,93 @@ class ProviderOwnerTests(unittest.TestCase):
             cap = report["capacity"]
             self.assertEqual(cap["blocking_limits"], ["workspace_entry_limit"])
             self.assertEqual(cap["workspace_entry_limit"], _MAX_ENTRIES)
-            # All files share one Git blob. The new output has no preimage.
-            required = len(branches) * 32 + 31 + owner.codex_git_entry_floor(1, tree_depth=31)
+            # All files share one Git blob. The 30 identical sibling branches share their subtrees.
+            # ref0 has its own subtree chain plus the root tree. The new output has no preimage.
+            all_files = {p: {"content": "example\n", "git_mode": "100644"} for p in [*reads, existing]}
+            blobs, trees = owner._projected_git_objects(all_files)
+            self.assertEqual(len(blobs), 1)
+            self.assertEqual(len(trees), 63)
+            buckets = {oid[:2] for oid in blobs | trees}
+            required = len(branches) * 32 + 31 + owner.codex_git_entry_floor(
+                len(blobs), object_directories=len(buckets), tree_count=len(trees))
             self.assertEqual(cap["required_workspace_entries"], required)
             self.assertEqual(list(owner.capacity_shortfalls(report["limits"], cap)),
                              [("workspace_entry_limit", _MAX_ENTRIES, required)])
             native.assert_not_called()
         self.assertEqual(self.claims(), 0)
+
+    def test_codex_budget_counts_distinct_sibling_trees_and_deduplicates_identical_subtrees(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+        from code_sensei.cli import main
+        from code_sensei.local_provider_workspace import _MAX_ENTRIES
+
+        # Wide shallow scope: 450 sibling directories with unique filenames sharing one blob.
+        # 900 workspace entries + 1 blob + 451 distinct trees + object buckets exceeds 1,024.
+        reads = [f"d{i:03d}/f{i:03d}.txt" for i in range(450)]
+        for path in reads:
+            target = self.repo / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text("example\n")
+        self.git("add", ".")
+        self.git("commit", "-m", "Wide shallow unique-name reference set")
+        self.base = self.git("rev-parse", "HEAD")
+        self.configure()
+        request = self.request(read_paths=reads, writable_paths=["new/path.txt"],
+                               task_limits={"max_read_paths": len(reads)})
+        task = self.root / "wide_request.json"
+        task.write_text(json.dumps(request))
+        args = ["--state-dir", str(self.root / "state"), "--json", "provider-budget", "codex", "--request", str(task)]
+        with (patch.object(owner, "_process") as native, redirect_stdout(StringIO()) as out):
+            self.assertEqual(main(args), 3)
+            report = json.loads(out.getvalue())["data"]
+            self.assertEqual(report["state"], "blocked")
+            cap = report["capacity"]
+            self.assertEqual(cap["blocking_limits"], ["workspace_entry_limit"])
+            blobs, trees = owner._projected_git_objects(
+                {p: {"content": "example\n", "git_mode": "100644"} for p in reads}
+            )
+            self.assertEqual(len(blobs), 1)
+            self.assertEqual(len(trees), 451)
+            buckets = {oid[:2] for oid in blobs | trees}
+            required = 900 + owner.codex_git_entry_floor(
+                1, object_directories=len(buckets), tree_count=451)
+            self.assertEqual(cap["required_workspace_entries"], required)
+            self.assertGreater(required, _MAX_ENTRIES)
+            native.assert_not_called()
+        self.assertEqual(self.claims(), 0)
+
+        # Identical sibling subtrees deduplicate to 2 trees (root + 1 shared subtree) and match Git.
+        same_files = {f"d{i:03d}/same.txt": {"content": "example\n", "git_mode": "100644"} for i in range(450)}
+        same_blobs, same_trees = owner._projected_git_objects(same_files)
+        self.assertEqual(len(same_blobs), 1)
+        self.assertEqual(len(same_trees), 2)
+        # Mode change produces a distinct subtree object.
+        mixed_files = dict(same_files)
+        mixed_files["d000/same.txt"] = {"content": "example\n", "git_mode": "100755"}
+        _, mixed_trees = owner._projected_git_objects(mixed_files)
+        self.assertEqual(len(mixed_trees), 3)
+        # Verify exact OID parity against real Git tree objects (including directory vs '-' sort order).
+        parity_paths = {"a-b": "1\n", "a.txt": "2\n", "a/c.txt": "3\n"}
+        for rel, content in parity_paths.items():
+            target = self.repo / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content)
+        self.git("add", ".")
+        self.git("commit", "-m", "Tree sort parity")
+        git_tree_lines = self.git("ls-tree", "-r", "-t", "HEAD").splitlines()
+        actual_trees = {line.split()[2] for line in git_tree_lines if line.split()[1] == "tree"}
+        actual_trees.add(self.git("rev-parse", "HEAD^{tree}"))
+        actual_blobs = {line.split()[2] for line in git_tree_lines if line.split()[1] == "blob"}
+        observed = {rel: {"content": content, "git_mode": "100644"} for rel, content in parity_paths.items()}
+        # Include pre-existing file from setUp fixture if present.
+        for rel in self.git("ls-files").splitlines():
+            if rel not in observed:
+                mode = self.git("ls-files", "-s", "--", rel).split()[0]
+                observed[rel] = {"content": (self.repo / rel).read_text(), "git_mode": mode}
+        calc_blobs, calc_trees = owner._projected_git_objects(observed)
+        self.assertEqual(calc_blobs, actual_blobs)
+        self.assertEqual(calc_trees, actual_trees)
 
     def test_budget_exposes_legacy_capacity_and_holds_before_submission(self):
         self.configure()

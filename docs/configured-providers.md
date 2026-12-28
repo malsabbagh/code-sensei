@@ -310,11 +310,11 @@ For Codex, `capacity.workspace_entry_limit` is the existing 1,024-entry
 workspace inventory limit. `capacity.required_workspace_entries` counts
 each selected file that exists, each distinct parent directory and the
 minimum Git metadata. This includes the repository directory, HEAD,
-configuration, index, reference and object directories, a commit, the
-trees along the deepest path, distinct projected blobs and their loose
-object directories. Identical files share a blob. A new output with no
-preimage adds no file during preparation. Additional trees, references
-and logs can increase the actual inventory at setup.
+configuration, index, reference and object directories, a commit,
+distinct projected trees (deduplicating identical subtrees), distinct
+projected blobs and their loose object directories. Identical files share
+a blob. A new output with no preimage adds no file during preparation.
+Additional references and logs can increase the actual inventory at setup.
 
 If the lower bound exceeds the inventory limit, `provider-budget`
 returns 3 and preparation stops before creating a workspace. Raising

@@ -40,13 +40,12 @@ def _fail(code, message):
     raise CodeSenseiError(code, message, exit_code=3, effect_outcome="not_sent")
 
 
-def codex_git_entry_floor(blob_count, *, object_directories=1, tree_depth=0):
+def codex_git_entry_floor(blob_count, *, object_directories=1, tree_count=1):
     """Minimum inventory for the fresh, unpacked Git snapshot made by workspace setup."""
     fixed = (".git", ".git/HEAD", ".git/config", ".git/index", ".git/refs",
              ".git/objects", ".git/objects/info", ".git/objects/pack")
     # The commit and root tree always exist, even for a new output alone.
-    # A deepest path needs a distinct tree at each level. Siblings can share trees.
-    return len(fixed) + object_directories + 2 + tree_depth + blob_count
+    return len(fixed) + object_directories + 1 + tree_count + blob_count
 
 
 def _text(value, name, maximum=256):
