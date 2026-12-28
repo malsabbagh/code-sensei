@@ -287,8 +287,11 @@ def _qa_row(index, binding, phase, expected_bound=None):
                         "architecture_policy_conflict")
             for bound_key in bound_keys:
                 require(type(observed[bound_key]) is int and type(expected[bound_key]) is int
-                        and (expected_bound is None or observed[bound_key] == expected_bound),
+                        and type(expected_bound) is int and observed[bound_key] == expected_bound > 0,
                         "architecture_qa_mismatch")
+                # An over-budget measurement is useful failure evidence. An
+                # oracle that expects it to pass contradicts the frozen policy.
+                require(1 <= expected[bound_key] <= policy["max_total_attempts"], "architecture_policy_conflict")
         if h(observed) == h(expected):
             require(check["status"] == "passed" and check["reason"] is None, "architecture_qa_incomplete")
         else:
@@ -409,9 +412,11 @@ def _observe(args, result, view, original, pending):
         else:
             require_repair_coverage(view)
         expected_bounds = None
-        if isinstance(review.get("retry_assessment"), dict):
-            ra = review["retry_assessment"]
-            expected_bounds = dict(before=ra["before_bound"], after=ra["after_bound"])
+        repair = view.get("retry_repair")
+        if repair is not None:
+            # A fresh Review must prove this exact transition. Original-only
+            # observations still have the frozen bounds before that replay.
+            expected_bounds = dict(before=repair["original_bound"], after=repair["expected_bound_after_repair"])
         qa = _qa(pending, args, result["qa"], work, dict(before=result["original_report_sha256"],
                                                      after=review.get("report_sha256")),
                  expected_bounds=expected_bounds)

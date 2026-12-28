@@ -1336,6 +1336,14 @@ class R6RetryAmplificationPilotTests(unittest.TestCase):
         after_qa.update(phase="after", verifier_sha256=h("qa"))
         self.assertEqual(_qa_transition(before_qa, after_qa), "passed")
 
+        # A projected reduction from 27 to 9 still exceeds the policy limit of 3.
+        # A matching oracle must not make that candidate's count look successful.
+        expensive = qa_index("after", 9, 3, "passed", "r-over", "a-over", [])
+        expensive["rules"][0]["evidence"]["checks"][0]["expected"]["proven_bound"] = 9
+        with self.assertRaises(CodeSenseiError) as ctx:
+            _qa_row(expensive, qa_binding, "after", expected_bound=9)
+        self.assertEqual(ctx.exception.code, "architecture_policy_conflict")
+
         # A stored contract still needs every mandatory check, even if its own IDs match.
         old_binding = copy.deepcopy(qa_binding)
         old_binding["contract"]["check_ids"] = ["FinalError", "SuccessfulCall"]
@@ -1411,9 +1419,10 @@ class R6RetryAmplificationPilotTests(unittest.TestCase):
                         _qa_row(unrelated, qa_binding, phase, expected_bound=attempts)
                     self.assertEqual(ctx.exception.code, "architecture_qa_retry_bound_required")
 
-        # A failing row alone cannot demonstrate recovery with a different oracle.
+        # A failing row alone cannot demonstrate recovery with a different
+        # oracle, even if both expectations are within the frozen limit.
         moved = qa_index("before", 9, 3, "failed", "r-before", "a-before", before_ids)
-        moved["rules"][0]["evidence"]["checks"][0]["expected"]["proven_bound"] = 10
+        moved["rules"][0]["evidence"]["checks"][0]["expected"]["proven_bound"] = 2
         moved_before = _qa_row(moved, qa_binding, "before", expected_bound=9)
         moved_before.update(phase="before", verifier_sha256=h("qa"))
         with self.assertRaises(CodeSenseiError) as ctx:
@@ -1683,13 +1692,16 @@ class R6RetryAmplificationPilotTests(unittest.TestCase):
         m_after_rep = standalone_report("after", m_after_req)
         self.assertIsNone(m_after_rep["retry_assessments"][0]["comparison"])
         after_report_path = write(self.root / "m_after.report.json", m_after_rep)
-        observe_args = [
+        qa_args = [
             "--key", "sibling", "--baseline", str(self.root / "baseline.json"),
             "--approved-baseline", m_req["baseline_digest"],
+            "--qa-bin", str(write_observation_verifier(self.root, "qa")),
+        ]
+        observe_args = [
+            *qa_args,
             "--request", str(write(self.root / "m_after.request.json", m_after_req)),
             "--report", str(after_report_path), "--report-digest", m_after_rep["report_digest"],
             "--review-bin", str(write_observation_verifier(self.root, "review")),
-            "--qa-bin", str(write_observation_verifier(self.root, "qa")),
         ]
         before_sha = fingerprint(self.root / "report.json")
         after_sha = fingerprint(after_report_path)
@@ -1733,6 +1745,35 @@ class R6RetryAmplificationPilotTests(unittest.TestCase):
             "repair_path": "service/billing.py", "entry": "charge_ledger",
         })
         self.assertEqual(replaced, dict(after, propagated_last_failure=False))
+
+        # Only original QA can be inspected without a new candidate Review.
+        # Use an exact index pin for each case and keep the saved nine-attempt path.
+        original = write_qa_export(self.root, frozen["qa"], "before", before_sha, before_count,
+                                   final_error=before, success=before_success)
+        partial_result = self.cli("observe", *qa_args, *original, ok=False)
+        self.assertEqual(partial_result["state"], "incomplete")
+        self.assertEqual(partial_result["qa"]["status"], "incomplete")
+        self.assertEqual(partial_result["qa"]["before"]["status"], "failed")
+        original_index = json.loads(Path(original[1]).read_bytes())
+        candidate = write_qa_export(self.root, frozen["qa"], "after", after_sha, dict(after_count, proven_bound=9),
+                                    final_error=after, success=success)
+        self.assertEqual(self.cli("observe", *qa_args, *original, *candidate, ok=False)["code"],
+                         "architecture_reaudit_incomplete")
+        unrelated = write_qa_export(self.root, frozen["qa"], "before", before_sha, dict(before_count, proven_bound=27),
+                                    final_error=before, success=before_success)
+        self.assertEqual(self.cli("observe", *qa_args, *unrelated, ok=False)["code"], "architecture_qa_mismatch")
+
+        # Keep the service build receipt byte-for-byte identical. The Code
+        # consumer must still reject a different gateway or client revision.
+        service_receipt = original_index["rules"][0]["evidence"]["receipt_sha256"]
+        for peer in ("gateway", "client"):
+            with self.subTest(substituted_peer=peer):
+                changed = copy.deepcopy(original_index)
+                next(pin for pin in changed["snapshot"] if pin["repo_id"] == peer)["commit"] = "a" * 40
+                self.assertEqual(changed["rules"][0]["evidence"]["receipt_sha256"], service_receipt)
+                with self.assertRaises(CodeSenseiError) as ctx:
+                    _qa_row(changed, frozen["qa"], "before", expected_bound=9)
+                self.assertEqual(ctx.exception.code, "architecture_qa_mismatch")
 
         def observe(*, original_count=before_count, count=after_count, receipt_repo="service",
                     final_error=after, outcome=success, ok=True):
