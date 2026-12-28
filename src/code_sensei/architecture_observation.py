@@ -216,11 +216,18 @@ def _qa_retry_behavior(binding, phase, check_id, observed, expected):
                         for payload in (expected, observed) for key in ("request_sha256", "result_sha256"))
                 and (phase != "before" or h(expected) == h(observed)), code)
         return
-    # A gateway can translate distinct downstream errors to the same public exception.
-    # The independent oracle also checks the last failure at the edited boundary.
+    # A gateway may translate distinct errors to one public failure. Re-raising
+    # the same object also preserves identity after an in-place change to its code.
+    for field in ("injected_failure", "outgoing_failure"):
+        for payload in (expected, observed):
+            failure = payload.get(field)
+            require(type(failure) is dict and failure.keys() == {"error", "error_code"}
+                    and all(type(value) is str and value.strip() for value in failure.values()), code)
+    require(expected["outgoing_failure"] == expected["injected_failure"] == observed["injected_failure"], code)
     require(expected.get("propagated_last_failure") is True
             and type(observed.get("propagated_last_failure")) is bool
             and all(type(expected.get(key)) is str and expected[key].strip()
+                    and type(observed.get(key)) is str and observed[key].strip()
                     and (phase != "before" or observed[key] == expected[key])
                     for key in ("error", "error_code")), code)
 

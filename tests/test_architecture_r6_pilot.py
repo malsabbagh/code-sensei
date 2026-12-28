@@ -37,7 +37,9 @@ def service_boundary(repo: str) -> dict:
 
 def final_error_contract(repo: str) -> dict:
     error, code = ("RuntimeError", "ledger_503") if repo == "app" else ("TimeoutError", "exhausted")
-    return {**service_boundary(repo), "error": error, "error_code": code, "propagated_last_failure": True}
+    injected = {"error": error, "error_code": code if repo == "app" else "fixed failure"}
+    return {**service_boundary(repo), "error": error, "error_code": code, "propagated_last_failure": True,
+            "injected_failure": injected, "outgoing_failure": injected.copy()}
 
 
 def success_contract(repo: str) -> dict:
@@ -644,11 +646,14 @@ failures, returned = [], []
 fault = sys.argv[4]
 request, result = json.loads(sys.argv[5]), json.loads(sys.argv[6])
 
+def stable_fields(exc):
+    return dict(error=type(exc).__name__, error_code=exc.args[0])
+
 def record_transport(payload):
     try:
         return transport(payload)
     except TimeoutError as exc:
-        failures.append(exc)
+        failures.append((exc, stable_fields(exc)))
         raise
 
 def record_service(payload):
@@ -657,7 +662,9 @@ def record_service(payload):
         return None if fault == "result" else value
     except TimeoutError as exc:
         outgoing = TimeoutError(*exc.args) if fault == "replace" else exc
-        returned.append(outgoing)
+        if fault == "mutate":
+            outgoing.args = ("changed in place",)
+        returned.append((outgoing, stable_fields(outgoing)))
         raise outgoing
 
 ledger.ledger_transport = record_transport
@@ -667,8 +674,9 @@ boundary = dict(repair_path=module.as_posix(), entry=service.__name__)
 try:
     handler.handle_payment(request)
 except TimeoutError as exc:
-    failure = dict(boundary, attempts=len(failures), error=type(exc).__name__, error_code=exc.args[0],
-                   propagated_last_failure=returned[-1] is failures[-1])
+    failure = dict(boundary, **stable_fields(exc), attempts=len(failures),
+                   propagated_last_failure=returned[-1][0] is failures[-1][0],
+                   injected_failure=failures[-1][1], outgoing_failure=returned[-1][1])
 forwarded = []
 def succeed(payload):
     forwarded.append(json.loads(json.dumps(payload)))
@@ -1378,6 +1386,8 @@ class R6RetryAmplificationPilotTests(unittest.TestCase):
         for bad in ({"error": "RuntimeError"}, {"error_code": ""}, {"operation": "POST /unrelated"},
                     {"dependency": "other-api"}, {"repair_repo_id": "gateway"},
                     {"repair_path": "http_client.py"}, {"entry": "refund_ledger"},
+                    {"injected_failure": {"error": "RuntimeError", "error_code": ""}},
+                    {"outgoing_failure": {"error": "RuntimeError", "error_code": "changed"}},
                     {"propagated_last_failure": 1}):
             with self.subTest(final_error=bad):
                 malformed = qa_index("after", 3, 3, "passed", "r-bad", "a-bad", [])
@@ -1727,8 +1737,10 @@ class R6RetryAmplificationPilotTests(unittest.TestCase):
         before, before_success = observe_service(repos)
         after, success = observe_service(m_after_repos)
         replaced, same_success = observe_service(m_after_repos, fault="replace")
+        mutated, mutated_success = observe_service(m_after_repos, fault="mutate")
         self.assertEqual(before_success, success)
         self.assertEqual(same_success, success)
+        self.assertEqual(mutated_success, success)
         self.assertEqual(success, {
             "repair_path": "service/billing.py", "entry": "charge_ledger", "calls": 1,
             "request_sha256": h(PAYMENT), "result_sha256": h(LEDGER_RESULT),
@@ -1740,11 +1752,15 @@ class R6RetryAmplificationPilotTests(unittest.TestCase):
         self.assertEqual(before_count["proven_bound"], 9)
         self.assertEqual(after_count["proven_bound"], 3)
         self.assertEqual(replaced.pop("attempts"), 3)
+        self.assertEqual(mutated.pop("attempts"), 3)
         self.assertEqual(after, {
             "error": "TimeoutError", "error_code": "exhausted", "propagated_last_failure": True,
             "repair_path": "service/billing.py", "entry": "charge_ledger",
+            "injected_failure": {"error": "TimeoutError", "error_code": "fixed failure"},
+            "outgoing_failure": {"error": "TimeoutError", "error_code": "fixed failure"},
         })
         self.assertEqual(replaced, dict(after, propagated_last_failure=False))
+        self.assertEqual(mutated, dict(after, outgoing_failure={"error": "TimeoutError", "error_code": "changed in place"}))
 
         # Only original QA can be inspected without a new candidate Review.
         # Use an exact index pin for each case and keep the saved nine-attempt path.
@@ -1794,7 +1810,7 @@ class R6RetryAmplificationPilotTests(unittest.TestCase):
             with self.subTest(wrong_call=wrong_call):
                 self.assertEqual(observe(final_error=wrong_call, ok=False)["code"],
                                  "architecture_qa_final_error_required")
-        for failure in (dict(after, error="ValueError"), replaced):
+        for failure in (dict(after, error="ValueError"), replaced, mutated):
             with self.subTest(failure=failure):
                 changed = observe(final_error=failure, ok=False)
                 self.assertEqual(changed["review"]["retry_assessment"]["after_bound"], 3)
