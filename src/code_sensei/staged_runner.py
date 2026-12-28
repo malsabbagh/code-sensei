@@ -1342,7 +1342,9 @@ def _dispatch_claude_code(
     structured = result_event.get("structured_output")
     allowed = _CLAUDE_TERMINALS
     if (init_tools == ["StructuredOutput"] and result_event.get("is_error") is False
-            and result_event.get("terminal_reason") == "completed" and type(structured) is dict):
+            and result_event.get("subtype") == "success"
+            and result_event.get("terminal_reason") in (None, "completed", "success")
+            and type(structured) is dict):
         allowed = (*allowed, "tool_use")
     finish_reason = _finish_reason(result_event, "", allowed=allowed)
     if final_assistant is not None:
@@ -2171,7 +2173,8 @@ def _assertion_failure_evidence(
             # Opt-in on the frozen check, never on the candidate or model's claim.
             report = loads_stage_wire(stdout, max_bytes=_MAX_CHECK_OUTPUT_BYTES)
             if (
-                set(report) == {"schema", "check_id", "outcome_ids", "expected", "observed"}
+                type(report) is dict
+                and set(report) == {"schema", "check_id", "outcome_ids", "expected", "observed"}
                 and report["schema"] == _ASSERTION_REPORT
                 and report["check_id"] == chk["check_id"]
                 and report["outcome_ids"] == chk["outcome_ids"]

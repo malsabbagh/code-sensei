@@ -344,6 +344,20 @@ def resource_path(relative: str) -> Iterator[Path]:
         yield path
 
 
+def screen_sensitive_text(text: str, *, max_bytes: int = MAX_STAGE_WIRE_BYTES) -> None:
+    """Screen a complete bounded text string (such as reconstructed chunks)."""
+    if type(text) is not str:
+        raise _invalid("Text input is required.")
+    try:
+        size = len(text.encode("utf-8"))
+    except UnicodeError as exc:
+        raise _invalid("The document contains invalid Unicode.", "invalid_encoding") from exc
+    if size > max_bytes:
+        raise _invalid("A document string exceeds its size limit.", "document_too_large")
+    if any(pattern.search(text) for pattern in _SECRETS):
+        raise _invalid("Credential-bearing input must be removed before submission.", "sensitive_input")
+
+
 def screen_sensitive(value: Any) -> None:
     """Reject recognizable credentials before persistence/digests.
 

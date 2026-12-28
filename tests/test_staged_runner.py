@@ -414,6 +414,31 @@ class StagedRunnerTest(unittest.TestCase):
                                sanitizer=SanitizationSession(task_scope="preview"),
                                budget=StageInputBudget(stage_wire_size(packet), lower_bound=True))
 
+    def test_preview_accepts_short_utf8_lines_near_page_boundary_with_seeded_session(self):
+        from code_sensei.sanitization import SanitizationSession
+        from code_sensei.staged_evidence import DEFAULT_SOURCE_BYTES, StageInputBudget
+        from code_sensei.staged_workflow import _build_envelope, preflight_source_input
+        from code_sensei.validation import stage_wire_size
+
+        short_line = "café αβ\n"
+        # Fill just past one page boundary using short literal UTF-8 lines that preflight retains.
+        count = (DEFAULT_SOURCE_BYTES // len(short_line.encode("utf-8"))) + 10
+        text = short_line * count
+        rows = [{"path": "src/short.txt", "content": text, "sha256": hashlib.sha256(text.encode("utf-8")).hexdigest()}]
+        live = SanitizationSession(task_scope="outbound")
+        for idx in range(5):
+            live.sanitize_text(f"seed{idx}@example.invalid", path_label="earlier-stage")
+        actual = _build_envelope(
+            stage="Coder", subject={}, upstream=[], input_version=2, sanitizer=live,
+            payload={"read_context": rows, "chat_history_included": False},
+        )
+        self.assertGreater(len(actual["payload"]["source_coverage"]["batches"]), 1)
+        preflight_source_input(
+            "Coder", rows, is_advisory=False,
+            sanitizer=SanitizationSession(task_scope="preview"),
+            budget=StageInputBudget(stage_wire_size(actual), lower_bound=True),
+        )
+
     def test_coder_source_alone_can_block_before_planner_without_raw_size_guess(self):
         repo, _ = _init_repo(self.root)
         raw = ("π line\n" * 6000).encode()
@@ -496,7 +521,52 @@ class StagedRunnerTest(unittest.TestCase):
             with self.assertRaises(CodeSenseiError) as failure:
                 evidence.project_source_batches(rows)
             self.assertEqual(failure.exception.code, "stage_input_capacity")
+            self.assertTrue(failure.exception.recovery[0]["lower_bound"])
             self.assertEqual(pages.call_count, 2)
+        with mock.patch.object(evidence, "MAX_STAGE_WIRE_BYTES", 16):
+            with self.assertRaises(CodeSenseiError) as staged_failure:
+                evidence.project_source_batches(rows, stage="Coder", max_input_bytes=10)
+            detail = staged_failure.exception.recovery[0]
+            self.assertEqual((detail["field"], detail["stage"], detail["lower_bound"], detail["allowed_bytes"]),
+                             ("max_input_bytes", "Coder", True, 10))
+
+    def test_stage_budget_separates_raw_source_limit_from_wire_ceiling(self):
+        from code_sensei.llm_routing import SelectedRoute
+        from code_sensei.staged_evidence import stage_budget
+        from code_sensei.validation import MAX_STAGE_WIRE_BYTES
+
+        raw_ok = SelectedRoute(
+            provider="openai", model="synthetic", provider_source="native.stage", model_source="native.stage",
+            operational={"max_source_bytes": (MAX_STAGE_WIRE_BYTES + 1024, "invocation")},
+        )
+        budget = stage_budget(raw_ok, launches=1)
+        self.assertEqual(budget["max_source_bytes"]["effective"], MAX_STAGE_WIRE_BYTES + 1024)
+        wire_bad = SelectedRoute(
+            provider="openai", model="synthetic", provider_source="native.stage", model_source="native.stage",
+            operational={"max_input_bytes": (MAX_STAGE_WIRE_BYTES + 1, "invocation")},
+        )
+        with self.assertRaises(CodeSenseiError) as caught:
+            stage_budget(wire_bad, launches=1)
+        self.assertEqual(caught.exception.code, "stage_input_capacity")
+
+    def test_assertion_failure_evidence_rejects_non_object_json(self):
+        from code_sensei.staged_runner import _ASSERTION_REPORT, _assertion_failure_evidence
+
+        chk = {"check_id": "chk-1", "outcome_ids": ["O1"], "repair_evidence": _ASSERTION_REPORT}
+        for raw in (b"null", b"[{}]", b"[]", b"123"):
+            with self.subTest(raw=raw):
+                self.assertEqual(
+                    _assertion_failure_evidence(chk, entry=None, exit_code=1, stdout=raw, stderr=b""),
+                    (None, None),
+                )
+        for fake in (None, [{}]):
+            with self.subTest(decoded=fake), mock.patch(
+                "code_sensei.staged_runner.loads_stage_wire", return_value=fake,
+            ):
+                self.assertEqual(
+                    _assertion_failure_evidence(chk, entry=None, exit_code=1, stdout=b"{}", stderr=b""),
+                    (None, None),
+                )
 
     def test_source_batches_cover_one_request_with_no_duplicate_bytes(self):
         from code_sensei.staged_evidence import project_source_batches
@@ -1362,10 +1432,13 @@ class StagedRunnerTest(unittest.TestCase):
         tool = {"stop_reason": "tool_use", "terminal_reason": "completed"}
         with mock.patch("code_sensei.staged_runner.shutil.which", return_value="claude"):
             for fields, expected in ((tool, "structured_output.tool_use"),
+                                     ({"stop_reason": "tool_use"}, "structured_output.tool_use"),
                                      ({"finish_reason": "end_turn", "stop_reason": "end_turn"}, "end_turn"),
                                      (dict(tool, finish_reason="end_turn"), None),
                                      ({"terminal_reason": "length", "finish_reason": "end_turn"}, None),
-                                     ({"stop_reason": "tool_use"}, None), ({"stop_reason": "turn.completed"}, None)):
+                                     ({"terminal_reason": "aborted_tools", "stop_reason": "tool_use"}, None),
+                                     ({"stop_reason": "tool_use", "structured_output": None}, None),
+                                     ({"stop_reason": "turn.completed"}, None)):
                 stream = "\n".join(map(json.dumps, (init, success | fields)))
                 with self.subTest(fields=fields), mock.patch(
                     "code_sensei.staged_runner.run_bounded", return_value=_proc_result(stream),
@@ -1376,6 +1449,39 @@ class StagedRunnerTest(unittest.TestCase):
                         with self.assertRaises(CodeSenseiError) as caught:
                             _dispatch_claude_code(**args)
                         self.assertEqual(caught.exception.code, "stage_output_incomplete")
+            # Error result with tool_use must still be rejected as provider failure.
+            with mock.patch("code_sensei.staged_runner.run_bounded",
+                            return_value=_proc_result("\n".join(map(json.dumps, (
+                                init, success | {"stop_reason": "tool_use", "is_error": True},
+                            ))))):
+                with self.assertRaises(CodeSenseiError) as caught:
+                    _dispatch_claude_code(**args)
+                self.assertEqual(caught.exception.code, "stage_provider_failed")
+            # Bare assistant tool_use without a terminal result event must still be rejected.
+            bare_assistant = json.dumps({
+                "type": "assistant",
+                "message": {"stop_reason": "tool_use", "content": [{"type": "tool_use", "name": "StructuredOutput"}]},
+            })
+            with mock.patch("code_sensei.staged_runner.run_bounded",
+                            return_value=_proc_result(f"{json.dumps(init)}\n{bare_assistant}")):
+                with self.assertRaises(CodeSenseiError) as caught:
+                    _dispatch_claude_code(**args)
+                self.assertEqual(caught.exception.code, "stage_provider_failed")
+            # Native result with stop_reason=tool_use and valid structured_output still requires StructuredOutput tool init.
+            with mock.patch("code_sensei.staged_runner.run_bounded",
+                            return_value=_proc_result(json.dumps(success | {"stop_reason": "tool_use"}))):
+                with self.assertRaises(CodeSenseiError) as caught:
+                    _dispatch_claude_code(**args)
+                self.assertEqual(caught.exception.code, "stage_output_incomplete")
+            # Matching native assistant + result with no terminal_reason succeeds.
+            native_stream = "\n".join(map(json.dumps, (
+                init,
+                {"type": "assistant", "message": {"stop_reason": "tool_use"}},
+                success | {"stop_reason": "tool_use"},
+            )))
+            with mock.patch("code_sensei.staged_runner.run_bounded",
+                            return_value=_proc_result(native_stream)):
+                self.assertEqual(_dispatch_claude_code(**args)["finish_reason"], "structured_output.tool_use")
             with mock.patch("code_sensei.staged_runner.run_bounded",
                             return_value=_proc_result(json.dumps(success | tool))):
                 with self.assertRaises(CodeSenseiError) as caught:

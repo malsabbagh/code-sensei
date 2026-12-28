@@ -43,7 +43,7 @@ def stage_budget(selected: SelectedRoute, *, launches: int) -> dict[str, dict[st
         if name in ("max_calls", "max_retries"):
             # A ceiling never grants extra launches or retries.
             effective = min(effective, default)
-        if name in ("max_source_bytes", "max_input_bytes") and effective > MAX_STAGE_WIRE_BYTES:
+        if name == "max_input_bytes" and effective > MAX_STAGE_WIRE_BYTES:
             raise CodeSenseiError("stage_input_capacity",
                                   f"{name} exceeds the {MAX_STAGE_WIRE_BYTES}-byte stage wire limit.")
         if name == "timeout_seconds" and effective > threading.TIMEOUT_MAX:
@@ -71,7 +71,8 @@ def capacity_error(field: str, needed: int, allowed: int, *, files: int | None =
         f"{field} allows {allowed} bytes. No partial request was sent.",
         recovery=[{"action": "review_input_capacity", "field": field, "required_bytes": needed,
                    "allowed_bytes": allowed, "complete": False,
-                   **({"stage": stage, "lower_bound": lower_bound} if stage else {})}],
+                   **({"stage": stage} if stage else {}),
+                   **({"lower_bound": lower_bound} if stage or lower_bound else {})}],
     )
 
 
@@ -187,7 +188,12 @@ def projected_utf8_pages(raw: bytes, limit: int) -> Iterator[bytes]:
         start = stop
 
 
-def project_source_batches(snippets: list[dict[str, str]]) -> tuple[list[dict[str, str]], dict[str, Any]]:
+def project_source_batches(
+    snippets: list[dict[str, str]],
+    *,
+    stage: str | None = None,
+    max_input_bytes: int | None = None,
+) -> tuple[list[dict[str, str]], dict[str, Any]]:
     """Pack complete files first. Split oversized sanitized text at UTF-8 boundaries.
 
     A batch refers to a half-open span in the existing ordered snippet port.
@@ -210,8 +216,11 @@ def project_source_batches(snippets: list[dict[str, str]]) -> tuple[list[dict[st
         # These are the sanitized bytes. Even before JSON framing, the
         # complete packet cannot fit if this prefix exceeds the wire limit.
         if total > MAX_STAGE_WIRE_BYTES:
+            if max_input_bytes is not None and total > max_input_bytes:
+                raise capacity_error("max_input_bytes", total, max_input_bytes,
+                                     files=len(snippets), stage=stage, lower_bound=True)
             raise capacity_error("stage_wire_bytes", total, MAX_STAGE_WIRE_BYTES,
-                                 files=len(snippets), lower_bound=True)
+                                 files=len(snippets), stage=stage, lower_bound=True)
         first = len(pieces)
         if used + len(raw) > DEFAULT_SOURCE_BYTES:
             flush()

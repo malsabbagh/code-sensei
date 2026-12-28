@@ -617,6 +617,157 @@ class StagedWorkflowEnvelopeTests(unittest.TestCase):
             build_advisory_input(**kwargs)
         self.assertEqual(caught.exception.code, "stage_projection_invalid")
 
+    def test_oversized_v1_advisory_reads_refused_before_sanitizer(self) -> None:
+        from unittest.mock import Mock
+        from code_sensei.validation import MAX_DOCUMENT_BYTES
+
+        oversized = {"source.snippets": [{"path": "src/a.py", "content": "a" * (MAX_DOCUMENT_BYTES // 2 + 1)},
+                                         {"path": "src/b.py", "content": "b" * (MAX_DOCUMENT_BYTES // 2 + 1)}]}
+        shrink = Mock(side_effect=lambda payload: {
+            **payload,
+            "projected_reads": {"source.snippets": [{"path": "src/a.py", "content": "ok"}]},
+        })
+        kwargs = dict(specialist_id="api-compatibility", role="api_advisor", before="Coder",
+                      deliver_to="Coder.advice", reads=["source.snippets"], prepared_task=self.prepared,
+                      projected_reads=oversized, qualified_skills=[], sanitizer=shrink)
+        with self.assertRaises(CodeSenseiError) as caught:
+            build_advisory_input(**kwargs, input_version=1)
+        self.assertEqual(caught.exception.code, "document_too_large")
+        shrink.assert_not_called()
+
+        def shrink_v2(payload):
+            for row in payload["projected_reads"]["source.snippets"]:
+                row["content"] = "ok"
+            return payload
+
+        v2 = build_advisory_input(**{**kwargs, "sanitizer": shrink_v2}, input_version=2)
+        self.assertEqual([r["content"] for r in v2["payload"]["projected_reads"]["source.snippets"]], ["ok", "ok"])
+
+    def test_project_stage_input_rejects_reserved_control_keys_with_typed_error(self) -> None:
+        requests = {
+            "ImplementationPlanner": {
+                "prepared_task": self.prepared, "source_snippets": [], "qualified_skills": [],
+            },
+            "Coder": {
+                "prepared_task": self.prepared, "implementation_plan": self.plan,
+                "selected_step_ids": ["step-1"], "read_context": [],
+                "writable_outputs": ["src/app.py"], "qualified_skills": [], "attempt_id": "a1",
+            },
+            "SelfReviewer": {
+                "prepared_task": self.prepared, "actual_diff": "", "candidate_commit": "b" * 40,
+                "claimed_outcomes": [], "claimed_effects": [], "qualified_skills": [],
+            },
+        }
+        for stage, base in requests.items():
+            for version in (1, 2):
+                for key, val in (("input_version", version), ("sanitizer", None),
+                                 ("sanitizer", lambda p: p), ("_packet_budget", {})):
+                    with self.subTest(stage=stage, version=version, key=key, val=type(val).__name__):
+                        with self.assertRaises(CodeSenseiError) as caught:
+                            project_stage_input(stage, {**base, key: val}, input_version=version)
+                        self.assertEqual(caught.exception.code, "stage_projection_invalid")
+        with self.assertRaises(CodeSenseiError) as caught:
+            build_planner_input(**requests["ImplementationPlanner"], input_version=2, _packet_budget={})
+        self.assertEqual(caught.exception.code, "stage_projection_invalid")
+
+    def test_chunked_text_diagnostic_screens_and_sanitizes_across_boundaries(self) -> None:
+        from code_sensei.sanitization import SanitizationSession
+        from code_sensei.staged_workflow import _diagnostic_digest
+        from code_sensei.validation import MAX_DOCUMENT_BYTES
+
+        prefix = "ghp_1234567890"
+        suffix = "abcdefghijklmno"
+        chunks = [prefix, suffix]
+        with self.assertRaises(CodeSenseiError) as direct:
+            _diagnostic_digest({"diagnostic": chunks})
+        self.assertEqual(direct.exception.code, "sensitive_input")
+
+        large_chunks = [(" " * (MAX_DOCUMENT_BYTES - len(prefix))) + prefix, suffix]
+        with self.assertRaises(CodeSenseiError) as large:
+            _diagnostic_digest({"diagnostic": large_chunks})
+        self.assertEqual(large.exception.code, "sensitive_input")
+
+        raw_sha = _sha("".join(chunks))
+        failure = {"check_id": "unit-tests", "outcome_ids": ["C1"], "evidence_digest": "a" * 64,
+                   "diagnostic": chunks, "diagnostic_sha256": raw_sha}
+        request = dict(prepared_task=self.prepared, implementation_plan=self.plan, selected_step_ids=["step-1"],
+                       read_context=[], writable_outputs=["src/app.py"], qualified_skills=[], attempt_id="repair",
+                       repair_findings=self.findings, input_version=2,
+                       targeted_diagnostic={"summary": "Mismatch", "failures": [failure]})
+
+        with self.assertRaises(CodeSenseiError) as unsanitized:
+            build_coder_input(**request)
+        self.assertEqual(unsanitized.exception.code, "sensitive_input")
+
+        with self.assertRaises(CodeSenseiError) as custom_passthrough:
+            build_coder_input(**request, sanitizer=lambda p: p)
+        self.assertEqual(custom_passthrough.exception.code, "sensitive_input")
+
+        session = SanitizationSession(task_scope="chunk-boundary-test")
+        envelope = build_coder_input(**request, sanitizer=session)
+        row, = envelope["payload"]["targeted_diagnostic"]["failures"]
+        emitted = "".join(row["diagnostic"])
+        self.assertNotIn(prefix + suffix, emitted)
+        self.assertIn("<<CS_SECRET_1>>", emitted)
+        self.assertEqual(row["diagnostic_sha256"], _sha(emitted))
+        self.assertEqual(row["retained_diagnostic_sha256"], raw_sha)
+
+    def test_v2_inline_assertion_report_preserves_history_named_evidence_keys(self) -> None:
+        from code_sensei.sanitization import SanitizationSession
+        from code_sensei.staged_evidence import wire_digest
+        from code_sensei.staged_workflow import ASSERTION_JSON_EVIDENCE_SCHEMA
+
+        report = {
+            "schema": "sensei.code.assertion-failure/1.0",
+            "check_id": "unit-tests",
+            "outcome_ids": ["C1"],
+            "expected": {"messages": ["alice@example.invalid"]},
+            "observed": {"messages": ["bob@example.invalid"], "prior_turns": 2},
+        }
+        report_sha = wire_digest(report)
+        failure = {"check_id": "unit-tests", "outcome_ids": ["C1"], "evidence_digest": "a" * 64,
+                   "diagnostic": report, "diagnostic_sha256": report_sha}
+        request = dict(prepared_task=self.prepared, implementation_plan=self.plan, selected_step_ids=["step-1"],
+                       read_context=[], writable_outputs=["src/app.py"], qualified_skills=[], attempt_id="repair",
+                       repair_findings=self.findings,
+                       targeted_diagnostic={"summary": "Mismatch", "failures": [failure]})
+
+        envelope = project_stage_input("Coder", request, input_version=2)
+        row, = envelope["payload"]["targeted_diagnostic"]["failures"]
+        self.assertEqual(row["diagnostic"]["schema"], ASSERTION_JSON_EVIDENCE_SCHEMA)
+        decoded = json.loads("".join(row["diagnostic"]["report_json"]))
+        self.assertEqual(decoded, report)
+        self.assertEqual(row["diagnostic_sha256"], report_sha)
+        self.assertIsInstance(failure["diagnostic"], dict)
+
+        session = SanitizationSession(task_scope="inline-assertion-history-key")
+        sanitized_env = project_stage_input("Coder", request, input_version=2, sanitizer=session)
+        srow, = sanitized_env["payload"]["targeted_diagnostic"]["failures"]
+        sdecoded = json.loads("".join(srow["diagnostic"]["report_json"]))
+        self.assertEqual(sdecoded["expected"], {"messages": ["<<CS_EMAIL_1>>"]})
+        self.assertEqual(sdecoded["observed"], {"messages": ["<<CS_EMAIL_2>>"], "prior_turns": 2})
+        self.assertEqual(srow["retained_diagnostic_sha256"], report_sha)
+        self.assertEqual(srow["diagnostic_sha256"], wire_digest(sdecoded))
+
+        # Forbidden history keys outside validated assertion values must still be rejected.
+        with self.assertRaises(CodeSenseiError) as bad_td:
+            project_stage_input("Coder", {
+                **request, "targeted_diagnostic": {**request["targeted_diagnostic"], "messages": ["nope"]},
+            }, input_version=2)
+        self.assertEqual(bad_td.exception.code, "stage_projection_invalid")
+
+        with self.assertRaises(CodeSenseiError) as bad_digest:
+            project_stage_input("Coder", {
+                **request, "targeted_diagnostic": {"summary": "Mismatch", "failures": [{
+                    **failure, "diagnostic_sha256": "0" * 64,
+                }]},
+            }, input_version=2)
+        self.assertEqual(bad_digest.exception.code, "stage_projection_invalid")
+
+        with self.assertRaises(CodeSenseiError) as bad_v1:
+            project_stage_input("Coder", request, input_version=1)
+        self.assertEqual(bad_v1.exception.code, "stage_projection_invalid")
+
     def test_common_envelope_and_sentinel_isolation_across_all_stages(self) -> None:
         sentinel = "SENTINEL_NEVER_LEAK_9f8e7d6c"
         tainted_prep = copy.deepcopy(self.prepared)

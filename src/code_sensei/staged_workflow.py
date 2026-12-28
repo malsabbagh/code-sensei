@@ -30,13 +30,16 @@ from typing import Any, Callable
 from jsonschema import Draft202012Validator
 
 from .errors import CodeSenseiError
-from .staged_evidence import StageInputBudget, project_source_batches, stage_budget, wire_digest
+from .staged_evidence import (
+    StageInputBudget, project_source_batches, projected_utf8_pages, stage_budget, wire_digest,
+)
 from .llm_routing import (
     OPERATION_FIELDS, STAGED_ROLE_IDS, CodeRouteOverrides, SelectedRoute, require_staged_adapter, route_fields, staged_native_effort,
 )
 from .sanitization import SanitizationSession
 from .validation import (
-    MAX_STAGE_WIRE_BYTES, canonical_bytes, digest, loads, loads_stage_wire, screen_sensitive, stage_projection_digest, stage_wire_bytes,
+    MAX_DOCUMENT_BYTES, MAX_STAGE_WIRE_BYTES, canonical_bytes, digest, loads, loads_stage_wire,
+    screen_sensitive, screen_sensitive_text, stage_projection_digest, stage_wire_bytes,
     validate_stage_shape,
 )
 
@@ -764,11 +767,53 @@ def _normalize_snippets(items: Any, field: str) -> list[dict[str, str]]:
     return normalized
 
 
-def _diagnostic_digest(entry: dict[str, Any]) -> str:
+_ASSERTION_REPORT_FIELDS = frozenset({"schema", "check_id", "outcome_ids", "expected", "observed"})
+_RESERVED_CONTROL_KWARGS = frozenset({"input_version", "sanitizer", "_packet_budget"})
+
+
+def _wrap_assertion_evidence(report: dict[str, Any]) -> dict[str, Any]:
+    raw = stage_wire_bytes(report)
+    return {
+        "schema": ASSERTION_JSON_EVIDENCE_SCHEMA,
+        "report_json": [chunk.decode("utf-8") for chunk in projected_utf8_pages(raw, MAX_DOCUMENT_BYTES)],
+    }
+
+
+def _maybe_wrap_inline_assertion_report(entry: Any) -> Any:
+    """Wrap a validated v2 inline assertion report with structured values into inert JSON chunks."""
+    if type(entry) is not dict or type(entry.get("diagnostic")) is not dict:
+        return entry
+    report = entry["diagnostic"]
+    if (set(report) != _ASSERTION_REPORT_FIELDS
+            or report.get("schema") != "sensei.code.assertion-failure/1.0"
+            or type(entry.get("check_id")) is not str
+            or report.get("check_id") != entry["check_id"]
+            or type(entry.get("outcome_ids")) is not list
+            or report.get("outcome_ids") != entry["outcome_ids"]
+            or type(entry.get("diagnostic_sha256")) is not str):
+        return entry
+    if type(report["expected"]) not in (dict, list) and type(report["observed"]) not in (dict, list):
+        return entry
+    validate_stage_shape(report)
+    if wire_digest(report) != entry["diagnostic_sha256"]:
+        return entry
+    return {**entry, "diagnostic": _wrap_assertion_evidence(report)}
+
+
+def _normalize_diagnostic_reports(value: Any) -> Any:
+    """Return a shallow-copied targeted_diagnostic with validated v2 inline reports wrapped."""
+    if type(value) is not dict or type(value.get("failures")) is not list:
+        return value
+    failures = [_maybe_wrap_inline_assertion_report(entry) for entry in value["failures"]]
+    if all(after is before for after, before in zip(failures, value["failures"], strict=True)):
+        return value
+    return {**value, "failures": failures}
+
+
+def _diagnostic_digest(entry: dict[str, Any], *, screen: bool = True) -> str:
     content = entry["diagnostic"]
     validate_stage_shape(content)
     if type(content) is dict:
-        fields = frozenset({"schema", "check_id", "outcome_ids", "expected", "observed"})
         if content.get("schema") == ASSERTION_JSON_EVIDENCE_SCHEMA:
             _check_keys(content, frozenset({"schema", "report_json"}), frozenset(), "assertion JSON evidence")
             parts = content["report_json"]
@@ -784,11 +829,14 @@ def _diagnostic_digest(entry: dict[str, Any]) -> str:
                 encoded.extend(chunk)
             raw = bytes(encoded)
             content = loads_stage_wire(raw)
-            if set(content) != fields or stage_wire_bytes(content) != raw:
+            if set(content) != _ASSERTION_REPORT_FIELDS or stage_wire_bytes(content) != raw:
                 _refuse("stage_projection_invalid", "Expected a canonical assertion report.", exit_code=2)
-            screen_sensitive(content)
+            if screen:
+                screen_sensitive(content)
         else:
-            _check_keys(content, fields, frozenset(), "assertion report")
+            _check_keys(content, _ASSERTION_REPORT_FIELDS, frozenset(), "assertion report")
+            if screen:
+                screen_sensitive(content)
         if (content["schema"] != "sensei.code.assertion-failure/1.0"
                 or content["check_id"] != entry["check_id"]
                 or content["outcome_ids"] != entry["outcome_ids"]):
@@ -805,17 +853,26 @@ def _diagnostic_digest(entry: dict[str, Any]) -> str:
                 _refuse("document_too_large", "The diagnostic exceeds its byte limit.", exit_code=2)
             remaining -= len(chunk)
             result.update(chunk)
+        if screen:
+            screen_sensitive_text("".join(content), max_bytes=MAX_STAGE_WIRE_BYTES)
         return result.hexdigest()
     return _sha256_text(_nonempty_str(content, "diagnostic"))
 
 
-def _normalize_diagnostic(value: Any, *, input_version: int) -> dict[str, Any] | str | None:
+def _normalize_diagnostic(
+    value: Any,
+    *,
+    input_version: int,
+    screen: bool = True,
+) -> dict[str, Any] | str | None:
     if value is None:
         return None
     if type(value) is str:
         if not value.strip():
             _refuse("stage_projection_invalid", "targeted_diagnostic string must be non-empty.", exit_code=2)
         return value
+    if input_version == 2:
+        value = _normalize_diagnostic_reports(value)
     allowed = _DIAGNOSTIC_KEYS | {"failures"} if input_version == 2 else _DIAGNOSTIC_KEYS
     obj = _check_keys(value, frozenset({"summary"}), allowed - {"summary"}, "targeted_diagnostic")
     out: dict[str, Any] = {"summary": _nonempty_str(obj["summary"], "targeted_diagnostic.summary")}
@@ -844,7 +901,7 @@ def _normalize_diagnostic(value: Any, *, input_version: int) -> dict[str, Any] |
             check_id = _nonempty_str(entry["check_id"], "check_id")
             _nonempty_str_list(entry["outcome_ids"], "outcome_ids", allow_empty=True)
             _hex(entry["evidence_digest"], _HEX64, "evidence_digest")
-            if check_id in seen or _diagnostic_digest(entry) != entry["diagnostic_sha256"]:
+            if check_id in seen or _diagnostic_digest(entry, screen=screen) != entry["diagnostic_sha256"]:
                 _refuse("stage_projection_invalid", "Duplicate or mismatched repair evidence.", exit_code=2)
             seen.add(check_id)
         out["failures"] = copy.deepcopy(items)
@@ -889,6 +946,36 @@ def _normalize_claims(items: Any, field: str, allowed_keys: frozenset[str], requ
     return out
 
 
+def _sanitize_whole_diagnostic(
+    sanitizer: SanitizationSession,
+    diagnostic: Any,
+    *,
+    path_label: str,
+) -> Any | None:
+    """Sanitize chunked text or canonical assertion JSON as one complete value before re-chunking."""
+    if type(diagnostic) is list and diagnostic and all(type(part) is str for part in diagnostic):
+        full_text = "".join(diagnostic)
+        safe_text = sanitizer.sanitize_text(full_text, path_label=path_label)
+        return [chunk.decode("utf-8") for chunk in projected_utf8_pages(safe_text.encode("utf-8"), MAX_DOCUMENT_BYTES)]
+    if type(diagnostic) is dict and diagnostic.get("schema") == ASSERTION_JSON_EVIDENCE_SCHEMA:
+        parts = diagnostic.get("report_json")
+        if type(parts) is list and parts and all(type(p) is str and p for p in parts):
+            encoded = bytearray()
+            for part in parts:
+                chunk = part.encode("utf-8")
+                if len(chunk) > MAX_STAGE_WIRE_BYTES - len(encoded):
+                    _refuse("document_too_large", "The JSON input exceeds its byte limit.", exit_code=2)
+                encoded.extend(chunk)
+            report = loads_stage_wire(bytes(encoded))
+            sanitized_report = {
+                **report,
+                "expected": sanitizer.sanitize_structure(report["expected"], path_label=f"{path_label}.expected"),
+                "observed": sanitizer.sanitize_structure(report["observed"], path_label=f"{path_label}.observed"),
+            }
+            return _wrap_assertion_evidence(sanitized_report)
+    return None
+
+
 def _apply_sanitizer(
     stage: str,
     payload: dict[str, Any],
@@ -908,7 +995,29 @@ def _apply_sanitizer(
         screen_sensitive(payload)
         return payload, {"applied": False, "id": "none", "version": "none"}
     if isinstance(sanitizer, SanitizationSession):
-        sanitized = sanitizer.sanitize_structure(copy.deepcopy(payload), path_label=f"stage:{stage}")
+        work_payload = copy.deepcopy(payload)
+        whole_diagnostics: dict[int, Any] = {}
+        if stage == "Coder" and not is_advisory:
+            td = work_payload.get("targeted_diagnostic")
+            if type(td) is dict and type(td.get("failures")) is list:
+                for idx, row in enumerate(td["failures"]):
+                    if type(row) is not dict or "diagnostic" not in row:
+                        continue
+                    replaced = _sanitize_whole_diagnostic(
+                        sanitizer,
+                        row["diagnostic"],
+                        path_label=f"stage:{stage}.targeted_diagnostic.failures[{idx}].diagnostic",
+                    )
+                    if replaced is not None:
+                        whole_diagnostics[idx] = replaced
+                        row["diagnostic"] = []
+        sanitized = sanitizer.sanitize_structure(work_payload, path_label=f"stage:{stage}")
+        if whole_diagnostics and type(sanitized) is dict:
+            std = sanitized.get("targeted_diagnostic")
+            if type(std) is dict and type(std.get("failures")) is list:
+                for idx, replaced in whole_diagnostics.items():
+                    if idx < len(std["failures"]) and type(std["failures"][idx]) is dict:
+                        std["failures"][idx]["diagnostic"] = replaced
         report = sanitizer.report()
         meta: dict[str, Any] = {
             "applied": True,
@@ -1027,7 +1136,9 @@ def _build_envelope(
                 if (type(after) is not dict or type(after.get("content")) is not str
                         or after.get("path") != before["path"] or after.get("sha256") != before["sha256"]):
                     _refuse("stage_projection_invalid", "Projection changed an ordered source identity.", exit_code=2)
-            parts, coverage = project_source_batches(projected)
+            parts, coverage = project_source_batches(
+                projected, stage=stage, max_input_bytes=_packet_budget.max_input_bytes,
+            )
             ports[source_port] = parts
             sanitized_payload["source_coverage"] = coverage
     body = {
@@ -1121,6 +1232,12 @@ def _project_prepared_fields(prepared_task: dict[str, Any], fields: tuple[str, .
     return projected
 
 
+def _require_packet_budget(budget: Any) -> StageInputBudget:
+    if not isinstance(budget, StageInputBudget):
+        _refuse("stage_projection_invalid", "_packet_budget must be a StageInputBudget.", exit_code=2)
+    return budget
+
+
 def build_planner_input(
     *,
     input_version: int = 1,
@@ -1135,6 +1252,7 @@ def build_planner_input(
 ) -> dict[str, Any]:
     """Build a closed, sentinel-isolated outbound envelope for ImplementationPlanner."""
     _reject_extra_kwargs("ImplementationPlanner", unexpected)
+    budget = _require_packet_budget(_packet_budget)
     prep_id, prep_digest, subject = _verify_upstream_header(prepared_task, PREPARED_TASK_SCHEMA, "prepared_task")
     prep_proj = _project_prepared_fields(prepared_task, _PLAN_PREP_FIELDS)
     snippets = _normalize_snippets(source_snippets, "source_snippets")
@@ -1164,7 +1282,7 @@ def build_planner_input(
         upstream=upstream,
         payload=payload,
         sanitizer=sanitizer,
-        _packet_budget=_packet_budget,
+        _packet_budget=budget,
     )
 
 
@@ -1253,6 +1371,7 @@ def build_coder_input(
 ) -> dict[str, Any]:
     """Build a closed, sentinel-isolated outbound envelope for Coder (initial or repair pass)."""
     _reject_extra_kwargs("Coder", unexpected)
+    budget = _require_packet_budget(_packet_budget)
     prep_id, prep_digest, prep_subject = _verify_upstream_header(prepared_task, PREPARED_TASK_SCHEMA, "prepared_task")
     plan_id, plan_digest, plan_subject = _verify_upstream_header(implementation_plan, IMPLEMENTATION_PLAN_SCHEMA, "implementation_plan")
     if (plan_subject["repo"], plan_subject["base"]) != (prep_subject["repo"], prep_subject["base"]):
@@ -1281,7 +1400,7 @@ def build_coder_input(
     refs = _nonempty_str_list(list(method_refs), "method_refs", allow_empty=True)
     att_id = _nonempty_str(attempt_id, "attempt_id")
     pver = _nonempty_str(prompt_version, "prompt_version")
-    diag = _normalize_diagnostic(targeted_diagnostic, input_version=input_version)
+    diag = _normalize_diagnostic(targeted_diagnostic, input_version=input_version, screen=(sanitizer is None))
 
     upstream = [
         {
@@ -1332,7 +1451,7 @@ def build_coder_input(
         upstream=upstream,
         payload=payload,
         sanitizer=sanitizer,
-        _packet_budget=_packet_budget,
+        _packet_budget=budget,
     )
 
 
@@ -1353,6 +1472,7 @@ def build_self_reviewer_input(
 ) -> dict[str, Any]:
     """Build a closed, sentinel-isolated outbound envelope for SelfReviewer."""
     _reject_extra_kwargs("SelfReviewer", unexpected)
+    budget = _require_packet_budget(_packet_budget)
     prep_id, prep_digest, prep_subject = _verify_upstream_header(prepared_task, PREPARED_TASK_SCHEMA, "prepared_task")
     prep_proj = _project_prepared_fields(prepared_task, _SELF_REVIEW_PREP_FIELDS)
     if type(actual_diff) is not str:
@@ -1390,7 +1510,7 @@ def build_self_reviewer_input(
         upstream=upstream,
         payload=payload,
         sanitizer=sanitizer,
-        _packet_budget=_packet_budget,
+        _packet_budget=budget,
     )
 
 
@@ -1419,6 +1539,7 @@ def build_advisory_input(
     ``STAGES`` contract.
     """
     _reject_extra_kwargs(specialist_id, unexpected)
+    budget = _require_packet_budget(_packet_budget)
     sid = _nonempty_str(specialist_id, "specialist_id")
     role_str = _nonempty_str(role, "role")
     if before not in STAGES:
@@ -1433,7 +1554,11 @@ def build_advisory_input(
             **projected_reads,
             "source.snippets": _normalize_snippets(projected_reads["source.snippets"], "source.snippets"),
         }
-    projection_digest = stage_projection_digest(projected_reads)
+    projection_digest = (
+        stage_projection_digest(projected_reads)
+        if input_version == 2
+        else digest(projected_reads, exclude_digest=False)
+    )
     _reject_forbidden_history(projected_reads, label=f"{sid}.projected_reads")
     if set(projected_reads) != set(read_list):
         _refuse(
@@ -1477,7 +1602,7 @@ def build_advisory_input(
         upstream=upstream,
         payload=payload,
         sanitizer=sanitizer,
-        _packet_budget=_packet_budget,
+        _packet_budget=budget,
         input_version=input_version,
         is_advisory=True,
     )
@@ -1495,33 +1620,42 @@ def project_stage_input(
         _refuse("stage_route_invalid", f"Unsupported stage {stage!r}; expected one of {list(STAGES)}.", exit_code=2)
     if type(request) is not dict:
         _refuse("stage_projection_invalid", "Projection request must be a JSON object.", exit_code=2)
+    allowed = _PROJECT_ALLOWED_KWARGS[stage]
+    reserved = sorted((set(request) & _RESERVED_CONTROL_KWARGS) - allowed)
+    if reserved:
+        _refuse("stage_projection_invalid", f"Undeclared field(s) {reserved} in {stage!r} projection request.", exit_code=2)
     if input_version == 2:
         # CLI files have a separate ingress bound. An in-memory projection
         # is charged for the returned envelope, including its digest.
         validate_stage_shape(request)
     else:
         _reject_floats_and_non_json(request)
-    _reject_forbidden_history(request, label=f"{stage} projection request")
+    normalized_request = request
+    if stage == "Coder" and input_version == 2 and "targeted_diagnostic" in request:
+        wrapped = _normalize_diagnostic_reports(request["targeted_diagnostic"])
+        if wrapped is not request["targeted_diagnostic"]:
+            normalized_request = {**request, "targeted_diagnostic": wrapped}
+    _reject_forbidden_history(normalized_request, label=f"{stage} projection request")
     if sanitizer is None:
-        screen_sensitive(request)
-    allowed = _PROJECT_ALLOWED_KWARGS[stage]
-    extra = set(request) - allowed
+        screen_sensitive(normalized_request)
+    extra = set(normalized_request) - allowed
     if extra:
         _refuse("stage_projection_invalid", f"Undeclared field(s) {sorted(extra)} in {stage!r} projection request.", exit_code=2)
+    forwarded = {key: normalized_request[key] for key in allowed if key in normalized_request}
     if stage == "ImplementationPlanner":
         for key in ("prepared_task", "source_snippets", "qualified_skills"):
-            if key not in request:
+            if key not in forwarded:
                 _refuse("stage_projection_invalid", f"Missing required field {key!r} for {stage!r}.", exit_code=2)
-        return build_planner_input(sanitizer=sanitizer, input_version=input_version, **request)
+        return build_planner_input(sanitizer=sanitizer, input_version=input_version, **forwarded)
     if stage == "Coder":
         for key in ("prepared_task", "implementation_plan", "selected_step_ids", "read_context", "writable_outputs", "qualified_skills", "attempt_id"):
-            if key not in request:
+            if key not in forwarded:
                 _refuse("stage_projection_invalid", f"Missing required field {key!r} for {stage!r}.", exit_code=2)
-        return build_coder_input(sanitizer=sanitizer, input_version=input_version, **request)
+        return build_coder_input(sanitizer=sanitizer, input_version=input_version, **forwarded)
     for key in ("prepared_task", "actual_diff", "candidate_commit", "claimed_outcomes", "claimed_effects", "qualified_skills"):
-        if key not in request:
+        if key not in forwarded:
             _refuse("stage_projection_invalid", f"Missing required field {key!r} for {stage!r}.", exit_code=2)
-    return build_self_reviewer_input(sanitizer=sanitizer, input_version=input_version, **request)
+    return build_self_reviewer_input(sanitizer=sanitizer, input_version=input_version, **forwarded)
 
 
 def _state_key(run_id: str) -> str:
