@@ -1488,6 +1488,18 @@ class StagedRunnerTest(unittest.TestCase):
             )
         self.assertEqual(ctx.exception.code, "stage_empty_candidate")
 
+    def test_initial_coder_preserves_documented_literal_check_example(self) -> None:
+        from code_sensei.sanitization import SanitizationSession
+        from code_sensei.staged_runner import _apply_coder_changes
+
+        text = "Check labels such as `<<CK_EMAIL_1>>` identify redacted evidence only."
+        changes = [{"path": "docs/staged-workflow.md", "content": text}]
+        for edits in (changes, json.loads(json.dumps(changes))):
+            _apply_coder_changes(self.root, edits, permitted_write_scope=["docs/staged-workflow.md"],
+                                 writable_outputs=["docs/staged-workflow.md"],
+                                 sanitizer=SanitizationSession(task_scope="source"))
+            self.assertEqual((self.root / "docs/staged-workflow.md").read_text(), text)
+
     def test_check_markers_fail_before_any_coder_write_on_fresh_and_replayed_changes(self) -> None:
         from code_sensei.sanitization import SanitizationSession
         from code_sensei.staged_runner import _apply_coder_changes
@@ -1495,9 +1507,9 @@ class StagedRunnerTest(unittest.TestCase):
         source = "source@example.invalid"
         session = SanitizationSession(task_scope="outbound")
         token = session.sanitize_text(source, path_label="source")
-        checked = SanitizationSession(task_scope="checks").sanitize_text(
+        checked = SanitizationSession.for_check_evidence(task_scope="checks").sanitize_text(
             "check@example.invalid", path_label="check",
-        ).replace("<<CS_", "<<CK_")
+        )
         self.assertEqual(checked, "<<CK_EMAIL_1>>")
         original = self.root / "original.txt"
         original.write_text("keep", encoding="utf-8")
@@ -1508,7 +1520,7 @@ class StagedRunnerTest(unittest.TestCase):
             with self.subTest(label=label):
                 with self.assertRaises(CodeSenseiError) as error:
                     _apply_coder_changes(self.root, edits, permitted_write_scope=scope,
-                                         writable_outputs=scope, sanitizer=session)
+                                         writable_outputs=scope, sanitizer=session, blocked_labels={checked})
                 self.assertEqual(error.exception.code, "stage_sanitization_rehydration_failed")
                 self.assertNotIn(checked, str(error.exception))
                 self.assertNotIn(source, str(error.exception))

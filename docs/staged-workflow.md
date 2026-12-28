@@ -251,9 +251,14 @@ separately configured live stages inside isolated detached Git worktrees:
   `chat_history_included: false`. Local size previews and retained assertion
   diagnostics use separate sessions. Restoring an already sanitized check
   leaves the outbound placeholder sequence identical to fresh execution.
-  Check labels such as `<<CK_EMAIL_1>>` identify redacted evidence only.
-  A proposed file containing a check label stops the entire change set
-  before any file is written or deleted, including during replay.
+  Each mandatory assertion is sanitized and stored before the next check.
+  Repair reads stop with a capacity error if the evidence cannot fit.
+  Check labels such as `<<CK_EMAIL_1>>` are allocated per check. The runner
+  preserves literal text and JSON keys and records only the label counts,
+  bound to the sanitized evidence and preview. A file containing an issued
+  check label or a source token quoted in the repair evidence stops the
+  entire change set before any write or deletion, including during replay.
+  An example in a document remains editable when no such label was sent.
 - **Built-in live dispatchers:**
   - `claude-code`: invokes `claude --print --input-format text --output-format stream-json --verbose --json-schema <strict-schema> --model <model> --permission-mode dontAsk --tools "" --max-turns 3 --no-session-persistence --no-chrome --strict-mcp-config --mcp-config '{"mcpServers":{}}'` via bounded `code_sensei.process.run_bounded` (`minimal_environment(runtime_parent=True)`). Accepts `tools: ["StructuredOutput"]` in `system/init` (rejects any other tool), parses exact decimal cost strings without Python floats, and fails closed on non-zero exit, timeout, error result, missing `structured_output`, or schema violation.
   - The `codex` dispatcher invokes `codex exec --json --sandbox read-only --skip-git-repo-check --model <model> --output-schema <schema_file> --output-last-message <out_file> -` via bounded `code_sensei.process.run_bounded` (`minimal_environment(runtime_parent=True)`). It requires exactly one `turn.started` followed by one terminal `turn.completed` before reading strict JSON from `<out_file>`. The observed route stays `unknown` because the stream omits the model name.

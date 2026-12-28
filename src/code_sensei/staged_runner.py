@@ -63,7 +63,7 @@ from .persona_workflow import (
 from .process import ProcessBoundaryError, minimal_environment, run_bounded
 from .sanitization import SANITIZATION_MODES, SanitizationSession
 from .staged_evidence import (
-    DEFAULT_CLAUDE_TURNS, DEFAULT_STAGE_TIMEOUT, StageInputBudget, projected_utf8_pages,
+    DEFAULT_CLAUDE_TURNS, DEFAULT_STAGE_TIMEOUT, StageInputBudget, capacity_error, projected_utf8_pages,
     read_pinned_sources as _read_pinned_source_snippets, source_inventory, wire_digest,
 )
 from .staged_workflow import (
@@ -85,7 +85,7 @@ from .staged_workflow import (
 from .store import key_check
 from .validation import (
     MAX_DOCUMENT_BYTES, MAX_STAGE_WIRE_BYTES, canonical_bytes, digest, loads, loads_stage_wire,
-    screen_sensitive, stage_wire_bytes,
+    screen_sensitive, stage_wire_bytes, stage_wire_size,
 )
 from .workspace import git
 
@@ -1659,6 +1659,7 @@ def _apply_coder_changes(
     permitted_write_scope: list[str],
     writable_outputs: list[str],
     sanitizer: SanitizationSession,
+    blocked_labels: set[str] | frozenset[str] = frozenset(),
 ) -> tuple[list[str], list[dict[str, str]], int]:
     seen: set[str] = set()
     changed_paths: list[str] = []
@@ -1666,8 +1667,12 @@ def _apply_coder_changes(
     rehydrated_count = 0
     # Check evidence has its own session and no write-back mapping. Reject
     # the entire change set before even an earlier deletion, also on replay.
-    if any(type(entry["content"]) is str and _CHECK_PLACEHOLDER_RE.search(entry["content"])
-           for entry in changes):
+    if blocked_labels and any(
+        match.group() in blocked_labels
+        for entry in changes if type(entry["content"]) is str
+        for pattern in (_CHECK_PLACEHOLDER_RE, _PLACEHOLDER_TOKEN_RE)
+        for match in pattern.finditer(entry["content"])
+    ):
         _refuse(
             "stage_sanitization_rehydration_failed",
             "Check evidence placeholders cannot be restored in candidate files.",
@@ -2188,7 +2193,7 @@ def _diagnostic_text(raw: bytes) -> str | list[str]:
     return [chunk.decode("utf-8") for chunk in projected_utf8_pages(raw, MAX_DOCUMENT_BYTES)]
 
 
-def _retain_check_diagnostics(store: Any, meta: dict[str, Any], sanitizer: SanitizationSession) -> None:
+def _retain_check_diagnostics(store: Any, meta: dict[str, Any], *, task_scope: str) -> None:
     """Persist only the locally sanitized evidence for admitted assertion failures."""
     for check_id, info in meta.items():
         if not _is_assertion_failure(info):
@@ -2198,6 +2203,7 @@ def _retain_check_diagnostics(store: Any, meta: dict[str, Any], sanitizer: Sanit
             # No full assertion was admitted for this optional check.
             info["excerpt"] = ""
             continue
+        sanitizer = SanitizationSession.for_check_evidence(task_scope=f"{task_scope}:{check_id}")
         data = info.pop("assertion_data")
         if type(data) is dict:
             safe = sanitizer.sanitize_structure(data, path_label=label)
@@ -2208,9 +2214,6 @@ def _retain_check_diagnostics(store: Any, meta: dict[str, Any], sanitizer: Sanit
             safe = _diagnostic_text(raw)
             media_type = "text/plain"
         screen_sensitive(safe)
-        # Check sessions are independent of the source session. Keep their
-        # equality labels distinct and inert, even across UTF-8 page splits.
-        raw = raw.replace(b"<<CS_", b"<<CK_")
         # Only truncate the fully sanitized diagnostic. A raw suffix can
         # split an address or another private value before it is recognized.
         stderr = info.pop("assertion_stderr", None)
@@ -2219,28 +2222,75 @@ def _retain_check_diagnostics(store: Any, meta: dict[str, Any], sanitizer: Sanit
             # A structured report can have a separate human-readable summary.
             safe_summary = sanitizer.sanitize_text(stderr, path_label=f"{label}.preview")
             screen_sensitive(safe_summary)
-            preview = safe_summary.replace("<<CS_", "<<CK_").encode("utf-8")
+            preview = safe_summary.encode("utf-8")
         info["excerpt"] = _bounded_diagnostic_excerpt(preview, b"")
         info["diagnostic_sha256"] = store.put_blob(raw, media_type=media_type)["sha256"]
         info["diagnostic_bytes"] = len(raw)
+        info["check_label_counts"] = sanitizer.check_label_counts()
+        info["check_label_digest"] = _check_label_digest(check_id, info)
+
+
+def _check_label_digest(check_id: str, info: dict[str, Any]) -> str:
+    return digest({"check_id": check_id, "diagnostic_sha256": info["diagnostic_sha256"],
+                   "excerpt": info["excerpt"], "check_label_counts": info["check_label_counts"]})
+
+
+def _diagnostic_write_guard(
+    check_id: str, info: dict[str, Any], data: bytes, include_preview: bool,
+) -> set[str]:
+    """Rebuild the write guard only from the evidence supplied for repair."""
+    counts = info.get("check_label_counts")
+    if "check_label_digest" in info or "check_label_counts" in info:
+        if (type(counts) is not dict
+                or any(type(key) is not str or type(n) is not int or n <= 0 for key, n in counts.items())
+                or info.get("check_label_digest") != _check_label_digest(check_id, info)):
+            _refuse("staged_checks_corrupt", "Invalid check label record.", exit_code=70)
+    elif b"<<CS_" in data or "<<CS_" in info["excerpt"]:
+        _refuse("staged_checks_corrupt", "Unbound check redactions cannot be replayed.", exit_code=70)
+
+    blocked: set[str] = set()
+    for text in (data.decode("utf-8"), info["excerpt"] if include_preview else ""):
+        # A check can quote a literal source token. Keep it intact in the
+        # assertion, but never let a copied token select a source value.
+        blocked.update(match.group() for match in _PLACEHOLDER_TOKEN_RE.finditer(text))
+        for match in _CHECK_PLACEHOLDER_RE.finditer(text):
+            token = match.group()
+            category, number = token[5:-2].rsplit("_", 1)
+            # Older check blobs cannot distinguish issued labels from examples.
+            if counts is None or (len(number) <= 10 and int(number) <= counts.get(category, 0)):
+                blocked.add(token)
+    return blocked
 
 
 def _repair_diagnostic(
     store: Any, attempt: int, failures: list[dict[str, Any]], meta: dict[str, Any],
+    *, blocked_labels: set[str] | None = None,
 ) -> dict[str, Any]:
     items = []
+    # The failures array alone must fit, even before adding the task and
+    # the rest of the envelope. Account for quotes, escaping and paging.
+    used = 2
+
+    def check_size(size: int) -> None:
+        if size > MAX_STAGE_WIRE_BYTES:
+            raise capacity_error("stage_wire_bytes", size, MAX_STAGE_WIRE_BYTES, stage="Coder", lower_bound=True)
+
     for check in failures:
         info = meta[check["check_id"]]
         sha = info.get("diagnostic_sha256")
         if type(sha) is not str or not _HEX64.fullmatch(sha):
             _refuse("staged_checks_corrupt", "Mandatory repair evidence is missing.", exit_code=70)
+        size = info.get("diagnostic_bytes")
+        if type(size) is not int or size < 1:
+            _refuse("staged_checks_corrupt", "Mandatory repair evidence has an invalid size.", exit_code=70)
+        used += int(bool(items))
+        check_size(used + size)
         data = store.get_blob(sha)
         if len(data) != info.get("diagnostic_bytes") or _sha256_bytes(data) != sha:
             _refuse("staged_checks_corrupt", "Mandatory repair evidence does not match its reference.", exit_code=70)
-        if b"<<CS_" in data or "<<CS_" in info["excerpt"]:
-            # A legacy checkpoint has no evidence binding these tokens to
-            # the source session. Never reinterpret it or rewrite its digest.
-            _refuse("staged_checks_corrupt", "Unbound check redactions cannot be replayed.", exit_code=70)
+        labels = _diagnostic_write_guard(check["check_id"], info, data, len(failures) == 1)
+        if blocked_labels is not None:
+            blocked_labels.update(labels)
         diagnostic = loads_stage_wire(data) if info["reason"] == "assertion_report" else _diagnostic_text(data)
         if type(diagnostic) is dict and any(type(diagnostic[k]) in (dict, list) for k in ("expected", "observed")):
             # Already screened and sanitized as a whole report. Preserve JSON
@@ -2249,11 +2299,14 @@ def _repair_diagnostic(
                 "schema": ASSERTION_JSON_EVIDENCE_SCHEMA,
                 "report_json": [p.decode("utf-8") for p in projected_utf8_pages(data, MAX_DOCUMENT_BYTES)],
             }
-        items.append({
+        item = {
             "check_id": check["check_id"], "outcome_ids": check["outcome_ids"],
             "evidence_digest": check["evidence_digest"], "diagnostic_sha256": sha,
             "diagnostic": diagnostic,
-        })
+        }
+        used += stage_wire_size(item)
+        check_size(used)
+        items.append(item)
     result = {
         "diagnostic_id": f"check-fail:{attempt}",
         "summary": f"Independent mandatory checks failed ({len(items)}). Address every attached assertion.",
@@ -2275,6 +2328,7 @@ def _run_independent_checks_with_diagnostics(
     commit: str,
     tree: str,
     timeout_seconds: int = _DEFAULT_CHECK_TIMEOUT_SECONDS,
+    diagnostic_store: Any | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
     env = minimal_environment(runtime_parent=True)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
@@ -2393,10 +2447,6 @@ def _run_independent_checks_with_diagnostics(
                 "reason": reason,
                 "excerpt": "",
             }
-            if assertion_data is not None and chk["mandatory"] and phase == "candidate":
-                check_meta[chk["check_id"]]["assertion_data"] = assertion_data
-                if type(assertion_data) is dict and proc.stderr.strip():
-                    check_meta[chk["check_id"]]["assertion_stderr"] = proc.stderr.decode("utf-8", "replace")
         except (OSError, ProcessBoundaryError) as exc:
             err_tag = exc.code if isinstance(exc, ProcessBoundaryError) else type(exc).__name__
             observations.append({
@@ -2419,6 +2469,18 @@ def _run_independent_checks_with_diagnostics(
                 "reason": "execution_error",
                 "excerpt": "",
             }
+        else:
+            if (assertion_data is not None and chk["mandatory"] and phase == "candidate"
+                    and diagnostic_store is not None):
+                check_id = chk["check_id"]
+                info = check_meta[check_id]
+                info["assertion_data"] = assertion_data
+                if type(assertion_data) is dict and proc.stderr.strip():
+                    info["assertion_stderr"] = proc.stderr.decode("utf-8", "replace")
+                # Drop the sanitizer and its raw-value cache at this check
+                # boundary. Persistence failures must abort checkpointing.
+                _retain_check_diagnostics(diagnostic_store, {check_id: info}, task_scope=f"check:{commit}")
+            del proc, assertion_data
     return observations, check_meta
 
 
@@ -3643,6 +3705,7 @@ def _run_staged_workflow(
 
     prior_repair_findings: dict[str, Any] | None = None
     targeted_diagnostic: dict[str, Any] | None = None
+    blocked_check_labels: set[str] = set()
     final_wt: Path | None = None
     final_wt_parent: tempfile.TemporaryDirectory[str] | None = None
     candidate_commit = ""
@@ -3824,6 +3887,7 @@ def _run_staged_workflow(
                 permitted_write_scope=permitted_scope,
                 writable_outputs=writable_outputs,
                 sanitizer=sanitizer,
+                blocked_labels=blocked_check_labels,
             )
             total_rehydrated += attempt_rehydrated
             pre_cand = (rec_ctx.get("stages") or {}).get(f"candidate-freeze:{attempt}")
@@ -3955,11 +4019,8 @@ def _run_staged_workflow(
                     commit=candidate_commit,
                     tree=candidate_tree,
                     timeout_seconds=check_timeout,
+                    diagnostic_store=store,
                 )
-                # Checkpointed diagnostics are already sanitized on replay.
-                # Do not advance the outbound session only on fresh execution.
-                _retain_check_diagnostics(store, candidate_check_meta, SanitizationSession(
-                    task_scope=f"staged-run:{run_id}:checks:{attempt}"))
                 checks_blob_sha = store.put_blob(
                     canonical_bytes({
                         "candidate_checks": candidate_checks,
@@ -4357,6 +4418,7 @@ def _run_staged_workflow(
                 if repairable_mandatory_failures:
                     targeted_diagnostic = _repair_diagnostic(
                         store, attempt, repairable_mandatory_failures, candidate_check_meta,
+                        blocked_labels=blocked_check_labels,
                     )
                 else:
                     first_blocking = next(

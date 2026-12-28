@@ -277,6 +277,7 @@ class _PlaceholderAllocator:
     """Task-scoped in-memory bidirectional placeholder registry."""
 
     def __init__(self) -> None:
+        self.namespace = "CS"
         self._by_value: dict[str, str] = {}
         self._whole_field_values: set[str] = set()
         self._counts: dict[str, int] = {}
@@ -296,7 +297,7 @@ class _PlaceholderAllocator:
         if existing is None:
             next_index = self._counts.get(cat, 0) + 1
             self._counts[cat] = next_index
-            existing = f"<<CS_{cat}_{next_index}>>"
+            existing = f"<<{self.namespace}_{cat}_{next_index}>>"
             self._by_value[raw_value] = existing
             self.redaction_count += 1
         self.categories.add(cat)
@@ -490,6 +491,19 @@ class SanitizationSession:
     Never expose internal mappings through ``repr``, ``str``, logs, diagnostics,
     or ``report()``.
     """
+
+    @classmethod
+    def for_check_evidence(cls, *, task_scope: str) -> SanitizationSession:
+        """Allocate diagnostic labels separately from source substitutions."""
+        session = cls(task_scope=task_scope)
+        session._allocator.namespace = "CK"
+        return session
+
+    def check_label_counts(self) -> dict[str, int]:
+        """Return only the category high-water marks, never a value mapping."""
+        if self._allocator.namespace != "CK":
+            raise _unavailable("Expected a check evidence session.")
+        return self._allocator._counts.copy()
 
     def __init__(
         self,

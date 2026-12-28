@@ -218,8 +218,100 @@ def _meta(stage: str, route: dict[str, Any]) -> dict[str, Any]:
 
 
 class Round2FailedCheckRepairTests(unittest.TestCase):
-    def test_preview_truncates_only_the_sanitized_diagnostic(self):
+    def test_completed_check_is_sanitized_before_next_check(self):
+        with tempfile.TemporaryDirectory() as tmp, Store(Path(tmp) / "state") as store:
+            repo, base = _init_repo(Path(tmp))
+            checks = [dict(_base_task()["checks"][0], check_id=key) for key in ("math", "other")]
+            retained = []
+            put = store.put_blob
+
+            def save(data, **kwargs):
+                self.assertNotIn(b"fixture@example.invalid", data)
+                retained.append(data)
+                return put(data, **kwargs)
+
+            def run(*args, **kwargs):
+                key = checks[len(retained)]["check_id"]
+                self.assertEqual(len(retained), run_check.call_count - 1)
+                report = dict(schema="sensei.code.assertion-failure/1.0", check_id=key,
+                              outcome_ids=checks[0]["outcome_ids"], expected=5,
+                              observed="fixture@example.invalid")
+                return mock.Mock(stdout=json.dumps(report).encode(), stderr=b"fixture@example.invalid",
+                                 exit_code=1, timed_out=False, cancelled=False, output_limited=False)
+
+            tree = _git(repo, "rev-parse", "HEAD^{tree}")
+            with mock.patch.object(store, "put_blob", side_effect=save), \
+                    mock.patch("code_sensei.staged_runner.run_bounded", side_effect=run) as run_check:
+                observations, meta = _run_independent_checks_with_diagnostics(
+                    repo, checks, phase="candidate", commit=base, tree=tree, diagnostic_store=store,
+                )
+            self.assertEqual(len(observations), 2)
+            self.assertEqual(len(retained), 2)
+            for key, raw in zip(("math", "other"), retained):
+                self.assertNotIn("assertion_data", meta[key])
+                self.assertNotIn("assertion_stderr", meta[key])
+                self.assertEqual(meta[key]["diagnostic_sha256"], _sha256_bytes(raw))
+                self.assertNotIn("fixture@example.invalid", str(meta[key]))
+
+    def test_aggregate_repair_capacity_stops_before_loading_another_blob(self):
+        from code_sensei.staged_runner import _repair_diagnostic
+
+        checks = [dict(check_id=key, outcome_ids=["ac-add"], evidence_digest="1" * 64)
+                  for key in ("one", "two", "three")]
+        data = b"x" * 300
+        sha = _sha256_bytes(data)
+        meta = {c["check_id"]: dict(diagnostic_sha256=sha, diagnostic_bytes=len(data),
+                                    reason="unittest_assertion_failure", excerpt="excerpt") for c in checks}
+        store = mock.Mock()
+        store.get_blob.return_value = data
+        with mock.patch("code_sensei.staged_runner.MAX_STAGE_WIRE_BYTES", 680):
+            with self.assertRaises(CodeSenseiError) as caught:
+                _repair_diagnostic(store, 0, checks, meta)
+        self.assertEqual(caught.exception.code, "stage_input_capacity")
+        self.assertLessEqual(store.get_blob.call_count, 1)
+
+    def test_literal_labels_survive_and_only_emitted_check_tokens_block_edits(self):
         from code_sensei.sanitization import SanitizationSession
+        from code_sensei.staged_runner import _apply_coder_changes, _repair_diagnostic, _retain_check_diagnostics
+
+        check = dict(check_id="unit", outcome_ids=["ac-add"], evidence_digest="1" * 64)
+        literal = "<<CS_EMAIL_1>>"
+        untouched = "<<CK_EMAIL_9>>"
+        report = dict(schema="sensei.code.assertion-failure/1.0", check_id="unit",
+                      outcome_ids=["ac-add"], expected={literal: ["<<CS_", untouched]},
+                      observed=["fixture@example.invalid"])
+        with tempfile.TemporaryDirectory() as tmp, Store(Path(tmp) / "state") as store:
+            meta = {"unit": dict(classification="repairable_product_failure", mandatory=True,
+                                 reason="assertion_report", excerpt="", assertion_data=report,
+                                 assertion_stderr="expected <<CS_ and " + untouched)}
+            _retain_check_diagnostics(store, meta, task_scope="check")
+            saved = json.loads(store.get_blob(meta["unit"]["diagnostic_sha256"]))
+            self.assertEqual(saved["expected"], report["expected"])
+            self.assertEqual(saved["observed"], ["<<CK_EMAIL_1>>"])
+            self.assertEqual(meta["unit"]["excerpt"], "expected <<CS_ and " + untouched)
+            for frame in (meta, json.loads(json.dumps(meta))):
+                blocked = set()
+                _repair_diagnostic(store, 0, [check], frame, blocked_labels=blocked)
+                self.assertEqual(blocked, {literal, "<<CK_EMAIL_1>>"})
+                source = SanitizationSession(task_scope="source")
+                self.assertEqual(source.sanitize_text("source@example.invalid", path_label="source"), literal)
+                def apply(text):
+                    _apply_coder_changes(Path(tmp), [{"path": "kept.txt", "content": None},
+                                         {"path": "output.txt", "content": text}],
+                                         permitted_write_scope=["kept.txt", "output.txt"],
+                                         writable_outputs=["kept.txt", "output.txt"],
+                                         sanitizer=source, blocked_labels=blocked)
+                kept = Path(tmp) / "kept.txt"
+                kept.write_text("original")
+                for token in blocked:
+                    with self.assertRaises(CodeSenseiError) as failure:
+                        apply(token)
+                    self.assertEqual(failure.exception.code, "stage_sanitization_rehydration_failed")
+                    self.assertEqual(kept.read_text(), "original")
+                apply(untouched)
+                self.assertEqual((Path(tmp) / "output.txt").read_text(), untouched)
+
+    def test_preview_truncates_only_the_sanitized_diagnostic(self):
         from code_sensei.staged_runner import (
             _MAX_DIAGNOSTIC_EXCERPT_CHARS, _bounded_diagnostic_excerpt, _retain_check_diagnostics,
         )
@@ -232,7 +324,7 @@ class Round2FailedCheckRepairTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, Store(Path(tmp) / "state") as store:
             info = {"mandatory": True, "classification": "repairable_product_failure",
                     "reason": "unittest_assertion_failure", "excerpt": partial, "assertion_data": report}
-            _retain_check_diagnostics(store, {"unit": info}, SanitizationSession(task_scope="check"))
+            _retain_check_diagnostics(store, {"unit": info}, task_scope="check")
             retained = store.get_blob(info["diagnostic_sha256"])
             self.assertEqual(info["excerpt"], _bounded_diagnostic_excerpt(retained, b""))
             self.assertNotIn("example.invalid", info["excerpt"])
@@ -240,7 +332,7 @@ class Round2FailedCheckRepairTests(unittest.TestCase):
             structured = {"mandatory": True, "classification": "repairable_product_failure",
                           "reason": "assertion_report", "assertion_data": {"expected": 1, "observed": 2},
                           "assertion_stderr": report, "excerpt": partial}
-            _retain_check_diagnostics(store, {"unit": structured}, SanitizationSession(task_scope="check"))
+            _retain_check_diagnostics(store, {"unit": structured}, task_scope="check")
             self.assertEqual(structured["excerpt"], info["excerpt"])
             self.assertNotIn("assertion_stderr", structured)
             self.assertNotIn("example.invalid", json.dumps(structured))
@@ -262,7 +354,7 @@ class Round2FailedCheckRepairTests(unittest.TestCase):
                 with self.subTest(reason=reason):
                     meta = {"unit": {"classification": "repairable_product_failure", "mandatory": True,
                                      "reason": reason, "excerpt": checked, "assertion_data": assertion}}
-                    _retain_check_diagnostics(store, meta, SanitizationSession(task_scope="check"))
+                    _retain_check_diagnostics(store, meta, task_scope="check")
                     saved = json.loads(json.dumps(meta))
                     first = _repair_diagnostic(store, 0, [check], meta)
                     again = _repair_diagnostic(store, 0, [check], saved)
@@ -294,7 +386,6 @@ class Round2FailedCheckRepairTests(unittest.TestCase):
                         self.assertEqual(stopped.exception.code, "staged_checks_corrupt")
 
     def test_large_text_repair_retains_exact_order_and_whole_digest(self):
-        from code_sensei.sanitization import SanitizationSession
         from code_sensei.staged_runner import _repair_diagnostic, _retain_check_diagnostics
         from code_sensei.staged_workflow import _normalize_diagnostic
         from code_sensei.validation import MAX_DOCUMENT_BYTES
@@ -305,7 +396,7 @@ class Round2FailedCheckRepairTests(unittest.TestCase):
             meta = {"unit": {"classification": "repairable_product_failure", "mandatory": True,
                              "reason": "unittest_assertion_failure", "excerpt": "failure",
                              "assertion_data": original}}
-            _retain_check_diagnostics(store, meta, SanitizationSession(task_scope="synthetic-check"))
+            _retain_check_diagnostics(store, meta, task_scope="synthetic-check")
             check = {"check_id": "unit", "outcome_ids": ["ac-add"], "evidence_digest": "1" * 64}
             diagnostic = _repair_diagnostic(store, 0, [check], meta)
             item = _normalize_diagnostic(diagnostic, input_version=2)["failures"][0]
