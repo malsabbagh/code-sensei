@@ -184,11 +184,21 @@ def _review(pending, args, view, result, work, original_report):
 
 def _qa_final_error(binding, phase, observed, expected):
     policy = binding["retry_policy"]
+    repair = binding.get("retry_repair")
+    require(type(repair) is dict and repair.get("repo_id") == binding.get("repair_repo_id")
+            and repair.get("path") == binding.get("repair_path"), "architecture_qa_final_error_required")
+    # Select the repaired layer even when a module has multiple policy entries.
+    steps = [step for step in policy["path"] if step["layer"] == repair["layer"]
+             and step["repo_id"] == repair["repo_id"] and step["module"] == repair["path"]]
+    require(len(steps) == 1, "architecture_qa_final_error_required")
     boundary = {
         "operation": policy.get("operation"),
         "dependency": policy.get("dependency"),
         "repair_repo_id": binding.get("repair_repo_id"),
+        "repair_path": binding.get("repair_path"),
     }
+    if "entry" in steps[0]:
+        boundary["entry"] = steps[0]["entry"]
     require(all(type(value) is str and value.strip() and expected.get(key) == observed.get(key) == value
                 for key, value in boundary.items()), "architecture_qa_final_error_required")
     # A gateway can translate distinct downstream errors to the same public exception.

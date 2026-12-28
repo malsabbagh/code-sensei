@@ -31,6 +31,7 @@ def final_error_contract(repo: str) -> dict:
     error, code = ("RuntimeError", "ledger_503") if repo == "app" else ("TimeoutError", "exhausted")
     return {
         "operation": "POST /v1/payments", "dependency": "ledger-api", "repair_repo_id": repo,
+        "repair_path": "service.py" if repo == "app" else "service/billing.py", "entry": "charge_ledger",
         "error": error, "error_code": code, "propagated_last_failure": True,
     }
 
@@ -616,6 +617,7 @@ def observe_service_failure(repos: dict[str, Path], *, replace_error: bool = Fal
     # own "exhausted" exception, so its class and message alone cannot detect a swap.
     probe = """
 import json, sys
+from pathlib import Path
 sys.path[:0] = sys.argv[1:4]
 from gateway import handler
 from client import ledger
@@ -643,7 +645,9 @@ handler.charge_ledger = record_service
 try:
     handler.handle_payment()
 except TimeoutError as exc:
+    module = Path(service.__code__.co_filename).resolve().relative_to(Path(sys.argv[2]).resolve())
     print(json.dumps(dict(attempts=len(failures), error=type(exc).__name__, error_code=exc.args[0],
+                          repair_path=module.as_posix(), entry=service.__name__,
                           propagated_last_failure=returned[-1] is failures[-1])))
 """
     paths = [str(repos[k]) for k in ("gateway", "service", "client")]
@@ -1294,6 +1298,7 @@ class R6RetryAmplificationPilotTests(unittest.TestCase):
 
         for bad in ({"error": "RuntimeError"}, {"error_code": ""}, {"operation": "POST /unrelated"},
                     {"dependency": "other-api"}, {"repair_repo_id": "gateway"},
+                    {"repair_path": "http_client.py"}, {"entry": "refund_ledger"},
                     {"propagated_last_failure": 1}):
             with self.subTest(final_error=bad):
                 malformed = qa_index("after", 3, 3, "passed", "r-bad", "a-bad", [])
@@ -1306,6 +1311,25 @@ class R6RetryAmplificationPilotTests(unittest.TestCase):
                 with self.assertRaises(CodeSenseiError) as ctx:
                     _qa_row(malformed, qa_binding, "after", expected_bound=3)
                 self.assertEqual(ctx.exception.code, "architecture_qa_final_error_required")
+
+        # A named policy entry is mandatory, but v1 permits module-only policies.
+        for named in (True, False):
+            binding = copy.deepcopy(qa_binding)
+            if not named:
+                target = next(step for step in binding["retry_policy"]["path"]
+                              if step["layer"] == binding["retry_repair"]["layer"])
+                del target["entry"]
+                binding["policy_digest"] = h(binding["retry_policy"])
+            no_entry = make_qa_index(binding, "after", 3, 3, "passed", "r-path", "a-path", [])
+            final = no_entry["rules"][0]["evidence"]["checks"][1]
+            for key in ("expected", "observed"):
+                del final[key]["entry"]
+            if named:
+                with self.assertRaises(CodeSenseiError) as ctx:
+                    _qa_row(no_entry, binding, "after", expected_bound=3)
+                self.assertEqual(ctx.exception.code, "architecture_qa_final_error_required")
+            else:
+                self.assertEqual(_qa_row(no_entry, binding, "after", expected_bound=3)["status"], "passed")
 
         # A failing row alone cannot demonstrate recovery with a different oracle.
         moved = qa_index("before", 9, 3, "failed", "r-before", "a-before", before_ids)
@@ -1592,7 +1616,10 @@ class R6RetryAmplificationPilotTests(unittest.TestCase):
         self.assertEqual(before.pop("attempts"), 9)
         self.assertEqual(after.pop("attempts"), 3)
         self.assertEqual(replaced.pop("attempts"), 3)
-        self.assertEqual(after, {"error": "TimeoutError", "error_code": "exhausted", "propagated_last_failure": True})
+        self.assertEqual(after, {
+            "error": "TimeoutError", "error_code": "exhausted", "propagated_last_failure": True,
+            "repair_path": "service/billing.py", "entry": "charge_ledger",
+        })
         self.assertEqual(replaced, dict(after, propagated_last_failure=False))
 
         def observe(*, original_bound=9, receipt_repo="service", final_error=after, ok=True):
@@ -1606,6 +1633,10 @@ class R6RetryAmplificationPilotTests(unittest.TestCase):
         # come from the service lineage or Review bound, not a stale file hash.
         self.assertEqual(observe(receipt_repo="gateway", ok=False)["code"], "architecture_build_mismatch")
         self.assertEqual(observe(original_bound=8, ok=False)["code"], "architecture_qa_mismatch")
+        for wrong_call in (dict(after, repair_path="service/other.py"), dict(after, entry="refund_ledger")):
+            with self.subTest(wrong_call=wrong_call):
+                self.assertEqual(observe(final_error=wrong_call, ok=False)["code"],
+                                 "architecture_qa_final_error_required")
         for failure in (dict(after, error="ValueError"), replaced):
             with self.subTest(failure=failure):
                 changed = observe(final_error=failure, ok=False)
