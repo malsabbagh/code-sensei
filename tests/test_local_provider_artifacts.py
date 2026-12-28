@@ -312,13 +312,14 @@ class ProviderArtifactTests(unittest.TestCase):
         from code_sensei.local_provider_runtime import _capacity
         from test_local_provider_adapters import configuration
 
-        path = "p/" * 405 + "x"
+        # Keep path well below Codex's 1,024-entry workspace floor (including Git trees/buckets).
+        path = "p/" * 250 + "x"
         header = f"--- a/{path}\n+++ b/{path}\n"
         first = header + "@@ -0,0 +1 @@\n+\n"
         last = header + "@@ -4,0 +5 @@\n+\n"
         for tail in ("", "a\nb\nc\n"):
             with self.subTest(tail=tail):
-                old = "x " * 522999 + "x\n" + tail
+                old = "x " * 523309 + "x\n" + tail
                 plan = synthetic_plan({path: snapshot(old)}, kind="unified-diff/1")
                 plan.update(format=FORMAT_V2, task_limits={"max_file_bytes": MAX_DOCUMENT_BYTES,
                                                          "max_snapshot_bytes": MAX_DOCUMENT_BYTES})
