@@ -2516,8 +2516,17 @@ def _run_independent_checks_with_diagnostics(
                 if type(assertion_data) is dict and proc.stderr.strip():
                     info["assertion_stderr"] = proc.stderr.decode("utf-8", "replace")
                 # Drop the sanitizer and its raw-value cache at this check
-                # boundary. Persistence failures must abort checkpointing.
-                _retain_check_diagnostics(diagnostic_store, {check_id: info}, task_scope=f"check:{commit}")
+                # boundary. Persistence failures must abort checkpointing;
+                # capacity expansion blocks repair without losing the receipt.
+                try:
+                    _retain_check_diagnostics(diagnostic_store, {check_id: info}, task_scope=f"check:{commit}")
+                except CodeSenseiError as exc:
+                    if exc.code not in ("document_too_large", "stage_input_capacity"):
+                        raise
+                    info.pop("assertion_data", None)
+                    info.pop("assertion_stderr", None)
+                    info["classification"] = "nonrepairable_product_failure"
+                    info["reason"] = "assertion_evidence_capacity"
             del proc, assertion_data
     return observations, check_meta
 

@@ -131,6 +131,16 @@ def stage_wire_size(value: Any) -> int:
     return sum(len(fragment) for fragment in _stage_fragments(value))
 
 
+def bounded_stage_wire_size(value: Any, limit: int) -> int:
+    """Measure canonical bytes up to ``limit``, stopping on the first fragment that exceeds it."""
+    total = 0
+    for fragment in _stage_fragments(value):
+        if len(fragment) > limit - total:
+            raise _invalid("The document exceeds the byte limit.", "document_too_large")
+        total += len(fragment)
+    return total
+
+
 def stage_projection_digest(value: Any) -> str:
     """Bind the canonical pre-projection input without materializing a wire packet."""
     result = hashlib.sha256()

@@ -31,14 +31,14 @@ from jsonschema import Draft202012Validator
 
 from .errors import CodeSenseiError
 from .staged_evidence import (
-    MAX_RETAINED_SOURCE_BYTES, StageInputBudget, project_source_batches, projected_utf8_pages, stage_budget, wire_digest,
+    MAX_RETAINED_SOURCE_BYTES, StageInputBudget, capacity_error, project_source_batches, projected_utf8_pages, stage_budget, wire_digest,
 )
 from .llm_routing import (
     OPERATION_FIELDS, STAGED_ROLE_IDS, CodeRouteOverrides, SelectedRoute, require_staged_adapter, route_fields, staged_native_effort,
 )
 from .sanitization import SanitizationSession
 from .validation import (
-    MAX_DOCUMENT_BYTES, MAX_STAGE_WIRE_BYTES, canonical_bytes, digest, loads, loads_stage_wire,
+    MAX_DOCUMENT_BYTES, MAX_STAGE_WIRE_BYTES, bounded_stage_wire_size, canonical_bytes, digest, loads, loads_stage_wire,
     screen_sensitive, screen_sensitive_text, stage_projection_digest, stage_wire_bytes,
     validate_stage_shape,
 )
@@ -882,10 +882,12 @@ def _diagnostic_byte_count(value: Any, remaining: int) -> int:
                     _refuse("stage_input_capacity", "Cumulative repair diagnostic bytes exceed the retained ceiling.", exit_code=2)
             return total
     if type(value) is dict:
-        size = stage_wire_size(value)
-        if size > remaining:
-            _refuse("stage_input_capacity", "Cumulative repair diagnostic bytes exceed the retained ceiling.", exit_code=2)
-        return size
+        try:
+            return bounded_stage_wire_size(value, remaining)
+        except CodeSenseiError as exc:
+            if exc.code == "document_too_large":
+                _refuse("stage_input_capacity", "Cumulative repair diagnostic bytes exceed the retained ceiling.", exit_code=2)
+            raise
     return 0
 
 
@@ -1116,7 +1118,11 @@ def _apply_sanitizer(
             for row in rows:
                 if type(row) is dict and type(row.get("content")) is str:
                     text = row["content"]
-                    if len(text.encode("utf-8")) > MAX_DOCUMENT_BYTES:
+                    size = len(text.encode("utf-8"))
+                    if size > MAX_STAGE_WIRE_BYTES:
+                        raise capacity_error("stage_wire_bytes", size, MAX_STAGE_WIRE_BYTES,
+                                             stage=stage, lower_bound=True)
+                    if size > MAX_DOCUMENT_BYTES:
                         screen_sensitive_text(text, max_bytes=MAX_STAGE_WIRE_BYTES)
                         expanded_source_rows.append((row, text))
                         row["content"] = ""

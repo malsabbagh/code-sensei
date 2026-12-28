@@ -599,6 +599,38 @@ class StagedRunnerTest(unittest.TestCase):
         meta["chk-1"]["mandatory"] = False
         self.assertFalse(verifier({"check_id": "chk-1", "diagnostic_sha256": sha}))
 
+    def test_check_diagnostic_capacity_preserves_observation_and_blocks_repair(self):
+        from code_sensei.staged_runner import _ASSERTION_REPORT, _run_independent_checks_with_diagnostics
+
+        repo, _ = _init_repo(self.root)
+        script = repo / "tests" / "fail_report.py"
+        script.write_text(
+            "import json\n"
+            "print(json.dumps({'schema': 'sensei.code.assertion-failure/1.0', 'check_id': 'chk-cap', "
+            "'outcome_ids': ['O1'], 'expected': 1, 'observed': 2}))\n"
+            "raise SystemExit(1)\n", encoding="utf-8",
+        )
+        _git(repo, "add", "tests/fail_report.py")
+        _git(repo, "commit", "-m", "Failing assertion report")
+        head = _git(repo, "rev-parse", "HEAD")
+        tree = _git(repo, "rev-parse", "HEAD^{tree}")
+        checks = [{
+            "check_id": "chk-cap", "kind": "test", "phase": "candidate", "mandatory": True,
+            "outcome_ids": ["O1"], "command": ["python3", "tests/fail_report.py"],
+            "repair_evidence": _ASSERTION_REPORT,
+        }]
+        with mock.patch(
+            "code_sensei.staged_runner._retain_check_diagnostics",
+            side_effect=CodeSenseiError("document_too_large", "expanded past limit"),
+        ):
+            obs, meta = _run_independent_checks_with_diagnostics(
+                repo, checks, phase="candidate", commit=head, tree=tree, diagnostic_store=self.store,
+            )
+        self.assertEqual(len(obs), 1)
+        self.assertEqual(obs[0]["check_id"], "chk-cap")
+        self.assertEqual(meta["chk-cap"]["classification"], "nonrepairable_product_failure")
+        self.assertEqual(meta["chk-cap"]["reason"], "assertion_evidence_capacity")
+
     def test_assertion_failure_evidence_rejects_non_object_json(self):
         from code_sensei.staged_runner import _ASSERTION_REPORT, _assertion_failure_evidence
 

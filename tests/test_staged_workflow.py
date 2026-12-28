@@ -851,6 +851,54 @@ class StagedWorkflowEnvelopeTests(unittest.TestCase):
             )
         self.assertEqual(caught_v1.exception.code, "document_too_large")
 
+        from code_sensei.validation import MAX_STAGE_WIRE_BYTES
+
+        huge = "c" * (MAX_STAGE_WIRE_BYTES + 1)
+
+        def expand_over_wire(payload):
+            payload["source_snippets"][0]["content"] = huge
+            return payload
+
+        with self.assertRaises(CodeSenseiError) as caught_wire:
+            build_planner_input(
+                prepared_task=self.prepared, source_snippets=snippets, qualified_skills=[],
+                input_version=2, sanitizer=expand_over_wire,
+            )
+        self.assertEqual(caught_wire.exception.code, "stage_input_capacity")
+        self.assertEqual(caught_wire.exception.recovery[0]["stage"], "ImplementationPlanner")
+        self.assertTrue(caught_wire.exception.recovery[0]["lower_bound"])
+
+    def test_v2_inline_scalar_assertion_report_and_bounded_measurement(self) -> None:
+        from unittest.mock import patch
+        from code_sensei.staged_evidence import wire_digest
+        from code_sensei.staged_workflow import _normalize_diagnostic
+
+        report = {
+            "schema": "sensei.code.assertion-failure/1.0",
+            "check_id": "chk-scalar",
+            "outcome_ids": ["C1"],
+            "expected": 5,
+            "observed": 6,
+        }
+        sha = wire_digest(report)
+        failure = {
+            "check_id": "chk-scalar",
+            "outcome_ids": ["C1"],
+            "evidence_digest": "a" * 64,
+            "diagnostic": report,
+            "diagnostic_sha256": sha,
+        }
+        normalized = _normalize_diagnostic({"summary": "Scalar mismatch", "failures": [failure]}, input_version=2)
+        self.assertEqual(normalized["failures"][0]["diagnostic"], report)
+
+        repeated = "x" * 1000
+        oversized = {**report, "expected": [repeated] * 20, "observed": "y"}
+        oversized_failure = {**failure, "diagnostic": oversized, "diagnostic_sha256": "0" * 64}
+        with patch("code_sensei.staged_workflow.MAX_RETAINED_SOURCE_BYTES", 500):
+            with self.assertRaises(CodeSenseiError) as caught:
+                _normalize_diagnostic({"summary": "Too big", "failures": [oversized_failure]}, input_version=2)
+        self.assertEqual(caught.exception.code, "stage_input_capacity")
+
     def test_common_envelope_and_sentinel_isolation_across_all_stages(self) -> None:
         sentinel = "SENTINEL_NEVER_LEAK_9f8e7d6c"
         tainted_prep = copy.deepcopy(self.prepared)
