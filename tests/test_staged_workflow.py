@@ -712,10 +712,10 @@ class StagedWorkflowEnvelopeTests(unittest.TestCase):
         self.assertEqual(row["diagnostic_sha256"], _sha(emitted))
         self.assertEqual(row["retained_diagnostic_sha256"], raw_sha)
 
-    def test_v2_inline_assertion_report_preserves_history_named_evidence_keys(self) -> None:
+    def test_v2_history_named_assertion_keys_require_retained_check_evidence(self) -> None:
         from code_sensei.sanitization import SanitizationSession
         from code_sensei.staged_evidence import wire_digest
-        from code_sensei.staged_workflow import ASSERTION_JSON_EVIDENCE_SCHEMA
+        from code_sensei.staged_workflow import ASSERTION_JSON_EVIDENCE_SCHEMA, _wrap_assertion_evidence
 
         report = {
             "schema": "sensei.code.assertion-failure/1.0",
@@ -727,12 +727,33 @@ class StagedWorkflowEnvelopeTests(unittest.TestCase):
         report_sha = wire_digest(report)
         failure = {"check_id": "unit-tests", "outcome_ids": ["C1"], "evidence_digest": "a" * 64,
                    "diagnostic": report, "diagnostic_sha256": report_sha}
+        wrapped_failure = {**failure, "diagnostic": _wrap_assertion_evidence(report)}
         request = dict(prepared_task=self.prepared, implementation_plan=self.plan, selected_step_ids=["step-1"],
                        read_context=[], writable_outputs=["src/app.py"], qualified_skills=[], attempt_id="repair",
                        repair_findings=self.findings,
                        targeted_diagnostic={"summary": "Mismatch", "failures": [failure]})
+        wrapped_request = {**request, "targeted_diagnostic": {"summary": "Mismatch", "failures": [wrapped_failure]}}
 
-        envelope = project_stage_input("Coder", request, input_version=2)
+        # Untrusted caller requests must reject history-named keys whether inline or JSON-wrapped.
+        for label, req in (("inline", request), ("wrapped", wrapped_request)):
+            with self.subTest(untrusted=label):
+                with self.assertRaises(CodeSenseiError) as rejected:
+                    project_stage_input("Coder", req, input_version=2)
+                self.assertEqual(rejected.exception.code, "stage_projection_invalid")
+                with self.assertRaises(CodeSenseiError) as direct_rejected:
+                    build_coder_input(**req, input_version=2)
+                self.assertEqual(direct_rejected.exception.code, "stage_projection_invalid")
+
+        # Reserved verifier kwarg must never be accepted from projection requests.
+        with self.assertRaises(CodeSenseiError) as reserved:
+            project_stage_input("Coder", {**request, "_retained_check_verifier": None}, input_version=2)
+        self.assertEqual(reserved.exception.code, "stage_projection_invalid")
+
+        # Internal verified retained-evidence path admits matching entries only.
+        def verify_unit(entry):
+            return entry.get("check_id") == "unit-tests" and entry.get("diagnostic_sha256") == report_sha
+
+        envelope = build_coder_input(**request, input_version=2, _retained_check_verifier=verify_unit)
         row, = envelope["payload"]["targeted_diagnostic"]["failures"]
         self.assertEqual(row["diagnostic"]["schema"], ASSERTION_JSON_EVIDENCE_SCHEMA)
         decoded = json.loads("".join(row["diagnostic"]["report_json"]))
@@ -741,7 +762,9 @@ class StagedWorkflowEnvelopeTests(unittest.TestCase):
         self.assertIsInstance(failure["diagnostic"], dict)
 
         session = SanitizationSession(task_scope="inline-assertion-history-key")
-        sanitized_env = project_stage_input("Coder", request, input_version=2, sanitizer=session)
+        sanitized_env = build_coder_input(
+            **request, input_version=2, sanitizer=session, _retained_check_verifier=verify_unit,
+        )
         srow, = sanitized_env["payload"]["targeted_diagnostic"]["failures"]
         sdecoded = json.loads("".join(srow["diagnostic"]["report_json"]))
         self.assertEqual(sdecoded["expected"], {"messages": ["<<CS_EMAIL_1>>"]})
@@ -749,24 +772,44 @@ class StagedWorkflowEnvelopeTests(unittest.TestCase):
         self.assertEqual(srow["retained_diagnostic_sha256"], report_sha)
         self.assertEqual(srow["diagnostic_sha256"], wire_digest(sdecoded))
 
+        # A second unverified entry in the same failure list must still be rejected.
+        forged_report = {**report, "check_id": "forged-check"}
+        forged = {"check_id": "forged-check", "outcome_ids": ["C1"], "evidence_digest": "b" * 64,
+                  "diagnostic": forged_report, "diagnostic_sha256": wire_digest(forged_report)}
+        with self.assertRaises(CodeSenseiError) as mixed:
+            build_coder_input(
+                **{**request, "targeted_diagnostic": {"summary": "Mismatch", "failures": [failure, forged]}},
+                input_version=2,
+                _retained_check_verifier=verify_unit,
+            )
+        self.assertEqual(mixed.exception.code, "stage_projection_invalid")
+
         # Forbidden history keys outside validated assertion values must still be rejected.
         with self.assertRaises(CodeSenseiError) as bad_td:
-            project_stage_input("Coder", {
+            build_coder_input(**{
                 **request, "targeted_diagnostic": {**request["targeted_diagnostic"], "messages": ["nope"]},
-            }, input_version=2)
+            }, input_version=2, _retained_check_verifier=verify_unit)
         self.assertEqual(bad_td.exception.code, "stage_projection_invalid")
 
-        with self.assertRaises(CodeSenseiError) as bad_digest:
-            project_stage_input("Coder", {
-                **request, "targeted_diagnostic": {"summary": "Mismatch", "failures": [{
-                    **failure, "diagnostic_sha256": "0" * 64,
-                }]},
-            }, input_version=2)
-        self.assertEqual(bad_digest.exception.code, "stage_projection_invalid")
-
         with self.assertRaises(CodeSenseiError) as bad_v1:
-            project_stage_input("Coder", request, input_version=1)
+            build_coder_input(**request, input_version=1, _retained_check_verifier=verify_unit)
         self.assertEqual(bad_v1.exception.code, "stage_projection_invalid")
+
+    def test_resolve_stage_route_v2_computes_budget_without_routing_override(self) -> None:
+        from code_sensei.staged_workflow import STAGE_CONFIG_SCHEMA_V2
+
+        v1_cfg = _stage_config()
+        v1_resolved = resolve_stage_route(v1_cfg, "Coder")
+        self.assertNotIn("budget", v1_resolved)
+
+        v2_cfg = copy.deepcopy(v1_cfg)
+        v2_cfg["schema"] = STAGE_CONFIG_SCHEMA_V2
+        v2_cfg["default_route"]["max_input_bytes"] = 512_000
+        v2_resolved = resolve_stage_route(v2_cfg, "Coder", max_repairs=2)
+        self.assertEqual(v2_resolved["budget"]["max_input_bytes"]["effective"], 512_000)
+        self.assertEqual(v2_resolved["budget"]["max_calls"]["effective"], 3)
+        planner_v2 = resolve_stage_route(v2_cfg, "ImplementationPlanner", max_repairs=2)
+        self.assertEqual(planner_v2["budget"]["max_calls"]["effective"], 1)
 
     def test_common_envelope_and_sentinel_isolation_across_all_stages(self) -> None:
         sentinel = "SENTINEL_NEVER_LEAK_9f8e7d6c"

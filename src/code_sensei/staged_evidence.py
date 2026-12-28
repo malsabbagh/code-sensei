@@ -16,6 +16,8 @@ from .workspace import git
 # A page is a local presentation unit. It is neither a model context window
 # nor permission for another invocation. A larger source budget is opt-in.
 DEFAULT_SOURCE_BYTES = 256 * 1024
+# Hard peak-memory ceiling on retained raw source before prompt preflight.
+MAX_RETAINED_SOURCE_BYTES = 64 * MAX_DOCUMENT_BYTES
 DEFAULT_STAGE_TIMEOUT = 300
 DEFAULT_CLAUDE_TURNS = 3
 
@@ -128,6 +130,8 @@ def read_pinned_sources(
     total = sum(size for _, _, size in selected)
     if total > max_source_bytes:
         raise capacity_error("max_source_bytes", total, max_source_bytes, files=len(selected))
+    if total > MAX_RETAINED_SOURCE_BYTES:
+        raise capacity_error("max_retained_source_bytes", total, MAX_RETAINED_SOURCE_BYTES, files=len(selected))
     if len(selected) > 4096:
         raise CodeSenseiError("stage_input_capacity", "Selected files exceed the 4096-item JSON array contract.")
     # Explicit file selections precede recursive scope matches, with stable

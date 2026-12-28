@@ -2280,6 +2280,26 @@ def _diagnostic_write_guard(
     return blocked
 
 
+def _retained_evidence_verifier(
+    store: Any, meta: dict[str, dict[str, Any]],
+) -> Callable[[dict[str, Any]], bool]:
+    """Verify that a repair failure entry matches a retained mandatory check blob."""
+    def _verify(entry: dict[str, Any]) -> bool:
+        if type(entry) is not dict:
+            return False
+        check_id = entry.get("check_id")
+        sha = entry.get("diagnostic_sha256")
+        info = meta.get(check_id) if type(check_id) is str else None
+        if (type(info) is not dict or not _is_assertion_failure(info)
+                or not info.get("mandatory")
+                or info.get("diagnostic_sha256") != sha
+                or type(sha) is not str or not _HEX64.fullmatch(sha)):
+            return False
+        data = store.get_blob(sha)
+        return len(data) == info.get("diagnostic_bytes") and _sha256_bytes(data) == sha
+    return _verify
+
+
 def _repair_diagnostic(
     store: Any, attempt: int, failures: list[dict[str, Any]], meta: dict[str, Any],
     *, blocked_labels: set[str] | None = None,
@@ -3766,6 +3786,11 @@ def _run_staged_workflow(
                 attempt_id=coder_attempt_id,
                 repair_findings=prior_repair_findings,
                 targeted_diagnostic=targeted_diagnostic,
+                _retained_check_verifier=(
+                    _retained_evidence_verifier(store, candidate_check_meta)
+                    if type(targeted_diagnostic) is dict and "failures" in targeted_diagnostic
+                    else None
+                ),
                 method_refs=coder_method_refs,
                 prompt_version=coder_runtime["prompt_version"],
                 advice=coder_advice,

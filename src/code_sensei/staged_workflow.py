@@ -718,7 +718,7 @@ def resolve_stage_route(
         qualified_skills=normalized["qualified_skills"].get(stage, []),
         selected=selected,
     )
-    if routing is not None:
+    if routing is not None or normalized["schema"] == STAGE_CONFIG_SCHEMA_V2:
         if type(max_repairs) is not int or max_repairs < 0:
             _refuse("stage_projection_invalid", "max_repairs must be a non-negative integer.", exit_code=2)
         resolved["budget"] = stage_budget(selected, launches=1 if stage == "ImplementationPlanner" else 1 + max_repairs)
@@ -768,7 +768,9 @@ def _normalize_snippets(items: Any, field: str) -> list[dict[str, str]]:
 
 
 _ASSERTION_REPORT_FIELDS = frozenset({"schema", "check_id", "outcome_ids", "expected", "observed"})
-_RESERVED_CONTROL_KWARGS = frozenset({"input_version", "sanitizer", "_packet_budget"})
+_RESERVED_CONTROL_KWARGS = frozenset({
+    "input_version", "sanitizer", "_packet_budget", "_retained_check_verifier",
+})
 
 
 def _wrap_assertion_evidence(report: dict[str, Any]) -> dict[str, Any]:
@@ -800,17 +802,12 @@ def _maybe_wrap_inline_assertion_report(entry: Any) -> Any:
     return {**entry, "diagnostic": _wrap_assertion_evidence(report)}
 
 
-def _normalize_diagnostic_reports(value: Any) -> Any:
-    """Return a shallow-copied targeted_diagnostic with validated v2 inline reports wrapped."""
-    if type(value) is not dict or type(value.get("failures")) is not list:
-        return value
-    failures = [_maybe_wrap_inline_assertion_report(entry) for entry in value["failures"]]
-    if all(after is before for after, before in zip(failures, value["failures"], strict=True)):
-        return value
-    return {**value, "failures": failures}
-
-
-def _diagnostic_digest(entry: dict[str, Any], *, screen: bool = True) -> str:
+def _diagnostic_digest(
+    entry: dict[str, Any],
+    *,
+    screen: bool = True,
+    allow_history_keys: bool = False,
+) -> str:
     content = entry["diagnostic"]
     validate_stage_shape(content)
     if type(content) is dict:
@@ -831,6 +828,8 @@ def _diagnostic_digest(entry: dict[str, Any], *, screen: bool = True) -> str:
             content = loads_stage_wire(raw)
             if set(content) != _ASSERTION_REPORT_FIELDS or stage_wire_bytes(content) != raw:
                 _refuse("stage_projection_invalid", "Expected a canonical assertion report.", exit_code=2)
+            if not allow_history_keys:
+                _reject_forbidden_history(content, label="assertion JSON evidence")
             if screen:
                 screen_sensitive(content)
         else:
@@ -864,6 +863,8 @@ def _normalize_diagnostic(
     *,
     input_version: int,
     screen: bool = True,
+    _retained_check_verifier: Callable[[dict[str, Any]], bool] | None = None,
+    _verified_check_ids: set[str] | None = None,
 ) -> dict[str, Any] | str | None:
     if value is None:
         return None
@@ -871,9 +872,27 @@ def _normalize_diagnostic(
         if not value.strip():
             _refuse("stage_projection_invalid", "targeted_diagnostic string must be non-empty.", exit_code=2)
         return value
-    if input_version == 2:
-        value = _normalize_diagnostic_reports(value)
+    if _retained_check_verifier is not None and not callable(_retained_check_verifier):
+        _refuse("stage_projection_invalid", "_retained_check_verifier must be callable.", exit_code=2)
     allowed = _DIAGNOSTIC_KEYS | {"failures"} if input_version == 2 else _DIAGNOSTIC_KEYS
+    raw_failures: list[Any] | None = None
+    verified_indices: set[int] = set()
+    if input_version == 2 and type(value) is dict and type(value.get("failures")) is list:
+        raw_failures = value["failures"]
+        if _retained_check_verifier is not None:
+            wrapped_failures: list[Any] = []
+            changed = False
+            for idx, entry in enumerate(raw_failures):
+                if bool(_retained_check_verifier(entry)):
+                    verified_indices.add(idx)
+                    wrapped = _maybe_wrap_inline_assertion_report(entry)
+                    if wrapped is not entry:
+                        changed = True
+                    wrapped_failures.append(wrapped)
+                else:
+                    wrapped_failures.append(entry)
+            if changed:
+                value = {**value, "failures": wrapped_failures}
     obj = _check_keys(value, frozenset({"summary"}), allowed - {"summary"}, "targeted_diagnostic")
     out: dict[str, Any] = {"summary": _nonempty_str(obj["summary"], "targeted_diagnostic.summary")}
     if "diagnostic_id" in obj:
@@ -896,19 +915,29 @@ def _normalize_diagnostic(
             _refuse("stage_projection_invalid", "Expected non-empty repair failures.", exit_code=2)
         fields = frozenset({"check_id", "outcome_ids", "evidence_digest", "diagnostic_sha256", "diagnostic"})
         seen = set()
-        for entry in items:
+        for idx, entry in enumerate(items):
             _check_keys(entry, fields, frozenset(), "targeted_diagnostic.failures")
             check_id = _nonempty_str(entry["check_id"], "check_id")
             _nonempty_str_list(entry["outcome_ids"], "outcome_ids", allow_empty=True)
             _hex(entry["evidence_digest"], _HEX64, "evidence_digest")
-            if check_id in seen or _diagnostic_digest(entry, screen=screen) != entry["diagnostic_sha256"]:
+            allow_history = idx in verified_indices
+            if check_id in seen or _diagnostic_digest(
+                entry, screen=screen, allow_history_keys=allow_history,
+            ) != entry["diagnostic_sha256"]:
                 _refuse("stage_projection_invalid", "Duplicate or mismatched repair evidence.", exit_code=2)
             seen.add(check_id)
+            if allow_history and _verified_check_ids is not None:
+                _verified_check_ids.add(check_id)
         out["failures"] = copy.deepcopy(items)
     return out
 
 
-def _bind_projected_diagnostics(original: Any, projected: Any) -> None:
+def _bind_projected_diagnostics(
+    original: Any,
+    projected: Any,
+    *,
+    verified_check_ids: frozenset[str] = frozenset(),
+) -> None:
     """Keep the retained blob reference distinct from the bytes sent to Coder."""
     before = original.get("failures") if type(original) is dict else None
     after = projected.get("failures") if type(projected) is dict else None
@@ -920,7 +949,9 @@ def _bind_projected_diagnostics(original: Any, projected: Any) -> None:
         if (type(row) is not dict or row.keys() != source.keys()
                 or any(row[key] != source[key] for key in source if key != "diagnostic")):
             _refuse("stage_projection_invalid", "Projection changed the repair evidence identity.", exit_code=2)
-        projected_hash = _diagnostic_digest(row)
+        projected_hash = _diagnostic_digest(
+            row, allow_history_keys=(row["check_id"] in verified_check_ids),
+        )
         if projected_hash != row["diagnostic_sha256"]:
             row["retained_diagnostic_sha256"] = row["diagnostic_sha256"]
             row["diagnostic_sha256"] = projected_hash
@@ -1112,12 +1143,17 @@ def _build_envelope(
     input_version: int = 1,
     is_advisory: bool = False,
     _packet_budget: StageInputBudget = StageInputBudget(),
+    _verified_check_ids: frozenset[str] = frozenset(),
 ) -> dict[str, Any]:
     if type(input_version) is not int or input_version not in (1, 2):
         _refuse("stage_projection_invalid", "input_version must be 1 or 2.", exit_code=2)
     sanitized_payload, _ = _apply_sanitizer(stage, payload, sanitizer, is_advisory=is_advisory)
     if stage == "Coder" and not is_advisory and input_version == 2:
-        _bind_projected_diagnostics(payload.get("targeted_diagnostic"), sanitized_payload.get("targeted_diagnostic"))
+        _bind_projected_diagnostics(
+            payload.get("targeted_diagnostic"),
+            sanitized_payload.get("targeted_diagnostic"),
+            verified_check_ids=_verified_check_ids,
+        )
     # Partition only after the existing whole-field sanitization and screening.
     # All parts travel together in this request, with no additional model calls.
     source_port = "source.snippets" if is_advisory else (
@@ -1248,6 +1284,7 @@ def build_planner_input(
     advice: list[dict[str, Any]] | None = None,
     sanitizer: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     _packet_budget: StageInputBudget = StageInputBudget(),
+    _retained_check_verifier: Callable[[dict[str, Any]], bool] | None = None,
     **unexpected: Any,
 ) -> dict[str, Any]:
     """Build a closed, sentinel-isolated outbound envelope for ImplementationPlanner."""
@@ -1367,6 +1404,7 @@ def build_coder_input(
     advice: list[dict[str, Any]] | None = None,
     sanitizer: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     _packet_budget: StageInputBudget = StageInputBudget(),
+    _retained_check_verifier: Callable[[dict[str, Any]], bool] | None = None,
     **unexpected: Any,
 ) -> dict[str, Any]:
     """Build a closed, sentinel-isolated outbound envelope for Coder (initial or repair pass)."""
@@ -1400,7 +1438,14 @@ def build_coder_input(
     refs = _nonempty_str_list(list(method_refs), "method_refs", allow_empty=True)
     att_id = _nonempty_str(attempt_id, "attempt_id")
     pver = _nonempty_str(prompt_version, "prompt_version")
-    diag = _normalize_diagnostic(targeted_diagnostic, input_version=input_version, screen=(sanitizer is None))
+    verified_check_ids: set[str] = set()
+    diag = _normalize_diagnostic(
+        targeted_diagnostic,
+        input_version=input_version,
+        screen=(sanitizer is None),
+        _retained_check_verifier=_retained_check_verifier,
+        _verified_check_ids=verified_check_ids,
+    )
 
     upstream = [
         {
@@ -1452,6 +1497,7 @@ def build_coder_input(
         payload=payload,
         sanitizer=sanitizer,
         _packet_budget=budget,
+        _verified_check_ids=frozenset(verified_check_ids),
     )
 
 
@@ -1468,6 +1514,7 @@ def build_self_reviewer_input(
     advice: list[dict[str, Any]] | None = None,
     sanitizer: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     _packet_budget: StageInputBudget = StageInputBudget(),
+    _retained_check_verifier: Callable[[dict[str, Any]], bool] | None = None,
     **unexpected: Any,
 ) -> dict[str, Any]:
     """Build a closed, sentinel-isolated outbound envelope for SelfReviewer."""
@@ -1530,6 +1577,7 @@ def build_advisory_input(
     prompt_version: str = "1.0",
     sanitizer: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     _packet_budget: StageInputBudget = StageInputBudget(),
+    _retained_check_verifier: Callable[[dict[str, Any]], bool] | None = None,
     **unexpected: Any,
 ) -> dict[str, Any]:
     """Build a closed six-key advisory envelope for the selected input version.
@@ -1630,18 +1678,13 @@ def project_stage_input(
         validate_stage_shape(request)
     else:
         _reject_floats_and_non_json(request)
-    normalized_request = request
-    if stage == "Coder" and input_version == 2 and "targeted_diagnostic" in request:
-        wrapped = _normalize_diagnostic_reports(request["targeted_diagnostic"])
-        if wrapped is not request["targeted_diagnostic"]:
-            normalized_request = {**request, "targeted_diagnostic": wrapped}
-    _reject_forbidden_history(normalized_request, label=f"{stage} projection request")
+    _reject_forbidden_history(request, label=f"{stage} projection request")
     if sanitizer is None:
-        screen_sensitive(normalized_request)
-    extra = set(normalized_request) - allowed
+        screen_sensitive(request)
+    extra = set(request) - allowed
     if extra:
         _refuse("stage_projection_invalid", f"Undeclared field(s) {sorted(extra)} in {stage!r} projection request.", exit_code=2)
-    forwarded = {key: normalized_request[key] for key in allowed if key in normalized_request}
+    forwarded = {key: request[key] for key in allowed if key in request}
     if stage == "ImplementationPlanner":
         for key in ("prepared_task", "source_snippets", "qualified_skills"):
             if key not in forwarded:

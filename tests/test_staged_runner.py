@@ -549,6 +549,47 @@ class StagedRunnerTest(unittest.TestCase):
             stage_budget(wire_bad, launches=1)
         self.assertEqual(caught.exception.code, "stage_input_capacity")
 
+    def test_read_pinned_sources_enforces_peak_retained_source_ceiling_before_reading(self):
+        from code_sensei import staged_evidence as evidence
+
+        repo, _ = _init_repo(self.root)
+        (repo / "src" / "a.txt").write_text("x" * 20, encoding="utf-8")
+        (repo / "src" / "b.txt").write_text("y" * 20, encoding="utf-8")
+        _git(repo, "add", "src")
+        _git(repo, "commit", "-m", "Two small files")
+        head = _git(repo, "rev-parse", "HEAD")
+        real_git = evidence.git
+
+        def no_cat_file(repo_path, *args, **kwargs):
+            if args and args[0] == "cat-file":
+                raise AssertionError("must reject before reading blobs")
+            return real_git(repo_path, *args, **kwargs)
+
+        with (mock.patch.object(evidence, "MAX_RETAINED_SOURCE_BYTES", 30),
+              mock.patch.object(evidence, "git", side_effect=no_cat_file)):
+            with self.assertRaises(CodeSenseiError) as caught:
+                evidence.read_pinned_sources(repo, head, ["src/a.txt", "src/b.txt"], max_source_bytes=1024)
+        self.assertEqual(caught.exception.code, "stage_input_capacity")
+        self.assertEqual(caught.exception.recovery[0]["field"], "max_retained_source_bytes")
+
+    def test_retained_evidence_verifier_checks_store_blob_and_meta(self):
+        from code_sensei.staged_runner import _retained_evidence_verifier, _retain_check_diagnostics
+
+        report = {
+            "schema": "sensei.code.assertion-failure/1.0", "check_id": "chk-1", "outcome_ids": ["O1"],
+            "expected": {"messages": ["ok"]}, "observed": {"messages": ["bad"]},
+        }
+        meta = {"chk-1": {"classification": "repairable_product_failure", "mandatory": True,
+                          "reason": "assertion_report", "excerpt": "", "assertion_data": report}}
+        _retain_check_diagnostics(self.store, meta, task_scope="verify-retained")
+        sha = meta["chk-1"]["diagnostic_sha256"]
+        verifier = _retained_evidence_verifier(self.store, meta)
+        self.assertTrue(verifier({"check_id": "chk-1", "diagnostic_sha256": sha}))
+        self.assertFalse(verifier({"check_id": "chk-1", "diagnostic_sha256": "0" * 64}))
+        self.assertFalse(verifier({"check_id": "unknown", "diagnostic_sha256": sha}))
+        meta["chk-1"]["mandatory"] = False
+        self.assertFalse(verifier({"check_id": "chk-1", "diagnostic_sha256": sha}))
+
     def test_assertion_failure_evidence_rejects_non_object_json(self):
         from code_sensei.staged_runner import _ASSERTION_REPORT, _assertion_failure_evidence
 
