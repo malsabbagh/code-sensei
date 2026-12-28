@@ -1,26 +1,26 @@
 {
   "architecture_audit_tree": "b5e499cf82cf5c7d7af743ecf7691baac43f10da",
   "files": {
-    "gateway": "from service.billing import charge_ledger\nimport time\nimport random\n\nRETRY_POLICY = {\"retries\": 2}\n\ndef handle_payment():\n    for _ in range(RETRY_POLICY[\"retries\"] + 1):\n        try:\n            return charge_ledger()\n        except TimeoutError:\n            time.sleep(random.uniform(0.000001, 0.000002))\n    raise TimeoutError(\"exhausted\")\n",
-    "service": "from client.ledger import post_ledger\nimport time\nimport random\n\nRETRY_POLICY = {\"retries\": 2}\n\ndef charge_ledger():\n    for _ in range(RETRY_POLICY[\"retries\"] + 1):\n        try:\n            return post_ledger()\n        except TimeoutError:\n            time.sleep(random.uniform(0.000001, 0.000002))\n    raise TimeoutError(\"exhausted\")\n",
-    "client": "\ndef post_ledger():\n    return ledger_transport()\n\n\ndef ledger_transport():\n    raise TimeoutError(\"fixed failure\")\n"
+    "gateway": "from service.billing import charge_ledger\nimport time\nimport random\n\nRETRY_POLICY = {\"retries\": 2}\n\ndef handle_payment(payload):\n    for _ in range(RETRY_POLICY[\"retries\"] + 1):\n        try:\n            return charge_ledger(payload)\n        except TimeoutError:\n            time.sleep(random.uniform(0.000001, 0.000002))\n    raise TimeoutError(\"exhausted\")\n",
+    "service": "from client.ledger import post_ledger\nimport time\nimport random\n\nRETRY_POLICY = {\"retries\": 2}\n\ndef charge_ledger(payload):\n    for _ in range(RETRY_POLICY[\"retries\"] + 1):\n        try:\n            return post_ledger(payload)\n        except TimeoutError:\n            time.sleep(random.uniform(0.000001, 0.000002))\n    raise TimeoutError(\"exhausted\")\n",
+    "client": "\ndef post_ledger(payload):\n    return ledger_transport(payload)\n\n\ndef ledger_transport(payload):\n    raise TimeoutError(\"fixed failure\")\n"
   },
-  "repair": "from client.ledger import post_ledger\n\ndef charge_ledger():\n    return post_ledger()\n",
+  "repair": "from client.ledger import post_ledger\n\ndef charge_ledger(payload):\n    return post_ledger(payload)\n",
   "before": {
     "analyzer_version": "1.0.0",
-    "baseline_digest": "d91e3e6c792aa02bfde0a2234d2525022b126f32963fa1ea94eae10fb388be81",
+    "baseline_digest": "d268d3aa1feecf6eb64a8e166bf320b6d4ff90f9729efaa1f3a8a666ef508d61",
     "baseline_revision": "r6-v1",
     "conclusion": "drift",
     "coverage": [
       {
         "evidence": [
-          {"blob": "be73b118165461b3df0411e546acef9ee9ecb592", "end_line": 10, "line": 10, "path": "gateway/handler.py", "repo_id": "gateway"},
-          {"blob": "be73b118165461b3df0411e546acef9ee9ecb592", "end_line": 8, "line": 8, "path": "gateway/handler.py", "repo_id": "gateway"},
-          {"blob": "be73b118165461b3df0411e546acef9ee9ecb592", "end_line": 5, "line": 5, "path": "gateway/handler.py", "repo_id": "gateway"},
-          {"blob": "6a4dd30e700058b1802f43f0738d846f43fc940f", "end_line": 10, "line": 10, "path": "service/billing.py", "repo_id": "service"},
-          {"blob": "6a4dd30e700058b1802f43f0738d846f43fc940f", "end_line": 8, "line": 8, "path": "service/billing.py", "repo_id": "service"},
-          {"blob": "6a4dd30e700058b1802f43f0738d846f43fc940f", "end_line": 5, "line": 5, "path": "service/billing.py", "repo_id": "service"},
-          {"blob": "430ab93df4876510a4052d9b9b5c45aaf4fd41dd", "end_line": 3, "line": 3, "path": "client/ledger.py", "repo_id": "client"}
+          {"blob": "9763940c01f4f83a184c605f70df989d9d2b1d56", "end_line": 10, "line": 10, "path": "gateway/handler.py", "repo_id": "gateway"},
+          {"blob": "9763940c01f4f83a184c605f70df989d9d2b1d56", "end_line": 8, "line": 8, "path": "gateway/handler.py", "repo_id": "gateway"},
+          {"blob": "9763940c01f4f83a184c605f70df989d9d2b1d56", "end_line": 5, "line": 5, "path": "gateway/handler.py", "repo_id": "gateway"},
+          {"blob": "66b1e2b371838ce1dc445bf9f8387383472ce23c", "end_line": 10, "line": 10, "path": "service/billing.py", "repo_id": "service"},
+          {"blob": "66b1e2b371838ce1dc445bf9f8387383472ce23c", "end_line": 8, "line": 8, "path": "service/billing.py", "repo_id": "service"},
+          {"blob": "66b1e2b371838ce1dc445bf9f8387383472ce23c", "end_line": 5, "line": 5, "path": "service/billing.py", "repo_id": "service"},
+          {"blob": "5ac4ca6117697bed3ba31e693328ce7ef32bc83b", "end_line": 3, "line": 3, "path": "client/ledger.py", "repo_id": "client"}
         ],
         "kind": "boundary",
         "reason": "",
@@ -40,13 +40,13 @@
         "dependency": "ledger-api",
         "disposition": "confirmed_drift",
         "evidence": [
-          {"blob": "be73b118165461b3df0411e546acef9ee9ecb592", "end_line": 10, "line": 10, "path": "gateway/handler.py", "repo_id": "gateway"},
-          {"blob": "be73b118165461b3df0411e546acef9ee9ecb592", "end_line": 8, "line": 8, "path": "gateway/handler.py", "repo_id": "gateway"},
-          {"blob": "be73b118165461b3df0411e546acef9ee9ecb592", "end_line": 5, "line": 5, "path": "gateway/handler.py", "repo_id": "gateway"},
-          {"blob": "6a4dd30e700058b1802f43f0738d846f43fc940f", "end_line": 10, "line": 10, "path": "service/billing.py", "repo_id": "service"},
-          {"blob": "6a4dd30e700058b1802f43f0738d846f43fc940f", "end_line": 8, "line": 8, "path": "service/billing.py", "repo_id": "service"},
-          {"blob": "6a4dd30e700058b1802f43f0738d846f43fc940f", "end_line": 5, "line": 5, "path": "service/billing.py", "repo_id": "service"},
-          {"blob": "430ab93df4876510a4052d9b9b5c45aaf4fd41dd", "end_line": 3, "line": 3, "path": "client/ledger.py", "repo_id": "client"}
+          {"blob": "9763940c01f4f83a184c605f70df989d9d2b1d56", "end_line": 10, "line": 10, "path": "gateway/handler.py", "repo_id": "gateway"},
+          {"blob": "9763940c01f4f83a184c605f70df989d9d2b1d56", "end_line": 8, "line": 8, "path": "gateway/handler.py", "repo_id": "gateway"},
+          {"blob": "9763940c01f4f83a184c605f70df989d9d2b1d56", "end_line": 5, "line": 5, "path": "gateway/handler.py", "repo_id": "gateway"},
+          {"blob": "66b1e2b371838ce1dc445bf9f8387383472ce23c", "end_line": 10, "line": 10, "path": "service/billing.py", "repo_id": "service"},
+          {"blob": "66b1e2b371838ce1dc445bf9f8387383472ce23c", "end_line": 8, "line": 8, "path": "service/billing.py", "repo_id": "service"},
+          {"blob": "66b1e2b371838ce1dc445bf9f8387383472ce23c", "end_line": 5, "line": 5, "path": "service/billing.py", "repo_id": "service"},
+          {"blob": "5ac4ca6117697bed3ba31e693328ce7ef32bc83b", "end_line": 3, "line": 3, "path": "client/ledger.py", "repo_id": "client"}
         ],
         "exception_id": null,
         "expected": "Max 3 total attempts; only gateway retries with backoff and jitter.",
@@ -74,13 +74,13 @@
         "dependency": "ledger-api",
         "disposition": "confirmed_drift",
         "evidence": [
-          {"blob": "be73b118165461b3df0411e546acef9ee9ecb592", "end_line": 10, "line": 10, "path": "gateway/handler.py", "repo_id": "gateway"},
-          {"blob": "be73b118165461b3df0411e546acef9ee9ecb592", "end_line": 8, "line": 8, "path": "gateway/handler.py", "repo_id": "gateway"},
-          {"blob": "be73b118165461b3df0411e546acef9ee9ecb592", "end_line": 5, "line": 5, "path": "gateway/handler.py", "repo_id": "gateway"},
-          {"blob": "6a4dd30e700058b1802f43f0738d846f43fc940f", "end_line": 10, "line": 10, "path": "service/billing.py", "repo_id": "service"},
-          {"blob": "6a4dd30e700058b1802f43f0738d846f43fc940f", "end_line": 8, "line": 8, "path": "service/billing.py", "repo_id": "service"},
-          {"blob": "6a4dd30e700058b1802f43f0738d846f43fc940f", "end_line": 5, "line": 5, "path": "service/billing.py", "repo_id": "service"},
-          {"blob": "430ab93df4876510a4052d9b9b5c45aaf4fd41dd", "end_line": 3, "line": 3, "path": "client/ledger.py", "repo_id": "client"}
+          {"blob": "9763940c01f4f83a184c605f70df989d9d2b1d56", "end_line": 10, "line": 10, "path": "gateway/handler.py", "repo_id": "gateway"},
+          {"blob": "9763940c01f4f83a184c605f70df989d9d2b1d56", "end_line": 8, "line": 8, "path": "gateway/handler.py", "repo_id": "gateway"},
+          {"blob": "9763940c01f4f83a184c605f70df989d9d2b1d56", "end_line": 5, "line": 5, "path": "gateway/handler.py", "repo_id": "gateway"},
+          {"blob": "66b1e2b371838ce1dc445bf9f8387383472ce23c", "end_line": 10, "line": 10, "path": "service/billing.py", "repo_id": "service"},
+          {"blob": "66b1e2b371838ce1dc445bf9f8387383472ce23c", "end_line": 8, "line": 8, "path": "service/billing.py", "repo_id": "service"},
+          {"blob": "66b1e2b371838ce1dc445bf9f8387383472ce23c", "end_line": 5, "line": 5, "path": "service/billing.py", "repo_id": "service"},
+          {"blob": "5ac4ca6117697bed3ba31e693328ce7ef32bc83b", "end_line": 3, "line": 3, "path": "client/ledger.py", "repo_id": "client"}
         ],
         "exception_id": null,
         "expected": "Max 3 total attempts; only gateway retries with backoff and jitter.",
@@ -108,13 +108,13 @@
         "dependency": "ledger-api",
         "disposition": "confirmed_drift",
         "evidence": [
-          {"blob": "be73b118165461b3df0411e546acef9ee9ecb592", "end_line": 10, "line": 10, "path": "gateway/handler.py", "repo_id": "gateway"},
-          {"blob": "be73b118165461b3df0411e546acef9ee9ecb592", "end_line": 8, "line": 8, "path": "gateway/handler.py", "repo_id": "gateway"},
-          {"blob": "be73b118165461b3df0411e546acef9ee9ecb592", "end_line": 5, "line": 5, "path": "gateway/handler.py", "repo_id": "gateway"},
-          {"blob": "6a4dd30e700058b1802f43f0738d846f43fc940f", "end_line": 10, "line": 10, "path": "service/billing.py", "repo_id": "service"},
-          {"blob": "6a4dd30e700058b1802f43f0738d846f43fc940f", "end_line": 8, "line": 8, "path": "service/billing.py", "repo_id": "service"},
-          {"blob": "6a4dd30e700058b1802f43f0738d846f43fc940f", "end_line": 5, "line": 5, "path": "service/billing.py", "repo_id": "service"},
-          {"blob": "430ab93df4876510a4052d9b9b5c45aaf4fd41dd", "end_line": 3, "line": 3, "path": "client/ledger.py", "repo_id": "client"}
+          {"blob": "9763940c01f4f83a184c605f70df989d9d2b1d56", "end_line": 10, "line": 10, "path": "gateway/handler.py", "repo_id": "gateway"},
+          {"blob": "9763940c01f4f83a184c605f70df989d9d2b1d56", "end_line": 8, "line": 8, "path": "gateway/handler.py", "repo_id": "gateway"},
+          {"blob": "9763940c01f4f83a184c605f70df989d9d2b1d56", "end_line": 5, "line": 5, "path": "gateway/handler.py", "repo_id": "gateway"},
+          {"blob": "66b1e2b371838ce1dc445bf9f8387383472ce23c", "end_line": 10, "line": 10, "path": "service/billing.py", "repo_id": "service"},
+          {"blob": "66b1e2b371838ce1dc445bf9f8387383472ce23c", "end_line": 8, "line": 8, "path": "service/billing.py", "repo_id": "service"},
+          {"blob": "66b1e2b371838ce1dc445bf9f8387383472ce23c", "end_line": 5, "line": 5, "path": "service/billing.py", "repo_id": "service"},
+          {"blob": "5ac4ca6117697bed3ba31e693328ce7ef32bc83b", "end_line": 3, "line": 3, "path": "client/ledger.py", "repo_id": "client"}
         ],
         "exception_id": null,
         "expected": "Max 3 total attempts; only gateway retries with backoff and jitter.",
@@ -136,13 +136,13 @@
         "unknown_reasons": []
       }
     ],
-    "inventory_digest": "9c72a2ef939fb27f6fe15b32ae560ef564d39f6259401a2ab2de5370918087f7",
+    "inventory_digest": "0673b057e87fd06286a579e7db3ba518cbf31ac9c0a4f64bd74d169a833dd0e6",
     "mode": "full",
     "profile": "static-v1",
     "project_id": "payments",
     "repo_id": "gateway",
-    "report_digest": "96d0a8c7dd609955dbada00c195989584e5abf9ec2e98af5e6b5bb1c8ff6964e",
-    "request_digest": "bacd3a747696e17394165c62041e9d2910b1748bf03474ec9d0dc2d6df03dcd5",
+    "report_digest": "f40870e4c75f4c2e3dbf8314d9aa7c28db10786fe1076b6760ce53688fff8e90",
+    "request_digest": "2410c72a7cd3ccbcefb7ce451f33d9bd218a153664b7df1a7e667ecba6a4dd21",
     "retry_assessments": [
       {
         "active_retry_layers": 2,
@@ -169,24 +169,24 @@
     ],
     "schema": "architecture-report/v1",
     "snapshot": [
-      {"commit": "89f9f86cd0b8b9776f5205f2ee5ecb0a96cdf490", "repo_id": "client", "tree": "70613e55ae6167e61610fa0abe7de1716e9c4570"},
-      {"commit": "238609581dff37ae0aa80f0e9fcbf214a5af6f0f", "repo_id": "gateway", "tree": "9e78d08ebe6d70220084a3b77e9ad23246ed1031"},
-      {"commit": "848643bc06f301f55406cef7315f22ae712bc286", "repo_id": "service", "tree": "6bc69fe8f955b6818e517e1b630d081c04430d5f"}
+      {"commit": "12b6ae21eece42ef634774af3dcb43da94030268", "repo_id": "client", "tree": "4885c60079976ed1d817ecc4b1a99d9d3fd01068"},
+      {"commit": "15c084ae5ccc897dd24875b793631e0c1e650519", "repo_id": "gateway", "tree": "0de67bc065520e99e778a2936c49b5a7118baca0"},
+      {"commit": "c0160291ffa8f0827c8974ea4a56302d4a797b9c", "repo_id": "service", "tree": "6d1f783b7ba8e15a44d44f630ef41b0aea553f4c"}
     ]
   },
   "after": {
     "analyzer_version": "1.0.0",
-    "baseline_digest": "d91e3e6c792aa02bfde0a2234d2525022b126f32963fa1ea94eae10fb388be81",
+    "baseline_digest": "d268d3aa1feecf6eb64a8e166bf320b6d4ff90f9729efaa1f3a8a666ef508d61",
     "baseline_revision": "r6-v1",
     "conclusion": "aligned",
     "coverage": [
       {
         "evidence": [
-          {"blob": "be73b118165461b3df0411e546acef9ee9ecb592", "end_line": 10, "line": 10, "path": "gateway/handler.py", "repo_id": "gateway"},
-          {"blob": "be73b118165461b3df0411e546acef9ee9ecb592", "end_line": 8, "line": 8, "path": "gateway/handler.py", "repo_id": "gateway"},
-          {"blob": "be73b118165461b3df0411e546acef9ee9ecb592", "end_line": 5, "line": 5, "path": "gateway/handler.py", "repo_id": "gateway"},
-          {"blob": "6c799ab819298504e832b3556979b18500fffa13", "end_line": 4, "line": 4, "path": "service/billing.py", "repo_id": "service"},
-          {"blob": "430ab93df4876510a4052d9b9b5c45aaf4fd41dd", "end_line": 3, "line": 3, "path": "client/ledger.py", "repo_id": "client"}
+          {"blob": "9763940c01f4f83a184c605f70df989d9d2b1d56", "end_line": 10, "line": 10, "path": "gateway/handler.py", "repo_id": "gateway"},
+          {"blob": "9763940c01f4f83a184c605f70df989d9d2b1d56", "end_line": 8, "line": 8, "path": "gateway/handler.py", "repo_id": "gateway"},
+          {"blob": "9763940c01f4f83a184c605f70df989d9d2b1d56", "end_line": 5, "line": 5, "path": "gateway/handler.py", "repo_id": "gateway"},
+          {"blob": "17605ff0f5d5775db47ebeb29deaf66b6965854f", "end_line": 4, "line": 4, "path": "service/billing.py", "repo_id": "service"},
+          {"blob": "5ac4ca6117697bed3ba31e693328ce7ef32bc83b", "end_line": 3, "line": 3, "path": "client/ledger.py", "repo_id": "client"}
         ],
         "kind": "boundary",
         "reason": "",
@@ -199,13 +199,13 @@
     "evaluated_at": "2026-12-26T01:00:00Z",
     "execution": "completed",
     "findings": [],
-    "inventory_digest": "9c72a2ef939fb27f6fe15b32ae560ef564d39f6259401a2ab2de5370918087f7",
+    "inventory_digest": "0673b057e87fd06286a579e7db3ba518cbf31ac9c0a4f64bd74d169a833dd0e6",
     "mode": "full",
     "profile": "static-v1",
     "project_id": "payments",
     "repo_id": "gateway",
-    "report_digest": "0e20fd936a974b841787e1f732fb5bef557f8cb86134d8f06192fb5dfde80d57",
-    "request_digest": "8403f41a4260ef4b99e99b2ef3d8c72abe297778191b878c8f542ed2998b769f",
+    "report_digest": "4fc39f2ded345444ba847f3b88c61ef61cd89a5fcbeffa1a2b4cf3e1419ab95d",
+    "request_digest": "4fb88f4310af934f8e1fcf57c1fec4f9c71e3c9111f88028a49a9aa07b1019fc",
     "retry_assessments": [
       {
         "active_retry_layers": 1,
@@ -232,9 +232,9 @@
     ],
     "schema": "architecture-report/v1",
     "snapshot": [
-      {"commit": "89f9f86cd0b8b9776f5205f2ee5ecb0a96cdf490", "repo_id": "client", "tree": "70613e55ae6167e61610fa0abe7de1716e9c4570"},
-      {"commit": "238609581dff37ae0aa80f0e9fcbf214a5af6f0f", "repo_id": "gateway", "tree": "9e78d08ebe6d70220084a3b77e9ad23246ed1031"},
-      {"commit": "978d7b3a1feac97a2c69570bfcc6cbd60a6820f6", "repo_id": "service", "tree": "12d143f4743928d867da606e85f9137fbb762669"}
+      {"commit": "12b6ae21eece42ef634774af3dcb43da94030268", "repo_id": "client", "tree": "4885c60079976ed1d817ecc4b1a99d9d3fd01068"},
+      {"commit": "15c084ae5ccc897dd24875b793631e0c1e650519", "repo_id": "gateway", "tree": "0de67bc065520e99e778a2936c49b5a7118baca0"},
+      {"commit": "bcb47f1a04c75531b871cc0a8be0c0607609d167", "repo_id": "service", "tree": "d32bc70c3d90f1467f3abc4d31c2d0044177768c"}
     ]
   }
 }

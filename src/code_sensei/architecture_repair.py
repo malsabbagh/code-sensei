@@ -85,6 +85,7 @@ def _plan(args, view):
             and sorted(set(qa["check_ids"])) == qa["check_ids"], "architecture_qa_contract_invalid")
     if view.get("retry_repair") is not None:
         require("FinalError" in qa["check_ids"], "architecture_qa_final_error_required")
+        require("SuccessfulCall" in qa["check_ids"], "architecture_qa_success_required")
     route = plan["route"]
     config = _stage_config(route)
     require(all(label(route[k]) for k in ("model", "profile_id", "route_id", "harness", "provider")),

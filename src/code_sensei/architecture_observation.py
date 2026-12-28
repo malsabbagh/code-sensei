@@ -182,15 +182,17 @@ def _review(pending, args, view, result, work, original_report):
     return review_record
 
 
-def _qa_final_error(binding, phase, observed, expected):
+def _qa_retry_behavior(binding, phase, check_id, observed, expected):
+    code = ("architecture_qa_success_required" if check_id == "SuccessfulCall"
+            else "architecture_qa_final_error_required")
     policy = binding["retry_policy"]
     repair = binding.get("retry_repair")
     require(type(repair) is dict and repair.get("repo_id") == binding.get("repair_repo_id")
-            and repair.get("path") == binding.get("repair_path"), "architecture_qa_final_error_required")
+            and repair.get("path") == binding.get("repair_path"), code)
     # Select the repaired layer even when a module has multiple policy entries.
     steps = [step for step in policy["path"] if step["layer"] == repair["layer"]
              and step["repo_id"] == repair["repo_id"] and step["module"] == repair["path"]]
-    require(len(steps) == 1, "architecture_qa_final_error_required")
+    require(len(steps) == 1, code)
     boundary = {
         "operation": policy.get("operation"),
         "dependency": policy.get("dependency"),
@@ -199,14 +201,23 @@ def _qa_final_error(binding, phase, observed, expected):
         "entry": steps[0].get("entry"),
     }
     require(all(type(value) is str and value.strip() and expected.get(key) == observed.get(key) == value
-                for key, value in boundary.items()), "architecture_qa_final_error_required")
+                for key, value in boundary.items()), code)
+    if check_id == "SuccessfulCall":
+        # The oracle supplies a known request and an immediate successful result.
+        # Observe what reached the dependency and what the caller actually received.
+        require(type(expected.get("calls")) is int and expected["calls"] == 1
+                and type(observed.get("calls")) is int and observed["calls"] >= 0
+                and all(type(payload.get(key)) is str and re.fullmatch("[a-f0-9]{64}", payload[key])
+                        for payload in (expected, observed) for key in ("request_sha256", "result_sha256"))
+                and (phase != "before" or h(expected) == h(observed)), code)
+        return
     # A gateway can translate distinct downstream errors to the same public exception.
     # The independent oracle also checks the last failure at the edited boundary.
     require(expected.get("propagated_last_failure") is True
             and type(observed.get("propagated_last_failure")) is bool
             and all(type(expected.get(key)) is str and expected[key].strip()
                     and (phase != "before" or observed[key] == expected[key])
-                    for key in ("error", "error_code")), "architecture_qa_final_error_required")
+                    for key in ("error", "error_code")), code)
 
 
 def _qa_row(index, binding, phase, expected_bound=None):
@@ -248,13 +259,14 @@ def _qa_row(index, binding, phase, expected_bound=None):
         policy = binding.get("retry_policy")
         require(type(policy) is dict and h(policy) == binding["policy_digest"], "architecture_policy_conflict")
         require("FinalError" in checks, "architecture_qa_final_error_required")
+        require("SuccessfulCall" in checks, "architecture_qa_success_required")
     has_bound = False
     for check in checks.values():
         observed, expected = check["observed"], check["expected"]
         require(check["required"] is True and type(observed) is dict and type(expected) is dict
                 and observed.keys() == expected.keys() and expected, "architecture_qa_incomplete")
-        if retry and check["check_id"] == "FinalError":
-            _qa_final_error(binding, phase, observed, expected)
+        if retry and check["check_id"] in ("FinalError", "SuccessfulCall"):
+            _qa_retry_behavior(binding, phase, check["check_id"], observed, expected)
         # Each frozen check ID has its own expected payload. Only count checks
         # carry the retry policy. The transition binds all IDs and expectations.
         bound_keys = [k for k in ("proven_bound", "total_attempts") if k in expected]
