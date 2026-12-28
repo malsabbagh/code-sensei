@@ -340,15 +340,25 @@ def _qa_row(index, binding, phase, expected_bound=None):
                 expectations=h({k: c["expected"] for k, c in checks.items()}))
 
 
-def _verify_runtime_peers(context, binding, phase, evidence, repair_repo):
-    """Bind every exercised retry peer to both the QA context and the measured checks."""
+def _verify_runtime_peers(context, binding, phase, evidence, repair_repo, repair_receipt=None):
+    """Bind every exercised retry module (service and peers) to QA context and checks."""
     if binding.get("policy_digest") is None:
         return
+    checks = unique(evidence["checks"], lambda check: check["check_id"])
+    pins = unique(binding[phase], lambda pin: pin["repo_id"])
+    if repair_receipt is not None:
+        repair_pin = pins[repair_repo]
+        expected_service = dict(
+            commit=repair_pin["commit"],
+            tree=repair_pin["tree"],
+            artifact_sha256=repair_receipt["output_sha256"],
+        )
+        for check_id in ("RetryBound", "FinalError", "SuccessfulCall"):
+            require(checks[check_id].get("runtime_service") == expected_service, "architecture_build_mismatch")
     peers = {step["repo_id"] for step in binding["retry_policy"]["path"]} - {repair_repo}
     if not peers:
         return
     subject = context["subject"]
-    pins = unique(binding[phase], lambda pin: pin["repo_id"])
     require(subject["snapshot"] == binding[phase], "architecture_qa_mismatch")
     expected = {}
     for repo in sorted(peers):
@@ -376,7 +386,6 @@ def _verify_runtime_peers(context, binding, phase, evidence, repair_repo):
         expected[repo] = identity
     # An inventory names the intended revisions. The independent oracle must
     # also witness what each probe loaded, including the failure path.
-    checks = unique(evidence["checks"], lambda check: check["check_id"])
     for check_id in ("RetryBound", "FinalError", "SuccessfulCall"):
         check = checks[check_id]
         require(check["expected"]["runtime_peers"] == check["observed"]["runtime_peers"] == expected,
@@ -398,7 +407,7 @@ def _build_receipt(file, index, binding, phase, evidence):
                 and receipt["diff_sha256"] == (binding["diff_sha256"] if phase == "after" else sha(b""))
                 and receipt["output_sha256"] == evidence["artifact_sha256"],
                 "architecture_build_mismatch")
-        _verify_runtime_peers(context, binding, phase, evidence, repo)
+        _verify_runtime_peers(context, binding, phase, evidence, repo, repair_receipt=receipt)
         return receipt
     except (OSError, KeyError, TypeError, StopIteration):
         require(False, "architecture_qa_incomplete")
