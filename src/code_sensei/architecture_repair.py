@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from . import requirement_handoff as requirements, story_routing as routing
-from .architecture_evidence import closed, document, h, instant, label, manifest, preview, require
+from .architecture_evidence import _alias, closed, document, h, instant, label, manifest, preview, require
 from .errors import CodeSenseiError
 from .paths import safe_relative
 from .staged_runner import replay_staged_workflow, run_staged_workflow
@@ -126,7 +126,12 @@ def _verify_routes(route, stages, resolved):
 def require_repair_coverage(view):
     """A grant covers one finding and cannot change another retry path."""
     request = view["request"]
-    target = _repair_target(view)
+    target_repo, target_path = _repair_target(view)
+    target_alias = _alias(safe_relative(target_path))
+
+    def uses_target(repo, path):
+        return repo == target_repo and _alias(safe_relative(path)) == target_alias
+
     for rule in request["baseline"]["rules"]:
         outside = rule["repo_id"] != request["repo_id"]
         if not outside and rule["rule_id"] == view["finding"]["rule_id"]:
@@ -134,10 +139,10 @@ def require_repair_coverage(view):
         # An aligned policy can remain under its maxima after its owner
         # loses retries. A second policy needs its own authorization.
         retry = rule["kind"] == "retry_amplification" and any(
-            (step["repo_id"], step["module"]) == target for step in rule["retry_policy"]["path"]
+            uses_target(step["repo_id"], step["module"]) for step in rule["retry_policy"]["path"]
         )
-        peer = rule["kind"] == "contract" and (rule["peer"], rule["target"]) == target
-        if retry or (outside and (rule["repo_id"] == target[0] or peer)):
+        peer = rule["kind"] == "contract" and uses_target(rule["peer"], rule["target"])
+        if retry or (outside and (rule["repo_id"] == target_repo or peer)):
             raise CodeSenseiError(
                 "architecture_incomplete",
                 "Another retry policy uses this module or a rule outside the audit subject "

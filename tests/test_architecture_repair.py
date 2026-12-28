@@ -235,10 +235,11 @@ class Architecture(unittest.TestCase):
         self.assertEqual(view["finding"]["scope"], SCOPE)
         self.assertNotIn("retry_repair", view)
 
-        path[1]["module"] = SCOPE
-        with self.subTest(phase="preview"):
-            refusal = self.cli("preview", *inputs(), ok=False)
-            self.assertEqual(refusal["code"], "architecture_incomplete")
+        for name in (SCOPE, SCOPE.upper()):
+            with self.subTest(phase="preview", module=name):
+                path[1]["module"] = name
+                refusal = self.cli("preview", *inputs(), ok=False)
+                self.assertEqual(refusal["code"], "architecture_incomplete")
         # A stored candidate from before the guard must stop before independent replay.
         args = SimpleNamespace(baseline=self.root / "baseline.json", approved_baseline=h(baseline),
                                review_bin="review", request=self.root / "request.json",
@@ -258,6 +259,21 @@ class Architecture(unittest.TestCase):
             self.assertEqual(caught.exception.code, "architecture_incomplete")
             qa.assert_not_called()
         self.assertFalse(self.calls.exists())
+
+    def test_foreign_contract_peer_uses_repository_and_normalized_path(self):
+        from code_sensei.architecture_repair import require_repair_coverage
+
+        rule = dict(rule_id="peer", kind="contract", repo_id="api", peer="unrelated",
+                    target="Service/Cafe\u0301.py")
+        view = dict(request=dict(repo_id="app", baseline=dict(rules=[rule])),
+                    finding=dict(rule_id="local", scope="service/café.py"))
+        require_repair_coverage(view)
+        rule["peer"] = "app"
+        with self.assertRaises(CodeSenseiError) as held:
+            require_repair_coverage(view)
+        self.assertEqual(held.exception.code, "architecture_incomplete")
+        rule["target"] = "service/other.py"
+        require_repair_coverage(view)
 
     def test_top_level_command(self):
         from code_sensei.cli import parser
