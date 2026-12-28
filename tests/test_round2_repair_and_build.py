@@ -576,6 +576,8 @@ class Round2FailedCheckRepairTests(unittest.TestCase):
                         "phase": "candidate",
                         "outcome_ids": ["ac-add"],
                     }])
+                    if label == "timeout":
+                        task["check_timeout_seconds"] = 1
                     res = run_staged_workflow(
                         store,
                         repository=repo,
@@ -585,7 +587,7 @@ class Round2FailedCheckRepairTests(unittest.TestCase):
                         run_id=str(uuid.uuid4()),
                         operation_key=f"r2-nonrep-{label}",
                         max_repairs=2,
-                        timeout_seconds=1 if label == "timeout" else 30,
+                        timeout_seconds=30,
                         stage_executor=executor,
                     )
                     self.assertFalse(res["verified_pass"])

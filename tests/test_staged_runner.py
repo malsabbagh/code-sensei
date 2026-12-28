@@ -1110,6 +1110,24 @@ class StagedRunnerTest(unittest.TestCase):
         self.assertEqual(ctx.exception.code, "sanitization_rejected")
         self.assertFalse(invoked)
 
+    def test_claude_rejects_invalid_utf8_inside_a_successful_terminal(self):
+        from dataclasses import replace
+
+        terminal = json.dumps({"type": "result", "subtype": "success", "is_error": False,
+                               "structured_output": {"clean": True, "summary": "π✓", "findings": []}},
+                              ensure_ascii=False)
+        valid = _proc_result(terminal)
+        invalid = replace(valid, stdout=valid.stdout.replace("✓".encode(), b"\xff!!"))
+        args = {"stage": "SelfReviewer", "model": "synthetic", "envelope": {}, "timeout_seconds": 30}
+        with (mock.patch("code_sensei.staged_runner.shutil.which", return_value="claude"),
+              mock.patch("code_sensei.staged_runner.run_bounded", side_effect=[valid, invalid]) as run):
+            self.assertEqual(_dispatch_claude_code(**args)["output"]["summary"], "π✓")
+            with self.assertRaises(CodeSenseiError) as caught:
+                _dispatch_claude_code(**args)
+            self.assertEqual((caught.exception.code, caught.exception.effect_outcome),
+                             ("stage_output_incomplete", "unknown"))
+            self.assertEqual(run.call_count, 2)
+
     def test_claude_rejects_any_record_after_clean_result(self):
         terminal = json.dumps({"type": "result", "subtype": "success", "is_error": False,
                                "structured_output": {"clean": True, "summary": "clean", "findings": []}})

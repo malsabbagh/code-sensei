@@ -1289,7 +1289,10 @@ def _dispatch_claude_code(
     if proc.exit_code != 0:
         _refuse("stage_provider_failed", f"claude-code exited {proc.exit_code} for stage {stage!r}.", exit_code=3, effect_outcome="unknown")
 
-    stdout_text = proc.stdout.decode("utf-8", errors="replace")
+    try:
+        stdout_text = proc.stdout.decode("utf-8")
+    except UnicodeDecodeError:
+        _refuse("stage_output_incomplete", "Claude emitted invalid UTF-8.", effect_outcome="unknown")
     observed_model: str | None = None
     session_id: str | None = None
     init_tools: list[str] = []
