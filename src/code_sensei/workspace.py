@@ -16,6 +16,7 @@ import hashlib
 import json
 import os
 import re
+import selectors
 import stat
 import subprocess
 import tempfile
@@ -77,6 +78,84 @@ def _env(overrides: dict[str, str] | None = None) -> dict[str, str]:
     return result
 
 
+class _DeadlineReader:
+    """Bounded, deadline-aware reader for a subprocess stdout pipe."""
+
+    def __init__(self, stream: Any, deadline: float) -> None:
+        self._stream = stream
+        self._deadline = deadline
+        self._buffer = bytearray()
+        self._eof = False
+        try:
+            self._fd: int | None = stream.fileno()
+        except (AttributeError, OSError, ValueError):
+            self._fd = None
+
+    def _fill(self, max_bytes: int) -> bool:
+        if self._eof:
+            return False
+        if self._fd is None:
+            chunk = self._stream.read(max_bytes)
+            if not chunk:
+                self._eof = True
+                return False
+            self._buffer.extend(chunk)
+            return True
+        remaining = self._deadline - time.monotonic()
+        if remaining <= 0:
+            _fail("git_unavailable", "The bounded Git operation could not complete.")
+        with selectors.DefaultSelector() as selector:
+            selector.register(self._fd, selectors.EVENT_READ)
+            if not selector.select(remaining):
+                _fail("git_unavailable", "The bounded Git operation could not complete.")
+        chunk = os.read(self._fd, max_bytes)
+        if not chunk:
+            self._eof = True
+            return False
+        self._buffer.extend(chunk)
+        return True
+
+    def readline(self, limit: int = -1) -> bytes:
+        if self._fd is None:
+            return self._stream.readline(limit)
+        if limit == 0:
+            return b""
+        while True:
+            search = self._buffer if limit < 0 else self._buffer[:limit]
+            nl = search.find(b"\n")
+            if nl >= 0:
+                end = nl + 1
+                out = bytes(self._buffer[:end])
+                del self._buffer[:end]
+                return out
+            if limit > 0 and len(self._buffer) >= limit:
+                out = bytes(self._buffer[:limit])
+                del self._buffer[:limit]
+                return out
+            need = 65536 if limit < 0 else min(65536, limit - len(self._buffer))
+            if not self._fill(need):
+                out = bytes(self._buffer)
+                self._buffer.clear()
+                return out
+
+    def read(self, size: int = -1) -> bytes:
+        if self._fd is None:
+            return self._stream.read(size)
+        if size == 0:
+            return b""
+        while size < 0 or len(self._buffer) < size:
+            need = 65536 if size < 0 else min(65536, size - len(self._buffer))
+            if not self._fill(need):
+                break
+        if size < 0:
+            out = bytes(self._buffer)
+            self._buffer.clear()
+            return out
+        out = bytes(self._buffer[:size])
+        del self._buffer[:size]
+        return out
+
+
 def _git(path: str | Path, *args: str, data: bytes | None = None, env: dict[str, str] | None = None,
          check: bool = True, failure_code: str = "git_operation_failed",
          stream_reader: Any = None) -> subprocess.CompletedProcess[bytes]:
@@ -103,12 +182,13 @@ def _git(path: str | Path, *args: str, data: bytes | None = None, env: dict[str,
         aborted = False
         try:
             assert proc.stdin is not None and proc.stdout is not None
-            stream_reader(proc.stdin, proc.stdout)
+            reader = _DeadlineReader(proc.stdout, deadline)
+            stream_reader(proc.stdin, reader)
             try:
                 proc.stdin.close()
             except OSError:
                 pass
-            if proc.stdout.read(1):
+            if reader.read(1):
                 aborted = True
                 _fail("provider_task_snapshot_changed", "Unexpected data after the selected Git blobs.")
             returncode = proc.wait(timeout=max(0.0, deadline - time.monotonic()))

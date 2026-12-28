@@ -453,6 +453,48 @@ class ProviderTaskTests(unittest.TestCase):
         self.assertIsNotNone(spawned[0].returncode)
         self.assertNotEqual(spawned[0].returncode, 0)
 
+    def test_cat_file_batch_times_out_when_descendant_retains_stdout_pipe(self):
+        import os
+        import signal
+        import sys
+        import time
+        from code_sensei import workspace
+
+        oid = self.git("rev-parse", "HEAD:target.py")
+        body = (self.root / "target.py").read_bytes()
+        header = f"{oid} blob {len(body)}\n".encode("ascii")
+        real_popen = workspace.subprocess.Popen
+        grandchild_pid_file = self.root / "grandchild.pid"
+        # Direct child prints valid header + body, spawns a descendant inheriting stdout, and exits.
+        script = (
+            "import os, subprocess, sys; "
+            f"p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'], "
+            "stdin=subprocess.DEVNULL, stdout=sys.stdout, stderr=subprocess.DEVNULL, start_new_session=True); "
+            f"open({str(grandchild_pid_file)!r}, 'w').write(str(p.pid)); "
+            f"sys.stdout.buffer.write({header!r} + {body!r} + b'\\n'); sys.stdout.buffer.flush()"
+        )
+
+        def leak_pipe(command, *args, **kwargs):
+            if "cat-file" in command and "--batch" in command:
+                return real_popen([sys.executable, "-c", script], *args, **kwargs)
+            return real_popen(command, *args, **kwargs)
+
+        try:
+            started = time.monotonic()
+            with (patch.object(workspace, "_GIT_TIMEOUT_SECONDS", 0.2),
+                  patch.object(workspace.subprocess, "Popen", side_effect=leak_pipe)):
+                with self.assertRaises(CodeSenseiError) as caught:
+                    self.plan(read_paths=[], writable_paths=["target.py"])
+            elapsed = time.monotonic() - started
+            self.assertEqual(caught.exception.code, "git_unavailable")
+            self.assertLess(elapsed, 5.0)
+        finally:
+            if grandchild_pid_file.exists():
+                try:
+                    os.kill(int(grandchild_pid_file.read_text()), signal.SIGKILL)
+                except OSError:
+                    pass
+
 
 if __name__ == "__main__":
     unittest.main()
