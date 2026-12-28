@@ -523,6 +523,7 @@ class ProviderTaskTests(unittest.TestCase):
                 return real_popen([sys.executable, "-c", script], *args, **kwargs)
             return real_popen(command, *args, **kwargs)
 
+        exited = False
         try:
             with (patch.object(workspace, "_GIT_TIMEOUT_SECONDS", 0.2),
                   patch.object(workspace.subprocess, "Popen", side_effect=stall_group)):
@@ -547,16 +548,33 @@ class ProviderTaskTests(unittest.TestCase):
             deadline = time.monotonic() + 2.0
             while time.monotonic() < deadline:
                 if not is_live(pid):
+                    exited = True
                     break
                 time.sleep(0.02)
             else:
                 self.fail("In-group descendant survived streaming Git timeout")
         finally:
-            if child_pid_file.exists():
+            if not exited and child_pid_file.exists():
                 try:
                     os.kill(int(child_pid_file.read_text()), signal.SIGKILL)
                 except OSError:
                     pass
+
+    def test_cat_file_batch_translates_early_exit_broken_pipe(self):
+        import sys
+        from code_sensei import workspace
+
+        real_popen = workspace.subprocess.Popen
+
+        def exit_early(command, *args, **kwargs):
+            if "cat-file" in command and "--batch" in command:
+                return real_popen([sys.executable, "-c", "import sys; sys.exit(0)"], *args, **kwargs)
+            return real_popen(command, *args, **kwargs)
+
+        with patch.object(workspace.subprocess, "Popen", side_effect=exit_early):
+            with self.assertRaises(CodeSenseiError) as caught:
+                self.plan(read_paths=[], writable_paths=["target.py"])
+        self.assertIn(caught.exception.code, {"git_unavailable", "provider_task_snapshot_changed"})
 
     def test_cat_file_batch_cleanup_wait_is_bounded(self):
         import io

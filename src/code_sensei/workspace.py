@@ -105,11 +105,14 @@ class _DeadlineReader:
         remaining = self._deadline - time.monotonic()
         if remaining <= 0:
             _fail("git_unavailable", "The bounded Git operation could not complete.")
-        with selectors.DefaultSelector() as selector:
-            selector.register(self._fd, selectors.EVENT_READ)
-            if not selector.select(remaining):
-                _fail("git_unavailable", "The bounded Git operation could not complete.")
-        chunk = os.read(self._fd, max_bytes)
+        try:
+            with selectors.DefaultSelector() as selector:
+                selector.register(self._fd, selectors.EVENT_READ)
+                if not selector.select(remaining):
+                    _fail("git_unavailable", "The bounded Git operation could not complete.")
+            chunk = os.read(self._fd, max_bytes)
+        except OSError:
+            _fail("git_unavailable", "The bounded Git operation could not complete.")
         if not chunk:
             self._eof = True
             return False
@@ -177,11 +180,14 @@ class _DeadlineWriter:
             remaining = self._deadline - time.monotonic()
             if remaining <= 0:
                 _fail("git_unavailable", "The bounded Git operation could not complete.")
-            with selectors.DefaultSelector() as selector:
-                selector.register(self._fd, selectors.EVENT_WRITE)
-                if not selector.select(remaining):
-                    _fail("git_unavailable", "The bounded Git operation could not complete.")
-            count = os.write(self._fd, view[written:])
+            try:
+                with selectors.DefaultSelector() as selector:
+                    selector.register(self._fd, selectors.EVENT_WRITE)
+                    if not selector.select(remaining):
+                        _fail("git_unavailable", "The bounded Git operation could not complete.")
+                count = os.write(self._fd, view[written:])
+            except OSError:
+                _fail("git_unavailable", "The bounded Git operation could not complete.")
             if count <= 0:
                 _fail("git_unavailable", "The bounded Git operation could not complete.")
             written += count
@@ -242,7 +248,7 @@ def _git(path: str | Path, *args: str, data: bytes | None = None, env: dict[str,
                 aborted = True
                 _fail("provider_task_snapshot_changed", "Unexpected data after the selected Git blobs.")
             returncode = proc.wait(timeout=max(0.0, deadline - time.monotonic()))
-        except subprocess.TimeoutExpired:
+        except (subprocess.TimeoutExpired, OSError):
             aborted = True
             _terminate_and_reap(proc)
             _fail("git_unavailable", "The bounded Git operation could not complete.")
