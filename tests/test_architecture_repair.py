@@ -113,6 +113,7 @@ else:
     assert stage == "SelfReviewer"
     value = dict(summary="Review complete", clean=True, findings=[])
 Path(sys.argv[sys.argv.index("--output-last-message")+1]).write_text(json.dumps(value))
+print('{"type":"turn.started"}')
 print('{"type":"turn.completed"}')
 ''')
     binary.chmod(0o700)
@@ -422,6 +423,18 @@ class Architecture(unittest.TestCase):
             staged = json.loads(store.get_blob(result["staged_sha256"]))
             auth = json.loads(store.get_blob(result["preview_sha256"]))["authorization_subject"]
             run = result["run_id"]
+            for route in auth["resolved_routes"]:
+                budget = route["budget"]
+                self.assertEqual(budget, staged["stage_routes"][route["stage"]]["budget"])
+                self.assertEqual(budget["timeout_seconds"]["effective"], 120)
+                self.assertEqual(budget["max_calls"]["effective"], 1)
+                self.assertEqual(budget["max_retries"]["effective"], 0)
+            different = copy.deepcopy(auth)
+            different["resolved_routes"][0]["budget"]["timeout_seconds"]["effective"] += 1
+            proposal = h(dict(run_id=run, proposal_digest=staged["proposal_digest"], subject=staged["subject"]))
+            with self.assertRaises(CodeSenseiError) as mismatch:
+                _verify_staged(store, run, different, staged, proposal)
+            self.assertEqual(mismatch.exception.code, "architecture_lineage_mismatch")
             for changed in (dict(staged, stage_routes={}), dict(staged, proposal_digest="f"*64),
                             dict(staged, handoff=dict(staged["handoff"], subject={}))):
                 proposal = h(dict(run_id=run, proposal_digest=changed["proposal_digest"], subject=changed["subject"]))

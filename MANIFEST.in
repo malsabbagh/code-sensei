@@ -280,13 +280,16 @@ include src/code_sensei/resources/schemas/v2.13/story-routing.schema.json
 include src/code_sensei/resources/schemas/v2.14/advisory-output-v1.schema.json
 include src/code_sensei/resources/schemas/v2.14/candidate-handoff.schema.json
 include src/code_sensei/resources/schemas/v2.14/effective-workflow-v1.schema.json
+include src/code_sensei/resources/schemas/v2.14/effective-workflow-v2.schema.json
 include src/code_sensei/resources/schemas/v2.14/implementation-plan-v1.schema.json
 include src/code_sensei/resources/schemas/v2.14/integrity-receipt.schema.json
 include src/code_sensei/resources/schemas/v2.14/local-sanitization.schema.json
 include src/code_sensei/resources/schemas/v2.14/persona-overlay-v1.schema.json
+include src/code_sensei/resources/schemas/v2.14/persona-overlay-v2.schema.json
 include src/code_sensei/resources/schemas/v2.14/prepared-task-v1.schema.json
 include src/code_sensei/resources/schemas/v2.14/repair-findings-v1.schema.json
 include src/code_sensei/resources/schemas/v2.14/staged-workflow-config-v1.schema.json
+include src/code_sensei/resources/schemas/v2.14/staged-workflow-config-v2.schema.json
 include src/code_sensei/resources/schemas/v2.14/worker-proposal-v1.schema.json
 include src/code_sensei/resources/schemas/v2.2/capabilities-view.schema.json
 include src/code_sensei/resources/schemas/v2.2/check-binding.schema.json
@@ -368,6 +371,7 @@ include src/code_sensei/runtime_qualification.py
 include src/code_sensei/sanitization.py
 include src/code_sensei/sensei_ports.py
 include src/code_sensei/session_sharing.py
+include src/code_sensei/staged_evidence.py
 include src/code_sensei/staged_runner.py
 include src/code_sensei/staged_workflow.py
 include src/code_sensei/steps.py
@@ -444,6 +448,7 @@ include tests/fixtures/reviewsensei/approved.yml
 include tests/fixtures/reviewsensei/clean.json
 include tests/fixtures/runtime-prior-contracts.json
 include tests/fixtures/runtime_canary.py
+include tests/fixtures/staged-prelaunch-5e0dc2e.json
 include tests/fixtures/tiny_project/calc.py
 include tests/fixtures/tiny_project/test_calc.py
 include tests/fixtures/v1-canonical.json

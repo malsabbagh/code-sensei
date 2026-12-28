@@ -22,7 +22,7 @@ from code_sensei.staged_runner import (
     replay_staged_workflow,
     run_staged_workflow,
 )
-from code_sensei.staged_workflow import STAGE_CONFIG_SCHEMA
+from code_sensei.staged_workflow import STAGE_CONFIG_SCHEMA, STAGE_CONFIG_SCHEMA_V2
 from code_sensei.store import Store
 from code_sensei.errors import CodeSenseiError
 from code_sensei.validation import canonical_bytes
@@ -182,6 +182,500 @@ class StagedRunnerTest(unittest.TestCase):
         self.store = Store(self.root / "state")
         self.addCleanup(self.store.close)
         self.addCleanup(self._tmp.cleanup)
+
+    def test_pinned_source_covers_large_file_and_late_paths(self):
+        from code_sensei.staged_runner import _read_pinned_source_snippets
+
+        repo, _ = _init_repo(self.root)
+        wide = ("é" * 117_184).encode("utf-8")
+        (repo / "src" / "a.txt").write_bytes(wide)
+        for index in range(100):
+            (repo / "src" / f"z-{index:03}.txt").write_text(str(index), encoding="utf-8")
+        _git(repo, "add", "src")
+        _git(repo, "commit", "-m", "Large source fixture")
+        base = _git(repo, "rev-parse", "HEAD")
+        (repo / "src" / "a.txt").write_bytes(b"uncommitted")
+        rows = _read_pinned_source_snippets(repo, base, ["src", "src/a.txt"])
+        self.assertEqual(len(rows), 102)
+        self.assertEqual(rows[0]["content"].encode(), wide)
+        self.assertEqual(rows[0]["sha256"], hashlib.sha256(wide).hexdigest())
+        self.assertEqual(rows[-1]["content"], "99")
+
+    def test_incomplete_source_refuses_before_any_stage(self):
+        repo, _ = _init_repo(self.root)
+        selected = repo / "src" / "a.txt"
+        dispatch = mock.Mock(side_effect=AssertionError("no partial dispatch"))
+        for raw, code in (
+            (b"x" * (256 * 1024 + 1), "stage_input_capacity"),
+            (b"not\x00text", "stage_source_unsupported"),
+            (b"invalid \xff", "stage_source_unsupported"),
+        ):
+            with self.subTest(code=code, size=len(raw)):
+                selected.write_bytes(raw)
+                _git(repo, "add", "src")
+                _git(repo, "commit", "-m", "Unsupported source fixture")
+                with self.assertRaises(CodeSenseiError) as caught:
+                    run_staged_workflow(
+                        self.store, repository=repo, base_commit=_git(repo, "rev-parse", "HEAD"),
+                        config=_config(), task=_task(), run_id=str(uuid.uuid4()),
+                        operation_key=f"source-{len(raw)}", stage_executor=dispatch,
+                    )
+                self.assertEqual(caught.exception.code, code)
+                self.assertEqual(caught.exception.effect_outcome, "not_sent")
+                dispatch.assert_not_called()
+
+    def test_one_multibyte_source_over_the_whole_field_bound_stops_before_paging(self):
+        repo, _ = _init_repo(self.root)
+        raw = ("é" * 524288 + "\n").encode("utf-8")
+        (repo / "src" / "large.txt").write_bytes(raw)
+        _git(repo, "add", "src")
+        _git(repo, "commit", "-m", "One oversized source field")
+        executor = mock.Mock(side_effect=AssertionError("an incomplete request must not be sent"))
+        with self.assertRaises(CodeSenseiError) as caught:
+            run_staged_workflow(
+                self.store, repository=repo, base_commit=_git(repo, "rev-parse", "HEAD"),
+                config=_config(), task=_task(), run_id=str(uuid.uuid4()),
+                operation_key="whole-source-field", stage_executor=executor,
+                invocation={"max_source_bytes": 2097152, "max_input_bytes": 3145728},
+            )
+        error = caught.exception
+        self.assertEqual((error.code, error.effect_outcome), ("stage_input_capacity", "not_sent"))
+        self.assertEqual(error.recovery[0]["field"], "whole_source_utf8_bytes")
+        self.assertEqual(error.recovery[0]["required_bytes"], 1048577)
+        self.assertEqual(error.recovery[0]["allowed_bytes"], 1048576)
+        self.assertEqual(error.recovery[0]["max_source_bytes"], 2097152)
+        self.assertIn("before paging", error.message)
+        executor.assert_not_called()
+
+    def test_stage_operational_fields_resolve_independently(self):
+        from code_sensei.persona_workflow import explain_staged_workflow
+
+        cfg = _config()
+        cfg["schema"] = STAGE_CONFIG_SCHEMA_V2
+        cfg["default_route"]["max_input_bytes"] = 600_000
+        cfg["stage_overrides"]["Coder"]["timeout_seconds"] = 900
+        (self.root / ".sensei.yml").write_text(
+            "schema: 1\nllm:\n  default:\n    timeout_seconds: 801\n"
+            "  tools:\n    code:\n      default:\n        max_source_bytes: 500000\n"
+            "      stages:\n        coder:\n          timeout_seconds: 802\n"
+            "          max_calls: 1\n", encoding="utf-8",
+        )
+        env = {"SENSEI_TIMEOUT_SECONDS": "803", "SENSEI_CODE_TIMEOUT_SECONDS": "804",
+               "SENSEI_CODE_CODER_TIMEOUT_SECONDS": "3601", "SENSEI_CODE_MAX_RETRIES": "0"}
+        with mock.patch.dict(os.environ, env, clear=True):
+            wf = explain_staged_workflow(cfg, repository=self.root, workflow_version=2)
+            plan, coder, review = [s["route"]["budget"] for s in wf["stages"]]
+            self.assertEqual(plan["timeout_seconds"]["effective"], 804)
+            self.assertEqual(coder["timeout_seconds"]["effective"], 3601)
+            self.assertEqual(coder["max_source_bytes"]["source"], "shared.tool")
+            self.assertEqual(coder["max_input_bytes"]["source"], "native.tool")
+            self.assertEqual(coder["max_calls"]["effective"], 1)
+            self.assertEqual(review["max_retries"]["effective"], 0)
+            other = explain_staged_workflow(cfg, repository=self.root, invocation={"timeout_seconds": 3602},
+                                            workflow_version=2)
+            self.assertNotEqual(other["effective_workflow_digest"], wf["effective_workflow_digest"])
+            budget = other["stages"][1]["route"]["budget"]
+            self.assertEqual(budget["timeout_seconds"], {
+                "requested": 3602, "effective": 3602, "default": 300, "source": "invocation",
+            })
+
+    def test_large_context_reaches_one_complete_planner_launch_with_opt_in(self):
+        repo, _ = _init_repo(self.root)
+        for n in range(5):
+            (repo / "src" / f"wide{n}.txt").write_text("some fixture lines\n" * 12_000, encoding="utf-8")
+        _git(repo, "add", "src")
+        _git(repo, "commit", "-m", "Selected source pages")
+        settings = {"max_source_bytes": 2_000_000, "max_input_bytes": 2_000_000}
+        executor = mock.Mock(side_effect=RuntimeError("stop after inspection"))
+        with self.assertRaisesRegex(RuntimeError, "stop after inspection"):
+            run_staged_workflow(
+                self.store, repository=repo, base_commit=_git(repo, "rev-parse", "HEAD"),
+                config=_config(), task=_task(), run_id=str(uuid.uuid4()),
+                operation_key="many-sources", stage_executor=executor, invocation=settings,
+            )
+        executor.assert_called_once()
+        payload = executor.call_args.kwargs["envelope"]["payload"]
+        seen = {row["path"] for row in payload["source_snippets"]}
+        self.assertTrue({f"src/wide{n}.txt" for n in range(5)} <= seen)
+        self.assertEqual(payload["source_coverage"]["files"], len(seen))
+        self.assertGreater(len(payload["source_coverage"]["batches"]), 1)
+
+    def test_prompt_limit_uses_the_complete_projected_source_not_raw_json(self):
+        repo, _ = _init_repo(self.root)
+        local_part = "synthetic-contact-atlas-long-sample"
+        raw = f"{local_part}@example.invalid\n" * 600
+        limit = 24000
+        self.assertEqual(len(raw.encode()), 31200)
+        self.assertGreater(len(raw.encode()), limit)
+        (repo / "src" / "contacts.txt").write_text(raw, encoding="utf-8")
+        _git(repo, "add", "src")
+        _git(repo, "commit", "-m", "Public placeholder fixture")
+        executor = mock.Mock(side_effect=RuntimeError("stop after measured prompt"))
+        with self.assertRaisesRegex(RuntimeError, "stop after measured prompt"):
+            run_staged_workflow(
+                self.store, repository=repo, base_commit=_git(repo, "rev-parse", "HEAD"),
+                config=_config(), task=_task(), run_id=str(uuid.uuid4()), operation_key="projected-budget",
+                stage_executor=executor, invocation={"max_input_bytes": limit},
+            )
+        executor.assert_called_once()
+        payload = executor.call_args.kwargs["envelope"]["payload"]
+        self.assertTrue(payload["source_coverage"]["complete"])
+        projected = next(r for r in payload["source_snippets"] if r["path"] == "src/contacts.txt")
+        self.assertNotIn("example.invalid", projected["content"])
+        self.assertEqual(len(projected["content"].splitlines()), 600)
+
+    def test_wire_limit_applies_after_whole_source_projection(self):
+        from code_sensei.staged_runner import _format_stage_prompt, _packet_budget
+        from code_sensei.staged_workflow import _build_envelope
+        from code_sensei.validation import MAX_STAGE_WIRE_BYTES, stage_wire_bytes
+
+        content = "\n" * 800000
+        snippets = [{"path": f"file{i}", "content": content,
+                     "sha256": hashlib.sha256(content.encode()).hexdigest()} for i in range(6)]
+        payload = {"source_snippets": snippets, "chat_history_included": False}
+        self.assertLess(sum(len(s["content"].encode()) for s in snippets), MAX_STAGE_WIRE_BYTES)
+        self.assertGreater(len(json.dumps(payload).encode()), MAX_STAGE_WIRE_BYTES)
+
+        def project(full):
+            for index, item in enumerate(full["source_snippets"]):
+                self.assertEqual(item["content"], content)
+                item["content"] = f"projected {index}"
+            return full
+
+        args = dict(stage="ImplementationPlanner", subject={}, upstream=[], payload=payload, input_version=2)
+        envelope = _build_envelope(**args, sanitizer=project)
+        self.assertEqual(envelope["payload"]["source_coverage"]["files"], 6)
+        self.assertLess(len(stage_wire_bytes(envelope)), MAX_STAGE_WIRE_BYTES)
+        with self.assertRaises(CodeSenseiError) as overflow:
+            _build_envelope(**args, sanitizer=lambda full: full)
+        self.assertEqual(overflow.exception.code, "stage_input_capacity")
+        detail = overflow.exception.recovery[0]
+        self.assertEqual(detail["field"], "stage_wire_bytes")
+        self.assertEqual(detail["allowed_bytes"], MAX_STAGE_WIRE_BYTES)
+        self.assertGreater(detail["required_bytes"], 9600000)
+        self.assertFalse(detail["complete"])
+        route = {"budget": {"max_input_bytes": {"effective": 7500000}}}
+        runtime = {"prompt_text": "π instruction"}
+        budget = _packet_budget(args["stage"], route, runtime)
+        with self.assertRaises(CodeSenseiError) as framed:
+            _build_envelope(**args, sanitizer=lambda full: full, _packet_budget=budget)
+        prompt = _format_stage_prompt(args["stage"], {}, system_instruction=runtime["prompt_text"])
+        expected = detail["required_bytes"] + len(prompt.encode()) - 2
+        recovery = framed.exception.recovery[0]
+        self.assertEqual((recovery["field"], recovery["required_bytes"], recovery["allowed_bytes"]),
+                         ("max_input_bytes", expected, 7500000))
+
+    def test_source_preflight_cannot_overestimate_reused_outbound_labels(self):
+        from code_sensei.sanitization import SanitizationSession
+        from code_sensei.staged_evidence import StageInputBudget
+        from code_sensei.staged_workflow import _build_envelope, preflight_source_input
+        from code_sensei.validation import stage_wire_size
+
+        labels = [f"item{i}@example.invalid" for i in range(10)]
+        text = "\n".join(labels + [labels[-1]] * 200)
+        rows = [{"path": "src/fixture", "content": text, "sha256": hashlib.sha256(text.encode()).hexdigest()}]
+        for stage, advisory in (("ImplementationPlanner", False), ("Coder", False), ("Audit", True)):
+            with self.subTest(stage=stage):
+                outbound = SanitizationSession(task_scope="outbound")
+                outbound.sanitize_text(labels[-1], path_label="earlier-stage")
+                payload = {"chat_history_included": False}
+                if advisory:
+                    payload["projected_reads"] = {"source.snippets": rows}
+                else:
+                    payload["source_snippets" if stage == "ImplementationPlanner" else "read_context"] = rows
+                args = dict(stage=stage, is_advisory=advisory, input_version=2, subject={}, upstream=[],
+                            payload=payload, sanitizer=outbound)
+                actual = _build_envelope(**args)
+                self.assertIn("<<CS_EMAIL_1>>", json.dumps(actual))
+                limit = stage_wire_size(actual)
+                self.assertEqual(_build_envelope(**args, _packet_budget=StageInputBudget(limit)), actual)
+                with self.assertRaises(CodeSenseiError) as exc:
+                    _build_envelope(**args, _packet_budget=StageInputBudget(limit - 1))
+                self.assertEqual(exc.exception.code, "stage_input_capacity")
+                preflight_source_input(stage, rows, is_advisory=advisory,
+                                       sanitizer=SanitizationSession(task_scope="preview"),
+                                       budget=StageInputBudget(limit, lower_bound=True))
+
+    def test_preview_cannot_charge_a_bare_value_already_masked_in_task_metadata(self):
+        from code_sensei.sanitization import SanitizationSession
+        from code_sensei.staged_evidence import StageInputBudget
+        from code_sensei.staged_workflow import _build_envelope, preflight_source_input
+        from code_sensei.validation import stage_wire_size
+
+        value = "ordinary synthetic fixture value"
+        text = (value + "\n") * 100
+        rows = [{"path": "src/file", "content": text, "sha256": hashlib.sha256(text.encode()).hexdigest()}]
+        live = SanitizationSession(task_scope="outbound")
+        live.sanitize_text(f'password = "{value}"', path_label="earlier-stage")
+        packet = _build_envelope(stage="Coder", subject={}, upstream=[], input_version=2, sanitizer=live,
+                                 payload={"read_context": rows, "chat_history_included": False})
+        self.assertNotIn(value, json.dumps(packet))
+        preflight_source_input("Coder", rows, is_advisory=False,
+                               sanitizer=SanitizationSession(task_scope="preview"),
+                               budget=StageInputBudget(stage_wire_size(packet), lower_bound=True))
+
+    def test_preview_accepts_short_utf8_lines_near_page_boundary_with_seeded_session(self):
+        from code_sensei.sanitization import SanitizationSession
+        from code_sensei.staged_evidence import DEFAULT_SOURCE_BYTES, StageInputBudget
+        from code_sensei.staged_workflow import _build_envelope, preflight_source_input
+        from code_sensei.validation import stage_wire_size
+
+        short_line = "café αβ\n"
+        # Fill just past one page boundary using short literal UTF-8 lines that preflight retains.
+        count = (DEFAULT_SOURCE_BYTES // len(short_line.encode("utf-8"))) + 10
+        text = short_line * count
+        rows = [{"path": "src/short.txt", "content": text, "sha256": hashlib.sha256(text.encode("utf-8")).hexdigest()}]
+        live = SanitizationSession(task_scope="outbound")
+        for idx in range(5):
+            live.sanitize_text(f"seed{idx}@example.invalid", path_label="earlier-stage")
+        actual = _build_envelope(
+            stage="Coder", subject={}, upstream=[], input_version=2, sanitizer=live,
+            payload={"read_context": rows, "chat_history_included": False},
+        )
+        self.assertGreater(len(actual["payload"]["source_coverage"]["batches"]), 1)
+        preflight_source_input(
+            "Coder", rows, is_advisory=False,
+            sanitizer=SanitizationSession(task_scope="preview"),
+            budget=StageInputBudget(stage_wire_size(actual), lower_bound=True),
+        )
+
+    def test_coder_source_alone_can_block_before_planner_without_raw_size_guess(self):
+        repo, _ = _init_repo(self.root)
+        raw = ("π line\n" * 6000).encode()
+        (repo / "src" / "complete.txt").write_bytes(raw)
+        _git(repo, "add", "src")
+        _git(repo, "commit", "-m", "Complete source must fit downstream reader")
+        cfg = _config()
+        cfg["schema"] = STAGE_CONFIG_SCHEMA_V2
+        cfg["stage_overrides"]["Coder"]["max_input_bytes"] = 24000
+        executor = mock.Mock(side_effect=AssertionError("unexpected planner launch"))
+        run_id = str(uuid.uuid4())
+        with self.assertRaises(CodeSenseiError) as caught:
+            run_staged_workflow(
+                self.store, repository=repo, base_commit=_git(repo, "rev-parse", "HEAD"), config=cfg, task=_task(),
+                run_id=run_id, operation_key="downstream-budget", stage_executor=executor,
+            )
+        self.assertEqual(caught.exception.code, "stage_input_capacity")
+        detail = caught.exception.recovery[0]
+        self.assertEqual((detail["stage"], detail["field"], detail["allowed_bytes"]),
+                         ("Coder", "max_input_bytes", 24000))
+        self.assertGreater(detail["required_bytes"], len(raw))
+        self.assertTrue(detail["lower_bound"])
+        executor.assert_not_called()
+
+    def test_stage_limits_fail_before_launch_and_turns_follow_the_profile(self):
+        from code_sensei.persona_workflow import explain_staged_workflow
+
+        cfg = _config()
+        cfg["stage_overrides"]["ImplementationPlanner"]["provider_options"] = {"claude-code": {"max_turns": 7}}
+        wf = explain_staged_workflow(cfg, workflow_version=2)
+        limits = [row["route"]["budget"] for row in wf["stages"]]
+        self.assertEqual(limits[0]["max_turns"]["effective"], 7)
+        self.assertNotIn("max_turns", limits[1])
+        self.assertEqual(limits[2]["max_turns"]["effective"], 3)
+        repo, base = _init_repo(self.root)
+        executor = mock.Mock(side_effect=AssertionError("unexpected launch"))
+        for index, (limits, error) in enumerate((
+            ({"max_calls": 0}, "stage_call_capacity"),
+            ({"max_input_bytes": 1}, "stage_input_capacity"),
+            ({"max_output_tokens": 1024}, "llm_route_incompatible"),
+            ({"max_retries": -1}, "llm_route_invalid"),
+            ({"max_input_bytes": True}, "llm_route_invalid"),
+        )):
+            with self.subTest(limits=limits), self.assertRaises(CodeSenseiError) as caught:
+                run_staged_workflow(
+                    self.store, repository=repo, base_commit=base, config=cfg, task=_task(),
+                    run_id=str(uuid.uuid4()), operation_key=f"capacity-{index}", stage_executor=executor,
+                    invocation=limits,
+                )
+            self.assertEqual(caught.exception.code, error)
+        executor.assert_not_called()
+
+    def test_completed_stage_rejects_different_input_or_finish_reason(self):
+        from code_sensei.staged_runner import _completion, _read_completed_wire
+
+        wire_sha = self.store.put_blob(b'{"clean":true,"findings":[],"summary":"clean"}')["sha256"]
+        fp = "a" * 64
+        entry = {"wire_blob_sha": wire_sha, **_completion(fp, wire_sha, "end_turn")}
+        self.assertEqual(_read_completed_wire(self.store, entry, fp)[0]["findings"], [])
+        qualified = "structured_output.tool_use"
+        saved = {**entry, **_completion(fp, wire_sha, qualified)}
+        self.assertEqual(_read_completed_wire(self.store, saved, fp)[1], qualified)
+        with self.assertRaises(CodeSenseiError) as bare:
+            _read_completed_wire(self.store, {**entry, **_completion(fp, wire_sha, "tool_use")}, fp)
+        self.assertEqual(bare.exception.code, "stage_output_incomplete")
+        for change, expected in (({}, "b" * 64), ({"finish_reason": "length"}, fp),
+                                 ({"completion_digest": "0"*64}, fp)):
+            with self.assertRaises(CodeSenseiError):
+                _read_completed_wire(self.store, {**entry, **change}, expected)
+
+    def test_source_paging_stops_before_appending_a_row_over_the_wire_limit(self):
+        from code_sensei import staged_evidence as evidence
+        from code_sensei.errors import CodeSenseiError
+
+        content = "é" * 4
+        rows = [{"content": content, "path": str(i), "sha256": "a" * 64} for i in range(3)]
+        with mock.patch.object(evidence, "MAX_STAGE_WIRE_BYTES", 16), mock.patch.object(
+            evidence, "projected_utf8_pages", wraps=evidence.projected_utf8_pages,
+        ) as pages:
+            with self.assertRaises(CodeSenseiError) as failure:
+                evidence.project_source_batches(rows)
+            self.assertEqual(failure.exception.code, "stage_input_capacity")
+            self.assertTrue(failure.exception.recovery[0]["lower_bound"])
+            self.assertEqual(pages.call_count, 2)
+        with mock.patch.object(evidence, "MAX_STAGE_WIRE_BYTES", 16):
+            with self.assertRaises(CodeSenseiError) as staged_failure:
+                evidence.project_source_batches(rows, stage="Coder", max_input_bytes=10)
+            detail = staged_failure.exception.recovery[0]
+            self.assertEqual((detail["field"], detail["stage"], detail["lower_bound"], detail["allowed_bytes"]),
+                             ("max_input_bytes", "Coder", True, 10))
+
+    def test_stage_budget_separates_raw_source_limit_from_wire_ceiling(self):
+        from code_sensei.llm_routing import SelectedRoute
+        from code_sensei.staged_evidence import stage_budget
+        from code_sensei.validation import MAX_STAGE_WIRE_BYTES
+
+        raw_ok = SelectedRoute(
+            provider="openai", model="synthetic", provider_source="native.stage", model_source="native.stage",
+            operational={"max_source_bytes": (MAX_STAGE_WIRE_BYTES + 1024, "invocation")},
+        )
+        budget = stage_budget(raw_ok, launches=1)
+        self.assertEqual(budget["max_source_bytes"]["effective"], MAX_STAGE_WIRE_BYTES + 1024)
+        from code_sensei.staged_evidence import MAX_RETAINED_SOURCE_BYTES
+
+        raw_capped = SelectedRoute(
+            provider="openai", model="synthetic", provider_source="native.stage", model_source="native.stage",
+            operational={"max_source_bytes": (MAX_RETAINED_SOURCE_BYTES + 1024, "invocation")},
+        )
+        capped = stage_budget(raw_capped, launches=1)["max_source_bytes"]
+        self.assertEqual(capped["requested"], MAX_RETAINED_SOURCE_BYTES + 1024)
+        self.assertEqual(capped["effective"], MAX_RETAINED_SOURCE_BYTES)
+        wire_bad = SelectedRoute(
+            provider="openai", model="synthetic", provider_source="native.stage", model_source="native.stage",
+            operational={"max_input_bytes": (MAX_STAGE_WIRE_BYTES + 1, "invocation")},
+        )
+        with self.assertRaises(CodeSenseiError) as caught:
+            stage_budget(wire_bad, launches=1)
+        self.assertEqual(caught.exception.code, "stage_input_capacity")
+
+    def test_read_pinned_sources_enforces_peak_retained_source_ceiling_before_reading(self):
+        from code_sensei import staged_evidence as evidence
+
+        repo, _ = _init_repo(self.root)
+        (repo / "src" / "a.txt").write_text("x" * 20, encoding="utf-8")
+        (repo / "src" / "b.txt").write_text("y" * 20, encoding="utf-8")
+        _git(repo, "add", "src")
+        _git(repo, "commit", "-m", "Two small files")
+        head = _git(repo, "rev-parse", "HEAD")
+        real_git = evidence.git
+
+        def no_cat_file(repo_path, *args, **kwargs):
+            if args and args[0] == "cat-file":
+                raise AssertionError("must reject before reading blobs")
+            return real_git(repo_path, *args, **kwargs)
+
+        with (mock.patch.object(evidence, "MAX_RETAINED_SOURCE_BYTES", 30),
+              mock.patch.object(evidence, "git", side_effect=no_cat_file)):
+            with self.assertRaises(CodeSenseiError) as caught:
+                evidence.read_pinned_sources(repo, head, ["src/a.txt", "src/b.txt"], max_source_bytes=1024)
+        self.assertEqual(caught.exception.code, "stage_input_capacity")
+        self.assertEqual(caught.exception.recovery[0]["field"], "max_retained_source_bytes")
+
+    def test_retained_evidence_verifier_checks_store_blob_and_meta(self):
+        from code_sensei.staged_runner import _retained_evidence_verifier, _retain_check_diagnostics
+
+        report = {
+            "schema": "sensei.code.assertion-failure/1.0", "check_id": "chk-1", "outcome_ids": ["O1"],
+            "expected": {"messages": ["ok"]}, "observed": {"messages": ["bad"]},
+        }
+        meta = {"chk-1": {"classification": "repairable_product_failure", "mandatory": True,
+                          "reason": "assertion_report", "excerpt": "", "assertion_data": report}}
+        _retain_check_diagnostics(self.store, meta, task_scope="verify-retained")
+        sha = meta["chk-1"]["diagnostic_sha256"]
+        verifier = _retained_evidence_verifier(self.store, meta)
+        self.assertTrue(verifier({"check_id": "chk-1", "diagnostic_sha256": sha}))
+        self.assertFalse(verifier({"check_id": "chk-1", "diagnostic_sha256": "0" * 64}))
+        self.assertFalse(verifier({"check_id": "unknown", "diagnostic_sha256": sha}))
+        meta["chk-1"]["mandatory"] = False
+        self.assertFalse(verifier({"check_id": "chk-1", "diagnostic_sha256": sha}))
+
+    def test_check_diagnostic_capacity_preserves_observation_and_blocks_repair(self):
+        from code_sensei.staged_runner import _ASSERTION_REPORT, _run_independent_checks_with_diagnostics
+
+        repo, _ = _init_repo(self.root)
+        script = repo / "tests" / "fail_report.py"
+        script.write_text(
+            "import json\n"
+            "print(json.dumps({'schema': 'sensei.code.assertion-failure/1.0', 'check_id': 'chk-cap', "
+            "'outcome_ids': ['O1'], 'expected': 1, 'observed': 2}))\n"
+            "raise SystemExit(1)\n", encoding="utf-8",
+        )
+        _git(repo, "add", "tests/fail_report.py")
+        _git(repo, "commit", "-m", "Failing assertion report")
+        head = _git(repo, "rev-parse", "HEAD")
+        tree = _git(repo, "rev-parse", "HEAD^{tree}")
+        checks = [{
+            "check_id": "chk-cap", "kind": "test", "phase": "candidate", "mandatory": True,
+            "outcome_ids": ["O1"], "command": ["python3", "tests/fail_report.py"],
+            "repair_evidence": _ASSERTION_REPORT,
+        }]
+        with mock.patch(
+            "code_sensei.staged_runner._retain_check_diagnostics",
+            side_effect=CodeSenseiError("document_too_large", "expanded past limit"),
+        ):
+            obs, meta = _run_independent_checks_with_diagnostics(
+                repo, checks, phase="candidate", commit=head, tree=tree, diagnostic_store=self.store,
+            )
+        self.assertEqual(len(obs), 1)
+        self.assertEqual(obs[0]["check_id"], "chk-cap")
+        self.assertEqual(meta["chk-cap"]["classification"], "nonrepairable_product_failure")
+        self.assertEqual(meta["chk-cap"]["reason"], "assertion_evidence_capacity")
+
+    def test_assertion_failure_evidence_rejects_non_object_json(self):
+        from code_sensei.staged_runner import _ASSERTION_REPORT, _assertion_failure_evidence
+
+        chk = {"check_id": "chk-1", "outcome_ids": ["O1"], "repair_evidence": _ASSERTION_REPORT}
+        for raw in (b"null", b"[{}]", b"[]", b"123"):
+            with self.subTest(raw=raw):
+                self.assertEqual(
+                    _assertion_failure_evidence(chk, entry=None, exit_code=1, stdout=raw, stderr=b""),
+                    (None, None),
+                )
+        for fake in (None, [{}]):
+            with self.subTest(decoded=fake), mock.patch(
+                "code_sensei.staged_runner.loads_stage_wire", return_value=fake,
+            ):
+                self.assertEqual(
+                    _assertion_failure_evidence(chk, entry=None, exit_code=1, stdout=b"{}", stderr=b""),
+                    (None, None),
+                )
+
+    def test_source_batches_cover_one_request_with_no_duplicate_bytes(self):
+        from code_sensei.staged_evidence import project_source_batches
+
+        files = {"a": "first\n", "b": "ب" * 160_001, "c": "", "d": "last\n"}
+        snippets = [
+            {"path": path, "content": body, "sha256": hashlib.sha256(body.encode()).hexdigest()}
+            for path, body in files.items()
+        ]
+        pieces, manifest = project_source_batches(snippets)
+        self.assertTrue(manifest["complete"])
+        self.assertEqual(manifest["files"], 4)
+        self.assertEqual(manifest["source_bytes"], sum(len(t.encode()) for t in files.values()))
+        self.assertGreater(len(manifest["batches"]), 1)
+        self.assertEqual(
+            [i for b in manifest["batches"] for i in range(b["start"], b["stop"])],
+            list(range(len(pieces))),
+        )
+        for path, content in files.items():
+            selected = [piece for piece in pieces if piece["path"] == path]
+            self.assertTrue(selected)
+            self.assertEqual("".join(row["content"] for row in selected), content)
+            self.assertTrue(all(row["sha256"] == hashlib.sha256(row["content"].encode()).hexdigest() for row in selected))
+        self.assertEqual(manifest, project_source_batches(snippets)[1])
+        changed = copy.deepcopy(snippets)
+        changed[-1]["content"] = "new"
+        self.assertNotEqual(manifest["digest"], project_source_batches(changed)[1]["digest"])
 
     def test_native_qualification_omission_preserves_original_replay_identity(self):
         from code_sensei.staged_workflow import validate_stage_config
@@ -395,6 +889,13 @@ class StagedRunnerTest(unittest.TestCase):
         self.assertEqual(result["attempts"], 2)
         self.assertEqual(result["repairs_performed"], 1)
         self.assertEqual(result["total_model_calls"], 5)  # 1 planner + 2 coder + 2 self-reviewer
+        inventory = json.loads(self.store.get_blob(result["source_coverage"]["manifest_sha256"]))
+        self.assertTrue(inventory["complete"])
+        self.assertEqual(inventory["files"], len(inventory["entries"]))
+        self.assertEqual(len(result["stage_completions"]), 5)
+        for terminal in result["stage_completions"].values():
+            self.assertEqual(terminal["finish_reason"], "completed")
+            self.assertEqual(len(terminal["completion_digest"]), 64)
         self.assertEqual(len(calls), 5)
         self.assertIsNotNone(result["handoff"])
         self.assertFalse(result["handoff"]["qa_passed"])
@@ -824,6 +1325,36 @@ class StagedRunnerTest(unittest.TestCase):
         self.assertEqual(ctx.exception.code, "sanitization_rejected")
         self.assertFalse(invoked)
 
+    def test_claude_rejects_invalid_utf8_inside_a_successful_terminal(self):
+        from dataclasses import replace
+
+        terminal = json.dumps({"type": "result", "subtype": "success", "is_error": False,
+                               "structured_output": {"clean": True, "summary": "π✓", "findings": []}},
+                              ensure_ascii=False)
+        valid = _proc_result(terminal)
+        invalid = replace(valid, stdout=valid.stdout.replace("✓".encode(), b"\xff!!"))
+        args = {"stage": "SelfReviewer", "model": "synthetic", "envelope": {}, "timeout_seconds": 30}
+        with (mock.patch("code_sensei.staged_runner.shutil.which", return_value="claude"),
+              mock.patch("code_sensei.staged_runner.run_bounded", side_effect=[valid, invalid]) as run):
+            self.assertEqual(_dispatch_claude_code(**args)["output"]["summary"], "π✓")
+            with self.assertRaises(CodeSenseiError) as caught:
+                _dispatch_claude_code(**args)
+            self.assertEqual((caught.exception.code, caught.exception.effect_outcome),
+                             ("stage_output_incomplete", "unknown"))
+            self.assertEqual(run.call_count, 2)
+
+    def test_claude_rejects_any_record_after_clean_result(self):
+        terminal = json.dumps({"type": "result", "subtype": "success", "is_error": False,
+                               "structured_output": {"clean": True, "summary": "clean", "findings": []}})
+        for tail in ('{"type":"assistant"}', "[]", "null", '{"type":', terminal):
+            stream = _proc_result(terminal + "\n\n" + tail, exit_code=0)
+            with self.subTest(tail=tail), mock.patch("code_sensei.staged_runner.shutil.which", return_value="claude"), \
+                    mock.patch("code_sensei.staged_runner.run_bounded", return_value=stream):
+                with self.assertRaises(CodeSenseiError) as caught:
+                    _dispatch_claude_code(stage="SelfReviewer", model="sonnet", envelope={}, timeout_seconds=30)
+                self.assertEqual((caught.exception.code, caught.exception.effect_outcome),
+                                 ("stage_output_incomplete", "unknown"))
+
     def test_claude_code_dispatcher_parses_structured_output_tool(self) -> None:
         lines = [
             json.dumps({
@@ -881,6 +1412,214 @@ class StagedRunnerTest(unittest.TestCase):
                     _dispatch_claude_code(stage="SelfReviewer", model="sonnet", envelope={}, timeout_seconds=30)
         self.assertEqual(ctx.exception.code, "stage_provider_failed")
 
+    def test_staged_wire_cap_is_distinct_from_public_documents(self):
+        from code_sensei.validation import MAX_DOCUMENT_BYTES, loads, loads_stage_wire, stage_wire_bytes
+
+        message = {"summary": "x" * (MAX_DOCUMENT_BYTES - len(b'{"summary":""}') + 1)}
+        raw = stage_wire_bytes(message)
+        self.assertEqual(len(raw), MAX_DOCUMENT_BYTES + 1)
+        self.assertEqual(loads_stage_wire(raw), message)
+        for invalid in (b'{"value":1,"value":2}', b'{"float":0.1}', b'{"n":NaN}', b"{"):
+            with self.assertRaises(CodeSenseiError):
+                loads_stage_wire(invalid)
+        with self.assertRaises(CodeSenseiError):
+            loads(raw)
+        with self.assertRaises(CodeSenseiError):
+            canonical_bytes(message)
+
+    def test_wire_encoding_failures_use_the_same_typed_refusal_for_every_consumer(self):
+        from code_sensei import validation
+
+        for consume in (validation.stage_wire_bytes, validation.stage_wire_size, validation.stage_projection_digest):
+            with self.subTest(consumer=consume.__name__):
+                for value, code in ((10**5000, "invalid_number"), (chr(0xd800), "invalid_encoding")):
+                    with self.assertRaises(CodeSenseiError) as error:
+                        consume({"value": value})
+                    self.assertEqual(error.exception.code, code)
+                with mock.patch.object(validation.json.JSONEncoder, "iterencode", side_effect=ValueError("encode")):
+                    with self.assertRaises(CodeSenseiError) as error:
+                        consume({"value": 1})
+                    self.assertEqual(error.exception.code, "invalid_document")
+
+    def test_wire_serialization_stops_at_the_first_excess_fragment(self):
+        from code_sensei import validation
+
+        def fragments(value):
+            yield b"x" * validation.MAX_STAGE_WIRE_BYTES
+            yield b"!"
+            self.fail("serializer kept reading after reaching the limit")
+
+        with mock.patch.object(validation, "_stage_fragments", fragments):
+            with self.assertRaises(CodeSenseiError) as too_large:
+                validation.stage_wire_bytes({})
+            self.assertEqual(too_large.exception.code, "document_too_large")
+
+    def test_incomplete_terminal_cannot_approve_empty_findings(self):
+        result = {"type": "result", "subtype": "success",
+                  "structured_output": {"summary": "complete", "findings": [], "clean": True}}
+        with mock.patch("code_sensei.staged_runner.shutil.which", return_value="/usr/bin/claude"):
+            for reason in ("end_turn", "max_tokens", "length", "incomplete"):
+                with self.subTest(reason=reason), mock.patch(
+                    "code_sensei.staged_runner.run_bounded",
+                    return_value=_proc_result(json.dumps({**result, "stop_reason": reason})),
+                ) as run:
+                    args = dict(stage="SelfReviewer", model="sonnet", envelope={}, timeout_seconds=3601, max_turns=7)
+                    if reason == "end_turn":
+                        output = _dispatch_claude_code(**args)
+                        self.assertTrue(output["output"]["clean"])
+                        self.assertEqual(output["finish_reason"], reason)
+                    else:
+                        with self.assertRaises(CodeSenseiError) as caught:
+                            _dispatch_claude_code(**args)
+                        self.assertEqual(caught.exception.code, "stage_output_incomplete")
+                    command = run.call_args.args[0]
+                    self.assertEqual(command[command.index("--max-turns") + 1], "7")
+                    self.assertEqual(run.call_args.kwargs["timeout_seconds"], 3601)
+
+    def test_claude_final_assistant_reason_is_part_of_completion(self):
+        output = {"summary": "complete", "findings": [], "clean": True}
+        result = {"type": "result", "subtype": "success", "is_error": False, "structured_output": output}
+        args = dict(stage="SelfReviewer", model="synthetic", envelope={}, timeout_seconds=30)
+        intermediate = {"type": "assistant", "message": {"stop_reason": "tool_use"}}
+        for message, terminal, expected in (
+            (None, {}, None),
+            ({"stop_reason": "max_tokens"}, {}, None),
+            ({"stop_reason": "max_tokens"}, {"stop_reason": "end_turn"}, None),
+            ({"stop_reason": "end_turn"}, {"finish_reason": "stop_sequence"}, None),
+            ({"stop_reason": "end_turn"}, {}, "end_turn"),
+            ({"stop_reason": "end_turn"}, {"finish_reason": "end_turn"}, "end_turn"),
+            ({"stop_reason": None}, {"stop_reason": "stop_sequence"}, "stop_sequence"),
+        ):
+            assistant = {"type": "assistant", "message": message}
+            stream = "\n".join(map(json.dumps, (intermediate, assistant, result | terminal)))
+            with (self.subTest(message=message, terminal=terminal),
+                  mock.patch("code_sensei.staged_runner.shutil.which", return_value="claude"),
+                  mock.patch("code_sensei.staged_runner.run_bounded", return_value=_proc_result(stream)) as run):
+                if expected:
+                    self.assertEqual(_dispatch_claude_code(**args)["finish_reason"], expected)
+                else:
+                    with self.assertRaises(CodeSenseiError) as caught:
+                        _dispatch_claude_code(**args)
+                    self.assertEqual((caught.exception.code, caught.exception.effect_outcome),
+                                     ("stage_output_incomplete", "unknown"))
+                run.assert_called_once()
+
+    def test_terminal_reasons_must_agree_and_tool_use_requires_completed_claude_output(self):
+        from code_sensei.staged_runner import _invoke_stage
+
+        output = {"summary": "complete", "findings": [], "clean": True}
+        args = dict(stage="SelfReviewer", model="synthetic", envelope={}, timeout_seconds=30)
+        init = {"type": "system", "subtype": "init", "tools": ["StructuredOutput"]}
+        success = {"type": "result", "subtype": "success", "is_error": False, "structured_output": output}
+        tool = {"stop_reason": "tool_use", "terminal_reason": "completed"}
+        with mock.patch("code_sensei.staged_runner.shutil.which", return_value="claude"):
+            for fields, expected in ((tool, "structured_output.tool_use"),
+                                     ({"stop_reason": "tool_use"}, "structured_output.tool_use"),
+                                     ({"finish_reason": "end_turn", "stop_reason": "end_turn"}, "end_turn"),
+                                     (dict(tool, finish_reason="end_turn"), None),
+                                     ({"terminal_reason": "length", "finish_reason": "end_turn"}, None),
+                                     ({"terminal_reason": "aborted_tools", "stop_reason": "tool_use"}, None),
+                                     ({"stop_reason": "tool_use", "structured_output": None}, None),
+                                     ({"stop_reason": "turn.completed"}, None)):
+                stream = "\n".join(map(json.dumps, (init, success | fields)))
+                with self.subTest(fields=fields), mock.patch(
+                    "code_sensei.staged_runner.run_bounded", return_value=_proc_result(stream),
+                ):
+                    if expected:
+                        self.assertEqual(_dispatch_claude_code(**args)["finish_reason"], expected)
+                    else:
+                        with self.assertRaises(CodeSenseiError) as caught:
+                            _dispatch_claude_code(**args)
+                        self.assertEqual(caught.exception.code, "stage_output_incomplete")
+            # Error result with tool_use must still be rejected as provider failure.
+            with mock.patch("code_sensei.staged_runner.run_bounded",
+                            return_value=_proc_result("\n".join(map(json.dumps, (
+                                init, success | {"stop_reason": "tool_use", "is_error": True},
+                            ))))):
+                with self.assertRaises(CodeSenseiError) as caught:
+                    _dispatch_claude_code(**args)
+                self.assertEqual(caught.exception.code, "stage_provider_failed")
+            # Bare assistant tool_use without a terminal result event must still be rejected.
+            bare_assistant = json.dumps({
+                "type": "assistant",
+                "message": {"stop_reason": "tool_use", "content": [{"type": "tool_use", "name": "StructuredOutput"}]},
+            })
+            with mock.patch("code_sensei.staged_runner.run_bounded",
+                            return_value=_proc_result(f"{json.dumps(init)}\n{bare_assistant}")):
+                with self.assertRaises(CodeSenseiError) as caught:
+                    _dispatch_claude_code(**args)
+                self.assertEqual(caught.exception.code, "stage_provider_failed")
+            # Native result with stop_reason=tool_use and valid structured_output still requires StructuredOutput tool init.
+            with mock.patch("code_sensei.staged_runner.run_bounded",
+                            return_value=_proc_result(json.dumps(success | {"stop_reason": "tool_use"}))):
+                with self.assertRaises(CodeSenseiError) as caught:
+                    _dispatch_claude_code(**args)
+                self.assertEqual(caught.exception.code, "stage_output_incomplete")
+            # Matching native assistant + result with no terminal_reason succeeds.
+            native_stream = "\n".join(map(json.dumps, (
+                init,
+                {"type": "assistant", "message": {"stop_reason": "tool_use"}},
+                success | {"stop_reason": "tool_use"},
+            )))
+            with mock.patch("code_sensei.staged_runner.run_bounded",
+                            return_value=_proc_result(native_stream)):
+                self.assertEqual(_dispatch_claude_code(**args)["finish_reason"], "structured_output.tool_use")
+            with mock.patch("code_sensei.staged_runner.run_bounded",
+                            return_value=_proc_result(json.dumps(success | tool))):
+                with self.assertRaises(CodeSenseiError) as caught:
+                    _dispatch_claude_code(**args)
+                self.assertEqual(caught.exception.code, "stage_output_incomplete")
+
+        for fields in (tool, {"finish_reason": "structured_output.tool_use"},
+                       {"status": "in_progress", "finish_reason": "stop"},
+                       {"finish_reason": "completed", "stop_reason": "stop"}):
+            executor = mock.Mock(return_value={"output": output, **fields})
+            with self.subTest(custom=fields):
+                with self.assertRaises(CodeSenseiError) as caught:
+                    _invoke_stage(stage="SelfReviewer", resolved_route={}, envelope={}, stage_executor=executor,
+                                  sanitizer=mock.Mock(), sanitization_mode="sanitize-and-continue",
+                                  attempt_id="synthetic", timeout_seconds=30)
+                self.assertEqual((caught.exception.code, caught.exception.effect_outcome),
+                                 ("stage_output_incomplete", "unknown"))
+                executor.assert_called_once()
+
+    def test_codex_rejects_an_unfinished_turn_after_valid_empty_findings(self):
+        def fake_run(cmd, **kwargs):
+            path = Path(cmd[cmd.index("--output-last-message") + 1])
+            path.write_text(json.dumps({"clean": True, "summary": "OK", "findings": []}), encoding="utf-8")
+            prefix = "\n".join(json.dumps(row) for row in [
+                {"type": "thread.started", "thread_id": "synthetic"},
+                *[{"type": "turn.started"}] * starts, *between, {"type": "turn.completed", **terminal},
+            ])
+            return _proc_result(prefix + "\n" + tail)
+
+        with (mock.patch("code_sensei.staged_runner.shutil.which", return_value="/usr/bin/codex"),
+              mock.patch("code_sensei.staged_runner.run_bounded", side_effect=fake_run)):
+            starts, tail, between, terminal = 1, "", [], {}
+            self.assertTrue(_dispatch_codex(
+                stage="SelfReviewer", model="synthetic", envelope={}, timeout_seconds=30,
+            )["output"]["clean"])
+            for starts, tail in ((0, ""), (2, ""), (1, '{"type":"turn.started"}'), (1, '["event"]'),
+                                 (1, "null"), (1, '{"type":')):
+                with self.subTest(starts=starts, tail=tail):
+                    with self.assertRaises(CodeSenseiError) as caught:
+                        _dispatch_codex(stage="SelfReviewer", model="synthetic", envelope={}, timeout_seconds=30)
+                    self.assertEqual(caught.exception.code, "stage_output_incomplete")
+                    self.assertEqual(caught.exception.effect_outcome, "unknown")
+            starts, tail = 1, ""
+            for terminal in ({"stop_reason": "tool_use"}, {"finish_reason": "end_turn"},
+                             {"stop_reason": "stop", "finish_reason": "completed"}):
+                with self.subTest(terminal=terminal):
+                    with self.assertRaises(CodeSenseiError) as caught:
+                        _dispatch_codex(stage="SelfReviewer", model="synthetic", envelope={}, timeout_seconds=30)
+                    self.assertEqual(caught.exception.code, "stage_output_incomplete")
+            terminal = {}
+            for between in ([None], [{"type": "thread.started", "thread_id": "other"}]):
+                with self.subTest(between=between), self.assertRaises(CodeSenseiError) as caught:
+                    _dispatch_codex(stage="SelfReviewer", model="synthetic", envelope={}, timeout_seconds=30)
+                self.assertEqual(caught.exception.code, "stage_output_incomplete")
+                self.assertEqual(caught.exception.effect_outcome, "unknown")
+
     def test_codex_dispatcher_parses_jsonl_and_reports_unknown_model(self) -> None:
         def fake_run(cmd, **kwargs):
             self.assertEqual(cmd[cmd.index("-c") + 1], 'model_reasoning_effort="xhigh"')
@@ -892,6 +1631,7 @@ class StagedRunnerTest(unittest.TestCase):
             )
             stdout = "\n".join([
                 json.dumps({"type": "thread.started", "thread_id": "thr-abc"}),
+                json.dumps({"type": "turn.started"}),
                 json.dumps({"type": "turn.completed", "usage": {"input_tokens": 200, "output_tokens": 30}}),
             ])
             return _proc_result(stdout, exit_code=0)
@@ -963,6 +1703,45 @@ class StagedRunnerTest(unittest.TestCase):
                 stage_executor=executor,
             )
         self.assertEqual(ctx.exception.code, "stage_empty_candidate")
+
+    def test_initial_coder_preserves_documented_literal_check_example(self) -> None:
+        from code_sensei.sanitization import SanitizationSession
+        from code_sensei.staged_runner import _apply_coder_changes
+
+        text = "Check labels such as `<<CK_EMAIL_1>>` identify redacted evidence only."
+        changes = [{"path": "docs/staged-workflow.md", "content": text}]
+        for edits in (changes, json.loads(json.dumps(changes))):
+            _apply_coder_changes(self.root, edits, permitted_write_scope=["docs/staged-workflow.md"],
+                                 writable_outputs=["docs/staged-workflow.md"],
+                                 sanitizer=SanitizationSession(task_scope="source"))
+            self.assertEqual((self.root / "docs/staged-workflow.md").read_text(), text)
+
+    def test_check_markers_fail_before_any_coder_write_on_fresh_and_replayed_changes(self) -> None:
+        from code_sensei.sanitization import SanitizationSession
+        from code_sensei.staged_runner import _apply_coder_changes
+
+        source = "source@example.invalid"
+        session = SanitizationSession(task_scope="outbound")
+        token = session.sanitize_text(source, path_label="source")
+        checked = SanitizationSession.for_check_evidence(task_scope="checks").sanitize_text(
+            "check@example.invalid", path_label="check",
+        )
+        self.assertEqual(checked, "<<CK_EMAIL_1>>")
+        original = self.root / "original.txt"
+        original.write_text("keep", encoding="utf-8")
+        changes = [{"path": "original.txt", "content": None},
+                   {"path": "result.txt", "content": f"copied {token} and {checked}"}]
+        scope = [entry["path"] for entry in changes]
+        for label, edits in (("fresh", changes), ("replay", json.loads(json.dumps(changes)))):
+            with self.subTest(label=label):
+                with self.assertRaises(CodeSenseiError) as error:
+                    _apply_coder_changes(self.root, edits, permitted_write_scope=scope,
+                                         writable_outputs=scope, sanitizer=session, blocked_labels={checked})
+                self.assertEqual(error.exception.code, "stage_sanitization_rehydration_failed")
+                self.assertNotIn(checked, str(error.exception))
+                self.assertNotIn(source, str(error.exception))
+                self.assertEqual(original.read_text(encoding="utf-8"), "keep")
+                self.assertFalse((self.root / "result.txt").exists())
 
     def test_negative_unmapped_placeholder_refuses_writeback(self) -> None:
         # RS-2968C2

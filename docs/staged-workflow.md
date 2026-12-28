@@ -24,6 +24,9 @@ CodeTaskInput/v1 -> PreparedTask/v1
 | Artifact / Config | Schema ID | File |
 | --- | --- | --- |
 | Routing & skill config | `sensei.code.staged-workflow-config/1` | `staged-workflow-config-v1.schema.json` |
+| Routing & skill config with budgets | `sensei.code.staged-workflow-config/2` | `staged-workflow-config-v2.schema.json` |
+| Persona overlay | `sensei.code.persona-overlay/1` | `persona-overlay-v1.schema.json` |
+| Persona overlay with budgets | `sensei.code.persona-overlay/2` | `persona-overlay-v2.schema.json` |
 | Prepared task | `sensei.code.prepared-task/1.0` | `prepared-task-v1.schema.json` |
 | Implementation plan | `sensei.code.implementation-plan/1.0` | `implementation-plan-v1.schema.json` |
 | Coder proposal | `sensei.code.worker-proposal/1.0` | `worker-proposal-v1.schema.json` |
@@ -37,7 +40,8 @@ and screened for recognizable credentials. Persistence reuses `Store.put_blob` a
 
 Every stage projection (`build_planner_input`, `build_coder_input`,
 `build_self_reviewer_input`, or `code-sensei staged-workflow project`) emits the
-exact six-key outbound envelope:
+same six keys. The example shows the default offline v1 envelope.
+Explicit v2 and runner projections use the corresponding `/2.0` schema.
 
 ```json
 {
@@ -140,6 +144,7 @@ preserving unaffected upstream receipts and retaining invalidated history:
 code-sensei --state-dir "$STATE" staged-workflow prepare-task --request task.json --key op-prep --json
 code-sensei staged-workflow resolve-route --config stage-config.json --stage Coder --available-routes routes.json --require-capability edit --json
 code-sensei staged-workflow project --stage ImplementationPlanner --request project-req.json --json
+code-sensei staged-workflow project --stage ImplementationPlanner --request project-req.json --input-version 2 --json
 code-sensei --state-dir "$STATE" staged-workflow record-plan --request plan-rec.json --key op-plan --json
 code-sensei --state-dir "$STATE" staged-workflow record-proposal --request prop-rec.json --key op-prop --json
 code-sensei --state-dir "$STATE" staged-workflow record-self-review --request sr-rec.json --key op-sr --json
@@ -161,13 +166,105 @@ separately configured live stages inside isolated detached Git worktrees:
   matches replay immediately with `replayed: true` and `new_model_calls: 0`;
   mutated subjects fail closed with `stage_subject_mismatch`, and mutated
   config/task/`max_repairs` fail closed with `stage_replay_conflict`.
-- **Single task-scoped sanitizer:** Creates one
+- **Complete source coverage.** The runner inventories the pinned regular
+  UTF-8 files under `read_scope` and `permitted_write_scope` before the first
+  stage. Each declared read scope must match a file. A write-only path may be
+  new. Missing, binary, nonregular and over-budget selections stop execution.
+  The local manifest records file count, byte totals, path hashes and content
+  hashes. `source_coverage.manifest_sha256` identifies the stored manifest.
+  The source text remains in the pinned repository.
+- **Whole-file limit before paging.** Each file passes through JSON
+  validation and screening as one UTF-8 string. This preserves the full
+  context across future page boundaries. Each string must fit 1,048,576
+  bytes. For example, a 1,048,577-byte file with a 2 MiB source budget
+  stops before dispatch. The `stage_input_capacity` recovery entry names
+  `whole_source_utf8_bytes` and reports `required_bytes`, `allowed_bytes`
+  and the separate aggregate `max_source_bytes`. Raising the aggregate
+  source or prompt budget cannot change the individual string limit.
+- **Versioned stage inputs.** The offline `project` command, service API and
+  `build_*_input` helpers default to `/1.0` envelopes. Each source row holds
+  one whole file and its hash, with no coverage field. Use `--input-version 2`
+  or `input_version=2` to request the runner's `/2.0` format. The runner
+  selects version 2 for built-in and advisory stages and includes the input
+  schema in the reuse fingerprint. This choice is independent of the
+  `explain` output version. Version 1 uses the original 1 MiB public JSON
+  limit. The version 2 CLI bounds both request files and responses at 8 MiB
+  each, including the response wrapper when `--json` is used. The Python API
+  checks the shape of an in-memory request before projection and applies the
+  wire limit to the complete projected envelope. Serialization stops before
+  appending the first fragment that would exceed the limit.
+- **Ordered source batches.** Before paging, the runner checks the projected
+  rows against the selected file count, ordered paths and source hashes.
+  Content can change during projection. A missing, duplicated or reordered
+  source stops the request. The runner packs complete files into 256 KiB
+  pages. For a larger file, consecutive pieces
+  preserve every UTF-8 character and newline. `source_coverage.entries` and
+  `batches` refer to half-open `[start, stop)` ranges in the stage's ordered
+  snippet list. Join each file's pieces in order. Every page travels in the
+  same request. A capacity error identifies the required and allowed bytes
+  so the operator can choose an explicit budget or a narrower task.
+  For v2 advisory `source.snippets`, supply the path and complete content
+  for each file. As with Planner and Coder, the projector computes a missing
+  SHA-256 and rejects a supplied digest that does not match the source.
+  No partial plan or additional launch is used to cover an overflow.
+  The `max_source_bytes` budget applies to the original file bytes. The
+  `max_input_bytes` budget applies to the complete prompt after sanitization,
+  paging, JSON encoding and framing, including the stage instruction.
+  Before the first launch the runner checks a lower bound for every source
+  reader. It counts fixed framing and file identities. Where earlier task
+  text could change a label or page boundary, it omits the variable content
+  from this estimate. A refusal identifies the stage and reports
+  `lower_bound: true`. A passing estimate does not guarantee that the full
+  prompt will fit. Each stage checks the complete sanitized, paged packet
+  before dispatch. The standalone
+  projection reports the required wire bytes and the 8 MiB wire ceiling.
+- **Independent check deadlines.** Each base or candidate check has a
+  300-second default. Set `task.check_timeout_seconds` to a positive integer
+  to choose a different deadline for both phases. The task digest binds this
+  setting. The architecture repair workflow keeps its 120-second check
+  deadline. Stage provider timeouts and `task.build.timeout_seconds` apply to
+  their respective processes.
+- **Completion evidence.** Each saved stage binds its semantic input, route,
+  budget, output hash and terminal reason. Truncation, missing output and
+  contradictory terminal events cannot supply clean findings. Declared
+  `finish_reason` and `stop_reason` must agree. For Claude, the final
+  assistant message and result must agree when both report a reason.
+  A truncated final message blocks the stage even if the result omits
+  its reason and contains valid JSON. A bare `tool_use` cannot
+  complete a stage. Claude can report it with a successful, explicitly
+  completed `StructuredOutput` result that passes the output schema. The
+  saved reason is then `structured_output.tool_use`. A completed review
+  with an empty findings array remains valid. Replay reads the frozen
+  manifest and completion records without launching a model.
+  An interrupted journal with output bytes from before completion records
+  existed returns `legacy_stage_completion_unrecorded` during reconciliation.
+  Preserve the journal and its blobs. Use the original CodeSensei version
+  to inspect the run. The new reader cannot supply a missing terminal or
+  start a replacement stage for that receipt.
+  Legacy initialization, preparation intent, preparation acknowledgment
+  and the first unsent planner intent can resume when the exact journal
+  prefix, original workflow and subject match and all counters are zero.
+  Recovery verifies any acknowledged preparation against the retained
+  prepared task. If base checks could already have run without a receipt,
+  or a launch is ambiguous, recovery holds. The next intent binds the
+  current budgets and retains `legacy_effective_workflow_digest`.
+- **Task-scoped sanitization.** The runner uses one
   `SanitizationSession(task_scope=f"staged-run:{run_id}")` applied across every
   outbound call (Planner, Coder, SelfReviewer, and repair passes) with
-  `chat_history_included: false`.
+  `chat_history_included: false`. Local size previews and retained assertion
+  diagnostics use separate sessions. Restoring an already sanitized check
+  leaves the outbound placeholder sequence identical to fresh execution.
+  Each mandatory assertion is sanitized and stored before the next check.
+  Repair reads stop with a capacity error if the evidence cannot fit.
+  Check labels such as `<<CK_EMAIL_1>>` are allocated per check. The runner
+  preserves literal text and JSON keys and records only the label counts,
+  bound to the sanitized evidence and preview. A file containing an issued
+  check label or a source token quoted in the repair evidence stops the
+  entire change set before any write or deletion, including during replay.
+  An example in a document remains editable when no such label was sent.
 - **Built-in live dispatchers:**
   - `claude-code`: invokes `claude --print --input-format text --output-format stream-json --verbose --json-schema <strict-schema> --model <model> --permission-mode dontAsk --tools "" --max-turns 3 --no-session-persistence --no-chrome --strict-mcp-config --mcp-config '{"mcpServers":{}}'` via bounded `code_sensei.process.run_bounded` (`minimal_environment(runtime_parent=True)`). Accepts `tools: ["StructuredOutput"]` in `system/init` (rejects any other tool), parses exact decimal cost strings without Python floats, and fails closed on non-zero exit, timeout, error result, missing `structured_output`, or schema violation.
-  - `codex`: invokes `codex exec --json --sandbox read-only --skip-git-repo-check --model <model> --output-schema <schema_file> --output-last-message <out_file> -` via bounded `code_sensei.process.run_bounded` (`minimal_environment(runtime_parent=True)`). Parses `thread.started` and `turn.completed`, keeps `observed_route: "unknown"` (Codex JSONL does not report model name), and validates strict JSON from `<out_file>`.
+  - The `codex` dispatcher invokes `codex exec --json --sandbox read-only --skip-git-repo-check --model <model> --output-schema <schema_file> --output-last-message <out_file> -` via bounded `code_sensei.process.run_bounded` (`minimal_environment(runtime_parent=True)`). It requires exactly one `turn.started` followed by one terminal `turn.completed` before reading strict JSON from `<out_file>`. The observed route stays `unknown` because the stream omits the model name.
   - Unsupported or unavailable routes fail closed with `stage_route_unavailable`
     (zero hidden fallback to `default_route`).
 - **Placeholder rehydration on write-back:** Before writing Coder `changes` into
@@ -327,10 +424,24 @@ observations, not proof of upstream provider deduplication or billing.
 ### CLI Surface
 
 ```sh
-code-sensei staged-workflow explain --config stage-config.json [--overlay overlay.json] [--available-routes routes.json] --json
+code-sensei staged-workflow explain --config stage-config.json [--overlay overlay.json] [--available-routes routes.json] [--workflow-version 2] --json
 code-sensei --state-dir "$STATE" staged-workflow run --repository "$REPO" --base-commit "$BASE" --config stage-config.json [--overlay overlay.json] [--base-run-id "$BASE_RUN"] --task task.json --run-id "$RUN_ID" --key op-live-1 --json
 code-sensei --state-dir "$STATE" staged-workflow replay --run-id "$RUN_ID" --json
 ```
+
+By default, `explain` keeps the closed `sensei.code.effective-workflow/1.0`
+format. Use `--workflow-version 2` or the API keyword `workflow_version=2`
+for `sensei.code.effective-workflow/2.0` with each route's requested,
+default and effective budgets and their sources. Each version hashes its
+own document. Execution and reconciliation bind the version 2 digest.
+
+Choose the input schema independently for each file. To set `timeout_seconds`,
+`max_source_bytes`, `max_input_bytes`, `max_output_tokens`, `max_calls` or
+`max_retries` directly on a native route, set the config's `schema` to
+`sensei.code.staged-workflow-config/2` or the overlay's `schema` to
+`sensei.code.persona-overlay/2` in the file carrying those fields.
+Version 1 files and overlays with no schema retain their original field sets.
+The `--workflow-version` flag selects the explanation format only.
 
 ### Redacted Installed-Wheel Live #150 Qualification Evidence (macOS)
 
@@ -434,9 +545,25 @@ tree:
      timeout, interruption, output limit, unproven failure or older retained
      exit-only failure stops automatic repair and build; no extra model
      generation is spent on those outcomes.
-   - Repairable mandatory failures dispatch a bounded `Coder` correction with
-     a bounded, control-stripped diagnostic excerpt (`<= 400` chars, sanitized
-     through `SanitizationSession` inside `build_coder_input`) even when
+   - The 4 MiB combined check capture bounds the strict assertion report.
+     The unittest failure section must decode as strict UTF-8. Invalid
+     bytes retain the raw stream digest in the check observation and stop
+     automatic repair with `assertion_evidence_invalid_utf8`.
+     The v1 Coder accepts only its original diagnostic fields. The runner's
+     v2 Coder receives all mandatory failures in `targeted_diagnostic.failures`,
+     including each check ID, outcomes, evidence digest, full sanitized report
+     or unittest failure section and its retained blob hash. Reports with
+     scalar values stay inline. For objects and arrays, concatenate the
+     `report_json` strings in `sensei.code.assertion-json-evidence/1.0` in
+     order without a separator, then parse the canonical JSON report.
+     This keeps keys such as `messages` inside the compared data. For a
+     text failure, concatenate the chunks without a separator. The field
+     `diagnostic_sha256` covers the canonical report or complete UTF-8 text
+     in the final request. If projection changes those bytes, the original
+     blob reference appears separately as `retained_diagnostic_sha256`.
+     Missing or reordered failure identities stop projection. A single failure
+     also has a 400-character compatibility preview. The complete projection
+     must fit the input budget. The runner requests a correction even when
      `SelfReviewer` reports clean, preserving `repair_trigger`
      (`"independent_check_failure"`, `"self_review_findings"`, or
      `"self_review_and_check_failure"`).

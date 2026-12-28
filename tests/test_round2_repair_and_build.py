@@ -34,6 +34,7 @@ from code_sensei.staged_runner import (
     _normalize_build_spec,
     _run_independent_checks_with_diagnostics,
     _stream_hash_regular_file,
+    reconcile_staged_workflow,
     replay_staged_workflow,
     run_staged_workflow,
 )
@@ -217,6 +218,309 @@ def _meta(stage: str, route: dict[str, Any]) -> dict[str, Any]:
 
 
 class Round2FailedCheckRepairTests(unittest.TestCase):
+    def test_completed_check_is_sanitized_before_next_check(self):
+        with tempfile.TemporaryDirectory() as tmp, Store(Path(tmp) / "state") as store:
+            repo, base = _init_repo(Path(tmp))
+            checks = [dict(_base_task()["checks"][0], check_id=key) for key in ("math", "other")]
+            retained = []
+            put = store.put_blob
+
+            def save(data, **kwargs):
+                self.assertNotIn(b"fixture@example.invalid", data)
+                retained.append(data)
+                return put(data, **kwargs)
+
+            def run(*args, **kwargs):
+                key = checks[len(retained)]["check_id"]
+                self.assertEqual(len(retained), run_check.call_count - 1)
+                report = dict(schema="sensei.code.assertion-failure/1.0", check_id=key,
+                              outcome_ids=checks[0]["outcome_ids"], expected=5,
+                              observed="fixture@example.invalid")
+                return mock.Mock(stdout=json.dumps(report).encode(), stderr=b"fixture@example.invalid",
+                                 exit_code=1, timed_out=False, cancelled=False, output_limited=False)
+
+            tree = _git(repo, "rev-parse", "HEAD^{tree}")
+            with mock.patch.object(store, "put_blob", side_effect=save), \
+                    mock.patch("code_sensei.staged_runner.run_bounded", side_effect=run) as run_check:
+                observations, meta = _run_independent_checks_with_diagnostics(
+                    repo, checks, phase="candidate", commit=base, tree=tree, diagnostic_store=store,
+                )
+            self.assertEqual(len(observations), 2)
+            self.assertEqual(len(retained), 2)
+            for key, raw in zip(("math", "other"), retained):
+                self.assertNotIn("assertion_data", meta[key])
+                self.assertNotIn("assertion_stderr", meta[key])
+                self.assertEqual(meta[key]["diagnostic_sha256"], _sha256_bytes(raw))
+                self.assertNotIn("fixture@example.invalid", str(meta[key]))
+
+    def test_aggregate_repair_capacity_stops_before_loading_another_blob(self):
+        from code_sensei.staged_runner import _repair_diagnostic
+
+        checks = [dict(check_id=key, outcome_ids=["ac-add"], evidence_digest="1" * 64)
+                  for key in ("one", "two", "three")]
+        data = b"x" * 300
+        sha = _sha256_bytes(data)
+        meta = {c["check_id"]: dict(diagnostic_sha256=sha, diagnostic_bytes=len(data),
+                                    reason="unittest_assertion_failure", excerpt="excerpt") for c in checks}
+        store = mock.Mock()
+        store.get_blob.return_value = data
+        with mock.patch("code_sensei.staged_runner.MAX_STAGE_WIRE_BYTES", 680):
+            with self.assertRaises(CodeSenseiError) as caught:
+                _repair_diagnostic(store, 0, checks, meta)
+        self.assertEqual(caught.exception.code, "stage_input_capacity")
+        self.assertLessEqual(store.get_blob.call_count, 1)
+
+    def test_literal_labels_survive_and_only_emitted_check_tokens_block_edits(self):
+        from code_sensei.sanitization import SanitizationSession
+        from code_sensei.staged_runner import _apply_coder_changes, _repair_diagnostic, _retain_check_diagnostics
+
+        check = dict(check_id="unit", outcome_ids=["ac-add"], evidence_digest="1" * 64)
+        literal = "<<CS_EMAIL_1>>"
+        untouched = "<<CK_EMAIL_9>>"
+        report = dict(schema="sensei.code.assertion-failure/1.0", check_id="unit",
+                      outcome_ids=["ac-add"], expected={literal: ["<<CS_", untouched]},
+                      observed=["fixture@example.invalid"])
+        with tempfile.TemporaryDirectory() as tmp, Store(Path(tmp) / "state") as store:
+            meta = {"unit": dict(classification="repairable_product_failure", mandatory=True,
+                                 reason="assertion_report", excerpt="", assertion_data=report,
+                                 assertion_stderr="expected <<CS_ and " + untouched)}
+            _retain_check_diagnostics(store, meta, task_scope="check")
+            saved = json.loads(store.get_blob(meta["unit"]["diagnostic_sha256"]))
+            self.assertEqual(saved["expected"], report["expected"])
+            self.assertEqual(saved["observed"], ["<<CK_EMAIL_1>>"])
+            self.assertEqual(meta["unit"]["excerpt"], "expected <<CS_ and " + untouched)
+            for frame in (meta, json.loads(json.dumps(meta))):
+                blocked = set()
+                _repair_diagnostic(store, 0, [check], frame, blocked_labels=blocked)
+                self.assertEqual(blocked, {literal, "<<CK_EMAIL_1>>"})
+                source = SanitizationSession(task_scope="source")
+                self.assertEqual(source.sanitize_text("source@example.invalid", path_label="source"), literal)
+                def apply(text):
+                    _apply_coder_changes(Path(tmp), [{"path": "kept.txt", "content": None},
+                                         {"path": "output.txt", "content": text}],
+                                         permitted_write_scope=["kept.txt", "output.txt"],
+                                         writable_outputs=["kept.txt", "output.txt"],
+                                         sanitizer=source, blocked_labels=blocked)
+                kept = Path(tmp) / "kept.txt"
+                kept.write_text("original")
+                for token in blocked:
+                    with self.assertRaises(CodeSenseiError) as failure:
+                        apply(token)
+                    self.assertEqual(failure.exception.code, "stage_sanitization_rehydration_failed")
+                    self.assertEqual(kept.read_text(), "original")
+                apply(untouched)
+                self.assertEqual((Path(tmp) / "output.txt").read_text(), untouched)
+
+    def test_preview_truncates_only_the_sanitized_diagnostic(self):
+        from code_sensei.staged_runner import (
+            _MAX_DIAGNOSTIC_EXCERPT_CHARS, _bounded_diagnostic_excerpt, _retain_check_diagnostics,
+        )
+
+        address = "privatefixture@example.invalid"
+        suffix = "@example.invalid "
+        report = "FAIL " + address + " " + "x" * (_MAX_DIAGNOSTIC_EXCERPT_CHARS - len(suffix))
+        partial = _bounded_diagnostic_excerpt(report.encode(), b"")
+        self.assertTrue(partial.startswith(suffix))
+        with tempfile.TemporaryDirectory() as tmp, Store(Path(tmp) / "state") as store:
+            info = {"mandatory": True, "classification": "repairable_product_failure",
+                    "reason": "unittest_assertion_failure", "excerpt": partial, "assertion_data": report}
+            _retain_check_diagnostics(store, {"unit": info}, task_scope="check")
+            retained = store.get_blob(info["diagnostic_sha256"])
+            self.assertEqual(info["excerpt"], _bounded_diagnostic_excerpt(retained, b""))
+            self.assertNotIn("example.invalid", info["excerpt"])
+            self.assertNotIn(address.encode(), retained)
+            structured = {"mandatory": True, "classification": "repairable_product_failure",
+                          "reason": "assertion_report", "assertion_data": {"expected": 1, "observed": 2},
+                          "assertion_stderr": report, "excerpt": partial}
+            _retain_check_diagnostics(store, {"unit": structured}, task_scope="check")
+            self.assertEqual(structured["excerpt"], info["excerpt"])
+            self.assertNotIn("assertion_stderr", structured)
+            self.assertNotIn("example.invalid", json.dumps(structured))
+
+    def test_retained_check_redactions_cannot_resolve_to_source_values(self):
+        from code_sensei.sanitization import SanitizationSession
+        from code_sensei.staged_runner import _repair_diagnostic, _retain_check_diagnostics
+        from code_sensei.staged_workflow import _normalize_diagnostic
+
+        source, checked = "source@example.invalid", "check@example.invalid"
+        session = SanitizationSession(task_scope="source")
+        token = session.sanitize_text(source, path_label="source")
+        self.assertEqual(session.rehydrate_text(token), source)
+        check = {"check_id": "unit", "outcome_ids": ["ac-add"], "evidence_digest": "1" * 64}
+        report = {"schema": "sensei.code.assertion-failure/1.0", "check_id": "unit",
+                  "outcome_ids": ["ac-add"], "expected": [checked], "observed": ["other@example.invalid"]}
+        with tempfile.TemporaryDirectory() as tmp, Store(Path(tmp) / "state") as store:
+            for reason, assertion in (("unittest_assertion_failure", checked), ("assertion_report", report)):
+                with self.subTest(reason=reason):
+                    meta = {"unit": {"classification": "repairable_product_failure", "mandatory": True,
+                                     "reason": reason, "excerpt": checked, "assertion_data": assertion}}
+                    _retain_check_diagnostics(store, meta, task_scope="check")
+                    saved = json.loads(json.dumps(meta))
+                    first = _repair_diagnostic(store, 0, [check], meta)
+                    again = _repair_diagnostic(store, 0, [check], saved)
+                    self.assertEqual(first, again)
+                    normalized = _normalize_diagnostic(again, input_version=2)
+                    item, = normalized["failures"]
+                    retained = store.get_blob(item["diagnostic_sha256"]).decode()
+                    for text in (retained, normalized["excerpt"], json.dumps(item["diagnostic"])):
+                        self.assertNotIn(checked, text)
+                        self.assertNotIn(token, text)
+                        self.assertIn("<<CK_EMAIL_1>>", text)
+                        self.assertEqual(session.rehydrate_text(text), text)
+                        self.assertEqual(SanitizationSession(task_scope="replay").rehydrate_text(text), text)
+                        self.assertNotIn(source, text)
+                    if reason == "assertion_report":
+                        evidence = json.loads(retained)
+                        self.assertNotEqual(evidence["expected"], evidence["observed"])
+                    self.assertEqual(session.rehydrate_text(token), source)
+                    for field in ("excerpt", "blob"):
+                        legacy = copy.deepcopy(saved)
+                        if field == "excerpt":
+                            legacy["unit"]["excerpt"] = token
+                        else:
+                            old = token.encode()
+                            sha = store.put_blob(old, media_type="text/plain")["sha256"]
+                            legacy["unit"].update(diagnostic_sha256=sha, diagnostic_bytes=len(old))
+                        with self.assertRaises(CodeSenseiError) as stopped:
+                            _repair_diagnostic(store, 0, [check], legacy)
+                        self.assertEqual(stopped.exception.code, "staged_checks_corrupt")
+
+    def test_large_text_repair_retains_exact_order_and_whole_digest(self):
+        from code_sensei.staged_runner import _repair_diagnostic, _retain_check_diagnostics
+        from code_sensei.staged_workflow import _normalize_diagnostic
+        from code_sensei.validation import MAX_DOCUMENT_BYTES
+
+        with tempfile.TemporaryDirectory() as tmp, Store(Path(tmp) / "state") as store:
+            original = "failure line π\n" * 70000
+            self.assertGreater(len(original.encode()), MAX_DOCUMENT_BYTES)
+            meta = {"unit": {"classification": "repairable_product_failure", "mandatory": True,
+                             "reason": "unittest_assertion_failure", "excerpt": "failure",
+                             "assertion_data": original}}
+            _retain_check_diagnostics(store, meta, task_scope="synthetic-check")
+            check = {"check_id": "unit", "outcome_ids": ["ac-add"], "evidence_digest": "1" * 64}
+            diagnostic = _repair_diagnostic(store, 0, [check], meta)
+            item = _normalize_diagnostic(diagnostic, input_version=2)["failures"][0]
+            chunks = item["diagnostic"]
+            self.assertGreater(len(chunks), 1)
+            self.assertEqual("".join(chunks), original)
+            self.assertTrue(all(0 < len(part.encode()) <= MAX_DOCUMENT_BYTES for part in chunks))
+            self.assertEqual(store.get_blob(item["diagnostic_sha256"]), original.encode())
+            diagnostic["failures"][0]["diagnostic"].pop()
+            with self.assertRaises(CodeSenseiError):
+                _normalize_diagnostic(diagnostic, input_version=2)
+
+    def test_all_mandatory_reports_survive_repair_projection_and_checkpoint(self) -> None:
+        from code_sensei.validation import MAX_DOCUMENT_BYTES, stage_wire_bytes
+
+        with tempfile.TemporaryDirectory(prefix="cs-repair-evidence-") as tmp:
+            root = Path(tmp)
+            repo, _ = _init_repo(root)
+            checks = []
+            for name in ("first", "last"):
+                script = repo / "tests" / f"{name}.py"
+                script.write_text(
+                    "import sys, json\n"
+                    "sys.path.insert(0, 'src')\n"
+                    "from math_ops import add\n"
+                    "if add(2, 3) == 5: raise SystemExit(0)\n"
+                    "print('ancillary log', file=sys.stderr)\n"
+                    f"print(json.dumps(dict(schema='sensei.code.assertion-failure/1.0', check_id='{name}', "
+                    "outcome_ids=['ac-add'], expected='start-' + 'x '*270000 + '-end', observed='y '*270000)))\n"
+                    "raise SystemExit(1)\n", encoding="utf-8",
+                )
+                checks.append({**_base_task()["checks"][0], "check_id": name,
+                               "command": [sys.executable, f"tests/{name}.py"]})
+            _git(repo, "add", "tests")
+            _git(repo, "commit", "-m", "Two failing mandatory checks")
+            base = _git(repo, "rev-parse", "HEAD")
+            calls = []
+            run_id = str(uuid.uuid4())
+
+            def crash_before_repair(event, entry):
+                if event == "before_launch:Coder" and entry["native_operation_id"] == "all-failures:coder:1":
+                    self.assertFalse(entry["dispatched"])
+                    raise RuntimeError("repair intent saved")
+
+            def execute(*, stage, envelope, **kwargs):
+                calls.append(stage)
+                if stage == "ImplementationPlanner":
+                    plan = _plan_output()
+                    plan["steps"][0]["verification_checks"] = ["first", "last"]
+                    return plan
+                if stage == "SelfReviewer":
+                    return _clean_sr()
+                content = "def add(a, b): return 3\n"
+                if calls.count("Coder") > 1:
+                    diag = envelope["payload"]["targeted_diagnostic"]
+                    self.assertEqual([f["check_id"] for f in diag["failures"]], ["first", "last"])
+                    for item in diag["failures"]:
+                        report = item["diagnostic"]
+                        self.assertEqual(report["check_id"], item["check_id"])
+                        self.assertEqual(report["expected"], "start-" + "x "*270000 + "-end")
+                        self.assertEqual(report["observed"], "y " * 270000)
+                        raw = stage_wire_bytes(report)
+                        self.assertGreater(len(raw), MAX_DOCUMENT_BYTES)
+                        self.assertEqual(hashlib.sha256(raw).hexdigest(), item["diagnostic_sha256"])
+                        self.assertEqual(store.get_blob(item["diagnostic_sha256"]), raw)
+                    content = "def add(a, b): return a + b\n"
+                proposal = _coder_output([{"path": "src/math_ops.py", "content": content}])
+                proposal["claimed_checks"] = ["first", "last"]
+                return proposal
+
+            args = {
+                "repository": repo, "base_commit": base, "config": _base_config(), "task": _base_task(checks=checks),
+                "run_id": run_id, "operation_key": "all-failures", "stage_executor": execute, "max_repairs": 1,
+                "invocation": {"max_input_bytes": 3 * 1024 * 1024},
+            }
+            with Store(root / "state") as store:
+                with self.assertRaisesRegex(RuntimeError, "repair intent saved"):
+                    run_staged_workflow(store, **args, _checkpoint_hook=crash_before_repair)
+                self.assertEqual(calls.count("Coder"), 1)
+            with Store(root / "state") as store:
+                result = reconcile_staged_workflow(store, **args)
+                self.assertTrue(result["verified_pass"])
+                self.assertEqual(result["repairs_performed"], 1)
+                self.assertEqual(replay_staged_workflow(store, run_id=run_id)["new_model_calls"], 0)
+            self.assertEqual(calls.count("ImplementationPlanner"), 1)
+            self.assertEqual(calls.count("Coder"), 2)
+
+    def test_assertion_object_keys_are_inert_json_evidence_for_repair(self) -> None:
+        report = {
+            "schema": "sensei.code.assertion-failure/1.0", "check_id": "chk-math", "outcome_ids": ["ac-add"],
+            "expected": {"messages": ["before"]}, "observed": [{"messages": ["after"]}],
+        }
+        with tempfile.TemporaryDirectory(prefix="cs-object-report-") as tmp:
+            root = Path(tmp)
+            repo, _ = _init_repo(root)
+            (repo / "tests" / "check_math.py").write_text(
+                f"print({json.dumps(report)!r})\nraise SystemExit(1)\n", encoding="utf-8",
+            )
+            _git(repo, "add", "tests/check_math.py")
+            _git(repo, "commit", "-m", "Compare structured assertion values")
+            base = _git(repo, "rev-parse", "HEAD")
+
+            def execute(*, stage, envelope, **kwargs):
+                if stage == "ImplementationPlanner":
+                    return _plan_output()
+                if stage == "SelfReviewer":
+                    return _clean_sr()
+                if envelope["payload"].get("targeted_diagnostic"):
+                    item = envelope["payload"]["targeted_diagnostic"]["failures"][0]
+                    evidence = item["diagnostic"]
+                    self.assertEqual(evidence["schema"], "sensei.code.assertion-json-evidence/1.0")
+                    raw = "".join(evidence["report_json"]).encode("utf-8")
+                    self.assertEqual(json.loads(raw), report)
+                    self.assertEqual(_sha256_bytes(raw), item["diagnostic_sha256"])
+                    self.assertEqual(store.get_blob(item["diagnostic_sha256"]), raw)
+                    raise RuntimeError("checked structured evidence")
+                return _coder_output([{"path": "src/math_ops.py", "content": "def add(a, b): return 3\n"}])
+
+            with Store(root / "state") as store, self.assertRaisesRegex(RuntimeError, "checked structured evidence"):
+                run_staged_workflow(
+                    store, repository=repo, base_commit=base, config=_base_config(), task=_base_task(),
+                    run_id=str(uuid.uuid4()), operation_key="object-repair", stage_executor=execute,
+                )
+
     def test_clean_self_review_with_failing_mandatory_check_triggers_bounded_repair(self) -> None:
         with tempfile.TemporaryDirectory(prefix="cs-r2-p01-") as tmp:
             root = Path(tmp)
@@ -390,6 +694,8 @@ class Round2FailedCheckRepairTests(unittest.TestCase):
                         "phase": "candidate",
                         "outcome_ids": ["ac-add"],
                     }])
+                    if label == "timeout":
+                        task["check_timeout_seconds"] = 1
                     res = run_staged_workflow(
                         store,
                         repository=repo,
@@ -399,7 +705,7 @@ class Round2FailedCheckRepairTests(unittest.TestCase):
                         run_id=str(uuid.uuid4()),
                         operation_key=f"r2-nonrep-{label}",
                         max_repairs=2,
-                        timeout_seconds=1 if label == "timeout" else 30,
+                        timeout_seconds=30,
                         stage_executor=executor,
                     )
                     self.assertFalse(res["verified_pass"])
@@ -419,10 +725,13 @@ class Round2FailedCheckRepairTests(unittest.TestCase):
                         "expected": 5, "observed": 6}
             for label, report, declared, exit_code, proved in [
                 ("good", original, True, 1, True),
+                ("long", {**original, "observed": "x" * 4097}, True, 1, True),
                 ("wrong-check", {**original, "check_id": "other"}, True, 1, False),
                 ("wrong-outcome", {**original, "outcome_ids": ["different"]}, True, 1, False),
                 ("equal-result", {**original, "observed": 5}, True, 1, False),
                 ("truncated", "{", True, 1, False),
+                ("array-of-objects", [{"observed": "x" * 4097}], True, 1, False),
+                ("null", None, True, 1, False),
                 ("not-declared", original, False, 1, False),
                 ("wrong-exit", original, True, 2, False),
             ]:
@@ -440,6 +749,23 @@ class Round2FailedCheckRepairTests(unittest.TestCase):
                     self.assertEqual(obs[0]["status"], "failed")
                     self.assertTrue(obs[0]["evidence_digest"])
                     self.assertEqual(meta["chk-math"]["reason"], "assertion_report" if proved else "assertion_evidence_missing")
+
+    def test_unittest_invalid_utf8_in_failure_section_is_not_repair_evidence(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="cs-invalid-unittest-") as tmp:
+            repo, base = _init_repo(Path(tmp))
+            check = {**_base_task()["checks"][0], "command": [sys.executable, "-m", "unittest"]}
+            del check["repair_evidence"]
+            raw = b"FAIL: test_one\nAssertionError: \xff\nRan 1 test in 0.01s\nFAILED (failures=1)\n"
+            proc = mock.Mock(stdout=b"", stderr=raw, exit_code=1, timed_out=False, cancelled=False, output_limited=False)
+            with mock.patch("code_sensei.staged_runner.run_bounded", return_value=proc):
+                observed, meta = _run_independent_checks_with_diagnostics(
+                    repo, [check], phase="candidate", commit=base, tree=_git(repo, "rev-parse", "HEAD^{tree}"),
+                )
+            self.assertEqual(observed[0]["status"], "failed")
+            self.assertIn(_sha256_bytes(raw), observed[0]["detail"])
+            self.assertEqual(meta["chk-math"]["classification"], "nonrepairable_infra_failure")
+            self.assertEqual(meta["chk-math"]["reason"], "assertion_evidence_invalid_utf8")
+            self.assertNotIn("assertion_data", meta["chk-math"])
 
     def test_unittest_assertion_not_import_or_collection_error(self) -> None:
         with tempfile.TemporaryDirectory(prefix="cs-r2-unittest-evidence-") as tmp:

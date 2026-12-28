@@ -10,7 +10,7 @@ import os
 import re
 import stat
 from collections.abc import Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from functools import cache
 from importlib import resources
 from pathlib import Path
@@ -32,8 +32,10 @@ STATIC_ROLE_IDS = (*STAGED_ROLE_IDS.values(), PROPOSAL_ROLE, AUTOFIX_ROLE)
 _MAX_ROUTE_BYTES = 64 * 1024
 _TOOL_IDS = {"code", "manager", "qa", "review"}
 _FIELDS = ("provider", "model", "reasoning")
-_ROUTE_KEYS = {*_FIELDS, "provider_options"}
-_ENV_FIELDS = tuple(field.upper() for field in _FIELDS)
+OPERATION_FIELDS = ("timeout_seconds", "max_input_bytes", "max_source_bytes",
+                    "max_output_tokens", "max_calls", "max_retries")
+_ROUTE_KEYS = {*_FIELDS, *OPERATION_FIELDS, "provider_options"}
+_ENV_FIELDS = tuple(key.upper() for key in (*_FIELDS, *OPERATION_FIELDS))
 _LEVELS = frozenset({"off", "low", "medium", "high", "none", "minimal", "xhigh", "max", "ultra"})
 _LABEL = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,255}$")
 # Native adapter model names may include a revision or build suffix.
@@ -55,6 +57,14 @@ def _object(value: Any, label: str, keys: set[str] | None = None) -> dict[str, A
 
 def route_fields(value: dict[str, Any], label: str) -> dict[str, Any]:
     out = {}
+    for name in OPERATION_FIELDS:
+        if name not in value:
+            continue
+        number = value[name]
+        minimum = 0 if name in ("max_calls", "max_retries") else 1
+        if type(number) is not int or not minimum <= number <= 2**53 - 1:
+            _invalid(f"{label}.{name} must be an integer in its documented range.")
+        out[name] = number
     for field in _FIELDS:
         if field not in value:
             continue
@@ -89,7 +99,8 @@ def _stage_map(value: Any, label: str, *, with_options: bool = False) -> dict[st
     for stage, route in entries.items():
         if not _STAGE_ID.fullmatch(stage):
             _invalid(f"{label} contains an invalid stage identifier.")
-        routes[stage] = route_fields(_object(route, "stage route", _ROUTE_KEYS if with_options else set(_FIELDS)), "stage route")
+        keys = _ROUTE_KEYS if with_options else {*_FIELDS, *OPERATION_FIELDS}
+        routes[stage] = route_fields(_object(route, "stage route", keys), "stage route")
     return routes
 
 
@@ -161,12 +172,16 @@ class SelectedRoute:
     reasoning_source: str | None = None
     provider_options: dict[str, Any] | None = None
     provider_options_source: str | None = None
+    operational: dict[str, tuple[int, str]] = field(default_factory=dict)
 
     def with_options(self, source: str, route: dict[str, Any]) -> SelectedRoute:
         """Fill unbound intent from a compatible layer, preserving pair provenance."""
         if route.get("provider", self.provider) != self.provider or route.get("model", self.model) != self.model:
             return self
         result = self
+        defaults = {name: (route[name], source) for name in OPERATION_FIELDS if name in route}
+        if defaults:
+            result = replace(result, operational=defaults | self.operational)
         if self.reasoning is None and "reasoning" in route:
             result = replace(result, reasoning=route["reasoning"], reasoning_source=source)
         if self.provider_options is None and self.provider in route.get("provider_options", {}):
@@ -205,7 +220,8 @@ class SelectedRoute:
 class CodeRouteOverrides:
     shared: dict[str, Any]
     environment: dict[str, str]
-    stage_environment: dict[str, dict[str, str]]
+    stage_environment: dict[str, dict[str, Any]]
+    invocation: dict[str, int] = field(default_factory=dict)
 
     @classmethod
     def load(
@@ -218,7 +234,7 @@ class CodeRouteOverrides:
         # Snapshot only documented non-secret knobs. On Windows os.environ
         # presents canonical uppercase names; don't forward any of this map.
         supplied = os.environ if environ is None else environ
-        relevant = {"SENSEI_PROVIDER", "SENSEI_MODEL", "SENSEI_REASONING", "SENSEI_STAGE_ROUTES"}
+        relevant = {f"SENSEI_{name}" for name in _ENV_FIELDS} | {"SENSEI_STAGE_ROUTES"}
         environment = {
             key: value.strip()
             for key, value in supplied.items()
@@ -254,17 +270,32 @@ class CodeRouteOverrides:
                 _invalid("Configuration names an unregistered Code stage.")
         for key in environment:
             if key.startswith("SENSEI_CODE_") and key not in {f"SENSEI_CODE_{field}" for field in _ENV_FIELDS}:
-                suffix = key[len("SENSEI_CODE_"):].rsplit("_", 1)[0]
+                suffix = next(key[len("SENSEI_CODE_"):-len(name)-1] for name in _ENV_FIELDS
+                              if key.endswith("_" + name))
                 if suffix not in by_env and (closed_inventory or not suffix.startswith("ADVISORY_")):
                     _invalid("Environment names an unregistered Code stage.")
         return cls(shared, environment, stage_environment)
 
+    def with_limits(self, values: dict[str, int] | None) -> CodeRouteOverrides:
+        if values is None:
+            return self
+        supplied = _object(values, "invocation", set(OPERATION_FIELDS))
+        return replace(self, invocation=route_fields(supplied, "invocation"))
+
     def _env(self, prefix: str) -> dict[str, Any]:
-        return route_fields(
-            {f: self.environment[f"{prefix}_{f.upper()}"] for f in _FIELDS
-             if f"{prefix}_{f.upper()}" in self.environment},
-            prefix,
-        )
+        values: dict[str, Any] = {}
+        for name in (*_FIELDS, *OPERATION_FIELDS):
+            key = f"{prefix}_{name.upper()}"
+            if key not in self.environment:
+                continue
+            text = self.environment[key]
+            if name in OPERATION_FIELDS:
+                if not re.fullmatch(r"[0-9]{1,19}", text):
+                    _invalid(f"{key} must be a decimal integer.")
+                values[name] = int(text)
+            else:
+                values[name] = text
+        return route_fields(values, prefix)
 
     def _layers(
         self,
@@ -279,7 +310,7 @@ class CodeRouteOverrides:
         if any(field in structured and structured[field] != value for field, value in env_stage.items()):
             _invalid("Conflicting named and structured Code stage overrides.")
         return (
-            ("invocation", route_fields(explicit or {}, "invocation")),
+            ("invocation", self.invocation | route_fields(explicit or {}, "invocation")),
             ("env.stage", structured | env_stage),
             ("env.tool", self._env("SENSEI_CODE")),
             ("env.global", self._env("SENSEI")),
@@ -322,7 +353,14 @@ class CodeRouteOverrides:
                                         if "provider" in route), None)
             if compatible_provider != provider:
                 _invalid("A changed provider requires an explicitly compatible model.", code="llm_route_incompatible")
-        selected = SelectedRoute(provider, model, provider_source, model_source)
+        # These are independent operational constraints. Neither selecting a
+        # new model nor binding its options may erase a caller's budget.
+        operational = {name: (route[name], source) for source, route in reversed(layers)
+                       for name in OPERATION_FIELDS if name in route}
+        if operational and stage in (PROPOSAL_ROLE, AUTOFIX_ROLE):
+            _invalid("This proposal adapter requires a bound native budget profile.",
+                     code="llm_route_incompatible")
+        selected = SelectedRoute(provider, model, provider_source, model_source, operational=operational)
         for source, route in layers:
             selected = selected.with_options(source, route)
             # The selected native role owns all its options. A general
@@ -358,6 +396,10 @@ def require_staged_adapter(provider: str) -> None:
 
 def staged_native_effort(selected: SelectedRoute, capabilities: set[str]) -> str | None:
     """Return explicit native effort only when this exact route qualifies it."""
+    if selected.provider == "claude-code" and "max_turns" in (selected.provider_options or {}):
+        selected = replace(selected, provider_options={
+            k: v for k, v in (selected.provider_options or {}).items() if k != "max_turns"
+        })
     effort = selected.explicit_native_effort()
     if effort is None:
         return None

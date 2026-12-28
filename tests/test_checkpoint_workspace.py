@@ -468,6 +468,230 @@ class CheckpointWorkspaceTests(unittest.TestCase):
             self.assertEqual(check_legacy.store_uuid, orig_uuid)
             self.assertEqual(check_legacy.setting("sentinel"), {"ok": True})
 
+    def test_legacy_prelaunch_resumes_only_with_matching_v1_and_proven_no_dispatch(self) -> None:
+        from code_sensei.persona_workflow import explain_staged_workflow
+
+        repo, base = _init_repo(self.root)
+        run_id = str(uuid.uuid4())
+        calls = []
+        args = dict(repository=repo, base_commit=base, config=_config(), task=_task(), run_id=run_id,
+                    operation_key="legacy-before-launch", max_repairs=0, stage_executor=_make_executor(calls))
+
+        def stop(event, entry):
+            if event == "before_launch:ImplementationPlanner":
+                raise _InjectedCrash("intent only")
+
+        with Store(self.root / "state") as store:
+            with self.assertRaises(_InjectedCrash):
+                run_staged_workflow(store, **args, _checkpoint_hook=stop)
+            key = _ckpt_key(run_id)
+            journal = store.setting(key)
+            journal.pop("completion_bindings")
+            v1 = explain_staged_workflow(_config(), repository=repo, max_repairs=0, workflow_version=1)
+            journal["effective_workflow_digest"] = v1["effective_workflow_digest"]
+            for change in ({"dispatched": True}, {"effect_certainty": "unknown"}, {"native_operation_id": "other"}, {}):
+                with self.subTest(change=change):
+                    bad = json.loads(json.dumps(journal))
+                    if change:
+                        bad["stages"]["plan"].update(change)
+                    else:
+                        bad["effective_workflow_digest"] = "a" * 64
+                    store.set_setting(key, bad)
+                    self.assertEqual(reconcile_staged_workflow(store, **args)["state"], "held")
+                    self.assertEqual(store.setting(key), bad)
+                    self.assertEqual(calls, [])
+            store.set_setting(key, journal)
+            result = reconcile_staged_workflow(store, **args)
+            self.assertTrue(result.get("verified_pass"), result.get("reason"))
+            self.assertEqual(store.setting(key)["legacy_effective_workflow_digest"], v1["effective_workflow_digest"])
+            self.assertEqual(store.setting(key)["completion_bindings"], 1)
+            self.assertEqual(replay_staged_workflow(store, run_id=run_id)["new_model_calls"], 0)
+            self.assertEqual(len(calls), 3)
+
+    def test_captured_predecessor_planner_intent_resumes_only_once(self) -> None:
+        # Captured from 5e0dc2ef4fb0ea69c66282bcc11c07b400a152b3 at
+        # before_launch:ImplementationPlanner, with the synthetic inputs below.
+        path = Path(__file__).parent / "fixtures" / "staged-prelaunch-5e0dc2e.json"
+        journal = json.loads(path.read_text(encoding="utf-8"))
+        stamp = "2021-11-04T12:34:56+00:00"
+        with mock.patch.dict(os.environ, GIT_AUTHOR_DATE=stamp, GIT_COMMITTER_DATE=stamp,
+                             GIT_AUTHOR_NAME="Test", GIT_COMMITTER_NAME="Test",
+                             GIT_AUTHOR_EMAIL="test@example.com", GIT_COMMITTER_EMAIL="test@example.com",
+                             GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_DEFAULT_HASH="sha1"):
+            repo, base = _init_repo(self.root)
+        self.assertEqual(base, journal["base_commit"])
+        task = _task()
+        task["repository"] = "legacy-demo"
+        task["checks"][0]["command"][0] = "python3"
+        calls = []
+        run_id = journal["run_id"]
+        args = dict(repository=repo, base_commit=base, config=_config(), task=task, run_id=run_id,
+                    operation_key=journal["operation_key"], max_repairs=0, stage_executor=_make_executor(calls))
+        with Store(self.root / "state") as store:
+            store.set_setting(_ckpt_key(run_id), journal)
+            result = reconcile_staged_workflow(store, **args)
+            self.assertTrue(result.get("verified_pass"), result.get("reason"))
+            saved = store.setting(_ckpt_key(run_id))
+            self.assertEqual(saved["stages"]["plan"]["native_operation_id"],
+                             journal["stages"]["plan"]["native_operation_id"])
+            self.assertEqual(saved["legacy_effective_workflow_digest"], journal["effective_workflow_digest"])
+            self.assertEqual(reconcile_staged_workflow(store, **args)["new_model_calls"], 0)
+            self.assertEqual([call["stage"] for call in calls], ["ImplementationPlanner", "Coder", "SelfReviewer"])
+
+    def test_legacy_prepare_only_journals_resume_without_an_invented_launch(self) -> None:
+        from code_sensei.persona_workflow import explain_staged_workflow
+
+        repo, base = _init_repo(self.root)
+        v1 = explain_staged_workflow(_config(), repository=repo, max_repairs=0, workflow_version=1)
+        for sequence in (0, 1, 2):
+            with self.subTest(sequence=sequence), Store(self.root / f"state-{sequence}") as store:
+                calls = []
+                run_id = str(uuid.uuid4())
+                key = _ckpt_key(run_id)
+                args = dict(repository=repo, base_commit=base, config=_config(), task=_task(), run_id=run_id,
+                            operation_key=f"legacy-prepare-{sequence}", max_repairs=0, stage_executor=_make_executor(calls))
+                save = store.set_setting
+
+                def stop(name, value):
+                    save(name, value)
+                    if name == key and value["sequence"] == sequence:
+                        raise _InjectedCrash("before planner intent")
+
+                with mock.patch.object(store, "set_setting", side_effect=stop), self.assertRaises(_InjectedCrash):
+                    run_staged_workflow(store, **args)
+                self.assertEqual(calls, [])
+                journal = store.setting(key)
+                journal.pop("completion_bindings")
+                journal["effective_workflow_digest"] = v1["effective_workflow_digest"]
+                save(key, journal)
+                if sequence == 2:
+                    corrupt = json.loads(json.dumps(journal))
+                    corrupt["stages"]["prepare"]["prepared_task_digest"] = "f" * 64
+                    save(key, corrupt)
+                    with self.assertRaisesRegex(CodeSenseiError, "prepared task changed"):
+                        reconcile_staged_workflow(store, **args)
+                    self.assertEqual(store.setting(key), corrupt)
+                    self.assertEqual(calls, [])
+                    save(key, journal)
+                result = reconcile_staged_workflow(store, **args)
+                self.assertTrue(result.get("verified_pass"), result.get("reason"))
+                self.assertEqual(store.setting(key)["legacy_effective_workflow_digest"], v1["effective_workflow_digest"])
+                self.assertEqual(len(calls), 3)
+                self.assertEqual(replay_staged_workflow(store, run_id=run_id)["new_model_calls"], 0)
+
+    def test_legacy_staged_receipt_holds_without_replacement_or_migration(self) -> None:
+        repo, base = _init_repo(self.root)
+        run_id = str(uuid.uuid4())
+        calls = []
+        args = dict(repository=repo, base_commit=base, config=_config(), task=_task(), run_id=run_id,
+                    operation_key="legacy-interrupted", max_repairs=0, stage_executor=_make_executor(calls))
+
+        def stop(event, entry):
+            if event == "after_result_before_receipt:ImplementationPlanner":
+                raise _InjectedCrash("result saved")
+
+        with Store(self.root / "state") as store:
+            with self.assertRaises(_InjectedCrash):
+                run_staged_workflow(store, **args, _checkpoint_hook=stop)
+            journal = store.setting(_ckpt_key(run_id))
+            journal.pop("completion_bindings", None)
+            stage = journal["stages"]["plan"]
+            self.assertEqual(stage["acknowledgment_state"], "receipt_staged")
+            for key in ("input_fingerprint", "finish_reason", "completion_digest"):
+                stage.pop(key, None)
+            original = store.get_blob(stage["wire_blob_sha"])
+            # Prior workflows also predate the budget in the effective workflow digest.
+            for fingerprint in (journal["effective_workflow_digest"], "a" * 64):
+                journal["effective_workflow_digest"] = fingerprint
+                store.set_setting(_ckpt_key(run_id), journal)
+                held = reconcile_staged_workflow(store, **args)
+                self.assertEqual(held["state"], "held")
+                self.assertEqual(held["reason"], "legacy_stage_completion_unrecorded")
+                self.assertIn("original CodeSensei version", held["message"])
+                self.assertEqual(held["new_model_calls"], 0)
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(store.setting(_ckpt_key(run_id)), journal)
+                self.assertEqual(store.get_blob(stage["wire_blob_sha"]), original)
+
+    def test_saved_review_stays_replayable_after_sanitized_check_diagnostics(self):
+        repo, base = _init_repo(self.root)
+        task = _task()
+        check = task["checks"][0]
+        check["repair_evidence"] = "sensei.code.assertion-failure/1.0"
+        check["command"] = [sys.executable, "-B", "-c",
+                            "import json; print(json.dumps(dict(schema='sensei.code.assertion-failure/1.0', "
+                            "check_id='chk-greet', outcome_ids=['C1'], expected='old', "
+                            "observed='observation'+chr(64)+'example.invalid'))); raise SystemExit(1)"]
+        calls = []
+        execute = _make_executor(calls)
+
+        def executor(**kwargs):
+            response = execute(**kwargs)
+            if kwargs["stage"] == "Coder":
+                response["output"]["changes"][0]["content"] += "# review" + chr(64) + "example.invalid\n"
+            return response
+
+        def stop(event, entry):
+            if event == "after_result_before_receipt:SelfReviewer":
+                raise _InjectedCrash("review saved")
+
+        args = dict(repository=repo, base_commit=base, config=_config(), task=task, run_id=str(uuid.uuid4()),
+                    operation_key="diagnostic-replay", max_repairs=0, stage_executor=executor)
+        with Store(self.root / "state") as store:
+            with self.assertRaises(_InjectedCrash):
+                run_staged_workflow(store, **args, _checkpoint_hook=stop)
+            stages = store.setting(_ckpt_key(args["run_id"]))["stages"]
+            saved_review = stages["self-review:0"]
+            self.assertEqual(saved_review["acknowledgment_state"], "receipt_staged")
+            checks = stages["checks:0"]
+            meta = json.loads(store.get_blob(checks["checks_blob_sha"]))["candidate_check_meta"]["chk-greet"]
+            self.assertEqual(meta["reason"], "assertion_report")
+            self.assertNotIn(b"example.invalid", store.get_blob(meta["diagnostic_sha256"]))
+            with mock.patch("code_sensei.staged_runner._run_independent_checks_with_diagnostics") as repeated:
+                receipt = reconcile_staged_workflow(store, **args)
+                repeated.assert_not_called()
+            restored = store.setting(_ckpt_key(args["run_id"]))["stages"]["self-review:0"]
+            self.assertEqual(restored["acknowledgment_state"], "acknowledged")
+            for key in ("wire_blob_sha", "input_fingerprint", "completion_digest", "finish_reason"):
+                self.assertEqual(receipt["stage_completions"]["self-review:0"][key], saved_review[key])
+            self.assertTrue(receipt["reconciled"])
+            self.assertEqual(receipt["status"], "rejected")
+            self.assertEqual(receipt["repair_trigger"], "independent_check_failure")
+            self.assertEqual(receipt["integrity_receipt"]["status"], "rejected")
+            self.assertEqual([(c["check_id"], c["status"]) for c in receipt["candidate_checks"]],
+                             [("chk-greet", "failed")])
+            self.assertEqual(receipt["new_model_calls"], 0)
+            self.assertFalse(receipt["verified_pass"])
+            self.assertEqual([item["stage"] for item in calls], ["ImplementationPlanner", "Coder", "SelfReviewer"])
+
+    def test_provider_deadlines_do_not_change_base_or_candidate_check_timeouts(self) -> None:
+        from code_sensei import staged_runner
+        repo, base = _init_repo(self.root)
+        with Store(self.root / "state") as store:
+            for source, overrides, env, check_timeout in (
+                ("invocation", {"timeout_seconds": 30}, {}, None),
+                ("env", {}, {"SENSEI_CODE_TIMEOUT_SECONDS": "30"}, None),
+                ("task", {"timeout_seconds": 30}, {}, 45),
+            ):
+                with self.subTest(source=source), mock.patch.dict(os.environ, env, clear=False):
+                    executor = mock.Mock(side_effect=_make_executor([]))
+                    task = {**_task(), "run_base_checks": True}
+                    if check_timeout is not None:
+                        task["check_timeout_seconds"] = check_timeout
+                    run_id = str(uuid.uuid4())
+                    with mock.patch.object(staged_runner, "run_bounded", wraps=staged_runner.run_bounded) as run:
+                        run_staged_workflow(store, repository=repo, base_commit=base, config=_config(), task=task,
+                                            run_id=run_id, operation_key=f"separate-{source}", max_repairs=0,
+                                            stage_executor=executor, invocation=overrides)
+                    saved = store.setting(_ckpt_key(run_id))["stages"]["checks:0"]
+                    self.assertEqual(saved["checks_spec_digest"], digest(
+                        {"checks": staged_runner._normalize_checks(task["checks"]),
+                         "timeout_seconds": check_timeout or 300}, exclude_digest=False))
+                    self.assertEqual([c.kwargs["timeout_seconds"] for c in run.call_args_list],
+                                     [check_timeout or 300] * 2)
+                    self.assertEqual([c.kwargs["route"]["budget"]["timeout_seconds"]["effective"]
+                                      for c in executor.call_args_list], [30, 30, 30])
+
     def test_all_six_interruption_points_and_double_replay(self) -> None:
         # 1. Crash BEFORE model launch (intent_committed, dispatched=False) -> eligible to complete once.
         repo1, base1 = _init_repo(self.root)
@@ -1017,6 +1241,7 @@ class CheckpointWorkspaceTests(unittest.TestCase):
                 },
                 "observed_route": {"provider": "claude-code", "model": "sonnet"},
                 "usage_cost": {"provider": "claude-code", "usage": {"input_tokens": 10, "output_tokens": 5}},
+                "finish_reason": "structured_output.tool_use",
                 "calls": 1,
             }
             res_b = reconcile_staged_workflow(
@@ -1027,6 +1252,33 @@ class CheckpointWorkspaceTests(unittest.TestCase):
             self.assertTrue(res_b["verified_pass"])
             self.assertEqual([c["stage"] for c in calls_b], ["Coder", "SelfReviewer"])
             self.assertEqual(res_b["new_model_calls"], 2)
+
+            # Bare tool_use must still be rejected by reconciliation probe validation.
+            repo_c, base_c = _init_repo(self.root)
+            run_c = str(uuid.uuid4())
+            ws_c = wsc.init_code_run_workspace(
+                self.ws_root, repository_id="github:demo/probe-c", native_run_id=run_c,
+                subject_ref=self.subject_ref,
+            )
+            with Store(ws_c["state_dir"]) as st_c:
+                def crash_launch_c(ev: str, _entry: dict) -> None:
+                    if ev == "after_launch_intent:ImplementationPlanner":
+                        raise _InjectedCrash("launch")
+                with self.assertRaises(_InjectedCrash):
+                    run_staged_workflow(
+                        st_c, repository=repo_c, base_commit=base_c, config=_config(), task=_task(),
+                        run_id=run_c, operation_key="op-probe-c", max_repairs=0, stage_executor=_make_executor([]),
+                        _checkpoint_hook=crash_launch_c,
+                    )
+                held_c = reconcile_staged_workflow(
+                    st_c, run_id=run_c, repository=repo_c, base_commit=base_c, config=_config(), task=_task(),
+                    operation_key="op-probe-c", max_repairs=0, stage_executor=_make_executor([]),
+                    original_status_probe=lambda stage, _entry: {
+                        **resolved_plan, "finish_reason": "tool_use", "native_operation_id": _entry["native_operation_id"],
+                    } if stage == "plan" else {"status": "unknown"},
+                )
+                self.assertEqual(held_c["state"], "held")
+                self.assertEqual(held_c["reason"], "probe_output_invalid")
 
     def test_concurrent_writer_and_provider_run_hold_controls(self) -> None:
         hosted_backend = {"kind": "hosted_durable_private", "durable_across_job_loss": True, "single_writer_fenced": True, "authoritative_eligible": True, "backend_ref": "private-bucket:cs-139"}

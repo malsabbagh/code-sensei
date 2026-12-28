@@ -275,10 +275,16 @@ def parser():
     p.add_argument("--base-commit")
     p.add_argument("--task")
     p.add_argument("--max-repairs", type=int, default=1)
+    p.add_argument("--workflow-version", type=int, choices=(1, 2),
+                   help="Explain output schema. Version 1 is the default. Version 2 includes stage budgets.")
+    p.add_argument("--input-version", type=int, choices=(1, 2),
+                   help="Project whole files by default (1), or paged source with coverage (2).")
     p.add_argument("--worktree-output")
     p.add_argument("--build-receipt")
     p.add_argument("--sanitization-mode", default="sanitize-and-continue", choices=("sanitize-and-continue", "reject"))
-    p.add_argument("--timeout-seconds", type=int, default=300)
+    from .llm_routing import OPERATION_FIELDS
+    for field in OPERATION_FIELDS:
+        p.add_argument("--" + field.replace("_", "-"), type=int)
     p.add_argument("--workspace-namespace")
     p.add_argument("--authority-digest")
     ws = command("workspace")
@@ -418,6 +424,12 @@ def _load_review_envelope_args(args):
     }
 
 
+def _stage_invocation(args):
+    from .llm_routing import OPERATION_FIELDS
+
+    return {key: getattr(args, key) for key in OPERATION_FIELDS if getattr(args, key) is not None}
+
+
 def main(argv=None):
     arguments = list(sys.argv[1:] if argv is None else argv)
     json_output = "--json" in arguments or "--jsonl" in arguments
@@ -478,6 +490,10 @@ def main(argv=None):
             result = capability_matrix()
             print(canonical_bytes(envelope(args.command, data=result)).decode() if json_output else json.dumps(result, indent=2))
             return 0
+        if args.command == "staged-workflow" and args.workflow_version is not None and args.action != "explain":
+            raise CodeSenseiError("invalid_cli", "--workflow-version is only supported for staged-workflow explain.", exit_code=2)
+        if args.command == "staged-workflow" and args.input_version is not None and args.action != "project":
+            raise CodeSenseiError("invalid_cli", "--input-version is only supported for staged-workflow project.", exit_code=2)
         if args.command == "staged-workflow" and args.action in {"resolve-route", "project", "explain"}:
             from .llm_routing import CodeRouteOverrides
             from .staged_workflow import STAGE_CONFIG_SCHEMA
@@ -491,6 +507,8 @@ def main(argv=None):
                     overlay=args.overlay,
                     available_routes=avail,
                     repository=repo,
+                    invocation=_stage_invocation(args), max_repairs=args.max_repairs,
+                    workflow_version=args.workflow_version or 1,
                 )
             elif args.action == "resolve-route":
                 if not args.stage:
@@ -501,11 +519,19 @@ def main(argv=None):
                     args.stage,
                     available_routes=avail,
                     required_capabilities=tuple(args.required_capabilities),
-                    routing=CodeRouteOverrides.load(repo),
+                    routing=CodeRouteOverrides.load(repo).with_limits(_stage_invocation(args)),
+                    max_repairs=args.max_repairs,
                 )
             else:
                 if not args.stage or not args.request:
                     raise CodeSenseiError("invalid_cli", "staged-workflow project requires --stage and --request.", exit_code=2)
+                if args.input_version == 2:
+                    from .validation import load_stage_wire, stage_wire_bytes
+
+                    result = _project_stage_input(args.stage, load_stage_wire(args.request), input_version=2)
+                    output = envelope(args.command, data=result) if json_output else result
+                    print(stage_wire_bytes(output).decode("utf-8"))
+                    return 0
                 result = _project_stage_input(args.stage, load_json(args.request))
             print(canonical_bytes(envelope(args.command, data=result)).decode() if json_output else json.dumps(result, indent=2))
             return 0
@@ -975,7 +1001,7 @@ def main(argv=None):
                         worktree_output=args.worktree_output,
                         available_routes=avail,
                         sanitization_mode=args.sanitization_mode,
-                        timeout_seconds=args.timeout_seconds,
+                        invocation=_stage_invocation(args),
                         overlay=args.overlay,
                         base_run_id=args.base_run_id,
                         build_receipt=load_json(args.build_receipt) if args.build_receipt else None,
@@ -1001,7 +1027,7 @@ def main(argv=None):
                         worktree_output=args.worktree_output,
                         available_routes=avail,
                         sanitization_mode=args.sanitization_mode,
-                        timeout_seconds=args.timeout_seconds,
+                        invocation=_stage_invocation(args),
                         overlay=args.overlay,
                         build_receipt=load_json(args.build_receipt) if args.build_receipt else None,
                         authority_digest=args.authority_digest,

@@ -2,7 +2,7 @@
 
 Defines the packaged default recipe ``code.implementation/1`` as the single
 source of truth for built-in stage prompts and port metadata, plus safe
-zero-code-loading overlays (``sensei.code.persona-overlay/1``) that can:
+zero-code-loading overlays (``sensei.code.persona-overlay/1`` and ``/2``) that can:
 - Override built-in stage ``prompt``, ``prompt_version``, ``route``, or
   ``qualified_skills`` without removing or reordering mandatory stages.
 - Add read-only ``advisory/1`` specialist stages strictly before a built-in
@@ -30,6 +30,7 @@ from typing import Any
 
 from .errors import CodeSenseiError
 from .llm_routing import STAGED_ROLE_IDS, CodeRouteOverrides
+from .staged_evidence import stage_budget
 from .staged_workflow import (
     ADVISORY_INPUT_SCHEMA,
     ADVISORY_OUTPUT_SCHEMA,
@@ -55,7 +56,9 @@ from .validation import canonical_bytes, digest, loads, screen_sensitive
 
 DEFAULT_RECIPE_ID = "code.implementation/1"
 OVERLAY_SCHEMA = "sensei.code.persona-overlay/1"
+OVERLAY_SCHEMA_V2 = "sensei.code.persona-overlay/2"
 EFFECTIVE_WORKFLOW_SCHEMA = "sensei.code.effective-workflow/1.0"
+EFFECTIVE_WORKFLOW_SCHEMA_V2 = "sensei.code.effective-workflow/2.0"
 ADVISORY_KIND = "advisory/1"
 
 MAX_OVERLAY_BYTES = 64 * 1024
@@ -440,10 +443,11 @@ def validate_persona_overlay(
     if extra_top:
         _refuse("persona_overlay_invalid", f"Unexpected top-level overlay key(s): {sorted(extra_top)}.", exit_code=2)
 
-    if "schema" in overlay and overlay["schema"] != OVERLAY_SCHEMA:
+    overlay_schema = overlay.get("schema", OVERLAY_SCHEMA)
+    if overlay_schema not in (OVERLAY_SCHEMA, OVERLAY_SCHEMA_V2):
         _refuse(
             "persona_overlay_invalid",
-            f"Unsupported overlay schema {overlay['schema']!r}; expected {OVERLAY_SCHEMA!r}.",
+            f"Unsupported overlay schema {overlay_schema!r}. Expected {OVERLAY_SCHEMA!r} or {OVERLAY_SCHEMA_V2!r}.",
             exit_code=2,
         )
 
@@ -629,17 +633,18 @@ def validate_persona_overlay(
 
     # Validate against packaged schema after semantic checks using a prompt-path-only copy.
     schema_doc: dict[str, Any] = {
-        "schema": OVERLAY_SCHEMA,
+        "schema": overlay_schema,
         "recipe": DEFAULT_RECIPE_ID,
     }
     if "overrides" in overlay:
         schema_doc["overrides"] = copy.deepcopy(overlay["overrides"])
     if "add" in overlay:
         schema_doc["add"] = copy.deepcopy(overlay["add"])
-    _validate_schema("persona-overlay-v1.schema.json", schema_doc, code="persona_overlay_invalid")
+    version = "v2" if overlay_schema == OVERLAY_SCHEMA_V2 else "v1"
+    _validate_schema(f"persona-overlay-{version}.schema.json", schema_doc, code="persona_overlay_invalid")
 
     return {
-        "schema": OVERLAY_SCHEMA,
+        "schema": overlay_schema,
         "recipe": DEFAULT_RECIPE_ID,
         "overlay_sha256": computed_overlay_sha,
         "overrides": norm_overrides,
@@ -657,6 +662,7 @@ def _resolve_route_spec(
     available_routes: Any,
     required_capabilities: tuple[str, ...],
     routing: CodeRouteOverrides,
+    launches: int,
 ) -> tuple[dict[str, Any], str]:
     """Resolve an overlay's native route underneath the common override layers."""
     named_routes = norm_config.get("named_routes", {})
@@ -696,12 +702,14 @@ def _resolve_route_spec(
         qualified_skills=norm_config["qualified_skills"].get(stage_label, []),
         selected=selected,
     )
+    resolved["budget"] = stage_budget(selected, launches=launches)
     return resolved, source
 
 
 def _format_public_route(resolved: dict[str, Any], source: str) -> dict[str, Any]:
     out: dict[str, Any] = {
         "provider": resolved["provider"],
+        "budget": copy.deepcopy(resolved["budget"]),
         "model": resolved["model"],
         "route_id": resolved["route_id"],
         "route_mode": resolved["route_mode"],
@@ -737,6 +745,20 @@ def _coerce_loaded_overlay(
     raise AssertionError("unreachable")
 
 
+def _workflow_body_v1(body: dict[str, Any]) -> dict[str, Any]:
+    """Project the already resolved route, without re-reading mutable settings."""
+    legacy = copy.deepcopy(body)
+    legacy.pop("effective_workflow_digest", None)
+    legacy["schema"] = EFFECTIVE_WORKFLOW_SCHEMA
+    for stage in legacy["stages"]:
+        del stage["route"]["budget"]
+    return legacy
+
+
+def legacy_workflow_digest(effective: dict[str, Any]) -> str:
+    return digest(_workflow_body_v1(effective), exclude_digest=False)
+
+
 def resolve_effective_workflow_runtime(
     config: dict[str, Any],
     *,
@@ -744,13 +766,19 @@ def resolve_effective_workflow_runtime(
     overlay_dir: str | Path | None = None,
     available_routes: Any = None,
     repository: str | Path | None = None,
+    invocation: dict[str, int] | None = None,
+    max_repairs: int = 1,
     routing: CodeRouteOverrides | None = None,
+    workflow_version: int = 2,
 ) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
     """Resolve both the public effective-workflow document and internal prompt runtime map.
 
     Prompt texts are returned ONLY in the second element for trusted execution
-    and are never embedded in the public ``effective-workflow/1.0`` document.
+    and are never embedded in either public workflow document. Execution
+    and reconciliation use version 2 so budgets are part of replay identity.
     """
+    if type(workflow_version) is not int or workflow_version not in (1, 2):
+        _refuse("stage_projection_invalid", "workflow_version must be 1 or 2.")
     norm_config = validate_stage_config(config)
     loaded = _coerce_loaded_overlay(overlay, overlay_dir=overlay_dir)
     overlay_applied = loaded is not None
@@ -760,6 +788,10 @@ def resolve_effective_workflow_runtime(
     if routing is None:
         routing = CodeRouteOverrides.load(repository, stages=tuple(f"advisory-{spec['id']}" for spec in ov_add))
 
+
+    if type(max_repairs) is not int or max_repairs < 0:
+        _refuse("stage_projection_invalid", "max_repairs must be a non-negative integer.")
+    routing = routing.with_limits(invocation)
 
     # Group advisory additions by their `before` built-in stage, preserving declaration order.
     adds_before: dict[str, list[dict[str, Any]]] = {name: [] for name in BUILTIN_STAGES}
@@ -784,6 +816,7 @@ def resolve_effective_workflow_runtime(
                 available_routes=available_routes,
                 required_capabilities=("structured_output",),
                 routing=routing,
+                launches=1 + max_repairs if builtin_name == "SelfReviewer" else 1,
             )
             public_route = _format_public_route(resolved_r, r_source)
             producers_ordered: list[str] = []
@@ -842,6 +875,7 @@ def resolve_effective_workflow_runtime(
             available_routes=available_routes,
             required_capabilities=req_caps,
             routing=routing,
+            launches=1 if builtin_name == "ImplementationPlanner" else 1 + max_repairs,
         )
         public_route = _format_public_route(resolved_r, r_source)
 
@@ -903,7 +937,7 @@ def resolve_effective_workflow_runtime(
         }
 
     body: dict[str, Any] = {
-        "schema": EFFECTIVE_WORKFLOW_SCHEMA,
+        "schema": EFFECTIVE_WORKFLOW_SCHEMA_V2,
         "recipe": DEFAULT_RECIPE_ID,
         "overlay_applied": overlay_applied,
         "overlay_sha256": overlay_sha256,
@@ -915,11 +949,13 @@ def resolve_effective_workflow_runtime(
             "fallback_used": False,
         },
     }
+    if workflow_version == 1:
+        body = _workflow_body_v1(body)
     effective = {
         **body,
         "effective_workflow_digest": digest(body, exclude_digest=False),
     }
-    _validate_schema("effective-workflow-v1.schema.json", effective, code="persona_overlay_invalid")
+    _validate_schema(f"effective-workflow-v{workflow_version}.schema.json", effective, code="persona_overlay_invalid")
     return effective, runtime_prompts
 
 
@@ -930,14 +966,19 @@ def resolve_effective_workflow(
     overlay_dir: str | Path | None = None,
     available_routes: Any = None,
     repository: str | Path | None = None,
+    invocation: dict[str, int] | None = None,
+    max_repairs: int = 1,
+    workflow_version: int = 1,
 ) -> dict[str, Any]:
-    """Resolve the closed public ``sensei.code.effective-workflow/1.0`` plan."""
+    """Keep the original public plan by default. Version 2 includes budgets."""
     effective, _ = resolve_effective_workflow_runtime(
         config,
         overlay=overlay,
         overlay_dir=overlay_dir,
         available_routes=available_routes,
         repository=repository,
+        invocation=invocation, max_repairs=max_repairs,
+        workflow_version=workflow_version,
     )
     return effective
 
@@ -949,6 +990,9 @@ def explain_staged_workflow(
     overlay_dir: str | Path | None = None,
     available_routes: Any = None,
     repository: str | Path | None = None,
+    invocation: dict[str, int] | None = None,
+    max_repairs: int = 1,
+    workflow_version: int = 1,
 ) -> dict[str, Any]:
     """Offline, zero-call, zero-write inspection of the effective staged workflow."""
     return resolve_effective_workflow(
@@ -957,6 +1001,8 @@ def explain_staged_workflow(
         overlay_dir=overlay_dir,
         available_routes=available_routes,
         repository=repository,
+        invocation=invocation, max_repairs=max_repairs,
+        workflow_version=workflow_version,
     )
 
 

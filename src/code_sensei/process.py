@@ -363,6 +363,7 @@ def collect_interrupts():
 def run_bounded(
     argv: Sequence[str], *, cwd: str | Path, stdin: bytes = b"",
     timeout_seconds: int | float = 180, max_output_bytes: int = 8 * 1024 * 1024,
+    max_stdin_bytes: int = 1024 * 1024,
     env: Mapping[str, str] | None = None,
     cancel_requested: Callable[[], bool] | None = None,
     heartbeat: Callable[[], None] | None = None,
@@ -398,14 +399,15 @@ def run_bounded(
     except UnicodeError:
         raise ProcessBoundaryError("argv must have valid UTF-8 encoding", effect_outcome="not_sent") from None
     if (isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, (int, float))
-            or not 0 < timeout_seconds <= 3600):
+            or not 0 < timeout_seconds <= threading.TIMEOUT_MAX):
         raise ProcessBoundaryError("invalid process deadline")
     if (isinstance(signal_grace_seconds, bool) or not isinstance(signal_grace_seconds, (int, float))
             or not 0 <= signal_grace_seconds <= 3600):
         raise ProcessBoundaryError("invalid signal grace period")
     if isinstance(max_output_bytes, bool) or not 1 <= max_output_bytes <= 64 * 1024 * 1024:
         raise ProcessBoundaryError("invalid output budget")
-    if not isinstance(stdin, bytes) or len(stdin) > 1024 * 1024:
+    if (type(max_stdin_bytes) is not int or not 0 < max_stdin_bytes <= 8 * 1024 * 1024
+            or not isinstance(stdin, bytes) or len(stdin) > max_stdin_bytes):
         raise ProcessBoundaryError("stdin exceeds packet limit")
     if (type(_retain_output) is not bool or not _retain_output and
             (not callable(_on_output_chunk) or _capture_private_output is not None)):

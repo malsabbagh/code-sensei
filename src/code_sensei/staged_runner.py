@@ -28,6 +28,7 @@ import re
 import shutil
 import stat
 import tempfile
+import threading
 import time
 import uuid
 from decimal import Decimal, InvalidOperation
@@ -55,18 +56,25 @@ from .persona_workflow import (
     ADVISORY_OUTPUT_WIRE_SCHEMA,
     BUILTIN_STAGE_PROMPTS,
     DEFAULT_RECIPE_ID,
+    legacy_workflow_digest,
     project_advisory_reads,
     resolve_effective_workflow_runtime,
 )
 from .process import ProcessBoundaryError, minimal_environment, run_bounded
 from .sanitization import SANITIZATION_MODES, SanitizationSession
+from .staged_evidence import (
+    DEFAULT_CLAUDE_TURNS, DEFAULT_STAGE_TIMEOUT, StageInputBudget, capacity_error, projected_utf8_pages,
+    read_pinned_sources as _read_pinned_source_snippets, source_inventory, wire_digest,
+)
 from .staged_workflow import (
+    ASSERTION_JSON_EVIDENCE_SCHEMA,
     STAGES,
     build_advisory_input,
     build_coder_input,
     build_planner_input,
     build_self_reviewer_input,
     inspect_staged_workflow,
+    preflight_source_input,
     prepare_code_task,
     record_advisory_output,
     record_coder_proposal,
@@ -75,7 +83,10 @@ from .staged_workflow import (
     validate_stage_config,
 )
 from .store import key_check
-from .validation import canonical_bytes, digest, loads, screen_sensitive
+from .validation import (
+    MAX_DOCUMENT_BYTES, MAX_STAGE_WIRE_BYTES, canonical_bytes, digest, loads, loads_stage_wire,
+    screen_sensitive, stage_wire_bytes, stage_wire_size,
+)
 from .workspace import git
 
 LIVE_RUN_SCHEMA = "sensei.code.staged-workflow-run/1.0"
@@ -98,7 +109,7 @@ _ALLOWED_USAGE_COST_KEYS = frozenset({
     "total_cost_usd",
     "thread_id",
 })
-_MAX_PROVIDER_OUTPUT_BYTES = 8 * 1024 * 1024
+_MAX_PROVIDER_OUTPUT_BYTES = MAX_STAGE_WIRE_BYTES
 _MAX_CHECK_OUTPUT_BYTES = 4 * 1024 * 1024
 _MAX_DIAGNOSTIC_EXCERPT_CHARS = 400
 _MAX_BUILD_RECIPE_BYTES = 1024 * 1024
@@ -129,11 +140,11 @@ _BUILD_REQUIRED_OPTIONAL_KEYS = frozenset({
 _HEX40 = re.compile(r"^[0-9a-f]{40}$")
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
 _PLACEHOLDER_TOKEN_RE = re.compile(r"<<CS_[A-Z0-9_]+_[1-9]\d*>>")
-_MAX_SOURCE_FILES = 64
-_MAX_SOURCE_FILE_BYTES = 64 * 1024
-_MAX_TOTAL_SOURCE_BYTES = 256 * 1024
-_DEFAULT_PROVIDER_TIMEOUT_SECONDS = 300
+_CHECK_PLACEHOLDER_RE = re.compile(r"<<CK_[A-Z0-9_]+_[1-9]\d*>>")
 _DEFAULT_CHECK_TIMEOUT_SECONDS = 120
+# Preserve the historical 300-second staged check window independently of
+# the selected model runner. Standalone check and build defaults are separate.
+_DEFAULT_WORKFLOW_CHECK_TIMEOUT_SECONDS = 300
 _TRUSTED_OBSERVER = "code-sensei-runner"
 _ALLOWED_CLAUDE_INIT_TOOLS = frozenset({"StructuredOutput"})
 _PSTACK_METHODS = frozenset({"prove-it-works", "test-behavior", "test-behavior-not-implementation", "tdd"})
@@ -169,6 +180,7 @@ _TASK_RUNNER_KEYS = frozenset({
     "admitted_methods",
     "delivery_contract",
     "run_base_checks",
+    "check_timeout_seconds",
     "build",
 })
 
@@ -455,6 +467,7 @@ def _ckpt_init(
     journal = {
         "schema": "sensei.code.staged-checkpoint-journal/1.0",
         "advisory_dispatch_journal": 1,
+        "completion_bindings": 1,
         "run_id": run_id,
         "operation_key": operation_key,
         "repo": repo,
@@ -526,6 +539,116 @@ def _ckpt_record(
     return entry
 
 
+_CODEX_TERMINALS = ("turn.completed", "completed", "stop")
+_CLAUDE_TERMINALS = ("success", "end_turn", "stop_sequence", "stop", "completed")
+_STAGE_TERMINALS = _CODEX_TERMINALS + _CLAUDE_TERMINALS
+_CLAUDE_STRUCTURED_TERMINAL = "structured_output.tool_use"
+_RECORDED_TERMINALS = (*_STAGE_TERMINALS, _CLAUDE_STRUCTURED_TERMINAL)
+
+
+def _finish_reason(
+    result: dict[str, Any], default: str, *, allowed: tuple[str, ...] = _STAGE_TERMINALS,
+) -> str:
+    """A valid JSON body cannot repair a truncated or contradictory terminal."""
+    reasons = [result[key] for key in ("finish_reason", "stop_reason") if result.get(key) is not None]
+    if (result.get("truncated") or result.get("incomplete_details") is not None
+            or result.get("terminal_reason") not in (None, "completed", "success")
+            or result.get("status") not in (None, "complete", "completed", "success", "succeeded")
+            or any(r not in allowed or r != reasons[0] for r in reasons)):
+        _refuse("stage_output_incomplete", "Stage did not report a complete result. Preserve the original operation.",
+                effect_outcome="unknown")
+    return reasons[0] if reasons else default
+
+
+def _completion(fingerprint: str, sha: str, reason: str) -> dict[str, str]:
+    fields = {"input_fingerprint": fingerprint, "finish_reason": reason}
+    return {**fields, "completion_digest": digest({**fields, "wire_sha256": sha})}
+
+
+def _legacy_completion_stage(journal: dict[str, Any]) -> str | None:
+    """Older journals recorded output bytes without the terminal or its binding."""
+    if "completion_bindings" in journal or type(journal.get("stages")) is not dict:
+        return None
+    for key, entry in journal["stages"].items():
+        if (type(entry) is dict and entry.get("acknowledgment_state") in ("receipt_staged", "acknowledged")
+                and type(entry.get("wire_blob_sha")) is str and _HEX64.fullmatch(entry["wire_blob_sha"])
+                and "finish_reason" not in entry and "completion_digest" not in entry):
+            return key
+    return None
+
+
+def _legacy_prelaunch(
+    journal: dict[str, Any], run_id: str, effective: dict[str, Any], *, base_checks: bool,
+) -> bool:
+    """Recognize exact prefixes of the legacy journal before any possible send."""
+    sequence = journal.get("sequence")
+    counters = journal.get("counters")
+    if ("completion_bindings" in journal or "legacy_effective_workflow_digest" in journal
+            or journal.get("schema") != "sensei.code.staged-checkpoint-journal/1.0"
+            or journal.get("run_id") != run_id or journal.get("advisory_dispatch_journal") != 1
+            or type(sequence) is not int or sequence not in range(4)
+            or type(counters) is not dict or set(counters) != {"model_calls", "check_runs", "candidate_commits", "builds", "handoffs"}
+            or any(type(count) is not int or count != 0 for count in counters.values())
+            or journal.get("effective_workflow_digest") != legacy_workflow_digest(effective)):
+        return False
+    stages = journal.get("stages")
+    if sequence == 0:
+        return stages == {}
+    if type(stages) is not dict or set(stages) != ({"prepare", "plan"} if sequence == 3 else {"prepare"}):
+        return False
+    prepare = stages["prepare"]
+    if type(prepare) is not dict or prepare.get("dispatched") is not False:
+        return False
+    op = journal.get("operation_key")
+
+    def intent(stage, index, suffix):
+        return {
+            "workspace_stage_id": f"code:{stage}", "sequence": index, "at": stages[stage].get("at"),
+            "acknowledgment_state": "intent_committed", "execution_state": "not_started",
+            "effect_certainty": "not_sent", "next_safe_action": "resume", "dispatched": False,
+            "native_operation_id": f"{op}:{suffix}",
+        }
+
+    if sequence == 1:
+        return prepare == intent("prepare", 1, "prepare")
+    # Base checks ran outside this old journal after preparation. No counter
+    # establishes whether they ran, so never repeat them on this path.
+    if base_checks:
+        return False
+    prep_digest = prepare.get("prepared_task_digest")
+    if type(prep_digest) is not str or not _HEX64.fullmatch(prep_digest) or prepare != {
+        "workspace_stage_id": "code:prepare", "sequence": 2, "at": prepare.get("at"),
+        "acknowledgment_state": "acknowledged", "execution_state": "completed",
+        "effect_certainty": "confirmed", "next_safe_action": "replay", "dispatched": False,
+        "native_operation_id": f"{op}:prepare", "prepared_task_digest": prep_digest,
+    }:
+        return False
+    if sequence == 2:
+        return True
+    plan = stages["plan"]
+    return type(plan) is dict and plan.get("dispatched") is False and plan == intent("plan", 3, "plan:0")
+
+
+def _read_completed_wire(
+    store: Any, entry: dict[str, Any], fp: str, *, cached: bool = False,
+) -> tuple[dict[str, Any], str]:
+    key = "output_wire_blob_sha" if cached else "wire_blob_sha"
+    sha, reason = entry.get(key), entry.get("finish_reason")
+    if (type(sha) is not str or not _HEX64.fullmatch(sha) or not reason
+            or any(entry.get(k) != v for k, v in _completion(fp, sha, reason).items())):
+        _refuse("staged_workflow_corrupt", "Saved result does not match its input and terminal.", exit_code=70)
+    if reason != "absent_optional" or entry.get("advisory_status") != "absent_optional":
+        _finish_reason(entry, "completed", allowed=_RECORDED_TERMINALS)
+    return loads_stage_wire(store.get_blob(sha)), reason
+
+
+def _stage_completions(journal: dict[str, Any]) -> dict[str, Any]:
+    return {
+        key: {k: entry[k] for k in ("input_fingerprint", "finish_reason", "wire_blob_sha", "completion_digest")}
+        for key, entry in journal["stages"].items() if "completion_digest" in entry
+    }
+
+
 def _stage_input_fingerprint(
     *,
     stage_id: str,
@@ -553,6 +676,7 @@ def _stage_input_fingerprint(
         semantic_payload = payload
     return digest({
         "stage_id": stage_id,
+        "input_schema": envelope["schema"],
         "recipe": DEFAULT_RECIPE_ID,
         "subject_repo": envelope["subject"]["repo"],
         "subject_base": envelope["subject"]["base"],
@@ -567,7 +691,8 @@ def _stage_input_fingerprint(
             **{k: req_route[k] for k in ("reasoning", "native_reasoning_effort") if k in req_route},
         },
         "qualified_skills": qualified_skills,
-        "semantic_payload_digest": digest(semantic_payload, exclude_digest=False),
+        "budget": resolved_route.get("budget"),
+        "semantic_payload_digest": wire_digest(semantic_payload),
     }, exclude_digest=False)
 
 
@@ -761,7 +886,7 @@ def _path_in_scope(rel_path: str, scope: list[str]) -> bool:
 def _validate_output_schema(stage: str, payload: Any, *, output_schema: dict[str, Any] | None = None) -> dict[str, Any]:
     if type(payload) is not dict:
         _refuse("stage_artifact_invalid", f"{stage} output must be a JSON object.", exit_code=2)
-    canonical_bytes(payload)
+    stage_wire_bytes(payload)
     schema = output_schema if output_schema is not None else STAGE_OUTPUT_SCHEMAS[stage]
     validator = Draft202012Validator(schema)
     error = next(validator.iter_errors(payload), None)
@@ -997,6 +1122,9 @@ def _normalize_task(
         }
 
     run_base_checks = bool(task.get("run_base_checks", "tdd" in admitted_methods))
+    check_timeout = task.get("check_timeout_seconds", _DEFAULT_WORKFLOW_CHECK_TIMEOUT_SECONDS)
+    if type(check_timeout) is not int or not 1 <= check_timeout <= threading.TIMEOUT_MAX:
+        _refuse("stage_projection_invalid", "task.check_timeout_seconds must fit the platform timer range.", exit_code=2)
     build_spec = _normalize_build_spec(task.get("build"))
     raw_build = task.get("build")
     explicit_platform = type(raw_build) is dict and raw_build.get("platform") is not None
@@ -1013,6 +1141,7 @@ def _normalize_task(
         "contract": contract,
         "writable_outputs": writable_outputs,
         "run_base_checks": run_base_checks,
+        **({"check_timeout_seconds": check_timeout} if "check_timeout_seconds" in task else {}),
         "build": build_digest_spec,
     }
     return task_input, contract, checks, task_digest_payload, writable_outputs, run_base_checks, build_spec
@@ -1044,60 +1173,22 @@ def _reobserve_git_repo(repository: str | Path, base_commit: str) -> tuple[Path,
     return repo_path.resolve(strict=True), base_commit, base_tree
 
 
-def _read_pinned_source_snippets(
-    repo_path: Path,
-    base_commit: str,
-    allow_scopes: list[str],
-) -> list[dict[str, str]]:
-    """Read allowlisted UTF-8 regular files from ``base_commit`` via ``git show``."""
-    raw_tree = git(repo_path, "ls-tree", "-r", "-z", base_commit, binary=True, failure_code="git_source_mismatch")
-    snippets: list[dict[str, str]] = []
-    total_bytes = 0
-    for record in raw_tree.split(b"\0"):
-        if not record:
-            continue
-        if len(snippets) >= _MAX_SOURCE_FILES or total_bytes >= _MAX_TOTAL_SOURCE_BYTES:
-            break
-        try:
-            meta, raw_path = record.split(b"\t", 1)
-            mode, obj_type, _oid = meta.decode("ascii").split(" ")
-            rel_path = raw_path.decode("utf-8")
-        except (ValueError, UnicodeDecodeError):
-            continue
-        if obj_type != "blob" or mode not in ("100644", "100755"):
-            continue
-        if any(part.casefold() == ".git" for part in PurePosixPath(rel_path).parts):
-            continue
-        if allow_scopes and not _path_in_scope(rel_path, allow_scopes):
-            continue
-        content_bytes = git(repo_path, "show", f"{base_commit}:{rel_path}", binary=True, failure_code="git_source_mismatch")
-        if len(content_bytes) > _MAX_SOURCE_FILE_BYTES:
-            continue
-        if b"\0" in content_bytes:
-            continue
-        try:
-            text = content_bytes.decode("utf-8")
-        except UnicodeDecodeError:
-            continue
-        total_bytes += len(content_bytes)
-        if total_bytes > _MAX_TOTAL_SOURCE_BYTES:
-            break
-        snippets.append({
-            "path": rel_path,
-            "content": text,
-            "sha256": _sha256_text(text),
-        })
-    snippets.sort(key=lambda item: item["path"])
-    return snippets
-
-
 def _format_stage_prompt(stage: str, envelope: dict[str, Any], *, system_instruction: str | None = None) -> str:
     instruction = system_instruction if system_instruction is not None else _STAGE_SYSTEM_INSTRUCTIONS[stage]
-    envelope_json = canonical_bytes(envelope).decode("utf-8")
+    envelope_json = stage_wire_bytes(envelope).decode("utf-8")
     return (
         f"{instruction}\n\n"
         f"STAGE_INPUT_ENVELOPE_JSON:\n{envelope_json}\n"
     )
+
+
+def _packet_budget(
+    stage: str, route: dict[str, Any], runtime: dict[str, Any], *, lower_bound: bool = False,
+) -> StageInputBudget:
+    """Count native instructions and separators using the actual launch renderer."""
+    empty = _format_stage_prompt(stage, {}, system_instruction=runtime["prompt_text"])
+    return StageInputBudget(route["budget"]["max_input_bytes"]["effective"],
+                            len(empty.encode("utf-8")) - len(b"{}"), lower_bound)
 
 
 def _provider_environment() -> dict[str, str]:
@@ -1131,6 +1222,8 @@ def _dispatch_claude_code(
     output_schema: dict[str, Any] | None = None,
     system_instruction: str | None = None,
     reasoning_effort: str | None = None,
+    max_input_bytes: int = MAX_DOCUMENT_BYTES,
+    max_turns: int = DEFAULT_CLAUDE_TURNS,
 ) -> dict[str, Any]:
     claude_bin = executable_pin[0] if executable_pin is not None else shutil.which("claude")
     if not claude_bin:
@@ -1148,7 +1241,7 @@ def _dispatch_claude_code(
         "--model", model,
         "--permission-mode", "dontAsk",
         "--tools", "",
-        "--max-turns", "3",
+        "--max-turns", str(max_turns),
         "--no-session-persistence",
         "--no-chrome",
         "--strict-mcp-config",
@@ -1158,7 +1251,7 @@ def _dispatch_claude_code(
         cmd += ["--effort", reasoning_effort]
     prompt = _format_stage_prompt(stage, envelope, system_instruction=system_instruction)
     stdin_bytes = prompt.encode("utf-8")
-    if len(stdin_bytes) > 1024 * 1024:
+    if len(stdin_bytes) > max_input_bytes:
         _refuse("stage_provider_failed", f"Prompt for stage {stage!r} exceeds bounded stdin limit.", exit_code=3)
     with tempfile.TemporaryDirectory(prefix="cs-claude-stage-") as cwd_dir:
         try:
@@ -1167,6 +1260,7 @@ def _dispatch_claude_code(
                 cmd,
                 cwd=cwd_dir,
                 stdin=stdin_bytes,
+                max_stdin_bytes=max_input_bytes,
                 timeout_seconds=timeout_seconds,
                 max_output_bytes=_MAX_PROVIDER_OUTPUT_BYTES,
                 env=_provider_environment(),
@@ -1196,16 +1290,23 @@ def _dispatch_claude_code(
     if proc.exit_code != 0:
         _refuse("stage_provider_failed", f"claude-code exited {proc.exit_code} for stage {stage!r}.", exit_code=3, effect_outcome="unknown")
 
-    stdout_text = proc.stdout.decode("utf-8", errors="replace")
+    try:
+        stdout_text = proc.stdout.decode("utf-8")
+    except UnicodeDecodeError:
+        _refuse("stage_output_incomplete", "Claude emitted invalid UTF-8.", effect_outcome="unknown")
     observed_model: str | None = None
     session_id: str | None = None
     init_tools: list[str] = []
+    final_assistant: dict[str, Any] | None = None
     result_event: dict[str, Any] | None = None
 
     for line in stdout_text.splitlines():
         text = line.strip()
         if not text:
             continue
+        if result_event is not None:
+            _refuse("stage_output_incomplete", "Claude emitted a record after its terminal result.",
+                    effect_outcome="unknown")
         try:
             event = _parse_json_no_floats_to_str(text)
         except ValueError:
@@ -1227,6 +1328,9 @@ def _dispatch_claude_code(
                 unexpected = sorted(set(init_tools) - _ALLOWED_CLAUDE_INIT_TOOLS)
                 if unexpected:
                     _refuse("stage_provider_failed", f"claude-code exposed unexpected tools {unexpected} for stage {stage!r}.", effect_outcome="unknown")
+        elif etype == "assistant":
+            # An intermediate tool turn need not be the stage's terminal turn.
+            final_assistant = event
         elif etype == "result":
             result_event = event
 
@@ -1236,10 +1340,31 @@ def _dispatch_claude_code(
         _refuse("stage_provider_failed", f"claude-code reported an error result for stage {stage!r}.", effect_outcome="unknown")
 
     structured = result_event.get("structured_output")
+    allowed = _CLAUDE_TERMINALS
+    if (init_tools == ["StructuredOutput"] and result_event.get("is_error") is False
+            and result_event.get("subtype") == "success"
+            and result_event.get("terminal_reason") in (None, "completed", "success")
+            and type(structured) is dict):
+        allowed = (*allowed, "tool_use")
+    finish_reason = _finish_reason(result_event, "", allowed=allowed)
+    if final_assistant is not None:
+        message = final_assistant.get("message")
+        if type(message) is not dict:
+            _refuse("stage_output_incomplete", "Claude returned an invalid final assistant message.",
+                    effect_outcome="unknown")
+        assistant_reason = _finish_reason(message, "", allowed=allowed)
+        if assistant_reason and finish_reason and assistant_reason != finish_reason:
+            _refuse("stage_output_incomplete", "Claude assistant and result stop reasons disagree.",
+                    effect_outcome="unknown")
+        finish_reason = finish_reason or assistant_reason
+    finish_reason = finish_reason or "success"
     if type(structured) is not dict:
         _refuse("stage_artifact_invalid", f"claude-code returned missing or invalid structured_output for stage {stage!r}.", exit_code=2)
     # Re-parse numeric strings if any? Structured output conforms to strict JSON schema without floats.
     output = _validate_output_schema(stage, structured, output_schema=wire_schema)
+    if finish_reason == "tool_use":
+        # A bare tool request must never replay as a completed stage.
+        finish_reason = _CLAUDE_STRUCTURED_TERMINAL
 
     usage = _sanitize_usage_dict(result_event.get("usage"))
     cost_raw = result_event.get("total_cost_usd")
@@ -1264,6 +1389,7 @@ def _dispatch_claude_code(
         "output": output,
         "observed_route": observed_route,
         "usage_cost": usage_cost,
+        "finish_reason": finish_reason,
         "calls": 1,
     }
 
@@ -1278,6 +1404,7 @@ def _dispatch_codex(
     output_schema: dict[str, Any] | None = None,
     system_instruction: str | None = None,
     reasoning_effort: str | None = None,
+    max_input_bytes: int = MAX_DOCUMENT_BYTES,
 ) -> dict[str, Any]:
     codex_bin = executable_pin[0] if executable_pin is not None else shutil.which("codex")
     if not codex_bin:
@@ -1303,7 +1430,7 @@ def _dispatch_codex(
         if reasoning_effort is not None:
             cmd[2:2] = ["-c", "model_reasoning_effort=" + json.dumps(reasoning_effort)]
         stdin_bytes = prompt.encode("utf-8")
-        if len(stdin_bytes) > 1024 * 1024:
+        if len(stdin_bytes) > max_input_bytes:
             _refuse("stage_provider_failed", f"Prompt for stage {stage!r} exceeds bounded stdin limit.", exit_code=3)
         try:
             _check_executable(executable_pin)
@@ -1311,6 +1438,7 @@ def _dispatch_codex(
                 cmd,
                 cwd=tmp_dir,
                 stdin=stdin_bytes,
+                max_stdin_bytes=max_input_bytes,
                 timeout_seconds=timeout_seconds,
                 max_output_bytes=_MAX_PROVIDER_OUTPUT_BYTES,
                 env=_provider_environment(),
@@ -1340,28 +1468,46 @@ def _dispatch_codex(
         if proc.exit_code != 0:
             _refuse("stage_provider_failed", f"codex exited {proc.exit_code} for stage {stage!r}.", exit_code=3, effect_outcome="unknown")
 
-        stdout_text = proc.stdout.decode("utf-8", errors="replace")
+        try:
+            stdout_text = proc.stdout.decode("utf-8")
+        except UnicodeError:
+            _refuse("stage_output_incomplete", "Codex emitted invalid UTF-8.", effect_outcome="unknown")
         thread_id: str | None = None
+        turn_started = False
         turn_completed = False
         usage: dict[str, int] = {}
         for line in stdout_text.splitlines():
             text = line.strip()
             if not text:
                 continue
+            if turn_completed:
+                _refuse("stage_output_incomplete", "Codex emitted a record after turn.completed.",
+                        effect_outcome="unknown")
             try:
                 event = _parse_json_no_floats_to_str(text)
             except ValueError:
                 _refuse("stage_provider_failed", f"codex emitted malformed JSONL for stage {stage!r}.", effect_outcome="unknown")
-            if type(event) is not dict:
-                continue
+            if type(event) is not dict or type(event.get("type")) is not str or not event["type"].strip():
+                _refuse("stage_output_incomplete", "Codex emitted an invalid event.", effect_outcome="unknown")
             etype = event.get("type")
             if etype == "thread.started":
                 raw_tid = event.get("thread_id")
-                if type(raw_tid) is str and raw_tid.strip():
-                    thread_id = raw_tid
+                if thread_id is not None or turn_started or type(raw_tid) is not str or not raw_tid.strip():
+                    _refuse("stage_output_incomplete", "Codex emitted a conflicting thread start.",
+                            effect_outcome="unknown")
+                thread_id = raw_tid
+            elif etype == "turn.started":
+                if turn_started:
+                    _refuse("stage_output_incomplete", "Codex started a second turn before completing the first.",
+                            effect_outcome="unknown")
+                turn_started = True
             elif etype in ("error", "turn.failed"):
                 _refuse("stage_provider_failed", f"codex reported {etype!r} for stage {stage!r}.", effect_outcome="unknown")
             elif etype == "turn.completed":
+                if not turn_started:
+                    _refuse("stage_output_incomplete", "Codex completed a turn without a matching start.",
+                            effect_outcome="unknown")
+                finish_reason = _finish_reason(event, "turn.completed", allowed=_CODEX_TERMINALS)
                 turn_completed = True
                 usage = _sanitize_usage_dict(event.get("usage"))
 
@@ -1370,7 +1516,8 @@ def _dispatch_codex(
         if not out_file.is_file():
             _refuse("stage_artifact_invalid", f"codex did not write output message file for stage {stage!r}.", exit_code=2)
         try:
-            structured = loads(out_file.read_bytes())
+            with out_file.open("rb") as stream:
+                structured = loads_stage_wire(stream.read(_MAX_PROVIDER_OUTPUT_BYTES + 1))
         except CodeSenseiError:
             _refuse("stage_artifact_invalid", f"codex output was not valid strict JSON for stage {stage!r}.", exit_code=2)
 
@@ -1385,6 +1532,7 @@ def _dispatch_codex(
         "output": output,
         "observed_route": "unknown",
         "usage_cost": usage_cost,
+        "finish_reason": finish_reason,
         "calls": 1,
     }
 
@@ -1433,6 +1581,7 @@ def _invoke_stage(
         if type(raw_result) is not dict:
             _refuse("stage_artifact_invalid", f"stage_executor for {stage!r} must return a dict.", exit_code=2)
         if "output" in raw_result:
+            finish_reason = _finish_reason(raw_result, "completed")
             output_raw = raw_result["output"]
             observed_route = _validate_observed_route(raw_result.get("observed_route", "unknown"), stage)
             usage_cost = _validate_usage_cost(raw_result.get("usage_cost", "unknown"), stage)
@@ -1441,6 +1590,7 @@ def _invoke_stage(
                 _refuse("stage_artifact_invalid", f"stage_executor calls for {stage!r} must be a non-negative integer.", exit_code=2)
         else:
             output_raw = raw_result
+            finish_reason = "completed"
             observed_route = "unknown"
             usage_cost = "unknown"
             calls = 1
@@ -1450,6 +1600,7 @@ def _invoke_stage(
             "output": output,
             "observed_route": observed_route,
             "usage_cost": usage_cost,
+            "finish_reason": finish_reason,
             "calls": calls,
         }
 
@@ -1467,7 +1618,16 @@ def _invoke_stage(
     ):
         extra_kwargs["system_instruction"] = system_instruction
     dispatch = _stage_dispatcher(provider)
-    return dispatch(stage=stage, model=model, envelope=envelope, timeout_seconds=timeout_seconds, **extra_kwargs)
+    if "budget" in resolved_route:
+        limits = resolved_route["budget"]
+        timeout_seconds = limits["timeout_seconds"]["effective"]
+        if "max_turns" in limits and limits["max_turns"]["effective"] != DEFAULT_CLAUDE_TURNS:
+            extra_kwargs["max_turns"] = limits["max_turns"]["effective"]
+        if limits["max_input_bytes"]["effective"] != MAX_DOCUMENT_BYTES:
+            extra_kwargs["max_input_bytes"] = limits["max_input_bytes"]["effective"]
+    result = dispatch(stage=stage, model=model, envelope=envelope, timeout_seconds=timeout_seconds, **extra_kwargs)
+    result["finish_reason"] = _finish_reason(result, "completed", allowed=_RECORDED_TERMINALS)
+    return result
 
 
 def _normalize_and_validate_stage_output(
@@ -1516,11 +1676,25 @@ def _apply_coder_changes(
     permitted_write_scope: list[str],
     writable_outputs: list[str],
     sanitizer: SanitizationSession,
+    blocked_labels: set[str] | frozenset[str] = frozenset(),
 ) -> tuple[list[str], list[dict[str, str]], int]:
     seen: set[str] = set()
     changed_paths: list[str] = []
     patch_refs: list[dict[str, str]] = []
     rehydrated_count = 0
+    # Check evidence has its own session and no write-back mapping. Reject
+    # the entire change set before even an earlier deletion, also on replay.
+    if blocked_labels and any(
+        match.group() in blocked_labels
+        for entry in changes if type(entry["content"]) is str
+        for pattern in (_CHECK_PLACEHOLDER_RE, _PLACEHOLDER_TOKEN_RE)
+        for match in pattern.finditer(entry["content"])
+    ):
+        _refuse(
+            "stage_sanitization_rehydration_failed",
+            "Check evidence placeholders cannot be restored in candidate files.",
+            exit_code=3,
+        )
     for entry in changes:
         rel_path = _validate_rel_path(entry["path"], "coder.changes.path", reject_root=True)
         if rel_path in seen:
@@ -1668,8 +1842,8 @@ def _normalize_build_spec(raw_build: Any) -> dict[str, Any]:
         spec["receipt"] = copy.deepcopy(raw_build["receipt"])
 
     t_sec = raw_build.get("timeout_seconds", _DEFAULT_CHECK_TIMEOUT_SECONDS)
-    if type(t_sec) is not int or isinstance(t_sec, bool) or not 1 <= t_sec <= 3600:
-        _refuse("stage_projection_invalid", "task.build.timeout_seconds must be an integer in 1..3600.", exit_code=2)
+    if type(t_sec) is not int or not 1 <= t_sec <= threading.TIMEOUT_MAX:
+        _refuse("stage_projection_invalid", "task.build.timeout_seconds must fit the platform timer range.", exit_code=2)
     spec["timeout_seconds"] = t_sec
     return spec
 
@@ -1989,32 +2163,38 @@ def _unittest_observed_tests(stderr: bytes) -> int | None:
     return int(matches[0]) if len(matches) == 1 else None
 
 
-def _assertion_failure_reason(
+def _assertion_failure_evidence(
     chk: dict[str, Any], *, entry: tuple[str, str] | None, exit_code: Any, stdout: bytes, stderr: bytes,
-) -> str | None:
+) -> tuple[str | None, dict[str, Any] | str | None]:
     if exit_code != 1:
-        return None
+        return None, None
     if chk.get("repair_evidence") == _ASSERTION_REPORT:
         try:
             # Opt-in on the frozen check, never on the candidate or model's claim.
-            report = loads(stdout, max_bytes=4096)
+            report = loads_stage_wire(stdout, max_bytes=_MAX_CHECK_OUTPUT_BYTES)
             if (
-                set(report) == {"schema", "check_id", "outcome_ids", "expected", "observed"}
+                type(report) is dict
+                and set(report) == {"schema", "check_id", "outcome_ids", "expected", "observed"}
                 and report["schema"] == _ASSERTION_REPORT
                 and report["check_id"] == chk["check_id"]
                 and report["outcome_ids"] == chk["outcome_ids"]
                 and bool(report["outcome_ids"])
-                and canonical_bytes(report["expected"]) != canonical_bytes(report["observed"])
+                and stage_wire_bytes(report["expected"]) != stage_wire_bytes(report["observed"])
             ):
-                return "assertion_report"
+                return "assertion_report", report
         except CodeSenseiError:
             pass
-        return None
+        return None, None
     if entry == ("module", "unittest") and (_unittest_observed_tests(stderr) or 0) > 0:
         summary = re.search(rb"^FAILED \(failures=([1-9][0-9]{0,7})(?:, skipped=[0-9]{1,8})?\)\s*\Z", stderr, re.MULTILINE)
         if summary and len(re.findall(rb"^FAIL: ", stderr, re.MULTILINE)) == int(summary.group(1)):
-            return "unittest_assertion_failure"
-    return None
+            start = re.search(rb"^FAIL: ", stderr, re.MULTILINE)
+            assert start is not None
+            try:
+                return "unittest_assertion_failure", stderr[start.start():].decode("utf-8")
+            except UnicodeDecodeError:
+                return "assertion_evidence_invalid_utf8", None
+    return None, None
 
 
 def _is_assertion_failure(meta: dict[str, Any]) -> bool:
@@ -2022,6 +2202,160 @@ def _is_assertion_failure(meta: dict[str, Any]) -> bool:
         meta["classification"] == "repairable_product_failure"
         and meta.get("reason") in _ASSERTION_REPAIR_REASONS
     )
+
+
+def _diagnostic_text(raw: bytes) -> str | list[str]:
+    """Page already sanitized UTF-8 text without changing any diagnostic bytes."""
+    if len(raw) <= MAX_DOCUMENT_BYTES:
+        return raw.decode("utf-8")
+    return [chunk.decode("utf-8") for chunk in projected_utf8_pages(raw, MAX_DOCUMENT_BYTES)]
+
+
+def _retain_check_diagnostics(store: Any, meta: dict[str, Any], *, task_scope: str) -> None:
+    """Persist only the locally sanitized evidence for admitted assertion failures."""
+    for check_id, info in meta.items():
+        if not _is_assertion_failure(info):
+            continue
+        label = f"check:{check_id}"
+        if not info["mandatory"]:
+            # No full assertion was admitted for this optional check.
+            info["excerpt"] = ""
+            continue
+        sanitizer = SanitizationSession.for_check_evidence(task_scope=f"{task_scope}:{check_id}")
+        data = info.pop("assertion_data")
+        if type(data) is dict:
+            safe = sanitizer.sanitize_structure(data, path_label=label)
+            raw = stage_wire_bytes(safe)
+            media_type = "application/json"
+        else:
+            raw = sanitizer.sanitize_text(data, path_label=label).encode("utf-8")
+            safe = _diagnostic_text(raw)
+            media_type = "text/plain"
+        screen_sensitive(safe)
+        # Only truncate the fully sanitized diagnostic. A raw suffix can
+        # split an address or another private value before it is recognized.
+        stderr = info.pop("assertion_stderr", None)
+        preview = raw
+        if stderr is not None:
+            # A structured report can have a separate human-readable summary.
+            safe_summary = sanitizer.sanitize_text(stderr, path_label=f"{label}.preview")
+            screen_sensitive(safe_summary)
+            preview = safe_summary.encode("utf-8")
+        info["excerpt"] = _bounded_diagnostic_excerpt(preview, b"")
+        info["diagnostic_sha256"] = store.put_blob(raw, media_type=media_type)["sha256"]
+        info["diagnostic_bytes"] = len(raw)
+        info["check_label_counts"] = sanitizer.check_label_counts()
+        info["check_label_digest"] = _check_label_digest(check_id, info)
+
+
+def _check_label_digest(check_id: str, info: dict[str, Any]) -> str:
+    return digest({"check_id": check_id, "diagnostic_sha256": info["diagnostic_sha256"],
+                   "excerpt": info["excerpt"], "check_label_counts": info["check_label_counts"]})
+
+
+def _diagnostic_write_guard(
+    check_id: str, info: dict[str, Any], data: bytes, include_preview: bool,
+) -> set[str]:
+    """Rebuild the write guard only from the evidence supplied for repair."""
+    counts = info.get("check_label_counts")
+    if "check_label_digest" in info or "check_label_counts" in info:
+        if (type(counts) is not dict
+                or any(type(key) is not str or type(n) is not int or n <= 0 for key, n in counts.items())
+                or info.get("check_label_digest") != _check_label_digest(check_id, info)):
+            _refuse("staged_checks_corrupt", "Invalid check label record.", exit_code=70)
+    elif b"<<CS_" in data or "<<CS_" in info["excerpt"]:
+        _refuse("staged_checks_corrupt", "Unbound check redactions cannot be replayed.", exit_code=70)
+
+    blocked: set[str] = set()
+    for text in (data.decode("utf-8"), info["excerpt"] if include_preview else ""):
+        # A check can quote a literal source token. Keep it intact in the
+        # assertion, but never let a copied token select a source value.
+        blocked.update(match.group() for match in _PLACEHOLDER_TOKEN_RE.finditer(text))
+        for match in _CHECK_PLACEHOLDER_RE.finditer(text):
+            token = match.group()
+            category, number = token[5:-2].rsplit("_", 1)
+            # Older check blobs cannot distinguish issued labels from examples.
+            if counts is None or (len(number) <= 10 and int(number) <= counts.get(category, 0)):
+                blocked.add(token)
+    return blocked
+
+
+def _retained_evidence_verifier(
+    store: Any, meta: dict[str, dict[str, Any]],
+) -> Callable[[dict[str, Any]], bool]:
+    """Verify that a repair failure entry matches a retained mandatory check blob."""
+    def _verify(entry: dict[str, Any]) -> bool:
+        if type(entry) is not dict:
+            return False
+        check_id = entry.get("check_id")
+        sha = entry.get("diagnostic_sha256")
+        info = meta.get(check_id) if type(check_id) is str else None
+        if (type(info) is not dict or not _is_assertion_failure(info)
+                or not info.get("mandatory")
+                or info.get("diagnostic_sha256") != sha
+                or type(sha) is not str or not _HEX64.fullmatch(sha)):
+            return False
+        data = store.get_blob(sha)
+        return len(data) == info.get("diagnostic_bytes") and _sha256_bytes(data) == sha
+    return _verify
+
+
+def _repair_diagnostic(
+    store: Any, attempt: int, failures: list[dict[str, Any]], meta: dict[str, Any],
+    *, blocked_labels: set[str] | None = None,
+) -> dict[str, Any]:
+    items = []
+    # The failures array alone must fit, even before adding the task and
+    # the rest of the envelope. Account for quotes, escaping and paging.
+    used = 2
+
+    def check_size(size: int) -> None:
+        if size > MAX_STAGE_WIRE_BYTES:
+            raise capacity_error("stage_wire_bytes", size, MAX_STAGE_WIRE_BYTES, stage="Coder", lower_bound=True)
+
+    for check in failures:
+        info = meta[check["check_id"]]
+        sha = info.get("diagnostic_sha256")
+        if type(sha) is not str or not _HEX64.fullmatch(sha):
+            _refuse("staged_checks_corrupt", "Mandatory repair evidence is missing.", exit_code=70)
+        size = info.get("diagnostic_bytes")
+        if type(size) is not int or size < 1:
+            _refuse("staged_checks_corrupt", "Mandatory repair evidence has an invalid size.", exit_code=70)
+        used += int(bool(items))
+        check_size(used + size)
+        data = store.get_blob(sha)
+        if len(data) != info.get("diagnostic_bytes") or _sha256_bytes(data) != sha:
+            _refuse("staged_checks_corrupt", "Mandatory repair evidence does not match its reference.", exit_code=70)
+        labels = _diagnostic_write_guard(check["check_id"], info, data, len(failures) == 1)
+        if blocked_labels is not None:
+            blocked_labels.update(labels)
+        diagnostic = loads_stage_wire(data) if info["reason"] == "assertion_report" else _diagnostic_text(data)
+        if type(diagnostic) is dict and any(type(diagnostic[k]) in (dict, list) for k in ("expected", "observed")):
+            # Already screened and sanitized as a whole report. Preserve JSON
+            # object keys as assertion data, never as workflow fields.
+            diagnostic = {
+                "schema": ASSERTION_JSON_EVIDENCE_SCHEMA,
+                "report_json": [p.decode("utf-8") for p in projected_utf8_pages(data, MAX_DOCUMENT_BYTES)],
+            }
+        item = {
+            "check_id": check["check_id"], "outcome_ids": check["outcome_ids"],
+            "evidence_digest": check["evidence_digest"], "diagnostic_sha256": sha,
+            "diagnostic": diagnostic,
+        }
+        used += stage_wire_size(item)
+        check_size(used)
+        items.append(item)
+    result = {
+        "diagnostic_id": f"check-fail:{attempt}",
+        "summary": f"Independent mandatory checks failed ({len(items)}). Address every attached assertion.",
+        "failures": items,
+    }
+    # Retain the legacy single-failure preview for older consumers. The full
+    # failure list and evidence references are the authoritative projection.
+    if len(items) == 1:
+        check_id = items[0]["check_id"]
+        result.update(check_id=check_id, excerpt=meta[check_id]["excerpt"])
+    return result
 
 
 def _run_independent_checks_with_diagnostics(
@@ -2032,11 +2366,11 @@ def _run_independent_checks_with_diagnostics(
     commit: str,
     tree: str,
     timeout_seconds: int = _DEFAULT_CHECK_TIMEOUT_SECONDS,
+    diagnostic_store: Any | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
     env = minimal_environment(runtime_parent=True)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     env["LC_ALL"] = "C"
-    bounded_timeout = min(max(1, timeout_seconds), 3600)
     observations: list[dict[str, Any]] = []
     check_meta: dict[str, dict[str, Any]] = {}
     for chk in checks:
@@ -2081,7 +2415,7 @@ def _run_independent_checks_with_diagnostics(
                 argv,
                 cwd=worktree,
                 env=env,
-                timeout_seconds=bounded_timeout,
+                timeout_seconds=timeout_seconds,
                 max_output_bytes=_MAX_CHECK_OUTPUT_BYTES,
             )
             exit_code = proc.exit_code
@@ -2091,7 +2425,7 @@ def _run_independent_checks_with_diagnostics(
             no_tests = entry == ("module", "unittest") and _unittest_observed_tests(proc.stderr) == 0
             passed = (not failed_boundary) and (exit_code == 0) and not no_tests
             status = "passed" if passed else "not_observable" if no_tests else "failed"
-            assertion_reason = None if failed_boundary else _assertion_failure_reason(
+            assertion_reason, assertion_data = (None, None) if failed_boundary else _assertion_failure_evidence(
                 chk, entry=entry, exit_code=exit_code, stdout=proc.stdout, stderr=proc.stderr,
             )
             reason = (
@@ -2145,11 +2479,11 @@ def _run_independent_checks_with_diagnostics(
                 "mandatory": bool(chk["mandatory"]),
                 "classification": (
                     "passed" if passed
-                    else "repairable_product_failure" if assertion_reason
+                    else "repairable_product_failure" if assertion_data is not None
                     else "nonrepairable_infra_failure"
                 ),
                 "reason": reason,
-                "excerpt": _bounded_diagnostic_excerpt(proc.stderr, proc.stdout) if assertion_reason else "",
+                "excerpt": "",
             }
         except (OSError, ProcessBoundaryError) as exc:
             err_tag = exc.code if isinstance(exc, ProcessBoundaryError) else type(exc).__name__
@@ -2173,6 +2507,27 @@ def _run_independent_checks_with_diagnostics(
                 "reason": "execution_error",
                 "excerpt": "",
             }
+        else:
+            if (assertion_data is not None and chk["mandatory"] and phase == "candidate"
+                    and diagnostic_store is not None):
+                check_id = chk["check_id"]
+                info = check_meta[check_id]
+                info["assertion_data"] = assertion_data
+                if type(assertion_data) is dict and proc.stderr.strip():
+                    info["assertion_stderr"] = proc.stderr.decode("utf-8", "replace")
+                # Drop the sanitizer and its raw-value cache at this check
+                # boundary. Persistence failures must abort checkpointing;
+                # capacity expansion blocks repair without losing the receipt.
+                try:
+                    _retain_check_diagnostics(diagnostic_store, {check_id: info}, task_scope=f"check:{commit}")
+                except CodeSenseiError as exc:
+                    if exc.code not in ("document_too_large", "stage_input_capacity"):
+                        raise
+                    info.pop("assertion_data", None)
+                    info.pop("assertion_stderr", None)
+                    info["classification"] = "nonrepairable_product_failure"
+                    info["reason"] = "assertion_evidence_capacity"
+            del proc, assertion_data
     return observations, check_meta
 
 
@@ -2251,6 +2606,20 @@ def _load_frozen_run_blob(store: Any, record: Any, run_id: str) -> dict[str, Any
         _refuse("staged_workflow_corrupt", f"Frozen run {run_id!r} blob is invalid JSON.", exit_code=70)
     if type(frozen) is not dict:
         _refuse("staged_workflow_corrupt", f"Frozen run {run_id!r} blob must be a JSON object.", exit_code=70)
+    if "source_coverage" in frozen:
+        coverage = frozen["source_coverage"]
+        inventory = loads(store.get_blob(coverage["manifest_sha256"]))
+        entries = inventory["entries"]
+        if (coverage.get("complete") is not True or coverage.get("files") != len(entries)
+                or coverage.get("source_bytes") != sum(row["bytes"] for row in entries)
+                or coverage.get("digest") != digest(entries)):
+            _refuse("staged_workflow_corrupt", "Frozen source coverage is incomplete.", exit_code=70)
+        for entry in frozen["stage_completions"].values():
+            fp = entry["input_fingerprint"]
+            sha = entry["wire_blob_sha"]
+            if _completion(fp, sha, entry["finish_reason"])["completion_digest"] != entry["completion_digest"]:
+                _refuse("staged_workflow_corrupt", "Frozen completion binding is inconsistent.", exit_code=70)
+            store.get_blob(sha)
     return frozen
 
 
@@ -2432,6 +2801,7 @@ def _execute_advisory_stage(
         pred_digests.append(worker_proposal["digest"])
 
     adv_envelope = build_advisory_input(
+        input_version=2, _packet_budget=_packet_budget(sid, adv_route, runtime_info),
         specialist_id=sid,
         role=stage_spec["role"],
         before=stage_spec["before"],
@@ -2485,7 +2855,7 @@ def _execute_advisory_stage(
             next_safe_action=action,
             native_operation_id=attempt_id,
             dispatched=dispatched,
-            extra={"advisory_binding": binding, **(extra or {})},
+            extra={"advisory_binding": binding, "input_fingerprint": fp, **(extra or {})},
             counter_inc={"model_calls": new_calls} if new_calls else None,
             hook=checkpoint_hook,
             hook_event=f"{event}:{sid}" if event else None,
@@ -2513,9 +2883,8 @@ def _execute_advisory_stage(
     )
     if restored:
         assert prior is not None
-        adv_wire = _validate_output_schema(
-            sid, loads(store.get_blob(prior["wire_blob_sha"])), output_schema=ADVISORY_OUTPUT_WIRE_SCHEMA,
-        )
+        adv_wire, adv_finish = _read_completed_wire(store, prior, fp)
+        _validate_output_schema(sid, adv_wire, output_schema=ADVISORY_OUTPUT_WIRE_SCHEMA)
         adv_status = prior["advisory_status"]
         adv_calls = prior["calls"]
         obs_route = _validate_observed_route(prior["observed_route"], sid)
@@ -2531,11 +2900,10 @@ def _execute_advisory_stage(
             _refuse("staged_workflow_corrupt", "Saved advisory outcome has inconsistent status or accounting.", exit_code=70)
     elif can_reuse:
         cached = base_cache[sid]
-        adv_wire = _validate_output_schema(
-            sid, loads(store.get_blob(cached["output_wire_blob_sha"])), output_schema=ADVISORY_OUTPUT_WIRE_SCHEMA,
-        )
+        adv_wire, adv_finish = _read_completed_wire(store, cached, fp, cached=True)
+        _validate_output_schema(sid, adv_wire, output_schema=ADVISORY_OUTPUT_WIRE_SCHEMA)
         expected_wire_sha = cached.get("output_wire_sha256")
-        if expected_wire_sha is not None and digest(adv_wire, exclude_digest=False) != expected_wire_sha:
+        if expected_wire_sha is not None and wire_digest(adv_wire) != expected_wire_sha:
             _refuse("staged_workflow_corrupt", "Cached advisory wire payload failed integrity verification.", exit_code=70)
         adv_status = cached.get("advisory_status", "completed")
         adv_calls = 0
@@ -2562,6 +2930,7 @@ def _execute_advisory_stage(
                 system_instruction=runtime_info["prompt_text"],
             )
             adv_wire = adv_res["output"]
+            adv_finish = adv_res["finish_reason"]
             adv_status = "completed"
             adv_calls = new_calls = adv_res["calls"]
             obs_route = adv_res["observed_route"]
@@ -2587,6 +2956,7 @@ def _execute_advisory_stage(
                     "limitations": [f"Optional advisory invocation failed cleanly with code={exc.code}."],
                 }
                 adv_status = "absent_optional"
+                adv_finish = "absent_optional"
                 adv_calls = 0
                 obs_route = "unknown"
                 usage_cost = "unknown"
@@ -2633,7 +3003,7 @@ def _execute_advisory_stage(
         if verify_digest != cached.get("output_digest"):
             _refuse("staged_workflow_corrupt", "Cached advisory artifact failed integrity verification.", exit_code=70)
 
-    wire_blob_sha = store.put_blob(canonical_bytes(adv_wire), media_type="application/json")["sha256"]
+    wire_blob_sha = store.put_blob(stage_wire_bytes(adv_wire), media_type="application/json")["sha256"]
     if not restored:
         checkpoint(
             "receipt_staged", "completed", "confirmed" if was_dispatched else "not_sent", "reconcile",
@@ -2641,6 +3011,7 @@ def _execute_advisory_stage(
             new_calls=new_calls,
             extra={
                 "wire_blob_sha": wire_blob_sha,
+                **_completion(fp, wire_blob_sha, adv_finish),
                 "observed_route": obs_route,
                 "usage_cost": usage_cost,
                 "calls": adv_calls,
@@ -2690,9 +3061,9 @@ def _execute_advisory_stage(
         "kind": ADVISORY_KIND,
         "advisory_status": adv_status,
         "cached_head": adv_doc["subject"]["head"],
-        "input_fingerprint": fp,
+        **_completion(fp, wire_blob_sha, adv_finish),
         "output_digest": rec["artifact"]["digest"],
-        "output_wire_sha256": digest(adv_wire, exclude_digest=False),
+        "output_wire_sha256": wire_digest(adv_wire),
         "output_wire_blob_sha": wire_blob_sha,
         "observed_route": obs_route,
         "usage_cost": usage_cost,
@@ -2710,6 +3081,19 @@ def _require_fresh_guarded_stages(
         _refuse("stage_reuse_unavailable", "Guarded stages require fresh execution.")
 
 
+def _invocation_limits(invocation: dict[str, int] | None, timeout: int | None) -> dict[str, int]:
+    if invocation is not None and type(invocation) is not dict:
+        _refuse("stage_projection_invalid", "invocation must be a budget object.", exit_code=2)
+    values = dict(invocation or {})
+    if timeout is not None:
+        if type(timeout) is not int or timeout < 1:
+            _refuse("stage_projection_invalid", "timeout_seconds must be a positive integer.", exit_code=2)
+        if "timeout_seconds" in values and values["timeout_seconds"] != timeout:
+            _refuse("stage_projection_invalid", "Conflicting invocation timeouts.", exit_code=2)
+        values["timeout_seconds"] = timeout
+    return values
+
+
 def _run_staged_workflow(
     store: Any,
     *,
@@ -2724,7 +3108,8 @@ def _run_staged_workflow(
     stage_executor: Callable[..., dict[str, Any]] | None = None,
     available_routes: Any = None,
     sanitization_mode: str = "sanitize-and-continue",
-    timeout_seconds: int = _DEFAULT_PROVIDER_TIMEOUT_SECONDS,
+    timeout_seconds: int | None = None,
+    invocation: dict[str, int] | None = None,
     overlay: dict[str, Any] | str | Path | None = None,
     overlay_dir: str | Path | None = None,
     base_run_id: str | None = None,
@@ -2755,8 +3140,8 @@ def _run_staged_workflow(
         _refuse("stage_projection_invalid", "max_repairs must be a non-negative integer.", exit_code=2)
     if sanitization_mode not in SANITIZATION_MODES:
         _refuse("stage_projection_invalid", f"Unsupported sanitization_mode {sanitization_mode!r}.", exit_code=2)
-    if type(timeout_seconds) is not int or isinstance(timeout_seconds, bool) or timeout_seconds < 1:
-        _refuse("stage_projection_invalid", "timeout_seconds must be a positive integer.", exit_code=2)
+    invocation = _invocation_limits(invocation, timeout_seconds)
+    timeout_seconds = invocation.get("timeout_seconds", DEFAULT_STAGE_TIMEOUT)
 
     norm_config = validate_stage_config(config)
     config_digest = _stage_config_digest(norm_config)
@@ -2771,6 +3156,7 @@ def _run_staged_workflow(
         available_routes=available_routes,
         repository=repository,
         routing=CodeRouteOverrides.load(environ={}) if executable_pin is not None else None,
+        invocation=invocation, max_repairs=max_repairs,
     )
     if os.name != "posix" and any(s["kind"] == ADVISORY_KIND for s in effective_wf["stages"]):
         _refuse("staged_dispatch_guard_unavailable", "Advisory dispatch requires the owned process guard.")
@@ -2797,6 +3183,7 @@ def _run_staged_workflow(
             "external_build_receipt_digest": digest(build_receipt, exclude_digest=False),
         }
     task_digest = digest(task_digest_payload, exclude_digest=False)
+    check_timeout = task_digest_payload.get("check_timeout_seconds", _DEFAULT_WORKFLOW_CHECK_TIMEOUT_SECONDS)
 
     # Idempotent replay check BEFORE any Git subprocess, worktree, or model call.
     if _reconcile_ctx is None and not resume_interrupted:
@@ -2880,13 +3267,19 @@ def _run_staged_workflow(
 
     # Validate any existing checkpoint journal pins BEFORE mutating _live_op_key or journal.
     existing_ckpt = store.setting(_ckpt_key(run_id))
+    checkpoint_digest = effective_workflow_digest
+    legacy_intent = _reconcile_ctx is not None and isinstance(existing_ckpt, dict) and _legacy_prelaunch(
+        existing_ckpt, run_id, effective_wf, base_checks=bool(run_base_checks and checks),
+    )
+    if legacy_intent:
+        checkpoint_digest = existing_ckpt["effective_workflow_digest"]
     if isinstance(existing_ckpt, dict) and (
         existing_ckpt.get("operation_key") != operation_key
         or existing_ckpt.get("repo") != repo_label
         or existing_ckpt.get("base_commit") != resolved_base
         or existing_ckpt.get("config_digest") != config_digest
         or existing_ckpt.get("task_digest") != task_digest
-        or existing_ckpt.get("effective_workflow_digest") != effective_workflow_digest
+        or existing_ckpt.get("effective_workflow_digest") != checkpoint_digest
         or existing_ckpt.get("overlay_sha256") != overlay_sha256
         or existing_ckpt.get("authority_digest") != authority_digest
         or existing_ckpt.get("max_repairs") != max_repairs
@@ -2896,6 +3289,41 @@ def _run_staged_workflow(
             f"Existing checkpoint journal for run {run_id!r} does not match subject, config, overlay, or authority.",
             exit_code=4,
         )
+
+    # Inventory the full selection before consuming an operation or launching
+    # any stage. A capacity refusal leaves no partial stage to reconcile.
+    if type(task_input.get("read_scope", [])) is not list:
+        _refuse("stage_projection_invalid", "read_scope must be a list.", exit_code=2)
+    reads = tuple(_validate_rel_path(p, "task.read_scope") for p in task_input.get("read_scope", []))
+    specs = effective_wf["stages"]
+    source_stages = {s["id"] for s in specs
+                     if s["id"] in ("ImplementationPlanner", "Coder") or "source.snippets" in s.get("reads", ())}
+    if any(s["route"]["budget"]["max_calls"]["effective"] == 0 for s in specs):
+        _refuse("stage_call_capacity", "A selected stage has no permitted launches.", exit_code=2)
+    repair_limit = min([max_repairs] + [
+        s["route"]["budget"]["max_calls"]["effective"] - 1 for s in specs
+        if s["id"] in ("Coder", "SelfReviewer") or s.get("before") == "SelfReviewer"
+    ])
+    allow_read = sorted(set(reads) | set(task_input["permitted_write_scope"]))
+    source_snippets = _read_pinned_source_snippets(
+        repo_path, resolved_base, allow_read, required_reads=reads,
+        max_source_bytes=min(resolved_routes[s]["budget"]["max_source_bytes"]["effective"] for s in source_stages),
+    )
+    # No preview may advance the session used by the actual outbound calls.
+    for spec in specs:
+        stage_id = spec["id"]
+        budget = _packet_budget(stage_id, resolved_routes[stage_id], runtime_map[stage_id], lower_bound=True)
+        if stage_id in source_stages:
+            preflight_source_input(
+                stage_id, source_snippets, is_advisory=spec["kind"] == ADVISORY_KIND,
+                sanitizer=SanitizationSession(task_scope=f"staged-run:{run_id}:preview:{stage_id}"),
+                budget=budget,
+            )
+        else:
+            budget.require(stage_id, {})
+    inventory = source_inventory(source_snippets)
+    source_coverage = {k: v for k, v in inventory.items() if k != "entries"}
+    source_coverage["manifest_sha256"] = store.put_blob(canonical_bytes(inventory))["sha256"]
 
     # Claim operation_key -> run_id binding durably so concurrent/cross-run reuse refuses.
     with store.transaction() as db:
@@ -2923,11 +3351,18 @@ def _run_staged_workflow(
         base_commit=resolved_base,
         config_digest=config_digest,
         task_digest=task_digest,
-        effective_workflow_digest=effective_workflow_digest,
+        effective_workflow_digest=checkpoint_digest,
         overlay_sha256=overlay_sha256,
         authority_digest=authority_digest,
         max_repairs=max_repairs,
     )
+    if legacy_intent and ckpt_journal != existing_ckpt:
+        _refuse("stage_replay_conflict", "Legacy prelaunch checkpoint changed during recovery.", exit_code=4)
+    if legacy_intent:
+        # Persist both workflow identities together at the next normal
+        # checkpoint. An already acknowledged preparation is verified first.
+        ckpt_journal.update(legacy_effective_workflow_digest=checkpoint_digest,
+                            effective_workflow_digest=effective_workflow_digest, completion_bindings=1)
     prepare_already_acked = (
         (ckpt_journal.get("stages") or {}).get("prepare", {}).get("acknowledgment_state") == "acknowledged"
     )
@@ -2952,6 +3387,8 @@ def _run_staged_workflow(
     )
     prepared_task = prep_record["artifact"]
     prep_digest = prepared_task["digest"]
+    if legacy_intent and prepare_already_acked and ckpt_journal["stages"]["prepare"]["prepared_task_digest"] != prep_digest:
+        _refuse("stage_replay_conflict", "Legacy prepared task changed during recovery.", exit_code=4)
     if not prepare_already_acked:
         _ckpt_record(
             store,
@@ -2969,10 +3406,6 @@ def _run_staged_workflow(
     # ONE task-scoped SanitizationSession shared across ALL outbound model calls.
     sanitizer = SanitizationSession(task_scope=f"staged-run:{run_id}")
 
-    # Collect pinned allowlisted source excerpts from base_commit.
-    allow_read = sorted(set(prepared_task.get("read_scope", [])) | set(prepared_task["permitted_write_scope"]))
-    source_snippets = _read_pinned_source_snippets(repo_path, resolved_base, allow_read)
-
     # Optional base-phase independent checks (e.g., RED checks for TDD).
     base_checks: list[dict[str, Any]] = []
     if run_base_checks and checks:
@@ -2986,7 +3419,7 @@ def _run_staged_workflow(
                     phase="base",
                     commit=resolved_base,
                     tree=base_tree,
-                    timeout_seconds=timeout_seconds,
+                    timeout_seconds=check_timeout,
                 )
             finally:
                 _remove_worktree(repo_path, base_wt)
@@ -3079,6 +3512,7 @@ def _run_staged_workflow(
         else None
     )
     planner_envelope = build_planner_input(
+        input_version=2, _packet_budget=_packet_budget("ImplementationPlanner", planner_route, planner_runtime),
         prepared_task=prepared_task,
         source_snippets=source_snippets,
         qualified_skills=planner_route["qualified_skills"],
@@ -3102,14 +3536,14 @@ def _run_staged_workflow(
     pre_plan = (rec_ctx.get("stages") or {}).get("plan")
     if planner_can_reuse:
         cached_plan = base_cache["ImplementationPlanner"]
-        plan_wire = loads(store.get_blob(cached_plan["output_wire_blob_sha"]))
+        plan_wire, plan_finish = _read_completed_wire(store, cached_plan, planner_fp, cached=True)
         planner_obs = cached_plan.get("observed_route", "unknown")
         planner_cost = cached_plan.get("usage_cost", "unknown")
         planner_calls = 0
         planner_lims: list[str] = [f"Reused from base_run_id (fingerprint={planner_fp[:12]})."]
         reused_stages.append("ImplementationPlanner")
     elif isinstance(pre_plan, dict) and pre_plan.get("wire_blob_sha"):
-        plan_wire = loads(store.get_blob(pre_plan["wire_blob_sha"]))
+        plan_wire, plan_finish = _read_completed_wire(store, pre_plan, planner_fp)
         planner_obs = pre_plan.get("observed_route", "unknown")
         planner_cost = pre_plan.get("usage_cost", "unknown")
         planner_calls = int(pre_plan.get("calls", 0))
@@ -3144,6 +3578,7 @@ def _run_staged_workflow(
             native_operation_id=f"{operation_key}:plan:0",
             dispatched=True,
             hook=_checkpoint_hook,
+            extra={"input_fingerprint": planner_fp},
             hook_event="after_launch_intent:ImplementationPlanner",
         )
         planner_res = _invoke_stage(
@@ -3161,12 +3596,13 @@ def _run_staged_workflow(
         planner_calls = planner_res["calls"]
         total_calls += planner_calls
         plan_wire = planner_res["output"]
+        plan_finish = planner_res["finish_reason"]
         planner_obs = planner_res["observed_route"]
         planner_cost = planner_res["usage_cost"]
         planner_lims = []
         executed_stages.append("ImplementationPlanner")
         upstream_invalidated.add("ImplementationPlanner")
-        staged_plan_blob = store.put_blob(canonical_bytes(plan_wire), media_type="application/json")["sha256"]
+        staged_plan_blob = store.put_blob(stage_wire_bytes(plan_wire), media_type="application/json")["sha256"]
         _ckpt_record(
             store,
             ckpt_journal,
@@ -3179,7 +3615,8 @@ def _run_staged_workflow(
             native_operation_id=f"{operation_key}:plan:0",
             dispatched=True,
             counter_inc={"model_calls": planner_calls},
-            extra={"wire_blob_sha": staged_plan_blob, "observed_route": planner_obs, "usage_cost": planner_cost, "calls": planner_calls},
+            extra={**_completion(planner_fp, staged_plan_blob, plan_finish),
+                   "wire_blob_sha": staged_plan_blob, "observed_route": planner_obs, "usage_cost": planner_cost, "calls": planner_calls},
             hook=_checkpoint_hook,
             hook_event="after_result_before_receipt:ImplementationPlanner",
         )
@@ -3228,11 +3665,11 @@ def _run_staged_workflow(
     plan_artifact = plan_record["artifact"]
     plan_digest = plan_artifact["digest"]
     selected_step_ids = [step["step_id"] for step in plan_artifact["steps"]]
-    plan_wire_blob = store.put_blob(canonical_bytes(plan_wire), media_type="application/json")["sha256"]
+    plan_wire_blob = store.put_blob(stage_wire_bytes(plan_wire), media_type="application/json")["sha256"]
     cache_stages["ImplementationPlanner"] = {
         "stage_id": "ImplementationPlanner",
         "kind": "builtin",
-        "input_fingerprint": planner_fp,
+        **_completion(planner_fp, plan_wire_blob, plan_finish),
         "output_digest": plan_digest,
         "output_wire_blob_sha": plan_wire_blob,
         "observed_route": planner_obs,
@@ -3253,7 +3690,8 @@ def _run_staged_workflow(
         next_safe_action="replay",
         native_operation_id=f"{operation_key}:plan:0",
         dispatched=bool(planner_calls),
-        extra={"plan_digest": plan_digest, "wire_blob_sha": plan_wire_blob},
+        extra={"plan_digest": plan_digest, "wire_blob_sha": plan_wire_blob,
+                   **_completion(planner_fp, plan_wire_blob, plan_finish)},
     )
 
     # --- Advisory stages before Coder ---
@@ -3314,6 +3752,7 @@ def _run_staged_workflow(
 
     prior_repair_findings: dict[str, Any] | None = None
     targeted_diagnostic: dict[str, Any] | None = None
+    blocked_check_labels: set[str] = set()
     final_wt: Path | None = None
     final_wt_parent: tempfile.TemporaryDirectory[str] | None = None
     candidate_commit = ""
@@ -3333,7 +3772,7 @@ def _run_staged_workflow(
     completed_normally = False
 
     try:
-        for attempt in range(max_repairs + 1):
+        for attempt in range(repair_limit + 1):
             attempts_run = attempt + 1
             if attempt > 0:
                 repairs_performed += 1
@@ -3346,6 +3785,7 @@ def _run_staged_workflow(
                 else None
             )
             coder_envelope = build_coder_input(
+                input_version=2, _packet_budget=_packet_budget("Coder", coder_route, coder_runtime),
                 prepared_task=prepared_task,
                 implementation_plan=plan_artifact,
                 selected_step_ids=selected_step_ids,
@@ -3355,6 +3795,11 @@ def _run_staged_workflow(
                 attempt_id=coder_attempt_id,
                 repair_findings=prior_repair_findings,
                 targeted_diagnostic=targeted_diagnostic,
+                _retained_check_verifier=(
+                    _retained_evidence_verifier(store, candidate_check_meta)
+                    if type(targeted_diagnostic) is dict and "failures" in targeted_diagnostic
+                    else None
+                ),
                 method_refs=coder_method_refs,
                 prompt_version=coder_runtime["prompt_version"],
                 advice=coder_advice,
@@ -3379,7 +3824,7 @@ def _run_staged_workflow(
             pre_coder = (rec_ctx.get("stages") or {}).get(f"attempt:{attempt}")
             if coder_can_reuse:
                 cached_coder = base_cache["Coder"]
-                coder_wire = loads(store.get_blob(cached_coder["output_wire_blob_sha"]))
+                coder_wire, coder_finish = _read_completed_wire(store, cached_coder, coder_fp, cached=True)
                 coder_obs = cached_coder.get("observed_route", "unknown")
                 coder_cost = cached_coder.get("usage_cost", "unknown")
                 coder_calls = 0
@@ -3387,7 +3832,7 @@ def _run_staged_workflow(
                 if "Coder" not in reused_stages:
                     reused_stages.append("Coder")
             elif isinstance(pre_coder, dict) and pre_coder.get("wire_blob_sha"):
-                coder_wire = loads(store.get_blob(pre_coder["wire_blob_sha"]))
+                coder_wire, coder_finish = _read_completed_wire(store, pre_coder, coder_fp)
                 coder_obs = pre_coder.get("observed_route", "unknown")
                 coder_cost = pre_coder.get("usage_cost", "unknown")
                 coder_calls = int(pre_coder.get("calls", 0))
@@ -3423,6 +3868,7 @@ def _run_staged_workflow(
                     native_operation_id=coder_attempt_id,
                     dispatched=True,
                     hook=_checkpoint_hook,
+                    extra={"input_fingerprint": coder_fp},
                     hook_event="after_launch_intent:Coder",
                 )
                 coder_res = _invoke_stage(
@@ -3440,13 +3886,14 @@ def _run_staged_workflow(
                 coder_calls = coder_res["calls"]
                 total_calls += coder_calls
                 coder_wire = coder_res["output"]
+                coder_finish = coder_res["finish_reason"]
                 coder_obs = coder_res["observed_route"]
                 coder_cost = coder_res["usage_cost"]
                 coder_lims = []
                 if "Coder" not in executed_stages:
                     executed_stages.append("Coder")
                 upstream_invalidated.add("Coder")
-                staged_coder_blob = store.put_blob(canonical_bytes(coder_wire), media_type="application/json")["sha256"]
+                staged_coder_blob = store.put_blob(stage_wire_bytes(coder_wire), media_type="application/json")["sha256"]
                 _ckpt_record(
                     store,
                     ckpt_journal,
@@ -3459,7 +3906,8 @@ def _run_staged_workflow(
                     native_operation_id=coder_attempt_id,
                     dispatched=True,
                     counter_inc={"model_calls": coder_calls},
-                    extra={"wire_blob_sha": staged_coder_blob, "observed_route": coder_obs, "usage_cost": coder_cost, "calls": coder_calls},
+                    extra={**_completion(coder_fp, staged_coder_blob, coder_finish),
+                           "wire_blob_sha": staged_coder_blob, "observed_route": coder_obs, "usage_cost": coder_cost, "calls": coder_calls},
                     hook=_checkpoint_hook,
                     hook_event="after_result_before_receipt:Coder",
                 )
@@ -3476,7 +3924,7 @@ def _run_staged_workflow(
                 final_wt_parent.cleanup()
                 final_wt_parent = None
 
-            if worktree_output is not None and attempt == max_repairs:
+            if worktree_output is not None and attempt == repair_limit:
                 candidate_wt = Path(worktree_output).resolve()
             else:
                 final_wt_parent = tempfile.TemporaryDirectory(prefix=f"cs-staged-cand-{attempt}-")
@@ -3491,6 +3939,7 @@ def _run_staged_workflow(
                 permitted_write_scope=permitted_scope,
                 writable_outputs=writable_outputs,
                 sanitizer=sanitizer,
+                blocked_labels=blocked_check_labels,
             )
             total_rehydrated += attempt_rehydrated
             pre_cand = (rec_ctx.get("stages") or {}).get(f"candidate-freeze:{attempt}")
@@ -3601,7 +4050,7 @@ def _run_staged_workflow(
             actual_diff_text = diff_bytes.decode("utf-8", errors="replace")
 
             # Run independent developer checks inside the candidate worktree (or reconcile retained verified checks).
-            checks_spec_digest = digest({"checks": checks, "timeout_seconds": timeout_seconds}, exclude_digest=False)
+            checks_spec_digest = digest({"checks": checks, "timeout_seconds": check_timeout}, exclude_digest=False)
             pre_checks = (rec_ctx.get("stages") or {}).get(f"checks:{attempt}")
             if (
                 isinstance(pre_checks, dict)
@@ -3621,7 +4070,8 @@ def _run_staged_workflow(
                     phase="candidate",
                     commit=candidate_commit,
                     tree=candidate_tree,
-                    timeout_seconds=timeout_seconds,
+                    timeout_seconds=check_timeout,
+                    diagnostic_store=store,
                 )
                 checks_blob_sha = store.put_blob(
                     canonical_bytes({
@@ -3691,13 +4141,13 @@ def _run_staged_workflow(
                 limitations=coder_lims,
             )
             proposal_artifact = proposal_record["artifact"]
-            coder_wire_blob = store.put_blob(canonical_bytes(coder_wire), media_type="application/json")["sha256"]
-            coder_changes_blob = store.put_blob(canonical_bytes({"changes": coder_wire["changes"]}), media_type="application/json")["sha256"]
+            coder_wire_blob = store.put_blob(stage_wire_bytes(coder_wire), media_type="application/json")["sha256"]
+            coder_changes_blob = store.put_blob(stage_wire_bytes({"changes": coder_wire["changes"]}), media_type="application/json")["sha256"]
             coder_diff_blob = store.put_blob(diff_bytes, media_type="text/plain")["sha256"]
             cache_stages["Coder"] = {
                 "stage_id": "Coder",
                 "kind": "builtin",
-                "input_fingerprint": coder_fp,
+                **_completion(coder_fp, coder_wire_blob, coder_finish),
                 "output_digest": proposal_artifact["digest"],
                 "output_wire_blob_sha": coder_wire_blob,
                 "changes_blob_sha": coder_changes_blob,
@@ -3725,6 +4175,7 @@ def _run_staged_workflow(
                 dispatched=bool(coder_calls),
                 extra={
                     "proposal_digest": proposal_artifact["digest"],
+                    **_completion(coder_fp, coder_wire_blob, coder_finish),
                     "wire_blob_sha": coder_wire_blob,
                     "candidate_commit": candidate_commit,
                     "candidate_tree": candidate_tree,
@@ -3786,6 +4237,7 @@ def _run_staged_workflow(
                 else None
             )
             sr_envelope = build_self_reviewer_input(
+                input_version=2, _packet_budget=_packet_budget("SelfReviewer", reviewer_route, reviewer_runtime),
                 prepared_task=prepared_task,
                 actual_diff=actual_diff_text,
                 candidate_commit=candidate_commit,
@@ -3814,7 +4266,7 @@ def _run_staged_workflow(
             pre_sr = (rec_ctx.get("stages") or {}).get(f"self-review:{attempt}")
             if sr_can_reuse:
                 cached_sr = base_cache["SelfReviewer"]
-                sr_wire = loads(store.get_blob(cached_sr["output_wire_blob_sha"]))
+                sr_wire, sr_finish = _read_completed_wire(store, cached_sr, sr_fp, cached=True)
                 sr_obs = cached_sr.get("observed_route", "unknown")
                 sr_cost = cached_sr.get("usage_cost", "unknown")
                 sr_calls = 0
@@ -3822,7 +4274,7 @@ def _run_staged_workflow(
                 if "SelfReviewer" not in reused_stages:
                     reused_stages.append("SelfReviewer")
             elif isinstance(pre_sr, dict) and pre_sr.get("wire_blob_sha"):
-                sr_wire = loads(store.get_blob(pre_sr["wire_blob_sha"]))
+                sr_wire, sr_finish = _read_completed_wire(store, pre_sr, sr_fp)
                 sr_obs = pre_sr.get("observed_route", "unknown")
                 sr_cost = pre_sr.get("usage_cost", "unknown")
                 sr_calls = int(pre_sr.get("calls", 0))
@@ -3858,6 +4310,7 @@ def _run_staged_workflow(
                     native_operation_id=sr_attempt_id,
                     dispatched=True,
                     hook=_checkpoint_hook,
+                    extra={"input_fingerprint": sr_fp},
                     hook_event="after_launch_intent:SelfReviewer",
                 )
                 sr_res = _invoke_stage(
@@ -3875,13 +4328,14 @@ def _run_staged_workflow(
                 sr_calls = sr_res["calls"]
                 total_calls += sr_calls
                 sr_wire = sr_res["output"]
+                sr_finish = sr_res["finish_reason"]
                 sr_obs = sr_res["observed_route"]
                 sr_cost = sr_res["usage_cost"]
                 sr_lims = []
                 if "SelfReviewer" not in executed_stages:
                     executed_stages.append("SelfReviewer")
                 upstream_invalidated.add("SelfReviewer")
-                staged_sr_blob = store.put_blob(canonical_bytes(sr_wire), media_type="application/json")["sha256"]
+                staged_sr_blob = store.put_blob(stage_wire_bytes(sr_wire), media_type="application/json")["sha256"]
                 _ckpt_record(
                     store,
                     ckpt_journal,
@@ -3894,7 +4348,8 @@ def _run_staged_workflow(
                     native_operation_id=sr_attempt_id,
                     dispatched=True,
                     counter_inc={"model_calls": sr_calls},
-                    extra={"wire_blob_sha": staged_sr_blob, "observed_route": sr_obs, "usage_cost": sr_cost, "calls": sr_calls},
+                    extra={**_completion(sr_fp, staged_sr_blob, sr_finish),
+                           "wire_blob_sha": staged_sr_blob, "observed_route": sr_obs, "usage_cost": sr_cost, "calls": sr_calls},
                     hook=_checkpoint_hook,
                     hook_event="after_result_before_receipt:SelfReviewer",
                 )
@@ -3938,11 +4393,11 @@ def _run_staged_workflow(
                 limitations=sr_lims,
             )
             self_review_artifact = sr_record["artifact"]
-            sr_wire_blob = store.put_blob(canonical_bytes(sr_wire), media_type="application/json")["sha256"]
+            sr_wire_blob = store.put_blob(stage_wire_bytes(sr_wire), media_type="application/json")["sha256"]
             cache_stages["SelfReviewer"] = {
                 "stage_id": "SelfReviewer",
                 "kind": "builtin",
-                "input_fingerprint": sr_fp,
+                **_completion(sr_fp, sr_wire_blob, sr_finish),
                 "output_digest": self_review_artifact["digest"],
                 "output_wire_blob_sha": sr_wire_blob,
                 "observed_route": sr_obs,
@@ -3962,7 +4417,8 @@ def _run_staged_workflow(
                 next_safe_action="replay",
                 native_operation_id=sr_attempt_id,
                 dispatched=bool(sr_calls),
-                extra={"self_review_digest": self_review_artifact["digest"], "wire_blob_sha": sr_wire_blob},
+                extra={"self_review_digest": self_review_artifact["digest"], "wire_blob_sha": sr_wire_blob,
+                           **_completion(sr_fp, sr_wire_blob, sr_finish)},
             )
 
             sr_repair_needed = (not self_review_artifact["clean"]) or any(
@@ -3990,7 +4446,7 @@ def _run_staged_workflow(
                 break
 
             if sr_repair_needed or repairable_mandatory_failures:
-                repair_blocked_reason = None
+                repair_blocked_reason = "stage_call_capacity" if attempt >= repair_limit and repair_limit < max_repairs else None
                 if sr_repair_needed and repairable_mandatory_failures:
                     last_repair_trigger = "self_review_and_check_failure"
                 elif repairable_mandatory_failures:
@@ -4000,7 +4456,7 @@ def _run_staged_workflow(
                 # If SelfReviewer is clean and no repair attempts remain, fall through
                 # to deterministic #138 reconciliation so the rejected integrity receipt
                 # records mandatory_check_failed / missing_required_outcome discrepancies.
-                if (not sr_repair_needed) and attempt >= max_repairs:
+                if (not sr_repair_needed) and attempt >= repair_limit:
                     repair_needed = False
                     break
                 repair_needed = True
@@ -4009,23 +4465,13 @@ def _run_staged_workflow(
                 repair_blocked_reason = None
                 break
 
-            if attempt < max_repairs:
+            if attempt < repair_limit:
                 prior_repair_findings = self_review_artifact
                 if repairable_mandatory_failures:
-                    first_fail = repairable_mandatory_failures[0]
-                    fail_meta = candidate_check_meta[first_fail["check_id"]]
-                    outcomes_str = ",".join(first_fail.get("outcome_ids", [])) or "none"
-                    diag_obj: dict[str, Any] = {
-                        "diagnostic_id": f"check-fail:{attempt}:{first_fail['check_id']}",
-                        "check_id": first_fail["check_id"],
-                        "summary": (
-                            f"Independent mandatory check {first_fail['check_id']} failed "
-                            f"with exit_code={first_fail['exit_code']} (outcomes={outcomes_str})."
-                        ),
-                    }
-                    if fail_meta.get("excerpt"):
-                        diag_obj["excerpt"] = fail_meta["excerpt"]
-                    targeted_diagnostic = diag_obj
+                    targeted_diagnostic = _repair_diagnostic(
+                        store, attempt, repairable_mandatory_failures, candidate_check_meta,
+                        blocked_labels=blocked_check_labels,
+                    )
                 else:
                     first_blocking = next(
                         (f for f in self_review_artifact["findings"] if f["blocking"]),
@@ -4072,6 +4518,8 @@ def _run_staged_workflow(
                 "replayed": False,
                 "new_model_calls": total_calls,
                 "total_model_calls": total_calls,
+                "source_coverage": source_coverage,
+                "stage_completions": _stage_completions(ckpt_journal),
                 "subject": {
                     "repo": repo_label,
                     "base_commit": resolved_base,
@@ -4096,6 +4544,7 @@ def _run_staged_workflow(
                 "max_repairs": max_repairs,
                 "attempts": attempts_run,
                 "repairs_performed": repairs_performed,
+                "effective_max_repairs": repair_limit,
                 "repair_trigger": last_repair_trigger,
                 "repair_blocked_reason": repair_blocked_reason,
                 "prepared_task_digest": prep_digest,
@@ -4409,6 +4858,8 @@ def _run_staged_workflow(
             "replayed": False,
             "new_model_calls": total_calls,
             "total_model_calls": total_calls,
+            "source_coverage": source_coverage,
+            "stage_completions": _stage_completions(ckpt_journal),
             "subject": {
                 "repo": repo_label,
                 "base_commit": resolved_base,
@@ -4433,6 +4884,7 @@ def _run_staged_workflow(
             "max_repairs": max_repairs,
             "attempts": attempts_run,
             "repairs_performed": repairs_performed,
+            "effective_max_repairs": repair_limit,
             "repair_trigger": last_repair_trigger,
             "repair_blocked_reason": repair_blocked_reason,
             "prepared_task_digest": prep_digest,
@@ -4590,7 +5042,8 @@ def reconcile_staged_workflow(
     original_status_probe: Callable[[str, dict[str, Any]], dict[str, Any] | None] | None = None,
     available_routes: Any = None,
     sanitization_mode: str = "sanitize-and-continue",
-    timeout_seconds: int = _DEFAULT_PROVIDER_TIMEOUT_SECONDS,
+    timeout_seconds: int | None = None,
+    invocation: dict[str, int] | None = None,
     overlay: dict[str, Any] | str | Path | None = None,
     overlay_dir: str | Path | None = None,
     build_receipt: dict[str, Any] | None = None,
@@ -4616,8 +5069,10 @@ def reconcile_staged_workflow(
 
     norm_config = validate_stage_config(config)
     config_digest = _stage_config_digest(norm_config)
+    invocation = _invocation_limits(invocation, timeout_seconds)
     resolved_workflow = resolve_effective_workflow_runtime(
         norm_config,
+        invocation=invocation, max_repairs=max_repairs,
         overlay=overlay,
         overlay_dir=overlay_dir,
         available_routes=available_routes,
@@ -4627,7 +5082,7 @@ def reconcile_staged_workflow(
     advisory_specs = {s["id"]: s for s in effective_wf["stages"] if s["kind"] == ADVISORY_KIND}
     overlay_sha256 = effective_wf["overlay_sha256"]
     effective_workflow_digest = effective_wf["effective_workflow_digest"]
-    task_input, _, _, task_digest_payload, _, _, _ = _normalize_task(
+    task_input, _, checks, task_digest_payload, _, run_base_checks, _ = _normalize_task(
         task,
         repository=str(repository),
         run_id=run_id,
@@ -4696,7 +5151,8 @@ def reconcile_staged_workflow(
                     raise
 
         now_epoch = int(time.time())
-        ttl = max(int(reconcile_lock_ttl_seconds), int(timeout_seconds) * 4, 1)
+        stage_timeout = max(s["route"]["budget"]["timeout_seconds"]["effective"] for s in effective_wf["stages"])
+        ttl = max(int(reconcile_lock_ttl_seconds), stage_timeout * 4, 1)
         lock_payload = canonical_bytes({
             "run_id": run_id,
             "operation_key": operation_key,
@@ -4767,35 +5223,7 @@ def reconcile_staged_workflow(
             if not isinstance(journal, dict):
                 _refuse("staged_checkpoint_not_found", f"No checkpoint journal found for run {run_id!r}.", exit_code=3)
 
-            # Verify original subject/config/task/overlay/authority pins strictly.
-            if (
-                journal.get("operation_key") != operation_key
-                or journal.get("repo") != repo_label
-                or journal.get("base_commit") != base_commit
-                or journal.get("config_digest") != config_digest
-                or journal.get("task_digest") != task_digest
-                or journal.get("effective_workflow_digest") != effective_workflow_digest
-                or journal.get("overlay_sha256") != overlay_sha256
-                or journal.get("max_repairs") != max_repairs
-                or (journal.get("authority_digest") is not None and journal.get("authority_digest") != authority_digest)
-                or (journal.get("authority_digest") is None and authority_digest is not None)
-            ):
-                return {
-                    "state": "held",
-                    "status": "held",
-                    "run_id": run_id,
-                    "operation_key": operation_key,
-                    "acknowledgment_state": "unknown",
-                    "next_safe_action": "hold",
-                    "reason": "subject_or_authority_changed",
-                    "new_model_calls": 0,
-                    "new_checks": 0,
-                    "new_builds": 0,
-                    "new_handoffs": 0,
-                    "reconciled": False,
-                }
-
-            def held_advisory(reason: str, stage_key: str | None = None) -> dict[str, Any]:
+            def held_checkpoint(reason: str, stage_key: str | None = None) -> dict[str, Any]:
                 return {
                     "state": "held", "status": "held", "run_id": run_id,
                     "operation_key": operation_key, "held_stage": stage_key,
@@ -4804,16 +5232,46 @@ def reconcile_staged_workflow(
                     "new_builds": 0, "new_handoffs": 0, "reconciled": False,
                 }
 
+            # Verify original subject/config/task/overlay/authority pins strictly.
+            if (
+                journal.get("operation_key") != operation_key
+                or journal.get("repo") != repo_label
+                or journal.get("base_commit") != base_commit
+                or journal.get("config_digest") != config_digest
+                or journal.get("task_digest") != task_digest
+                or journal.get("overlay_sha256") != overlay_sha256
+                or journal.get("max_repairs") != max_repairs
+                or (journal.get("authority_digest") is not None and journal.get("authority_digest") != authority_digest)
+                or (journal.get("authority_digest") is None and authority_digest is not None)
+            ):
+                return held_checkpoint("subject_or_authority_changed")
+
+            # Pre-budget workflow digests also differ. Identify an unbound
+            # receipt before reporting that generic mismatch. Never replay it.
+            legacy_stage = _legacy_completion_stage(journal)
+            if legacy_stage is not None:
+                return {
+                    **held_checkpoint("legacy_stage_completion_unrecorded", legacy_stage),
+                    "message": "This checkpoint predates terminal evidence. Preserve the journal and blobs. "
+                               "Use the original CodeSensei version to inspect the interrupted run. "
+                               "Do not start a replacement stage.",
+                }
+            if "completion_bindings" not in journal:
+                if not _legacy_prelaunch(journal, run_id, effective_wf, base_checks=bool(run_base_checks and checks)):
+                    return held_checkpoint("subject_or_authority_changed")
+            elif journal.get("effective_workflow_digest") != effective_workflow_digest:
+                return held_checkpoint("subject_or_authority_changed")
+
             if advisory_specs and journal.get("advisory_dispatch_journal") != 1:
                 # Old incomplete runs may have sent advice without any checkpoint
                 # entry. Do not enroll them retroactively or infer no send.
-                return held_advisory("legacy_advisory_dispatch_untracked")
+                return held_checkpoint("legacy_advisory_dispatch_untracked")
             stages: dict[str, dict[str, Any]] = dict(journal.get("stages") or {})
             for key, entry in stages.items():
                 if key.startswith("advisory:") and _advisory_checkpoint_spec(
                     key, entry, advisory_specs, operation_key, max_repairs,
                 ) is None:
-                    return held_advisory("advisory_checkpoint_mismatch", key)
+                    return held_checkpoint("advisory_checkpoint_mismatch", key)
 
             # Verify all persisted blobs before proceeding; missing/corrupt blobs hold.
             blob_fields = ("wire_blob_sha", "checks_blob_sha", "build_receipt_blob_sha", "integrity_receipt_blob_sha")
@@ -4911,7 +5369,7 @@ def reconcile_staged_workflow(
                         next_safe_action="resume",
                         native_operation_id=entry.get("native_operation_id"),
                         dispatched=False,
-                        drop_keys=("wire_blob_sha", "observed_route", "usage_cost", "calls", "reason"),
+                        drop_keys=("wire_blob_sha", "finish_reason", "completion_digest", "observed_route", "usage_cost", "calls", "reason"),
                     )
                     stages[stage_key] = entry
                 elif probe_status == "completed" and isinstance((probe_res or {}).get("output"), dict):
@@ -4921,6 +5379,7 @@ def reconcile_staged_workflow(
                     if (
                         stage_name is None
                         or entry.get("dispatched") is not True
+                        or not isinstance(entry.get("input_fingerprint"), str)
                         or type(raw_calls) is not int
                         or isinstance(raw_calls, bool)
                         or raw_calls < 1
@@ -4930,6 +5389,7 @@ def reconcile_staged_workflow(
                     else:
                         probe_err = None
                         try:
+                            probe_finish = _finish_reason(probe_res, "completed", allowed=_RECORDED_TERMINALS)
                             validated_out = _normalize_and_validate_stage_output(
                                 stage_name, probe_res["output"],
                                 output_schema=ADVISORY_OUTPUT_WIRE_SCHEMA if advisory_spec is not None else None,
@@ -4970,7 +5430,7 @@ def reconcile_staged_workflow(
                             "new_handoffs": 0,
                             "reconciled": False,
                         }
-                    wire_sha = store.put_blob(canonical_bytes(validated_out), media_type="application/json")["sha256"]
+                    wire_sha = store.put_blob(stage_wire_bytes(validated_out), media_type="application/json")["sha256"]
                     entry = _ckpt_record(
                         store,
                         journal,
@@ -4984,6 +5444,7 @@ def reconcile_staged_workflow(
                         dispatched=True,
                         extra={
                             "wire_blob_sha": wire_sha,
+                            **_completion(entry["input_fingerprint"], wire_sha, probe_finish),
                             "observed_route": validated_route,
                             "usage_cost": validated_cost,
                             "calls": raw_calls,
@@ -5069,7 +5530,7 @@ def reconcile_staged_workflow(
                 stage_executor=stage_executor,
                 available_routes=available_routes,
                 sanitization_mode=sanitization_mode,
-                timeout_seconds=timeout_seconds,
+                invocation=invocation,
                 overlay=overlay,
                 overlay_dir=overlay_dir,
                 build_receipt=build_receipt,

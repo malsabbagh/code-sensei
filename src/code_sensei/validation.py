@@ -36,6 +36,9 @@ SCHEMA_NAMES = (
     "effect-intent", "command-result", "runtime-profile",
 )
 MAX_DOCUMENT_BYTES = 1_048_576
+# The CLI wire is a separate, bounded transport. Settings, public artifacts,
+# individual strings and non-stage JSON readers keep the original v1 limits.
+MAX_STAGE_WIRE_BYTES = 8 * MAX_DOCUMENT_BYTES
 MAX_DEPTH = 64
 _SECRETS = (
     re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----"),
@@ -95,12 +98,64 @@ def _bounded(value: Any, depth: int = 0) -> None:
 
 def canonical_bytes(value: Any) -> bytes:
     """Return canonical UTF-8 bytes; this does not imply schema admission."""
+    return _canonical_document(value, MAX_DOCUMENT_BYTES)
+
+
+def stage_wire_bytes(value: Any) -> bytes:
+    """Encode an aggregate stage envelope or a captured, replayable wire result."""
+    encoded = bytearray()
+    for part in _stage_fragments(value):
+        if len(part) > MAX_STAGE_WIRE_BYTES - len(encoded):
+            raise _invalid("The document exceeds the byte limit.", "document_too_large")
+        encoded.extend(part)
+    return bytes(encoded)
+
+
+def validate_stage_shape(value: Any) -> None:
+    """Check strict types, depth, counts and individual fields before projection."""
+    _bounded(value)
+
+
+def _stage_fragments(value: Any) -> Iterator[bytes]:
+    validate_stage_shape(value)
+    try:
+        encoder = json.JSONEncoder(ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        for fragment in encoder.iterencode(value):
+            yield fragment.encode("utf-8")
+    except (ValueError, TypeError, UnicodeError, RecursionError) as exc:
+        raise _invalid("The value cannot be represented as strict canonical JSON.") from exc
+
+
+def stage_wire_size(value: Any) -> int:
+    """Measure complete canonical bytes even if the packet cannot be sent."""
+    return sum(len(fragment) for fragment in _stage_fragments(value))
+
+
+def bounded_stage_wire_size(value: Any, limit: int) -> int:
+    """Measure canonical bytes up to ``limit``, stopping on the first fragment that exceeds it."""
+    total = 0
+    for fragment in _stage_fragments(value):
+        if len(fragment) > limit - total:
+            raise _invalid("The document exceeds the byte limit.", "document_too_large")
+        total += len(fragment)
+    return total
+
+
+def stage_projection_digest(value: Any) -> str:
+    """Bind the canonical pre-projection input without materializing a wire packet."""
+    result = hashlib.sha256()
+    for fragment in _stage_fragments(value):
+        result.update(fragment)
+    return result.hexdigest()
+
+
+def _canonical_document(value: Any, limit: int) -> bytes:
     _bounded(value)
     try:
         result = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
     except (ValueError, TypeError, UnicodeError, RecursionError) as exc:
         raise _invalid("The value cannot be represented as strict canonical JSON.") from exc
-    if len(result) > MAX_DOCUMENT_BYTES:
+    if len(result) > limit:
         raise _invalid("The document exceeds the byte limit.", "document_too_large")
     return result
 
@@ -112,11 +167,20 @@ def digest(value: Any, *, exclude_digest: bool = True) -> str:
 
 
 def loads(data: str | bytes, *, max_bytes: int = MAX_DOCUMENT_BYTES) -> dict[str, Any]:
+    return _loads_object(data, min(max_bytes, MAX_DOCUMENT_BYTES))
+
+
+def loads_stage_wire(data: str | bytes, *, max_bytes: int = MAX_STAGE_WIRE_BYTES) -> dict[str, Any]:
+    """Read the same bounded stage object admitted by stage_wire_bytes."""
+    return _loads_object(data, min(max_bytes, MAX_STAGE_WIRE_BYTES))
+
+
+def _loads_object(data: str | bytes, limit: int) -> dict[str, Any]:
     if not isinstance(data, (str, bytes)):
         raise _invalid("JSON text or UTF-8 bytes are required.")
     try:
         raw = data if isinstance(data, bytes) else data.encode("utf-8")
-        if len(raw) > min(max_bytes, MAX_DOCUMENT_BYTES):
+        if len(raw) > limit:
             raise _invalid("The JSON input exceeds its byte limit.", "document_too_large")
         decoded = raw.decode("utf-8", errors="strict")
         value = json.loads(decoded, object_pairs_hook=_pairs, parse_float=_no_float, parse_constant=_no_float)
@@ -130,13 +194,22 @@ def loads(data: str | bytes, *, max_bytes: int = MAX_DOCUMENT_BYTES) -> dict[str
     return value
 
 
-def load_json(path: str | Path, *, max_bytes: int = MAX_DOCUMENT_BYTES) -> dict[str, Any]:
+def _read_object_file(path: str | Path, limit: int) -> dict[str, Any]:
     try:
         with Path(path).open("rb") as handle:
-            data = handle.read(min(max_bytes, MAX_DOCUMENT_BYTES) + 1)
+            data = handle.read(limit + 1)
     except OSError as exc:
         raise CodeSenseiError("document_unreadable", "The requested JSON document cannot be read.") from exc
-    return loads(data, max_bytes=max_bytes)
+    return _loads_object(data, limit)
+
+
+def load_json(path: str | Path, *, max_bytes: int = MAX_DOCUMENT_BYTES) -> dict[str, Any]:
+    return _read_object_file(path, min(max_bytes, MAX_DOCUMENT_BYTES))
+
+
+def load_stage_wire(path: str | Path) -> dict[str, Any]:
+    """Read an explicitly versioned stage request without widening public JSON."""
+    return _read_object_file(path, MAX_STAGE_WIRE_BYTES)
 
 
 def load_json_container(path: str | Path, *, max_bytes: int = MAX_DOCUMENT_BYTES) -> dict[str, Any] | list[Any]:
@@ -279,6 +352,20 @@ def resource_path(relative: str) -> Iterator[Path]:
         raise _invalid("The package resource is unavailable.")
     with resources.as_file(resource) as path:
         yield path
+
+
+def screen_sensitive_text(text: str, *, max_bytes: int = MAX_STAGE_WIRE_BYTES) -> None:
+    """Screen a complete bounded text string (such as reconstructed chunks)."""
+    if type(text) is not str:
+        raise _invalid("Text input is required.")
+    try:
+        size = len(text.encode("utf-8"))
+    except UnicodeError as exc:
+        raise _invalid("The document contains invalid Unicode.", "invalid_encoding") from exc
+    if size > max_bytes:
+        raise _invalid("A document string exceeds its size limit.", "document_too_large")
+    if any(pattern.search(text) for pattern in _SECRETS):
+        raise _invalid("Credential-bearing input must be removed before submission.", "sensitive_input")
 
 
 def screen_sensitive(value: Any) -> None:
