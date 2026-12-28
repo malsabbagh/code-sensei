@@ -180,6 +180,12 @@ request bytes, plan, store and operation to one digest. This path always
 requires a catalog entry, even when reasoning is omitted. Explicit `off`
 maps to `none` only for models that support it. The preview grants no authority.
 
+If the prompt needs private labels, the controller must keep `preview` and
+`run_once` inside the same `privacy_task()`. A fresh task generates different
+labels, so the old grant fails before reservation or submission. An unchanged
+request with no private labels works without a shared session. To check an
+existing operation after a restart, call `inspect` with the original digest.
+
 `run_once` requires an independent, expiring controller grant for that
 digest and an exact proposal credential slot fingerprint. It reserves one
 submission per intent, rechecks the grant and source before sending, and
