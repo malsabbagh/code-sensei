@@ -161,7 +161,7 @@ REVIEW_SENSEI_BIN=/path/to/review-sensei \
 QA_SENSEI_SCRIPT=/path/to/qasensei.py \
 PYTHONPATH=tests <installed-wheel-venv>/bin/python -B -m unittest \
   test_delivery_integrity test_delivery_integrity_integrated -v
-# Opt-in live-sibling-cli mode with live non-fixture review inference:
+# Local invocation only. This opt-in runs live ReviewSensei inference.
 REVIEW_SENSEI_BIN=/path/to/review-sensei \
 QA_SENSEI_SCRIPT=/path/to/qasensei.py \
 REVIEW_SENSEI_LIVE_PROVIDER=local-ollama \
@@ -182,12 +182,15 @@ git diff --check
     (`--provider fixture`) and `qa-sensei` CLIs when both `REVIEW_SENSEI_BIN`
     and `QA_SENSEI_SCRIPT` are set (fails loudly if only one is set or either
     path is missing/non-executable).
-  - `live-sibling-cli` (live non-fixture opt-in): when both
-    `REVIEW_SENSEI_LIVE_PROVIDER` and `REVIEW_SENSEI_LIVE_MODEL` are also set
-    (fails loudly if only one is set, if sibling paths are unset, or if the
-    provider is `fixture`), runs live `review-sensei` inference without
-    `--fixture-response` (`result.json["provider"]` normalizes Ollama backend
-    aliases such as `local-ollama` and `cloud-ollama` to `"ollama"`).
+  - CI runs offline. If either live selector is set under `CI` or
+    `GITHUB_ACTIONS`, the test fails before any sibling command starts and
+    reports that live qualification did not run. The separate ReviewSensei
+    pull request review is unchanged.
+  - Outside CI, set both `REVIEW_SENSEI_LIVE_PROVIDER` and
+    `REVIEW_SENSEI_LIVE_MODEL` alongside the sibling paths to run live
+    `review-sensei` inference without `--fixture-response`. Incomplete settings
+    or a `fixture` provider fail before launch. The result normalizes Ollama
+    aliases such as `local-ollama` and `cloud-ollama` to `"ollama"`.
   - `contract-envelope`: default in single-repo CI when none of the variables
     are set; runs the real installed `code-sensei` CLI and each candidate's
     `check_titles.py` against closed schema-matching Review and QA

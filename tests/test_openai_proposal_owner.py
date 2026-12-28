@@ -17,6 +17,7 @@ from code_sensei.integrations import openai_proposal_owner as owner
 from code_sensei.integrations.openai_proposal import BACKEND, PROVIDER, PROFILE_ID
 from code_sensei.llm_routing import CodeRouteOverrides, PROPOSAL_ROLE
 from code_sensei.local_provider_tasks import prepare_task
+from code_sensei.local_sanitizer import current_sanitizer, privacy_task
 from code_sensei.store import Store
 from code_sensei.validation import digest, loads
 from test_openai_proposal import _LEGACY_MODEL, fixture_body, profile
@@ -41,15 +42,22 @@ class ProposalOwnerTests(unittest.TestCase):
         self.root = Path(tmp.name).resolve()
         self.repo = self.root / "snapshot"
         self.repo.mkdir()
-        scope = patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"})
+        # Fix the Git fixture instead of sharing a sanitizer across every
+        # preview and submission. Varying timestamps can put phone-like
+        # digits in the synthetic commit ID and change the projected bytes.
+        scope = patch.dict(os.environ, {
+            "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_AUTHOR_DATE": "2026-01-01T00:00:00Z", "GIT_COMMITTER_DATE": "2026-01-01T00:00:00Z",
+            "GIT_AUTHOR_NAME": "Fixture", "GIT_COMMITTER_NAME": "Fixture",
+            "GIT_AUTHOR_EMAIL": "fixture@example.invalid", "GIT_COMMITTER_EMAIL": "fixture@example.invalid",
+        })
         scope.start()
         self.addCleanup(scope.stop)
         self.git("init", "-b", "main")
         self.target = self.repo / "target.txt"
         self.target.write_text("old\n")
         self.git("add", "target.txt")
-        self.git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
-                 "-c", "commit.gpgsign=false", "commit", "-m", "Offline proposal baseline")
+        self.git("-c", "commit.gpgsign=false", "commit", "-m", "Offline proposal baseline")
         self.store = Store(self.root / "state")
         self.addCleanup(self.store.close)
         self.profile = replace(profile(), reasoning_efforts=("medium", "high"))
@@ -229,6 +237,31 @@ class ProposalOwnerTests(unittest.TestCase):
             self.submit(authorize=Mock(side_effect=[self.grant, changed]))
         self.assertEqual(self.lookup().receipt["state"], "not_sent")
         self.assertEqual(self.calls, [])
+
+    def test_unmodified_preview_submits_without_an_ambient_privacy_task(self):
+        self.assertIsNone(current_sanitizer())
+        self.assertEqual(owner.preview(self.store, **self.inputs), self.subject)
+        result = self.submit()
+        self.assertIsNone(current_sanitizer())
+        self.assertEqual(result.receipt["state"], "proposal_ready")
+        request, = self.calls
+        self.assertEqual(hashlib.sha256(request.body).hexdigest(), self.subject["request_sha256"])
+        self.assertEqual(self.lookup(), result)
+
+    def test_preview_binds_one_private_projection_across_admission(self):
+        self.enterContext(privacy_task())
+        self.plan = self.make_plan(task="Update the line for reader@example.invalid.")
+        self.inputs["plan"] = self.plan
+        preview = owner.preview(self.store, **self.inputs)
+        self.grant = replace(self.grant, subject_sha256=preview["digest"])
+        with privacy_task(), self.refused():
+            self.submit()
+        self.assertEqual(self.calls, [])
+        self.assertIsNone(owner.inspect(self.store, key=self.inputs["key"], subject_sha256=preview["digest"]))
+        self.assertEqual(self.submit().receipt["state"], "proposal_ready")
+        request, = self.calls
+        self.assertNotIn(b"reader@example.invalid", request.body)
+        self.assertEqual(hashlib.sha256(request.body).hexdigest(), preview["request_sha256"])
 
     def test_approval_reader_cannot_replace_the_sealed_input(self):
         original = loads(json.dumps(self.plan))

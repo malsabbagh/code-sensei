@@ -22,7 +22,7 @@ only designated product paths may change"):
         path is missing/non-executable). Runs the actual installed
         ``code-sensei``, ``review-sensei`` (``plan --diff-inventory-only
         --json`` plus either ``--provider fixture`` offline mode by default or
-        live non-fixture inference when both ``REVIEW_SENSEI_LIVE_PROVIDER``
+        opt-in inference outside CI when both ``REVIEW_SENSEI_LIVE_PROVIDER``
         and ``REVIEW_SENSEI_LIVE_MODEL`` are set — zero mutation of sibling
         repos), and ``qa-sensei`` (``plan`` -> ``candidate`` -> ``run`` ->
         ``export`` -> ``verify-export``) CLIs against isolated clean repos
@@ -47,6 +47,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 CONTRACT_SCHEMA = "sensei.code.delivery-contract/1.0"
 INTEGRITY_RECEIPT_SCHEMA = "sensei.code.integrity-receipt/1.0"
@@ -981,6 +982,56 @@ class DeliveryIntegrityIntegratedCLITests(unittest.TestCase):
         self.assertEqual(env_bad["errors"][0]["code"], "delivery_integrity_digest_mismatch")
 
 
+class QualificationModeTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.selectors = {
+            REVIEW_SENSEI_ENV: sys.executable,
+            QA_SENSEI_ENV: __file__,
+            REVIEW_SENSEI_LIVE_PROVIDER_ENV: "inert-provider",
+            REVIEW_SENSEI_LIVE_MODEL_ENV: "inert-model",
+        }
+
+    def test_ci_refuses_live_review_before_launch(self) -> None:
+        for ci in ({"CI": "true"}, {"GITHUB_ACTIONS": "true", "CI": "false"}):
+            with (
+                self.subTest(ci=ci),
+                patch.object(os, "environ", {**self.selectors, **ci}),
+                patch.object(subprocess, "Popen") as launch,
+            ):
+                case = CrossProductIntegratedAcceptanceTests()
+                self.addCleanup(case.tearDown)
+                with self.assertRaisesRegex(AssertionError, "Live provider qualification was not run"):
+                    case.setUp()
+                launch.assert_not_called()
+
+    def test_local_opt_in_builds_the_selected_command_without_launching_it(self) -> None:
+        diff = b"synthetic local change"
+        plan = json.dumps({"diff_sha256": hashlib.sha256(diff).hexdigest()})
+        # Simulate the inventory, then stop at command construction. Neither
+        # sibling tool nor an inference process should run in this test.
+        with (
+            patch.object(os, "environ", self.selectors),
+            patch.object(subprocess, "Popen", side_effect=AssertionError("unexpected launch")) as launch,
+            patch.object(subprocess, "run", side_effect=[
+                subprocess.CompletedProcess([], 0, stdout=plan, stderr=""),
+                RuntimeError("captured review command"),
+            ]) as run,
+        ):
+            case = CrossProductIntegratedAcceptanceTests()
+            self.addCleanup(case.tearDown)
+            case.setUp()
+            with self.assertRaisesRegex(RuntimeError, "captured review command"):
+                case._run_review_sensei_fixture("local", "1" * 40, "2" * 40, diff)
+            self.assertEqual(run.call_count, 2)
+            self.assertEqual(run.call_args_list[0].args[0][1], "plan")
+            command = run.call_args.args[0]
+            self.assertEqual(command[0], sys.executable)
+            self.assertEqual(command[command.index("--provider") + 1], "inert-provider")
+            self.assertEqual(command[command.index("--model") + 1], "inert-model")
+            self.assertNotIn("--fixture-response", command)
+            launch.assert_not_called()
+
+
 class CrossProductIntegratedAcceptanceTests(unittest.TestCase):
     """Same-candidate cross-product join with zero skipped tests.
 
@@ -999,6 +1050,14 @@ class CrossProductIntegratedAcceptanceTests(unittest.TestCase):
         raw_qs = os.environ.get(QA_SENSEI_ENV, "").strip()
         raw_live_provider = os.environ.get(REVIEW_SENSEI_LIVE_PROVIDER_ENV, "").strip()
         raw_live_model = os.environ.get(REVIEW_SENSEI_LIVE_MODEL_ENV, "").strip()
+        if (raw_live_provider or raw_live_model) and any(
+            os.environ.get(flag, "").strip().lower() not in {"", "0", "false", "no", "off"}
+            for flag in ("CI", "GITHUB_ACTIONS")
+        ):
+            self.fail(
+                "Live provider qualification was not run. CI requires offline evidence. "
+                f"Unset {REVIEW_SENSEI_LIVE_PROVIDER_ENV} and {REVIEW_SENSEI_LIVE_MODEL_ENV}."
+            )
         if bool(raw_rs) != bool(raw_qs):
             self.fail(
                 f"Misconfigured cross-product environment: set both {REVIEW_SENSEI_ENV} "
