@@ -44,8 +44,12 @@ def success_contract(repo: str) -> dict:
     return {**service_boundary(repo), "calls": 1, "request_sha256": h(PAYMENT), "result_sha256": h(LEDGER_RESULT)}
 
 
-def frozen_qa_digest(repo: str) -> str:
-    return h({"fixture": "r6", "RetryBound": 3, "FinalError": final_error_contract(repo),
+def count_contract(repo: str, policy_digest: str) -> dict:
+    return dict(service_boundary(repo), proven_bound=3, max_total_attempts=3, policy_digest=policy_digest)
+
+
+def frozen_qa_digest(repo: str, policy_digest: str) -> str:
+    return h({"fixture": "r6", "RetryBound": count_contract(repo, policy_digest), "FinalError": final_error_contract(repo),
               "SuccessfulCall": success_contract(repo)})
 
 
@@ -536,7 +540,7 @@ def make_plan(root: Path, view: dict, *, key: str = "r6-pilot", repo_name: str =
         qa=dict(
             obligation_id="RESILIENCE-001",
             check_ids=["FinalError", "RetryBound", "SuccessfulCall"],
-            frozen_sha256=frozen_qa_digest(repo_name),
+            frozen_sha256=frozen_qa_digest(repo_name, view["retry_repair"]["policy_digest"]),
         ),
     )
 
@@ -559,8 +563,8 @@ def make_qa_index(qa_binding: dict, phase: str, bound: int, limit: int, status: 
             required=True,
             status=status,
             reason="expected_mismatch" if status == "failed" else None,
-            observed=dict(proven_bound=bound, max_total_attempts=limit, policy_digest=p_digest),
-            expected=dict(proven_bound=3, max_total_attempts=3, policy_digest=policy_digest),
+            observed=dict(service_boundary(repo), proven_bound=bound, max_total_attempts=limit, policy_digest=p_digest),
+            expected=count_contract(repo, policy_digest),
         ), {
             "check_id": "FinalError", "required": True, "status": "passed", "reason": None,
             "expected": final_error_contract(repo), "observed": final_error_contract(repo),
@@ -576,7 +580,7 @@ def make_qa_index(qa_binding: dict, phase: str, bound: int, limit: int, status: 
         baseline_revision=qa_binding["baseline_revision"],
         stage="pre_merge",
         snapshot=qa_binding[phase],
-        frozen_sha256=frozen_qa_digest(repo),
+        frozen_sha256=qa_binding["contract"]["frozen_sha256"],
         rules=[dict(
             obligation_id="RESILIENCE-001",
             repo_id=qa_binding["finding"]["repo_id"],
@@ -683,16 +687,16 @@ print(json.dumps([failure, dict(boundary, calls=len(forwarded), request=forwarde
     return failure, success
 
 
-def write_qa_export(root: Path, binding: dict, phase: str, report_sha: str, bound: int,
+def write_qa_export(root: Path, binding: dict, phase: str, report_sha: str, count: dict,
                     *, receipt_repo: str = "service", final_error: dict, success: dict) -> list[str]:
     before = phase == "before"
     status = "failed" if before else "passed"
     ids = binding["expected_finding_ids"] if before else []
-    index = make_qa_index(binding, phase, bound, 3, status, "receipt-" + phase, "wheel-" + phase, ids)
+    index = make_qa_index(binding, phase, count["proven_bound"], 3, status, "receipt-" + phase, "wheel-" + phase, ids)
     base = next(p for p in binding["before"] if p["repo_id"] == receipt_repo)
     pin = next(p for p in binding[phase] if p["repo_id"] == receipt_repo)
     evidence = index["rules"][0]["evidence"]
-    for check, observation in zip(evidence["checks"][1:], (final_error, success), strict=True):
+    for check, observation in zip(evidence["checks"], (count, final_error, success), strict=True):
         check["observed"].update(observation)
         if check["observed"] != check["expected"]:
             failure = {"status": "failed", "reason": "expected_mismatch"}
@@ -1220,6 +1224,10 @@ class R6RetryAmplificationPilotTests(unittest.TestCase):
         write(incomplete, count_only)
         err = self.cli("preview", *args, "--plan", str(incomplete), "--key", "r6-pilot", ok=False)
         self.assertEqual(err["code"], "architecture_qa_success_required")
+        count_only["qa"]["check_ids"] = ["FinalError", "SuccessfulCall"]
+        write(incomplete, count_only)
+        err = self.cli("preview", *args, "--plan", str(incomplete), "--key", "r6-pilot", ok=False)
+        self.assertEqual(err["code"], "architecture_qa_retry_bound_required")
         self.assertFalse(self.calls.exists())
 
         # Reject plan attempting to broaden scope to http_client.py, gateway.py, policy.md, or check.py.
@@ -1328,8 +1336,14 @@ class R6RetryAmplificationPilotTests(unittest.TestCase):
         after_qa.update(phase="after", verifier_sha256=h("qa"))
         self.assertEqual(_qa_transition(before_qa, after_qa), "passed")
 
-        # Stored count-only plans cannot be mistaken for independent evidence of propagation.
+        # A stored contract still needs every mandatory check, even if its own IDs match.
         old_binding = copy.deepcopy(qa_binding)
+        old_binding["contract"]["check_ids"] = ["FinalError", "SuccessfulCall"]
+        old_index = qa_index("after", 3, 3, "passed", "r-legacy", "a-legacy", [])
+        old_index["rules"][0]["evidence"]["checks"].pop(0)
+        with self.assertRaises(CodeSenseiError) as ctx:
+            _qa_row(old_index, old_binding, "after", expected_bound=3)
+        self.assertEqual(ctx.exception.code, "architecture_qa_retry_bound_required")
         old_binding["contract"]["check_ids"] = ["FinalError", "RetryBound"]
         old_index = qa_index("after", 3, 3, "passed", "r-legacy", "a-legacy", [])
         old_index["rules"][0]["evidence"]["checks"].pop()
@@ -1384,6 +1398,18 @@ class R6RetryAmplificationPilotTests(unittest.TestCase):
             with self.assertRaises(CodeSenseiError) as ctx:
                 _qa_row(no_entry, binding, "after", expected_bound=3)
             self.assertEqual(ctx.exception.code, "architecture_qa_final_error_required")
+
+        # Even matching frozen and measured counts at a different site cannot qualify.
+        for phase, attempts, status, ids in (("before", 9, "failed", before_ids), ("after", 3, "passed", [])):
+            for field in service_boundary("app"):
+                with self.subTest(phase=phase, count_field=field):
+                    unrelated = qa_index(phase, attempts, 3, status, "r-path", "a-path", ids)
+                    count = unrelated["rules"][0]["evidence"]["checks"][0]
+                    for key in ("expected", "observed"):
+                        count[key][field] = "unrelated"
+                    with self.assertRaises(CodeSenseiError) as ctx:
+                        _qa_row(unrelated, qa_binding, phase, expected_bound=attempts)
+                    self.assertEqual(ctx.exception.code, "architecture_qa_retry_bound_required")
 
         # A failing row alone cannot demonstrate recovery with a different oracle.
         moved = qa_index("before", 9, 3, "failed", "r-before", "a-before", before_ids)
@@ -1444,6 +1470,10 @@ class R6RetryAmplificationPilotTests(unittest.TestCase):
         chk = no_bound_idx["rules"][0]["evidence"]["checks"][0]
         del chk["observed"]["proven_bound"]
         del chk["expected"]["proven_bound"]
+        # An incidental valid count on another check cannot fill in for RetryBound.
+        other = no_bound_idx["rules"][0]["evidence"]["checks"][1]
+        for key in ("observed", "expected"):
+            other[key].update(count_contract("app", qa_binding["policy_digest"]))
         with self.assertRaises(CodeSenseiError) as ctx:
             _qa_row(no_bound_idx, qa_binding, "after", expected_bound=3)
         self.assertEqual(ctx.exception.code, "architecture_qa_mismatch")
@@ -1691,8 +1721,12 @@ class R6RetryAmplificationPilotTests(unittest.TestCase):
             "repair_path": "service/billing.py", "entry": "charge_ledger", "calls": 1,
             "request_sha256": h(PAYMENT), "result_sha256": h(LEDGER_RESULT),
         })
-        self.assertEqual(before.pop("attempts"), 9)
-        self.assertEqual(after.pop("attempts"), 3)
+        def measured_count(failure):
+            return dict(proven_bound=failure.pop("attempts"), repair_path=failure["repair_path"], entry=failure["entry"])
+
+        before_count, after_count = measured_count(before), measured_count(after)
+        self.assertEqual(before_count["proven_bound"], 9)
+        self.assertEqual(after_count["proven_bound"], 3)
         self.assertEqual(replaced.pop("attempts"), 3)
         self.assertEqual(after, {
             "error": "TimeoutError", "error_code": "exhausted", "propagated_last_failure": True,
@@ -1700,17 +1734,21 @@ class R6RetryAmplificationPilotTests(unittest.TestCase):
         })
         self.assertEqual(replaced, dict(after, propagated_last_failure=False))
 
-        def observe(*, original_bound=9, receipt_repo="service", final_error=after, outcome=success, ok=True):
-            original = write_qa_export(self.root, frozen["qa"], "before", before_sha, original_bound,
+        def observe(*, original_count=before_count, count=after_count, receipt_repo="service",
+                    final_error=after, outcome=success, ok=True):
+            original = write_qa_export(self.root, frozen["qa"], "before", before_sha, original_count,
                                        final_error=before, success=before_success)
-            candidate = write_qa_export(self.root, frozen["qa"], "after", after_sha, 3,
+            candidate = write_qa_export(self.root, frozen["qa"], "after", after_sha, count,
                                         receipt_repo=receipt_repo, final_error=final_error, success=outcome)
             return self.cli("observe", *observe_args, *original, *candidate, ok=ok)
 
         # Each control has a freshly pinned context and index, so failures must
         # come from the service lineage or Review bound, not a stale file hash.
         self.assertEqual(observe(receipt_repo="gateway", ok=False)["code"], "architecture_build_mismatch")
-        self.assertEqual(observe(original_bound=8, ok=False)["code"], "architecture_qa_mismatch")
+        self.assertEqual(observe(original_count=dict(before_count, proven_bound=8), ok=False)["code"],
+                         "architecture_qa_mismatch")
+        self.assertEqual(observe(count=dict(after_count, repair_path="service/other.py"), ok=False)["code"],
+                         "architecture_qa_retry_bound_required")
         for wrong_call in (dict(after, repair_path="service/other.py"), dict(after, entry="refund_ledger")):
             with self.subTest(wrong_call=wrong_call):
                 self.assertEqual(observe(final_error=wrong_call, ok=False)["code"],

@@ -68,10 +68,11 @@ One [story route](story-routing.md) reserves one attempt of three controller cal
 
 ## Observe independent results
 
-ReviewSensei's `--verify` rebuilds one snapshot at a time. Code compares the two standalone reports, including each retry layer's evidence and the attempt bound. At least one required QA check must report `proven_bound` or `total_attempts` with the frozen policy digest and limit. All required check IDs and expected values must match across phases.
+ReviewSensei's `--verify` rebuilds one snapshot at a time. Code compares the two standalone reports, including each retry layer's evidence and the attempt bound. All required QA check IDs and expected values must match across phases.
 
-For a retry repair, freeze two additional checks for the policy's `operation` and `dependency`. In both phases, the expected and observed values must identify the edited `repair_repo_id`, `repair_path` and the repaired layer's named `entry`.
+For a retry repair, include `FinalError`, `RetryBound` and `SuccessfulCall` in the plan's sorted `qa.check_ids` before approving an attempt. Preview rejects a missing check before dispatch. In both phases, each check's expected and observed values must identify the policy's `operation` and `dependency`, the edited `repair_repo_id` and `repair_path`, and the repaired layer's named `entry`.
 
+- `RetryBound` records `proven_bound` or `total_attempts` with the frozen `policy_digest` and `max_total_attempts` or `limit`. Measure the named path in each phase. The observed count must match the corresponding standalone Review report. A count on another check cannot replace this one.
 - `FinalError` records the original caller-visible `error` class and stable `error_code`. Require `propagated_last_failure` to be true on the candidate. The oracle must compare the failure leaving the edited layer with the final failure injected downstream. A gateway can report the same error class and code even when the service has replaced the exception.
 - `SuccessfulCall` supplies a known request and an immediately successful dependency response. Freeze `calls` at 1 and set `request_sha256` and `result_sha256` to the canonical JSON digests of those two values. Observe the actual call count, the request received by the dependency and the result returned to the caller. The original must pass this check. Changing the request or discarding the response leaves the candidate incomplete even if the retry count and final exception are correct.
 

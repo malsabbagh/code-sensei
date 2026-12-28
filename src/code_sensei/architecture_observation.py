@@ -13,6 +13,7 @@ from .architecture_repair import (
     fingerprint,
     read,
     require_repair_coverage,
+    require_retry_qa_checks,
 )
 from .process import ProcessBoundaryError, minimal_environment, run_bounded
 from .validation import MAX_DOCUMENT_BYTES, canonical_bytes, loads
@@ -182,9 +183,7 @@ def _review(pending, args, view, result, work, original_report):
     return review_record
 
 
-def _qa_retry_behavior(binding, phase, check_id, observed, expected):
-    code = ("architecture_qa_success_required" if check_id == "SuccessfulCall"
-            else "architecture_qa_final_error_required")
+def _qa_retry_site(binding, observed, expected, code):
     policy = binding["retry_policy"]
     repair = binding.get("retry_repair")
     require(type(repair) is dict and repair.get("repo_id") == binding.get("repair_repo_id")
@@ -202,6 +201,12 @@ def _qa_retry_behavior(binding, phase, check_id, observed, expected):
     }
     require(all(type(value) is str and value.strip() and expected.get(key) == observed.get(key) == value
                 for key, value in boundary.items()), code)
+
+
+def _qa_retry_behavior(binding, phase, check_id, observed, expected):
+    code = ("architecture_qa_success_required" if check_id == "SuccessfulCall"
+            else "architecture_qa_final_error_required")
+    _qa_retry_site(binding, observed, expected, code)
     if check_id == "SuccessfulCall":
         # The oracle supplies a known request and an immediate successful result.
         # Observe what reached the dependency and what the caller actually received.
@@ -258,20 +263,20 @@ def _qa_row(index, binding, phase, expected_bound=None):
     if retry:
         policy = binding.get("retry_policy")
         require(type(policy) is dict and h(policy) == binding["policy_digest"], "architecture_policy_conflict")
-        require("FinalError" in checks, "architecture_qa_final_error_required")
-        require("SuccessfulCall" in checks, "architecture_qa_success_required")
-    has_bound = False
-    for check in checks.values():
+        require_retry_qa_checks(checks)
+    for check_id in contract["check_ids"]:
+        check = checks[check_id]
         observed, expected = check["observed"], check["expected"]
         require(check["required"] is True and type(observed) is dict and type(expected) is dict
                 and observed.keys() == expected.keys() and expected, "architecture_qa_incomplete")
-        if retry and check["check_id"] in ("FinalError", "SuccessfulCall"):
-            _qa_retry_behavior(binding, phase, check["check_id"], observed, expected)
-        # Each frozen check ID has its own expected payload. Only count checks
-        # carry the retry policy. The transition binds all IDs and expectations.
+        if retry and check_id in ("FinalError", "SuccessfulCall"):
+            _qa_retry_behavior(binding, phase, check_id, observed, expected)
+        # An incidental count on another check cannot replace RetryBound.
         bound_keys = [k for k in ("proven_bound", "total_attempts") if k in expected]
+        if retry and check_id == "RetryBound":
+            require(bool(bound_keys), "architecture_qa_mismatch")
         if retry and bound_keys:
-            has_bound = True
+            _qa_retry_site(binding, observed, expected, "architecture_qa_retry_bound_required")
             require(expected.get("policy_digest") == observed.get("policy_digest") == binding["policy_digest"],
                     "architecture_policy_conflict")
             limit_keys = [k for k in ("max_total_attempts", "limit") if k in expected]
@@ -290,7 +295,6 @@ def _qa_row(index, binding, phase, expected_bound=None):
             require(check["status"] == "failed" and check["reason"] == "expected_mismatch",
                     "architecture_qa_incomplete")
             mismatch = True
-    require(not retry or has_bound, "architecture_qa_mismatch")
     require(row["status"] == ("failed" if mismatch else "passed")
             and row["reason"] == ("expected_mismatch" if mismatch else None), "architecture_qa_mismatch")
     verified_contract = dict(obligation_id=row["obligation_id"], frozen_sha256=index["frozen_sha256"],

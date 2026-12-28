@@ -49,6 +49,12 @@ def _stage_config(route):
     return dict(schema=STAGE_CONFIG_SCHEMA, default_route={k: route[k] for k in fields.split()})
 
 
+def require_retry_qa_checks(check_ids):
+    require("FinalError" in check_ids, "architecture_qa_final_error_required")
+    require("SuccessfulCall" in check_ids, "architecture_qa_success_required")
+    require("RetryBound" in check_ids, "architecture_qa_retry_bound_required")
+
+
 def _plan(args, view):
     # document() screens the entire nested plan before any route resolution.
     plan = document(args.plan)[0]
@@ -84,8 +90,7 @@ def _plan(args, view):
             and type(qa["check_ids"]) is list and qa["check_ids"] and all(map(label, qa["check_ids"]))
             and sorted(set(qa["check_ids"])) == qa["check_ids"], "architecture_qa_contract_invalid")
     if view.get("retry_repair") is not None:
-        require("FinalError" in qa["check_ids"], "architecture_qa_final_error_required")
-        require("SuccessfulCall" in qa["check_ids"], "architecture_qa_success_required")
+        require_retry_qa_checks(qa["check_ids"])
     route = plan["route"]
     config = _stage_config(route)
     require(all(label(route[k]) for k in ("model", "profile_id", "route_id", "harness", "provider")),
