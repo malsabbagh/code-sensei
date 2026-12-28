@@ -45,6 +45,8 @@ def stage_budget(selected: SelectedRoute, *, launches: int) -> dict[str, dict[st
         if name in ("max_calls", "max_retries"):
             # A ceiling never grants extra launches or retries.
             effective = min(effective, default)
+        if name == "max_source_bytes":
+            effective = min(effective, MAX_RETAINED_SOURCE_BYTES)
         if name == "max_input_bytes" and effective > MAX_STAGE_WIRE_BYTES:
             raise CodeSenseiError("stage_input_capacity",
                                   f"{name} exceeds the {MAX_STAGE_WIRE_BYTES}-byte stage wire limit.")

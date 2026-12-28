@@ -1241,6 +1241,7 @@ class CheckpointWorkspaceTests(unittest.TestCase):
                 },
                 "observed_route": {"provider": "claude-code", "model": "sonnet"},
                 "usage_cost": {"provider": "claude-code", "usage": {"input_tokens": 10, "output_tokens": 5}},
+                "finish_reason": "structured_output.tool_use",
                 "calls": 1,
             }
             res_b = reconcile_staged_workflow(
@@ -1251,6 +1252,33 @@ class CheckpointWorkspaceTests(unittest.TestCase):
             self.assertTrue(res_b["verified_pass"])
             self.assertEqual([c["stage"] for c in calls_b], ["Coder", "SelfReviewer"])
             self.assertEqual(res_b["new_model_calls"], 2)
+
+            # Bare tool_use must still be rejected by reconciliation probe validation.
+            repo_c, base_c = _init_repo(self.root)
+            run_c = str(uuid.uuid4())
+            ws_c = wsc.init_code_run_workspace(
+                self.ws_root, repository_id="github:demo/probe-c", native_run_id=run_c,
+                subject_ref=self.subject_ref,
+            )
+            with Store(ws_c["state_dir"]) as st_c:
+                def crash_launch_c(ev: str, _entry: dict) -> None:
+                    if ev == "after_launch_intent:ImplementationPlanner":
+                        raise _InjectedCrash("launch")
+                with self.assertRaises(_InjectedCrash):
+                    run_staged_workflow(
+                        st_c, repository=repo_c, base_commit=base_c, config=_config(), task=_task(),
+                        run_id=run_c, operation_key="op-probe-c", max_repairs=0, stage_executor=_make_executor([]),
+                        _checkpoint_hook=crash_launch_c,
+                    )
+                held_c = reconcile_staged_workflow(
+                    st_c, run_id=run_c, repository=repo_c, base_commit=base_c, config=_config(), task=_task(),
+                    operation_key="op-probe-c", max_repairs=0, stage_executor=_make_executor([]),
+                    original_status_probe=lambda stage, _entry: {
+                        **resolved_plan, "finish_reason": "tool_use", "native_operation_id": _entry["native_operation_id"],
+                    } if stage == "plan" else {"status": "unknown"},
+                )
+                self.assertEqual(held_c["state"], "held")
+                self.assertEqual(held_c["reason"], "probe_output_invalid")
 
     def test_concurrent_writer_and_provider_run_hold_controls(self) -> None:
         hosted_backend = {"kind": "hosted_durable_private", "durable_across_job_loss": True, "single_writer_fenced": True, "authoritative_eligible": True, "backend_ref": "private-bucket:cs-139"}

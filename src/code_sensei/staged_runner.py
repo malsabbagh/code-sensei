@@ -5380,7 +5380,7 @@ def reconcile_staged_workflow(
                     else:
                         probe_err = None
                         try:
-                            probe_finish = _finish_reason(probe_res, "completed")
+                            probe_finish = _finish_reason(probe_res, "completed", allowed=_RECORDED_TERMINALS)
                             validated_out = _normalize_and_validate_stage_output(
                                 stage_name, probe_res["output"],
                                 output_schema=ADVISORY_OUTPUT_WIRE_SCHEMA if advisory_spec is not None else None,

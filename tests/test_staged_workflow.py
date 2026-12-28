@@ -811,6 +811,46 @@ class StagedWorkflowEnvelopeTests(unittest.TestCase):
         planner_v2 = resolve_stage_route(v2_cfg, "ImplementationPlanner", max_repairs=2)
         self.assertEqual(planner_v2["budget"]["max_calls"]["effective"], 1)
 
+    def test_v2_cumulative_diagnostic_bytes_capped_before_hashing(self) -> None:
+        from unittest.mock import patch
+        from code_sensei.staged_workflow import _normalize_diagnostic
+
+        big = ["a" * 100]
+        failures = [
+            {"check_id": f"chk-{i}", "outcome_ids": ["C1"], "evidence_digest": "a" * 64,
+             "diagnostic": big, "diagnostic_sha256": _sha("a" * 100)}
+            for i in range(4)
+        ]
+        with patch("code_sensei.staged_workflow.MAX_RETAINED_SOURCE_BYTES", 250):
+            with self.assertRaises(CodeSenseiError) as caught:
+                _normalize_diagnostic({"summary": "many", "failures": failures}, input_version=2)
+        self.assertEqual(caught.exception.code, "stage_input_capacity")
+
+    def test_v2_sanitizer_expanded_source_pages_instead_of_failing_per_string(self) -> None:
+        from code_sensei.validation import MAX_DOCUMENT_BYTES
+
+        raw = "a" * (600 * 1024)
+        expanded = "b" * (MAX_DOCUMENT_BYTES + 64 * 1024)
+        snippets = [{"path": "src/big.txt", "content": raw, "sha256": _sha(raw)}]
+
+        def expand(payload):
+            payload["source_snippets"][0]["content"] = expanded
+            return payload
+
+        env_v2 = build_planner_input(
+            prepared_task=self.prepared, source_snippets=snippets, qualified_skills=[],
+            input_version=2, sanitizer=expand,
+        )
+        pieces = env_v2["payload"]["source_snippets"]
+        self.assertGreater(len(pieces), 1)
+        self.assertEqual("".join(p["content"] for p in pieces), expanded)
+        with self.assertRaises(CodeSenseiError) as caught_v1:
+            build_planner_input(
+                prepared_task=self.prepared, source_snippets=snippets, qualified_skills=[],
+                input_version=1, sanitizer=expand,
+            )
+        self.assertEqual(caught_v1.exception.code, "document_too_large")
+
     def test_common_envelope_and_sentinel_isolation_across_all_stages(self) -> None:
         sentinel = "SENTINEL_NEVER_LEAK_9f8e7d6c"
         tainted_prep = copy.deepcopy(self.prepared)

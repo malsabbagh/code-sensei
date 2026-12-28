@@ -541,6 +541,15 @@ class StagedRunnerTest(unittest.TestCase):
         )
         budget = stage_budget(raw_ok, launches=1)
         self.assertEqual(budget["max_source_bytes"]["effective"], MAX_STAGE_WIRE_BYTES + 1024)
+        from code_sensei.staged_evidence import MAX_RETAINED_SOURCE_BYTES
+
+        raw_capped = SelectedRoute(
+            provider="openai", model="synthetic", provider_source="native.stage", model_source="native.stage",
+            operational={"max_source_bytes": (MAX_RETAINED_SOURCE_BYTES + 1024, "invocation")},
+        )
+        capped = stage_budget(raw_capped, launches=1)["max_source_bytes"]
+        self.assertEqual(capped["requested"], MAX_RETAINED_SOURCE_BYTES + 1024)
+        self.assertEqual(capped["effective"], MAX_RETAINED_SOURCE_BYTES)
         wire_bad = SelectedRoute(
             provider="openai", model="synthetic", provider_source="native.stage", model_source="native.stage",
             operational={"max_input_bytes": (MAX_STAGE_WIRE_BYTES + 1, "invocation")},

@@ -31,7 +31,7 @@ from jsonschema import Draft202012Validator
 
 from .errors import CodeSenseiError
 from .staged_evidence import (
-    StageInputBudget, project_source_batches, projected_utf8_pages, stage_budget, wire_digest,
+    MAX_RETAINED_SOURCE_BYTES, StageInputBudget, project_source_batches, projected_utf8_pages, stage_budget, wire_digest,
 )
 from .llm_routing import (
     OPERATION_FIELDS, STAGED_ROLE_IDS, CodeRouteOverrides, SelectedRoute, require_staged_adapter, route_fields, staged_native_effort,
@@ -858,6 +858,37 @@ def _diagnostic_digest(
     return _sha256_text(_nonempty_str(content, "diagnostic"))
 
 
+def _diagnostic_byte_count(value: Any, remaining: int) -> int:
+    """Measure raw diagnostic bytes without materializing repeated chunks past ``remaining``."""
+    if type(value) is str:
+        size = len(value.encode("utf-8"))
+        if size > remaining:
+            _refuse("stage_input_capacity", "Cumulative repair diagnostic bytes exceed the retained ceiling.", exit_code=2)
+        return size
+    if type(value) is list and all(type(part) is str for part in value):
+        total = 0
+        for part in value:
+            total += len(part.encode("utf-8"))
+            if total > remaining:
+                _refuse("stage_input_capacity", "Cumulative repair diagnostic bytes exceed the retained ceiling.", exit_code=2)
+        return total
+    if type(value) is dict and value.get("schema") == ASSERTION_JSON_EVIDENCE_SCHEMA:
+        parts = value.get("report_json")
+        if type(parts) is list and all(type(part) is str for part in parts):
+            total = 0
+            for part in parts:
+                total += len(part.encode("utf-8"))
+                if total > remaining:
+                    _refuse("stage_input_capacity", "Cumulative repair diagnostic bytes exceed the retained ceiling.", exit_code=2)
+            return total
+    if type(value) is dict:
+        size = stage_wire_size(value)
+        if size > remaining:
+            _refuse("stage_input_capacity", "Cumulative repair diagnostic bytes exceed the retained ceiling.", exit_code=2)
+        return size
+    return 0
+
+
 def _normalize_diagnostic(
     value: Any,
     *,
@@ -915,11 +946,15 @@ def _normalize_diagnostic(
             _refuse("stage_projection_invalid", "Expected non-empty repair failures.", exit_code=2)
         fields = frozenset({"check_id", "outcome_ids", "evidence_digest", "diagnostic_sha256", "diagnostic"})
         seen = set()
+        total_diagnostic_bytes = 0
         for idx, entry in enumerate(items):
             _check_keys(entry, fields, frozenset(), "targeted_diagnostic.failures")
             check_id = _nonempty_str(entry["check_id"], "check_id")
             _nonempty_str_list(entry["outcome_ids"], "outcome_ids", allow_empty=True)
             _hex(entry["evidence_digest"], _HEX64, "evidence_digest")
+            total_diagnostic_bytes += _diagnostic_byte_count(
+                entry["diagnostic"], MAX_RETAINED_SOURCE_BYTES - total_diagnostic_bytes,
+            )
             allow_history = idx in verified_indices
             if check_id in seen or _diagnostic_digest(
                 entry, screen=screen, allow_history_keys=allow_history,
@@ -1013,6 +1048,7 @@ def _apply_sanitizer(
     sanitizer: SanitizationSession | Callable[[dict[str, Any]], dict[str, Any]] | None,
     *,
     is_advisory: bool = False,
+    input_version: int = 1,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     validate_stage_shape(payload)
     _reject_forbidden_history(payload, label=f"{stage}.payload")
@@ -1069,6 +1105,21 @@ def _apply_sanitizer(
         }
     if type(sanitized) is not dict:
         _refuse("stage_projection_invalid", "sanitizer must return a JSON object.", exit_code=2)
+    expanded_source_rows: list[tuple[dict[str, Any], str]] = []
+    if input_version == 2:
+        source_port = "source.snippets" if is_advisory else (
+            "source_snippets" if stage == "ImplementationPlanner" else "read_context"
+        )
+        container = sanitized.get("projected_reads") if is_advisory else sanitized
+        rows = container.get(source_port) if type(container) is dict else None
+        if type(rows) is list:
+            for row in rows:
+                if type(row) is dict and type(row.get("content")) is str:
+                    text = row["content"]
+                    if len(text.encode("utf-8")) > MAX_DOCUMENT_BYTES:
+                        screen_sensitive_text(text, max_bytes=MAX_STAGE_WIRE_BYTES)
+                        expanded_source_rows.append((row, text))
+                        row["content"] = ""
     validate_stage_shape(sanitized)
     _reject_forbidden_history(sanitized, label=f"{stage}.sanitized_payload")
     extra_keys = set(sanitized) - allowed_keys
@@ -1081,6 +1132,8 @@ def _apply_sanitizer(
     if sanitized.get("chat_history_included") is not False:
         _refuse("stage_projection_invalid", "chat_history_included must remain false after sanitization.", exit_code=2)
     screen_sensitive(sanitized)
+    for row, text in expanded_source_rows:
+        row["content"] = text
     return sanitized, meta
 
 
@@ -1147,7 +1200,9 @@ def _build_envelope(
 ) -> dict[str, Any]:
     if type(input_version) is not int or input_version not in (1, 2):
         _refuse("stage_projection_invalid", "input_version must be 1 or 2.", exit_code=2)
-    sanitized_payload, _ = _apply_sanitizer(stage, payload, sanitizer, is_advisory=is_advisory)
+    sanitized_payload, _ = _apply_sanitizer(
+        stage, payload, sanitizer, is_advisory=is_advisory, input_version=input_version,
+    )
     if stage == "Coder" and not is_advisory and input_version == 2:
         _bind_projected_diagnostics(
             payload.get("targeted_diagnostic"),
