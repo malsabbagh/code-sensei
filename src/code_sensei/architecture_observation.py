@@ -215,11 +215,17 @@ def _qa_row(index, binding, phase, expected_bound=None):
     checks = unique(evidence["checks"], lambda c: c["check_id"])
     require(sorted(checks) == contract["check_ids"], "architecture_qa_mismatch")
     mismatch = False
+    retry = binding.get("policy_digest") is not None
+    has_bound = False
     for check in checks.values():
         observed, expected = check["observed"], check["expected"]
         require(check["required"] is True and type(observed) is dict and type(expected) is dict
                 and observed.keys() == expected.keys() and expected, "architecture_qa_incomplete")
-        if binding.get("policy_digest") is not None:
+        # Each frozen check ID has its own expected payload. Only count checks
+        # carry the retry policy. The transition binds all IDs and expectations.
+        bound_keys = [k for k in ("proven_bound", "total_attempts") if k in expected]
+        if retry and bound_keys:
+            has_bound = True
             require(expected.get("policy_digest") == observed.get("policy_digest") == binding["policy_digest"],
                     "architecture_policy_conflict")
             limit_keys = [k for k in ("max_total_attempts", "limit") if k in expected]
@@ -228,18 +234,17 @@ def _qa_row(index, binding, phase, expected_bound=None):
                 require(type(expected[limit_key]) is int and type(observed[limit_key]) is int
                         and expected[limit_key] == observed[limit_key] == binding["retry_policy"]["max_total_attempts"],
                         "architecture_policy_conflict")
-            if expected_bound is not None:
-                bound_keys = [k for k in ("proven_bound", "total_attempts") if k in observed]
-                require(bool(bound_keys), "architecture_qa_mismatch")
-                for bound_key in bound_keys:
-                    require(type(observed[bound_key]) is int and type(expected[bound_key]) is int
-                            and observed[bound_key] == expected_bound, "architecture_qa_mismatch")
+            for bound_key in bound_keys:
+                require(type(observed[bound_key]) is int and type(expected[bound_key]) is int
+                        and (expected_bound is None or observed[bound_key] == expected_bound),
+                        "architecture_qa_mismatch")
         if h(observed) == h(expected):
             require(check["status"] == "passed" and check["reason"] is None, "architecture_qa_incomplete")
         else:
             require(check["status"] == "failed" and check["reason"] == "expected_mismatch",
                     "architecture_qa_incomplete")
             mismatch = True
+    require(not retry or has_bound, "architecture_qa_mismatch")
     require(row["status"] == ("failed" if mismatch else "passed")
             and row["reason"] == ("expected_mismatch" if mismatch else None), "architecture_qa_mismatch")
     verified_contract = dict(obligation_id=row["obligation_id"], frozen_sha256=index["frozen_sha256"],

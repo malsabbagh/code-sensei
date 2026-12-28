@@ -603,6 +603,10 @@ def write_qa_export(root: Path, binding: dict, phase: str, report_sha: str, boun
     base = next(p for p in binding["before"] if p["repo_id"] == receipt_repo)
     pin = next(p for p in binding[phase] if p["repo_id"] == receipt_repo)
     evidence = index["rules"][0]["evidence"]
+    evidence["checks"].append({
+        "check_id": "FinalError", "required": True, "status": "passed", "reason": None,
+        "expected": {"error": "TimeoutError"}, "observed": {"error": "TimeoutError"},
+    })
     receipt = {
         "repository": receipt_repo, "base_commit": base["commit"], "commit": pin["commit"], "tree": pin["tree"],
         "diff_sha256": sha(b"") if pin == base else binding["diff_sha256"],
@@ -810,8 +814,7 @@ class R6RetryAmplificationPilotTests(unittest.TestCase):
 
         # A native layer may have separate call, loop and configuration anchors.
         for service in (0, 2):
-            native = make_retry_report(repos, req, {"gateway": 0, "service": service, "http-client": 2},
-                                       previous_bound=9 if service == 0 else None, comparison_status="resolved")
+            native = make_retry_report(repos, req, {"gateway": 0, "service": service, "http-client": 2})
             anchors = native["findings"][0]["evidence"] if native["findings"] else native["coverage"][0]["evidence"]
             self.assertNotEqual(anchors[-1]["line"], 1)
             expanded = [*anchors[:-1], dict(anchors[-1], line=1, end_line=1), anchors[-1]]
@@ -973,6 +976,15 @@ class R6RetryAmplificationPilotTests(unittest.TestCase):
         self.assertFalse(self.state.exists())
         self.assertFalse(self.calls.exists())
 
+        # A pinned comparison needs history unavailable to single-snapshot replay.
+        compared = make_retry_report({"app": repo}, req, {"gateway": 0, "service": 2, "http-client": 2},
+                                     previous_bound=3, comparison_status="introduced")
+        err = self.cli("preview", *self.flags(req, compared, {"app": repo}), ok=False)
+        self.assertEqual(err["code"], "architecture_standalone_audit_required")
+        self.assertIn("standalone full audit", err["message"])
+        self.assertFalse(self.calls.exists())
+        self.assertFalse(self.state.exists())
+
         # Hold: unknown_bound (partial report)
         unk = make_retry_report({"app": repo}, req, {"gateway": 0, "service": 2, "http-client": 2},
                                 bound_status="unknown")
@@ -1028,6 +1040,13 @@ class R6RetryAmplificationPilotTests(unittest.TestCase):
                                     predicate="non_retryable")
         err = self.cli("preview", *self.flags(req, aligned, {"app": repo}), ok=False)
         self.assertEqual(err["code"], "architecture_not_confirmed")
+
+        # The pilot cannot use a non-retryable failure as a positive multiplier.
+        contradictory = make_retry_report({"app": repo}, req, {"gateway": 0, "service": 2, "http-client": 2},
+                                          predicate="non_retryable")
+        err = self.cli("preview", *self.flags(req, contradictory, {"app": repo}), ok=False)
+        self.assertEqual(err["code"], "architecture_retry_invalid")
+        self.assertFalse(self.calls.exists())
 
         # Hold: forged empty findings list while proven_bound == 9
         forged_empty = copy.deepcopy(rep)
@@ -1096,8 +1115,7 @@ class R6RetryAmplificationPilotTests(unittest.TestCase):
         after_req = make_retry_request(candidate, baseline, snapshot=result["review"]["after"],
                                        evaluated_at="2026-12-26T01:00:00Z")
         after_rep = make_retry_report({"app": candidate}, after_req,
-                                      {"gateway": 0, "service": 0, "http-client": 2},
-                                      previous_bound=9, comparison_status="resolved")
+                                      {"gateway": 0, "service": 0, "http-client": 2})
         obs_args = SimpleNamespace(
             request=write(self.root / "after.request.json", after_req),
             report=write(self.root / "after.report.json", after_rep),
@@ -1117,7 +1135,6 @@ class R6RetryAmplificationPilotTests(unittest.TestCase):
                 changed = make_retry_report(
                     {"app": candidate}, after_req,
                     {"gateway": 0, "service": 0, "http-client": 0 if change == "owner_removed" else 2},
-                    previous_bound=9, comparison_status="resolved",
                 )
                 if change != "owner_removed":
                     index = -1 if change == "owner_predicate" else 0
@@ -1337,8 +1354,7 @@ class R6RetryAmplificationPilotTests(unittest.TestCase):
         after_req = make_retry_request(cand27, baseline, snapshot=[cand_pin],
                                        evaluated_at="2026-12-26T01:00:00Z")
         after_rep9 = make_retry_report({"app": cand27}, after_req,
-                                       {"gateway": 2, "service": 0, "http-client": 2},
-                                       previous_bound=27, comparison_status="unchanged")
+                                       {"gateway": 2, "service": 0, "http-client": 2})
         obs_args = SimpleNamespace(
             request=write(self.root / "after27.request.json", after_req),
             report=write(self.root / "after27.report.json", after_rep9),
@@ -1415,6 +1431,7 @@ class R6RetryAmplificationPilotTests(unittest.TestCase):
         flags = self.flags(m_req, m_rep9, repos)
         m_view9 = self.cli("preview", *flags)
         plan = make_plan(multi_root, m_view9, key="sibling", repo_name="service")
+        plan["qa"]["check_ids"] = ["FinalError", "RetryBound"]
         flags.extend(["--plan", str(write(self.root / "sibling.plan.json", plan)), "--key", "sibling"])
         approved = self.cli("preview", *flags)
         frozen = self.cli("run", *flags, "--approve", approved["approval_sha256"])
@@ -1492,8 +1509,7 @@ class R6RetryAmplificationPilotTests(unittest.TestCase):
                             finding=before_report["findings"][0])
         after = make_retry_request(repos["gateway"], sibling, repo_id="gateway", snapshot=m_after_snap,
                                    evaluated_at="2026-12-26T01:00:00Z")
-        after_report = make_retry_report(m_after_repos, after, {"gateway": 2, "service": 0, "client": 0},
-                                         previous_bound=9, comparison_status="resolved")
+        after_report = make_retry_report(m_after_repos, after, {"gateway": 2, "service": 0, "client": 0})
         args = SimpleNamespace(
             request=write(self.root / "sibling.request.json", after),
             report=write(self.root / "sibling.report.json", after_report),

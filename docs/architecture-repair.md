@@ -4,6 +4,8 @@ Use this opt-in profile for one confirmed ReviewSensei architecture finding on a
 
 ## Preview without State
 
+For retry amplification, start with a standalone full audit. A comparison export cannot be replayed independently. Preview returns `architecture_standalone_audit_required` before dispatch if the report includes comparison history. Rerun `architecture-audit` without `--compare`. The pilot also rejects a `non_retryable` factor that claims more than one attempt.
+
 Use an installed Code CLI on macOS or Linux. Keep State private and outside every source tree. Supply the current approved baseline file, its independently approved canonical digest, the exact request and report from Review, and a trusted report digest. Read the report pin from the trusted audit receipt or operator record. A digest copied from an untrusted submission establishes no provenance.
 
 ```bash
@@ -62,7 +64,7 @@ One [story route](story-routing.md) reserves one attempt of three controller cal
 
 ## Observe independent results
 
-For retry amplification, save a standalone full audit for each snapshot. ReviewSensei's `--verify` rebuilds one snapshot at a time. A `--compare` export includes history that this replay cannot reproduce. Keep it separately for inspection. Code compares the two verified reports itself, including the attempt bound and the evidence for each retry layer.
+ReviewSensei's `--verify` rebuilds one snapshot at a time. Code compares the two standalone reports, including each retry layer's evidence and the attempt bound. At least one required QA check must report `proven_bound` or `total_attempts` with the frozen policy digest and limit. Separate checks can verify behavior such as the final error without repeating the count. All required check IDs and expected values must match across phases.
 
 Use the exported `before` and `after` vectors and the unchanged baseline. Run a fresh full Review audit at the candidate revision. Build separate exact wheels and run QA on the original and candidate with the **same** independently frozen obligation. Use the original base for both build receipts and the actual binary diff for each. Keep both QA export directories intact. Use the exact Review report bytes when preparing each QA index. The native build lineage is checked at observation. The initial freeze has no build claim.
 

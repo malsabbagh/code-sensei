@@ -120,6 +120,9 @@ def validate_retry_assessment(assessment: dict, rule: dict, *, require_proven: b
         )
         expected_normalized = raw_value if raw_unit == "attempts" else raw_value + 1
         require(normalized == expected_normalized, "architecture_retry_invalid")
+        # A declared non-retryable failure cannot multiply this pilot's bound.
+        require(factor.get("retryable_predicate") != "non_retryable" or normalized == 1,
+                "architecture_retry_invalid")
         expected_owner = factor["layer"] == policy["retry_owner"]
         require(factor.get("is_owner") is expected_owner, "architecture_ambiguous_owner")
         if expected_owner:

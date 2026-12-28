@@ -167,6 +167,14 @@ def audit(request, report, baseline, approved, report_pin, roots):
     require(report["analyzer_version"] == "1.0.0" and request["profile"] == "static-v1"
             and report["execution"] == "completed" and report["conclusion"] in ("aligned", "drift"),
             "architecture_incomplete")
+    # Native --verify rebuilds each snapshot without comparison history.
+    if any(row.get("comparison") is not None for section in ("retry_assessments", "findings")
+           for row in report.get(section) or []):
+        raise CodeSenseiError(
+            "architecture_standalone_audit_required",
+            "Supply a standalone full audit for each snapshot. Run architecture-audit without --compare.",
+            exit_code=3,
+        )
     now = datetime.now(timezone.utc)
     at = instant(request["evaluated_at"])
     require(at <= now, "architecture_future_audit")
