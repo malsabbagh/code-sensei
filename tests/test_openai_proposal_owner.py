@@ -17,6 +17,7 @@ from code_sensei.integrations import openai_proposal_owner as owner
 from code_sensei.integrations.openai_proposal import BACKEND, PROVIDER, PROFILE_ID
 from code_sensei.llm_routing import CodeRouteOverrides, PROPOSAL_ROLE
 from code_sensei.local_provider_tasks import prepare_task
+from code_sensei.local_sanitizer import privacy_task
 from code_sensei.store import Store
 from code_sensei.validation import digest, loads
 from test_openai_proposal import _LEGACY_MODEL, fixture_body, profile
@@ -36,6 +37,9 @@ class Reply(io.BytesIO):
 @unittest.skipUnless(os.name == "posix", "Owned Git observation is POSIX-only")
 class ProposalOwnerTests(unittest.TestCase):
     def setUp(self):
+        # Preview and submission are one task. Even a synthetic Git object ID
+        # can contain a number that the sanitizer replaces with a private label.
+        self.enterContext(privacy_task())
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name).resolve()
@@ -229,6 +233,20 @@ class ProposalOwnerTests(unittest.TestCase):
             self.submit(authorize=Mock(side_effect=[self.grant, changed]))
         self.assertEqual(self.lookup().receipt["state"], "not_sent")
         self.assertEqual(self.calls, [])
+
+    def test_preview_binds_one_private_projection_across_admission(self):
+        self.plan = self.make_plan(task="Update the line for reader@example.invalid.")
+        self.inputs["plan"] = self.plan
+        preview = owner.preview(self.store, **self.inputs)
+        self.grant = replace(self.grant, subject_sha256=preview["digest"])
+        with privacy_task(), self.refused():
+            self.submit()
+        self.assertEqual(self.calls, [])
+        self.assertIsNone(owner.inspect(self.store, key=self.inputs["key"], subject_sha256=preview["digest"]))
+        self.assertEqual(self.submit().receipt["state"], "proposal_ready")
+        request, = self.calls
+        self.assertNotIn(b"reader@example.invalid", request.body)
+        self.assertEqual(hashlib.sha256(request.body).hexdigest(), preview["request_sha256"])
 
     def test_approval_reader_cannot_replace_the_sealed_input(self):
         original = loads(json.dumps(self.plan))
