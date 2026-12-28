@@ -42,6 +42,7 @@ def _fail(code, message):
 def codex_git_entry_floor(blob_count, *, object_directories=1, tree_count=1):
     """Minimum inventory for the fresh, unpacked Git snapshot made by workspace setup."""
     fixed = (".git", ".git/HEAD", ".git/config", ".git/index", ".git/refs",
+             ".git/refs/heads", ".git/refs/heads/code-sensei-snapshot", ".git/refs/tags",
              ".git/objects", ".git/objects/info", ".git/objects/pack")
     # The commit and root tree always exist, even for a new output alone.
     return len(fixed) + object_directories + 1 + tree_count + blob_count

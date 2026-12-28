@@ -495,6 +495,55 @@ class ProviderTaskTests(unittest.TestCase):
                 except OSError:
                     pass
 
+    def test_cat_file_batch_kills_process_group_descendant_on_timeout(self):
+        import os
+        import signal
+        import sys
+        import time
+        from code_sensei import workspace
+
+        oid = self.git("rev-parse", "HEAD:target.py")
+        body = (self.root / "target.py").read_bytes()
+        header = f"{oid} blob {len(body)}\n".encode("ascii")
+        real_popen = workspace.subprocess.Popen
+        child_pid_file = Path(self.temp.name) / "ingroup.pid"
+        script = (
+            "import subprocess, sys; "
+            "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'], "
+            "stdin=subprocess.DEVNULL, stdout=sys.stdout, stderr=subprocess.DEVNULL); "
+            f"open({str(child_pid_file)!r}, 'w').write(str(p.pid)); "
+            f"sys.stdout.buffer.write({header!r} + {body!r} + b'\\n'); sys.stdout.buffer.flush(); "
+            "p.wait()"
+        )
+
+        def stall_group(command, *args, **kwargs):
+            if "cat-file" in command and "--batch" in command:
+                return real_popen([sys.executable, "-c", script], *args, **kwargs)
+            return real_popen(command, *args, **kwargs)
+
+        try:
+            with (patch.object(workspace, "_GIT_TIMEOUT_SECONDS", 0.2),
+                  patch.object(workspace.subprocess, "Popen", side_effect=stall_group)):
+                with self.assertRaises(CodeSenseiError) as caught:
+                    self.plan(read_paths=[], writable_paths=["target.py"])
+            self.assertEqual(caught.exception.code, "git_unavailable")
+            pid = int(child_pid_file.read_text())
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    break
+                time.sleep(0.02)
+            else:
+                self.fail("In-group descendant survived streaming Git timeout")
+        finally:
+            if child_pid_file.exists():
+                try:
+                    os.kill(int(child_pid_file.read_text()), signal.SIGKILL)
+                except OSError:
+                    pass
+
 
 if __name__ == "__main__":
     unittest.main()

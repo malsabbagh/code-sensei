@@ -17,6 +17,7 @@ import json
 import os
 import re
 import selectors
+import signal
 import stat
 import subprocess
 import tempfile
@@ -156,6 +157,20 @@ class _DeadlineReader:
         return out
 
 
+def _terminate_process(proc: Any) -> None:
+    pid = getattr(proc, "pid", None)
+    if os.name == "posix" and type(pid) is int and pid > 0:
+        try:
+            os.killpg(pid, signal.SIGKILL)
+            return
+        except OSError:
+            pass
+    try:
+        proc.kill()
+    except OSError:
+        pass
+
+
 def _git(path: str | Path, *args: str, data: bytes | None = None, env: dict[str, str] | None = None,
          check: bool = True, failure_code: str = "git_operation_failed",
          stream_reader: Any = None) -> subprocess.CompletedProcess[bytes]:
@@ -165,16 +180,14 @@ def _git(path: str | Path, *args: str, data: bytes | None = None, env: dict[str,
         timed_out = threading.Event()
         try:
             proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                    stderr=subprocess.DEVNULL, env=_env(env))
+                                    stderr=subprocess.DEVNULL, env=_env(env),
+                                    start_new_session=os.name == "posix")
         except OSError:
             _fail("git_unavailable", "The bounded Git operation could not complete.")
 
         def expire() -> None:
             timed_out.set()
-            try:
-                proc.kill()
-            except OSError:
-                pass
+            _terminate_process(proc)
 
         timer = threading.Timer(max(0.0, deadline - time.monotonic()), expire)
         timer.daemon = True
@@ -195,15 +208,12 @@ def _git(path: str | Path, *args: str, data: bytes | None = None, env: dict[str,
         except subprocess.TimeoutExpired:
             timed_out.set()
             aborted = True
-            proc.kill()
+            _terminate_process(proc)
             proc.wait()
             _fail("git_unavailable", "The bounded Git operation could not complete.")
         except BaseException:
             aborted = True
-            try:
-                proc.kill()
-            except OSError:
-                pass
+            _terminate_process(proc)
             proc.wait()
             if timed_out.is_set():
                 _fail("git_unavailable", "The bounded Git operation could not complete.")

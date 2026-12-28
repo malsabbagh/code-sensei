@@ -703,6 +703,27 @@ class ProviderOwnerTests(unittest.TestCase):
             native.assert_not_called()
         self.assertEqual(self.claims(), 0)
 
+    def test_codex_floor_covers_initialized_git_ref_directories(self):
+        from code_sensei.local_provider_workspace import prepare_owned_workspace
+
+        self.configure()
+        plan = self.service.prepare_provider_task("codex", request=self.request())
+        budget = self.service.provider_budget("codex", request=self.request())
+        work = self.root / "floor-work"
+        ctrl = self.root / "floor-ctrl"
+        work.mkdir(mode=0o700)
+        ctrl.mkdir(mode=0o700)
+        receipt = prepare_owned_workspace(plan, workspace=work, control_root=ctrl)
+        inv = receipt["inventory"]
+        for mandatory in (".git", ".git/HEAD", ".git/config", ".git/index", ".git/refs",
+                          ".git/refs/heads", ".git/refs/heads/code-sensei-snapshot", ".git/refs/tags",
+                          ".git/objects", ".git/objects/info", ".git/objects/pack"):
+            self.assertIn(mandatory, inv)
+        required = budget["capacity"]["required_workspace_entries"]
+        self.assertLessEqual(required, len(inv))
+        # Independently check minimum: 1 file + 11 mandatory entries + 1 commit + 1 root tree + 1 blob + >=1 bucket.
+        self.assertGreaterEqual(required, 1 + 11 + 1 + 1 + 1 + 1)
+
     def test_codex_budget_counts_distinct_sibling_trees_and_deduplicates_identical_subtrees(self):
         from contextlib import redirect_stdout
         from io import StringIO
