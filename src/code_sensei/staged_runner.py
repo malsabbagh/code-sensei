@@ -1297,6 +1297,7 @@ def _dispatch_claude_code(
     observed_model: str | None = None
     session_id: str | None = None
     init_tools: list[str] = []
+    final_assistant: dict[str, Any] | None = None
     result_event: dict[str, Any] | None = None
 
     for line in stdout_text.splitlines():
@@ -1327,6 +1328,9 @@ def _dispatch_claude_code(
                 unexpected = sorted(set(init_tools) - _ALLOWED_CLAUDE_INIT_TOOLS)
                 if unexpected:
                     _refuse("stage_provider_failed", f"claude-code exposed unexpected tools {unexpected} for stage {stage!r}.", effect_outcome="unknown")
+        elif etype == "assistant":
+            # An intermediate tool turn need not be the stage's terminal turn.
+            final_assistant = event
         elif etype == "result":
             result_event = event
 
@@ -1340,7 +1344,18 @@ def _dispatch_claude_code(
     if (init_tools == ["StructuredOutput"] and result_event.get("is_error") is False
             and result_event.get("terminal_reason") == "completed" and type(structured) is dict):
         allowed = (*allowed, "tool_use")
-    finish_reason = _finish_reason(result_event, "success", allowed=allowed)
+    finish_reason = _finish_reason(result_event, "", allowed=allowed)
+    if final_assistant is not None:
+        message = final_assistant.get("message")
+        if type(message) is not dict:
+            _refuse("stage_output_incomplete", "Claude returned an invalid final assistant message.",
+                    effect_outcome="unknown")
+        assistant_reason = _finish_reason(message, "", allowed=allowed)
+        if assistant_reason and finish_reason and assistant_reason != finish_reason:
+            _refuse("stage_output_incomplete", "Claude assistant and result stop reasons disagree.",
+                    effect_outcome="unknown")
+        finish_reason = finish_reason or assistant_reason
+    finish_reason = finish_reason or "success"
     if type(structured) is not dict:
         _refuse("stage_artifact_invalid", f"claude-code returned missing or invalid structured_output for stage {stage!r}.", exit_code=2)
     # Re-parse numeric strings if any? Structured output conforms to strict JSON schema without floats.

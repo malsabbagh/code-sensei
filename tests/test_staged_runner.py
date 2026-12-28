@@ -1324,6 +1324,34 @@ class StagedRunnerTest(unittest.TestCase):
                     self.assertEqual(command[command.index("--max-turns") + 1], "7")
                     self.assertEqual(run.call_args.kwargs["timeout_seconds"], 3601)
 
+    def test_claude_final_assistant_reason_is_part_of_completion(self):
+        output = {"summary": "complete", "findings": [], "clean": True}
+        result = {"type": "result", "subtype": "success", "is_error": False, "structured_output": output}
+        args = dict(stage="SelfReviewer", model="synthetic", envelope={}, timeout_seconds=30)
+        intermediate = {"type": "assistant", "message": {"stop_reason": "tool_use"}}
+        for message, terminal, expected in (
+            (None, {}, None),
+            ({"stop_reason": "max_tokens"}, {}, None),
+            ({"stop_reason": "max_tokens"}, {"stop_reason": "end_turn"}, None),
+            ({"stop_reason": "end_turn"}, {"finish_reason": "stop_sequence"}, None),
+            ({"stop_reason": "end_turn"}, {}, "end_turn"),
+            ({"stop_reason": "end_turn"}, {"finish_reason": "end_turn"}, "end_turn"),
+            ({"stop_reason": None}, {"stop_reason": "stop_sequence"}, "stop_sequence"),
+        ):
+            assistant = {"type": "assistant", "message": message}
+            stream = "\n".join(map(json.dumps, (intermediate, assistant, result | terminal)))
+            with (self.subTest(message=message, terminal=terminal),
+                  mock.patch("code_sensei.staged_runner.shutil.which", return_value="claude"),
+                  mock.patch("code_sensei.staged_runner.run_bounded", return_value=_proc_result(stream)) as run):
+                if expected:
+                    self.assertEqual(_dispatch_claude_code(**args)["finish_reason"], expected)
+                else:
+                    with self.assertRaises(CodeSenseiError) as caught:
+                        _dispatch_claude_code(**args)
+                    self.assertEqual((caught.exception.code, caught.exception.effect_outcome),
+                                     ("stage_output_incomplete", "unknown"))
+                run.assert_called_once()
+
     def test_terminal_reasons_must_agree_and_tool_use_requires_completed_claude_output(self):
         from code_sensei.staged_runner import _invoke_stage
 
