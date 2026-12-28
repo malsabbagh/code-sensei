@@ -198,6 +198,67 @@ class Architecture(unittest.TestCase):
                 self.assertEqual(git(self.repo, "status", "--porcelain"), "")
         self.assertFalse(self.state.exists() or self.calls.exists())
 
+    def test_foreign_retry_path_blocks_local_import_repair_and_saved_observation(self):
+        from unittest.mock import patch
+        from code_sensei.architecture_evidence import preview
+        from code_sensei.architecture_observation import _observe
+
+        golden(self.root)
+        boundary, _ = self.fixture("boundary")
+        req, rep = self.fixture("drift")
+        baseline = req["baseline"]
+        baseline["repositories"].extend(r for r in boundary["baseline"]["repositories"] if r["repo_id"] == "peer")
+        req["snapshot"].extend(p for p in boundary["snapshot"] if p["repo_id"] == "peer")
+        path = [
+            dict(layer="gateway", repo_id="peer", module="public/api.txt",
+                 entry="receive", default_unit="retries"),
+            dict(layer="service", repo_id="app", module="api.txt",
+                 entry="send", default_unit="retries"),
+        ]
+        baseline["rules"].append(dict(
+            rule_id="PEER-001", repo_id="peer", kind="retry_amplification", scope=["public/api.txt"],
+            target="sdk", peer="app", expected="Only the gateway retries.",
+            document=baseline["rules"][0]["document"],
+            retry_policy=dict(id="PEER-001", operation="POST /", dependency="sdk",
+                              max_total_attempts=3, max_retry_layers=1, retry_owner="gateway",
+                              require_backoff=True, require_jitter=True, unit="attempts_per_request", path=path),
+        ))
+
+        def inputs():
+            req["baseline_digest"] = h(baseline)
+            rep.update(baseline_digest=h(baseline), snapshot=req["snapshot"], request_digest=h(req))
+            del rep["report_digest"]
+            rep["report_digest"] = h(rep)
+            return self.inputs(req, rep)
+
+        view = self.cli("preview", *inputs())
+        self.assertEqual(view["finding"]["scope"], SCOPE)
+        self.assertNotIn("retry_repair", view)
+
+        path[1]["module"] = SCOPE
+        with self.subTest(phase="preview"):
+            refusal = self.cli("preview", *inputs(), ok=False)
+            self.assertEqual(refusal["code"], "architecture_incomplete")
+        # A stored candidate from before the guard must stop before independent replay.
+        args = SimpleNamespace(baseline=self.root / "baseline.json", approved_baseline=h(baseline),
+                               review_bin="review", request=self.root / "request.json",
+                               report=self.root / "report.json", report_digest=rep["report_digest"],
+                               repo=[f"{pin['repo_id']}={self.root / pin['repo_id']}" for pin in req["snapshot"]],
+                               finding=rep["findings"][0]["finding_id"], manager=None)
+        frozen_preview = preview(args)
+        with self.subTest(phase="observation"), patch("code_sensei.architecture_observation._replay") as replay:
+            with self.assertRaises(CodeSenseiError) as caught:
+                _observe(args, {}, frozen_preview, rep, {})
+            self.assertEqual(caught.exception.code, "architecture_incomplete")
+            replay.assert_not_called()
+        with self.subTest(phase="qa only"), patch("code_sensei.architecture_observation._qa") as qa:
+            args.review_bin = args.request = args.report = args.report_digest = None
+            with self.assertRaises(CodeSenseiError) as caught:
+                _observe(args, {}, frozen_preview, rep, {})
+            self.assertEqual(caught.exception.code, "architecture_incomplete")
+            qa.assert_not_called()
+        self.assertFalse(self.calls.exists())
+
     def test_top_level_command(self):
         from code_sensei.cli import parser
         from contextlib import redirect_stderr

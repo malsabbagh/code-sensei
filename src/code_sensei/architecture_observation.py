@@ -104,6 +104,8 @@ def _verify_retry_transition(before, after, repair):
 
 
 def _review(pending, args, view, result, work, original_report):
+    # Previously frozen candidates may predate the admission check.
+    require_repair_coverage(view)
     expected = result["review"]
     original = view["request"]
     request, _ = document(args.request)
@@ -137,7 +139,6 @@ def _review(pending, args, view, result, work, original_report):
         require(isinstance(repair, dict) and repair == view.get("retry_repair")
                 and repair["repo_id"] == repair_repo and repair["path"] == expected.get("repair_path"),
                 "architecture_reaudit_mismatch")
-        require_repair_coverage(original, repair_repo, repair["path"])
     if repair_repo != repo and expected.get("repair_path"):
         require(expected["repair_path"] in entries.get(repair_repo, {}), "architecture_reaudit_mismatch")
     require(identities == view["repository_identities"] and report["analyzer_version"] == view["analyzer_version"],
@@ -380,6 +381,8 @@ def _observe(args, result, view, original, pending):
             require(all([args.review_bin, args.request, args.report, args.report_digest]),
                     "architecture_reaudit_incomplete")
             review = _review(pending, args, view, result, work, original)
+        else:
+            require_repair_coverage(view)
         expected_bounds = None
         if isinstance(review.get("retry_assessment"), dict):
             ra = review["retry_assessment"]

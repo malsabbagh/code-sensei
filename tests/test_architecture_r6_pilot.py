@@ -909,6 +909,30 @@ class R6RetryAmplificationPilotTests(unittest.TestCase):
                 self.assertEqual(err["code"], "architecture_incomplete")
         self.assertFalse(self.calls.exists())
 
+    def test_aligned_sibling_retry_owner_cannot_be_granted_as_service_only(self):
+        repo, baseline = build_single_repo_fixture(self.root)
+        repos = {"app": repo}
+        retries = {"gateway": 0, "service": 2, "http-client": 2}
+        sibling = copy.deepcopy(baseline["rules"][0])
+        policy = sibling["retry_policy"]
+        sibling.update(rule_id="SERVICE-002", scope=["service.py"],
+                       expected="Only service may retry this operation.")
+        policy.update(id=sibling["rule_id"], retry_owner="service",
+                      operation="POST /v1/billing", path=[policy["path"][1]])
+        baseline["rules"].append(sibling)
+        req = make_retry_request(repo, baseline)
+        report = make_retry_report(repos, req, retries)
+        aligned = make_retry_report(repos, make_retry_request(repo, dict(baseline, rules=[sibling])), retries)
+        self.assertEqual(aligned["conclusion"], "aligned")
+        self.assertFalse(aligned["findings"])
+        for key in ("coverage", "retry_assessments"):
+            report[key].extend(aligned[key])
+        del report["report_digest"]
+        report["report_digest"] = h(report)
+        error = self.cli("preview", *self.flags(req, report, repos), ok=False)
+        self.assertEqual(error["code"], "architecture_incomplete")
+        self.assertFalse(self.calls.exists())
+
     def test_preview_projects_owner_obligations_after_service_repair(self):
         repo, baseline = build_single_repo_fixture(self.root)
         repos = {"app": repo}

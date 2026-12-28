@@ -123,30 +123,32 @@ def _verify_routes(route, stages, resolved):
                 harness=first["requested_route"]["harness"], profile_id=first["requested_route"]["profile_id"])
 
 
-def require_repair_coverage(request, repair_repo, repair_path):
-    """A report assesses only rules owned by its subject repository."""
-    target = (repair_repo, repair_path)
+def require_repair_coverage(view):
+    """A grant covers one finding and cannot change another retry path."""
+    request = view["request"]
+    target = _repair_target(view)
     for rule in request["baseline"]["rules"]:
-        if rule["repo_id"] == request["repo_id"]:
+        outside = rule["repo_id"] != request["repo_id"]
+        if not outside and rule["rule_id"] == view["finding"]["rule_id"]:
             continue
-        peer = rule["kind"] == "contract" and (rule["peer"], rule["target"]) == target
+        # An aligned policy can remain under its maxima after its owner
+        # loses retries. A second policy needs its own authorization.
         retry = rule["kind"] == "retry_amplification" and any(
             (step["repo_id"], step["module"]) == target for step in rule["retry_policy"]["path"]
         )
-        if rule["repo_id"] == repair_repo or peer or retry:
+        peer = rule["kind"] == "contract" and (rule["peer"], rule["target"]) == target
+        if retry or (outside and (rule["repo_id"] == target[0] or peer)):
             raise CodeSenseiError(
                 "architecture_incomplete",
-                "A rule outside the audit subject depends on the edited repository or module. "
-                "The current report cannot establish its before and after coverage.",
+                "Another retry policy uses this module or a rule outside the audit subject "
+                "depends on the edit. The current grant cannot establish independent coverage.",
                 exit_code=3,
             )
 
 
 def prepare(args):
     view = preview(args)
-    repair = view.get("retry_repair")
-    if repair is not None:
-        require_repair_coverage(view["request"], repair["repo_id"], repair["path"])
+    require_repair_coverage(view)
     if args.plan:
         key_check(args.key)
         view["authorization_subject"] = _plan(args, view)
