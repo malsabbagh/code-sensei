@@ -27,6 +27,7 @@ from code_sensei.errors import CodeSenseiError
 R6_FIX = Path(__file__).parent / "fixtures/architecture/r6"
 PAYMENT = {"amount": 100, "currency": "USD"}
 LEDGER_RESULT = {"status": "accepted", "receipt": "test-payment-1"}
+FAILURE_SCENARIO_SHA256 = h({"request": PAYMENT, "failure": "timeout"})
 
 
 def service_boundary(repo: str) -> dict:
@@ -40,7 +41,8 @@ def final_error_contract(repo: str) -> dict:
     error, code = ("RuntimeError", "ledger_503") if repo == "app" else ("TimeoutError", "exhausted")
     injected = {"error": error, "error_code": code if repo == "app" else "fixed failure"}
     return {**service_boundary(repo), "error": error, "error_code": code, "propagated_last_failure": True,
-            "injected_failure": injected, "outgoing_failure": injected.copy()}
+            "injected_failure": injected, "outgoing_failure": injected.copy(),
+            "scenario_sha256": FAILURE_SCENARIO_SHA256, "attempts": 3}
 
 
 def success_contract(repo: str) -> dict:
@@ -48,7 +50,8 @@ def success_contract(repo: str) -> dict:
 
 
 def count_contract(repo: str, policy_digest: str) -> dict:
-    return dict(service_boundary(repo), proven_bound=3, max_total_attempts=3, policy_digest=policy_digest)
+    return dict(service_boundary(repo), proven_bound=3, max_total_attempts=3, policy_digest=policy_digest,
+                scenario_sha256=FAILURE_SCENARIO_SHA256)
 
 
 def frozen_qa_digest(repo: str, policy_digest: str, peers=None) -> str:
@@ -571,11 +574,15 @@ def make_qa_index(qa_binding: dict, phase: str, bound: int, limit: int, status: 
             required=True,
             status=status,
             reason="expected_mismatch" if status == "failed" else None,
-            observed=dict(service_boundary(repo), proven_bound=bound, max_total_attempts=limit, policy_digest=p_digest),
+            observed=dict(service_boundary(repo), proven_bound=bound, max_total_attempts=limit, policy_digest=p_digest,
+                          scenario_sha256=FAILURE_SCENARIO_SHA256),
             expected=count_contract(repo, policy_digest),
         ), {
-            "check_id": "FinalError", "required": True, "status": "passed", "reason": None,
-            "expected": final_error_contract(repo), "observed": final_error_contract(repo),
+            "check_id": "FinalError", "required": True,
+            "status": "passed" if bound == limit else "failed",
+            "reason": None if bound == limit else "expected_mismatch",
+            "expected": final_error_contract(repo),
+            "observed": {**final_error_contract(repo), "attempts": bound},
         }, {
             "check_id": "SuccessfulCall", "required": True, "status": "passed", "reason": None,
             "expected": success_contract(repo), "observed": success_contract(repo),
@@ -683,6 +690,7 @@ try:
     handler.handle_payment(request)
 except TimeoutError as exc:
     failure = dict(boundary, **stable_fields(exc), attempts=len(failures),
+                   scenario_sha256=json.loads(sys.argv[7]),
                    propagated_last_failure=returned[-1][0] is failures[-1][0],
                    injected_failure=failures[-1][1], outgoing_failure=returned[-1][1])
 forwarded = []
@@ -696,7 +704,8 @@ print(json.dumps([failure, dict(boundary, calls=len(forwarded), request=forwarde
 """
     paths = [str(repos[k]) for k in ("gateway", "service", "client")]
     failure, success, loaded = json.loads(subprocess.check_output(
-        [sys.executable, "-I", "-B", "-S", "-c", probe, *paths, fault, json.dumps(PAYMENT), json.dumps(LEDGER_RESULT)],
+        [sys.executable, "-I", "-B", "-S", "-c", probe, *paths, fault, json.dumps(PAYMENT),
+         json.dumps(LEDGER_RESULT), json.dumps(FAILURE_SCENARIO_SHA256)],
         timeout=15,
     ))
     success["request_sha256"] = h(success.pop("request"))
@@ -724,7 +733,8 @@ def source_identity(pin, repository):
 
 
 def write_qa_export(root: Path, binding: dict, phase: str, report_sha: str, count: dict,
-                    *, receipt_repo: str = "service", final_error: dict, success: dict) -> list[str]:
+                    *, receipt_repo: str = "service", final_error: dict, success: dict,
+                    repo_root: Path | None = None) -> list[str]:
     before = phase == "before"
     status = "failed" if before else "passed"
     ids = binding["expected_finding_ids"] if before else []
@@ -740,13 +750,15 @@ def write_qa_export(root: Path, binding: dict, phase: str, report_sha: str, coun
             check.update(failure)
             evidence["gate"]["verdict"] = "failed"
             index["rules"][0].update(failure)
+        else:
+            check.update({"status": "passed", "reason": None})
     receipt = {
         "repository": receipt_repo, "base_commit": base["commit"], "commit": pin["commit"], "tree": pin["tree"],
         "diff_sha256": sha(b"") if pin == base else binding["diff_sha256"],
         "output_sha256": evidence["artifact_sha256"],
     }
     evidence["receipt_sha256"] = h(receipt)
-    repositories = {name: str(root / "multi-9" / name) for name in ("gateway", "client", "service")}
+    repositories = {name: str((repo_root or (root / "multi-9")) / name) for name in ("gateway", "client", "service")}
     context = {"subject": {"builds": {"service": {"receipt": receipt}}, "repositories": repositories,
                            "snapshot": binding[phase]},
                "candidates": {p["repo_id"]: source_identity(p, repositories[p["repo_id"]])
@@ -1490,10 +1502,41 @@ class R6RetryAmplificationPilotTests(unittest.TestCase):
                         _qa_row(unrelated, qa_binding, phase, expected_bound=attempts)
                     self.assertEqual(ctx.exception.code, "architecture_qa_retry_bound_required")
 
+        # RS-887DC4: FinalError and RetryBound must share the same frozen failure
+        # scenario and counted attempt total (no pairing 1-attempt identity probe
+        # with a 9->3 retryable failure count).
+        for bad_kind in ("scenario_mismatch", "attempts_mismatch"):
+            with self.subTest(same_failure=bad_kind):
+                split = qa_index("after", 3, 3, "passed", "r-split", "a-split", [])
+                final_check = split["rules"][0]["evidence"]["checks"][1]
+                if bad_kind == "scenario_mismatch":
+                    for side in ("expected", "observed"):
+                        final_check[side]["scenario_sha256"] = h("different-scenario")
+                else:
+                    final_check["observed"]["attempts"] = 1
+                    final_check.update(status="failed", reason="expected_mismatch")
+                    split["rules"][0].update(status="failed", reason="expected_mismatch")
+                    split["rules"][0]["evidence"]["gate"]["verdict"] = "failed"
+                with self.assertRaises(CodeSenseiError) as ctx:
+                    _qa_row(split, qa_binding, "after", expected_bound=3)
+                self.assertEqual(ctx.exception.code, "architecture_qa_final_error_required")
+
+        # RS-EA9DFB: An extra check using total_attempts compares against its own
+        # scenario expectation instead of the worst-case RetryBound.
+        extra_binding = copy.deepcopy(qa_binding)
+        extra_binding["contract"]["check_ids"] = ["FinalError", "ImmediateSuccessCount", "RetryBound", "SuccessfulCall"]
+        extra_idx = qa_index("after", 3, 3, "passed", "r-extra", "a-extra", [])
+        extra_idx["rules"][0]["evidence"]["checks"].append({
+            "check_id": "ImmediateSuccessCount", "required": True, "status": "passed", "reason": None,
+            "expected": {"total_attempts": 1}, "observed": {"total_attempts": 1},
+        })
+        self.assertEqual(_qa_row(extra_idx, extra_binding, "after", expected_bound=3)["status"], "passed")
+
         # A failing row alone cannot demonstrate recovery with a different
         # oracle, even if both expectations are within the frozen limit.
         moved = qa_index("before", 9, 3, "failed", "r-before", "a-before", before_ids)
         moved["rules"][0]["evidence"]["checks"][0]["expected"]["proven_bound"] = 2
+        moved["rules"][0]["evidence"]["checks"][1]["expected"]["attempts"] = 2
         moved_before = _qa_row(moved, qa_binding, "before", expected_bound=9)
         moved_before.update(phase="before", verifier_sha256=h("qa"))
         with self.assertRaises(CodeSenseiError) as ctx:
@@ -1585,6 +1628,9 @@ class R6RetryAmplificationPilotTests(unittest.TestCase):
                         del check[field]["proven_bound"]
                         check[field][key] = value
                     if type(observed) is int and type(expected) is int:
+                        final = row["rules"][0]["evidence"]["checks"][1]
+                        final["expected"]["attempts"] = expected
+                        final.update(status="passed", reason=None)
                         self.assertEqual(_qa_row(row, qa_binding, "after", expected_bound=1)["status"], "passed")
                     else:
                         with self.assertRaises(CodeSenseiError) as ctx:
@@ -1845,36 +1891,14 @@ class R6RetryAmplificationPilotTests(unittest.TestCase):
         self.assertEqual(error["code"], "architecture_missing_endpoint")
         self.assertIn("full-path producer", error["message"])
 
-        before, before_success = observe_service(repos)
-        after, success = observe_service(m_after_repos)
-        replaced, same_success = observe_service(m_after_repos, fault="replace")
-        mutated, mutated_success = observe_service(m_after_repos, fault="mutate")
-        self.assertEqual(before_success, success)
-        self.assertEqual(same_success, success)
-        self.assertEqual(mutated_success, success)
-        self.assertEqual(success, {
-            "repair_path": "service/billing.py", "entry": "charge_ledger", "calls": 1,
-            "runtime_peers": source_peers(m_req["snapshot"]),
-            "request_sha256": h(PAYMENT), "result_sha256": h(LEDGER_RESULT),
-        })
         def measured_count(failure):
-            return dict(proven_bound=failure.pop("attempts"), repair_path=failure["repair_path"],
-                        entry=failure["entry"], runtime_peers=failure["runtime_peers"])
+            return dict(proven_bound=failure["attempts"], repair_path=failure["repair_path"],
+                        entry=failure["entry"], runtime_peers=failure["runtime_peers"],
+                        scenario_sha256=failure["scenario_sha256"])
 
-        before_count, after_count = measured_count(before), measured_count(after)
+        before, before_success = observe_service(repos)
+        before_count = measured_count(before)
         self.assertEqual(before_count["proven_bound"], 9)
-        self.assertEqual(after_count["proven_bound"], 3)
-        self.assertEqual(replaced.pop("attempts"), 3)
-        self.assertEqual(mutated.pop("attempts"), 3)
-        self.assertEqual(after, {
-            "error": "TimeoutError", "error_code": "exhausted", "propagated_last_failure": True,
-            "runtime_peers": source_peers(m_req["snapshot"]),
-            "repair_path": "service/billing.py", "entry": "charge_ledger",
-            "injected_failure": {"error": "TimeoutError", "error_code": "fixed failure"},
-            "outgoing_failure": {"error": "TimeoutError", "error_code": "fixed failure"},
-        })
-        self.assertEqual(replaced, dict(after, propagated_last_failure=False))
-        self.assertEqual(mutated, dict(after, outgoing_failure={"error": "TimeoutError", "error_code": "changed in place"}))
 
         # The captured pre-fix service raises its own TimeoutError("exhausted")
         # instead of re-raising the downstream exception. Because the gateway
@@ -1887,49 +1911,123 @@ class R6RetryAmplificationPilotTests(unittest.TestCase):
         self.assertEqual(self.cli("observe", *qa_args, *unverified_before, ok=False)["code"],
                          "architecture_qa_final_error_required")
 
-        # Run a pre-fix 9-attempt service probe that already propagates the
-        # downstream failure so the positive observation exercises a retry-only repair.
-        preserving_service = self.root / "preserving-service"
-        shutil.copytree(repos["service"], preserving_service)
-        (preserving_service / "service/billing.py").write_text(
+        # RS-024C6A: Build and freeze a separate positive fixture whose pinned
+        # original service already propagates the downstream failure, keeping
+        # lines 5, 8 and 10 intact and updating only the service blob pin in
+        # the in-memory report copy (retry-standalone.json stays verbatim).
+        pos_service_src = (
             "from client.ledger import post_ledger\n"
             "import time\n"
             "import random\n\n"
             'RETRY_POLICY = {"retries": 2}\n\n'
             "def charge_ledger(payload):\n"
-            "    last_error = None\n"
-            '    for _ in range(RETRY_POLICY["retries"] + 1):\n'
+            "    for _ in range(RETRY_POLICY[\"retries\"] + 1):\n"
             "        try:\n"
             "            return post_ledger(payload)\n"
             "        except TimeoutError as exc:\n"
-            "            last_error = exc\n"
             "            time.sleep(random.uniform(0.000001, 0.000002))\n"
+            "            last_error = exc\n"
             "    raise last_error\n"
         )
-        git(preserving_service, "commit", "-qam", "Propagate last failure before retry repair")
-        before_ok, before_ok_success = observe_service({**repos, "service": preserving_service})
-        before_ok_count = measured_count(before_ok)
-        self.assertEqual(before_ok_count["proven_bound"], 9)
-        self.assertEqual(before_ok, after)
+        pos_native = copy.deepcopy(native)
+        pos_native["files"]["service"] = pos_service_src
+        pos_root = self.root / "multi-9-propagating"
+        pos_repos, pos_base, pos_req = build_multi_repo_fixture(pos_root, standalone=pos_native)
+        pos_svc_blob = git(pos_repos["service"], "rev-parse", "HEAD:service/billing.py")
+
+        def pos_standalone_report(phase, request):
+            report = copy.deepcopy(pos_native[phase])
+            if phase == "before":
+                for row in report["coverage"] + report["findings"]:
+                    for anchor in row["evidence"]:
+                        if anchor["repo_id"] == "service" and anchor["path"] == "service/billing.py":
+                            anchor["blob"] = pos_svc_blob
+            report.pop("report_digest")
+            report.update(snapshot=request["snapshot"], baseline_digest=request["baseline_digest"],
+                          request_digest=h(request))
+            return dict(report, report_digest=h(report))
+
+        pos_rep9 = pos_standalone_report("before", pos_req)
+        pos_flags = self.flags(pos_req, pos_rep9, pos_repos)
+        pos_view9 = self.cli("preview", *pos_flags)
+        pos_plan = make_plan(pos_root, pos_view9, key="sibling-positive", repo_name="service")
+        pos_flags.extend(["--plan", str(write(self.root / "sibling-positive.plan.json", pos_plan)),
+                          "--key", "sibling-positive"])
+        pos_approved = self.cli("preview", *pos_flags)
+        pos_frozen = self.cli("run", *pos_flags, "--approve", pos_approved["approval_sha256"])
+        self.assertEqual(pos_frozen["state"], "candidate_frozen")
+        pos_svc_cand = Path(pos_frozen["portable"]["repository"])
+        pos_svc_pin = _pin(pos_svc_cand, "service")
+        pos_after_snap = [pos_svc_pin if p["repo_id"] == "service" else p for p in pos_req["snapshot"]]
+        pos_after_req = make_retry_request(pos_repos["gateway"], pos_base, repo_id="gateway",
+                                           snapshot=pos_after_snap, evaluated_at="2026-12-26T01:00:00Z")
+        pos_after_repos = dict(pos_repos, service=pos_svc_cand)
+        pos_after_rep = pos_standalone_report("after", pos_after_req)
+        pos_after_report_path = write(self.root / "pos_after.report.json", pos_after_rep)
+        pos_before_sha = fingerprint(self.root / "report.json")
+        pos_after_sha = fingerprint(pos_after_report_path)
+        pos_qa_args = [
+            "--key", "sibling-positive", "--baseline", str(self.root / "baseline.json"),
+            "--approved-baseline", pos_req["baseline_digest"],
+            "--qa-bin", str(write_observation_verifier(self.root, "qa")),
+        ]
+        pos_observe_args = [
+            *pos_qa_args,
+            "--request", str(write(self.root / "pos_after.request.json", pos_after_req)),
+            "--report", str(pos_after_report_path), "--report-digest", pos_after_rep["report_digest"],
+            "--review-bin", str(write_observation_verifier(self.root, "review")),
+        ]
+
+        # Measure before_ok directly from the pinned original commit in pos_repos.
+        before_ok, before_ok_success = observe_service(pos_repos)
+        after, success = observe_service(pos_after_repos)
+        replaced, same_success = observe_service(pos_after_repos, fault="replace")
+        mutated, mutated_success = observe_service(pos_after_repos, fault="mutate")
         self.assertEqual(before_ok_success, success)
+        self.assertEqual(same_success, success)
+        self.assertEqual(mutated_success, success)
+        self.assertEqual(success, {
+            "repair_path": "service/billing.py", "entry": "charge_ledger", "calls": 1,
+            "runtime_peers": source_peers(pos_req["snapshot"]),
+            "request_sha256": h(PAYMENT), "result_sha256": h(LEDGER_RESULT),
+        })
+        before_ok_count, after_count = measured_count(before_ok), measured_count(after)
+        self.assertEqual(before_ok_count["proven_bound"], 9)
+        self.assertEqual(after_count["proven_bound"], 3)
+        self.assertEqual(replaced["attempts"], 3)
+        self.assertEqual(mutated["attempts"], 3)
+        self.assertEqual(after, {
+            "error": "TimeoutError", "error_code": "exhausted", "propagated_last_failure": True,
+            "runtime_peers": source_peers(pos_req["snapshot"]),
+            "repair_path": "service/billing.py", "entry": "charge_ledger",
+            "scenario_sha256": FAILURE_SCENARIO_SHA256, "attempts": 3,
+            "injected_failure": {"error": "TimeoutError", "error_code": "fixed failure"},
+            "outgoing_failure": {"error": "TimeoutError", "error_code": "fixed failure"},
+        })
+        self.assertEqual(before_ok, dict(after, attempts=9))
+        self.assertEqual(replaced, dict(after, propagated_last_failure=False))
+        self.assertEqual(mutated, dict(after, outgoing_failure={"error": "TimeoutError", "error_code": "changed in place"}))
 
         # Only original QA can be inspected without a new candidate Review.
         # Use an exact index pin for each case and keep the saved nine-attempt path.
-        original = write_qa_export(self.root, frozen["qa"], "before", before_sha, before_ok_count,
-                                   final_error=before_ok, success=before_ok_success)
-        partial_result = self.cli("observe", *qa_args, *original, ok=False)
+        original = write_qa_export(self.root, pos_frozen["qa"], "before", pos_before_sha, before_ok_count,
+                                   final_error=before_ok, success=before_ok_success, repo_root=pos_root)
+        partial_result = self.cli("observe", *pos_qa_args, *original, ok=False)
         self.assertEqual(partial_result["state"], "incomplete")
         self.assertEqual(partial_result["qa"]["status"], "incomplete")
         self.assertEqual(partial_result["qa"]["before"]["status"], "failed")
         original_index = json.loads(Path(original[1]).read_bytes())
-        candidate = write_qa_export(self.root, frozen["qa"], "after", after_sha, dict(after_count, proven_bound=9),
-                                    final_error=after, success=success)
+        candidate = write_qa_export(self.root, pos_frozen["qa"], "after", pos_after_sha,
+                                    dict(after_count, proven_bound=9),
+                                    final_error=dict(after, attempts=9), success=success, repo_root=pos_root)
         candidate_receipt = json.loads(Path(candidate[1]).read_bytes())["rules"][0]["evidence"]["receipt_sha256"]
-        self.assertEqual(self.cli("observe", *qa_args, *original, *candidate, ok=False)["code"],
+        self.assertEqual(self.cli("observe", *pos_qa_args, *original, *candidate, ok=False)["code"],
                          "architecture_reaudit_incomplete")
-        unrelated = write_qa_export(self.root, frozen["qa"], "before", before_sha, dict(before_ok_count, proven_bound=27),
-                                    final_error=before_ok, success=before_ok_success)
-        self.assertEqual(self.cli("observe", *qa_args, *unrelated, ok=False)["code"], "architecture_qa_mismatch")
+        unrelated = write_qa_export(self.root, pos_frozen["qa"], "before", pos_before_sha,
+                                    dict(before_ok_count, proven_bound=27),
+                                    final_error=dict(before_ok, attempts=27), success=before_ok_success,
+                                    repo_root=pos_root)
+        self.assertEqual(self.cli("observe", *pos_qa_args, *unrelated, ok=False)["code"], "architecture_qa_mismatch")
 
         # Keep the service build receipt byte-for-byte identical. The Code
         # consumer must still reject a different gateway or client revision.
@@ -1940,16 +2038,17 @@ class R6RetryAmplificationPilotTests(unittest.TestCase):
                 next(pin for pin in changed["snapshot"] if pin["repo_id"] == peer)["commit"] = "a" * 40
                 self.assertEqual(changed["rules"][0]["evidence"]["receipt_sha256"], service_receipt)
                 with self.assertRaises(CodeSenseiError) as ctx:
-                    _qa_row(changed, frozen["qa"], "before", expected_bound=9)
+                    _qa_row(changed, pos_frozen["qa"], "before", expected_bound=9)
                 self.assertEqual(ctx.exception.code, "architecture_qa_mismatch")
 
         def observe(*, original_count=before_ok_count, count=after_count, receipt_repo="service",
                     original_final_error=before_ok, final_error=after, outcome=success, ok=True):
-            original = write_qa_export(self.root, frozen["qa"], "before", before_sha, original_count,
-                                       final_error=original_final_error, success=before_ok_success)
-            candidate = write_qa_export(self.root, frozen["qa"], "after", after_sha, count,
-                                        receipt_repo=receipt_repo, final_error=final_error, success=outcome)
-            return self.cli("observe", *observe_args, *original, *candidate, ok=ok)
+            original = write_qa_export(self.root, pos_frozen["qa"], "before", pos_before_sha, original_count,
+                                       final_error=original_final_error, success=before_ok_success, repo_root=pos_root)
+            candidate = write_qa_export(self.root, pos_frozen["qa"], "after", pos_after_sha, count,
+                                        receipt_repo=receipt_repo, final_error=final_error, success=outcome,
+                                        repo_root=pos_root)
+            return self.cli("observe", *pos_observe_args, *original, *candidate, ok=ok)
 
         # If the original service translated or replaced the downstream failure
         # while the gateway masked both versions as the same public error, the
@@ -1976,24 +2075,25 @@ class R6RetryAmplificationPilotTests(unittest.TestCase):
         for peer, module in (("gateway", "gateway/handler.py"), ("client", "client/ledger.py")):
             with self.subTest(loaded_from_other_checkout=peer):
                 other = self.root / ("other-" + peer)
-                shutil.copytree(m_after_repos[peer], other)
+                shutil.copytree(pos_after_repos[peer], other)
                 with (other / module).open("a") as stream:
                     stream.write("\n# Different peer revision\n")
                 git(other, "commit", "-qam", "Substituted peer")
-                failure, returned = observe_service({**m_after_repos, peer: other})
+                failure, returned = observe_service({**pos_after_repos, peer: other})
                 measured = measured_count(failure)
                 self.assertEqual(measured["proven_bound"], after_count["proven_bound"])
                 self.assertNotEqual(measured["runtime_peers"][peer], after_count["runtime_peers"][peer])
                 refused = observe(count=measured, final_error=failure, outcome=returned, ok=False)
                 self.assertEqual(refused["code"], "architecture_build_mismatch")
                 replay = json.loads((self.root / "after/index.json").read_bytes())
-                self.assertEqual(replay["snapshot"], m_after_snap)
+                self.assertEqual(replay["snapshot"], pos_after_snap)
                 self.assertEqual(replay["rules"][0]["evidence"]["receipt_sha256"], candidate_receipt)
-        self.assertEqual(observe(original_count=dict(before_count, proven_bound=8), ok=False)["code"],
+        self.assertEqual(observe(original_count=dict(before_ok_count, proven_bound=8), ok=False)["code"],
                          "architecture_qa_mismatch")
         self.assertEqual(observe(count=dict(after_count, repair_path="service/other.py"), ok=False)["code"],
                          "architecture_qa_retry_bound_required")
-        for wrong_call in (dict(after, repair_path="service/other.py"), dict(after, entry="refund_ledger")):
+        for wrong_call in (dict(after, repair_path="service/other.py"), dict(after, entry="refund_ledger"),
+                           dict(after, attempts=1)):
             with self.subTest(wrong_call=wrong_call):
                 self.assertEqual(observe(final_error=wrong_call, ok=False)["code"],
                                  "architecture_qa_final_error_required")
@@ -2008,8 +2108,8 @@ class R6RetryAmplificationPilotTests(unittest.TestCase):
         # request or the successful return at the service boundary.
         for fault, value in (("request", 0), ("result", None)):
             with self.subTest(success_fault=fault):
-                same_error, changed_success = observe_service(m_after_repos, fault=fault)
-                self.assertEqual(same_error, dict(after, attempts=3))
+                same_error, changed_success = observe_service(pos_after_repos, fault=fault)
+                self.assertEqual(same_error, after)
                 self.assertEqual(changed_success, {**success, f"{fault}_sha256": h(value)})
                 changed = observe(outcome=changed_success, ok=False)
                 self.assertEqual(changed["review"]["status"], "passed")
@@ -2023,7 +2123,7 @@ class R6RetryAmplificationPilotTests(unittest.TestCase):
         for phase in ("before", "after"):
             receipt = observed["qa"][phase]["build_receipt"]
             self.assertEqual(receipt["repository"], "service")
-            self.assertEqual(receipt["commit"], next(p["commit"] for p in frozen["qa"][phase]
+            self.assertEqual(receipt["commit"], next(p["commit"] for p in pos_frozen["qa"][phase]
                                                      if p["repo_id"] == "service"))
         m_observed = observed["review"]
         self.assertEqual(m_observed["status"], "passed")

@@ -223,13 +223,20 @@ def _qa_retry_behavior(binding, phase, check_id, observed, expected):
             failure = payload.get(field)
             require(type(failure) is dict and failure.keys() == {"error", "error_code"}
                     and all(type(value) is str and value.strip() for value in failure.values()), code)
+    for payload in (expected, observed):
+        require(type(payload.get("scenario_sha256")) is str
+                and re.fullmatch("[a-f0-9]{64}", payload["scenario_sha256"])
+                and type(payload.get("attempts")) is int and payload["attempts"] > 0, code)
+    require(expected["scenario_sha256"] == observed["scenario_sha256"], code)
     require(expected["outgoing_failure"] == expected["injected_failure"] == observed["injected_failure"], code)
+    before_expected = {k: v for k, v in expected.items() if k != "attempts"}
+    before_observed = {k: v for k, v in observed.items() if k != "attempts"}
     require(expected.get("propagated_last_failure") is True
             and type(observed.get("propagated_last_failure")) is bool
             and all(type(expected.get(key)) is str and expected[key].strip()
                     and type(observed.get(key)) is str and observed[key].strip()
                     for key in ("error", "error_code"))
-            and (phase != "before" or h(expected) == h(observed)), code)
+            and (phase != "before" or h(before_expected) == h(before_observed)), code)
 
 
 def _qa_row(index, binding, phase, expected_bound=None):
@@ -278,12 +285,18 @@ def _qa_row(index, binding, phase, expected_bound=None):
                 and observed.keys() == expected.keys() and expected, "architecture_qa_incomplete")
         if retry and check_id in ("FinalError", "SuccessfulCall"):
             _qa_retry_behavior(binding, phase, check_id, observed, expected)
-        # An incidental count on another check cannot replace RetryBound.
+        # An incidental count on another check cannot replace RetryBound, and
+        # other checks compare scenario-specific counts to their own expectations.
         bound_keys = [k for k in ("proven_bound", "total_attempts") if k in expected]
         if retry and check_id == "RetryBound":
             require(bool(bound_keys), "architecture_qa_mismatch")
-        if retry and bound_keys:
             _qa_retry_site(binding, observed, expected, "architecture_qa_retry_bound_required")
+            for payload in (expected, observed):
+                require(type(payload.get("scenario_sha256")) is str
+                        and re.fullmatch("[a-f0-9]{64}", payload["scenario_sha256"]),
+                        "architecture_qa_retry_bound_required")
+            require(expected["scenario_sha256"] == observed["scenario_sha256"],
+                    "architecture_qa_retry_bound_required")
             require(expected.get("policy_digest") == observed.get("policy_digest") == binding["policy_digest"],
                     "architecture_policy_conflict")
             limit_keys = [k for k in ("max_total_attempts", "limit") if k in expected]
@@ -305,6 +318,19 @@ def _qa_row(index, binding, phase, expected_bound=None):
             require(check["status"] == "failed" and check["reason"] == "expected_mismatch",
                     "architecture_qa_incomplete")
             mismatch = True
+    if retry:
+        # Both RetryBound and FinalError must describe the same persistent-failure
+        # scenario and the same counted attempt total.
+        count_check, final_check = checks["RetryBound"], checks["FinalError"]
+        count_keys = [k for k in ("proven_bound", "total_attempts") if k in count_check["expected"]]
+        require(
+            count_check["expected"]["scenario_sha256"] == final_check["expected"]["scenario_sha256"]
+            and count_check["observed"]["scenario_sha256"] == final_check["observed"]["scenario_sha256"]
+            and all(count_check["expected"][k] == final_check["expected"]["attempts"]
+                    and count_check["observed"][k] == final_check["observed"]["attempts"]
+                    for k in count_keys),
+            "architecture_qa_final_error_required",
+        )
     require(row["status"] == ("failed" if mismatch else "passed")
             and row["reason"] == ("expected_mismatch" if mismatch else None), "architecture_qa_mismatch")
     verified_contract = dict(obligation_id=row["obligation_id"], frozen_sha256=index["frozen_sha256"],
