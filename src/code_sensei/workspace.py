@@ -19,6 +19,8 @@ import re
 import stat
 import subprocess
 import tempfile
+import threading
+import time
 import uuid
 from pathlib import Path
 from typing import Any, Iterator
@@ -27,6 +29,7 @@ from .errors import CodeSenseiError
 from .paths import safe_relative
 
 _OID = re.compile(r"[0-9a-f]{40}\Z")
+_GIT_TIMEOUT_SECONDS = 30
 _MAX_FILE_BYTES = 1024 * 1024
 _MAX_CANDIDATE_BYTES = 8 * 1024 * 1024
 _SCRATCH = ".code-sensei-scratch"
@@ -79,11 +82,24 @@ def _git(path: str | Path, *args: str, data: bytes | None = None, env: dict[str,
          stream_reader: Any = None) -> subprocess.CompletedProcess[bytes]:
     command = ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-C", str(path), *args]
     if stream_reader is not None:
+        deadline = time.monotonic() + _GIT_TIMEOUT_SECONDS
+        timed_out = threading.Event()
         try:
             proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                     stderr=subprocess.DEVNULL, env=_env(env))
         except OSError:
             _fail("git_unavailable", "The bounded Git operation could not complete.")
+
+        def expire() -> None:
+            timed_out.set()
+            try:
+                proc.kill()
+            except OSError:
+                pass
+
+        timer = threading.Timer(max(0.0, deadline - time.monotonic()), expire)
+        timer.daemon = True
+        timer.start()
         aborted = False
         try:
             assert proc.stdin is not None and proc.stdout is not None
@@ -95,13 +111,25 @@ def _git(path: str | Path, *args: str, data: bytes | None = None, env: dict[str,
             if proc.stdout.read(1):
                 aborted = True
                 _fail("provider_task_snapshot_changed", "Unexpected data after the selected Git blobs.")
-            returncode = proc.wait(timeout=30)
-        except BaseException:
+            returncode = proc.wait(timeout=max(0.0, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            timed_out.set()
             aborted = True
             proc.kill()
             proc.wait()
+            _fail("git_unavailable", "The bounded Git operation could not complete.")
+        except BaseException:
+            aborted = True
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            proc.wait()
+            if timed_out.is_set():
+                _fail("git_unavailable", "The bounded Git operation could not complete.")
             raise
         finally:
+            timer.cancel()
             if aborted:
                 for handle in (proc.stdin, proc.stdout):
                     if handle is not None and not handle.closed:
@@ -111,6 +139,8 @@ def _git(path: str | Path, *args: str, data: bytes | None = None, env: dict[str,
                             pass
             elif proc.stdout is not None and not proc.stdout.closed:
                 proc.stdout.close()
+        if timed_out.is_set():
+            _fail("git_unavailable", "The bounded Git operation could not complete.")
         if check and returncode:
             _fail(failure_code, "The bounded Git operation failed; preserve the workspace for inspection.")
         return subprocess.CompletedProcess(command, returncode, stdout=b"", stderr=b"")

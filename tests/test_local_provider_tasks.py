@@ -426,6 +426,33 @@ class ProviderTaskTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, "provider_task_snapshot_changed")
         self.assertTrue(trailing.killed)
 
+    def test_cat_file_batch_enforces_deadline_during_streaming_io(self):
+        import sys
+        import time
+        from code_sensei import workspace
+
+        real_popen = workspace.subprocess.Popen
+        spawned = []
+
+        def stall_cat_file(command, *args, **kwargs):
+            if "cat-file" in command and "--batch" in command:
+                proc = real_popen([sys.executable, "-c", "import time; time.sleep(30)"], *args, **kwargs)
+                spawned.append(proc)
+                return proc
+            return real_popen(command, *args, **kwargs)
+
+        started = time.monotonic()
+        with (patch.object(workspace, "_GIT_TIMEOUT_SECONDS", 0.2),
+              patch.object(workspace.subprocess, "Popen", side_effect=stall_cat_file)):
+            with self.assertRaises(CodeSenseiError) as caught:
+                self.plan()
+        elapsed = time.monotonic() - started
+        self.assertEqual(caught.exception.code, "git_unavailable")
+        self.assertLess(elapsed, 5.0)
+        self.assertEqual(len(spawned), 1)
+        self.assertIsNotNone(spawned[0].returncode)
+        self.assertNotEqual(spawned[0].returncode, 0)
+
 
 if __name__ == "__main__":
     unittest.main()
