@@ -64,7 +64,9 @@ One [story route](story-routing.md) reserves one attempt of three controller cal
 
 ## Observe independent results
 
-ReviewSensei's `--verify` rebuilds one snapshot at a time. Code compares the two standalone reports, including each retry layer's evidence and the attempt bound. At least one required QA check must report `proven_bound` or `total_attempts` with the frozen policy digest and limit. Separate checks can verify behavior such as the final error without repeating the count. All required check IDs and expected values must match across phases.
+ReviewSensei's `--verify` rebuilds one snapshot at a time. Code compares the two standalone reports, including each retry layer's evidence and the attempt bound. At least one required QA check must report `proven_bound` or `total_attempts` with the frozen policy digest and limit. The retry pilot also requires the frozen QA check ID `FinalError`. Its expected `error` must name the error observed on the original snapshot. A different candidate error leaves QA failed even at the correct count. All required check IDs and expected values must match across phases.
+
+The CodeSensei retry test uses an offline QA protocol double. An attempt-budget export alone cannot prove final-error propagation. The installed single-repository pilot below covers a different rule. Native cross-repository retry QA remains unverified.
 
 Use the exported `before` and `after` vectors and the unchanged baseline. Run a fresh full Review audit at the candidate revision. Build separate exact wheels and run QA on the original and candidate with the **same** independently frozen obligation. Use the original base for both build receipts and the actual binary diff for each. Keep both QA export directories intact. Use the exact Review report bytes when preparing each QA index. The native build lineage is checked at observation. The initial freeze has no build claim.
 

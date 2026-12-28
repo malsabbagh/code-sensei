@@ -216,11 +216,19 @@ def _qa_row(index, binding, phase, expected_bound=None):
     require(sorted(checks) == contract["check_ids"], "architecture_qa_mismatch")
     mismatch = False
     retry = binding.get("policy_digest") is not None
+    if retry:
+        require("FinalError" in checks, "architecture_qa_final_error_required")
     has_bound = False
     for check in checks.values():
         observed, expected = check["observed"], check["expected"]
         require(check["required"] is True and type(observed) is dict and type(expected) is dict
                 and observed.keys() == expected.keys() and expected, "architecture_qa_incomplete")
+        if retry and check["check_id"] == "FinalError":
+            # Preservation requires an observed original error, not just an
+            # expectation. A changed candidate error remains failed evidence.
+            require(type(expected.get("error")) is str and expected["error"].strip()
+                    and (phase != "before" or observed["error"] == expected["error"]),
+                    "architecture_qa_final_error_required")
         # Each frozen check ID has its own expected payload. Only count checks
         # carry the retry policy. The transition binds all IDs and expectations.
         bound_keys = [k for k in ("proven_bound", "total_attempts") if k in expected]

@@ -83,6 +83,8 @@ def _plan(args, view):
             and re.fullmatch("[a-f0-9]{64}", qa["frozen_sha256"])
             and type(qa["check_ids"]) is list and qa["check_ids"] and all(map(label, qa["check_ids"]))
             and sorted(set(qa["check_ids"])) == qa["check_ids"], "architecture_qa_contract_invalid")
+    if view.get("retry_repair") is not None:
+        require("FinalError" in qa["check_ids"], "architecture_qa_final_error_required")
     route = plan["route"]
     config = _stage_config(route)
     require(all(label(route[k]) for k in ("model", "profile_id", "route_id", "harness", "provider")),

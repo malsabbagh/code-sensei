@@ -24,7 +24,8 @@ from code_sensei.architecture_retry import retry_finding_id
 from code_sensei.errors import CodeSenseiError
 
 R6_FIX = Path(__file__).parent / "fixtures/architecture/r6"
-FROZEN_QA = "1c73f1ff6b4f7cee3b1facddca962fe54daaedf305a48648346a04c23d5ce262"
+# Local protocol double only. The generic forbidden-import pilot has a different oracle.
+FROZEN_QA = h({"fixture": "r6", "RetryBound": 3, "FinalError": {"error": "TimeoutError"}})
 
 
 def git(repo: Path, *args: str) -> str:
@@ -511,7 +512,7 @@ def make_plan(root: Path, view: dict, *, key: str = "r6-pilot", repo_name: str =
         checks=[dict(check_id="retry-bound", path="check.py", sha256=fingerprint(root / repo_name / "check.py"))],
         qa=dict(
             obligation_id="RESILIENCE-001",
-            check_ids=["RetryBound"],
+            check_ids=["FinalError", "RetryBound"],
             frozen_sha256=FROZEN_QA,
         ),
     )
@@ -536,7 +537,10 @@ def make_qa_index(qa_binding: dict, phase: str, bound: int, limit: int, status: 
             reason="expected_mismatch" if status == "failed" else None,
             observed=dict(proven_bound=bound, max_total_attempts=limit, policy_digest=p_digest),
             expected=dict(proven_bound=3, max_total_attempts=3, policy_digest=policy_digest),
-        )],
+        ), {
+            "check_id": "FinalError", "required": True, "status": "passed", "reason": None,
+            "expected": {"error": "TimeoutError"}, "observed": {"error": "TimeoutError"},
+        }],
     )
     return dict(
         schema="sensei.qa.architecture-evidence/1.0",
@@ -595,7 +599,7 @@ print(json.dumps(value))
 
 
 def write_qa_export(root: Path, binding: dict, phase: str, report_sha: str, bound: int,
-                    *, receipt_repo: str = "service") -> list[str]:
+                    *, receipt_repo: str = "service", final_error: str = "TimeoutError") -> list[str]:
     before = phase == "before"
     status = "failed" if before else "passed"
     ids = binding["expected_finding_ids"] if before else []
@@ -603,10 +607,11 @@ def write_qa_export(root: Path, binding: dict, phase: str, report_sha: str, boun
     base = next(p for p in binding["before"] if p["repo_id"] == receipt_repo)
     pin = next(p for p in binding[phase] if p["repo_id"] == receipt_repo)
     evidence = index["rules"][0]["evidence"]
-    evidence["checks"].append({
-        "check_id": "FinalError", "required": True, "status": "passed", "reason": None,
-        "expected": {"error": "TimeoutError"}, "observed": {"error": "TimeoutError"},
-    })
+    if final_error != "TimeoutError":
+        failure = {"status": "failed", "reason": "expected_mismatch"}
+        evidence["checks"][1].update(failure, observed={"error": final_error})
+        evidence["gate"]["verdict"] = "failed"
+        index["rules"][0].update(failure)
     receipt = {
         "repository": receipt_repo, "base_commit": base["commit"], "commit": pin["commit"], "tree": pin["tree"],
         "diff_sha256": sha(b"") if pin == base else binding["diff_sha256"],
@@ -758,6 +763,8 @@ class R6RetryAmplificationPilotTests(unittest.TestCase):
         self.assertTrue(proc.stdout, proc.stderr)
         payload = json.loads(proc.stdout)
         self.assertEqual(proc.returncode == 0, ok, (proc.returncode, proc.stderr, payload.get("errors")))
+        if action == "observe" and payload["ok"] and payload["data"]["state"] == "incomplete":
+            self.assertEqual(proc.returncode, 3)
         return payload["data"] if payload["ok"] else payload["errors"][0]
 
     def flags(self, req: dict, rep: dict, repos: dict[str, Path], finding_id: str | None = None) -> list[str]:
@@ -1082,6 +1089,13 @@ class R6RetryAmplificationPilotTests(unittest.TestCase):
         plan_obj = make_plan(self.root, view)
         plan_file = write(self.root / "plan.json", plan_obj)
 
+        count_only = copy.deepcopy(plan_obj)
+        count_only["qa"]["check_ids"] = ["RetryBound"]
+        incomplete = write(self.root / "count-only.json", count_only)
+        err = self.cli("preview", *args, "--plan", str(incomplete), "--key", "r6-pilot", ok=False)
+        self.assertEqual(err["code"], "architecture_qa_final_error_required")
+        self.assertFalse(self.calls.exists())
+
         # Reject plan attempting to broaden scope to http_client.py, gateway.py, policy.md, or check.py.
         for bad_path in ("http_client.py", "gateway.py", "docs/policy.md", "check.py"):
             bad_plan = copy.deepcopy(plan_obj)
@@ -1187,6 +1201,15 @@ class R6RetryAmplificationPilotTests(unittest.TestCase):
         before_qa.update(phase="before", verifier_sha256=h("qa"))
         after_qa.update(phase="after", verifier_sha256=h("qa"))
         self.assertEqual(_qa_transition(before_qa, after_qa), "passed")
+
+        # Stored count-only plans cannot be mistaken for independent evidence of propagation.
+        old_binding = copy.deepcopy(qa_binding)
+        old_binding["contract"]["check_ids"] = ["RetryBound"]
+        old_index = qa_index("after", 3, 3, "passed", "r-legacy", "a-legacy", [])
+        old_index["rules"][0]["evidence"]["checks"].pop()
+        with self.assertRaises(CodeSenseiError) as ctx:
+            _qa_row(old_index, old_binding, "after", expected_bound=3)
+        self.assertEqual(ctx.exception.code, "architecture_qa_final_error_required")
 
         # A failing row alone cannot demonstrate recovery with a different oracle.
         moved = qa_index("before", 9, 3, "failed", "r-before", "a-before", before_ids)
@@ -1431,7 +1454,6 @@ class R6RetryAmplificationPilotTests(unittest.TestCase):
         flags = self.flags(m_req, m_rep9, repos)
         m_view9 = self.cli("preview", *flags)
         plan = make_plan(multi_root, m_view9, key="sibling", repo_name="service")
-        plan["qa"]["check_ids"] = ["FinalError", "RetryBound"]
         flags.extend(["--plan", str(write(self.root / "sibling.plan.json", plan)), "--key", "sibling"])
         approved = self.cli("preview", *flags)
         frozen = self.cli("run", *flags, "--approve", approved["approval_sha256"])
@@ -1468,16 +1490,21 @@ class R6RetryAmplificationPilotTests(unittest.TestCase):
         before_sha = fingerprint(self.root / "report.json")
         after_sha = fingerprint(after_report_path)
 
-        def observe(*, original_bound=9, receipt_repo="service", ok=True):
+        def observe(*, original_bound=9, receipt_repo="service", final_error="TimeoutError", ok=True):
             original = write_qa_export(self.root, frozen["qa"], "before", before_sha, original_bound)
             candidate = write_qa_export(self.root, frozen["qa"], "after", after_sha, 3,
-                                        receipt_repo=receipt_repo)
+                                        receipt_repo=receipt_repo, final_error=final_error)
             return self.cli("observe", *observe_args, *original, *candidate, ok=ok)
 
         # Each control has a freshly pinned context and index, so failures must
         # come from the service lineage or Review bound, not a stale file hash.
         self.assertEqual(observe(receipt_repo="gateway", ok=False)["code"], "architecture_build_mismatch")
         self.assertEqual(observe(original_bound=8, ok=False)["code"], "architecture_qa_mismatch")
+        changed = observe(final_error="ValueError", ok=False)
+        self.assertEqual(changed["review"]["retry_assessment"]["after_bound"], 3)
+        self.assertEqual(changed["review"]["status"], "passed")
+        self.assertEqual(changed["qa"]["status"], "failed")
+        self.assertEqual(changed["state"], "incomplete")
         observed = observe()
         self.assertEqual(observed["state"], "observed")
         self.assertTrue(observed["cross_repository"])
