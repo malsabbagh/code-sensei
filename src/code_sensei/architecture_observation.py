@@ -181,6 +181,24 @@ def _review(pending, args, view, result, work, original_report):
     return review_record
 
 
+def _qa_final_error(binding, phase, observed, expected):
+    policy = binding["retry_policy"]
+    boundary = {
+        "operation": policy.get("operation"),
+        "dependency": policy.get("dependency"),
+        "repair_repo_id": binding.get("repair_repo_id"),
+    }
+    require(all(type(value) is str and value.strip() and expected.get(key) == observed.get(key) == value
+                for key, value in boundary.items()), "architecture_qa_final_error_required")
+    # A gateway can translate distinct downstream errors to the same public exception.
+    # The independent oracle also checks the last failure at the edited boundary.
+    require(expected.get("propagated_last_failure") is True
+            and type(observed.get("propagated_last_failure")) is bool
+            and all(type(expected.get(key)) is str and expected[key].strip()
+                    and (phase != "before" or observed[key] == expected[key])
+                    for key in ("error", "error_code")), "architecture_qa_final_error_required")
+
+
 def _qa_row(index, binding, phase, expected_bound=None):
     contract = binding["contract"]
     require(index.get("schema") == "sensei.qa.architecture-evidence/1.0"
@@ -217,6 +235,8 @@ def _qa_row(index, binding, phase, expected_bound=None):
     mismatch = False
     retry = binding.get("policy_digest") is not None
     if retry:
+        policy = binding.get("retry_policy")
+        require(type(policy) is dict and h(policy) == binding["policy_digest"], "architecture_policy_conflict")
         require("FinalError" in checks, "architecture_qa_final_error_required")
     has_bound = False
     for check in checks.values():
@@ -224,11 +244,7 @@ def _qa_row(index, binding, phase, expected_bound=None):
         require(check["required"] is True and type(observed) is dict and type(expected) is dict
                 and observed.keys() == expected.keys() and expected, "architecture_qa_incomplete")
         if retry and check["check_id"] == "FinalError":
-            # Preservation requires an observed original error, not just an
-            # expectation. A changed candidate error remains failed evidence.
-            require(type(expected.get("error")) is str and expected["error"].strip()
-                    and (phase != "before" or observed["error"] == expected["error"]),
-                    "architecture_qa_final_error_required")
+            _qa_final_error(binding, phase, observed, expected)
         # Each frozen check ID has its own expected payload. Only count checks
         # carry the retry policy. The transition binds all IDs and expectations.
         bound_keys = [k for k in ("proven_bound", "total_attempts") if k in expected]

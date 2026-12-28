@@ -64,7 +64,9 @@ One [story route](story-routing.md) reserves one attempt of three controller cal
 
 ## Observe independent results
 
-ReviewSensei's `--verify` rebuilds one snapshot at a time. Code compares the two standalone reports, including each retry layer's evidence and the attempt bound. At least one required QA check must report `proven_bound` or `total_attempts` with the frozen policy digest and limit. The retry pilot also requires the frozen QA check ID `FinalError`. Its expected `error` must name the error observed on the original snapshot. A different candidate error leaves QA failed even at the correct count. All required check IDs and expected values must match across phases.
+ReviewSensei's `--verify` rebuilds one snapshot at a time. Code compares the two standalone reports, including each retry layer's evidence and the attempt bound. At least one required QA check must report `proven_bound` or `total_attempts` with the frozen policy digest and limit. All required check IDs and expected values must match across phases.
+
+For a retry repair, freeze a `FinalError` check for the policy's `operation` and `dependency` and the edited `repair_repo_id`. Record the original caller-visible `error` class and stable `error_code`. Require `propagated_last_failure` to be true on the candidate. The oracle must compare the failure leaving the edited layer with the final failure injected downstream. A gateway can report the same error class and code even when the service has replaced the exception. A replacement leaves QA failed even at the correct count.
 
 The CodeSensei retry test uses an offline QA protocol double. An attempt-budget export alone cannot prove final-error propagation. The installed single-repository pilot below covers a different rule. Native cross-repository retry QA remains unverified.
 
