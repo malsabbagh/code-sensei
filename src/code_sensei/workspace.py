@@ -75,8 +75,45 @@ def _env(overrides: dict[str, str] | None = None) -> dict[str, str]:
 
 
 def _git(path: str | Path, *args: str, data: bytes | None = None, env: dict[str, str] | None = None,
-         check: bool = True, failure_code: str = "git_operation_failed") -> subprocess.CompletedProcess[bytes]:
+         check: bool = True, failure_code: str = "git_operation_failed",
+         stream_reader: Any = None) -> subprocess.CompletedProcess[bytes]:
     command = ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-C", str(path), *args]
+    if stream_reader is not None:
+        try:
+            proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                    stderr=subprocess.DEVNULL, env=_env(env))
+        except OSError:
+            _fail("git_unavailable", "The bounded Git operation could not complete.")
+        aborted = False
+        try:
+            assert proc.stdin is not None and proc.stdout is not None
+            stream_reader(proc.stdin, proc.stdout)
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+            if proc.stdout.read(1):
+                aborted = True
+                _fail("provider_task_snapshot_changed", "Unexpected data after the selected Git blobs.")
+            returncode = proc.wait(timeout=30)
+        except BaseException:
+            aborted = True
+            proc.kill()
+            proc.wait()
+            raise
+        finally:
+            if aborted:
+                for handle in (proc.stdin, proc.stdout):
+                    if handle is not None and not handle.closed:
+                        try:
+                            handle.close()
+                        except OSError:
+                            pass
+            elif proc.stdout is not None and not proc.stdout.closed:
+                proc.stdout.close()
+        if check and returncode:
+            _fail(failure_code, "The bounded Git operation failed; preserve the workspace for inspection.")
+        return subprocess.CompletedProcess(command, returncode, stdout=b"", stderr=b"")
     try:
         result = subprocess.run(command, input=data, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=_env(env), timeout=30, check=False)
     except (OSError, subprocess.TimeoutExpired):

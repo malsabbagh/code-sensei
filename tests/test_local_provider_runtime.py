@@ -684,22 +684,19 @@ class ProviderOwnerTests(unittest.TestCase):
         task = self.root / "request.json"
         task.write_text(json.dumps(request))
         args = ["--state-dir", str(self.root / "state"), "--json", "provider-budget", "codex", "--request", str(task)]
-        with (patch.object(owner, "_process") as native, redirect_stdout(StringIO()) as out):
+        with (patch.object(owner, "_process") as native,
+              patch.object(owner, "_projected_git_objects", wraps=owner._projected_git_objects) as project_objects,
+              redirect_stdout(StringIO()) as out):
             self.assertEqual(main(args), 3)
             report = json.loads(out.getvalue())["data"]
             self.assertEqual(report["state"], "blocked")
             cap = report["capacity"]
             self.assertEqual(cap["blocking_limits"], ["workspace_entry_limit"])
             self.assertEqual(cap["workspace_entry_limit"], _MAX_ENTRIES)
-            # All files share one Git blob. The 30 identical sibling branches share their subtrees.
-            # ref0 has its own subtree chain plus the root tree. The new output has no preimage.
-            all_files = {p: {"content": "example\n", "git_mode": "100644"} for p in [*reads, existing]}
-            blobs, trees = owner._projected_git_objects(all_files)
-            self.assertEqual(len(blobs), 1)
-            self.assertEqual(len(trees), 63)
-            buckets = {oid[:2] for oid in blobs | trees}
-            required = len(branches) * 32 + 31 + owner.codex_git_entry_floor(
-                len(blobs), object_directories=len(buckets), tree_count=len(trees))
+            # Filesystem entries plus minimum Git metadata already exceed 1,024,
+            # so projected Git tree hashing is skipped completely.
+            project_objects.assert_not_called()
+            required = len(branches) * 32 + 31 + owner.codex_git_entry_floor(1)
             self.assertEqual(cap["required_workspace_entries"], required)
             self.assertEqual(list(owner.capacity_shortfalls(report["limits"], cap)),
                              [("workspace_entry_limit", _MAX_ENTRIES, required)])

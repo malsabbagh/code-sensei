@@ -7,7 +7,6 @@ rechecking a plan; no untrusted document chooses a filesystem root.
 from __future__ import annotations
 
 import hashlib
-from io import BytesIO
 import os
 from pathlib import Path
 import re
@@ -190,17 +189,26 @@ def _snapshots(root, commit, reads, writes, limits):
 
     snapshots = dict.fromkeys(paths)
     if entries:
-        query = b"".join(oid.encode("ascii") + b"\n" for _, oid, _ in entries.values())
-        stream = BytesIO(_git(root, "cat-file", "--batch", data=query).stdout)
-        for name, (mode, oid, size) in entries.items():
-            if stream.readline() != f"{oid} blob {size}\n".encode("ascii"):
-                _fail("provider_task_snapshot_changed", "Git blob metadata changed during observation.")
-            data = stream.read(size)
-            if stream.read(1) != b"\n":
-                _fail("provider_task_snapshot_changed", "Incomplete Git blob during observation.")
-            snapshots[name] = _snapshot(root, name, mode, oid, size, data, limits)
-        if stream.read(1):
-            _fail("provider_task_snapshot_changed", "Unexpected data after the selected Git blobs.")
+        remaining = sum(len(f"{oid} blob {size}\n") + size + 1 for _, oid, size in entries.values())
+
+        def read_batch(stdin, stdout):
+            nonlocal remaining
+            for name, (mode, oid, size) in entries.items():
+                expected = f"{oid} blob {size}\n".encode("ascii")
+                stdin.write(oid.encode("ascii") + b"\n")
+                stdin.flush()
+                header = stdout.readline(len(expected) + 1)
+                remaining -= len(header)
+                if header != expected or remaining < size + 1:
+                    _fail("provider_task_snapshot_changed", "Git blob metadata changed during observation.")
+                data = stdout.read(size)
+                trailer = stdout.read(1)
+                remaining -= len(data) + len(trailer)
+                if len(data) != size or trailer != b"\n" or remaining < 0:
+                    _fail("provider_task_snapshot_changed", "Incomplete Git blob during observation.")
+                snapshots[name] = _snapshot(root, name, mode, oid, size, data, limits)
+
+        _git(root, "cat-file", "--batch", stream_reader=read_batch)
     return {name: snapshots[name] for name in reads}, {name: snapshots[name] for name in writes}
 
 

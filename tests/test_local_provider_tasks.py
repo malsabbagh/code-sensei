@@ -371,6 +371,61 @@ class ProviderTaskTests(unittest.TestCase):
             self.plan(task="\ud800")
         self.assertEqual(json.loads(json.dumps(original)), original)
 
+    def test_cat_file_batch_aborts_on_header_mismatch_before_reading_payload(self):
+        import io
+        from code_sensei import workspace
+
+        oid = self.git("rev-parse", "HEAD:target.py")
+        size = len((self.root / "target.py").read_bytes())
+
+        class TrackingStdout(io.BytesIO):
+            def __init__(self, data):
+                super().__init__(data)
+                self.read_calls = []
+
+            def read(self, n=-1):
+                self.read_calls.append(n)
+                return super().read(n)
+
+        class FakeProc:
+            def __init__(self, stdout_bytes):
+                self.stdin = io.BytesIO()
+                self.stdout = TrackingStdout(stdout_bytes)
+                self.returncode = 0
+                self.killed = False
+
+            def kill(self):
+                self.killed = True
+
+            def wait(self, timeout=None):
+                return self.returncode
+
+        real_popen = workspace.subprocess.Popen
+
+        def only_cat_file(fake):
+            def factory(command, *args, **kwargs):
+                if "cat-file" in command and "--batch" in command:
+                    return fake
+                return real_popen(command, *args, **kwargs)
+            return factory
+
+        oversized = FakeProc(f"{oid} blob {size + 1000000}\n".encode("ascii") + b"x" * 1024)
+        with patch.object(workspace.subprocess, "Popen", side_effect=only_cat_file(oversized)):
+            with self.assertRaises(CodeSenseiError) as caught:
+                self.plan()
+        self.assertEqual(caught.exception.code, "provider_task_snapshot_changed")
+        self.assertTrue(oversized.killed)
+        self.assertEqual(oversized.stdout.read_calls, [])
+
+        # Extra byte after the approved blob also fails closed.
+        valid_body = (self.root / "target.py").read_bytes()
+        trailing = FakeProc(f"{oid} blob {size}\n".encode("ascii") + valid_body + b"\n!")
+        with patch.object(workspace.subprocess, "Popen", side_effect=only_cat_file(trailing)):
+            with self.assertRaises(CodeSenseiError) as caught:
+                self.plan()
+        self.assertEqual(caught.exception.code, "provider_task_snapshot_changed")
+        self.assertTrue(trailing.killed)
+
 
 if __name__ == "__main__":
     unittest.main()

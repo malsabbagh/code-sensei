@@ -235,22 +235,25 @@ def _projected_git_objects(files):
     return blobs, trees
 
 
-def _workspace_entry_floor(plan):
+def _workspace_entry_floor(plan, *, limit=None):
     """Count selected files, their distinct parents and mandatory Git entries."""
     files = {path: snapshot for role in ("read_context", "writable_outputs")
              for path, snapshot in plan[role].items() if snapshot is not None}
-    # The workspace stores projected bytes, which can differ from source blobs.
-    blobs, trees = _projected_git_objects(files)
-    buckets = {oid[:2] for oid in blobs | trees}
-    count = codex_git_entry_floor(len(blobs), object_directories=max(1, len(buckets)),
-                                 tree_count=len(trees))
+    entries_count = 0
     previous = ""
     for path in sorted(files):
         # Sorted paths sharing a directory are adjacent. Count only complete
         # directory prefixes, without allocating a string for every ancestor.
-        count += 1 + path.count("/") - os.path.commonprefix((previous, path)).count("/")
+        entries_count += 1 + path.count("/") - os.path.commonprefix((previous, path)).count("/")
         previous = path
-    return count
+    floor = entries_count + codex_git_entry_floor(int(bool(files)))
+    if limit is not None and floor > limit:
+        return floor
+    # The workspace stores projected bytes, which can differ from source blobs.
+    blobs, trees = _projected_git_objects(files)
+    buckets = {oid[:2] for oid in blobs | trees}
+    return entries_count + codex_git_entry_floor(len(blobs), object_directories=max(1, len(buckets)),
+                                                 tree_count=len(trees))
 
 
 def _capacity(store, config, plan, *, output=None):
@@ -321,7 +324,7 @@ def _capacity(store, config, plan, *, output=None):
     if config["provider"] == "codex":
         from .local_provider_workspace import _MAX_ENTRIES
 
-        entries = _workspace_entry_floor(plan)
+        entries = _workspace_entry_floor(plan, limit=_MAX_ENTRIES)
         workspace_limits = {"workspace_entry_limit": _MAX_ENTRIES, "required_workspace_entries": entries}
         if entries > _MAX_ENTRIES:
             blocked.append("workspace_entry_limit")
