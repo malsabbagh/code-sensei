@@ -21,7 +21,6 @@ import signal
 import stat
 import subprocess
 import tempfile
-import threading
 import time
 import uuid
 from pathlib import Path
@@ -32,6 +31,7 @@ from .paths import safe_relative
 
 _OID = re.compile(r"[0-9a-f]{40}\Z")
 _GIT_TIMEOUT_SECONDS = 30
+_GIT_CLEANUP_TIMEOUT_SECONDS = 5
 _MAX_FILE_BYTES = 1024 * 1024
 _MAX_CANDIDATE_BYTES = 8 * 1024 * 1024
 _SCRATCH = ".code-sensei-scratch"
@@ -157,6 +157,41 @@ class _DeadlineReader:
         return out
 
 
+class _DeadlineWriter:
+    """Deadline-aware writer for a subprocess stdin pipe."""
+
+    def __init__(self, stream: Any, deadline: float) -> None:
+        self._stream = stream
+        self._deadline = deadline
+        try:
+            self._fd: int | None = stream.fileno()
+        except (AttributeError, OSError, ValueError):
+            self._fd = None
+
+    def write(self, data: bytes) -> int:
+        if self._fd is None:
+            return self._stream.write(data)
+        view = memoryview(data)
+        written = 0
+        while written < len(view):
+            remaining = self._deadline - time.monotonic()
+            if remaining <= 0:
+                _fail("git_unavailable", "The bounded Git operation could not complete.")
+            with selectors.DefaultSelector() as selector:
+                selector.register(self._fd, selectors.EVENT_WRITE)
+                if not selector.select(remaining):
+                    _fail("git_unavailable", "The bounded Git operation could not complete.")
+            count = os.write(self._fd, view[written:])
+            if count <= 0:
+                _fail("git_unavailable", "The bounded Git operation could not complete.")
+            written += count
+        return written
+
+    def flush(self) -> None:
+        if self._fd is None:
+            self._stream.flush()
+
+
 def _terminate_process(proc: Any) -> None:
     pid = getattr(proc, "pid", None)
     if os.name == "posix" and type(pid) is int and pid > 0:
@@ -171,32 +206,34 @@ def _terminate_process(proc: Any) -> None:
         pass
 
 
+def _terminate_and_reap(proc: Any) -> int | None:
+    """Single-owner signal + bounded reap so PID reuse cannot occur."""
+    if getattr(proc, "returncode", None) is None:
+        _terminate_process(proc)
+    try:
+        return proc.wait(timeout=_GIT_CLEANUP_TIMEOUT_SECONDS)
+    except subprocess.TimeoutExpired:
+        return None
+
+
 def _git(path: str | Path, *args: str, data: bytes | None = None, env: dict[str, str] | None = None,
          check: bool = True, failure_code: str = "git_operation_failed",
          stream_reader: Any = None) -> subprocess.CompletedProcess[bytes]:
     command = ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-C", str(path), *args]
     if stream_reader is not None:
         deadline = time.monotonic() + _GIT_TIMEOUT_SECONDS
-        timed_out = threading.Event()
         try:
             proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                     stderr=subprocess.DEVNULL, env=_env(env),
                                     start_new_session=os.name == "posix")
         except OSError:
             _fail("git_unavailable", "The bounded Git operation could not complete.")
-
-        def expire() -> None:
-            timed_out.set()
-            _terminate_process(proc)
-
-        timer = threading.Timer(max(0.0, deadline - time.monotonic()), expire)
-        timer.daemon = True
-        timer.start()
         aborted = False
         try:
             assert proc.stdin is not None and proc.stdout is not None
+            writer = _DeadlineWriter(proc.stdin, deadline)
             reader = _DeadlineReader(proc.stdout, deadline)
-            stream_reader(proc.stdin, reader)
+            stream_reader(writer, reader)
             try:
                 proc.stdin.close()
             except OSError:
@@ -206,20 +243,16 @@ def _git(path: str | Path, *args: str, data: bytes | None = None, env: dict[str,
                 _fail("provider_task_snapshot_changed", "Unexpected data after the selected Git blobs.")
             returncode = proc.wait(timeout=max(0.0, deadline - time.monotonic()))
         except subprocess.TimeoutExpired:
-            timed_out.set()
             aborted = True
-            _terminate_process(proc)
-            proc.wait()
+            _terminate_and_reap(proc)
             _fail("git_unavailable", "The bounded Git operation could not complete.")
         except BaseException:
             aborted = True
-            _terminate_process(proc)
-            proc.wait()
-            if timed_out.is_set():
+            reaped = _terminate_and_reap(proc)
+            if reaped is None:
                 _fail("git_unavailable", "The bounded Git operation could not complete.")
             raise
         finally:
-            timer.cancel()
             if aborted:
                 for handle in (proc.stdin, proc.stdout):
                     if handle is not None and not handle.closed:
@@ -229,8 +262,6 @@ def _git(path: str | Path, *args: str, data: bytes | None = None, env: dict[str,
                             pass
             elif proc.stdout is not None and not proc.stdout.closed:
                 proc.stdout.close()
-        if timed_out.is_set():
-            _fail("git_unavailable", "The bounded Git operation could not complete.")
         if check and returncode:
             _fail(failure_code, "The bounded Git operation failed; preserve the workspace for inspection.")
         return subprocess.CompletedProcess(command, returncode, stdout=b"", stderr=b"")

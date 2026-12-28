@@ -391,13 +391,15 @@ class ProviderTaskTests(unittest.TestCase):
             def __init__(self, stdout_bytes):
                 self.stdin = io.BytesIO()
                 self.stdout = TrackingStdout(stdout_bytes)
-                self.returncode = 0
+                self.returncode = None
                 self.killed = False
 
             def kill(self):
                 self.killed = True
 
             def wait(self, timeout=None):
+                if self.returncode is None:
+                    self.returncode = -9 if self.killed else 0
                 return self.returncode
 
         real_popen = workspace.subprocess.Popen
@@ -528,11 +530,23 @@ class ProviderTaskTests(unittest.TestCase):
                     self.plan(read_paths=[], writable_paths=["target.py"])
             self.assertEqual(caught.exception.code, "git_unavailable")
             pid = int(child_pid_file.read_text())
+
+            def is_live(target_pid):
+                try:
+                    os.kill(target_pid, 0)
+                except ProcessLookupError:
+                    return False
+                proc_stat = Path(f"/proc/{target_pid}/stat")
+                if proc_stat.exists():
+                    state = proc_stat.read_text().rsplit(")", 1)[1].split()[0]
+                    return state != "Z"
+                out = subprocess.run(["ps", "-o", "state=", "-p", str(target_pid)],
+                                     capture_output=True, text=True, check=False).stdout.strip()
+                return bool(out) and not out.startswith("Z")
+
             deadline = time.monotonic() + 2.0
             while time.monotonic() < deadline:
-                try:
-                    os.kill(pid, 0)
-                except ProcessLookupError:
+                if not is_live(pid):
                     break
                 time.sleep(0.02)
             else:
@@ -543,6 +557,42 @@ class ProviderTaskTests(unittest.TestCase):
                     os.kill(int(child_pid_file.read_text()), signal.SIGKILL)
                 except OSError:
                     pass
+
+    def test_cat_file_batch_cleanup_wait_is_bounded(self):
+        import io
+        from code_sensei import workspace
+
+        oid = self.git("rev-parse", "HEAD:target.py")
+        size = len((self.root / "target.py").read_bytes())
+        real_popen = workspace.subprocess.Popen
+
+        class UnreapableProc:
+            def __init__(self):
+                self.stdin = io.BytesIO()
+                self.stdout = io.BytesIO(f"{oid} blob {size + 10}\n".encode("ascii"))
+                self.returncode = None
+                self.wait_timeouts = []
+
+            def kill(self):
+                pass
+
+            def wait(self, timeout=None):
+                self.wait_timeouts.append(timeout)
+                raise subprocess.TimeoutExpired(["git"], timeout or 0)
+
+        fake = UnreapableProc()
+
+        def factory(command, *args, **kwargs):
+            if "cat-file" in command and "--batch" in command:
+                return fake
+            return real_popen(command, *args, **kwargs)
+
+        with (patch.object(workspace, "_GIT_CLEANUP_TIMEOUT_SECONDS", 0.25),
+              patch.object(workspace.subprocess, "Popen", side_effect=factory)):
+            with self.assertRaises(CodeSenseiError) as caught:
+                self.plan(read_paths=[], writable_paths=["target.py"])
+        self.assertEqual(caught.exception.code, "git_unavailable")
+        self.assertEqual(fake.wait_timeouts, [0.25])
 
 
 if __name__ == "__main__":
