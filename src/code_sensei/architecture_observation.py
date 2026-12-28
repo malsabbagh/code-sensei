@@ -314,6 +314,49 @@ def _qa_row(index, binding, phase, expected_bound=None):
                 expectations=h({k: c["expected"] for k, c in checks.items()}))
 
 
+def _verify_runtime_peers(context, binding, phase, evidence, repair_repo):
+    """Bind every exercised retry peer to both the QA context and the measured checks."""
+    if binding.get("policy_digest") is None:
+        return
+    peers = {step["repo_id"] for step in binding["retry_policy"]["path"]} - {repair_repo}
+    if not peers:
+        return
+    subject = context["subject"]
+    pins = unique(binding[phase], lambda pin: pin["repo_id"])
+    require(subject["snapshot"] == binding[phase], "architecture_qa_mismatch")
+    expected = {}
+    for repo in sorted(peers):
+        pin = pins[repo]
+        source = context["candidates"][repo]
+        path = subject["repositories"][repo]
+        require(type(path) is str and Path(path).is_absolute()
+                and source["schema"] == "sensei.candidate/1.0" and source["repository"] == path
+                and source["base_commit"] == source["commit"] == pin["commit"]
+                and source["tree"] == pin["tree"] and source["diff_sha256"] == sha(b"")
+                and source["dirty"] is False and source["untracked_sha256"] == h([]),
+                "architecture_build_mismatch")
+        identity = dict(commit=pin["commit"], tree=pin["tree"])
+        if repo in subject["builds"]:
+            receipt = subject["builds"][repo]["receipt"]
+            require(receipt["schema"] == "sensei.code.build-receipt/1.0"
+                    and receipt["repository"] == repo and receipt["stage"] == "pre_merge"
+                    and receipt["base_commit"] == receipt["commit"] == pin["commit"]
+                    and receipt["tree"] == pin["tree"] and receipt["diff_sha256"] == sha(b"")
+                    and receipt["materials_sha256"] == h(pin) and receipt["output_kind"] == "wheel"
+                    and receipt["digest_algorithm"] == "sha256" and receipt["digest_scope"] == "wheel_archive"
+                    and re.fullmatch("[a-f0-9]{64}", receipt["output_sha256"]),
+                    "architecture_build_mismatch")
+            identity["artifact_sha256"] = receipt["output_sha256"]
+        expected[repo] = identity
+    # An inventory names the intended revisions. The independent oracle must
+    # also witness what each probe loaded, including the failure path.
+    checks = unique(evidence["checks"], lambda check: check["check_id"])
+    for check_id in ("RetryBound", "FinalError", "SuccessfulCall"):
+        check = checks[check_id]
+        require(check["expected"]["runtime_peers"] == check["observed"]["runtime_peers"] == expected,
+                "architecture_build_mismatch")
+
+
 def _build_receipt(file, index, binding, phase, evidence):
     try:
         context, context_sha = document(Path(file).parent / "context.json")
@@ -329,6 +372,7 @@ def _build_receipt(file, index, binding, phase, evidence):
                 and receipt["diff_sha256"] == (binding["diff_sha256"] if phase == "after" else sha(b""))
                 and receipt["output_sha256"] == evidence["artifact_sha256"],
                 "architecture_build_mismatch")
+        _verify_runtime_peers(context, binding, phase, evidence, repo)
         return receipt
     except (OSError, KeyError, TypeError, StopIteration):
         require(False, "architecture_qa_incomplete")

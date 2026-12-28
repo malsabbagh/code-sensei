@@ -8,6 +8,7 @@ import copy
 import json
 import math
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -18,7 +19,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from code_sensei.architecture_evidence import audit, h, sha, validators
-from code_sensei.architecture_observation import _qa_row, _qa_transition, _review
+from code_sensei.architecture_observation import _build_receipt, _qa_row, _qa_transition, _review
 from code_sensei.architecture_repair import fingerprint
 from code_sensei.architecture_retry import retry_finding_id
 from code_sensei.errors import CodeSenseiError
@@ -50,9 +51,13 @@ def count_contract(repo: str, policy_digest: str) -> dict:
     return dict(service_boundary(repo), proven_bound=3, max_total_attempts=3, policy_digest=policy_digest)
 
 
-def frozen_qa_digest(repo: str, policy_digest: str) -> str:
-    return h({"fixture": "r6", "RetryBound": count_contract(repo, policy_digest), "FinalError": final_error_contract(repo),
-              "SuccessfulCall": success_contract(repo)})
+def frozen_qa_digest(repo: str, policy_digest: str, peers=None) -> str:
+    checks = {"RetryBound": count_contract(repo, policy_digest), "FinalError": final_error_contract(repo),
+              "SuccessfulCall": success_contract(repo)}
+    if peers:
+        for check in checks.values():
+            check["runtime_peers"] = peers
+    return h({"fixture": "r6", **checks})
 
 
 def git(repo: Path, *args: str) -> str:
@@ -542,7 +547,8 @@ def make_plan(root: Path, view: dict, *, key: str = "r6-pilot", repo_name: str =
         qa=dict(
             obligation_id="RESILIENCE-001",
             check_ids=["FinalError", "RetryBound", "SuccessfulCall"],
-            frozen_sha256=frozen_qa_digest(repo_name, view["retry_repair"]["policy_digest"]),
+            frozen_sha256=frozen_qa_digest(repo_name, view["retry_repair"]["policy_digest"],
+                                           source_peers(view["request"]["snapshot"]) if repo_name == "service" else None),
         ),
     )
 
@@ -624,6 +630,8 @@ else:
     assert value["frozen_sha256"] == flag("--frozen-sha256")
     assert value["snapshot"] == json.loads(Path(flag("--snapshot")).read_bytes())
     assert value["stage"] == flag("--stage") == "pre_merge"
+    context = Path(flag("--index")).with_name("context.json").read_bytes()
+    assert value["context_sha256"] == hashlib.sha256(context).hexdigest()
 print(json.dumps(value))
 '''
     )
@@ -683,16 +691,36 @@ def succeed(payload):
     return result
 ledger.ledger_transport = succeed
 response = handler.handle_payment(json.loads(sys.argv[5]))
-print(json.dumps([failure, dict(boundary, calls=len(forwarded), request=forwarded[0], result=response)]))
+loaded = {"gateway": handler.__file__, "client": ledger.__file__}
+print(json.dumps([failure, dict(boundary, calls=len(forwarded), request=forwarded[0], result=response), loaded]))
 """
     paths = [str(repos[k]) for k in ("gateway", "service", "client")]
-    failure, success = json.loads(subprocess.check_output(
+    failure, success, loaded = json.loads(subprocess.check_output(
         [sys.executable, "-I", "-B", "-S", "-c", probe, *paths, fault, json.dumps(PAYMENT), json.dumps(LEDGER_RESULT)],
         timeout=15,
     ))
     success["request_sha256"] = h(success.pop("request"))
     success["result_sha256"] = h(success.pop("result"))
+    # Measure the imported modules independently of the approved snapshot.
+    measured = []
+    for name, filename in loaded.items():
+        path = Path(filename).resolve()
+        root = path.parents[1]
+        assert not git(root, "status", "--porcelain")
+        git(root, "ls-files", "--error-unmatch", "--", str(path.relative_to(root)))
+        measured.append(_pin(root, name))
+    failure["runtime_peers"] = success["runtime_peers"] = source_peers(measured)
     return failure, success
+
+
+def source_peers(snapshot):
+    return {p["repo_id"]: dict(commit=p["commit"], tree=p["tree"]) for p in snapshot if p["repo_id"] != "service"}
+
+
+def source_identity(pin, repository):
+    return dict(schema="sensei.candidate/1.0", repository=repository, base_commit=pin["commit"],
+                commit=pin["commit"], tree=pin["tree"], diff_sha256=sha(b""), dirty=False,
+                untracked_sha256=h([]), fixture_sha256=h({}), environment_sha256=h({}))
 
 
 def write_qa_export(root: Path, binding: dict, phase: str, report_sha: str, count: dict,
@@ -705,6 +733,7 @@ def write_qa_export(root: Path, binding: dict, phase: str, report_sha: str, coun
     pin = next(p for p in binding[phase] if p["repo_id"] == receipt_repo)
     evidence = index["rules"][0]["evidence"]
     for check, observation in zip(evidence["checks"], (count, final_error, success), strict=True):
+        check["expected"]["runtime_peers"] = source_peers(binding["before"])
         check["observed"].update(observation)
         if check["observed"] != check["expected"]:
             failure = {"status": "failed", "reason": "expected_mismatch"}
@@ -717,7 +746,11 @@ def write_qa_export(root: Path, binding: dict, phase: str, report_sha: str, coun
         "output_sha256": evidence["artifact_sha256"],
     }
     evidence["receipt_sha256"] = h(receipt)
-    context = {"subject": {"builds": {"service": {"receipt": receipt}}}}
+    repositories = {name: str(root / "multi-9" / name) for name in ("gateway", "client", "service")}
+    context = {"subject": {"builds": {"service": {"receipt": receipt}}, "repositories": repositories,
+                           "snapshot": binding[phase]},
+               "candidates": {p["repo_id"]: source_identity(p, repositories[p["repo_id"]])
+                              for p in binding[phase] if p["repo_id"] != "service"}}
     index["context_sha256"] = fingerprint(write(root / phase / "context.json", context))
     index["report_sha256"] = report_sha
     path = write(root / phase / "index.json", index)
@@ -1656,6 +1689,56 @@ class R6RetryAmplificationPilotTests(unittest.TestCase):
         err = self.cli("preview", *self.flags(res_req, bad_cov, {"app": res_repo}), ok=False)
         self.assertEqual(err["code"], "architecture_invalid")
 
+    def test_unchanged_snapshot_and_service_receipt_cannot_cover_other_runtime_peers(self):
+        pins = {name: dict(repo_id=name, commit=sha(name.encode())[:40], tree=sha((name + "-tree").encode())[:40])
+                for name in ("gateway", "service", "client")}
+        policy = {"path": [{"repo_id": name} for name in pins]}
+        binding = dict(before=list(pins.values()), repair_repo_id="service", retry_policy=policy,
+                       policy_digest=h(policy))
+        repositories = {name: str(self.root / name) for name in pins}
+        candidates = {name: source_identity(pin, repositories[name]) for name, pin in pins.items()}
+        builds = {}
+        for name in ("service", "gateway"):
+            pin = pins[name]
+            builds[name] = {"receipt": dict(
+                schema="sensei.code.build-receipt/1.0", repository=name, commit=pin["commit"], base_commit=pin["commit"],
+                tree=pin["tree"], diff_sha256=sha(b""), output_sha256=h(name), materials_sha256=h(pin),
+                stage="pre_merge", output_kind="wheel", digest_scope="wheel_archive", digest_algorithm="sha256",
+            )}
+        subject = dict(snapshot=binding["before"], builds=builds, repositories=repositories)
+        ctx = dict(candidates=candidates, subject=subject)
+        runtime = source_peers(binding["before"])
+        runtime["gateway"]["artifact_sha256"] = h("gateway")
+        checks = [dict(check_id=name, expected=dict(runtime_peers=runtime), observed=dict(runtime_peers=runtime))
+                  for name in ("FinalError", "SuccessfulCall", "RetryBound")]
+        evidence = dict(artifact_sha256=h("service"), checks=checks)
+
+        def verify():
+            index = {"context_sha256": fingerprint(write(self.root / "context.json", ctx))}
+            return _build_receipt(self.root / "index.json", index, binding, "before", evidence)
+
+        self.assertEqual(verify(), builds["service"]["receipt"])
+        for peer, field in (("gateway", "artifact_sha256"), ("client", "tree")):
+            with self.subTest(loaded=peer):
+                changed = copy.deepcopy(runtime)
+                changed[peer][field] = "f" * len(changed[peer][field])
+                checks[-1]["observed"] = dict(runtime_peers=changed)
+                with self.assertRaises(CodeSenseiError) as refused:
+                    verify()
+                self.assertEqual(refused.exception.code, "architecture_build_mismatch")
+                checks[-1]["observed"] = dict(runtime_peers=runtime)
+        checks[0]["observed"] = {}
+        with self.assertRaises(CodeSenseiError) as missing:
+            verify()
+        self.assertEqual(missing.exception.code, "architecture_qa_incomplete")
+        checks[0]["observed"] = dict(runtime_peers=runtime)
+        candidates["client"]["dirty"] = True
+        with self.assertRaises(CodeSenseiError):
+            verify()
+        del candidates["client"]
+        with self.assertRaises(CodeSenseiError):
+            verify()
+
     def test_observe_gateway_audit_with_service_build_154(self):
         # Capture from ReviewSensei 9edf136, architecture-audit static-v1 without --compare.
         # Keep the producer's coverage, findings and assessments verbatim. The local
@@ -1743,10 +1826,12 @@ class R6RetryAmplificationPilotTests(unittest.TestCase):
         self.assertEqual(mutated_success, success)
         self.assertEqual(success, {
             "repair_path": "service/billing.py", "entry": "charge_ledger", "calls": 1,
+            "runtime_peers": source_peers(m_req["snapshot"]),
             "request_sha256": h(PAYMENT), "result_sha256": h(LEDGER_RESULT),
         })
         def measured_count(failure):
-            return dict(proven_bound=failure.pop("attempts"), repair_path=failure["repair_path"], entry=failure["entry"])
+            return dict(proven_bound=failure.pop("attempts"), repair_path=failure["repair_path"],
+                        entry=failure["entry"], runtime_peers=failure["runtime_peers"])
 
         before_count, after_count = measured_count(before), measured_count(after)
         self.assertEqual(before_count["proven_bound"], 9)
@@ -1755,6 +1840,7 @@ class R6RetryAmplificationPilotTests(unittest.TestCase):
         self.assertEqual(mutated.pop("attempts"), 3)
         self.assertEqual(after, {
             "error": "TimeoutError", "error_code": "exhausted", "propagated_last_failure": True,
+            "runtime_peers": source_peers(m_req["snapshot"]),
             "repair_path": "service/billing.py", "entry": "charge_ledger",
             "injected_failure": {"error": "TimeoutError", "error_code": "fixed failure"},
             "outgoing_failure": {"error": "TimeoutError", "error_code": "fixed failure"},
@@ -1773,6 +1859,7 @@ class R6RetryAmplificationPilotTests(unittest.TestCase):
         original_index = json.loads(Path(original[1]).read_bytes())
         candidate = write_qa_export(self.root, frozen["qa"], "after", after_sha, dict(after_count, proven_bound=9),
                                     final_error=after, success=success)
+        candidate_receipt = json.loads(Path(candidate[1]).read_bytes())["rules"][0]["evidence"]["receipt_sha256"]
         self.assertEqual(self.cli("observe", *qa_args, *original, *candidate, ok=False)["code"],
                          "architecture_reaudit_incomplete")
         unrelated = write_qa_export(self.root, frozen["qa"], "before", before_sha, dict(before_count, proven_bound=27),
@@ -1802,6 +1889,24 @@ class R6RetryAmplificationPilotTests(unittest.TestCase):
         # Each control has a freshly pinned context and index, so failures must
         # come from the service lineage or Review bound, not a stale file hash.
         self.assertEqual(observe(receipt_repo="gateway", ok=False)["code"], "architecture_build_mismatch")
+        # Exercise a real, different checkout without changing the frozen
+        # snapshot, service receipt, return value, error or retry count.
+        for peer, module in (("gateway", "gateway/handler.py"), ("client", "client/ledger.py")):
+            with self.subTest(loaded_from_other_checkout=peer):
+                other = self.root / ("other-" + peer)
+                shutil.copytree(m_after_repos[peer], other)
+                with (other / module).open("a") as stream:
+                    stream.write("\n# Different peer revision\n")
+                git(other, "commit", "-qam", "Substituted peer")
+                failure, returned = observe_service({**m_after_repos, peer: other})
+                measured = measured_count(failure)
+                self.assertEqual(measured["proven_bound"], after_count["proven_bound"])
+                self.assertNotEqual(measured["runtime_peers"][peer], after_count["runtime_peers"][peer])
+                refused = observe(count=measured, final_error=failure, outcome=returned, ok=False)
+                self.assertEqual(refused["code"], "architecture_build_mismatch")
+                replay = json.loads((self.root / "after/index.json").read_bytes())
+                self.assertEqual(replay["snapshot"], m_after_snap)
+                self.assertEqual(replay["rules"][0]["evidence"]["receipt_sha256"], candidate_receipt)
         self.assertEqual(observe(original_count=dict(before_count, proven_bound=8), ok=False)["code"],
                          "architecture_qa_mismatch")
         self.assertEqual(observe(count=dict(after_count, repair_path="service/other.py"), ok=False)["code"],
