@@ -193,7 +193,7 @@ def audit(request, report, baseline, approved, report_pin, roots):
             active[key] = ex["exception_id"]
 
     identities, entries = sources(request["snapshot"], roots, subject, report["inventory_digest"])
-    from .architecture_retry import (RETRY_OBLIGATIONS, validate_retry_assessment,
+    from .architecture_retry import (RETRY_OBLIGATIONS, validate_retry_anchors, validate_retry_assessment,
                                      validate_retry_finding, validate_retry_policy)
     required, documents = set(), {}
     for rid, rule in rules.items():
@@ -272,6 +272,11 @@ def audit(request, report, baseline, approved, report_pin, roots):
             obligations = assessments[(subject, rid)]["obligations"]
             failing = {k for k in RETRY_OBLIGATIONS if obligations[k] == "fail"}
             require(failing <= reported_obligations.get(rid, set()), "architecture_conclusion_mismatch")
+    # Drift findings already prove every factor. Aligned policies have no
+    # finding, so their coverage rows must supply the same pinned evidence.
+    for (rid, _), row in coverage.items():
+        if rules[rid]["kind"] == "retry_amplification" and rid not in reported_obligations:
+            validate_retry_anchors(assessments[(subject, rid)], row["evidence"])
     drift = any(f["disposition"] == "confirmed_drift" for f in findings.values())
     require(report["conclusion"] == ("drift" if drift else "aligned"), "architecture_conclusion_mismatch")
     return identities, entries, rules, coverage, findings

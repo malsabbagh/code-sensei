@@ -76,6 +76,24 @@ def _retain(pending, value):
     return digest
 
 
+def _verify_retry_transition(before, after, repair):
+    """Bind the candidate to the projected service edit and unchanged other layers."""
+    require(before["proven_bound"] == repair["original_bound"]
+            and after["proven_bound"] == repair["expected_bound_after_repair"]
+            and len(before["ordered_factors"]) == len(after["ordered_factors"]),
+            "architecture_reaudit_mismatch")
+    target = (repair["layer"], repair["repo_id"], repair["path"])
+    matches = 0
+    for old, new in zip(before["ordered_factors"], after["ordered_factors"], strict=True):
+        if (old["layer"], old["repo"], old["file"]) == target:
+            matches += 1
+            require(old["normalized_attempts"] > 1 and new["normalized_attempts"] == 1,
+                    "architecture_reaudit_mismatch")
+        else:
+            require(old == new, "architecture_reaudit_mismatch")
+    require(matches == 1, "architecture_reaudit_mismatch")
+
+
 def _review(pending, args, view, result, work, original_report):
     expected = result["review"]
     original = view["request"]
@@ -105,7 +123,12 @@ def _review(pending, args, view, result, work, original_report):
     candidate_roots[repair_repo] = Path(result["portable"]["repository"])
     identities, entries, rules, coverage, findings = audit(
         request, report, original["baseline"], args.approved_baseline, args.report_digest, candidate_roots)
-    require_repair_coverage(original, repair_repo)
+    if expected.get("policy_digest") is not None:
+        repair = expected.get("retry_repair")
+        require(isinstance(repair, dict) and repair == view.get("retry_repair")
+                and repair["repo_id"] == repair_repo and repair["path"] == expected.get("repair_path"),
+                "architecture_reaudit_mismatch")
+        require_repair_coverage(original, repair_repo, repair["path"])
     if repair_repo != repo and expected.get("repair_path"):
         require(expected["repair_path"] in entries.get(repair_repo, {}), "architecture_reaudit_mismatch")
     require(identities == view["repository_identities"] and report["analyzer_version"] == view["analyzer_version"],
@@ -132,6 +155,7 @@ def _review(pending, args, view, result, work, original_report):
         before_a = before_assessments.get((repo, finding["rule_id"]))
         after_a = after_assessments.get((repo, finding["rule_id"]))
         require(before_a is not None and after_a is not None, "architecture_incomplete")
+        _verify_retry_transition(before_a, after_a, repair)
         retry_ok = is_retry_assessment_passing(after_a, rule)
         if not retry_ok:
             review_record["status"] = "failed"

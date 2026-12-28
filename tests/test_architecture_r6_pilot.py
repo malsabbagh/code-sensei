@@ -16,7 +16,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from code_sensei.architecture_evidence import h, sha, validators
+from code_sensei.architecture_evidence import audit, h, sha, validators
 from code_sensei.architecture_observation import _qa_row, _qa_transition, _review
 from code_sensei.architecture_repair import fingerprint
 from code_sensei.architecture_retry import retry_finding_id
@@ -428,7 +428,7 @@ def make_retry_report(repos: dict[str, Path], request: dict, layer_retries: dict
                 kind="boundary",
                 status=cov_status,
                 reason="unknown_sdk_default:service" if cov_status == "unknown" else "",
-                evidence=[] if cov_status == "unknown" else [evidence[0]],
+                evidence=[] if cov_status == "unknown" else copy.deepcopy(evidence[:1] if findings else evidence),
             )
         ],
         findings=findings,
@@ -664,6 +664,68 @@ class R6RetryAmplificationPilotTests(unittest.TestCase):
             args.extend(["--repo", f"{repo_id}={path}"])
         return args
 
+    def test_aligned_retry_coverage_binds_every_factor(self):
+        repo, baseline = build_single_repo_fixture(self.root, service_retries=0)
+        # The optional policy unit defaults to attempts_per_request.
+        del baseline["rules"][0]["retry_policy"]["unit"]
+        req = make_retry_request(repo, baseline)
+        repos = {"app": repo}
+        report = make_retry_report(repos, req, {"gateway": 0, "service": 0, "http-client": 2})
+        self.assertEqual(report["findings"], [])
+
+        def check(candidate):
+            del candidate["report_digest"]
+            candidate["report_digest"] = h(candidate)
+            audit(req, candidate, baseline, req["baseline_digest"], candidate["report_digest"], repos)
+
+        for case, code in (("missing", "architecture_missing_endpoint"), ("line", "architecture_line_mismatch"),
+                           ("null", "architecture_line_mismatch"), ("blob", "architecture_blob_mismatch")):
+            with self.subTest(case=case):
+                bad = copy.deepcopy(report)
+                anchors = bad["coverage"][0]["evidence"]
+                if case == "missing":
+                    del anchors[1]
+                elif case == "blob":
+                    anchors[1]["blob"] = "0" * 40
+                else:
+                    bad["retry_assessments"][0]["ordered_factors"][-1]["line"] = None if case == "null" else 1
+                with self.assertRaises(CodeSenseiError) as ctx:
+                    check(bad)
+                self.assertEqual(ctx.exception.code, code)
+
+        # A native layer may have separate call, loop and configuration anchors.
+        for service in (0, 2):
+            native = make_retry_report(repos, req, {"gateway": 0, "service": service, "http-client": 2})
+            anchors = native["findings"][0]["evidence"] if native["findings"] else native["coverage"][0]["evidence"]
+            self.assertNotEqual(anchors[-1]["line"], 1)
+            expanded = [*anchors[:-1], dict(anchors[-1], line=1, end_line=1), anchors[-1]]
+            native["coverage"][0]["evidence"] = expanded
+            for finding in native["findings"]:
+                finding["evidence"] = copy.deepcopy(expanded)
+            check(native)
+
+    def test_preview_holds_other_subjects_rules_that_reference_the_edit(self):
+        repos, base, original = build_multi_repo_fixture(self.root)
+        for subject, layer, module in (("gateway", "service", "service/billing.py"),
+                                       ("service", "service", "service/billing.py")):
+            with self.subTest(subject=subject):
+                baseline = copy.deepcopy(base)
+                primary = baseline["rules"][0]
+                if subject == "service":
+                    # Keep the subject at the first evidence anchor for this policy.
+                    primary["repo_id"], primary["scope"] = subject, [module]
+                    path = primary["retry_policy"]["path"]
+                    path[0], path[1] = path[1], path[0]
+                other = copy.deepcopy(primary)
+                other["rule_id"] = other["retry_policy"]["id"] = "CLIENT-002"
+                other["repo_id"], other["scope"] = "client", ["client/ledger.py"]
+                baseline["rules"].append(other)
+                req = make_retry_request(repos[subject], baseline, repo_id=subject, snapshot=original["snapshot"])
+                rep = make_retry_report(repos, req, {"gateway": 2, layer: 2, "client": 0})
+                err = self.cli("preview", *self.flags(req, rep, repos), ok=False)
+                self.assertEqual(err["code"], "architecture_incomplete")
+        self.assertFalse(self.calls.exists())
+
     def test_preview_projects_owner_obligations_after_service_repair(self):
         repo, baseline = build_single_repo_fixture(self.root)
         repos = {"app": repo}
@@ -830,6 +892,13 @@ class R6RetryAmplificationPilotTests(unittest.TestCase):
         err = self.cli("preview", *self.flags(req, amb, {"app": repo}), ok=False)
         self.assertEqual(err["code"], "architecture_ambiguous_owner")
 
+        missing_owner = copy.deepcopy(rep)
+        del missing_owner["retry_assessments"][0]["retry_owner"]
+        del missing_owner["report_digest"]
+        missing_owner["report_digest"] = h(missing_owner)
+        err = self.cli("preview", *self.flags(req, missing_owner, {"app": repo}), ok=False)
+        self.assertEqual(err["code"], "architecture_schema_invalid")
+
         # Hold: missing peer repo in snapshot/policy
         missing_peer_base = copy.deepcopy(baseline)
         missing_peer_base["rules"][0]["peer"] = "missing-peer"
@@ -926,6 +995,25 @@ class R6RetryAmplificationPilotTests(unittest.TestCase):
         self.assertEqual(observed_review["retry_assessment"]["after_bound"], 3)
         self.assertEqual(observed_review["retry_assessment"]["bound_status"], "proven")
         self.assertEqual(observed_review["retry_assessment"]["policy_digest"], h(baseline["rules"][0]["retry_policy"]))
+
+        for change in ("owner_removed", "owner_predicate", "excluded_layer"):
+            with self.subTest(change=change):
+                changed = make_retry_report(
+                    {"app": candidate}, after_req,
+                    {"gateway": 0, "service": 0, "http-client": 0 if change == "owner_removed" else 2},
+                    previous_bound=9, comparison_status="resolved",
+                )
+                if change != "owner_removed":
+                    index = -1 if change == "owner_predicate" else 0
+                    changed["retry_assessments"][0]["ordered_factors"][index]["retryable_predicate"] = "timeout"
+                    del changed["report_digest"]
+                    changed["report_digest"] = h(changed)
+                args = SimpleNamespace(**dict(vars(obs_args), report=write(self.root / "changed.report.json", changed),
+                                              report_digest=changed["report_digest"]))
+                with (patch("code_sensei.architecture_observation._replay", return_value=(h("review"), {})),
+                      self.assertRaises(CodeSenseiError) as ctx):
+                    _review({}, args, view, result, self.root, rep)
+                self.assertEqual(ctx.exception.code, "architecture_reaudit_mismatch")
 
         # Negative control: missing client evidence in after report cannot qualify.
         bad_after = copy.deepcopy(after_rep)
@@ -1065,6 +1153,15 @@ class R6RetryAmplificationPilotTests(unittest.TestCase):
         with self.assertRaises(CodeSenseiError) as ctx:
             _qa_row(alias_idx, qa_binding, "after", expected_bound=3)
         self.assertEqual(ctx.exception.code, "architecture_qa_mismatch")
+        # A recognized alias on only one side is still a shape mismatch.
+        for first, alternate in (("proven_bound", "total_attempts"), ("max_total_attempts", "limit")):
+            with self.subTest(alias=alternate):
+                mixed = qa_index("after", 3, 3, "passed", "r-mixed", "a-mixed", [])
+                expected = mixed["rules"][0]["evidence"]["checks"][0]["expected"]
+                expected[alternate] = expected.pop(first)
+                with self.assertRaises(CodeSenseiError) as ctx:
+                    _qa_row(mixed, qa_binding, "after", expected_bound=3)
+                self.assertEqual(ctx.exception.code, "architecture_qa_incomplete")
         # (f) missing explicit limit key ("max_total_attempts" or "limit") in expected rejected
         no_limit_idx = qa_index("after", 3, 3, "passed", "r-after8", "a-after8", [])
         chk = no_limit_idx["rules"][0]["evidence"]["checks"][0]
@@ -1126,6 +1223,8 @@ class R6RetryAmplificationPilotTests(unittest.TestCase):
             review=dict(
                 after=[cand_pin],
                 repair_repo_id="app",
+                repair_path="service.py",
+                retry_repair=rr,
                 policy_digest=h(baseline["rules"][0]["retry_policy"]),
             ),
             portable=dict(repository=str(cand27)),
@@ -1212,6 +1311,7 @@ class R6RetryAmplificationPilotTests(unittest.TestCase):
                 after=m_after_snap,
                 repair_repo_id="service",
                 repair_path="service/billing.py",
+                retry_repair=m_view9["retry_repair"],
                 policy_digest=h(m_base["rules"][0]["retry_policy"]),
             ),
             portable=dict(repository=str(svc_cand)),

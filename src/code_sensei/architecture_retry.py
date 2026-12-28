@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+from itertools import groupby
 
 from .architecture_evidence import h, require
 from .paths import safe_relative
@@ -134,6 +135,21 @@ def validate_retry_assessment(assessment: dict, rule: dict, *, require_proven: b
     return assessment
 
 
+def validate_retry_anchors(assessment: dict, anchors: list[dict]) -> None:
+    """Match factor lines in order within Git-validated module witnesses."""
+    factors = [(f["repo"], safe_relative(f["file"]), f["line"]) for f in assessment["ordered_factors"]]
+    witnesses = [(a["repo_id"], safe_relative(a["path"]), a["line"]) for a in anchors]
+
+    def modules(rows):
+        return [endpoint for endpoint, _ in groupby((repo, path) for repo, path, _ in rows)]
+
+    # Native reports may cite the call, loop and configuration separately.
+    require(modules(factors) == modules(witnesses), "architecture_missing_endpoint")
+    remaining = iter(witnesses)
+    for factor in factors:
+        require(type(factor[2]) is int and factor in remaining, "architecture_line_mismatch")
+
+
 def validate_retry_finding(finding: dict, rule: dict, assessment: dict) -> None:
     policy = rule["retry_policy"]
     require(finding.get("bound_status") == "proven", "architecture_retry_bound_unknown")
@@ -147,16 +163,7 @@ def validate_retry_finding(finding: dict, rule: dict, assessment: dict) -> None:
     require(finding["obligations"][obligation] == "fail", "architecture_retry_invalid")
     expected_id = retry_finding_id(rule["rule_id"], policy["operation"], policy["dependency"], obligation)
     require(finding.get("finding_id") == expected_id, "architecture_disposition_mismatch")
-    anchors = finding.get("evidence") or []
-    require(len(anchors) == len(factors), "architecture_missing_endpoint")
-    for anchor, factor in zip(anchors, factors, strict=True):
-        require(
-            anchor["repo_id"] == factor["repo"]
-            and safe_relative(anchor["path"]) == safe_relative(factor["file"]),
-            "architecture_missing_endpoint",
-        )
-        if factor["line"] is not None:
-            require(anchor["line"] == factor["line"], "architecture_line_mismatch")
+    validate_retry_anchors(assessment, finding["evidence"])
 
 
 def is_retry_assessment_passing(assessment: dict, rule: dict) -> bool:
