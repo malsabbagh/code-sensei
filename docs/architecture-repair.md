@@ -62,6 +62,8 @@ One [story route](story-routing.md) reserves one attempt of three controller cal
 
 ## Observe independent results
 
+For retry amplification, save a standalone full audit for each snapshot. ReviewSensei's `--verify` rebuilds one snapshot at a time. A `--compare` export includes history that this replay cannot reproduce. Keep it separately for inspection. Code compares the two verified reports itself, including the attempt bound and the evidence for each retry layer.
+
 Use the exported `before` and `after` vectors and the unchanged baseline. Run a fresh full Review audit at the candidate revision. Build separate exact wheels and run QA on the original and candidate with the **same** independently frozen obligation. Use the original base for both build receipts and the actual binary diff for each. Keep both QA export directories intact. Use the exact Review report bytes when preparing each QA index. The native build lineage is checked at observation. The initial freeze has no build claim.
 
 ```bash

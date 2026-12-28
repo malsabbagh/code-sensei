@@ -52,8 +52,8 @@ def _replay(args, request, report, roots, work):
 def _remaining_drift(finding, original, current):
     """Block the target and all new drift, including a different rule or file.
 
-    Both reports have passed native replay. IDs include the rule, path and
-    line evidence. Unchanged unrelated findings remain outside this repair.
+    Both reports have passed native replay. Compare the actual finding and
+    its evidence, since an R6 ID can survive a change in the retry bound.
     """
     def scope(row):
         return row["repo_id"], row["rule_id"], row["scope"]
@@ -65,9 +65,18 @@ def _remaining_drift(finding, original, current):
                  if row["disposition"] == "confirmed_drift"}
     target = scope(finding)
     require(confirmed.get(key(finding)) == finding, "architecture_reaudit_mismatch")
+
+    def unchanged(row):
+        previous = confirmed.get(key(row))
+        if previous is None or "obligation" not in row:
+            return previous == row
+        # R6 comparison describes the prior snapshot, not the current violation.
+        # Retain every other field, including anchors, factors and the bound.
+        return {**previous, "comparison": None} == {**row, "comparison": None}
+
     return sorted(row["finding_id"] for row in current
                   if row["disposition"] == "confirmed_drift"
-                  and (scope(row) == target or confirmed.get(key(row)) != row))
+                  and (scope(row) == target or not unchanged(row)))
 
 
 def _retain(pending, value):

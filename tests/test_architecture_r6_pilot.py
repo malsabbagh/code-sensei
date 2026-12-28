@@ -455,6 +455,9 @@ stage = payload["stage"]
 with (root / "calls").open("a") as f:
     f.write(stage + "\n")
 target = "service.py"
+if MODE == "fix_sibling":
+    target = "service/billing.py"
+    FIXED_SERVICE = "MAX_RETRIES = 0\n"
 if stage == "ImplementationPlanner":
     value = dict(
         summary="Remove redundant service retry loop only",
@@ -537,7 +540,7 @@ def make_manager(root: Path, req: dict, rep: dict, finding: dict, *, target_repo
     )
 
 
-def build_multi_repo_fixture(root: Path):
+def build_multi_repo_fixture(root: Path, *, client_retries: int = 2):
     """Multi-repo gateway -> service -> client matching ReviewSensei #900 topology."""
     repos = {}
     for name in ("gateway", "service", "client"):
@@ -553,7 +556,10 @@ def build_multi_repo_fixture(root: Path):
     (repos["service"] / "service").mkdir()
     (repos["service"] / "service/billing.py").write_text("MAX_RETRIES = 2\n")
     (repos["client"] / "client").mkdir()
-    (repos["client"] / "client/ledger.py").write_text("MAX_RETRIES = 2\n")
+    (repos["client"] / "client/ledger.py").write_text(f"MAX_RETRIES = {client_retries}\n")
+    (repos["service"] / "check.py").write_text(
+        "from service.billing import MAX_RETRIES\nassert MAX_RETRIES == 0\n"
+    )
     for repo in repos.values():
         git(repo, "add", ".")
         git(repo, "commit", "-qm", "init")
@@ -1104,6 +1110,15 @@ class R6RetryAmplificationPilotTests(unittest.TestCase):
         after_qa.update(phase="after", verifier_sha256=h("qa"))
         self.assertEqual(_qa_transition(before_qa, after_qa), "passed")
 
+        # A failing row alone cannot demonstrate recovery with a different oracle.
+        moved = qa_index("before", 9, 3, "failed", "r-before", "a-before", before_ids)
+        moved["rules"][0]["evidence"]["checks"][0]["expected"]["proven_bound"] = 10
+        moved_before = _qa_row(moved, qa_binding, "before", expected_bound=9)
+        moved_before.update(phase="before", verifier_sha256=h("qa"))
+        with self.assertRaises(CodeSenseiError) as ctx:
+            _qa_transition(moved_before, after_qa)
+        self.assertEqual(ctx.exception.code, "architecture_oracle_mismatch")
+
         # Negative control: swapped/reused pre-fix receipt cannot qualify.
         swapped_after = _qa_row(qa_index("after", 3, 3, "passed", "r-before", "a-after", []),
                                 qa_binding, "after", expected_bound=3)
@@ -1318,33 +1333,39 @@ class R6RetryAmplificationPilotTests(unittest.TestCase):
         err = self.cli("preview", *self.flags(res_req, bad_cov, {"app": res_repo}), ok=False)
         self.assertEqual(err["code"], "architecture_invalid")
 
-        # 5. Multi-repo _review (RS-987455) re-audits subject gateway against repaired sibling service tree.
-        svc_cand = multi_root / "svc_cand"
-        git(repos["service"], "worktree", "add", "--detach", "-q", str(svc_cand), "HEAD")
-        (svc_cand / "service/billing.py").write_text("MAX_RETRIES = 0\n")
-        git(svc_cand, "add", "service/billing.py")
-        git(svc_cand, "commit", "-qm", "remove redundant service retries")
+        # 5. Exercise the public CLI from gateway audit to a frozen service-only edit.
+        multi_root = self.root / "multi-9"
+        repos, m_base, m_req = build_multi_repo_fixture(multi_root, client_retries=0)
+        write_r6_provider(self.root, mode="fix_sibling")
         m_rep9 = make_retry_report(repos, m_req, {"gateway": 2, "service": 2, "client": 0})
-        m_view9 = self.cli("preview", *self.flags(m_req, m_rep9, repos))
+        flags = self.flags(m_req, m_rep9, repos)
+        m_view9 = self.cli("preview", *flags)
+        plan = make_plan(multi_root, m_view9, key="sibling", repo_name="service")
+        flags.extend(["--plan", str(write(self.root / "sibling.plan.json", plan)), "--key", "sibling"])
+        approved = self.cli("preview", *flags)
+        frozen = self.cli("run", *flags, "--approve", approved["approval_sha256"])
+        self.assertEqual(frozen["state"], "candidate_frozen")
+        self.assertEqual(frozen["subject"]["repo"], "service")
+        self.assertEqual(frozen["subject"]["base_commit"], git(repos["service"], "rev-parse", "HEAD"))
+        svc_cand = Path(frozen["portable"]["repository"])
+        self.assertEqual(git(svc_cand, "diff", "--name-only", frozen["subject"]["base_commit"], "HEAD"),
+                         "service/billing.py")
         svc_pin = _pin(svc_cand, "service")
         m_after_snap = [svc_pin if p["repo_id"] == "service" else p for p in m_req["snapshot"]]
+        self.assertNotEqual(m_after_snap, m_req["snapshot"])
+        for key in ("review", "qa"):
+            self.assertEqual(frozen[key]["before"], m_req["snapshot"])
+            self.assertEqual(frozen[key]["after"], m_after_snap)
+            self.assertEqual(frozen[key]["repair_repo_id"], "service")
+        for pin in m_req["snapshot"]:
+            self.assertEqual(_pin(repos[pin["repo_id"]], pin["repo_id"]), pin)
         m_after_req = make_retry_request(repos["gateway"], m_base, repo_id="gateway",
                                          snapshot=m_after_snap, evaluated_at="2026-12-26T01:00:00Z")
         m_after_repos = dict(repos, service=svc_cand)
+        # Native --verify replays a standalone full audit for each snapshot.
         m_after_rep = make_retry_report(m_after_repos, m_after_req,
-                                        {"gateway": 2, "service": 0, "client": 0},
-                                        previous_bound=9, comparison_status="resolved")
-        m_fake_result = dict(
-            review=dict(
-                after=m_after_snap,
-                repair_repo_id="service",
-                repair_path="service/billing.py",
-                retry_repair=m_view9["retry_repair"],
-                policy_digest=h(m_base["rules"][0]["retry_policy"]),
-            ),
-            portable=dict(repository=str(svc_cand)),
-            subject=dict(repo="service", candidate_commit=svc_pin["commit"], candidate_tree=svc_pin["tree"]),
-        )
+                                        {"gateway": 2, "service": 0, "client": 0})
+        self.assertIsNone(m_after_rep["retry_assessments"][0]["comparison"])
         m_obs_args = SimpleNamespace(
             request=write(self.root / "m_after.request.json", m_after_req),
             report=write(self.root / "m_after.report.json", m_after_rep),
@@ -1352,7 +1373,7 @@ class R6RetryAmplificationPilotTests(unittest.TestCase):
             report_digest=m_after_rep["report_digest"],
         )
         with patch("code_sensei.architecture_observation._replay", return_value=(h("review"), {})):
-            m_observed = _review({}, m_obs_args, m_view9, m_fake_result, self.root, m_rep9)
+            m_observed = _review({}, m_obs_args, m_view9, frozen, self.root, m_rep9)
         self.assertEqual(m_observed["status"], "passed")
         self.assertEqual(m_observed["retry_assessment"]["before_bound"], 9)
         self.assertEqual(m_observed["retry_assessment"]["after_bound"], 3)
@@ -1382,7 +1403,7 @@ class R6RetryAmplificationPilotTests(unittest.TestCase):
         )
         with (patch("code_sensei.architecture_observation._replay", return_value=(h("review"), {})) as replay,
               self.assertRaises(CodeSenseiError) as ctx):
-            _review({}, args, sibling_view, m_fake_result, self.root, before_report)
+            _review({}, args, sibling_view, frozen, self.root, before_report)
         self.assertEqual(ctx.exception.code, "architecture_incomplete")
         replay.assert_not_called()
 

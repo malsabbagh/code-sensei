@@ -571,6 +571,15 @@ class IndependentObservations(unittest.TestCase):
                      dict(target, rule_id="other", scope="independent.py", finding_id="e")):
             self.assertEqual(_remaining_drift(target, original, [item]), [item["finding_id"]])
 
+        retry = dict(prior, rule_id="other-retry", obligation="budget", proven_bound=9,
+                     comparison={"status": "introduced", "previous_bound": 3})
+        same = dict(retry, comparison={"status": "unchanged", "previous_bound": 9})
+        self.assertEqual(_remaining_drift(target, [target, retry], [same]), [])
+        for changed in (dict(same, proven_bound=27), dict(same, obligation="owner"),
+                        dict(same, evidence=[]), dict(same, ordered_factors=[])):
+            self.assertEqual(_remaining_drift(target, [target, retry], [changed]), ["b"])
+        self.assertEqual(_remaining_drift(retry, [retry], [same]), ["b"])
+
     def test_guarded_stages_reject_reuse_before_work(self):
         from code_sensei.staged_runner import run_staged_workflow
         from uuid import uuid4
