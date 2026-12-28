@@ -102,6 +102,7 @@ def validate_retry_assessment(assessment: dict, rule: dict, *, require_proven: b
     require(isinstance(factors, list) and len(factors) == len(path) and len(factors) >= 1,
             "architecture_retry_incomplete_path")
     owner_count = 0
+    budget_ids = set()
     for factor, step in zip(factors, path, strict=True):
         require(
             factor.get("layer") == step["layer"]
@@ -121,6 +122,14 @@ def validate_retry_assessment(assessment: dict, rule: dict, *, require_proven: b
         )
         expected_normalized = raw_value if raw_unit == "attempts" else raw_value + 1
         require(normalized == expected_normalized, "architecture_retry_invalid")
+        # Multiplying per-layer limits requires independent, known retry budgets.
+        budget_scope = factor.get("budget_scope")
+        require(budget_scope in ("local", "none"), "architecture_retry_invalid")
+        budget_id = factor.get("budget_id")
+        if budget_id is not None:
+            require(type(budget_id) is str and bool(budget_id.strip()) and budget_id not in budget_ids,
+                    "architecture_retry_invalid")
+            budget_ids.add(budget_id)
         # A declared non-retryable failure cannot multiply this pilot's bound.
         require(factor.get("retryable_predicate") != "non_retryable" or normalized == 1,
                 "architecture_retry_invalid")

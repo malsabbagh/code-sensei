@@ -1241,6 +1241,34 @@ class R6RetryAmplificationPilotTests(unittest.TestCase):
         err = self.cli("preview", *self.flags(req, dirty_proven, {"app": repo}), ok=False)
         self.assertEqual(err["code"], "architecture_retry_invalid")
 
+        # Hold: shared or unknown retry budgets cannot be multiplied as independent bounds.
+        def _with_budgets(specs):
+            candidate = copy.deepcopy(rep)
+            for idx, (scope, budget_id) in enumerate(specs):
+                candidate["retry_assessments"][0]["ordered_factors"][idx]["budget_scope"] = scope
+                if budget_id is None:
+                    candidate["retry_assessments"][0]["ordered_factors"][idx].pop("budget_id", None)
+                else:
+                    candidate["retry_assessments"][0]["ordered_factors"][idx]["budget_id"] = budget_id
+            for f in candidate["findings"]:
+                f["ordered_factors"] = copy.deepcopy(candidate["retry_assessments"][0]["ordered_factors"])
+            candidate.pop("report_digest")
+            candidate["report_digest"] = h(candidate)
+            return candidate
+
+        for label, specs in (
+            ("shared_budget_id", [("none", None), ("shared", "pool-1"), ("shared", "pool-1")]),
+            ("local_colliding_budget_id", [("none", None), ("local", "pool-1"), ("local", "pool-1")]),
+            ("unknown_scope_proven", [("none", None), ("unknown", None), ("local", None)]),
+        ):
+            with self.subTest(budget_case=label):
+                bad_budget = _with_budgets(specs)
+                err = self.cli("preview", *self.flags(req, bad_budget, {"app": repo}), ok=False)
+                self.assertEqual(err["code"], "architecture_retry_invalid")
+        distinct_budget = _with_budgets([("none", None), ("local", "svc-pool"), ("local", "client-pool")])
+        self.assertEqual(self.cli("preview", *self.flags(req, distinct_budget, {"app": repo}))["retry_repair"]["original_bound"], 9)
+        self.assertFalse(self.calls.exists())
+
     def test_execute_9_to_3_and_scope_enforcement_153_154_155(self):
         repo, baseline = build_single_repo_fixture(self.root)
         req = make_retry_request(repo, baseline)
@@ -1848,10 +1876,47 @@ class R6RetryAmplificationPilotTests(unittest.TestCase):
         self.assertEqual(replaced, dict(after, propagated_last_failure=False))
         self.assertEqual(mutated, dict(after, outgoing_failure={"error": "TimeoutError", "error_code": "changed in place"}))
 
+        # The captured pre-fix service raises its own TimeoutError("exhausted")
+        # instead of re-raising the downstream exception. Because the gateway
+        # masks both versions as TimeoutError("exhausted"), before QA must fail.
+        self.assertIs(before["propagated_last_failure"], False)
+        self.assertEqual(before["injected_failure"], {"error": "TimeoutError", "error_code": "fixed failure"})
+        self.assertEqual(before["outgoing_failure"], {"error": "TimeoutError", "error_code": "exhausted"})
+        unverified_before = write_qa_export(self.root, frozen["qa"], "before", before_sha, before_count,
+                                            final_error=before, success=before_success)
+        self.assertEqual(self.cli("observe", *qa_args, *unverified_before, ok=False)["code"],
+                         "architecture_qa_final_error_required")
+
+        # Run a pre-fix 9-attempt service probe that already propagates the
+        # downstream failure so the positive observation exercises a retry-only repair.
+        preserving_service = self.root / "preserving-service"
+        shutil.copytree(repos["service"], preserving_service)
+        (preserving_service / "service/billing.py").write_text(
+            "from client.ledger import post_ledger\n"
+            "import time\n"
+            "import random\n\n"
+            'RETRY_POLICY = {"retries": 2}\n\n'
+            "def charge_ledger(payload):\n"
+            "    last_error = None\n"
+            '    for _ in range(RETRY_POLICY["retries"] + 1):\n'
+            "        try:\n"
+            "            return post_ledger(payload)\n"
+            "        except TimeoutError as exc:\n"
+            "            last_error = exc\n"
+            "            time.sleep(random.uniform(0.000001, 0.000002))\n"
+            "    raise last_error\n"
+        )
+        git(preserving_service, "commit", "-qam", "Propagate last failure before retry repair")
+        before_ok, before_ok_success = observe_service({**repos, "service": preserving_service})
+        before_ok_count = measured_count(before_ok)
+        self.assertEqual(before_ok_count["proven_bound"], 9)
+        self.assertEqual(before_ok, after)
+        self.assertEqual(before_ok_success, success)
+
         # Only original QA can be inspected without a new candidate Review.
         # Use an exact index pin for each case and keep the saved nine-attempt path.
-        original = write_qa_export(self.root, frozen["qa"], "before", before_sha, before_count,
-                                   final_error=before, success=before_success)
+        original = write_qa_export(self.root, frozen["qa"], "before", before_sha, before_ok_count,
+                                   final_error=before_ok, success=before_ok_success)
         partial_result = self.cli("observe", *qa_args, *original, ok=False)
         self.assertEqual(partial_result["state"], "incomplete")
         self.assertEqual(partial_result["qa"]["status"], "incomplete")
@@ -1862,8 +1927,8 @@ class R6RetryAmplificationPilotTests(unittest.TestCase):
         candidate_receipt = json.loads(Path(candidate[1]).read_bytes())["rules"][0]["evidence"]["receipt_sha256"]
         self.assertEqual(self.cli("observe", *qa_args, *original, *candidate, ok=False)["code"],
                          "architecture_reaudit_incomplete")
-        unrelated = write_qa_export(self.root, frozen["qa"], "before", before_sha, dict(before_count, proven_bound=27),
-                                    final_error=before, success=before_success)
+        unrelated = write_qa_export(self.root, frozen["qa"], "before", before_sha, dict(before_ok_count, proven_bound=27),
+                                    final_error=before_ok, success=before_ok_success)
         self.assertEqual(self.cli("observe", *qa_args, *unrelated, ok=False)["code"], "architecture_qa_mismatch")
 
         # Keep the service build receipt byte-for-byte identical. The Code
@@ -1878,13 +1943,30 @@ class R6RetryAmplificationPilotTests(unittest.TestCase):
                     _qa_row(changed, frozen["qa"], "before", expected_bound=9)
                 self.assertEqual(ctx.exception.code, "architecture_qa_mismatch")
 
-        def observe(*, original_count=before_count, count=after_count, receipt_repo="service",
-                    final_error=after, outcome=success, ok=True):
+        def observe(*, original_count=before_ok_count, count=after_count, receipt_repo="service",
+                    original_final_error=before_ok, final_error=after, outcome=success, ok=True):
             original = write_qa_export(self.root, frozen["qa"], "before", before_sha, original_count,
-                                       final_error=before, success=before_success)
+                                       final_error=original_final_error, success=before_ok_success)
             candidate = write_qa_export(self.root, frozen["qa"], "after", after_sha, count,
                                         receipt_repo=receipt_repo, final_error=final_error, success=outcome)
             return self.cli("observe", *observe_args, *original, *candidate, ok=ok)
+
+        # If the original service translated or replaced the downstream failure
+        # while the gateway masked both versions as the same public error, the
+        # before phase cannot establish a retry-only repair.
+        translated_before = dict(
+            before_ok,
+            propagated_last_failure=False,
+            outgoing_failure={"error": "RuntimeError", "error_code": "service_translated"},
+        )
+        for bad_before in (
+            dict(before_ok, propagated_last_failure=False),
+            dict(before_ok, outgoing_failure={"error": "TimeoutError", "error_code": "changed in place"}),
+            translated_before,
+        ):
+            with self.subTest(masked_before_failure=bad_before):
+                self.assertEqual(observe(original_final_error=bad_before, ok=False)["code"],
+                                 "architecture_qa_final_error_required")
 
         # Each control has a freshly pinned context and index, so failures must
         # come from the service lineage or Review bound, not a stale file hash.

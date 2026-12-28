@@ -228,8 +228,8 @@ def _qa_retry_behavior(binding, phase, check_id, observed, expected):
             and type(observed.get("propagated_last_failure")) is bool
             and all(type(expected.get(key)) is str and expected[key].strip()
                     and type(observed.get(key)) is str and observed[key].strip()
-                    and (phase != "before" or observed[key] == expected[key])
-                    for key in ("error", "error_code")), code)
+                    for key in ("error", "error_code"))
+            and (phase != "before" or h(expected) == h(observed)), code)
 
 
 def _qa_row(index, binding, phase, expected_bound=None):
