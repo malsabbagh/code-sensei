@@ -10,6 +10,7 @@ from decimal import Decimal
 
 from ..errors import CodeSenseiError
 from ..provider_wire import loads_wire
+from ..validation import canonical_bytes
 from .claude_local_config import FORMATTER_ASSISTANT_MODEL, FORMATTER_MODEL, FORMATTER_VERSION
 
 FORMATTER = "StructuredOutput"
@@ -42,6 +43,27 @@ def _inventory(value, expected):
 
 def _count(value):
     return type(value) is int and value >= 0
+
+
+def minimum_record_costs(init, terminal, echo_overhead):
+    """Minimum bytes and proposal copies for the four required formatter records."""
+    init = dict(init, uuid="1", claude_code_version=FORMATTER_VERSION,
+                tools=[FORMATTER], permissionMode="dontAsk", mcp_servers=[], plugins=[], skills=[],
+                slash_commands=[], agents=sorted(_AGENTS), capabilities=sorted(_CAPABILITIES))
+    base = {"session_id": init["session_id"], "parent_tool_use_id": None, "timestamp": 0}
+    call = dict(base, type="assistant", uuid="2", message={
+        "id": "a", "type": "message", "role": "assistant", "model": FORMATTER_ASSISTANT_MODEL,
+        "usage": {"input_tokens": 0, "output_tokens": 0}, "context_management": None,
+        "content": [{"type": "tool_use", "id": "call_a", "name": FORMATTER, "input": None}]})
+    ack = dict(base, type="user", uuid="3", tool_use_result=_ACK, message={"role": "user", "content": [
+        {"type": "tool_result", "tool_use_id": "call_a", "content": _ACK}]})
+    model_usage = dict.fromkeys(_MODEL_COUNTS, 0)
+    model_usage.update(webSearchRequests=0, costUSD=0, canonicalModel=FORMATTER_MODEL, provider="firstParty")
+    terminal = dict(terminal, uuid="4", api_error_status=None, terminal_reason="completed",
+                    stop_reason="tool_use", num_turns=2, result="", modelUsage={FORMATTER_MODEL: model_usage},
+                    usage={"iterations": [], "server_tool_use": {"web_search_requests": 0, "web_fetch_requests": 0}})
+    return [(len(canonical_bytes(init)), 0), (len(canonical_bytes(call)) - len(b"null"), 1),
+            (len(canonical_bytes(ack)), 0), (len(canonical_bytes(terminal)) - len(b"null") + echo_overhead, 2)]
 
 
 class SchemaFormatter:

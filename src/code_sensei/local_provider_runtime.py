@@ -17,16 +17,17 @@ import uuid
 
 from .artifact_io import read_regular, _parent, _unchanged_directories
 from .errors import CodeSenseiError
-from .local_provider_artifacts import validate_response
+from .local_provider_artifacts import _blob, proposal_shapes, validate_response
 from .local_sanitizer import privacy_task
 from .local_provider_capture import PrivateCapture
 from .local_provider_contract import ProviderLimits
-from .local_provider_tasks import prepare_task, render_prompt, verify_task
+from .local_provider_tasks import (MAX_WRITABLE_PATHS, TASK_DEFAULTS, codex_git_entry_floor,
+                                   prepare_task, render_prompt, task_limits_for, verify_task)
 from .process import ProcessBoundaryError, fingerprint, minimal_environment, run_bounded
 from .sanitization import SANITIZATION_MODES, SanitizationSession
 from .store import identifier, key_check, now
 from .supervised_pilot import _destination, _write
-from .validation import canonical_bytes, digest, loads, screen_sensitive
+from .validation import MAX_DOCUMENT_BYTES, canonical_bytes, digest, loads, screen_sensitive
 
 PROVIDERS = frozenset({"codex", "antigravity", "claude-code"})
 _FORMAT = "configured-provider-profile/1"
@@ -180,26 +181,221 @@ def _resolve_sanitization_mode(request, override=None):
     return mode
 
 
+def _observe_request(config, request, *, session, mode, measurements=None):
+    if type(request) is not dict:
+        _fail("provider_task_invalid", "Supply a scoped repository task request.")
+    required = {"repository", "base_commit", "task", "writable_paths"}
+    optional = {"read_paths", "artifact_format", "sanitization_mode", "task_limits"}
+    if not required <= set(request) or set(request) - required - optional:
+        _fail("provider_task_invalid", "Declare repository, base, task and writable paths; reference paths remain read-only.")
+    if "task_limits" in request:
+        task_limits_for(request)
+    sanitization_mode = _resolve_sanitization_mode(request, mode)
+    inner = config["adapter_configuration"]
+    return prepare_task(request["repository"], base_commit=request["base_commit"], task=request["task"],
+        provider=config["provider"], backend=inner.get("backend"), model=inner["model"],
+        reasoning_effort=inner.get("effort"), context_policy=inner["context"],
+        writable_paths=request["writable_paths"], read_paths=request.get("read_paths", []),
+        artifact_format=request.get("artifact_format", "file-replacements/1"),
+        sanitization_mode=sanitization_mode, sanitization_session=session, task_limits=request.get("task_limits"),
+        _measurements=measurements)
+
+
+def _projected_git_objects(files):
+    """Return distinct (blob_oids, tree_oids) for the projected Git snapshot."""
+    entries = {"": []}
+    subdirs = {"": set()}
+    blobs = set()
+    for path, snapshot in files.items():
+        oid = _blob(snapshot["content"].encode("utf-8"))
+        blobs.add(oid)
+        parent, _, name = path.rpartition("/")
+        raw_name = name.encode("utf-8")
+        entries.setdefault(parent, []).append(
+            (raw_name, snapshot["git_mode"].encode("ascii"), raw_name, oid)
+        )
+        while parent:
+            grandparent, _, dirname = parent.rpartition("/")
+            entries.setdefault(parent, [])
+            subdirs.setdefault(parent, set())
+            subdirs.setdefault(grandparent, set()).add((dirname, parent))
+            parent = grandparent
+    tree_oid_by_dir = {}
+    trees = set()
+    for directory in sorted(entries, key=lambda item: (bool(item), item.count("/")), reverse=True):
+        children = entries[directory]
+        for dirname, child_path in subdirs.get(directory, ()):
+            raw_name = dirname.encode("utf-8")
+            children.append((raw_name + b"/", b"40000", raw_name, tree_oid_by_dir[child_path]))
+        body = b"".join(mode + b" " + name + b"\0" + bytes.fromhex(oid)
+                        for _, mode, name, oid in sorted(children))
+        oid = hashlib.sha1(b"tree " + str(len(body)).encode("ascii") + b"\0" + body).hexdigest()
+        tree_oid_by_dir[directory] = oid
+        trees.add(oid)
+    return blobs, trees
+
+
+def _workspace_entry_floor(plan, *, limit=None):
+    """Count selected files, their distinct parents and mandatory Git entries."""
+    files = {path: snapshot for role in ("read_context", "writable_outputs")
+             for path, snapshot in plan[role].items() if snapshot is not None}
+    entries_count = 0
+    previous = ""
+    for path in sorted(files):
+        # Sorted paths sharing a directory are adjacent. Count only complete
+        # directory prefixes, without allocating a string for every ancestor.
+        entries_count += 1 + path.count("/") - os.path.commonprefix((previous, path)).count("/")
+        previous = path
+    floor = entries_count + codex_git_entry_floor(int(bool(files)))
+    if limit is not None and floor > limit:
+        return floor
+    # The workspace stores projected bytes, which can differ from source blobs.
+    blobs, trees = _projected_git_objects(files)
+    buckets = {oid[:2] for oid in blobs | trees}
+    return entries_count + codex_git_entry_floor(len(blobs), object_directories=max(1, len(buckets)),
+                                                 tree_count=len(trees))
+
+
+def _capacity(store, config, plan, *, output=None):
+    """Prove impossible local envelopes only. Actual provider framing can cost more."""
+    _adapters().check_artifact_format(config["provider"], plan["artifact_format"])
+    selected = config["limits"]
+    patch_limit = _adapters().patch_limit(config["format"])
+    shapes = proposal_shapes(plan, patch_limit=patch_limit)
+    reserve = task_limits_for(plan)["min_proposal_bytes"]
+    # The default run directory has fixed UUID width. Antigravity must echo
+    # the actual workspace and schema, including any custom output path.
+    workspace = None
+    if config["provider"] == "antigravity":
+        root = (store.root / "provider-output" / str(uuid.UUID(int=0)) if output is None
+                else _destination(output))
+        workspace = root / "workspace"
+    separate = config["provider"] == "codex"
+    by_echo = {}
+
+    def measure(shape, size, *, patch_target=patch_limit):
+        patch_bytes, extra = shape.patch_cost(size, patch_target)
+        echo = shape.echo_overhead + extra
+        if echo not in by_echo:
+            by_echo[echo] = _adapters().minimum_record_costs(config, plan, workspace, echo_overhead=echo)
+        limit, wire, needed = _record_capacity(selected, by_echo[echo], size, separate)
+        blocked = [key for key, amount in needed.items() if selected[key] < amount]
+        if patch_bytes > patch_limit:
+            blocked.append("patch_limit_bytes")
+        return limit, blocked, needed, wire, patch_bytes
+
+    choices = []
+    ceiling = 0
+    for shape in shapes:
+        required = max(shape.minimum_bytes, reserve) if shape.can_grow else shape.minimum_bytes
+        limit, blocked, needed, wire, patch_bytes = measure(shape, shape.minimum_bytes)
+        if not blocked and limit > ceiling:
+            high = limit if shape.can_grow else shape.minimum_bytes
+            # The patch and the echoed record grow monotonically. Usually
+            # the wire ceiling itself fits. Search only when they interact.
+            if high > shape.minimum_bytes and measure(shape, high)[1]:
+                low = shape.minimum_bytes
+                while low < high:
+                    mid = (low + high + 1) // 2
+                    if measure(shape, mid)[1]:
+                        high = mid - 1
+                    else:
+                        low = mid
+            ceiling = max(ceiling, high)
+        if required >= reserve:
+            if required != shape.minimum_bytes:
+                _, blocked, needed, wire, patch_bytes = measure(shape, required)
+            choices.append((blocked, needed, wire, patch_bytes))
+            if patch_bytes >= patch_limit:
+                # At the patch boundary a less escaped proposal can avoid
+                # wire shortfalls. Each escape traded for two plain bytes
+                # saves one echo byte and costs one extra patch byte.
+                over = max(needed[key] - selected[key] for key in ("max_record_bytes", "max_output_bytes"))
+                if over > 0:
+                    # Compare diagnostics only. Both candidates are checked
+                    # against the original limits and cannot raise the ceiling.
+                    choices.append(measure(shape, required, patch_target=patch_bytes + over)[1:])
+    # Report the requirements of a single achievable response. If none fit,
+    # prefer fewer shortfalls and, on a tie, keep the existing patch profile.
+    blocked, needed, wire, patch_bytes = min(choices, key=lambda item: (
+        len(item[0]), "patch_limit_bytes" in item[0],
+        item[1]["max_proposal_bytes"], item[1]["max_output_bytes"], item[3]))
+    workspace_limits = {}
+    if config["provider"] == "codex":
+        from .local_provider_workspace import _MAX_ENTRIES
+
+        entries = _workspace_entry_floor(plan, limit=_MAX_ENTRIES)
+        workspace_limits = {"workspace_entry_limit": _MAX_ENTRIES, "required_workspace_entries": entries}
+        if entries > _MAX_ENTRIES:
+            blocked.append("workspace_entry_limit")
+    return {**workspace_limits, "envelope_lower_bound_bytes": shapes[0].minimum_bytes,
+            "required_proposal_bytes": needed["max_proposal_bytes"],
+            "proposal_ceiling_bytes": ceiling,
+            "result_wire_limit_bytes": wire, "separate_result_file": separate,
+            "patch_limit_bytes": patch_limit, "required_patch_bytes": patch_bytes,
+            "prompt_limit_bytes": MAX_DOCUMENT_BYTES, "plan_limit_bytes": MAX_DOCUMENT_BYTES,
+            "max_writable_paths": MAX_WRITABLE_PATHS, "required_minimum": needed,
+            "blocking_limits": blocked}
+
+
+def capacity_shortfalls(limits, capacity):
+    """Yield the name, effective limit and requirement for each local blocker."""
+    for name in capacity["blocking_limits"]:
+        if name == "patch_limit_bytes":
+            yield name, capacity["patch_limit_bytes"], capacity["required_patch_bytes"]
+        elif name == "workspace_entry_limit":
+            yield name, capacity[name], capacity["required_workspace_entries"]
+        else:
+            yield name, limits[name], capacity["required_minimum"][name]
+
+
+def _record_capacity(selected, costs, required, separate):
+    capture_overhead = sum(fixed + 1 for fixed, _ in costs)
+    copies = sum(count for _, count in costs) + int(separate)
+    largest_record = max(fixed + count * required for fixed, count in costs)
+    wire = selected["max_record_bytes"]
+    if separate:
+        wire = min(wire, _adapters().MAX_CODEX_RESULT_BYTES)
+        largest_record = max(largest_record, required)
+    ceiling = min(selected["max_proposal_bytes"], wire,
+                  (selected["max_output_bytes"] - capture_overhead) // copies)
+    for fixed, count in costs:
+        if count:
+            ceiling = min(ceiling, (wire - fixed) // count)
+        elif fixed > wire:
+            ceiling = 0
+    if selected["max_protocol_records"] < len(costs):
+        ceiling = 0
+    needed = {"max_proposal_bytes": required, "max_record_bytes": largest_record,
+              "max_output_bytes": required * copies + capture_overhead, "max_protocol_records": len(costs)}
+    return max(0, ceiling), wire, needed
+
+
+def _outbound_prompt(plan):
+    # One projection of the prepared plan, including instructions, framing and final LF.
+    with privacy_task():
+        return render_prompt(plan)
+
+
 def prepare(store, provider, *, request, _sanitization_session=None, _sanitization_mode=None,
-            _route_configuration_digest=None):
+            _route_configuration_digest=None, _prompt_out=None, _output=None):
     """Observe explicit source roles. No output, claim or provider subprocess."""
     config = _configuration(store, provider)
     if _route_configuration_digest is not None and config["digest"] != _route_configuration_digest:
         _fail("provider_configuration_changed", "The selected model configuration changed before planning.")
-    if type(request) is not dict:
-        _fail("provider_task_invalid", "Supply a scoped repository task request.")
-    required = {"repository", "base_commit", "task", "writable_paths"}
-    optional = {"read_paths", "artifact_format", "sanitization_mode"}
-    if not required <= set(request) or set(request) - required - optional:
-        _fail("provider_task_invalid", "Declare repository, base, task and writable paths; reference paths remain read-only.")
-    sanitization_mode = _resolve_sanitization_mode(request, _sanitization_mode)
-    inner = config["adapter_configuration"]
-    plan = prepare_task(request["repository"], base_commit=request["base_commit"], task=request["task"],
-        provider=provider, backend=inner.get("backend"), model=inner["model"],
-        reasoning_effort=inner.get("effort"), context_policy=inner["context"],
-        writable_paths=request["writable_paths"], read_paths=request.get("read_paths", []),
-        artifact_format=request.get("artifact_format", "file-replacements/1"),
-        sanitization_mode=sanitization_mode, sanitization_session=_sanitization_session)
+    plan = _observe_request(config, request, session=_sanitization_session, mode=_sanitization_mode)
+    capacity = _capacity(store, config, plan, output=_output)
+    if capacity["blocking_limits"]:
+        reasons = ", ".join(f"{key}={actual} requires at least {required}"
+                            for key, actual, required in capacity_shortfalls(config["limits"], capacity))
+        guidance = ("Select a smaller complete workspace before submission."
+                    if "workspace_entry_limit" in capacity["blocking_limits"] else
+                    "Review provider-budget and explicitly select sufficient local capacity before submission.")
+        _fail("provider_capacity_insufficient",
+              f"{config['format']} cannot represent this task. {reasons}. {guidance}")
+    prompt = _outbound_prompt(plan)
+    if _prompt_out is not None:
+        _prompt_out.append(prompt)
     return plan
 
 
@@ -208,19 +404,28 @@ def budget(store, provider, *, request):
     _check_native_roots(store, config)
     sanitization_mode = _resolve_sanitization_mode(request)
     session = SanitizationSession(task_scope=f"budget:{provider}")
-    plan = prepare(
-        store,
-        provider,
-        request=request,
-        _sanitization_session=session if sanitization_mode == "sanitize-and-continue" else None,
-        _sanitization_mode=sanitization_mode,
-    )
-    with privacy_task():
-        prompt = render_prompt(plan)
+    sizes = {}
+    plan = _observe_request(config, request, mode=sanitization_mode, measurements=sizes,
+                            session=session if sanitization_mode == "sanitize-and-continue" else None)
+    prompt = _outbound_prompt(plan)
     limits = ProviderLimits.from_dict(config["limits"])
-    if len(prompt) > 1048576:
-        _fail("provider_prompt_too_large", "The bounded native stdin packet exceeds one MiB; select less context.")
+    chosen = plan.get("task_limits", {})
+    native_timeout = config["adapter_configuration"].get("print_timeout_seconds")
+    capacity = _capacity(store, config, plan)
     return {"provider": provider, "model_free": True, "controller_submissions": 0,
+            "state": "blocked" if capacity["blocking_limits"] else "measured",
+            "profile": config["format"], "configuration_digest": config["digest"],
+            "profile_ceilings": _adapters().profile_ceilings(config["format"]),
+            "limits_source": "configured-provider-profile.limits",
+            "task_limits": {key: {"requested": chosen.get(key), "effective": value,
+                                   "default": TASK_DEFAULTS[key],
+                                   "source": "request.task_limits" if key in chosen else "default"}
+                            for key, value in task_limits_for(plan).items()},
+            "source": {**sizes, "read_paths": len(plan["read_context"]), "writable_paths": len(plan["writable_outputs"]),
+                       "plan_bytes": len(canonical_bytes(plan))},
+            "capacity": capacity,
+            "native_print_timeout_seconds": native_timeout,
+            "effective_timeout_ceiling_seconds": min(limits.attempt_seconds, native_timeout or limits.attempt_seconds),
             "plan_digest": plan["digest"], "intent_digest": plan["intent_digest"],
             "prompt_bytes": len(prompt), "limits": limits.to_dict(),
             "response_fit_guaranteed": False, "input_echo_contract": "unknown",
@@ -358,21 +563,21 @@ def run(store, provider, *, request, output=None, _run_id=None, _admit=None, _de
     else:
         # In reject mode do not invoke any caller-supplied sanitizer backend.
         sanitization_session = SanitizationSession(task_scope=f"provider-run:{provider}:{run_id}")
+    rendered = []
     plan = prepare(
         store,
         provider,
         request=request,
+        _prompt_out=rendered,
+        _output=output,
         _sanitization_session=sanitization_session if sanitization_mode == "sanitize-and-continue" else None,
         _sanitization_mode=sanitization_mode,
-        _route_configuration_digest=_route_configuration_digest,
+        _route_configuration_digest=config["digest"],
     )
     if _admit is not None:
         _admit(config, plan)
-    # In sanitize-and-continue mode, plan is already sanitized once by prepare().
-    with privacy_task():
-        prompt = render_prompt(plan)
-    if len(prompt) > 1048576:
-        _fail("provider_prompt_too_large", "The explicit stdin packet exceeds one MiB; select less context.")
+    # Dispatch the exact bytes measured during this fresh preparation.
+    prompt, = rendered
     limits = ProviderLimits.from_dict(config["limits"])
     _check_executables(config)
     # Budget or artifact-format changes do not create fresh dispatch authority.
@@ -508,7 +713,8 @@ def run(store, provider, *, request, output=None, _run_id=None, _admit=None, _de
         result_bytes = 0
         if provider == "codex" and (control / "result.json").exists():
             remaining = max(0, limits.max_output_bytes - process["observed_output_bytes"])
-            raw = read_regular(control, "result.json", max_bytes=min(remaining, limits.max_record_bytes, 4194304), private=True)
+            result_limit = min(remaining, limits.max_record_bytes, _adapters().MAX_CODEX_RESULT_BYTES)
+            raw = read_regular(control, "result.json", max_bytes=result_limit, private=True)
             result_bytes = len(raw)
             chunk("result", raw)
         closure = capture.finalize()
@@ -541,7 +747,7 @@ def run(store, provider, *, request, output=None, _run_id=None, _admit=None, _de
                           error="provider_local_or_protocol_failure", capture=closure)
         screen_sensitive(response)
         artifact = validate_response(plan, response, max_proposal_bytes=limits.max_proposal_bytes,
-            max_patch_bytes=4*1048576 if config["format"] in {"configured-provider-profile/4", "configured-provider-profile/5"} else 1048576)
+            max_patch_bytes=_adapters().patch_limit(config["format"]))
         _write(root, "proposed.patch", artifact.patch_bytes)
         _write(root, "proposal.json", artifact.manifest_json)
         return _event(store, record, root, "proposal_ready", process=process, observation=observation,
@@ -748,6 +954,7 @@ def run_once(store, provider, *, request, output, key,
         store,
         provider,
         request=request,
+        _output=output,
         _sanitization_session=sanitization_session if sanitization_mode == "sanitize-and-continue" else None,
         _sanitization_mode=sanitization_mode,
         _route_configuration_digest=_route_configuration_digest,

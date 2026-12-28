@@ -70,6 +70,114 @@ class ClaudeFormatterTests(unittest.TestCase):
             self.assertEqual(exc.effect_outcome, "uncertain")
         return dec.finish(exit_code)
 
+    def test_four_required_records_match_the_compact_formatter_budget(self):
+        # A deletion uses fewer escaped quotes but the path makes it much
+        # larger than the empty creation. The two minima cannot be combined.
+        self.b["writable_outputs"]["much-longer-existing-filename.txt"] = {"bytes": 4, "content": "old\n"}
+        self._check_compact_budget({"new.txt": ""})
+
+    def test_requested_bytes_cannot_extend_a_fixed_size_deletion(self):
+        self.b["writable_outputs"] = {"empty.txt": {"bytes": 0, "content": ""}}
+        self._check_compact_budget({"empty.txt": "larger\n"}, reserve=True)
+
+    def test_deletion_can_still_be_the_exact_admissible_size(self):
+        self.b["writable_outputs"] = {"empty.txt": {"bytes": 0, "content": ""}}
+        self._check_compact_budget({"empty.txt": None}, reserve=True)
+
+    def test_two_deletions_may_fit_when_a_replacement_of_that_size_does_not(self):
+        self.b["writable_outputs"] = {p: {"bytes": 0, "content": ""} for p in ("a", "b")}
+        self._check_compact_budget({"a": None, "b": None}, reserve=True)
+
+    def test_patch_constrained_replacement_accounts_for_escaping_in_the_echo(self):
+        from code_sensei.local_provider_artifacts import _replacement_patch_bytes
+
+        path = "large.txt"
+        old = "x " * 519999 + "x\n"
+        snapshot = {"bytes": len(old), "content": old}
+        self.b["writable_outputs"] = {path: snapshot}
+        spare = 1048576 - _replacement_patch_bytes(path, snapshot, "\n")
+        # At this reservation seven escaped bytes are necessary to fit
+        # the patch. The formatter must also fit their second encoding.
+        self._check_compact_budget({path: "x" * (spare - 7) + "\t" * 7 + "\n"}, reserve=True)
+
+    def test_impossible_patch_does_not_manufacture_formatter_wire_shortfalls(self):
+        from code_sensei.local_provider_adapters import minimum_record_costs
+        from code_sensei.local_provider_artifacts import _replacement_patch_bytes
+        from code_sensei.local_provider_runtime import _capacity
+
+        path = "large.txt"
+        old = "x " * 519999 + "x\n"
+        snapshot = {"bytes": len(old), "content": old}
+        spare = 1048576 - _replacement_patch_bytes(path, snapshot, "\n")
+        # Even an all-tab prefix overflows by one patch byte. Replacing one
+        # tab with two ASCII characters saves a byte in the echoed record.
+        text = "xx" + "\t" * spare + "\n"
+        raw = canonical_bytes({"bundle_digest": self.b["bundle_digest"], "changes": {path: text}})
+        size = len(raw)
+        echo = len(canonical_bytes(raw.decode())) - size - 2
+        plan = {"digest": self.b["bundle_digest"], "artifact_format": "file-replacements/1",
+                "writable_outputs": {path: snapshot},
+                "task_limits": {"max_file_bytes": len(old), "max_snapshot_bytes": len(old),
+                                "min_proposal_bytes": size}}
+        costs = minimum_record_costs(self.cfg, plan, None, echo_overhead=echo)
+        records = [fixed + copies * size for fixed, copies in costs]
+        limits = self.cfg["limits"] | {"max_record_bytes": max(records), "max_output_bytes": sum(records) + 4}
+        report = _capacity(None, self.cfg | {"limits": limits}, plan)
+        self.assertEqual(report["blocking_limits"], ["patch_limit_bytes"])
+        self.assertEqual(report["required_patch_bytes"], report["patch_limit_bytes"] + 2)
+        self.assertEqual(report["required_patch_bytes"], _replacement_patch_bytes(path, snapshot, text))
+        self.assertEqual(report["required_minimum"]["max_record_bytes"], max(records))
+        self.assertEqual(report["required_minimum"]["max_output_bytes"], sum(records) + 4)
+        self.assertLess(report["proposal_ceiling_bytes"], size)
+        larger = self.cfg | {"limits": limits, "format": "configured-provider-profile/4"}
+        self.assertEqual(_capacity(None, larger, plan)["blocking_limits"], [])
+
+    def _check_compact_budget(self, changes, *, reserve=False):
+        from code_sensei.local_provider_adapters import minimum_record_costs
+        from code_sensei.local_provider_runtime import _capacity
+
+        init, call, ack, result = copy.deepcopy([self.init, self.call, self.ack, self.result])
+        proposal = {"bundle_digest": self.b["bundle_digest"], "changes": changes}
+        size = len(canonical_bytes(proposal))
+        for index, event in enumerate((init, call, ack, result)):
+            event["uuid"] = str(index)
+        call["timestamp"] = ack["timestamp"] = 0
+        call["message"].update(id="a", usage={"input_tokens": 0, "output_tokens": 0})
+        call["message"]["content"][0].update(id="call_a", input=proposal)
+        ack["message"]["content"][0]["tool_use_id"] = "call_a"
+        result.update(structured_output=proposal, result=canonical_bytes(proposal).decode())
+        del result["usage"]["output_tokens"]
+        usage = result["modelUsage"][self.selected]
+        for key in usage.keys() - {"canonicalModel", "provider"}:
+            usage[key] = 0
+        frames = list(map(canonical_bytes, (init, call, ack, result)))
+        echo_overhead = len(canonical_bytes(result["result"])) - size - 2
+        costs = minimum_record_costs(self.cfg, self.b, None, echo_overhead=echo_overhead)
+        self.assertEqual([fixed + count * size for fixed, count in costs], list(map(len, frames)))
+        plan = {"digest": self.b["bundle_digest"], "artifact_format": "file-replacements/1",
+                "writable_outputs": self.b["writable_outputs"]}
+        if reserve:
+            plan["task_limits"] = {"min_proposal_bytes": size}
+        total = sum(map(len, frames)) + 4
+        cfg = self.cfg | {"limits": self.cfg["limits"] | {"max_output_bytes": total,
+                                                        "max_record_bytes": max(map(len, frames))}}
+        report = _capacity(None, cfg, plan)
+        self.assertEqual(report["required_minimum"]["max_record_bytes"], max(map(len, frames)))
+        self.assertEqual(report["required_proposal_bytes"], size)
+        self.assertEqual(report["proposal_ceiling_bytes"], size)
+        self.assertEqual(report["required_minimum"]["max_output_bytes"], total)
+        self.assertEqual(report["blocking_limits"], [])
+        for key in ("max_output_bytes", "max_record_bytes"):
+            short = cfg | {"limits": cfg["limits"] | {key: cfg["limits"][key] - 1}}
+            held = _capacity(None, short, plan)
+            self.assertIn(key, held["blocking_limits"])
+            self.assertLess(held["proposal_ceiling_bytes"], size)
+        native = decoder(self.cfg, self.b, self.cfg["limits"] | {
+            "max_record_bytes": max(map(len, frames)), "max_protocol_records": 4,
+            "max_output_bytes": sum(map(len, frames)) + 4})
+        native.feed("stdout", b"\n".join(frames) + b"\n")
+        self.assertEqual(native.finish(0)["structured_result"], proposal)
+
     def test_one_bound_formatter_proposal_through_owned_projection(self):
         plan = adapter_invocation(self.cfg, self.b, b"synthetic")
         self.assertEqual(plan["argv"][plan["argv"].index("--tools") + 1], "")

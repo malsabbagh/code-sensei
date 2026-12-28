@@ -17,12 +17,18 @@ from .local_sanitizer import LocalSanitizer, current_sanitizer
 from .paths import contained_path
 from .sanitization import SANITIZATION_MODES, SanitizationSession
 from .supervised_pilot import _path
-from .validation import canonical_bytes, digest, screen_sensitive
+from .validation import MAX_DOCUMENT_BYTES, canonical_bytes, digest, screen_sensitive
 
 FORMAT = "configured-provider-task-plan/1"
+FORMAT_V2 = "configured-provider-task-plan/2"
 ARTIFACT_FORMATS = frozenset({"file-replacements/1", "unified-diff/1"})
 MAX_FILE_BYTES = 262144
 MAX_SNAPSHOT_BYTES = 524288
+MAX_WRITABLE_PATHS = 32  # Native response schema binding, independent of reference selection.
+TASK_DEFAULTS = {"max_read_paths": 32, "max_file_bytes": MAX_FILE_BYTES,
+                 "max_snapshot_bytes": MAX_SNAPSHOT_BYTES, "min_proposal_bytes": 0}
+_TASK_CEILINGS = {**dict.fromkeys(TASK_DEFAULTS, MAX_DOCUMENT_BYTES),
+                  "max_read_paths": 4096}  # Strict JSON list/map cardinality.
 _FIELDS = {"format", "repository_identity", "base_commit", "base_tree", "task", "provider",
            "backend", "model", "reasoning_effort", "context_policy", "artifact_format",
            "read_context", "writable_outputs", "snapshot_provenance",
@@ -31,6 +37,15 @@ _FIELDS = {"format", "repository_identity", "base_commit", "base_tree", "task", 
 
 def _fail(code, message):
     raise CodeSenseiError(code, message, exit_code=3, effect_outcome="not_sent")
+
+
+def codex_git_entry_floor(blob_count, *, object_directories=1, tree_count=1):
+    """Minimum inventory for the fresh, unpacked Git snapshot made by workspace setup."""
+    fixed = (".git", ".git/HEAD", ".git/config", ".git/index", ".git/refs",
+             ".git/refs/heads", ".git/refs/heads/code-sensei-snapshot", ".git/refs/tags",
+             ".git/objects", ".git/objects/info", ".git/objects/pack")
+    # The commit and root tree always exist, even for a new output alone.
+    return len(fixed) + object_directories + 1 + tree_count + blob_count
 
 
 def _text(value, name, maximum=256):
@@ -43,9 +58,25 @@ def _text(value, name, maximum=256):
         _fail("provider_task_invalid", f"{name} must be explicit bounded text.")
 
 
-def _paths(values):
-    if type(values) not in (list, tuple) or len(values) > 32:
-        _fail("provider_task_scope_invalid", "Select at most 32 literal paths for each role.")
+def task_limits_for(plan):
+    """Local planning choices cannot expand the configured native output envelope."""
+    if "task_limits" not in plan:
+        return TASK_DEFAULTS.copy()
+    requested = plan["task_limits"]
+    if (type(requested) is not dict or not requested or not requested.keys() <= TASK_DEFAULTS.keys()
+            or any(type(value) is not int or not 1 <= value <= _TASK_CEILINGS[key]
+                   for key, value in requested.items())):
+        _fail("provider_task_limits_invalid",
+              "Select positive task_limits for max_read_paths (up to 4096), max_file_bytes, "
+              "max_snapshot_bytes or min_proposal_bytes (up to 1048576 bytes).")
+    return TASK_DEFAULTS | requested
+
+
+def _paths(values, maximum, field):
+    if type(values) not in (list, tuple) or len(values) > maximum:
+        count = len(values) if type(values) in (list, tuple) else "invalid"
+        _fail("provider_task_scope_invalid", f"Selected {count} paths for {field}={maximum}. "
+              "Select a complete supported scope before submission.")
     for value in values:
         try:
             _path(value)
@@ -54,8 +85,9 @@ def _paths(values):
     return sorted(values)
 
 
-def _scope(read_paths, writable_paths):
-    reads, writes = _paths(read_paths), _paths(writable_paths)
+def _scope(read_paths, writable_paths, limits):
+    reads = _paths(read_paths, limits["max_read_paths"], "task_limits.max_read_paths")
+    writes = _paths(writable_paths, MAX_WRITABLE_PATHS, "native.max_writable_paths")
     if not writes:
         _fail("provider_task_outputs_missing", "Declare writable output paths, including new files, before dispatch.")
     folded = [p.casefold() for p in reads + writes]
@@ -92,30 +124,100 @@ def _repository(repository):
     return {"path": str(root.resolve()), "head": head, "identity": identity}
 
 
-def _snapshot(root, commit, relative, *, writable):
+def _check_size(size, limit, field):
+    if not 0 <= size <= limit:
+        _fail("provider_task_snapshot_limit",
+              f"Selected source requires {size} bytes, exceeding task_limits.{field}={limit}. "
+              "The complete plan and prompt must each fit one MiB.")
+
+
+def _path_batches(paths):
+    """Bound each literal Git argument list without limiting the selected scope."""
+    batch, size = [], 0
+    for path in paths:
+        width = len(os.fsencode(":(literal)" + path)) + 1
+        if batch and size + width > 32 * 1024:
+            yield batch
+            batch, size = [], 0
+        batch.append(path)
+        size += width
+    if batch:
+        yield batch
+
+
+def _tree_entries(root, commit, paths):
     from .workspace import git
-    path = contained_path(root, relative)
-    raw = git(root, "ls-tree", "-z", commit, "--", ":(literal)" + relative, binary=True)
-    if not raw:
-        if not writable or path.exists() or path.is_symlink():
-            _fail("provider_task_snapshot_missing", "Read inputs must be tracked; new outputs must actually be absent.")
-        require_absent(root, relative)
-        return None
-    records = raw.split(b"\0")
-    if len(records) != 2 or records[-1]:
-        _fail("provider_task_snapshot_invalid", "A selected path must name one Git blob.")
-    header, name = records[0].split(b"\t", 1)
-    mode, kind, oid = header.decode("ascii").split(" ")
-    if name.decode("utf-8") != relative or kind != "blob" or mode not in {"100644", "100755"}:
-        _fail("provider_task_snapshot_invalid", "Only regular tracked text blobs are supported.")
-    size = int(git(root, "cat-file", "-s", oid))
-    if not 0 <= size <= MAX_FILE_BYTES:
-        _fail("provider_task_snapshot_limit", "A selected blob exceeds the bounded source snapshot limit.")
-    data = git(root, "cat-file", "blob", oid, binary=True)
+
+    entries = {}
+    for batch in _path_batches(paths):
+        names = {os.fsencode(path): path for path in batch}
+        raw = git(root, "ls-tree", "-l", "-z", commit, "--",
+                  *(":(literal)" + path for path in batch), binary=True)
+        records = raw.split(b"\0")
+        if records.pop():
+            _fail("provider_task_snapshot_invalid", "Incomplete Git metadata for selected paths.")
+        for record in records:
+            header, _, name = record.partition(b"\t")
+            path = names.pop(name, None)
+            fields = header.split()
+            if path is None or len(fields) != 4:
+                _fail("provider_task_snapshot_invalid", "A selected path must name one Git blob.")
+            mode, kind, oid, size = fields
+            if (kind != b"blob" or mode not in {b"100644", b"100755"}
+                    or not re.fullmatch(rb"[a-f0-9]{40}", oid) or not size.isdigit()):
+                _fail("provider_task_snapshot_invalid", "Only regular tracked text blobs are supported.")
+            entries[path] = (mode.decode("ascii"), oid.decode("ascii"), int(size))
+    return entries
+
+
+def _snapshots(root, commit, reads, writes, limits):
+    """Size every selected file before fetching one bounded stream of blobs."""
+    from .workspace import _git
+
+    paths = {name: contained_path(root, name) for name in reads + writes}
+    entries = _tree_entries(root, commit, paths)
+    used = 0
+    for name, path in paths.items():
+        if name not in entries:
+            if name not in writes or path.exists() or path.is_symlink():
+                _fail("provider_task_snapshot_missing", "Read inputs must be tracked; new outputs must actually be absent.")
+            require_absent(root, name)
+            continue
+        size = entries[name][2]
+        _check_size(size, limits["max_file_bytes"], "max_file_bytes")
+        used += size
+        _check_size(used, limits["max_snapshot_bytes"], "max_snapshot_bytes")
+
+    snapshots = dict.fromkeys(paths)
+    if entries:
+        remaining = sum(len(f"{oid} blob {size}\n") + size + 1 for _, oid, size in entries.values())
+
+        def read_batch(stdin, stdout):
+            nonlocal remaining
+            for name, (mode, oid, size) in entries.items():
+                expected = f"{oid} blob {size}\n".encode("ascii")
+                stdin.write(oid.encode("ascii") + b"\n")
+                stdin.flush()
+                header = stdout.readline(len(expected) + 1)
+                remaining -= len(header)
+                if header != expected or remaining < size + 1:
+                    _fail("provider_task_snapshot_changed", "Git blob metadata changed during observation.")
+                data = stdout.read(size)
+                trailer = stdout.read(1)
+                remaining -= len(data) + len(trailer)
+                if len(data) != size or trailer != b"\n" or remaining < 0:
+                    _fail("provider_task_snapshot_changed", "Incomplete Git blob during observation.")
+                snapshots[name] = _snapshot(root, name, mode, oid, size, data, limits)
+
+        _git(root, "cat-file", "--batch", stream_reader=read_batch)
+    return {name: snapshots[name] for name in reads}, {name: snapshots[name] for name in writes}
+
+
+def _snapshot(root, relative, mode, oid, size, data, limits):
     if len(data) != size or hashlib.sha1(b"blob " + str(size).encode("ascii") + b"\0" + data).hexdigest() != oid:
         _fail("provider_task_snapshot_changed", "Git blob size changed during observation.")
     sha = hashlib.sha256(data).hexdigest()
-    actual = read_regular(root, relative, max_bytes=MAX_FILE_BYTES, expected_sha256=sha, expected_bytes=size,
+    actual = read_regular(root, relative, max_bytes=limits["max_file_bytes"], expected_sha256=sha, expected_bytes=size,
                           expected_mode=int(mode, 8) & 0o7777)
     try:
         text = actual.decode("utf-8")
@@ -134,7 +236,7 @@ def _intent(plan):
 
 def _observe_raw_plan(repository, *, base_commit, task, provider, model, reasoning_effort,
                       writable_paths, read_paths=(), backend=None, context_policy="include",
-                      artifact_format="file-replacements/1"):
+                      artifact_format="file-replacements/1", task_limits=None):
     """Observe clean selected Git text and explicit outputs without screening or writes."""
     if os.name != "posix":
         _fail("provider_task_observer_unsupported", "The current owned Git observer supports POSIX hosts.")
@@ -149,20 +251,32 @@ def _observe_raw_plan(repository, *, base_commit, task, provider, model, reasoni
         _fail("provider_task_invalid", "Select an explicit context policy.")
     if type(artifact_format) is not str or artifact_format not in ARTIFACT_FORMATS:
         _fail("provider_task_artifact_unsupported", "Select a versioned proposal representation.")
-    reads, writes = _scope(read_paths, writable_paths)
-    from .workspace import git
-    observed = _repository(repository)
-    if observed["head"] != base_commit:
-        _fail("provider_task_base_changed", "The selected checkout differs from the intended base commit.")
-    root = Path(observed["path"])
-    before = {p: _snapshot(root, base_commit, p, writable=False) for p in reads}
-    outputs = {p: _snapshot(root, base_commit, p, writable=True) for p in writes}
-    if sum(x["bytes"] for x in [*before.values(), *outputs.values()] if x is not None) > MAX_SNAPSHOT_BYTES:
-        _fail("provider_task_snapshot_limit", "Combined snapshots exceed their finite limit.")
-    if _repository(root) != observed:
-        _fail("provider_task_base_changed", "Repository identity changed during snapshot observation.")
-    return {"format": FORMAT, "repository_identity": observed["identity"], "base_commit": base_commit,
-        "base_tree": git(root, "rev-parse", base_commit + "^{tree}"), "task": task, "provider": provider,
+    options = {} if task_limits is None else {"task_limits": task_limits}
+    limits = task_limits_for(options)
+    reads, writes = _scope(read_paths, writable_paths, limits)
+    if provider == "codex":
+        from .local_provider_workspace import _MAX_ENTRIES
+
+        # Reads must exist. Until observed, they might all share one blob.
+        required = len(reads) + codex_git_entry_floor(int(bool(reads)))
+        if required > _MAX_ENTRIES:
+            _fail("provider_capacity_insufficient",
+                  f"The references and Git metadata need at least {required} entries. "
+                  f"Codex workspace_entry_limit={_MAX_ENTRIES}. Select a smaller complete scope.")
+    from .workspace import git, isolated_git
+    with isolated_git():
+        observed = _repository(repository)
+        if observed["head"] != base_commit:
+            _fail("provider_task_base_changed", "The selected checkout differs from the intended base commit.")
+        root = Path(observed["path"])
+        before, outputs = _snapshots(root, base_commit, reads, writes, limits)
+        if _repository(root) != observed:
+            _fail("provider_task_base_changed", "Repository identity changed during snapshot observation.")
+        base_tree = git(root, "rev-parse", base_commit + "^{tree}")
+    return {"format": FORMAT_V2 if options else FORMAT,
+        **({"task_limits": task_limits.copy()} if options else {}),
+        "repository_identity": observed["identity"], "base_commit": base_commit,
+        "base_tree": base_tree, "task": task, "provider": provider,
         "backend": backend, "model": model, "reasoning_effort": reasoning_effort, "context_policy": context_policy,
         "artifact_format": artifact_format, "read_context": before, "writable_outputs": outputs,
         "snapshot_provenance": "observed-selected-git", "manual_application_required": True,
@@ -191,10 +305,16 @@ def _provenance(plan):
     }
 
 
+def _snapshot_sizes(plan):
+    sizes = [s["bytes"] for role in ("read_context", "writable_outputs")
+             for s in plan[role].values() if s is not None]
+    return {"snapshot_bytes": sum(sizes), "largest_snapshot_bytes": max(sizes, default=0)}
+
+
 def prepare_task(repository, *, base_commit, task, provider, model, reasoning_effort,
                  writable_paths, read_paths=(), backend=None, context_policy="include",
                  artifact_format="file-replacements/1", sanitization_mode="reject",
-                 sanitization_session=None):
+                 sanitization_session=None, task_limits=None, _measurements=None):
     """Observe clean selected Git text and explicit outputs; perform no writes."""
     if type(sanitization_mode) is not str or sanitization_mode not in SANITIZATION_MODES:
         _fail("provider_task_invalid", "Select a supported sanitization mode.")
@@ -210,12 +330,18 @@ def prepare_task(repository, *, base_commit, task, provider, model, reasoning_ef
         backend=backend,
         context_policy=context_policy,
         artifact_format=artifact_format,
+        task_limits=task_limits,
     )
+    # Keep pre-projection counts out of the sealed plan and the model packet.
+    if _measurements is not None:
+        _measurements["original"] = _snapshot_sizes(plan)
     if sanitization_mode == "sanitize-and-continue":
+        limits = task_limits_for(plan)
         session = sanitization_session or SanitizationSession(
             task_scope=f"prepare:{provider}:{base_commit}"
         )
         plan["task"] = session.sanitize_text(plan["task"], path_label="task")
+        projected_bytes = 0
         for role in ("read_context", "writable_outputs"):
             group = plan[role]
             for rel_path in sorted(group):
@@ -227,35 +353,49 @@ def prepare_task(repository, *, base_commit, task, provider, model, reasoning_ef
                 )
                 if sanitized_content != snapshot["content"]:
                     raw = sanitized_content.encode("utf-8")
-                    if len(raw) > MAX_FILE_BYTES:
-                        _fail("provider_task_snapshot_limit", "A sanitized snapshot exceeds the bounded source snapshot limit.")
-                    group[rel_path] = {
+                    _check_size(len(raw), limits["max_file_bytes"], "max_file_bytes")
+                    snapshot = {
                         **snapshot,
                         "content": sanitized_content,
                         "sha256": hashlib.sha256(raw).hexdigest(),
                         "bytes": len(raw),
                     }
-        if sum(x["bytes"] for x in [*plan["read_context"].values(), *plan["writable_outputs"].values()] if x is not None) > MAX_SNAPSHOT_BYTES:
-            _fail("provider_task_snapshot_limit", "Combined sanitized snapshots exceed their finite limit.")
+                projected_bytes += snapshot["bytes"]
+                _check_size(projected_bytes, limits["max_snapshot_bytes"], "max_snapshot_bytes")
+                group[rel_path] = snapshot
     else:
         screen_sensitive({k: v for k, v in plan.items() if k != "repository_identity"})
-    plan["intent_digest"] = _intent(plan)
-    plan["digest"] = digest(plan)
-    canonical_bytes(plan)
+    if _measurements is not None:
+        _measurements["projected"] = _snapshot_sizes(plan)
+    try:
+        plan["intent_digest"] = _intent(plan)
+        plan["digest"] = digest(plan)
+        canonical_bytes(plan)
+    except CodeSenseiError as exc:
+        if exc.code != "document_too_large":
+            raise
+        _fail("provider_task_plan_limit",
+              "The complete task plan exceeds one MiB after JSON escaping and metadata. "
+              "Select a smaller complete task before submission.")
     return plan
 
 
 def validate_plan(plan):
     """Validate shape/integrity only, without trusting a document's source claims."""
-    if (type(plan) is not dict or set(plan) != _FIELDS or plan.get("format") != FORMAT
+    if (type(plan) is not dict or not (
+            plan.get("format") == FORMAT and set(plan) == _FIELDS
+            or plan.get("format") == FORMAT_V2 and set(plan) == _FIELDS | {"task_limits"})
             or plan.get("manual_application_required") is not True or plan.get("automatic_retry_allowed") is not False
             or plan.get("snapshot_provenance") != "observed-selected-git"):
         _fail("provider_task_plan_invalid", "A closed versioned task plan is required.")
+    # The sealed document includes the digest field that digest(plan)
+    # omits. Bound the entire plan before validating its component fields.
     canonical_bytes(plan)
     for key in ("read_context", "writable_outputs"):
         if type(plan[key]) is not dict:
             _fail("provider_task_plan_invalid", "Snapshot roles must be explicit maps.")
-    _scope(list(plan["read_context"]), list(plan["writable_outputs"]))
+    limits = task_limits_for(plan)
+    _scope(list(plan["read_context"]), list(plan["writable_outputs"]), limits)
     for key in ("repository_identity", "intent_digest", "digest"):
         if type(plan[key]) is not str or not re.fullmatch(r"[a-f0-9]{64}", plan[key]):
             _fail("provider_task_plan_invalid", "Exact plan SHA256 identities are required.")
@@ -282,15 +422,14 @@ def validate_plan(plan):
             if type(content) is not str:
                 _fail("provider_task_plan_invalid", "Source content must be text.")
             raw = content.encode("utf-8")
-            if (type(snapshot["bytes"]) is not int or snapshot["bytes"] != len(raw) or len(raw) > MAX_FILE_BYTES
+            if (type(snapshot["bytes"]) is not int or snapshot["bytes"] != len(raw) or len(raw) > limits["max_file_bytes"]
                     or snapshot["sha256"] != hashlib.sha256(raw).hexdigest()
                     or type(snapshot["git_blob"]) is not str or not re.fullmatch(r"[a-f0-9]{40}", snapshot["git_blob"])
                     or type(snapshot["git_mode"]) is not str or snapshot["git_mode"] not in {"100644", "100755"}
                     or any(ord(c) < 32 and c not in "\n\t" or ord(c) == 127 for c in content)):
                 _fail("provider_task_plan_invalid", "Source snapshot content/hash/size/role disagrees.")
             total += len(raw)
-    if total > MAX_SNAPSHOT_BYTES:
-        _fail("provider_task_snapshot_limit", "Combined snapshots exceed their finite limit.")
+    _check_size(total, limits["max_snapshot_bytes"], "max_snapshot_bytes")
     if plan["digest"] != digest(plan) or plan["intent_digest"] != _intent(plan):
         _fail("provider_task_plan_changed", "Task-plan integrity changed; no submission is authorized.")
     return plan
@@ -320,6 +459,7 @@ def verify_task(plan, *, repository, sanitization_mode="reject", sanitization_se
             read_paths=list(plan["read_context"]),
             context_policy=plan["context_policy"],
             artifact_format=plan["artifact_format"],
+            task_limits=plan.get("task_limits"),
         )
         if canonical_bytes(_provenance(raw)) != canonical_bytes(_provenance(plan)):
             _fail("provider_task_plan_changed", "The actual repository/snapshots differ from the reviewed plan.")
@@ -328,6 +468,7 @@ def verify_task(plan, *, repository, sanitization_mode="reject", sanitization_se
         backend=plan["backend"], model=plan["model"], reasoning_effort=plan["reasoning_effort"],
         writable_paths=list(plan["writable_outputs"]), read_paths=list(plan["read_context"]),
         context_policy=plan["context_policy"], artifact_format=plan["artifact_format"],
+        task_limits=plan.get("task_limits"),
         sanitization_mode=sanitization_mode, sanitization_session=sanitization_session)
     if canonical_bytes(fresh) != canonical_bytes(plan):
         _fail("provider_task_plan_changed", "The actual repository/snapshots differ from the reviewed plan.")
@@ -352,6 +493,16 @@ def render_prompt(plan, *, sanitization_session=None):
     else:
         sanitizer = current_sanitizer() or LocalSanitizer()
         public, _, _ = sanitizer.project(public)
-    return (rule + " Do not run tools, commands, grant access, retry or apply changes. Read_context is read-only reference data; "
-            "only writable_outputs may change, including null baselines for new files. A human independently reviews/tests/applies proposals.\n"
-            + canonical_bytes({"bundle_digest": plan["digest"], "request": public}).decode("utf-8") + "\n").encode("utf-8")
+    try:
+        packet = canonical_bytes({"bundle_digest": plan["digest"], "request": public})
+    except CodeSenseiError as exc:
+        if exc.code != "document_too_large":
+            raise
+        _fail("provider_prompt_too_large", "The projected provider input exceeds one MiB after JSON encoding.")
+    prefix = (rule + " Do not run tools, commands, grant access, retry or apply changes. Read_context is read-only reference data; "
+              "only writable_outputs may change, including null baselines for new files. A human independently reviews/tests/applies proposals.\n")
+    prompt = prefix.encode("utf-8") + packet + b"\n"
+    if len(prompt) > MAX_DOCUMENT_BYTES:
+        _fail("provider_prompt_too_large",
+              f"The complete native input requires {len(prompt)} bytes and exceeds the one MiB packet limit.")
+    return prompt

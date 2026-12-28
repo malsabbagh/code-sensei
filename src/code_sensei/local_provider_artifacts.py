@@ -8,15 +8,18 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import hashlib
+from io import BytesIO
+from itertools import combinations
 import json
 import re
 
 from .errors import CodeSenseiError
-from .local_provider_tasks import MAX_SNAPSHOT_BYTES, validate_plan
+from .local_provider_tasks import task_limits_for, validate_plan
 from .validation import MAX_DOCUMENT_BYTES, canonical_bytes, digest
 
 _MAX_PATCH_BYTES = 4 * 1024 * 1024
 _MAX_OUTPUT_FILE_BYTES = 2 * 1024 * 1024
+_CONTEXT_LINES = 3
 _HUNK = re.compile(rb"@@ -([0-9]{1,7})(?:,([0-9]{1,7}))? \+([0-9]{1,7})(?:,([0-9]{1,7}))? @@(?: [^\n]*)?\n")
 _INDEX = re.compile(rb"index ([a-f0-9]{7,40})\.\.([a-f0-9]{7,40})(?: (100644|100755))?\n")
 _NO_LF = b"\\ No newline at end of file\n"
@@ -81,22 +84,50 @@ def _headers(path, before, after, mode):
     return out, a, b
 
 
-def _emit(path, before, after, mode, hunks, budget):
+def _patch_headers(path, before, after, mode, has_hunks):
     parts, a, b = _headers(path, before, after, mode)
-    if hunks:
+    if has_hunks:
         parts += [b"--- " + (b"/dev/null" if before is None else a) + b"\n",
-                  b"+++ " + (b"/dev/null" if after is None else b) + b"\n", *hunks]
+                  b"+++ " + (b"/dev/null" if after is None else b) + b"\n"]
+    return parts
+
+
+def _emit(path, before, after, mode, hunks, budget):
+    parts = _patch_headers(path, before, after, mode, bool(hunks))
+    parts.extend(hunks)
     size = sum(map(len, parts))
     if size > budget:
         _fail("The generated patch exceeds its explicit byte limit.")
     return b"".join(parts)
 
 
+def _replacement_header(old_count, new_count):
+    return f"@@ -{int(bool(old_count))},{old_count} +{int(bool(new_count))},{new_count} @@\n".encode("ascii")
+
+
+def _replacement_patch_bytes(path, snapshot, content):
+    """Count the generated full-file patch without materializing the removed lines."""
+    before = _snapshot(snapshot)
+    after = None if content is None else content.encode("utf-8")
+    mode = snapshot.get("git_mode", "100644") if snapshot is not None else "100644"
+    headers = _patch_headers(path, before, after, mode, bool(before or after))
+    size = sum(map(len, headers))
+    if not before and not after:
+        return size
+    # Snapshots are LF text. The last removed line may be unterminated.
+    old, new = before or b"", after or b""
+    missing_lf = bool(old) and not old.endswith(b"\n")
+    old_count, new_count = old.count(b"\n") + missing_lf, new.count(b"\n")
+    size += len(_replacement_header(old_count, new_count))
+    size += len(old) + old_count + len(new) + new_count
+    return size + (1 + len(_NO_LF) if missing_lf else 0)
+
+
 def _replacement_hunks(before, after, budget):
     old, new = (before or b"").splitlines(keepends=True), (after or b"").splitlines(keepends=True)
     if not old and not new:
         return []
-    result = [f"@@ -{1 if old else 0},{len(old)} +{1 if new else 0},{len(new)} @@\n".encode("ascii")]
+    result = [_replacement_header(len(old), len(new))]
     size = len(result[0])
     for prefix, lines in ((b"-", old), (b"+", new)):
         for line in lines:
@@ -122,7 +153,7 @@ def _remaining_output(after, remaining):
 
 def _replacements(plan, response, budget, result_limit):
     changes = response["changes"]
-    if type(changes) is not dict or not 1 <= len(changes) <= 32:
+    if type(changes) is not dict or not 1 <= len(changes) <= len(plan["writable_outputs"]):
         _fail("A proposal must contain a bounded nonempty change map.")
     results = []
     remaining = budget
@@ -163,7 +194,7 @@ def _canonical_hunks(operations, budget):
     for i, (kind, _) in enumerate(operations):
         if kind == b" ":
             continue
-        start, end = max(0, i - 3), min(len(operations), i + 4)
+        start, end = max(0, i - _CONTEXT_LINES), min(len(operations), i + _CONTEXT_LINES + 1)
         if ranges and start <= ranges[-1][1]:
             ranges[-1] = (ranges[-1][0], end)
         else:
@@ -338,6 +369,125 @@ def _diff(plan, response, budget, result_limit):
     return results
 
 
+def _diff_shapes(plan, path, snapshot, patch_limit):
+    """Measure compact edits together with their normalized context."""
+    def size(patch):
+        return len(canonical_bytes({"bundle_digest": plan["digest"], "patch": patch}))
+
+    before = _snapshot(snapshot)
+    old = "/dev/null" if snapshot is None else f"a/{path}"
+    headers = f"--- {old}\n+++ b/{path}\n"
+    # Blob identifiers and modes have fixed width for every ordinary edit.
+    mode = "100644" if snapshot is None else snapshot["git_mode"]
+    fixed = sum(map(len, _patch_headers(path, before, b"\n", mode, True)))
+
+    def normalized(operations):
+        return fixed + sum(map(len, _canonical_hunks(operations, _MAX_PATCH_BYTES)))
+
+    # An insertion at offset zero has the shortest possible hunk header.
+    # If its three context lines overflow, consider later positions and
+    # single-line removals. At offset six the context is disjoint from the
+    # first three lines, so both windows cannot overflow a one-MiB profile
+    # inside one bounded plan. No need to split the whole file into lines.
+    stream = BytesIO(before or b"")
+    context = [(b" ", line) for _ in range(3 * _CONTEXT_LINES) if (line := stream.readline())]
+    for offset in range(min(2 * _CONTEXT_LINES, len(context)) + 1):
+        if offset and not context[offset - 1][1].endswith(b"\n"):
+            break
+        left, right = context[:offset], context[offset:]
+        insertion = headers + f"@@ -{offset},0 +{offset + 1} @@\n+\n"
+        emitted = normalized(left + [(b"+", b"\n")] + right)
+        yield ProposalShape(size(insertion), 0, True, emitted)
+        if emitted <= patch_limit:
+            break
+        if right:
+            removed = right[0][1]
+            deletion = headers + f"@@ -{offset + 1} +{offset},0 @@\n-"
+            # Measure even an over-budget line without serializing an
+            # oversized public document.
+            payload = removed if removed.endswith(b"\n") else removed + b"\n" + _NO_LF
+            extra = len(json.dumps(payload.decode("utf-8"), ensure_ascii=False).encode("utf-8")) - 2
+            yield ProposalShape(size(deletion) + extra, 0, True,
+                                normalized(left + [(b"-", removed)] + right[1:]))
+
+    # Deletion can save at most one encoded path and must spell every
+    # removed byte. Avoid building a large deletion that cannot win.
+    if snapshot is None or not 0 < snapshot["bytes"] < len(canonical_bytes(path)):
+        return
+    hunk = _replacement_hunks(_snapshot(snapshot), None, _MAX_PATCH_BYTES)
+    if len(hunk) == 2:
+        hunk[0] = b"@@ -1 +0,0 @@\n"  # A count of one can be omitted.
+    deletion = size(f"--- a/{path}\n+++ /dev/null\n" + b"".join(hunk).decode("utf-8"))
+    yield ProposalShape(deletion, 0, True, _replacement_patch_bytes(path, snapshot, None))
+
+
+@dataclass(frozen=True, order=True)
+class ProposalShape:
+    minimum_bytes: int
+    echo_overhead: int
+    can_grow: bool
+    patch_bytes: int
+    initial_prefix: int | None = None
+
+    def patch_cost(self, size, patch_limit):
+        """Pair one achievable patch size with its least extra echo overhead."""
+        if self.initial_prefix is None or not self.can_grow:
+            return self.patch_bytes, 0
+        # For an LF-terminated line, each prefix byte can encode either
+        # one ordinary JSON byte or a two-byte escape (e.g. a tab). Each
+        # escape needs one more byte in a formatter's echoed JSON string.
+        prefix = size - self.minimum_bytes + self.initial_prefix
+        base = self.patch_bytes - self.initial_prefix
+        escapes = min(prefix // 2, max(0, base + prefix - patch_limit))
+        return base + prefix - escapes, escapes
+
+
+def proposal_shapes(plan, *, patch_limit=_MAX_PATCH_BYTES):
+    """Return the distinct legal sizes and echo costs relevant to capacity."""
+    outputs = plan["writable_outputs"]
+    if plan["artifact_format"] == "unified-diff/1":
+        # Even a deletion accepts an optional hunk heading. One space
+        # after the closing @@ adds one byte without changing removed text.
+        return sorted({shape for path, snap in outputs.items()
+                       for shape in _diff_shapes(plan, path, snap, patch_limit)})
+
+    def measure(changes, patch_bytes, *, can_grow=False, initial_prefix=0):
+        raw = canonical_bytes({"bundle_digest": plan["digest"], "changes": changes})
+        escapes = len(canonical_bytes(raw.decode("utf-8"))) - len(raw) - 2
+        return ProposalShape(len(raw), escapes, can_grow, patch_bytes, initial_prefix)
+
+    candidates = set()
+    deletions = {}
+    for path, snapshot in outputs.items():
+        if snapshot is None or snapshot["bytes"]:
+            candidates.add(measure({path: ""}, _replacement_patch_bytes(path, snapshot, "")))
+        if snapshot is not None:
+            deletions[path] = _replacement_patch_bytes(path, snapshot, None)
+            candidates.add(measure({path: None}, deletions[path]))
+        # A nonempty replacement ends in LF. Plain ASCII before that LF
+        # can reach any larger size without increasing the escape count.
+        first = "x\n" if snapshot is not None and snapshot["content"] == "\n" else "\n"
+        candidates.add(measure({path: first}, _replacement_patch_bytes(path, snapshot, first),
+                               can_grow=True, initial_prefix=len(first) - 1))
+
+    # Two deletions can echo more cheaply than one LF-terminated string.
+    # Every other multi-path response has at least as many escapes and
+    # bytes as an extensible one-path replacement. Paths are literal ASCII.
+    for left, right in combinations(deletions, 2):
+        candidates.add(measure({left: None, right: None}, deletions[left] + deletions[right]))
+    return sorted(candidates)
+
+
+def proposal_lower_bound(plan):
+    """Minimum canonical bytes even if the answer changes just one declared file.
+
+    A new file can be empty. An existing empty file must change (deletion
+    and an LF-only replacement have the same canonical length). A unified
+    text change needs complete path headers, a hunk and a changed line.
+    """
+    return proposal_shapes(plan)[0].minimum_bytes
+
+
 def validate_response(plan, response, *, max_proposal_bytes=65536, max_patch_bytes=1048576):
     """Validate atomically and return review bytes; perform no IO or application.
 
@@ -362,7 +512,7 @@ def validate_response(plan, response, *, max_proposal_bytes=65536, max_patch_byt
         _fail("The canonical proposal exceeds its explicit byte limit.")
     if type(response["bundle_digest"]) is not str or response["bundle_digest"] != plan["digest"]:
         _fail("The proposal does not bind to the exact task plan.")
-    result_limit = MAX_SNAPSHOT_BYTES + max_proposal_bytes
+    result_limit = task_limits_for(plan)["max_snapshot_bytes"] + max_proposal_bytes
     if plan["artifact_format"] == "file-replacements/1":
         results = _replacements(plan, response, max_patch_bytes, result_limit)
     else:

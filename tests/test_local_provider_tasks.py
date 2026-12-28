@@ -100,6 +100,139 @@ class ProviderTaskTests(unittest.TestCase):
         self.assertNotEqual(old["digest"], new["digest"])
         self.assertIn(b"unified diff", render_prompt(new))
 
+    def test_explicit_task_limits_bind_the_plan_without_renewing_an_intent(self):
+        original = self.plan()
+        limits = {"max_read_paths": 33, "min_proposal_bytes": 65537}
+        expanded = self.plan(task_limits=limits)
+        self.assertEqual(original["format"], "configured-provider-task-plan/1")
+        self.assertNotIn("task_limits", original)
+        self.assertEqual(expanded["format"], "configured-provider-task-plan/2")
+        self.assertEqual(original["intent_digest"], expanded["intent_digest"])
+        self.assertNotEqual(original["digest"], expanded["digest"])
+        limits["max_read_paths"] = 7
+        self.assertEqual(expanded["task_limits"]["max_read_paths"], 33)
+        self.assertEqual(verify_task(expanded, repository=self.root), expanded)
+        expanded["task_limits"]["max_read_paths"] = 7
+        with self.assertRaises(CodeSenseiError):
+            validate_plan(expanded)
+
+    def test_task_limits_are_closed_and_do_not_change_output_roles(self):
+        for limits in ({}, [], {"max_snapshot_bytes": True}, {"max_file_bytes": 0},
+                       {"min_proposal_bytes": 1048577}, {"max_read_paths": 4097},
+                       {"max_writable_paths": 50}, {"max_proposal_bytes": 1048576}):
+            with self.subTest(limits=limits), self.assertRaises(CodeSenseiError) as caught:
+                self.plan(task_limits=limits)
+            self.assertEqual(caught.exception.code, "provider_task_limits_invalid")
+        with self.assertRaises(CodeSenseiError) as caught:
+            self.plan(task_limits={"max_read_paths": 33},
+                      writable_paths=[f"change-{i}" for i in range(33)])
+        self.assertEqual(caught.exception.code, "provider_task_scope_invalid")
+
+    def test_projected_aggregate_stops_at_first_cross_role_overflow(self):
+        (self.root / "z.py").write_text("z\n")
+        self.git("add", "z.py")
+        self.git("commit", "-m", "Later output must not be projected on overflow")
+        self.base = self.git("rev-parse", "HEAD")
+        seen = []
+
+        def expand(text, *, path_label):
+            seen.append(path_label)
+            return "π" * 40 if path_label == "writable_outputs:target.py" else text
+
+        session = SanitizationSession(task_scope="synthetic-expansion")
+        with patch.object(session, "sanitize_text", side_effect=expand), self.assertRaises(CodeSenseiError) as caught:
+            self.plan(writable_paths=["target.py", "z.py"], sanitization_mode="sanitize-and-continue",
+                      sanitization_session=session, task_limits={"max_file_bytes": 90, "max_snapshot_bytes": 100})
+        self.assertIn("max_snapshot_bytes", str(caught.exception))
+        self.assertEqual(caught.exception.effect_outcome, "not_sent")
+        self.assertEqual(seen, ["task", "read_context:reference.txt", "writable_outputs:target.py"])
+
+    def test_reader_rejects_a_plan_one_byte_over_only_after_sealing(self):
+        import hashlib
+        from code_sensei.local_provider_tasks import _intent
+        from code_sensei.validation import MAX_DOCUMENT_BYTES, canonical_bytes
+
+        plan = self.plan(task_limits={"max_file_bytes": MAX_DOCUMENT_BYTES,
+                                      "max_snapshot_bytes": MAX_DOCUMENT_BYTES})
+        snap = plan["read_context"]["reference.txt"]
+        snap["bytes"] = MAX_DOCUMENT_BYTES
+        snap["content"] = ""
+        size = MAX_DOCUMENT_BYTES + 1 - len(canonical_bytes(plan))
+        snap.update(content="x" * size, bytes=size, sha256=hashlib.sha256(b"x" * size).hexdigest())
+        plan["intent_digest"] = _intent(plan)
+        plan["digest"] = digest(plan)
+        self.assertEqual(len(json.dumps(plan, separators=(",", ":")).encode()), MAX_DOCUMENT_BYTES + 1)
+        with self.assertRaises(CodeSenseiError) as caught:
+            validate_plan(plan)
+        self.assertEqual(caught.exception.code, "document_too_large")
+
+    def test_json_escaping_still_has_to_fit_the_complete_plan(self):
+        (self.root / "reference.txt").write_text('"' * 524288)
+        self.git("add", ".")
+        self.git("commit", "-m", "Escaped source data")
+        self.base = self.git("rev-parse", "HEAD")
+        with self.assertRaises(CodeSenseiError) as caught:
+            self.plan(writable_paths=["new.py"], task_limits={"max_file_bytes": 524288})
+        self.assertEqual(caught.exception.code, "provider_task_plan_limit")
+        self.assertEqual(caught.exception.effect_outcome, "not_sent")
+
+    def test_source_limits_apply_to_sanitized_content_too(self):
+        session = SanitizationSession(task_scope="synthetic-bounded-projection")
+        with patch.object(session, "sanitize_text", return_value="projected text" * 10):
+            with self.assertRaises(CodeSenseiError) as caught:
+                self.plan(task_limits={"max_file_bytes": 100}, sanitization_mode="sanitize-and-continue",
+                          sanitization_session=session)
+            self.assertEqual(caught.exception.code, "provider_task_snapshot_limit")
+
+    def test_explicit_source_limits_cover_every_selected_file_before_and_after_projection(self):
+        from code_sensei import workspace
+
+        paths = [f"ref-{i}.txt" for i in range(33)]
+        for i, path in enumerate(paths):
+            (self.root / path).write_text("x" * (262145 if i < 2 else 1))
+        self.git("add", ".")
+        self.git("commit", "-m", "Selected references")
+        self.base = self.git("rev-parse", "HEAD")
+        total = 2 * 262145 + 31
+        limits = {"max_read_paths": 33, "max_file_bytes": 262145, "max_snapshot_bytes": total}
+        kwargs = {"read_paths": paths, "writable_paths": ["new.py"]}
+        with self.assertRaises(CodeSenseiError) as caught:
+            self.plan(**kwargs)
+        self.assertEqual(caught.exception.code, "provider_task_scope_invalid")
+        with patch.object(workspace, "_git", wraps=workspace._git) as refused:
+            for key in limits:
+                with self.subTest(key=key), self.assertRaises(CodeSenseiError) as caught:
+                    self.plan(**kwargs, task_limits=limits | {key: limits[key] - 1})
+                self.assertIn(key, str(caught.exception))
+            self.assertFalse(any(c.args[1] == "cat-file" for c in refused.call_args_list))
+        with patch.object(workspace, "_git", wraps=workspace._git) as run_git:
+            plan = self.plan(**kwargs, task_limits=limits, sanitization_mode="sanitize-and-continue")
+        commands = [c.args[1] for c in run_git.call_args_list]
+        self.assertEqual(commands.count("ls-tree"), 1)
+        self.assertEqual(commands.count("cat-file"), 1)
+        self.assertEqual(set(plan["read_context"]), set(paths))
+        self.assertEqual(sum(v["bytes"] for v in plan["read_context"].values()), total)
+        verify_task(plan, repository=self.root, sanitization_mode="sanitize-and-continue")
+        self.assertIn(b"ref-32.txt", render_prompt(plan))
+
+    def test_long_literal_path_batches_preserve_each_snapshot_and_role(self):
+        from code_sensei import workspace
+
+        contents = {f"ref-{i:03d}-" + "a" * 222: ("", "π\n", "last line")[i % 3] for i in range(140)}
+        for path, content in contents.items():
+            (self.root / path).write_text(content, encoding="utf-8")
+        self.git("add", ".")
+        self.git("commit", "-m", "Long reference list")
+        self.base = self.git("rev-parse", "HEAD")
+        with patch.object(workspace, "_git", wraps=workspace._git) as run_git:
+            plan = self.plan(read_paths=list(reversed(contents)), task_limits={"max_read_paths": len(contents)})
+        commands = [c.args[1] for c in run_git.call_args_list]
+        self.assertEqual(commands.count("ls-tree"), 2)
+        self.assertEqual(commands.count("cat-file"), 1)
+        self.assertEqual({p: s["content"] for p, s in plan["read_context"].items()}, contents)
+        self.assertIsNone(plan["writable_outputs"]["new.py"])
+        self.assertEqual(plan["writable_outputs"]["target.py"]["content"], "answer = 1\n")
+
     def test_rendered_provider_prompt_projects_private_text(self):
         plan = self.plan(task="Contact avery.person@example.invalid about this sample.")
         prompt = render_prompt(plan)
@@ -237,6 +370,267 @@ class ProviderTaskTests(unittest.TestCase):
         with self.assertRaises(CodeSenseiError):
             self.plan(task="\ud800")
         self.assertEqual(json.loads(json.dumps(original)), original)
+
+    def test_cat_file_batch_aborts_on_header_mismatch_before_reading_payload(self):
+        import io
+        from code_sensei import workspace
+
+        oid = self.git("rev-parse", "HEAD:target.py")
+        size = len((self.root / "target.py").read_bytes())
+
+        class TrackingStdout(io.BytesIO):
+            def __init__(self, data):
+                super().__init__(data)
+                self.read_calls = []
+
+            def read(self, n=-1):
+                self.read_calls.append(n)
+                return super().read(n)
+
+        class FakeProc:
+            def __init__(self, stdout_bytes):
+                self.stdin = io.BytesIO()
+                self.stdout = TrackingStdout(stdout_bytes)
+                self.returncode = None
+                self.killed = False
+
+            def kill(self):
+                self.killed = True
+
+            def wait(self, timeout=None):
+                if self.returncode is None:
+                    self.returncode = -9 if self.killed else 0
+                return self.returncode
+
+        real_popen = workspace.subprocess.Popen
+
+        def only_cat_file(fake):
+            def factory(command, *args, **kwargs):
+                if "cat-file" in command and "--batch" in command:
+                    return fake
+                return real_popen(command, *args, **kwargs)
+            return factory
+
+        oversized = FakeProc(f"{oid} blob {size + 1000000}\n".encode("ascii") + b"x" * 1024)
+        with patch.object(workspace.subprocess, "Popen", side_effect=only_cat_file(oversized)):
+            with self.assertRaises(CodeSenseiError) as caught:
+                self.plan()
+        self.assertEqual(caught.exception.code, "provider_task_snapshot_changed")
+        self.assertTrue(oversized.killed)
+        self.assertEqual(oversized.stdout.read_calls, [])
+
+        # Extra byte after the approved blob also fails closed.
+        valid_body = (self.root / "target.py").read_bytes()
+        trailing = FakeProc(f"{oid} blob {size}\n".encode("ascii") + valid_body + b"\n!")
+        with patch.object(workspace.subprocess, "Popen", side_effect=only_cat_file(trailing)):
+            with self.assertRaises(CodeSenseiError) as caught:
+                self.plan()
+        self.assertEqual(caught.exception.code, "provider_task_snapshot_changed")
+        self.assertTrue(trailing.killed)
+
+    def test_cat_file_batch_enforces_deadline_during_streaming_io(self):
+        import sys
+        import time
+        from code_sensei import workspace
+
+        real_popen = workspace.subprocess.Popen
+        spawned = []
+
+        def stall_cat_file(command, *args, **kwargs):
+            if "cat-file" in command and "--batch" in command:
+                proc = real_popen([sys.executable, "-c", "import time; time.sleep(30)"], *args, **kwargs)
+                spawned.append(proc)
+                return proc
+            return real_popen(command, *args, **kwargs)
+
+        started = time.monotonic()
+        with (patch.object(workspace, "_GIT_TIMEOUT_SECONDS", 0.2),
+              patch.object(workspace.subprocess, "Popen", side_effect=stall_cat_file)):
+            with self.assertRaises(CodeSenseiError) as caught:
+                self.plan()
+        elapsed = time.monotonic() - started
+        self.assertEqual(caught.exception.code, "git_unavailable")
+        self.assertLess(elapsed, 5.0)
+        self.assertEqual(len(spawned), 1)
+        self.assertIsNotNone(spawned[0].returncode)
+        self.assertNotEqual(spawned[0].returncode, 0)
+
+    def test_cat_file_batch_times_out_when_descendant_retains_stdout_pipe(self):
+        import os
+        import signal
+        import sys
+        import time
+        from code_sensei import workspace
+
+        oid = self.git("rev-parse", "HEAD:target.py")
+        body = (self.root / "target.py").read_bytes()
+        header = f"{oid} blob {len(body)}\n".encode("ascii")
+        real_popen = workspace.subprocess.Popen
+        grandchild_pid_file = self.root / "grandchild.pid"
+        # Direct child prints valid header + body, spawns a descendant inheriting stdout, and exits.
+        script = (
+            "import os, subprocess, sys; "
+            f"p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'], "
+            "stdin=subprocess.DEVNULL, stdout=sys.stdout, stderr=subprocess.DEVNULL, start_new_session=True); "
+            f"open({str(grandchild_pid_file)!r}, 'w').write(str(p.pid)); "
+            f"sys.stdout.buffer.write({header!r} + {body!r} + b'\\n'); sys.stdout.buffer.flush()"
+        )
+
+        def leak_pipe(command, *args, **kwargs):
+            if "cat-file" in command and "--batch" in command:
+                return real_popen([sys.executable, "-c", script], *args, **kwargs)
+            return real_popen(command, *args, **kwargs)
+
+        try:
+            started = time.monotonic()
+            with (patch.object(workspace, "_GIT_TIMEOUT_SECONDS", 0.2),
+                  patch.object(workspace.subprocess, "Popen", side_effect=leak_pipe)):
+                with self.assertRaises(CodeSenseiError) as caught:
+                    self.plan(read_paths=[], writable_paths=["target.py"])
+            elapsed = time.monotonic() - started
+            self.assertEqual(caught.exception.code, "git_unavailable")
+            self.assertLess(elapsed, 5.0)
+        finally:
+            if grandchild_pid_file.exists():
+                try:
+                    os.kill(int(grandchild_pid_file.read_text()), signal.SIGKILL)
+                except OSError:
+                    pass
+
+    def test_cat_file_batch_kills_process_group_descendant_on_timeout(self):
+        import os
+        import signal
+        import sys
+        import time
+        from code_sensei import workspace
+
+        oid = self.git("rev-parse", "HEAD:target.py")
+        body = (self.root / "target.py").read_bytes()
+        header = f"{oid} blob {len(body)}\n".encode("ascii")
+        real_popen = workspace.subprocess.Popen
+        child_pid_file = Path(self.temp.name) / "ingroup.pid"
+        script = (
+            "import subprocess, sys; "
+            "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'], "
+            "stdin=subprocess.DEVNULL, stdout=sys.stdout, stderr=subprocess.DEVNULL); "
+            f"open({str(child_pid_file)!r}, 'w').write(str(p.pid)); "
+            f"sys.stdout.buffer.write({header!r} + {body!r} + b'\\n'); sys.stdout.buffer.flush(); "
+            "p.wait()"
+        )
+
+        def stall_group(command, *args, **kwargs):
+            if "cat-file" in command and "--batch" in command:
+                return real_popen([sys.executable, "-c", script], *args, **kwargs)
+            return real_popen(command, *args, **kwargs)
+
+        exited = False
+        try:
+            with (patch.object(workspace, "_GIT_TIMEOUT_SECONDS", 0.2),
+                  patch.object(workspace.subprocess, "Popen", side_effect=stall_group)):
+                with self.assertRaises(CodeSenseiError) as caught:
+                    self.plan(read_paths=[], writable_paths=["target.py"])
+            self.assertEqual(caught.exception.code, "git_unavailable")
+            pid = int(child_pid_file.read_text())
+
+            def is_live(target_pid):
+                try:
+                    os.kill(target_pid, 0)
+                except ProcessLookupError:
+                    return False
+                proc_stat = Path(f"/proc/{target_pid}/stat")
+                if proc_stat.exists():
+                    state = proc_stat.read_text().rsplit(")", 1)[1].split()[0]
+                    return state != "Z"
+                out = subprocess.run(["ps", "-o", "state=", "-p", str(target_pid)],
+                                     capture_output=True, text=True, check=False).stdout.strip()
+                return bool(out) and not out.startswith("Z")
+
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                if not is_live(pid):
+                    exited = True
+                    break
+                time.sleep(0.02)
+            else:
+                self.fail("In-group descendant survived streaming Git timeout")
+        finally:
+            if not exited and child_pid_file.exists():
+                try:
+                    os.kill(int(child_pid_file.read_text()), signal.SIGKILL)
+                except OSError:
+                    pass
+
+    def test_cat_file_batch_translates_early_exit_broken_pipe(self):
+        import sys
+        from code_sensei import workspace
+
+        real_popen = workspace.subprocess.Popen
+
+        def exit_early(command, *args, **kwargs):
+            if "cat-file" in command and "--batch" in command:
+                return real_popen([sys.executable, "-c", "import sys; sys.exit(0)"], *args, **kwargs)
+            return real_popen(command, *args, **kwargs)
+
+        with (patch.object(workspace.os, "write", side_effect=BrokenPipeError("closed")),
+              patch.object(workspace.subprocess, "Popen", side_effect=exit_early)):
+            with self.assertRaises(CodeSenseiError) as caught:
+                self.plan(read_paths=[], writable_paths=["target.py"])
+        self.assertEqual(caught.exception.code, "git_unavailable")
+
+    def test_source_observer_refuses_missing_blob_without_lazy_fetch(self):
+        from code_sensei import workspace
+
+        seen_envs = []
+        real_git = workspace._git
+
+        def capture(*args, **kwargs):
+            if len(args) >= 2 and args[1] in ("ls-tree", "cat-file"):
+                seen_envs.append(workspace._env(kwargs.get("env")))
+            return real_git(*args, **kwargs)
+
+        with patch.object(workspace, "_git", side_effect=capture):
+            self.plan()
+        self.assertTrue(seen_envs)
+        for env in seen_envs:
+            self.assertEqual(env.get("GIT_NO_LAZY_FETCH"), "1")
+            self.assertEqual(env.get("GIT_NO_REPLACE_OBJECTS"), "1")
+            self.assertEqual(env.get("GIT_ALLOW_PROTOCOL"), "")
+
+    def test_cat_file_batch_cleanup_wait_is_bounded(self):
+        import io
+        from code_sensei import workspace
+
+        oid = self.git("rev-parse", "HEAD:target.py")
+        size = len((self.root / "target.py").read_bytes())
+        real_popen = workspace.subprocess.Popen
+
+        class UnreapableProc:
+            def __init__(self):
+                self.stdin = io.BytesIO()
+                self.stdout = io.BytesIO(f"{oid} blob {size + 10}\n".encode("ascii"))
+                self.returncode = None
+                self.wait_timeouts = []
+
+            def kill(self):
+                pass
+
+            def wait(self, timeout=None):
+                self.wait_timeouts.append(timeout)
+                raise subprocess.TimeoutExpired(["git"], timeout or 0)
+
+        fake = UnreapableProc()
+
+        def factory(command, *args, **kwargs):
+            if "cat-file" in command and "--batch" in command:
+                return fake
+            return real_popen(command, *args, **kwargs)
+
+        with (patch.object(workspace, "_GIT_CLEANUP_TIMEOUT_SECONDS", 0.25),
+              patch.object(workspace.subprocess, "Popen", side_effect=factory)):
+            with self.assertRaises(CodeSenseiError) as caught:
+                self.plan(read_paths=[], writable_paths=["target.py"])
+        self.assertEqual(caught.exception.code, "git_unavailable")
+        self.assertEqual(fake.wait_timeouts, [0.25])
 
 
 if __name__ == "__main__":

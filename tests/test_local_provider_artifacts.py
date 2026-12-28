@@ -11,8 +11,8 @@ import tempfile
 import unittest
 
 from code_sensei.errors import CodeSenseiError
-from code_sensei.local_provider_artifacts import validate_response
-from code_sensei.local_provider_tasks import FORMAT, _intent
+from code_sensei.local_provider_artifacts import proposal_lower_bound, validate_response
+from code_sensei.local_provider_tasks import FORMAT, FORMAT_V2, _intent
 from code_sensei.validation import MAX_DOCUMENT_BYTES, canonical_bytes, digest, loads
 
 
@@ -53,11 +53,17 @@ class ProviderArtifactTests(unittest.TestCase):
             self.artifact(plan, changes, **kw)
 
     def test_replacement_new_edit_delete_empty_and_no_final_lf_preimages(self):
+        from code_sensei.local_provider_artifacts import _replacement_patch_bytes
+
         plan = synthetic_plan({"edit.txt": snapshot("old\n", "100755"), "delete.txt": snapshot("last"),
                                "empty-delete.txt": snapshot(""), "empty-new.txt": None, "new.txt": None})
         changes = {"edit.txt": "new\n", "delete.txt": None, "empty-delete.txt": None,
                    "empty-new.txt": "", "new.txt": "created\n"}
         artifact = self.artifact(plan, changes)
+        self.assertEqual(len(artifact.patch_bytes), sum(
+            _replacement_patch_bytes(path, plan["writable_outputs"][path], value)
+            for path, value in changes.items()
+        ))
         manifest = artifact.to_dict()
         entries = {f["path"]: f for f in manifest["files"]}
         self.assertEqual(entries["edit.txt"]["after"]["mode"], "100755")
@@ -241,6 +247,106 @@ class ProviderArtifactTests(unittest.TestCase):
         for entry, addition in zip(files, additions):
             self.assertLessEqual(entry["after"]["bytes"], 2 * cap)
             self.assertEqual(entry["after"]["sha256"], hashlib.sha256((source + addition).encode()).hexdigest())
+
+    def test_smallest_real_replacement_can_change_just_one_of_many_outputs(self):
+        plan = synthetic_plan({"short": None, "another-long-name": snapshot("old\n")})
+        replacement = self.response(plan, {"short": ""})
+        minimum = proposal_lower_bound(plan)
+        self.assertEqual(len(canonical_bytes(replacement)), minimum)
+        validate_response(plan, replacement, max_proposal_bytes=minimum)
+        self.rejected(plan, {"short": ""}, max_proposal_bytes=minimum - 1)
+        plan = synthetic_plan({"empty": snapshot("")})
+        self.assertEqual(proposal_lower_bound(plan),
+                         len(canonical_bytes(self.response(plan, {"empty": None}))))
+
+    def test_diff_bound_fits_smallest_complete_add_edit_and_shorter_deletion(self):
+        cases = [
+            ({"new.py": None}, "--- /dev/null\n+++ b/new.py\n@@ -0,0 +1 @@\n+\n"),
+            ({"a": snapshot("")}, "--- a/a\n+++ b/a\n@@ -0,0 +1 @@\n+\n"),
+            ({"a": snapshot("old")}, "--- a/a\n+++ b/a\n@@ -0,0 +1 @@\n+\n"),
+            ({"long-file-name.txt": snapshot("x\n"), "another-longer-file-name.txt": None},
+             "--- a/long-file-name.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-x\n"),
+        ]
+        for outputs, patch_text in cases:
+            with self.subTest(paths=list(outputs)):
+                plan = synthetic_plan(outputs, kind="unified-diff/1")
+                size = len(canonical_bytes(self.response(plan, patch_text)))
+                self.artifact(plan, patch_text, max_proposal_bytes=size)
+                self.rejected(plan, patch_text, max_proposal_bytes=size - 1)
+                self.assertEqual(proposal_lower_bound(plan), size)
+
+    def test_shorter_deletion_can_grow_one_byte_via_its_hunk_header(self):
+        plan = synthetic_plan({"long-file-name.txt": snapshot("x\n")}, kind="unified-diff/1")
+        compact = "--- a/long-file-name.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-x\n"
+        extended = compact.replace(" @@\n", " @@ \n")
+        minimum = proposal_lower_bound(plan)
+        self.assertEqual(len(canonical_bytes(self.response(plan, extended))), minimum + 1)
+        original = self.artifact(plan, compact, max_proposal_bytes=minimum)
+        actual = self.artifact(plan, extended, max_proposal_bytes=minimum + 1)
+        self.assertEqual(actual.patch_bytes, original.patch_bytes)
+        self.assertIsNone(actual.to_dict()["files"][0]["after"])
+        self.rejected(plan, extended, max_proposal_bytes=minimum)
+
+    def test_blocked_reservation_prefers_a_path_inside_the_existing_patch_limit(self):
+        from code_sensei.local_provider_runtime import _capacity
+        from test_local_provider_adapters import configuration
+
+        plan = synthetic_plan({"a": snapshot("x " * 519999 + "x\n"), "longer-name.txt": None})
+        plan.update(format=FORMAT_V2, task_limits={"max_file_bytes": MAX_DOCUMENT_BYTES,
+                                                 "max_snapshot_bytes": MAX_DOCUMENT_BYTES,
+                                                 "min_proposal_bytes": 65536})
+        plan["digest"] = digest(plan)
+        config = configuration()
+        config["limits"]["max_proposal_bytes"] = 65535
+        short = _capacity(None, config, plan)
+        self.assertEqual(short["blocking_limits"], ["max_proposal_bytes"])
+        self.assertEqual(short["required_proposal_bytes"], 65536)
+        self.assertLessEqual(short["required_patch_bytes"], short["patch_limit_bytes"])
+        config["limits"]["max_proposal_bytes"] = 65536
+        self.assertEqual(_capacity(None, config, plan)["blocking_limits"], [])
+        minimum = len(canonical_bytes(self.response(plan, {"longer-name.txt": "\n"})))
+        replacement = {"longer-name.txt": "x" * (65536 - minimum) + "\n"}
+        self.assertEqual(len(self.artifact(plan, replacement).patch_bytes), short["required_patch_bytes"])
+
+    def test_compact_diff_reservation_checks_normalized_context_and_other_offsets(self):
+        from code_sensei.local_provider_runtime import _capacity
+        from test_local_provider_adapters import configuration
+
+        # Keep path well below Codex's 1,024-entry workspace floor (including Git trees/buckets).
+        path = "p/" * 250 + "x"
+        header = f"--- a/{path}\n+++ b/{path}\n"
+        first = header + "@@ -0,0 +1 @@\n+\n"
+        last = header + "@@ -4,0 +5 @@\n+\n"
+        for tail in ("", "a\nb\nc\n"):
+            with self.subTest(tail=tail):
+                old = "x " * 523309 + "x\n" + tail
+                plan = synthetic_plan({path: snapshot(old)}, kind="unified-diff/1")
+                plan.update(format=FORMAT_V2, task_limits={"max_file_bytes": MAX_DOCUMENT_BYTES,
+                                                         "max_snapshot_bytes": MAX_DOCUMENT_BYTES})
+                plan["digest"] = digest(plan)
+                self.rejected(plan, first)
+                capacity = _capacity(None, configuration(), plan)
+                if tail:
+                    self.assertEqual(capacity["blocking_limits"], [])
+                    self.assertEqual(capacity["required_patch_bytes"], len(self.artifact(plan, last).patch_bytes))
+                else:
+                    self.assertEqual(capacity["blocking_limits"], ["patch_limit_bytes"])
+                    self.assertEqual(capacity["proposal_ceiling_bytes"], 0)
+                    larger = self.artifact(plan, first, max_patch_bytes=4 * MAX_DOCUMENT_BYTES)
+                    self.assertEqual(capacity["required_patch_bytes"], len(larger.patch_bytes))
+
+    def test_expanded_source_limit_reconstructs_complete_large_diff_preimage(self):
+        old = "s" * 600000 + "\n"
+        plan = synthetic_plan({"a": snapshot(old)}, kind="unified-diff/1")
+        plan.update(format=FORMAT_V2, task_limits={"max_file_bytes": len(old), "max_snapshot_bytes": len(old)})
+        plan["digest"] = digest(plan)
+        diff = "--- a/a\n+++ b/a\n@@ -1,0 +2 @@\n+added\n"
+        response = self.response(plan, diff)
+        self.assertLess(proposal_lower_bound(plan), len(canonical_bytes(response)))
+        artifact = validate_response(plan, response)
+        after = artifact.to_dict()["files"][0]["after"]
+        self.assertEqual(after["bytes"], len(old) + 6)
+        self.assertEqual(after["sha256"], hashlib.sha256((old + "added\n").encode()).hexdigest())
 
     def test_legacy_default_canonical_boundary_and_patch_bytes_are_unchanged(self):
         plan = synthetic_plan({"new.txt": None})

@@ -21,11 +21,13 @@ from .local_provider_contract import ProviderLimits, ProviderObservation
 from .validation import canonical_bytes, digest, loads
 from .provider_wire import loads_wire
 from .executors.antigravity_native import NativeAntigravityConfig, plan_native_turn
-from .executors.antigravity_native_protocol import NativeAntigravityDecoder, checked_native_schema
+from .executors.antigravity_native_protocol import (
+    NativeAntigravityDecoder, checked_native_schema, minimum_record_costs as antigravity_record_costs,
+)
 from .executors.claude_local import create_adapter
 from .executors.claude_local_config import absolute_path, executable, model_name
-from .executors.claude_local_protocol import response_schema
-from .executors.codex_protocol import CodexEventDecoder
+from .executors.claude_local_protocol import minimum_record_costs as claude_record_costs, response_schema
+from .executors.codex_protocol import CodexEventDecoder, minimum_record_costs as codex_record_costs
 from .executors.codex_route import normalize_route, route_overrides, SUPPORTED_CLIENT_VERSIONS
 
 FORMAT = "configured-provider-profile/1"
@@ -37,6 +39,22 @@ _EXTENDED = frozenset({FORMAT_V4, FORMAT_V5})
 _ATTEMPT_CEILINGS = {FORMAT: 720, FORMAT_V2: 1440, FORMAT_V3: 1440, FORMAT_V4: 1440, FORMAT_V5: 1440}
 PROVIDERS = frozenset({"codex", "antigravity", "claude-code"})
 MAX_OUTPUT_BYTES = 4 * 1024 * 1024
+MAX_CODEX_RESULT_BYTES = 4 * 1024 * 1024
+
+
+def profile_ceilings(profile):
+    """Numeric protocol bounds, separate from the selected profile's actual limits."""
+    expanded = profile in _EXTENDED
+    return {"attempt_seconds": _ATTEMPT_CEILINGS[profile],
+            "max_output_bytes": 64 * 1048576 if expanded else MAX_OUTPUT_BYTES,
+            "max_record_bytes": 16 * 1048576 if expanded else 1048576,
+            "max_protocol_records": 131072 if expanded else 8192,
+            "max_proposal_bytes": 1048576 if expanded else 65536,
+            "max_controller_submissions": 1}
+
+
+def patch_limit(profile):
+    return 4 * 1048576 if profile in _EXTENDED else 1048576
 
 
 def _fail(code="local_provider_configuration_invalid", *, uncertain=False):
@@ -49,11 +67,16 @@ def _object(value, fields):
         _fail()
 
 
-def _limits(value, *, extended=False):
+def _limits(value, *, profile):
     result = value if type(value) is ProviderLimits else ProviderLimits.from_dict(value)
-    if (result.max_output_bytes > (64 * 1048576 if extended else MAX_OUTPUT_BYTES)
-            or not extended and (result.max_record_bytes > 1048576 or result.max_proposal_bytes > 65536
-                                 or result.max_protocol_records > 8192)):
+    ceilings = profile_ceilings(profile)
+    if result.max_proposal_bytes > ceilings["max_proposal_bytes"]:
+        raise CodeSenseiError("local_provider_limits_unsupported",
+            f"Requested max_proposal_bytes={result.max_proposal_bytes} exceeds this profile's "
+            f"{ceilings['max_proposal_bytes']}-byte ceiling. Select an explicit expanded "
+            "configured-provider-profile/4 or a supported /5 profile for up to 1048576 bytes.",
+            exit_code=3, effect_outcome="not_sent")
+    if any(value > ceilings[key] for key, value in result.to_dict().items()):
         _fail("local_provider_limits_unsupported")
     return result
 
@@ -121,9 +144,7 @@ def normalize_configuration(provider, raw):
         _fail()
     if raw["format"] == FORMAT_V5 and provider != "codex":
         _fail("local_provider_route_unsupported")
-    limits = _limits(raw["limits"], extended=raw["format"] in _EXTENDED)
-    if limits.attempt_seconds > _ATTEMPT_CEILINGS[raw["format"]]:
-        _fail("local_provider_limits_unsupported")
+    limits = _limits(raw["limits"], profile=raw["format"])
     roots = None
     if raw["format"] in (FORMAT_V3, FORMAT_V4, FORMAT_V5):
         roots = raw["native_roots"]
@@ -243,6 +264,12 @@ def capabilities(config):
     return result
 
 
+def check_artifact_format(provider, artifact_format):
+    if (type(artifact_format) is not str or artifact_format not in {"file-replacements/1", "unified-diff/1"}
+            or provider == "claude-code" and artifact_format == "unified-diff/1"):
+        _fail("local_provider_artifact_format_unsupported")
+
+
 def _binding(config, raw):
     if type(raw) is not dict:
         _fail("local_provider_binding_invalid")
@@ -266,11 +293,8 @@ def _binding(config, raw):
         "requested_effort": cfg["effort"], "context": cfg["context"], "writable_outputs": outputs}
     default_schema = response_schema(common)
     artifact_format = raw.get("artifact_format", "file-replacements/1")
-    if type(artifact_format) is not str or artifact_format not in {"file-replacements/1", "unified-diff/1"}:
-        _fail("local_provider_artifact_format_unsupported")
+    check_artifact_format(provider, artifact_format)
     if artifact_format == "unified-diff/1":
-        if provider == "claude-code":
-            _fail("local_provider_artifact_format_unsupported")
         default_schema = {"type": "object", "additionalProperties": False,
             "required": ["bundle_digest", "patch"], "properties": {
                 "bundle_digest": {"type": "string", "const": common["bundle_digest"]},
@@ -285,6 +309,30 @@ def proposal_schema(config, binding):
     """Schema bytes must be materialized by the owner before a Codex claim."""
     config = _configuration(config)
     return _binding(config, binding)[1]
+
+
+def minimum_record_costs(config, plan, workspace, *, echo_overhead):
+    """Return (fixed UTF-8 bytes, proposal copies) per mandatory JSONL record.
+
+    Omit optional telemetry and whitespace. The controller adds one LF for
+    each record and counts the separate Codex result against total capture.
+    """
+    provider = config["provider"]
+    # Only the encoded width matters. Real run and attempt IDs are UUIDs.
+    identity = "00000000-0000-4000-8000-000000000000"
+    if provider == "codex":
+        return codex_record_costs()
+    if provider == "antigravity":
+        _, schema = _binding(config, {
+            "provider": provider, "run_id": identity, "attempt_id": identity,
+            "requested_model": plan["model"], "requested_effort": plan["reasoning_effort"],
+            "context_policy": plan["context_policy"], "bundle_digest": plan["digest"],
+            "writable_outputs": plan["writable_outputs"], "artifact_format": plan["artifact_format"],
+        })
+        return antigravity_record_costs(workspace=workspace, model=plan["model"], schema=schema)
+    if provider == "claude-code":
+        return claude_record_costs(config["adapter_configuration"], session_id=identity, echo_overhead=echo_overhead)
+    _fail("local_provider_unsupported")
 
 
 def adapter_invocation(config, prepared, prompt):
@@ -305,7 +353,7 @@ def adapter_invocation(config, prepared, prompt):
         text = prompt.decode("utf-8")
     except UnicodeError:
         _fail("local_provider_input_invalid")
-    budget = _limits(prepared["remaining_budget"], extended=config["format"] in _EXTENDED)
+    budget = _limits(prepared["remaining_budget"], profile=config["format"])
     if any(value > config["limits"][key] for key, value in budget.to_dict().items()):
         _fail("local_provider_limits_expanded")
     cfg, provider = config["adapter_configuration"], config["provider"]
@@ -352,7 +400,7 @@ class _Decoder:
         self.config = _configuration(config)
         self.binding, self.schema = _binding(self.config, binding)
         self.extended = self.config["format"] in _EXTENDED
-        self.limits = _limits(limits, extended=self.extended)
+        self.limits = _limits(limits, profile=self.config["format"])
         if any(v > self.config["limits"][k] for k, v in self.limits.to_dict().items()):
             _fail("local_provider_limits_expanded")
         self.provider = self.config["provider"]
@@ -403,7 +451,7 @@ class _Decoder:
             if self._total > self.limits.max_output_bytes:
                 _fail("local_provider_output_limit", uncertain=True)
             if stream == "result":
-                result_limit = min(self.limits.max_record_bytes, 4194304) if self.extended else self.limits.max_record_bytes
+                result_limit = min(self.limits.max_record_bytes, MAX_CODEX_RESULT_BYTES)
                 if self.provider != "codex" or len(self._result) + len(chunk) > result_limit:
                     _fail("local_provider_result_limit", uncertain=True)
                 self._result.extend(chunk)
@@ -494,7 +542,7 @@ class _Decoder:
                 value["diagnostics"].update(stderr_bytes=count, stderr_sha256=sha,
                     stderr_classification="unclassified" if count else "absent")
                 loader = loads_wire if self.extended else loads
-                result_limit = min(self.limits.max_record_bytes, 4194304) if self.extended else self.limits.max_record_bytes
+                result_limit = min(self.limits.max_record_bytes, MAX_CODEX_RESULT_BYTES)
                 proposal = loader(bytes(self._result), max_bytes=result_limit)
                 if len(canonical_bytes(proposal)) > self.limits.max_proposal_bytes:
                     _fail("local_provider_result_limit", uncertain=True)

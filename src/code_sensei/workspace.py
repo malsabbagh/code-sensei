@@ -16,9 +16,12 @@ import hashlib
 import json
 import os
 import re
+import selectors
+import signal
 import stat
 import subprocess
 import tempfile
+import time
 import uuid
 from pathlib import Path
 from typing import Any, Iterator
@@ -27,6 +30,8 @@ from .errors import CodeSenseiError
 from .paths import safe_relative
 
 _OID = re.compile(r"[0-9a-f]{40}\Z")
+_GIT_TIMEOUT_SECONDS = 30
+_GIT_CLEANUP_TIMEOUT_SECONDS = 5
 _MAX_FILE_BYTES = 1024 * 1024
 _MAX_CANDIDATE_BYTES = 8 * 1024 * 1024
 _SCRATCH = ".code-sensei-scratch"
@@ -74,9 +79,198 @@ def _env(overrides: dict[str, str] | None = None) -> dict[str, str]:
     return result
 
 
+class _DeadlineReader:
+    """Bounded, deadline-aware reader for a subprocess stdout pipe."""
+
+    def __init__(self, stream: Any, deadline: float) -> None:
+        self._stream = stream
+        self._deadline = deadline
+        self._buffer = bytearray()
+        self._eof = False
+        try:
+            self._fd: int | None = stream.fileno()
+        except (AttributeError, OSError, ValueError):
+            self._fd = None
+
+    def _fill(self, max_bytes: int) -> bool:
+        if self._eof:
+            return False
+        if self._fd is None:
+            chunk = self._stream.read(max_bytes)
+            if not chunk:
+                self._eof = True
+                return False
+            self._buffer.extend(chunk)
+            return True
+        remaining = self._deadline - time.monotonic()
+        if remaining <= 0:
+            _fail("git_unavailable", "The bounded Git operation could not complete.")
+        try:
+            with selectors.DefaultSelector() as selector:
+                selector.register(self._fd, selectors.EVENT_READ)
+                if not selector.select(remaining):
+                    _fail("git_unavailable", "The bounded Git operation could not complete.")
+            chunk = os.read(self._fd, max_bytes)
+        except OSError:
+            _fail("git_unavailable", "The bounded Git operation could not complete.")
+        if not chunk:
+            self._eof = True
+            return False
+        self._buffer.extend(chunk)
+        return True
+
+    def readline(self, limit: int = -1) -> bytes:
+        if self._fd is None:
+            return self._stream.readline(limit)
+        if limit == 0:
+            return b""
+        while True:
+            search = self._buffer if limit < 0 else self._buffer[:limit]
+            nl = search.find(b"\n")
+            if nl >= 0:
+                end = nl + 1
+                out = bytes(self._buffer[:end])
+                del self._buffer[:end]
+                return out
+            if limit > 0 and len(self._buffer) >= limit:
+                out = bytes(self._buffer[:limit])
+                del self._buffer[:limit]
+                return out
+            need = 65536 if limit < 0 else min(65536, limit - len(self._buffer))
+            if not self._fill(need):
+                out = bytes(self._buffer)
+                self._buffer.clear()
+                return out
+
+    def read(self, size: int = -1) -> bytes:
+        if self._fd is None:
+            return self._stream.read(size)
+        if size == 0:
+            return b""
+        while size < 0 or len(self._buffer) < size:
+            need = 65536 if size < 0 else min(65536, size - len(self._buffer))
+            if not self._fill(need):
+                break
+        if size < 0:
+            out = bytes(self._buffer)
+            self._buffer.clear()
+            return out
+        out = bytes(self._buffer[:size])
+        del self._buffer[:size]
+        return out
+
+
+class _DeadlineWriter:
+    """Deadline-aware writer for a subprocess stdin pipe."""
+
+    def __init__(self, stream: Any, deadline: float) -> None:
+        self._stream = stream
+        self._deadline = deadline
+        try:
+            self._fd: int | None = stream.fileno()
+        except (AttributeError, OSError, ValueError):
+            self._fd = None
+
+    def write(self, data: bytes) -> int:
+        if self._fd is None:
+            return self._stream.write(data)
+        view = memoryview(data)
+        written = 0
+        while written < len(view):
+            remaining = self._deadline - time.monotonic()
+            if remaining <= 0:
+                _fail("git_unavailable", "The bounded Git operation could not complete.")
+            try:
+                with selectors.DefaultSelector() as selector:
+                    selector.register(self._fd, selectors.EVENT_WRITE)
+                    if not selector.select(remaining):
+                        _fail("git_unavailable", "The bounded Git operation could not complete.")
+                count = os.write(self._fd, view[written:])
+            except OSError:
+                _fail("git_unavailable", "The bounded Git operation could not complete.")
+            if count <= 0:
+                _fail("git_unavailable", "The bounded Git operation could not complete.")
+            written += count
+        return written
+
+    def flush(self) -> None:
+        if self._fd is None:
+            self._stream.flush()
+
+
+def _terminate_process(proc: Any) -> None:
+    pid = getattr(proc, "pid", None)
+    if os.name == "posix" and type(pid) is int and pid > 0:
+        try:
+            os.killpg(pid, signal.SIGKILL)
+            return
+        except OSError:
+            pass
+    try:
+        proc.kill()
+    except OSError:
+        pass
+
+
+def _terminate_and_reap(proc: Any) -> int | None:
+    """Single-owner signal + bounded reap so PID reuse cannot occur."""
+    if getattr(proc, "returncode", None) is None:
+        _terminate_process(proc)
+    try:
+        return proc.wait(timeout=_GIT_CLEANUP_TIMEOUT_SECONDS)
+    except subprocess.TimeoutExpired:
+        return None
+
+
 def _git(path: str | Path, *args: str, data: bytes | None = None, env: dict[str, str] | None = None,
-         check: bool = True, failure_code: str = "git_operation_failed") -> subprocess.CompletedProcess[bytes]:
+         check: bool = True, failure_code: str = "git_operation_failed",
+         stream_reader: Any = None) -> subprocess.CompletedProcess[bytes]:
     command = ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-C", str(path), *args]
+    if stream_reader is not None:
+        deadline = time.monotonic() + _GIT_TIMEOUT_SECONDS
+        try:
+            proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                    stderr=subprocess.DEVNULL, env=_env(env),
+                                    start_new_session=os.name == "posix")
+        except OSError:
+            _fail("git_unavailable", "The bounded Git operation could not complete.")
+        aborted = False
+        try:
+            assert proc.stdin is not None and proc.stdout is not None
+            writer = _DeadlineWriter(proc.stdin, deadline)
+            reader = _DeadlineReader(proc.stdout, deadline)
+            stream_reader(writer, reader)
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+            if reader.read(1):
+                aborted = True
+                _fail("provider_task_snapshot_changed", "Unexpected data after the selected Git blobs.")
+            returncode = proc.wait(timeout=max(0.0, deadline - time.monotonic()))
+        except (subprocess.TimeoutExpired, OSError):
+            aborted = True
+            _terminate_and_reap(proc)
+            _fail("git_unavailable", "The bounded Git operation could not complete.")
+        except BaseException:
+            aborted = True
+            reaped = _terminate_and_reap(proc)
+            if reaped is None:
+                _fail("git_unavailable", "The bounded Git operation could not complete.")
+            raise
+        finally:
+            if aborted:
+                for handle in (proc.stdin, proc.stdout):
+                    if handle is not None and not handle.closed:
+                        try:
+                            handle.close()
+                        except OSError:
+                            pass
+            elif proc.stdout is not None and not proc.stdout.closed:
+                proc.stdout.close()
+        if check and returncode:
+            _fail(failure_code, "The bounded Git operation failed; preserve the workspace for inspection.")
+        return subprocess.CompletedProcess(command, returncode, stdout=b"", stderr=b"")
     try:
         result = subprocess.run(command, input=data, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=_env(env), timeout=30, check=False)
     except (OSError, subprocess.TimeoutExpired):

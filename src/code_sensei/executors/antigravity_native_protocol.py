@@ -18,6 +18,7 @@ from jsonschema.exceptions import SchemaError, ValidationError
 from referencing.exceptions import Unresolvable
 
 from ..errors import CodeSenseiError
+from ..validation import canonical_bytes
 
 
 _TOKEN_FIELDS = {"input_tokens", "output_tokens", "thinking_tokens", "cache_read_tokens", "total_tokens"}
@@ -125,6 +126,17 @@ class NativeAntigravityTurn:
                 "usage_scope": "provider_reported_cumulative_session_snapshot",
                 "stdout_sha256": self.stdout_sha256, "stdout_bytes": self.stdout_bytes,
                 "frame_count": self.frame_count, "production_dispatch_allowed": False}
+
+
+def minimum_record_costs(*, workspace, model, schema):
+    """Measure compact init and result records with the required workspace and schema echo."""
+    init = {"event": "init", "conversation_id": "a", "init": {
+        "cwd": str(workspace), "model": model, "tools": [],
+        "permission_mode": "request-review", "json_schema": schema}}
+    terminal = {"event": "result", "result": {
+        "conversation_id": "a", "status": "SUCCESS", "response": "", "num_turns": 1,
+        "structured_output": None}}
+    return [(len(canonical_bytes(init)), 0), (len(canonical_bytes(terminal)) - len(b"null"), 1)]
 
 
 class NativeAntigravityDecoder:
