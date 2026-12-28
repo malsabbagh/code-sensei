@@ -983,17 +983,19 @@ class DeliveryIntegrityIntegratedCLITests(unittest.TestCase):
 
 
 class QualificationModeTests(unittest.TestCase):
-    def test_ci_refuses_live_review_before_launch(self) -> None:
-        selectors = {
+    def setUp(self) -> None:
+        self.selectors = {
             REVIEW_SENSEI_ENV: sys.executable,
             QA_SENSEI_ENV: __file__,
             REVIEW_SENSEI_LIVE_PROVIDER_ENV: "inert-provider",
             REVIEW_SENSEI_LIVE_MODEL_ENV: "inert-model",
         }
+
+    def test_ci_refuses_live_review_before_launch(self) -> None:
         for ci in ({"CI": "true"}, {"GITHUB_ACTIONS": "true", "CI": "false"}):
             with (
                 self.subTest(ci=ci),
-                patch.object(os, "environ", {**selectors, **ci}),
+                patch.object(os, "environ", {**self.selectors, **ci}),
                 patch.object(subprocess, "Popen") as launch,
             ):
                 case = CrossProductIntegratedAcceptanceTests()
@@ -1001,6 +1003,33 @@ class QualificationModeTests(unittest.TestCase):
                 with self.assertRaisesRegex(AssertionError, "Live provider qualification was not run"):
                     case.setUp()
                 launch.assert_not_called()
+
+    def test_local_opt_in_builds_the_selected_command_without_launching_it(self) -> None:
+        diff = b"synthetic local change"
+        plan = json.dumps({"diff_sha256": hashlib.sha256(diff).hexdigest()})
+        # Simulate the inventory, then stop at command construction. Neither
+        # sibling tool nor an inference process should run in this test.
+        with (
+            patch.object(os, "environ", self.selectors),
+            patch.object(subprocess, "Popen", side_effect=AssertionError("unexpected launch")) as launch,
+            patch.object(subprocess, "run", side_effect=[
+                subprocess.CompletedProcess([], 0, stdout=plan, stderr=""),
+                RuntimeError("captured review command"),
+            ]) as run,
+        ):
+            case = CrossProductIntegratedAcceptanceTests()
+            self.addCleanup(case.tearDown)
+            case.setUp()
+            with self.assertRaisesRegex(RuntimeError, "captured review command"):
+                case._run_review_sensei_fixture("local", "1" * 40, "2" * 40, diff)
+            self.assertEqual(run.call_count, 2)
+            self.assertEqual(run.call_args_list[0].args[0][1], "plan")
+            command = run.call_args.args[0]
+            self.assertEqual(command[0], sys.executable)
+            self.assertEqual(command[command.index("--provider") + 1], "inert-provider")
+            self.assertEqual(command[command.index("--model") + 1], "inert-model")
+            self.assertNotIn("--fixture-response", command)
+            launch.assert_not_called()
 
 
 class CrossProductIntegratedAcceptanceTests(unittest.TestCase):
