@@ -263,18 +263,20 @@ def _observe_raw_plan(repository, *, base_commit, task, provider, model, reasoni
             _fail("provider_capacity_insufficient",
                   f"The references and Git metadata need at least {required} entries. "
                   f"Codex workspace_entry_limit={_MAX_ENTRIES}. Select a smaller complete scope.")
-    from .workspace import git
-    observed = _repository(repository)
-    if observed["head"] != base_commit:
-        _fail("provider_task_base_changed", "The selected checkout differs from the intended base commit.")
-    root = Path(observed["path"])
-    before, outputs = _snapshots(root, base_commit, reads, writes, limits)
-    if _repository(root) != observed:
-        _fail("provider_task_base_changed", "Repository identity changed during snapshot observation.")
+    from .workspace import git, isolated_git
+    with isolated_git():
+        observed = _repository(repository)
+        if observed["head"] != base_commit:
+            _fail("provider_task_base_changed", "The selected checkout differs from the intended base commit.")
+        root = Path(observed["path"])
+        before, outputs = _snapshots(root, base_commit, reads, writes, limits)
+        if _repository(root) != observed:
+            _fail("provider_task_base_changed", "Repository identity changed during snapshot observation.")
+        base_tree = git(root, "rev-parse", base_commit + "^{tree}")
     return {"format": FORMAT_V2 if options else FORMAT,
         **({"task_limits": task_limits.copy()} if options else {}),
         "repository_identity": observed["identity"], "base_commit": base_commit,
-        "base_tree": git(root, "rev-parse", base_commit + "^{tree}"), "task": task, "provider": provider,
+        "base_tree": base_tree, "task": task, "provider": provider,
         "backend": backend, "model": model, "reasoning_effort": reasoning_effort, "context_policy": context_policy,
         "artifact_format": artifact_format, "read_context": before, "writable_outputs": outputs,
         "snapshot_provenance": "observed-selected-git", "manual_application_required": True,

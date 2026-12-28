@@ -571,10 +571,30 @@ class ProviderTaskTests(unittest.TestCase):
                 return real_popen([sys.executable, "-c", "import sys; sys.exit(0)"], *args, **kwargs)
             return real_popen(command, *args, **kwargs)
 
-        with patch.object(workspace.subprocess, "Popen", side_effect=exit_early):
+        with (patch.object(workspace.os, "write", side_effect=BrokenPipeError("closed")),
+              patch.object(workspace.subprocess, "Popen", side_effect=exit_early)):
             with self.assertRaises(CodeSenseiError) as caught:
                 self.plan(read_paths=[], writable_paths=["target.py"])
-        self.assertIn(caught.exception.code, {"git_unavailable", "provider_task_snapshot_changed"})
+        self.assertEqual(caught.exception.code, "git_unavailable")
+
+    def test_source_observer_refuses_missing_blob_without_lazy_fetch(self):
+        from code_sensei import workspace
+
+        seen_envs = []
+        real_git = workspace._git
+
+        def capture(*args, **kwargs):
+            if len(args) >= 2 and args[1] in ("ls-tree", "cat-file"):
+                seen_envs.append(workspace._env(kwargs.get("env")))
+            return real_git(*args, **kwargs)
+
+        with patch.object(workspace, "_git", side_effect=capture):
+            self.plan()
+        self.assertTrue(seen_envs)
+        for env in seen_envs:
+            self.assertEqual(env.get("GIT_NO_LAZY_FETCH"), "1")
+            self.assertEqual(env.get("GIT_NO_REPLACE_OBJECTS"), "1")
+            self.assertEqual(env.get("GIT_ALLOW_PROTOCOL"), "")
 
     def test_cat_file_batch_cleanup_wait_is_bounded(self):
         import io
