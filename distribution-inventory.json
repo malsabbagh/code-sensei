@@ -716,6 +716,7 @@
     "tests/fixtures/architecture/r6/unknown_bound.json",
     "tests/fixtures/architecture/renamed.report.json",
     "tests/fixtures/architecture/renamed.request.json",
+    "tests/fixtures/architecture/retry-standalone.json",
     "tests/fixtures/autofix-offline-controls.json",
     "tests/fixtures/autofix/host_fixture.py",
     "tests/fixtures/autofix/host_provider.py",

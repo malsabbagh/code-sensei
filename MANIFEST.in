@@ -649,6 +649,7 @@ include tests/fixtures/architecture/r6/non_retryable.json
 include tests/fixtures/architecture/r6/unknown_bound.json
 include tests/fixtures/architecture/renamed.report.json
 include tests/fixtures/architecture/renamed.request.json
+include tests/fixtures/architecture/retry-standalone.json
 include src/code_sensei/architecture_observation.py
 include tests/test_architecture_r6_pilot.py
 include tests/test_architecture_repair.py

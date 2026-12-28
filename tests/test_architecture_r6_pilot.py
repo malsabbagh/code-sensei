@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -439,12 +440,12 @@ def make_retry_report(repos: dict[str, Path], request: dict, layer_retries: dict
     return report
 
 
-def write_r6_provider(root: Path, *, mode: str = "fix_service") -> Path:
+def write_r6_provider(root: Path, *, mode: str = "fix_service", fixed_service: str = SERVICE_FIXED_PY) -> Path:
     binary = root / "codex"
     binary.write_text(
         "#!" + sys.executable + "\n"
         + f"MODE = {mode!r}\n"
-        + f"FIXED_SERVICE = {SERVICE_FIXED_PY!r}\n"
+        + f"FIXED_SERVICE = {fixed_service!r}\n"
         + f"HTTP_CLIENT = {HTTP_CLIENT_PY!r}\n"
         + r'''
 import json, sys
@@ -457,7 +458,6 @@ with (root / "calls").open("a") as f:
 target = "service.py"
 if MODE == "fix_sibling":
     target = "service/billing.py"
-    FIXED_SERVICE = "MAX_RETRIES = 0\n"
 if stage == "ImplementationPlanner":
     value = dict(
         summary="Remove redundant service retry loop only",
@@ -471,7 +471,7 @@ elif stage == "Coder":
     if MODE == "touch_client":
         changes.append(dict(path="http_client.py", content=HTTP_CLIENT + "\n# tampered\n"))
     value = dict(
-        summary="Delegate retries exclusively to http_client",
+        summary="Leave retries to the policy owner",
         changes=changes,
         claimed_steps=["dedupe-retry"],
         claimed_outcomes=["ac-1"],
@@ -517,6 +517,106 @@ def make_plan(root: Path, view: dict, *, key: str = "r6-pilot", repo_name: str =
     )
 
 
+def make_qa_index(qa_binding: dict, phase: str, bound: int, limit: int, status: str,
+                  receipt_tag: str, artifact_tag: str, finding_ids: list[str], p_digest: str | None = None) -> dict:
+    policy_digest = qa_binding["policy_digest"]
+    if p_digest is None:
+        p_digest = policy_digest
+    evidence = dict(
+        oracle_sha256=h("oracle"),
+        plan_sha256=h("plan-" + phase),
+        receipt_sha256=h(receipt_tag),
+        artifact_sha256=h(artifact_tag),
+        export_sha256=h("export-" + phase),
+        gate=dict(verdict=status, source_qualified=True, lineage_status="verified", cleanup_status="clean"),
+        checks=[dict(
+            check_id="RetryBound",
+            required=True,
+            status=status,
+            reason="expected_mismatch" if status == "failed" else None,
+            observed=dict(proven_bound=bound, max_total_attempts=limit, policy_digest=p_digest),
+            expected=dict(proven_bound=3, max_total_attempts=3, policy_digest=policy_digest),
+        )],
+    )
+    return dict(
+        schema="sensei.qa.architecture-evidence/1.0",
+        project_id=qa_binding["project_id"],
+        baseline_digest=qa_binding["baseline_digest"],
+        baseline_revision=qa_binding["baseline_revision"],
+        stage="pre_merge",
+        snapshot=qa_binding[phase],
+        frozen_sha256=FROZEN_QA,
+        rules=[dict(
+            obligation_id="RESILIENCE-001",
+            repo_id=qa_binding["finding"]["repo_id"],
+            rule_id="RESILIENCE-001",
+            status=status,
+            reason="expected_mismatch" if status == "failed" else None,
+            finding_ids=finding_ids,
+            evidence=evidence,
+        )],
+    )
+
+
+def write_observation_verifier(root: Path, role: str) -> Path:
+    """Exercise both CLI protocols against pinned local exports without installing sibling projects."""
+    binary = root / (role + "-fixture")
+    binary.write_text(
+        "#!" + sys.executable + " -B\n" + f"ROLE = {role!r}\n" + r'''
+import hashlib
+import json
+import sys
+from pathlib import Path
+
+def flag(name):
+    return sys.argv[sys.argv.index(name) + 1]
+
+if ROLE == "review":
+    assert sys.argv[1] == "architecture-audit" and flag("--format") == "json"
+    request = Path(flag("--request")).read_bytes()
+    value = json.loads(Path(flag("--verify")).read_bytes())
+    assert value["request_digest"] == hashlib.sha256(request).hexdigest()
+    assert value["baseline_digest"] == flag("--approved-baseline")
+    assert value["report_digest"] == flag("--report-digest")
+    assert value["snapshot"] == json.loads(request)["snapshot"]
+else:
+    assert sys.argv[1:3] == ["architecture", "verify"]
+    data = Path(flag("--index")).read_bytes()
+    assert hashlib.sha256(data).hexdigest() == flag("--index-sha256")
+    value = json.loads(data)
+    assert value["frozen_sha256"] == flag("--frozen-sha256")
+    assert value["snapshot"] == json.loads(Path(flag("--snapshot")).read_bytes())
+    assert value["stage"] == flag("--stage") == "pre_merge"
+print(json.dumps(value))
+'''
+    )
+    binary.chmod(0o700)
+    return binary
+
+
+def write_qa_export(root: Path, binding: dict, phase: str, report_sha: str, bound: int,
+                    *, receipt_repo: str = "service") -> list[str]:
+    before = phase == "before"
+    status = "failed" if before else "passed"
+    ids = binding["expected_finding_ids"] if before else []
+    index = make_qa_index(binding, phase, bound, 3, status, "receipt-" + phase, "wheel-" + phase, ids)
+    base = next(p for p in binding["before"] if p["repo_id"] == receipt_repo)
+    pin = next(p for p in binding[phase] if p["repo_id"] == receipt_repo)
+    evidence = index["rules"][0]["evidence"]
+    receipt = {
+        "repository": receipt_repo, "base_commit": base["commit"], "commit": pin["commit"], "tree": pin["tree"],
+        "diff_sha256": sha(b"") if pin == base else binding["diff_sha256"],
+        "output_sha256": evidence["artifact_sha256"],
+    }
+    evidence["receipt_sha256"] = h(receipt)
+    context = {"subject": {"builds": {"service": {"receipt": receipt}}}}
+    index["context_sha256"] = fingerprint(write(root / phase / "context.json", context))
+    index["report_sha256"] = report_sha
+    path = write(root / phase / "index.json", index)
+    prefix = "--original" if before else "--candidate"
+    return [prefix + "-index", str(path), prefix + "-sha256", fingerprint(path)]
+
+
 def make_manager(root: Path, req: dict, rep: dict, finding: dict, *, target_repo: str, target_path: str) -> dict:
     proposal = dict(
         project_id=req["project_id"],
@@ -540,7 +640,7 @@ def make_manager(root: Path, req: dict, rep: dict, finding: dict, *, target_repo
     )
 
 
-def build_multi_repo_fixture(root: Path, *, client_retries: int = 2):
+def build_multi_repo_fixture(root: Path, *, standalone: dict | None = None):
     """Multi-repo gateway -> service -> client matching ReviewSensei #900 topology."""
     repos = {}
     for name in ("gateway", "service", "client"):
@@ -549,17 +649,18 @@ def build_multi_repo_fixture(root: Path, *, client_retries: int = 2):
         git(repo, "init", "-q", "-b", "main", "--object-format=sha1")
         repos[name] = repo
     (repos["gateway"] / "docs").mkdir()
-    doc = b"# Multi-repo RESILIENCE-001\nMax 3 attempts across gateway -> service -> client.\n"
+    doc = b"# RESILIENCE-001\nMax 3 total attempts per request across gateway -> service -> client.\n"
     (repos["gateway"] / "docs/resilience.md").write_bytes(doc)
-    (repos["gateway"] / "gateway").mkdir()
-    (repos["gateway"] / "gateway/handler.py").write_text("MAX_RETRIES = 2\n")
-    (repos["service"] / "service").mkdir()
-    (repos["service"] / "service/billing.py").write_text("MAX_RETRIES = 2\n")
-    (repos["client"] / "client").mkdir()
-    (repos["client"] / "client/ledger.py").write_text(f"MAX_RETRIES = {client_retries}\n")
-    (repos["service"] / "check.py").write_text(
-        "from service.billing import MAX_RETRIES\nassert MAX_RETRIES == 0\n"
-    )
+    for layer, module in (("gateway", "handler.py"), ("service", "billing.py"), ("client", "ledger.py")):
+        folder = repos[layer] / layer
+        folder.mkdir()
+        source = standalone["files"][layer] if standalone else "MAX_RETRIES = 2\n"
+        (folder / module).write_bytes(source.encode())
+    if standalone:
+        (repos["service"] / "check.py").write_text(
+            "from pathlib import Path\n"
+            f"assert Path('service/billing.py').read_bytes() == {standalone['repair'].encode()!r}\n"
+        )
     for repo in repos.values():
         git(repo, "add", ".")
         git(repo, "commit", "-qm", "init")
@@ -580,10 +681,7 @@ def build_multi_repo_fixture(root: Path, *, client_retries: int = 2):
                 scope=["gateway/handler.py"],
                 target="ledger-api",
                 peer="service",
-                expected=(
-                    "At most 3 total attempts per request across gateway -> service -> client "
-                    "for POST /v1/payments -> ledger-api; only gateway may retry with backoff and jitter."
-                ),
+                expected="Max 3 total attempts; only gateway retries with backoff and jitter.",
                 document=dict(
                     repo_id="gateway",
                     commit=policy_commit,
@@ -1062,44 +1160,7 @@ class R6RetryAmplificationPilotTests(unittest.TestCase):
 
         # #154 QA handoff validation: fail-before (9) / pass-after (3) + negative controls.
         qa_binding = result["qa"]
-        policy_digest = h(baseline["rules"][0]["retry_policy"])
-
-        def qa_index(phase: str, bound: int, limit: int, status: str, receipt_tag: str, artifact_tag: str,
-                     finding_ids: list[str], p_digest: str = policy_digest) -> dict:
-            evidence = dict(
-                oracle_sha256=h("oracle"),
-                plan_sha256=h("plan-" + phase),
-                receipt_sha256=h(receipt_tag),
-                artifact_sha256=h(artifact_tag),
-                export_sha256=h("export-" + phase),
-                gate=dict(verdict=status, source_qualified=True, lineage_status="verified", cleanup_status="clean"),
-                checks=[dict(
-                    check_id="RetryBound",
-                    required=True,
-                    status=status,
-                    reason="expected_mismatch" if status == "failed" else None,
-                    observed=dict(proven_bound=bound, max_total_attempts=limit, policy_digest=p_digest),
-                    expected=dict(proven_bound=3, max_total_attempts=3, policy_digest=policy_digest),
-                )],
-            )
-            return dict(
-                schema="sensei.qa.architecture-evidence/1.0",
-                project_id=qa_binding["project_id"],
-                baseline_digest=qa_binding["baseline_digest"],
-                baseline_revision=qa_binding["baseline_revision"],
-                stage="pre_merge",
-                snapshot=qa_binding[phase],
-                frozen_sha256=FROZEN_QA,
-                rules=[dict(
-                    obligation_id="RESILIENCE-001",
-                    repo_id="app",
-                    rule_id="RESILIENCE-001",
-                    status=status,
-                    reason="expected_mismatch" if status == "failed" else None,
-                    finding_ids=finding_ids,
-                    evidence=evidence,
-                )],
-            )
+        qa_index = partial(make_qa_index, qa_binding)
 
         before_ids = qa_binding["expected_finding_ids"]
         before_qa = _qa_row(qa_index("before", 9, 3, "failed", "r-before", "a-before", before_ids),
@@ -1293,7 +1354,7 @@ class R6RetryAmplificationPilotTests(unittest.TestCase):
 
         # 2. Multi-repo 27-call (gateway -> service -> client): out-of-scope repo reported!
         multi_root = self.root / "multi"
-        repos, m_base, m_req = build_multi_repo_fixture(multi_root)
+        repos, _, m_req = build_multi_repo_fixture(multi_root)
         m_rep = make_retry_report(repos, m_req, {"gateway": 2, "service": 2, "client": 2})
         m_view = self.cli("preview", *self.flags(m_req, m_rep, repos))
         self.assertEqual([item["path"] for item in m_view["proposed_scope"]], ["service/billing.py"])
@@ -1333,11 +1394,24 @@ class R6RetryAmplificationPilotTests(unittest.TestCase):
         err = self.cli("preview", *self.flags(res_req, bad_cov, {"app": res_repo}), ok=False)
         self.assertEqual(err["code"], "architecture_invalid")
 
-        # 5. Exercise the public CLI from gateway audit to a frozen service-only edit.
+    def test_observe_gateway_audit_with_service_build_154(self):
+        # Capture from ReviewSensei 9edf136, architecture-audit static-v1 without --compare.
+        # Keep the producer's coverage, findings and assessments verbatim. The local
+        # commits and frozen candidate get new IDs, so rebind only the snapshot pins.
+        native = json.loads((R6_FIX.parent / "retry-standalone.json").read_bytes())
+
+        def standalone_report(phase, request):
+            report = native[phase].copy()
+            digest = report.pop("report_digest")
+            self.assertEqual(digest, h(report))
+            report.update(snapshot=request["snapshot"], baseline_digest=request["baseline_digest"],
+                          request_digest=h(request))
+            return dict(report, report_digest=h(report))
+
         multi_root = self.root / "multi-9"
-        repos, m_base, m_req = build_multi_repo_fixture(multi_root, client_retries=0)
-        write_r6_provider(self.root, mode="fix_sibling")
-        m_rep9 = make_retry_report(repos, m_req, {"gateway": 2, "service": 2, "client": 0})
+        repos, m_base, m_req = build_multi_repo_fixture(multi_root, standalone=native)
+        write_r6_provider(self.root, mode="fix_sibling", fixed_service=native["repair"])
+        m_rep9 = standalone_report("before", m_req)
         flags = self.flags(m_req, m_rep9, repos)
         m_view9 = self.cli("preview", *flags)
         plan = make_plan(multi_root, m_view9, key="sibling", repo_name="service")
@@ -1363,17 +1437,41 @@ class R6RetryAmplificationPilotTests(unittest.TestCase):
                                          snapshot=m_after_snap, evaluated_at="2026-12-26T01:00:00Z")
         m_after_repos = dict(repos, service=svc_cand)
         # Native --verify replays a standalone full audit for each snapshot.
-        m_after_rep = make_retry_report(m_after_repos, m_after_req,
-                                        {"gateway": 2, "service": 0, "client": 0})
+        m_after_rep = standalone_report("after", m_after_req)
         self.assertIsNone(m_after_rep["retry_assessments"][0]["comparison"])
-        m_obs_args = SimpleNamespace(
-            request=write(self.root / "m_after.request.json", m_after_req),
-            report=write(self.root / "m_after.report.json", m_after_rep),
-            approved_baseline=m_req["baseline_digest"],
-            report_digest=m_after_rep["report_digest"],
-        )
-        with patch("code_sensei.architecture_observation._replay", return_value=(h("review"), {})):
-            m_observed = _review({}, m_obs_args, m_view9, frozen, self.root, m_rep9)
+        after_report_path = write(self.root / "m_after.report.json", m_after_rep)
+        observe_args = [
+            "--key", "sibling", "--baseline", str(self.root / "baseline.json"),
+            "--approved-baseline", m_req["baseline_digest"],
+            "--request", str(write(self.root / "m_after.request.json", m_after_req)),
+            "--report", str(after_report_path), "--report-digest", m_after_rep["report_digest"],
+            "--review-bin", str(write_observation_verifier(self.root, "review")),
+            "--qa-bin", str(write_observation_verifier(self.root, "qa")),
+        ]
+        before_sha = fingerprint(self.root / "report.json")
+        after_sha = fingerprint(after_report_path)
+
+        def observe(*, original_bound=9, receipt_repo="service", ok=True):
+            original = write_qa_export(self.root, frozen["qa"], "before", before_sha, original_bound)
+            candidate = write_qa_export(self.root, frozen["qa"], "after", after_sha, 3,
+                                        receipt_repo=receipt_repo)
+            return self.cli("observe", *observe_args, *original, *candidate, ok=ok)
+
+        # Each control has a freshly pinned context and index, so failures must
+        # come from the service lineage or Review bound, not a stale file hash.
+        self.assertEqual(observe(receipt_repo="gateway", ok=False)["code"], "architecture_build_mismatch")
+        self.assertEqual(observe(original_bound=8, ok=False)["code"], "architecture_qa_mismatch")
+        observed = observe()
+        self.assertEqual(observed["state"], "observed")
+        self.assertTrue(observed["cross_repository"])
+        self.assertEqual(observed["new_model_calls"], 0)
+        self.assertEqual(observed["qa"]["status"], "passed")
+        for phase in ("before", "after"):
+            receipt = observed["qa"][phase]["build_receipt"]
+            self.assertEqual(receipt["repository"], "service")
+            self.assertEqual(receipt["commit"], next(p["commit"] for p in frozen["qa"][phase]
+                                                     if p["repo_id"] == "service"))
+        m_observed = observed["review"]
         self.assertEqual(m_observed["status"], "passed")
         self.assertEqual(m_observed["retry_assessment"]["before_bound"], 9)
         self.assertEqual(m_observed["retry_assessment"]["after_bound"], 3)
