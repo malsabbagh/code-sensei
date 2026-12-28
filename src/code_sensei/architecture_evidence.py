@@ -142,7 +142,8 @@ def _evidence(row, rule, roots, entries, lengths):
     for anchor in anchors:
         repo, path, oid = anchor["repo_id"], safe_relative(anchor["path"]), anchor["blob"]
         require(entries.get(repo, {}).get(path) == oid and
-                (repo == subject or rule["kind"] == "contract"), "architecture_blob_mismatch")
+                (repo == subject or rule["kind"] in ("contract", "retry_amplification")),
+                "architecture_blob_mismatch")
         if oid not in lengths:
             lengths[oid] = max(1, len(git(roots[repo], "cat-file", "blob", oid, binary=True).splitlines()))
         require(1 <= anchor["line"] <= anchor["end_line"] <= lengths[oid], "architecture_line_mismatch")
@@ -166,6 +167,14 @@ def audit(request, report, baseline, approved, report_pin, roots):
     require(report["analyzer_version"] == "1.0.0" and request["profile"] == "static-v1"
             and report["execution"] == "completed" and report["conclusion"] in ("aligned", "drift"),
             "architecture_incomplete")
+    # Native --verify rebuilds each snapshot without comparison history.
+    if any(row.get("comparison") is not None for section in ("retry_assessments", "findings")
+           for row in report.get(section) or []):
+        raise CodeSenseiError(
+            "architecture_standalone_audit_required",
+            "Supply a standalone full audit for each snapshot. Run architecture-audit without --compare.",
+            exit_code=3,
+        )
     now = datetime.now(timezone.utc)
     at = instant(request["evaluated_at"])
     require(at <= now, "architecture_future_audit")
@@ -192,13 +201,15 @@ def audit(request, report, baseline, approved, report_pin, roots):
             active[key] = ex["exception_id"]
 
     identities, entries = sources(request["snapshot"], roots, subject, report["inventory_digest"])
+    from .architecture_retry import (RETRY_OBLIGATIONS, validate_retry_anchors, validate_retry_assessment,
+                                     validate_retry_finding, validate_retry_policy)
     required, documents = set(), {}
     for rid, rule in rules.items():
         doc = rule["document"]
         require(rule["repo_id"] in repos and doc["repo_id"] in repos and rule["expected"].strip())
         require(documents.setdefault((doc["repo_id"], doc["path"]), doc) == doc,
                 "architecture_policy_conflict")
-        if rule["kind"] != "contract":
+        if rule["kind"] not in ("contract", "retry_amplification"):
             require(not rule["peer"])
             if rule["kind"] in ("no_cycles", "semantic"):
                 require(not rule["target"])
@@ -208,6 +219,8 @@ def audit(request, report, baseline, approved, report_pin, roots):
         content = git(roots[doc["repo_id"]], "cat-file", "blob",
                       doc["commit"] + ":" + safe_relative(doc["path"]), binary=True)
         require(sha(content) == doc["sha256"], "architecture_document_mismatch")
+        if rule["kind"] == "retry_amplification":
+            validate_retry_policy(rule, repos, entries if rule["repo_id"] == subject else None)
         if rule["repo_id"] != subject:
             continue
         require(rule["kind"] != "semantic" and (rule["kind"] != "contract" or
@@ -220,37 +233,81 @@ def audit(request, report, baseline, approved, report_pin, roots):
     require(required and set(coverage) == required, "architecture_coverage_mismatch")
     lengths = {}
     for (rid, _), row in coverage.items():
-        kind = "boundary" if rules[rid]["kind"] in ("contract", "no_cycles") else "module"
+        kind = "boundary" if rules[rid]["kind"] in ("contract", "no_cycles", "retry_amplification") else "module"
         require(row["repo_id"] == subject and row["status"] == "assessed" and row["kind"] == kind,
                 "architecture_incomplete")
         _evidence(row, rules[rid], roots, entries, lengths)
+    assessments = unique(report.get("retry_assessments") or [], lambda a: (a["repo_id"], a["rule_id"]))
+    required_assessments = {(subject, rid) for rid, rule in rules.items()
+                            if rule["repo_id"] == subject and rule["kind"] == "retry_amplification"}
+    require(required_assessments <= assessments.keys(), "architecture_incomplete")
+    require(assessments.keys() == required_assessments, "architecture_coverage_mismatch")
+    for (_, rid), row in assessments.items():
+        assessment = validate_retry_assessment(row, rules[rid], require_proven=True)
+        # The v1 wire schema also represents unknown paths. The static producer
+        # cannot establish a proven invocation for a layer with no named entry.
+        if any(not label(step.get("entry")) for step in rules[rid]["retry_policy"]["path"]):
+            raise CodeSenseiError(
+                "architecture_retry_entry_required",
+                "A proven retry path needs a named entry at each layer. "
+                "Obtain a complete policy and rerun the standalone architecture audit.",
+                exit_code=3,
+            )
+        require("unknown" not in assessment["obligations"].values(), "architecture_incomplete")
     findings = unique(report["findings"], lambda f: f["finding_id"])
-    unique(report["findings"], lambda f: (f["rule_id"], f["scope"]))
+    unique(report["findings"], lambda f: (
+        f["rule_id"], f["scope"],
+        f.get("obligation") if rules.get(f["rule_id"], {}).get("kind") == "retry_amplification" else None,
+    ))
+    reported_obligations = {}
     for fid, finding in findings.items():
         rid, scope = key = (finding["rule_id"], finding["scope"])
         require(key in coverage, "architecture_coverage_mismatch")
-        require(finding["evidence"] == coverage[key]["evidence"]
-                and finding["repo_id"] == subject and finding["expected"] == rules[rid]["expected"])
-        _evidence(finding, rules[rid], roots, entries, lengths)
-        expected = h([request["project_id"], subject, rid, scope,
-                      [[a["repo_id"], a["path"], a["line"]] for a in finding["evidence"]]])
-        require(finding["disposition"] in ("confirmed_drift", "approved_exception"),
-                "architecture_incomplete")
-        require(fid == expected and finding["exception_id"] == active.get(key)
-                and finding["disposition"] == ("approved_exception" if key in active else "confirmed_drift"),
-                "architecture_disposition_mismatch")
+        if rules[rid]["kind"] == "retry_amplification":
+            cov_ev = coverage[key]["evidence"]
+            require(cov_ev and finding["evidence"][:len(cov_ev)] == cov_ev
+                    and finding["repo_id"] == subject and finding["expected"] == rules[rid]["expected"])
+            _evidence(finding, rules[rid], roots, entries, lengths)
+            validate_retry_finding(finding, rules[rid], assessments[(subject, rid)])
+            reported_obligations.setdefault(rid, set()).add(finding["obligation"])
+            require(finding["disposition"] in ("confirmed_drift", "approved_exception"),
+                    "architecture_incomplete")
+            require(finding["exception_id"] == active.get(key)
+                    and finding["disposition"] == ("approved_exception" if key in active else "confirmed_drift"),
+                    "architecture_disposition_mismatch")
+        else:
+            require(finding["evidence"] == coverage[key]["evidence"]
+                    and finding["repo_id"] == subject and finding["expected"] == rules[rid]["expected"])
+            _evidence(finding, rules[rid], roots, entries, lengths)
+            expected = h([request["project_id"], subject, rid, scope,
+                          [[a["repo_id"], a["path"], a["line"]] for a in finding["evidence"]]])
+            require(finding["disposition"] in ("confirmed_drift", "approved_exception"),
+                    "architecture_incomplete")
+            require(fid == expected and finding["exception_id"] == active.get(key)
+                    and finding["disposition"] == ("approved_exception" if key in active else "confirmed_drift"),
+                    "architecture_disposition_mismatch")
+    for rid, rule in rules.items():
+        if rule["repo_id"] == subject and rule["kind"] == "retry_amplification":
+            obligations = assessments[(subject, rid)]["obligations"]
+            failing = {k for k in RETRY_OBLIGATIONS if obligations[k] == "fail"}
+            require(failing <= reported_obligations.get(rid, set()), "architecture_conclusion_mismatch")
+    # Drift findings already prove every factor. Aligned policies have no
+    # finding, so their coverage rows must supply the same pinned evidence.
+    for (rid, _), row in coverage.items():
+        if rules[rid]["kind"] == "retry_amplification" and rid not in reported_obligations:
+            validate_retry_anchors(assessments[(subject, rid)], row["evidence"])
     drift = any(f["disposition"] == "confirmed_drift" for f in findings.values())
     require(report["conclusion"] == ("drift" if drift else "aligned"), "architecture_conclusion_mismatch")
     return identities, entries, rules, coverage, findings
 
 
-def manager_binding(wrapper, request, finding, request_sha, report_sha):
+def manager_binding(wrapper, request, finding, request_sha, report_sha, *, target_repo, target_path):
     closed(wrapper, "schema proposal proposal_sha256 approval")
     prop = wrapper["proposal"]
     closed(prop, "project_id run_id role repository_id finding_id rule_id paths objective "
                  "request_sha256 report_sha256 baseline_sha256 vector_sha256")
-    expected = dict(project_id=request["project_id"], role="code", repository_id=request["repo_id"],
-                    finding_id=finding["finding_id"], rule_id=finding["rule_id"], paths=[finding["scope"]],
+    expected = dict(project_id=request["project_id"], role="code", repository_id=target_repo,
+                    finding_id=finding["finding_id"], rule_id=finding["rule_id"], paths=[target_path],
                     request_sha256=request_sha, report_sha256=report_sha,
                     baseline_sha256=request["baseline_digest"], vector_sha256=h(request["snapshot"]))
     require(wrapper["schema"] == "sensei.manager.architecture.followup/1.0"
@@ -281,20 +338,54 @@ def preview(args):
     require(finding and finding["disposition"] == "confirmed_drift", "architecture_not_confirmed")
     rule = rules[finding["rule_id"]]
     repo, scope = request["repo_id"], safe_relative(finding["scope"])
-    literal = roots[repo] / scope
-    require(not re.match(r"^[A-Za-z]:", scope) and literal.resolve(strict=True) == literal,
-            "architecture_protected_scope")
-    require(sum(f["scope"] == scope for f in findings.values()) == 1, "architecture_conflicting_scope")
-    require(not scope.startswith(("-", ":")) and not any(
-        _alias(scope) == _alias(r["document"]["path"]) and r["document"]["repo_id"] == repo
-        for r in rules.values()), "architecture_protected_scope")
+    target_repo, target_path = repo, scope
+    retry_repair = None
+    sibling_findings = None
+    if rule["kind"] == "retry_amplification":
+        from .architecture_retry import select_retry_repair
+        assessments = unique(report.get("retry_assessments") or [], lambda a: (a["repo_id"], a["rule_id"]))
+        retry_repair = select_retry_repair(finding, rule, assessments[(repo, rule["rule_id"])], entries, repo)
+        target_repo, target_path = retry_repair["repo_id"], retry_repair["path"]
+        literal = roots[target_repo] / target_path
+        require(not re.match(r"^[A-Za-z]:", target_path) and literal.resolve(strict=True) == literal,
+                "architecture_protected_scope")
+        require(not re.search(r"(^|[/._-])(tests?|specs?|oracle|baseline|policy|rules?|adr|checks?)([/._-]|$)",
+                              target_path, re.I), "architecture_protected_scope")
+        require(not any(f["rule_id"] != rule["rule_id"] and (f["repo_id"], f["scope"]) == (repo, scope)
+                        for f in findings.values()), "architecture_conflicting_scope")
+        require(not any(f["rule_id"] != rule["rule_id"] and (f["repo_id"], f["scope"]) == (target_repo, target_path)
+                        for f in findings.values()), "architecture_conflicting_scope")
+        require(not target_path.startswith(("-", ":")) and not any(
+            _alias(target_path) == _alias(r["document"]["path"]) and r["document"]["repo_id"] == target_repo
+            for r in rules.values()), "architecture_protected_scope")
+        sibling_findings = sorted(
+            (f for f in findings.values() if f["rule_id"] == rule["rule_id"] and f["scope"] == scope
+             and f["disposition"] == "confirmed_drift"),
+            key=lambda f: f["obligation"],
+        )
+        proposed_scope = [dict(path=target_path, operation="modify", blob=entries[target_repo][target_path])]
+    else:
+        literal = roots[repo] / scope
+        require(not re.match(r"^[A-Za-z]:", scope) and literal.resolve(strict=True) == literal,
+                "architecture_protected_scope")
+        require(sum((f["repo_id"], f["scope"]) == (repo, scope) for f in findings.values()) == 1,
+                "architecture_conflicting_scope")
+        require(not scope.startswith(("-", ":")) and not any(
+            _alias(scope) == _alias(r["document"]["path"]) and r["document"]["repo_id"] == repo
+            for r in rules.values()), "architecture_protected_scope")
+        proposed_scope = [dict(path=scope, operation="modify", blob=entries[repo][scope])]
     if args.manager:
-        manager_binding(document(args.manager)[0], request, finding, req_sha, rep_sha)
+        manager_binding(document(args.manager)[0], request, finding, req_sha, rep_sha,
+                        target_repo=target_repo, target_path=target_path)
     selected = coverage.get((rule["rule_id"], scope))
     require(selected is not None, "architecture_coverage_mismatch")
-    return dict(schema="sensei.code.architecture-preview/1.0", request=request,
-                report_digest=report["report_digest"], report_sha256=rep_sha, analyzer_version=report["analyzer_version"],
-                repository_identities=identities, repositories={k: str(v) for k, v in roots.items()},
-                finding=finding, rule=rule, coverage=selected,
-                proposed_scope=[dict(path=scope, operation="modify", blob=entries[repo][scope])],
-                delivery_authorized=False, publication=None, independently_accepted=False)
+    result = dict(schema="sensei.code.architecture-preview/1.0", request=request,
+                  report_digest=report["report_digest"], report_sha256=rep_sha, analyzer_version=report["analyzer_version"],
+                  repository_identities=identities, repositories={k: str(v) for k, v in roots.items()},
+                  finding=finding, rule=rule, coverage=selected,
+                  proposed_scope=proposed_scope,
+                  delivery_authorized=False, publication=None, independently_accepted=False)
+    if retry_repair is not None:
+        result["retry_repair"] = retry_repair
+        result["sibling_findings"] = sibling_findings
+    return result

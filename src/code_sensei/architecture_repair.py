@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from . import requirement_handoff as requirements, story_routing as routing
-from .architecture_evidence import closed, document, h, instant, label, manifest, preview, require
+from .architecture_evidence import _alias, closed, document, h, instant, label, manifest, preview, require
 from .errors import CodeSenseiError
 from .paths import safe_relative
 from .staged_runner import replay_staged_workflow, run_staged_workflow
@@ -25,8 +25,19 @@ def fingerprint(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+def _repo_pin(request, repo_id):
+    return next(p for p in request["snapshot"] if p["repo_id"] == repo_id)
+
+
 def _subject(request):
-    return next(p for p in request["snapshot"] if p["repo_id"] == request["repo_id"])
+    return _repo_pin(request, request["repo_id"])
+
+
+def _repair_target(view):
+    repair = view.get("retry_repair")
+    if repair is not None:
+        return repair["repo_id"], repair["path"]
+    return view["request"]["repo_id"], view["finding"]["scope"]
 
 
 _STAGES = (("ImplementationPlanner", "plan"), ("Coder", "edit"), ("SelfReviewer", "review"))
@@ -36,6 +47,12 @@ def _stage_config(route):
     fields = "provider model profile_id route_id qualified health capabilities harness route_mode"
     closed(route, fields)
     return dict(schema=STAGE_CONFIG_SCHEMA, default_route={k: route[k] for k in fields.split()})
+
+
+def require_retry_qa_checks(check_ids):
+    require("FinalError" in check_ids, "architecture_qa_final_error_required")
+    require("SuccessfulCall" in check_ids, "architecture_qa_success_required")
+    require("RetryBound" in check_ids, "architecture_qa_retry_bound_required")
 
 
 def _plan(args, view):
@@ -48,8 +65,8 @@ def _plan(args, view):
             "architecture_scope_mismatch")
     require(instant(plan["expires_at"]) > datetime.now(timezone.utc), "architecture_approval_expired")
     req = view["request"]
-    root = Path(view["repositories"][req["repo_id"]])
-    scope = view["finding"]["scope"]
+    repo, scope = _repair_target(view)
+    root = Path(view["repositories"][repo])
     require(not re.search(r"(^|[/._-])(tests?|specs?|oracle|baseline|policy|rules?|adr|checks?)([/._-]|$)",
                           scope, re.I), "architecture_protected_scope")
     require((root / scope).stat().st_size <= 65536 and b"\0" not in (root / scope).read_bytes(),
@@ -72,6 +89,8 @@ def _plan(args, view):
             and re.fullmatch("[a-f0-9]{64}", qa["frozen_sha256"])
             and type(qa["check_ids"]) is list and qa["check_ids"] and all(map(label, qa["check_ids"]))
             and sorted(set(qa["check_ids"])) == qa["check_ids"], "architecture_qa_contract_invalid")
+    if view.get("retry_repair") is not None:
+        require_retry_qa_checks(qa["check_ids"])
     route = plan["route"]
     config = _stage_config(route)
     require(all(label(route[k]) for k in ("model", "profile_id", "route_id", "harness", "provider")),
@@ -110,8 +129,37 @@ def _verify_routes(route, stages, resolved):
                 harness=first["requested_route"]["harness"], profile_id=first["requested_route"]["profile_id"])
 
 
+def require_repair_coverage(view):
+    """A grant covers one finding and cannot change another retry path."""
+    request = view["request"]
+    target_repo, target_path = _repair_target(view)
+    target_alias = _alias(safe_relative(target_path))
+
+    def uses_target(repo, path):
+        return repo == target_repo and _alias(safe_relative(path)) == target_alias
+
+    for rule in request["baseline"]["rules"]:
+        outside = rule["repo_id"] != request["repo_id"]
+        if not outside and rule["rule_id"] == view["finding"]["rule_id"]:
+            continue
+        # An aligned policy can remain under its maxima after its owner
+        # loses retries. A second policy needs its own authorization.
+        retry = rule["kind"] == "retry_amplification" and any(
+            uses_target(step["repo_id"], step["module"]) for step in rule["retry_policy"]["path"]
+        )
+        peer = rule["kind"] == "contract" and uses_target(rule["peer"], rule["target"])
+        if retry or (outside and (rule["repo_id"] == target_repo or peer)):
+            raise CodeSenseiError(
+                "architecture_incomplete",
+                "Another retry policy uses this module or a rule outside the audit subject "
+                "depends on the edit. The current grant cannot establish independent coverage.",
+                exit_code=3,
+            )
+
+
 def prepare(args):
     view = preview(args)
+    require_repair_coverage(view)
     if args.plan:
         key_check(args.key)
         view["authorization_subject"] = _plan(args, view)
@@ -170,10 +218,11 @@ def _admit(store, view, run):
                  route_mode=route["route_mode"])
     checks = [dict(check_id=c["check_id"], command=[auth["python"], "-B", c["path"]],
                    mandatory=True, kind="behavioral", outcome_ids=["ac-1"]) for c in plan["checks"]]
-    paths = [finding["scope"]]
+    repo, target_path = _repair_target(view)
+    paths = [target_path]
     common = dict(run_id=run, workflow_id=req["project_id"], story_id=finding["finding_id"],
-                  story_revision=1, task_id=run, repository=view["repositories"][req["repo_id"]],
-                  base_commit=_subject(req)["commit"], criteria=[finding["expected"]],
+                  story_revision=1, task_id=run, repository=view["repositories"][repo],
+                  base_commit=_repo_pin(req, repo)["commit"], criteria=[finding["expected"]],
                   permitted_effects=["modify"], evidence_mode=plan["evidence_mode"])
     approval = view["approval_sha256"]
     restrictions = dict(permitted_write_scope=paths, data_restrictions=["scoped_context"])
@@ -192,11 +241,18 @@ def _admit(store, view, run):
         **restrictions, run_id=run, operation_key=run + ":begin", route_id=route["route_id"],
         permitted_effects=["modify"], authorization_ref=approval, reserved_cost_units=3))
     require(not attempt["replayed"], "architecture_attempt_consumed")
-    task = dict(repository=req["repo_id"], story_id=finding["finding_id"], story_revision=1,
-                goal=f"Repair {finding['rule_id']} in {finding['scope']}. {finding['expected']}",
+    goal = f"Repair {finding['rule_id']} in {target_path}. {finding['expected']}"
+    non_goals = ["Do not change checks, baseline or other files. No publication."]
+    repair = view.get("retry_repair")
+    if repair is not None:
+        goal += (f" Remove only the redundant retry loop in {target_path}; preserve owner retries in "
+                 f"{repair['owner_path']}, backoff, jitter, and final error propagation.")
+        non_goals.append("Do not modify retry owner, gateway, client, baseline, policy, or max_total_attempts.")
+    task = dict(repository=repo, story_id=finding["finding_id"], story_revision=1,
+                goal=goal,
                 acceptance_criteria=common["criteria"], permitted_write_scope=paths, read_scope=paths,
                 permitted_effects=["modify"], checks=checks,
-                non_goals=["Do not change checks, baseline or other files. No publication."])
+                non_goals=non_goals)
     return model, attempt["attempt_id"], task
 
 
@@ -235,10 +291,11 @@ def _freeze(store, view, run, attempt, model, staged, proposal):
     _verify_staged(store, run, view["authorization_subject"], staged, proposal)
     subject = staged["subject"]
     req, plan = view["request"], view["authorization_subject"]["plan"]
-    candidate = dict(repo_id=req["repo_id"], commit=subject["candidate_commit"], tree=subject["candidate_tree"])
+    target_repo, target_path = _repair_target(view)
+    candidate = dict(repo_id=target_repo, commit=subject["candidate_commit"], tree=subject["candidate_tree"])
     root = Path(staged["worktree_output"])
     require(git(root, "rev-list", "--parents", "-n", "1", candidate["commit"]).split()
-            == [candidate["commit"], _subject(req)["commit"]], "architecture_lineage_mismatch")
+            == [candidate["commit"], _repo_pin(req, target_repo)["commit"]], "architecture_lineage_mismatch")
     portable = manifest(root, candidate, subject["base_commit"], subject["diff_sha256"],
                         h(plan["checks"]), h(view["authorization_subject"]))
     _verify_developer_checks(root, candidate, view["authorization_subject"], staged["candidate_checks"])
@@ -251,24 +308,37 @@ def _freeze(store, view, run, attempt, model, staged, proposal):
         **freeze, operation_key=run + ":admit", model_profile=model))
     routed = routing.freeze_candidate(store, dict(
         **freeze, operation_key=run + ":freeze", attempt_id=attempt))["candidate"]
-    require(frozen["changed_paths"] == [view["finding"]["scope"]]
+    require(frozen["changed_paths"] == [target_path]
             and frozen["tree"] == portable["tree"] and frozen["diff_sha256"] == portable["diff_sha256"]
             and all(frozen[k] == routed[k] for k in ("tree", "diff_sha256", "changed_paths", "observed_postimages")),
             "architecture_lineage_mismatch")
-    after = [candidate if p["repo_id"] == req["repo_id"] else p for p in req["snapshot"]]
+    after = [candidate if p["repo_id"] == target_repo else p for p in req["snapshot"]]
     binding = dict(finding=view["finding"], rule=view["rule"], report_digest=view["report_digest"],
                    approval_sha256=view["approval_sha256"], baseline_digest=req["baseline_digest"],
                    baseline_revision=req["baseline"]["revision"], project_id=req["project_id"],
                    before=req["snapshot"], after=after, diff_sha256=portable["diff_sha256"],
                    scope=plan["scope"], candidate_handoff=staged["handoff"], delivery_authorized=False,
                    publication=None, independently_accepted=False)
-    return dict(state="candidate_frozen", portable=portable, subject=subject, developer_checks=checks,
+    repair = view.get("retry_repair")
+    if repair is not None:
+        binding.update(
+            repair_repo_id=target_repo,
+            repair_path=target_path,
+            policy_digest=repair["policy_digest"],
+            retry_policy=view["rule"]["retry_policy"],
+            retry_repair=repair,
+            expected_finding_ids=sorted(f["finding_id"] for f in view.get("sibling_findings", [view["finding"]])),
+        )
+    frozen_result = dict(state="candidate_frozen", portable=portable, subject=subject, developer_checks=checks,
                 requirement_sha256=frozen["frozen_sha256"], routing_sha256=routed["frozen_sha256"],
                 staged_sha256=_blob(store, staged), build_receipt=None,
                 review=dict(**binding, schema="sensei.code.architecture-review/1.0", profile=req["profile"],
                             analyzer_version=view["analyzer_version"], mode="full"),
                 qa=dict(**binding, schema="sensei.code.architecture-qa/1.0", contract=plan["qa"],
                         required_observations=["original_failed", "candidate_passed"]))
+    if repair is not None:
+        frozen_result["retry_repair"] = repair
+    return frozen_result
 
 
 def _input_digest(args):
@@ -297,11 +367,10 @@ def execute(store, args):
         if args.manager:
             require(document(args.manager)[0]["approval"] is not None, "architecture_manager_unapproved")
         req = view["request"]
-        repo = req["repo_id"]
+        repo, path = _repair_target(view)
         source = Path(view["repositories"][repo])
         auth = view["authorization_subject"]
         run = str(uuid.uuid4())
-        path = view["finding"]["scope"]
         lock = h([view["repository_identities"][repo], path])
         with store.guard(str(uuid.uuid5(uuid.NAMESPACE_OID, lock)), "dispatch"):
             pending = "architecture-active:" + lock
@@ -330,7 +399,7 @@ def execute(store, args):
             outcome = dict(run_id=run, attempt_id=attempt, dispatch_sha256=_blob(store, record))
             try:
                 staged = run_staged_workflow(
-                    store, repository=source, base_commit=_subject(req)["commit"], task=task,
+                    store, repository=source, base_commit=_repo_pin(req, repo)["commit"], task=task,
                     config=_stage_config(auth["plan"]["route"]),
                     executable_pin=(auth["executable"], auth["executable_sha256"]),
                     run_id=run, operation_key=run + ":staged", max_repairs=0, timeout_seconds=auth["timeout_seconds"],
