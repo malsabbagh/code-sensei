@@ -365,6 +365,55 @@ class StagedRunnerTest(unittest.TestCase):
         self.assertEqual((recovery["field"], recovery["required_bytes"], recovery["allowed_bytes"]),
                          ("max_input_bytes", expected, 7500000))
 
+    def test_source_preflight_cannot_overestimate_reused_outbound_labels(self):
+        from code_sensei.sanitization import SanitizationSession
+        from code_sensei.staged_evidence import StageInputBudget
+        from code_sensei.staged_workflow import _build_envelope, preflight_source_input
+        from code_sensei.validation import stage_wire_size
+
+        labels = [f"item{i}@example.invalid" for i in range(10)]
+        text = "\n".join(labels + [labels[-1]] * 200)
+        rows = [{"path": "src/fixture", "content": text, "sha256": hashlib.sha256(text.encode()).hexdigest()}]
+        for stage, advisory in (("ImplementationPlanner", False), ("Coder", False), ("Audit", True)):
+            with self.subTest(stage=stage):
+                outbound = SanitizationSession(task_scope="outbound")
+                outbound.sanitize_text(labels[-1], path_label="earlier-stage")
+                payload = {"chat_history_included": False}
+                if advisory:
+                    payload["projected_reads"] = {"source.snippets": rows}
+                else:
+                    payload["source_snippets" if stage == "ImplementationPlanner" else "read_context"] = rows
+                args = dict(stage=stage, is_advisory=advisory, input_version=2, subject={}, upstream=[],
+                            payload=payload, sanitizer=outbound)
+                actual = _build_envelope(**args)
+                self.assertIn("<<CS_EMAIL_1>>", json.dumps(actual))
+                limit = stage_wire_size(actual)
+                self.assertEqual(_build_envelope(**args, _packet_budget=StageInputBudget(limit)), actual)
+                with self.assertRaises(CodeSenseiError) as exc:
+                    _build_envelope(**args, _packet_budget=StageInputBudget(limit - 1))
+                self.assertEqual(exc.exception.code, "stage_input_capacity")
+                preflight_source_input(stage, rows, is_advisory=advisory,
+                                       sanitizer=SanitizationSession(task_scope="preview"),
+                                       budget=StageInputBudget(limit, lower_bound=True))
+
+    def test_preview_cannot_charge_a_bare_value_already_masked_in_task_metadata(self):
+        from code_sensei.sanitization import SanitizationSession
+        from code_sensei.staged_evidence import StageInputBudget
+        from code_sensei.staged_workflow import _build_envelope, preflight_source_input
+        from code_sensei.validation import stage_wire_size
+
+        value = "ordinary synthetic fixture value"
+        text = (value + "\n") * 100
+        rows = [{"path": "src/file", "content": text, "sha256": hashlib.sha256(text.encode()).hexdigest()}]
+        live = SanitizationSession(task_scope="outbound")
+        live.sanitize_text(f'password = "{value}"', path_label="earlier-stage")
+        packet = _build_envelope(stage="Coder", subject={}, upstream=[], input_version=2, sanitizer=live,
+                                 payload={"read_context": rows, "chat_history_included": False})
+        self.assertNotIn(value, json.dumps(packet))
+        preflight_source_input("Coder", rows, is_advisory=False,
+                               sanitizer=SanitizationSession(task_scope="preview"),
+                               budget=StageInputBudget(stage_wire_size(packet), lower_bound=True))
+
     def test_coder_source_alone_can_block_before_planner_without_raw_size_guess(self):
         repo, _ = _init_repo(self.root)
         raw = ("π line\n" * 6000).encode()
@@ -1424,6 +1473,33 @@ class StagedRunnerTest(unittest.TestCase):
                 stage_executor=executor,
             )
         self.assertEqual(ctx.exception.code, "stage_empty_candidate")
+
+    def test_check_markers_fail_before_any_coder_write_on_fresh_and_replayed_changes(self) -> None:
+        from code_sensei.sanitization import SanitizationSession
+        from code_sensei.staged_runner import _apply_coder_changes
+
+        source = "source@example.invalid"
+        session = SanitizationSession(task_scope="outbound")
+        token = session.sanitize_text(source, path_label="source")
+        checked = SanitizationSession(task_scope="checks").sanitize_text(
+            "check@example.invalid", path_label="check",
+        ).replace("<<CS_", "<<CK_")
+        self.assertEqual(checked, "<<CK_EMAIL_1>>")
+        original = self.root / "original.txt"
+        original.write_text("keep", encoding="utf-8")
+        changes = [{"path": "original.txt", "content": None},
+                   {"path": "result.txt", "content": f"copied {token} and {checked}"}]
+        scope = [entry["path"] for entry in changes]
+        for label, edits in (("fresh", changes), ("replay", json.loads(json.dumps(changes)))):
+            with self.subTest(label=label):
+                with self.assertRaises(CodeSenseiError) as error:
+                    _apply_coder_changes(self.root, edits, permitted_write_scope=scope,
+                                         writable_outputs=scope, sanitizer=session)
+                self.assertEqual(error.exception.code, "stage_sanitization_rehydration_failed")
+                self.assertNotIn(checked, str(error.exception))
+                self.assertNotIn(source, str(error.exception))
+                self.assertEqual(original.read_text(encoding="utf-8"), "keep")
+                self.assertFalse((self.root / "result.txt").exists())
 
     def test_negative_unmapped_placeholder_refuses_writeback(self) -> None:
         # RS-2968C2

@@ -140,6 +140,7 @@ _BUILD_REQUIRED_OPTIONAL_KEYS = frozenset({
 _HEX40 = re.compile(r"^[0-9a-f]{40}$")
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
 _PLACEHOLDER_TOKEN_RE = re.compile(r"<<CS_[A-Z0-9_]+_[1-9]\d*>>")
+_CHECK_PLACEHOLDER_RE = re.compile(r"<<CK_[A-Z0-9_]+_[1-9]\d*>>")
 _DEFAULT_CHECK_TIMEOUT_SECONDS = 120
 # Preserve the historical 300-second staged check window independently of
 # the selected model runner. Standalone check and build defaults are separate.
@@ -1663,6 +1664,15 @@ def _apply_coder_changes(
     changed_paths: list[str] = []
     patch_refs: list[dict[str, str]] = []
     rehydrated_count = 0
+    # Check evidence has its own session and no write-back mapping. Reject
+    # the entire change set before even an earlier deletion, also on replay.
+    if any(type(entry["content"]) is str and _CHECK_PLACEHOLDER_RE.search(entry["content"])
+           for entry in changes):
+        _refuse(
+            "stage_sanitization_rehydration_failed",
+            "Check evidence placeholders cannot be restored in candidate files.",
+            exit_code=3,
+        )
     for entry in changes:
         rel_path = _validate_rel_path(entry["path"], "coder.changes.path", reject_root=True)
         if rel_path in seen:

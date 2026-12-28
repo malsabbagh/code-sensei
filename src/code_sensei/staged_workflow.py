@@ -798,8 +798,13 @@ def _diagnostic_digest(entry: dict[str, Any]) -> str:
         if not content or any(type(part) is not str or not part for part in content):
             _refuse("stage_projection_invalid", "Invalid diagnostic text chunks.", exit_code=2)
         result = hashlib.sha256()
+        remaining = MAX_STAGE_WIRE_BYTES
         for part in content:
-            result.update(part.encode("utf-8"))
+            chunk = part.encode("utf-8")
+            if len(chunk) > remaining:
+                _refuse("document_too_large", "The diagnostic exceeds its byte limit.", exit_code=2)
+            remaining -= len(chunk)
+            result.update(chunk)
         return result.hexdigest()
     return _sha256_text(_nonempty_str(content, "diagnostic"))
 
@@ -1047,18 +1052,40 @@ def preflight_source_input(
     stage: str, snippets: list[dict[str, str]], *, is_advisory: bool,
     sanitizer: SanitizationSession, budget: StageInputBudget,
 ) -> None:
-    """Measure only mandatory projected source and fixed envelope fields.
+    """Check the source inventory without charging preview-only labels.
 
-    No upstream output is known yet. The real projection checks the full
-    subject, upstream identities, task fields and generated evidence again.
+    A different allocation order changes both label widths and page splits.
+    For variable content count only the mandatory file identity and a single
+    empty piece. The live projection still checks every actual byte.
     """
+    port = "source.snippets" if is_advisory else (
+        "source_snippets" if stage == "ImplementationPlanner" else "read_context"
+    )
     payload: dict[str, Any] = {"chat_history_included": False}
     if is_advisory:
-        payload["projected_reads"] = {"source.snippets": snippets}
+        payload["projected_reads"] = {port: snippets}
     else:
-        payload["source_snippets" if stage == "ImplementationPlanner" else "read_context"] = snippets
+        payload[port] = snippets
+
+    def minimum_projection(value: dict[str, Any]) -> dict[str, Any]:
+        preview = sanitizer.sanitize_structure(value, path_label=f"stage:{stage}")
+        screen_sensitive(preview)
+        rows = preview["projected_reads"][port] if is_advisory else preview[port]
+        for row, original in zip(rows, snippets, strict=True):
+            text = row["content"]
+            # A bare value can also acquire a label from earlier task text.
+            # Keep literal bytes only when a replacement cannot shorten the
+            # JSON line. The staged text fields use single-line assignments;
+            # exclude numeric spans (phones can cross a newline), multiline
+            # blocks and escaped characters from this fast path.
+            shortest_label = len("<<CS_SSN_1>>")
+            if (text != original["content"] or re.search(r'[\d"\\\x00-\x09\x0b-\x1f]', text)
+                    or any(len(line.encode("utf-8")) > shortest_label for line in text.split("\n"))):
+                row["content"] = ""
+        return preview
+
     _build_envelope(
-        stage=stage, subject={}, upstream=[], payload=payload, sanitizer=sanitizer,
+        stage=stage, subject={}, upstream=[], payload=payload, sanitizer=minimum_projection,
         is_advisory=is_advisory, input_version=2,
         _packet_budget=budget,
     )

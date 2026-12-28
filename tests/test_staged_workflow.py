@@ -520,6 +520,23 @@ class StagedWorkflowEnvelopeTests(unittest.TestCase):
                     self.assertEqual(exc.exception.code, "document_too_large")
                     parse.assert_not_called()
 
+    def test_text_diagnostic_stops_before_hashing_an_over_budget_chunk(self) -> None:
+        from unittest.mock import Mock, call, patch
+        from code_sensei.staged_workflow import _diagnostic_digest
+
+        part = "π"
+        chunks = [part] * 2
+        expected = _sha("ππ")
+        with patch("code_sensei.staged_workflow.MAX_STAGE_WIRE_BYTES", 4):
+            self.assertEqual(_diagnostic_digest({"diagnostic": chunks}), expected)
+            for suffix in ("a", part):
+                digest = Mock()
+                with self.subTest(suffix=suffix), patch("code_sensei.staged_workflow.hashlib.sha256", return_value=digest):
+                    with self.assertRaises(CodeSenseiError) as exc:
+                        _diagnostic_digest({"diagnostic": chunks + [suffix]})
+                    self.assertEqual(exc.exception.code, "document_too_large")
+                    self.assertEqual(digest.update.call_args_list, [call(part.encode())] * 2)
+
     def test_projected_failure_hash_tracks_the_emitted_diagnostic(self) -> None:
         from code_sensei.staged_workflow import ASSERTION_JSON_EVIDENCE_SCHEMA
 
