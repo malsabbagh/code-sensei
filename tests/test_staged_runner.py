@@ -1020,6 +1020,7 @@ if stage == "Coder" and (Path(__file__).parent / "exit-nonzero").exists():
             self.assertEqual(doc["stages"][0]["route"]["cli_profile"], profile)
             mutations = ["missing_hold", "missing_profile", "swapped_profile", "unknown_profile",
                          "ordinary_route", "unnamed", "unqualified", "local_mode", "output_tokens", "turn_limit",
+                         "null_timeout", "zero_timeout",
                          "missing_model", "model_with_newline", "model_with_flag", "model_too_long"]
             mutations += (["missing_effort", "unsupported_effort", "missing_effort_capability", "conflicting_reasoning"]
                           if provider == "muse" else ["unexpected_effort"])
@@ -1049,6 +1050,8 @@ if stage == "Coder" and (Path(__file__).parent / "exit-nonzero").exists():
                         wire["budget"]["max_turns"] = {
                             "requested": 5, "effective": 5, "default": 5, "source": "default",
                         }
+                    elif mutation in ("null_timeout", "zero_timeout"):
+                        wire["budget"]["timeout_seconds"]["effective"] = None if mutation == "null_timeout" else 0
                     elif mutation == "missing_model":
                         wire.pop("model")
                     elif mutation == "model_with_newline":
@@ -1305,6 +1308,40 @@ if stage == "Coder" and (Path(__file__).parent / "exit-nonzero").exists():
                 self.assertEqual((caught.exception.code, caught.exception.effect_outcome),
                                  ("stage_provider_failed", expected))
         self.assertEqual(launch.call_count, 2)
+
+    def test_native_cli_requires_a_settled_process_even_with_a_complete_response(self):
+        from dataclasses import replace
+        from code_sensei.staged_cli import dispatch_stage_cli
+
+        model = "fixture/model@r1"
+        complete = _proc_result(json.dumps({
+            "response": '{"clean":true}',
+            "stats": {
+                "models": {model: {"api": {"totalRequests": 1, "totalErrors": 0}, "tokens": {"prompt": 3}}},
+                "tools": {"totalCalls": 0, "byName": {}},
+                "files": {"totalLinesAdded": 0, "totalLinesRemoved": 0},
+            },
+        }))
+        for condition in ({}, {"timed_out": True}, {"termination_confirmed": False},
+                          {"group_termination_confirmed": False}):
+            def result_with_capture(*_argv, _capture_private_output, **_options):
+                _capture_private_output(complete.stdout, complete.stderr)
+                return replace(complete, **condition)
+
+            with (self.subTest(condition=condition),
+                  mock.patch("code_sensei.staged_cli.native_cli_binding", return_value=("synthetic", "fingerprint")),
+                  mock.patch("code_sensei.staged_cli._check_pin"),
+                  mock.patch("code_sensei.staged_cli.run_bounded", side_effect=result_with_capture) as launch):
+                args = ("gemini-cli", model, "synthetic", {})
+                options = {"timeout_seconds": 2, "max_input_bytes": 1024, "effort": None}
+                if condition:
+                    with self.assertRaises(CodeSenseiError) as caught:
+                        dispatch_stage_cli(*args, **options)
+                    self.assertEqual((caught.exception.code, caught.exception.effect_outcome),
+                                     ("stage_provider_failed", "unknown"))
+                else:
+                    self.assertEqual(dispatch_stage_cli(*args, **options)["output"], {"clean": True})
+                launch.assert_called_once()
 
     @unittest.skipUnless(os.name == "posix", "native stage process ownership requires POSIX")
     def test_native_cli_measures_full_multibyte_input_before_dispatch(self):

@@ -16,6 +16,11 @@
         "budget": {
           "not": {"required": ["max_turns"]},
           "properties": {
+            "timeout_seconds": {
+              "properties": {
+                "effective": {"type": "integer", "minimum": 1}
+              }
+            },
             "max_output_tokens": {
               "properties": {
                 "requested": {"type": "null"},
