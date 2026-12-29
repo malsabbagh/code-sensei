@@ -190,8 +190,10 @@ def _http_worker() -> int:
                     lengths = response.headers.get_all("Content-Length", [])
                     transfers = response.headers.get_all("Transfer-Encoding", [])
                     declared_length = response.length
-                    # Distinguish absent framing from a malformed or ambiguous
-                    # header that the standard library otherwise tolerates.
+                    # EOF without explicit framing cannot establish that the
+                    # complete response arrived, even if its prefix parses.
+                    if not lengths and not transfers:
+                        return 1
                     if lengths and (len(lengths) != 1 or re.fullmatch(r"[0-9]+", lengths[0].strip(" \t")) is None
                                     or declared_length is None or declared_length > MAX_STAGE_WIRE_BYTES):
                         return 1

@@ -950,6 +950,7 @@ class StagedRunnerTest(unittest.TestCase):
         complete = f"Content-Length: {len(body)}"
         for headers, accepted in (
             (complete, True),
+            ("", False),
             (f"Content-Length: {len(body) + 4}", False),
             ("Content-Length: invalid", False),
             (complete + "\r\nContent-Length: 999", False),
@@ -959,7 +960,8 @@ class StagedRunnerTest(unittest.TestCase):
             with self.subTest(headers=headers):
                 # Use the real HTTP parser against peer headers, a valid JSON
                 # prefix, and immediate EOF.
-                raw = f"HTTP/1.1 200 OK\r\n{headers}\r\n\r\n".encode() + body
+                head = "\r\n".join(("HTTP/1.1 200 OK", *headers.splitlines(), "", ""))
+                raw = head.encode() + body
                 response = HTTPResponse(SimpleNamespace(makefile=lambda _mode: io.BytesIO(raw)))
                 response.begin()
                 stdin = SimpleNamespace(buffer=io.BytesIO(json.dumps(packet).encode()))
