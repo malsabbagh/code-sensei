@@ -194,12 +194,12 @@ Offline verification uses counted executable fixtures, not real account
 auth. The [Gemini headless JSON](https://geminicli.com/docs/cli/headless/)
 decoder accepts one strict stage result and rejects extra models, reported
 requests, roles, errors, and tool or file effects. Gemini's model-statistics
-key is not independent identity evidence. Muse's staged decoder accepts one
-complete terminal response bound to the selected synthetic session and run,
-then validates the text against the stage schema rather than a standalone
-file-change envelope. Neither preview claims an observed upstream model or
-cost from those records. If process redaction would silently change a stage
-response, the preview holds instead of decoding changed bytes.
+key is not independent identity evidence. Muse's offline staged profile
+expects two JSONL frames for a fresh synthetic session and run, with the link
+at sequence 1 and the completed response at sequence 2. It validates that
+response against the stage schema. Neither preview claims an observed
+upstream model or cost from those records. If process redaction would
+silently change a stage response, the preview holds.
 
 A mandatory held route stops execution before an earlier stage can dispatch.
 An installed CLI, account, or `qualified: true` setting cannot open this gate.

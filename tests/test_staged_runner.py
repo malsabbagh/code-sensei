@@ -1225,13 +1225,14 @@ if stage == "Coder" and (Path(__file__).parent / "exit-nonzero").exists():
         self.assertEqual(_parse_muse(complete, session, "muse-wonder-full-1.0"), {"clean": True})
         self.assertEqual(_parse_muse(complete.replace(b"\n", b"\r\n"), session, "muse-wonder-full-1.0"),
                          {"clean": True})
-        consecutive = stream([dict(frames[0], sequence=7), dict(frames[1], sequence=8)])
-        self.assertEqual(_parse_muse(consecutive, session, "muse-wonder-full-1.0"), {"clean": True})
+        missing_prefix = stream([dict(frames[0], sequence=7), dict(frames[1], sequence=8)])
         missing_middle = stream([frames[0], dict(frames[1], sequence=3)])
-        with self.assertRaises(CodeSenseiError) as incomplete:
-            _parse_muse(missing_middle, session, "muse-wonder-full-1.0")
-        self.assertEqual((incomplete.exception.code, incomplete.exception.effect_outcome),
-                         ("stage_output_incomplete", "unknown"))
+        for gap, incomplete_frames in (("prefix", missing_prefix), ("middle", missing_middle)):
+            with self.subTest(gap=gap):
+                with self.assertRaises(CodeSenseiError) as incomplete:
+                    _parse_muse(incomplete_frames, session, "muse-wonder-full-1.0")
+                self.assertEqual((incomplete.exception.code, incomplete.exception.effect_outcome),
+                                 ("stage_output_incomplete", "unknown"))
         for malformed in (complete.replace(b"\n", b"\r", 1), complete + b"\n",
                           complete.replace(b"\n", b"\n\n", 1)):
             with self.assertRaises(CodeSenseiError):
