@@ -337,7 +337,7 @@ def _decode(provider: str, raw: bytes, *, model: str) -> dict[str, Any]:
         if not stop or message.get("role") != "assistant" or any(message.get(k) for k in ("tool_calls", "function_call", "refusal")):
             _held("The staged API did not report a completed assistant text response.")
         output_text = message.get("content")
-    if observed_model is not None and (type(observed_model) is not str or observed_model != model):
+    if type(observed_model) is not str or observed_model != model:
         _held("The observed API model did not match the selected model.")
     if type(output_text) is not str:
         _held("The completed staged API request did not contain structured text.")
@@ -364,7 +364,7 @@ def _decode(provider: str, raw: bytes, *, model: str) -> dict[str, Any]:
             cost = format(value, "f")
     return {
         "output": output, "finish_reason": "completed", "calls": 1,
-        "observed_route": {"provider": provider, "model": observed_model} if observed_model is not None else "unknown",
+        "observed_route": {"provider": provider, "model": observed_model},
         "usage_cost": {"provider": provider, "usage": usage, "total_cost_usd": cost},
     }
 

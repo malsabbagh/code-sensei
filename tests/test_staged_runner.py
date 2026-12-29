@@ -902,6 +902,35 @@ class StagedRunnerTest(unittest.TestCase):
             self.assertEqual(caught.exception.code, "stage_output_incomplete")
             self.assertEqual(caught.exception.effect_outcome, "unknown")
 
+    def test_staged_api_requires_explicit_matching_response_model(self):
+        from code_sensei.staged_api import _decode
+
+        model = "fixture-model"
+        encoded = '{"clean":true}'
+        message = {"role": "assistant", "content": encoded}
+        envelopes = {
+            "openai": {"object": "response", "status": "completed", "output": [
+                {"type": "message", "role": "assistant", "status": "completed",
+                 "content": [{"type": "output_text", "text": encoded}]},
+            ]},
+            "gemini": {"candidates": [{"finishReason": "STOP",
+                                       "content": {"role": "model", "parts": [{"text": encoded}]}}]},
+            "openrouter": {"choices": [{"finish_reason": "stop", "message": message}]},
+            "cloud-ollama": {"done": True, "done_reason": "stop", "message": message},
+        }
+        for provider, envelope in envelopes.items():
+            field = "modelVersion" if provider == "gemini" else "model"
+            with self.subTest(provider=provider, case="matching"):
+                decoded = _decode(provider, json.dumps(envelope | {field: model}).encode(), model=model)
+                self.assertEqual(decoded["observed_route"], {"provider": provider, "model": model})
+            cases = {"omitted": {}, "null": {field: None}, "mismatched": {field: "other-model"}}
+            for case, fields in cases.items():
+                with self.subTest(provider=provider, case=case):
+                    with self.assertRaises(CodeSenseiError) as caught:
+                        _decode(provider, json.dumps(envelope | fields).encode(), model=model)
+                    self.assertEqual(caught.exception.code, "stage_output_incomplete")
+                    self.assertEqual(caught.exception.effect_outcome, "unknown")
+
     def test_staged_http_worker_requires_verified_connect_before_post(self):
         from ssl import SSLCertVerificationError
         from types import SimpleNamespace
