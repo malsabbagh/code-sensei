@@ -275,8 +275,8 @@ def parser():
     p.add_argument("--base-commit")
     p.add_argument("--task")
     p.add_argument("--max-repairs", type=int, default=1)
-    p.add_argument("--workflow-version", type=int, choices=(1, 2),
-                   help="Explain output schema. Version 1 is the default. Version 2 includes stage budgets.")
+    p.add_argument("--workflow-version", type=int, choices=(1, 2, 3),
+                   help="Explain schema: baseline (1), stage budgets (2), or budgets and native preview admission (3).")
     p.add_argument("--input-version", type=int, choices=(1, 2),
                    help="Project whole files by default (1), or paged source with coverage (2).")
     p.add_argument("--worktree-output")

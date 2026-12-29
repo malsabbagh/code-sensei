@@ -44,8 +44,6 @@
               "route_mode": {"enum": ["deterministic_local", "live_provider"]},
               "harness": {"type": "string", "minLength": 1},
               "profile_id": {"type": "string", "minLength": 1},
-              "cli_profile": {"type": "string", "minLength": 1},
-              "cli_live_admission": {"const": "held"},
               "source": {"type": "string", "minLength": 1},
               "capabilities": {"type": "array", "items": {"type": "string", "minLength": 1}},
               "qualified": {"type": "boolean"},

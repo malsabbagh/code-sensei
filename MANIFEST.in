@@ -282,6 +282,7 @@ include src/code_sensei/resources/schemas/v2.14/advisory-output-v1.schema.json
 include src/code_sensei/resources/schemas/v2.14/candidate-handoff.schema.json
 include src/code_sensei/resources/schemas/v2.14/effective-workflow-v1.schema.json
 include src/code_sensei/resources/schemas/v2.14/effective-workflow-v2.schema.json
+include src/code_sensei/resources/schemas/v2.14/effective-workflow-v3.schema.json
 include src/code_sensei/resources/schemas/v2.14/implementation-plan-v1.schema.json
 include src/code_sensei/resources/schemas/v2.14/integrity-receipt.schema.json
 include src/code_sensei/resources/schemas/v2.14/local-sanitization.schema.json

@@ -838,7 +838,13 @@ if stage == "Coder" and (Path(__file__).parent / "exit-nonzero").exists():
                     "add": [{"id": "protocol-advice", "before": "Coder", "kind": "advisory/1",
                              "reads": ["prepared.acceptance"], "deliver_to": "Coder.advice"}],
                 }
-                desc = explain_staged_workflow(cfg, overlay=overlay, workflow_version=2)
+                for legacy_version in (1, 2):
+                    legacy = explain_staged_workflow(cfg, overlay=overlay, workflow_version=legacy_version)
+                    self.assertEqual(legacy["schema"], f"sensei.code.effective-workflow/{legacy_version}.0")
+                    self.assertTrue(all(set(s["route"]).isdisjoint({"cli_profile", "cli_live_admission"})
+                                        for s in legacy["stages"]))
+                desc = explain_staged_workflow(cfg, overlay=overlay, workflow_version=3)
+                self.assertEqual(desc["schema"], "sensei.code.effective-workflow/3.0")
                 self.assertTrue(all(s["route"]["cli_live_admission"] == "held" for s in desc["stages"]))
                 self.assertEqual(desc["invariants"]["calls_performed"], 0)
                 kwargs = dict(repository=repo, base_commit=base, config=cfg, task=_task(),
@@ -960,6 +966,41 @@ if stage == "Coder" and (Path(__file__).parent / "exit-nonzero").exists():
                                 task=_task(), run_id=str(uuid.uuid4()), operation_key="late-held-cli")
         self.assertEqual((caught.exception.code, caught.exception.effect_outcome),
                          ("stage_route_unavailable", "not_sent"))
+        preflight.assert_called_once_with("gemini-cli")
+        earlier.assert_not_called()
+
+    def test_reconcile_later_held_cli_prevents_earlier_runnable_coder(self):
+        from code_sensei.staged_cli import preflight_cli_route
+
+        class Crash(BaseException):
+            pass
+
+        repo, base = _init_repo(self.root)
+        cfg = _config()
+        cfg["stage_overrides"]["SelfReviewer"] = {
+            "provider": "gemini-cli", "model": "gemini-2.5-flash", "profile_id": "synthetic-native",
+            "qualified": True, "route_mode": "live_provider", "capabilities": ["review"],
+        }
+        kwargs = dict(repository=repo, base_commit=base, config=cfg, task=_task(),
+                      run_id=str(uuid.uuid4()), operation_key="mixed-held-resume")
+
+        def executor(*, stage, **_):
+            self.assertEqual(stage, "ImplementationPlanner")
+            return {"summary": "Fix addition", "scope_summary": ["src/calc.py"], "risks": [],
+                    "steps": [{"step_id": "fix-add", "description": "Add operands", "order": 1,
+                               "target_paths": ["src/calc.py"], "verification_checks": ["unit-calc"]}]}
+
+        def stop(event, _entry):
+            if event == "before_launch:Coder":
+                raise Crash
+
+        with self.assertRaises(Crash):
+            run_staged_workflow(self.store, **kwargs, stage_executor=executor, _checkpoint_hook=stop)
+        with (mock.patch("code_sensei.staged_runner._dispatch_claude_code") as earlier,
+              mock.patch("code_sensei.staged_runner.preflight_cli_route", wraps=preflight_cli_route) as preflight,
+              self.assertRaises(CodeSenseiError) as caught):
+            reconcile_staged_workflow(self.store, **kwargs)
+        self.assertEqual((caught.exception.code, caught.exception.effect_outcome), ("stage_route_unavailable", "not_sent"))
         preflight.assert_called_once_with("gemini-cli")
         earlier.assert_not_called()
 

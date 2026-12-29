@@ -93,7 +93,9 @@ capability or ambiguous evidence returns `stage_route_unavailable` before
 dispatch. Live runs check every mandatory dispatcher before planning. The offline
 [native CLI previews](llm-routing.md#staged-gemini-and-muse-cli-protocol-previews-offline-only)
 for Gemini and Muse have an explicit live hold, even when specified in a
-named route.
+named route. Inspect that hold with `explain --workflow-version 3`; versions 1
+and 2 keep their original closed schema and version 2 still drives runtime
+replay identity.
 
 `--available-routes` accepts a JSON array or an object with a `routes` array.
 A named profile matches only a record with the same provider, model and
