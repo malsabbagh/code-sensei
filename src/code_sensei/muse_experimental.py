@@ -21,10 +21,9 @@ from .artifact_io import read_regular, _file_state, _parent, _regular, _unchange
 from .errors import CodeSenseiError
 from .experimental_process import FOREGROUND_EXPERIMENT, run_foreground_experiment
 from .muse_production import _observe_file
-from .muse_wire import native_argv_v1, session_records_v1
+from .muse_wire import native_argv_v1, new_session_id_v1, session_records_v1
 from .process import ProcessBoundaryError, minimal_environment, redact
 from .store import identifier, now
-from .supervised_muse_runner import _uuid7
 from .validation import canonical_bytes, digest, loads, screen_sensitive
 
 _CONFIG = "provider:muse"
@@ -623,7 +622,7 @@ def _preflight(config, root, *, connectivity=False):
     if config["context"] == "exclude":
         _fail("provider_context_exclusion_unsupported", "This Muse client cannot fully exclude existing personal context while preserving its login. Choose include, explicit native-only partial exclusion, or another supported client configuration. No provider request was sent.")
     probe = root / "context-check"; probe.mkdir(mode=0o700)
-    workspace = root / "workspace"; session = _uuid7()
+    workspace = root / "workspace"; session = new_session_id_v1()
     pilot._write(probe, "prompt.txt", b"Code Sensei local model-free context check.\n")
     env = _environment(config, root)
     result = run_foreground_experiment(_argv(config, provider="echo", workspace=workspace, prompt=probe/"prompt.txt", session=session),
@@ -886,7 +885,7 @@ def run(store, *, bundle=None, request=None, output=None, _successor=None):
             claim_submission(store, bundle_root, manifest, record, _successor, config)
         claimed = True
         record = _event(store, record, root, "starting", controller_submissions=1, remote_usage="unknown", context=context)
-        session = _uuid7()
+        session = new_session_id_v1()
         def check_schema():
             if transport is not None:
                 read_regular(root, "output-schema.json", max_bytes=65536, expected_sha256=transport["schema_sha256"],

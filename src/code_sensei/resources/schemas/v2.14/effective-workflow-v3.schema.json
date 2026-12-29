@@ -22,6 +22,23 @@
         }
       },
       "required": ["profile_id", "cli_profile", "cli_live_admission"]
+    },
+    "museNativeEffort": {
+      "required": ["native_reasoning_effort"],
+      "oneOf": [
+        {"properties": {"native_reasoning_effort": {"const": "low"}, "reasoning": {"const": "low"},
+                        "capabilities": {"contains": {"const": "reasoning:low"}}}},
+        {"properties": {"native_reasoning_effort": {"const": "medium"}, "reasoning": {"const": "medium"},
+                        "capabilities": {"contains": {"const": "reasoning:medium"}}}},
+        {"properties": {"native_reasoning_effort": {"const": "high"}, "reasoning": {"const": "high"},
+                        "capabilities": {"contains": {"const": "reasoning:high"}}}},
+        {"properties": {"native_reasoning_effort": {"const": "xhigh"}, "reasoning": {"const": "xhigh"},
+                        "capabilities": {"contains": {"const": "reasoning:xhigh"}}}},
+        {"properties": {"native_reasoning_effort": {"const": "max"}, "reasoning": {"const": "max"},
+                        "capabilities": {"contains": {"const": "reasoning:max"}}}},
+        {"properties": {"native_reasoning_effort": {"const": "ultra"}, "reasoning": {"const": "ultra"},
+                        "capabilities": {"contains": {"const": "reasoning:ultra"}}}}
+      ]
     }
   },
   "type": "object",
@@ -67,14 +84,12 @@
                                   {"required": ["native_reasoning_source"]}, {"required": ["reasoning_source"]}]}
               },
               {
-                "$ref": "#/$defs/heldNativePreview",
+                "allOf": [{"$ref": "#/$defs/heldNativePreview"}, {"$ref": "#/$defs/museNativeEffort"}],
                 "properties": {
                   "provider": {"const": "muse"},
                   "model": {"const": "muse-wonder-full-1.0"},
-                  "native_reasoning_effort": {"enum": ["low", "medium", "high", "xhigh", "max", "ultra"]},
                   "cli_profile": {"const": "muse.cli.staged-jsonl.v1"}
-                },
-                "required": ["native_reasoning_effort"]
+                }
               },
               {
                 "properties": {"provider": {"not": {"enum": ["gemini-cli", "muse"]}}},

@@ -971,7 +971,7 @@ if stage == "Coder" and (Path(__file__).parent / "exit-nonzero").exists():
             self.assertEqual(doc["stages"][0]["route"]["cli_profile"], profile)
             mutations = ["missing_hold", "missing_profile", "swapped_profile", "unknown_profile",
                          "ordinary_route", "unnamed", "unqualified", "local_mode", "output_tokens"]
-            mutations += (["model", "missing_effort", "unsupported_effort"] if provider == "muse"
+            mutations += (["model", "missing_effort", "unsupported_effort", "missing_effort_capability", "conflicting_reasoning"] if provider == "muse"
                           else ["model", "unexpected_effort"])
             for mutation in mutations:
                 with self.subTest(provider=provider, mutation=mutation):
@@ -1001,6 +1001,10 @@ if stage == "Coder" and (Path(__file__).parent / "exit-nonzero").exists():
                         wire.pop("native_reasoning_effort")
                     elif mutation == "unsupported_effort":
                         wire["native_reasoning_effort"] = "unsupported"
+                    elif mutation == "missing_effort_capability":
+                        wire["capabilities"].remove("reasoning:high")
+                    elif mutation == "conflicting_reasoning":
+                        wire["reasoning"] = "low"
                     else:
                         wire["native_reasoning_effort"] = "high"
                     self.assertFalse(validator.is_valid(changed))
