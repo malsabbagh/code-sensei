@@ -1148,7 +1148,8 @@ if stage == "Coder" and (Path(__file__).parent / "exit-nonzero").exists():
 
         with self.assertRaises(Crash):
             run_staged_workflow(self.store, **kwargs, stage_executor=executor, _checkpoint_hook=stop)
-        with (mock.patch("code_sensei.staged_runner._dispatch_claude_code") as earlier,
+        with (mock.patch("code_sensei.staged_runner._dispatch_codex",
+                         side_effect=AssertionError("held reviewer must block the earlier Codex coder")) as earlier,
               mock.patch("code_sensei.staged_runner.preflight_cli_route", wraps=preflight_cli_route) as preflight,
               self.assertRaises(CodeSenseiError) as caught):
             reconcile_staged_workflow(self.store, **kwargs)
