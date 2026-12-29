@@ -233,8 +233,13 @@ charge are preserved only where reported; replay never estimates or invents
 missing values. After an ambiguous request, reconcile the original claim,
 rather than replaying it against a different provider/account. The transport is
 bounded by the same POSIX process supervision used by the staged CLI runner.
-The HTTP response must fit the wire limit and fully match any declared body
-length. Hosted APIs use the installed Python runtime's normal verified TLS trust.
+The HTTP response must fit the wire limit and use unambiguous framing. It must
+fully match any declared body length. If process redaction changes the captured
+body, the stage holds rather than decoding the changed bytes. The Gemini API
+can attach [opaque metadata](https://ai.google.dev/gemini-api/docs/thought-signatures)
+to its final text; staged requests are independent, so that metadata is not
+retained or replayed. Hosted APIs use the installed Python runtime's normal
+verified TLS trust.
 For example, a Mac Python installation with an absent or broken CA bundle
 must be repaired by the operator; `stage_api_tls_unavailable` never relaxes
 certificate verification or switches to another provider.

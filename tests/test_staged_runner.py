@@ -934,12 +934,12 @@ class StagedRunnerTest(unittest.TestCase):
             connection.request.assert_called_once_with(
                 "POST", "/api/chat", b'{"stream":false}',
                 {"Content-Type": "application/json", "Accept": "application/json",
-                 "Authorization": "Bearer synthetic-key"},
+                 "Authorization": f"Bearer {packet['credential']}"},
             )
             response.read.assert_not_called()
             self.assertEqual(stdout.buffer.getvalue(), b"302\n")
 
-    def test_staged_http_worker_refuses_truncated_declared_body_with_valid_json_prefix(self):
+    def test_staged_http_worker_refuses_truncated_or_invalid_declared_body(self):
         from http.client import HTTPResponse
         from types import SimpleNamespace
         from code_sensei.staged_api import _http_worker
@@ -947,12 +947,19 @@ class StagedRunnerTest(unittest.TestCase):
         packet = {"provider": "cloud-ollama", "model": "deepseek-v4.1-flash:1214",
                   "credential": "synthetic-key", "timeout_seconds": 10, "request": {"stream": False}}
         body = b'{"done":true}'
-        for truncated in (True, False):
-            with self.subTest(truncated=truncated):
-                declared = len(body) + (4 if truncated else 0)
-                # Use the real bounded HTTPResponse parser against a peer's
-                # headers, syntactically valid JSON prefix, and immediate EOF.
-                raw = f"HTTP/1.1 200 OK\r\nContent-Length: {declared}\r\n\r\n".encode() + body
+        complete = f"Content-Length: {len(body)}"
+        for headers, accepted in (
+            (complete, True),
+            (f"Content-Length: {len(body) + 4}", False),
+            ("Content-Length: invalid", False),
+            (complete + "\r\nContent-Length: 999", False),
+            (complete + "\r\n" + complete, False),
+            (complete + "\r\nTransfer-Encoding: chunked", False),
+        ):
+            with self.subTest(headers=headers):
+                # Use the real HTTP parser against peer headers, a valid JSON
+                # prefix, and immediate EOF.
+                raw = f"HTTP/1.1 200 OK\r\n{headers}\r\n\r\n".encode() + body
                 response = HTTPResponse(SimpleNamespace(makefile=lambda _mode: io.BytesIO(raw)))
                 response.begin()
                 stdin = SimpleNamespace(buffer=io.BytesIO(json.dumps(packet).encode()))
@@ -961,8 +968,51 @@ class StagedRunnerTest(unittest.TestCase):
                       mock.patch("code_sensei.staged_api.sys.stdout", stdout),
                       mock.patch("code_sensei.staged_api.http.client.HTTPSConnection") as factory):
                     factory.return_value.getresponse.return_value = response
-                    self.assertEqual(_http_worker(), 1 if truncated else 0)
-                    self.assertEqual(stdout.buffer.getvalue(), b"" if truncated else b"200\n" + body)
+                    self.assertEqual(_http_worker(), 0 if accepted else 1)
+                    self.assertEqual(stdout.buffer.getvalue(), b"200\n" + body if accepted else b"")
+
+    def test_staged_api_exchange_never_accepts_a_redacted_replacement(self):
+        from code_sensei.process import redact
+        from code_sensei.staged_api import _exchange
+
+        credential = "synthetic-account-credential"
+        raw = b'200\n{"text":"unchanged"}'
+
+        def capture(*_args, **kwargs):
+            private = kwargs.get("_capture_private_output")
+            if private is not None:
+                private(raw, b"")
+            public = redact(raw, kwargs["secrets"])
+            return _proc_result(public.decode())
+
+        with mock.patch("code_sensei.staged_api.run_bounded", side_effect=capture):
+            params = ("openai", "test-model", {"input": "test"})
+            self.assertEqual(_exchange(*params, credential=credential, timeout_seconds=10),
+                             b'{"text":"unchanged"}')
+            raw = b'200\n' + json.dumps({"text": "candidate with " + credential}).encode()
+            with self.assertRaises(CodeSenseiError) as caught:
+                _exchange(*params, credential=credential, timeout_seconds=10)
+            self.assertEqual((caught.exception.code, caught.exception.effect_outcome),
+                             ("stage_output_incomplete", "unknown"))
+            self.assertNotIn(credential, str(caught.exception))
+
+    def test_staged_gemini_text_may_have_discarded_thought_signature(self):
+        from code_sensei.staged_api import _decode
+        model = "gemini-2.5-flash"
+        part = {"text": '{"clean":true}', "thoughtSignature": "b3BhcXVl"}
+        response = {"modelVersion": model, "candidates": [{"finishReason": "STOP", "content": {
+            "role": "model", "parts": [part],
+        }}]}
+        result = _decode("gemini", json.dumps(response).encode(), model=model)
+        self.assertEqual(result["output"], {"clean": True})
+        self.assertNotIn(part["thoughtSignature"], json.dumps(result))
+        for invalid in ({"thought": True}, {"thoughtSignature": {}}, {"functionCall": {"name": "unsafe"}}):
+            part.update(invalid)
+            with self.subTest(invalid=invalid), self.assertRaises(CodeSenseiError):
+                _decode("gemini", json.dumps(response).encode(), model=model)
+            for key in invalid:
+                part.pop(key)
+            part["thoughtSignature"] = "b3BhcXVl"
 
     def test_missing_staged_api_credential_refuses_before_earlier_stage_dispatch(self):
         repo, base = _init_repo(self.root)

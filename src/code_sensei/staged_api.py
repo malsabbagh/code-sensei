@@ -5,6 +5,7 @@ nor grants stage authority; the caller still validates and freezes its artifact.
 """
 from __future__ import annotations
 
+import hashlib
 import http.client
 import json
 import os
@@ -147,8 +148,16 @@ def _http_worker() -> int:
                 # The Python client does not follow redirects or retry this request.
                 body = b""
                 if response.status == 200:
+                    lengths = response.headers.get_all("Content-Length", [])
+                    transfers = response.headers.get_all("Transfer-Encoding", [])
                     declared_length = response.length
-                    if declared_length is not None and declared_length > MAX_STAGE_WIRE_BYTES:
+                    # Distinguish absent framing from a malformed or ambiguous
+                    # header that the standard library otherwise tolerates.
+                    if lengths and (len(lengths) != 1 or re.fullmatch(r"[0-9]+", lengths[0].strip(" \t")) is None
+                                    or declared_length is None or declared_length > MAX_STAGE_WIRE_BYTES):
+                        return 1
+                    if transfers and (lengths or len(transfers) != 1 or transfers[0].strip(" \t").lower() != "chunked"
+                                      or not response.chunked):
                         return 1
                     body = response.read(MAX_STAGE_WIRE_BYTES + 1)
                     # A bounded read can return early without an IncompleteRead
@@ -173,12 +182,21 @@ def _exchange(
                           credential=credential, timeout_seconds=timeout_seconds))
     if len(packet) > _MAX_HTTP_PACKET_BYTES:
         _not_sent("stage_input_capacity", "The staged API transport packet exceeds the owned process input limit.")
+    original_stdout_digest: bytes | None = None
+
+    def capture_output_integrity(stdout: bytes, _stderr: bytes) -> None:
+        # Do not retain raw provider output or put it in an exception or
+        # artifact. A redaction is not a valid transformation of stage data.
+        nonlocal original_stdout_digest
+        original_stdout_digest = hashlib.sha256(stdout).digest()
+
     with tempfile.TemporaryDirectory(prefix="cs-staged-api-") as directory:
         try:
             outcome = run_bounded(
                 [sys.executable, "-I", "-B", "-m", "code_sensei.staged_api"], cwd=directory, stdin=packet,
                 env=minimal_environment(), timeout_seconds=timeout_seconds, max_stdin_bytes=_MAX_HTTP_PACKET_BYTES,
                 max_output_bytes=MAX_STAGE_WIRE_BYTES + 4, secrets=(credential,),
+                _capture_private_output=capture_output_integrity,
             )
         except (ProcessBoundaryError, OSError):
             _held("The staged API request could not be settled.", code="stage_provider_failed")
@@ -189,6 +207,8 @@ def _exchange(
         _not_sent("stage_api_tls_unavailable", "Provider TLS certificate verification failed before dispatch. Check the installed Python trust store.")
     if outcome.exit_code != 0:
         _held("The staged API request could not be settled.", code="stage_provider_failed")
+    if original_stdout_digest != hashlib.sha256(outcome.stdout).digest():
+        _held("The staged API response was not available unchanged after bounded capture.")
     status, delimiter, body = outcome.stdout.partition(b"\n")
     if not delimiter or len(status) != 3 or not status.isdigit():
         _held("The staged API exchange did not return a verified HTTP outcome.", code="stage_provider_failed")
@@ -253,7 +273,11 @@ def _decode(provider: str, raw: bytes, *, model: str) -> dict[str, Any]:
         candidate = _one(response.get("candidates"))
         content = _record(candidate.get("content"))
         part = _one(content.get("parts"))
-        if candidate.get("finishReason") != "STOP" or content.get("role") != "model" or set(part) != {"text"}:
+        # The Gemini Part wire contract can attach opaque thoughtSignature
+        # metadata to final text. Each staged call starts fresh, so discard it.
+        if (candidate.get("finishReason") != "STOP" or content.get("role") != "model"
+                or "text" not in part or set(part) - {"text", "thoughtSignature"}
+                or ("thoughtSignature" in part and type(part["thoughtSignature"]) is not str)):
             _held("Gemini did not return one complete model text response.")
         output_text = part.get("text")
         raw_usage = response.get("usageMetadata")
