@@ -898,7 +898,7 @@ class StagedRunnerTest(unittest.TestCase):
             dict(base, message={"role": "assistant", "content": '{"clean":true}', "tool_calls": [{}]}),
         ):
             with self.subTest(response=response), self.assertRaises(CodeSenseiError) as caught:
-                _decode("cloud-ollama", json.dumps(response).encode(), model="fixture")
+                _decode("cloud-ollama", json.dumps(response).encode(), model="fixture", credential="synthetic-key")
             self.assertEqual(caught.exception.code, "stage_output_incomplete")
             self.assertEqual(caught.exception.effect_outcome, "unknown")
 
@@ -921,15 +921,88 @@ class StagedRunnerTest(unittest.TestCase):
         for provider, envelope in envelopes.items():
             field = "modelVersion" if provider == "gemini" else "model"
             with self.subTest(provider=provider, case="matching"):
-                decoded = _decode(provider, json.dumps(envelope | {field: model}).encode(), model=model)
+                decoded = _decode(provider, json.dumps(envelope | {field: model}).encode(), model=model,
+                                  credential="synthetic-key")
                 self.assertEqual(decoded["observed_route"], {"provider": provider, "model": model})
             cases = {"omitted": {}, "null": {field: None}, "mismatched": {field: "other-model"}}
             for case, fields in cases.items():
                 with self.subTest(provider=provider, case=case):
                     with self.assertRaises(CodeSenseiError) as caught:
-                        _decode(provider, json.dumps(envelope | fields).encode(), model=model)
+                        _decode(provider, json.dumps(envelope | fields).encode(), model=model,
+                                credential="synthetic-key")
                     self.assertEqual(caught.exception.code, "stage_output_incomplete")
                     self.assertEqual(caught.exception.effect_outcome, "unknown")
+
+    def test_staged_openrouter_model_routers_refuse_before_exchange(self):
+        from code_sensei.staged_api import dispatch_stage_api, validate_api_route
+
+        for model in (
+            "openrouter/auto", "openrouter/auto-beta", "openrouter/auto-code",
+            "openrouter/free", "openrouter/pareto-code", "openrouter/fusion",
+            "openrouter/fusion-flash", "openrouter/fusion-flash:free",
+            "nvidia/switchyard", "typesafe/jev-router", "OpenRouter/Auto:free",
+            "openai/auto", "anthropic/auto", "Anthropic/Auto:free",
+        ):
+            with self.subTest(model=model), mock.patch("code_sensei.staged_api._exchange") as send:
+                with self.assertRaises(CodeSenseiError) as caught:
+                    dispatch_stage_api("openrouter", model, "synthetic prompt", {"type": "object"},
+                                       timeout_seconds=5, max_input_bytes=4096, upstream="deepseek")
+                self.assertEqual((caught.exception.code, caught.exception.effect_outcome),
+                                 ("stage_route_unavailable", "not_sent"))
+                send.assert_not_called()
+        for model in ("deepseek/deepseek-v4.1-flash", "openrouter/horizon-beta"):
+            with self.subTest(concrete_model=model):
+                self.assertEqual(validate_api_route("openrouter", model, {"upstream": "deepseek"})["api_upstream"],
+                                 "deepseek")
+
+    def test_staged_api_rejects_credential_reconstructed_at_both_json_layers(self):
+        from code_sensei.staged_api import _decode
+
+        credential = "synthetic-account-credential"
+        model = "fixture-model"
+        for stage_output in ({"summary": credential}, {"field-" + credential: "ordinary"}):
+            response = {"model": model, "done": True, "done_reason": "stop",
+                        "message": {"role": "assistant", "content": json.dumps(stage_output)}}
+            for layer in (1, 2):
+                raw = json.dumps(response).replace(credential, "\\" * layer + "u0073" + credential[1:])
+                self.assertNotIn(credential, raw)
+                with self.subTest(stage_output=stage_output, layer=layer), self.assertRaises(CodeSenseiError) as caught:
+                    _decode("cloud-ollama", raw.encode(), model=model, credential=credential)
+                self.assertEqual((caught.exception.code, caught.exception.effect_outcome),
+                                 ("stage_output_incomplete", "unknown"))
+                self.assertNotIn(credential, str(caught.exception))
+        for extra in ({"metadata": credential}, {"metadata-" + credential: "ordinary"}):
+            response = {"model": model, "done": True, "done_reason": "stop",
+                        "message": {"role": "assistant", "content": '{"summary":"ordinary"}'}, **extra}
+            raw = json.dumps(response).replace(credential, "\\u0073" + credential[1:])
+            self.assertNotIn(credential, raw)
+            with self.subTest(envelope_extra=extra), self.assertRaises(CodeSenseiError) as caught:
+                _decode("cloud-ollama", raw.encode(), model=model, credential=credential)
+            self.assertEqual((caught.exception.code, caught.exception.effect_outcome),
+                             ("stage_output_incomplete", "unknown"))
+            self.assertNotIn(credential, str(caught.exception))
+        concealed_values = (
+            "\\u0073" + credential[1:],
+            "\\\\u0073" + credential[1:],
+            "\\u005cu0073" + credential[1:],
+            "\\" * 64 + "u0073" + credential[1:],
+            "\\u005c" + "u005c" * 32 + "u0073" + credential[1:],
+        )
+        for concealed in concealed_values:
+            for stage_output in ({"summary": concealed}, {"field-" + concealed: "ordinary"}):
+                response = {"model": model, "done": True, "done_reason": "stop",
+                            "message": {"role": "assistant", "content": json.dumps(stage_output)}}
+                raw = json.dumps(response)
+                self.assertNotIn(credential, raw)
+                with self.subTest(concealed=concealed, stage_output=stage_output), self.assertRaises(CodeSenseiError) as caught:
+                    _decode("cloud-ollama", raw.encode(), model=model, credential=credential)
+                self.assertEqual((caught.exception.code, caught.exception.effect_outcome),
+                                 ("stage_output_incomplete", "unknown"))
+                self.assertNotIn(credential, str(caught.exception))
+        ordinary = {"model": model, "done": True, "done_reason": "stop",
+                    "message": {"role": "assistant", "content": json.dumps({"summary": "ordinary \\u006eote"})}}
+        self.assertEqual(_decode("cloud-ollama", json.dumps(ordinary).encode(), model=model,
+                                 credential=credential)["output"], {"summary": "ordinary \\u006eote"})
 
     def test_staged_http_worker_requires_verified_connect_before_post(self):
         from ssl import SSLCertVerificationError
@@ -1155,13 +1228,13 @@ runpy.run_module("code_sensei.staged_api", run_name="__main__")
         response = {"modelVersion": model, "candidates": [{"finishReason": "STOP", "content": {
             "role": "model", "parts": [part],
         }}]}
-        result = _decode("gemini", json.dumps(response).encode(), model=model)
+        result = _decode("gemini", json.dumps(response).encode(), model=model, credential="synthetic-key")
         self.assertEqual(result["output"], {"clean": True})
         self.assertNotIn(part["thoughtSignature"], json.dumps(result))
         for invalid in ({"thought": True}, {"thoughtSignature": {}}, {"functionCall": {"name": "unsafe"}}):
             part.update(invalid)
             with self.subTest(invalid=invalid), self.assertRaises(CodeSenseiError):
-                _decode("gemini", json.dumps(response).encode(), model=model)
+                _decode("gemini", json.dumps(response).encode(), model=model, credential="synthetic-key")
             for key in invalid:
                 part.pop(key)
             part["thoughtSignature"] = "b3BhcXVl"

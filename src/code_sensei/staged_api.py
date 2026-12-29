@@ -40,6 +40,15 @@ API_ROUTES = {
 _MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:@+/-]{0,255}\Z")
 _GEMINI_MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,255}\Z")
 _UPSTREAM = re.compile(r"[a-z0-9][a-z0-9._-]*(?:/[a-z0-9][a-z0-9._-]*)?\Z")
+# These catalog IDs select another model after receiving the request. Keep
+# concrete OpenRouter-owned IDs available; the namespace itself is not a router.
+_OPENROUTER_ROUTER_MODELS = frozenset({
+    "openrouter/auto", "openrouter/auto-beta", "openrouter/auto-code",
+    "openrouter/free", "openrouter/pareto-code", "openrouter/fusion",
+    "nvidia/switchyard", "typesafe/jev-router",
+})
+_JSON_ESCAPES = {"\\": "\\", '"': '"', "/": "/", "b": "\b", "f": "\f",
+                 "n": "\n", "r": "\r", "t": "\t"}
 _MAX_HTTP_PACKET_BYTES = MAX_STAGE_WIRE_BYTES
 
 
@@ -58,6 +67,11 @@ def validate_api_route(provider: str, model: str, options: dict[str, Any]) -> di
         _not_sent("stage_route_unavailable", "The selected API model is not a valid exact model name.")
     binding = {"api_profile": adapter.profile}
     if provider == "openrouter":
+        model_id = model.partition(":")[0].lower()
+        if (model_id in _OPENROUTER_ROUTER_MODELS
+                or (model_id.count("/") == 1 and model_id.endswith("/auto"))
+                or model_id.startswith("openrouter/fusion-")):
+            _not_sent("stage_route_unavailable", "OpenRouter requires one concrete model, not a model router.")
         upstream = options.get("upstream")
         if type(upstream) is not str or len(upstream) > 128 or not _UPSTREAM.fullmatch(upstream):
             _not_sent("stage_route_unavailable", "OpenRouter requires one explicit upstream slug; no fallback is permitted.")
@@ -283,7 +297,45 @@ def _one(value: Any) -> dict[str, Any]:
     return _record(value[0])
 
 
-def _decode(provider: str, raw: bytes, *, model: str) -> dict[str, Any]:
+def _json_escape_shadow(value: str) -> str:
+    """Decode nested JSON escapes only for screening; never change stage data."""
+    normalized: list[str] = []
+    for character in value:
+        normalized.append(character)
+        # Each replacement removes at least one input character, so even
+        # repeated escaped-backslash layers require bounded linear work.
+        while True:
+            if (len(normalized) >= 6 and normalized[-6] == "\\" and normalized[-5] == "u"
+                    and all(c in "0123456789abcdefABCDEF" for c in normalized[-4:])):
+                codepoint = int("".join(normalized[-4:]), 16)
+                del normalized[-6:]
+                normalized.append(chr(codepoint))
+                continue
+            if len(normalized) >= 2 and normalized[-2] == "\\":
+                decoded = _JSON_ESCAPES.get(normalized[-1])
+                if decoded is not None:
+                    normalized[-2:] = [decoded]
+                    continue
+            break
+    return "".join(normalized)
+
+
+def _contains_credential(value: Any, credential: str) -> bool:
+    pending = [value]
+    while pending:
+        item = pending.pop()
+        if type(item) is str:
+            if credential in item or ("\\" in item and credential in _json_escape_shadow(item)):
+                return True
+        elif type(item) is dict:
+            pending.extend(item.keys())
+            pending.extend(item.values())
+        elif type(item) is list:
+            pending.extend(item)
+    return False
+
+
+def _decode(provider: str, raw: bytes, *, model: str, credential: str) -> dict[str, Any]:
     if not raw or len(raw) > MAX_STAGE_WIRE_BYTES:
         _held("The staged API returned an empty or oversized response.")
     try:
@@ -291,6 +343,8 @@ def _decode(provider: str, raw: bytes, *, model: str) -> dict[str, Any]:
                                       parse_constant=_invalid_constant))
     except (ValueError, RecursionError, ArithmeticError):
         _held("The staged API response was not valid JSON.")
+    if not credential or _contains_credential(response, credential):
+        _held("The staged API response cannot be retained safely.")
     if response.get("error") is not None:
         _held("The staged API reported an error.", code="stage_provider_failed")
     observed_model = response.get("model")
@@ -345,6 +399,8 @@ def _decode(provider: str, raw: bytes, *, model: str) -> dict[str, Any]:
         output = loads_stage_wire(output_text.encode("utf-8"))
     except (CodeSenseiError, UnicodeError, RecursionError):
         _held("The completed staged API request did not contain strict stage JSON.")
+    if _contains_credential(output, credential):
+        _held("The staged API response cannot be retained safely.")
     raw_usage = raw_usage if type(raw_usage) is dict else {}
     usage = {
         target: raw_usage[field]
@@ -379,7 +435,7 @@ def dispatch_stage_api(
     if len(_encode(request)) > max_input_bytes:
         _not_sent("stage_input_capacity", "The complete staged API request exceeds max_input_bytes. No request was sent.")
     response = _exchange(provider, model, request, credential=credential, timeout_seconds=timeout_seconds)
-    return _decode(provider, response, model=model)
+    return _decode(provider, response, model=model, credential=credential)
 
 
 if __name__ == "__main__":
