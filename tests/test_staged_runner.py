@@ -971,6 +971,57 @@ class StagedRunnerTest(unittest.TestCase):
                     self.assertEqual(_http_worker(), 0 if accepted else 1)
                     self.assertEqual(stdout.buffer.getvalue(), b"200\n" + body if accepted else b"")
 
+    @unittest.skipUnless(os.name == "posix", "stage API worker requires the owned POSIX runtime")
+    def test_installed_staged_api_worker_entry_refuses_before_connect(self):
+        import sys
+        from code_sensei.process import minimal_environment, run_bounded
+
+        # This is the installed child entry point and actual supervision, not
+        # a direct call into the parent. Invalid provider cannot construct a
+        # connection, and a missing module would produce nonempty stderr.
+        with tempfile.TemporaryDirectory(dir=self.root) as cwd:
+            result = run_bounded(
+                [sys.executable, "-I", "-B", "-m", "code_sensei.staged_api"], cwd=cwd,
+                stdin=b'{"provider":"not-a-transport"}', env=minimal_environment(),
+                timeout_seconds=10, max_output_bytes=4096,
+            )
+        self.assertEqual((result.exit_code, result.stdout, result.stderr), (1, b"", b""))
+        self.assertTrue(result.termination_confirmed and result.group_termination_confirmed)
+        self.assertFalse(result.output_limited)
+
+    def test_staged_http_worker_requires_a_complete_chunked_trailer_boundary(self):
+        from http.client import HTTPResponse
+        from types import SimpleNamespace
+        from code_sensei.staged_api import _http_worker
+
+        packet = {"provider": "cloud-ollama", "model": "test-model", "credential": "synthetic-key",
+                  "timeout_seconds": 10, "request": {"stream": False}}
+        body = b'{"done":true}'
+        for trailers, accepted in (
+            (b"\r\n", True), (b"Proof: verified\r\n\r\n", True),
+            (b"", False), (b"Proof: verified\r\n", False), (b"\n", False),
+        ):
+            with self.subTest(trailers=trailers):
+                raw = (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+                       + f"{len(body):x}\r\n".encode() + body + b"\r\n0\r\n" + trailers)
+                stdin = SimpleNamespace(buffer=io.BytesIO(json.dumps(packet).encode()))
+                stdout = SimpleNamespace(buffer=io.BytesIO())
+
+                def response_for_connection():
+                    parser = connection.response_class
+                    parser = parser if isinstance(parser, type) else HTTPResponse
+                    response = parser(SimpleNamespace(makefile=lambda _mode: io.BytesIO(raw)))
+                    response.begin()
+                    return response
+
+                with (mock.patch("code_sensei.staged_api.sys.stdin", stdin),
+                      mock.patch("code_sensei.staged_api.sys.stdout", stdout),
+                      mock.patch("code_sensei.staged_api.http.client.HTTPSConnection") as factory):
+                    connection = factory.return_value
+                    connection.getresponse.side_effect = response_for_connection
+                    self.assertEqual(_http_worker(), 0 if accepted else 1)
+                    self.assertEqual(stdout.buffer.getvalue(), b"200\n" + body if accepted else b"")
+
     def test_staged_api_exchange_never_accepts_a_redacted_replacement(self):
         from code_sensei.process import redact
         from code_sensei.staged_api import _exchange

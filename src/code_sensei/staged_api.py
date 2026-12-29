@@ -123,6 +123,23 @@ def _encode(value: Any) -> bytes:
     return json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":"), sort_keys=True).encode("utf-8")
 
 
+class _CompleteHTTPResponse(http.client.HTTPResponse):
+    """Require the final empty trailer line, not just EOF after the last chunk."""
+
+    def _read_and_discard_trailer(self) -> None:
+        # CPython's chunk parser calls this only after the terminating zero
+        # chunk. Its default implementation treats premature EOF as success.
+        remaining = 64 * 1024
+        for _ in range(100):
+            line = self.fp.readline(remaining + 1)
+            if len(line) > remaining or not line.endswith(b"\r\n"):
+                break
+            if line == b"\r\n":
+                return
+            remaining -= len(line)
+        raise http.client.HTTPException("Incomplete or oversized HTTP chunk trailer.")
+
+
 def _http_worker() -> int:
     """One fixed-destination HTTP exchange, owned by the caller's process deadline."""
     try:
@@ -130,6 +147,7 @@ def _http_worker() -> int:
         provider = packet["provider"]
         adapter = API_ROUTES[provider]
         connection = http.client.HTTPSConnection(adapter.host, timeout=packet["timeout_seconds"])
+        connection.response_class = _CompleteHTTPResponse
         headers = {"Content-Type": "application/json", "Accept": "application/json"}
         credential = packet["credential"]
         if provider == "gemini":
