@@ -7,7 +7,6 @@ local configuration or an installed binary can appoint a live binding.
 from __future__ import annotations
 
 import hashlib
-import re
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -17,10 +16,9 @@ from .muse_experimental import _argv as _muse_argv, _session_records
 from .muse_experimental import _uuid7
 from .muse_response_schema import FORMAT as _MUSE_SCHEMA_FORMAT
 from .process import ProcessBoundaryError, fingerprint, minimal_environment, run_bounded
+from .staged_cli_contract import validate_cli_contract
 from .validation import MAX_STAGE_WIRE_BYTES, canonical_bytes, loads_stage_wire
 
-CLI_PROFILES = {"gemini-cli": "gemini.cli.headless-json.v1", "muse": "muse.cli.staged-jsonl.v1"}
-MUSE_MODEL = "muse-wonder-full-1.0"
 # This is the existing prepared experimental schema invocation, not a claim
 # about the loaded account context or the model service's internal requests.
 GEMINI_INSTRUCTION = "Use the supplied stdin context only. Return one JSON object matching the supplied stage schema."
@@ -28,16 +26,6 @@ GEMINI_INSTRUCTION = "Use the supplied stdin context only. Return one JSON objec
 
 def _refuse(message: str, *, code: str = "stage_output_incomplete", outcome: str = "unknown") -> None:
     raise CodeSenseiError(code, message, exit_code=3, effect_outcome=outcome)
-
-
-def validate_cli_contract(provider: str, model: str, effort: str | None) -> dict[str, str]:
-    if provider == "muse" and (model != MUSE_MODEL or effort is None):
-        _refuse("Select the exact Muse Wonder Full model and an explicit native effort.",
-                code="llm_route_incompatible", outcome="not_sent")
-    if provider == "gemini-cli" and not re.fullmatch(r"gemini-[0-9][A-Za-z0-9.-]{0,254}", model):
-        _refuse("Select a concrete Gemini model, not an automatic router.",
-                code="llm_route_incompatible", outcome="not_sent")
-    return {"cli_profile": CLI_PROFILES[provider], "cli_live_admission": "held"}
 
 
 def native_cli_binding(provider: str) -> tuple[str, str]:

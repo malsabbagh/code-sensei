@@ -63,7 +63,8 @@ from .persona_workflow import (
 )
 from .process import ProcessBoundaryError, minimal_environment, run_bounded
 from .sanitization import SANITIZATION_MODES, SanitizationSession
-from .staged_cli import CLI_PROFILES, dispatch_stage_cli, preflight_cli_route
+from .staged_cli import dispatch_stage_cli, preflight_cli_route
+from .staged_cli_contract import CLI_PROFILES
 from .staged_evidence import (
     DEFAULT_CLAUDE_TURNS, DEFAULT_STAGE_TIMEOUT, StageInputBudget, capacity_error, projected_utf8_pages,
     read_pinned_sources as _read_pinned_source_snippets, source_inventory, wire_digest,

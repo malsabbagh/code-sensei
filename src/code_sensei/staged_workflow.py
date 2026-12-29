@@ -30,7 +30,7 @@ from typing import Any, Callable
 from jsonschema import Draft202012Validator
 
 from .errors import CodeSenseiError
-from .staged_cli import CLI_PROFILES, validate_cli_contract
+from .staged_cli_contract import CLI_PROFILES, validate_cli_contract
 from .staged_evidence import (
     MAX_RETAINED_SOURCE_BYTES, StageInputBudget, capacity_error, project_source_batches, projected_utf8_pages, stage_budget, wire_digest,
 )

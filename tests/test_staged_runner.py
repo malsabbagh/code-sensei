@@ -762,14 +762,17 @@ if PROVIDER == "muse":
     assert opt("--permission-profile") == ":read-only"
     assert {"--disable-shell", "--disable-write"} <= set(sys.argv)
     header = Path(opt("--prompt-file")).read_text()
-    assert json.loads(Path(opt("--output-schema")).read_text())["additionalProperties"] is False
+    received_schema = json.loads(Path(opt("--output-schema")).read_text())
 else:
     assert opt("--output-format") == "json"
     assert opt("-p") == "Use the supplied stdin context only. Return one JSON object matching the supplied stage schema."
     model = opt("--model")
     header = sys.stdin.read()
+    received_schema = json.loads(header.rsplit("\\nJSON output schema:\\n", 1)[1])
 assert model == MODEL
 stage = json.JSONDecoder().raw_decode(header.split("STAGE_INPUT_ENVELOPE_JSON:\\n", 1)[1])[0]["stage"]
+stage_schemas = json.loads(Path(__file__).with_name("stage-schemas.json").read_text())
+assert received_schema == stage_schemas[stage]
 with (Path(__file__).parent / "launches").open("a") as f:
     f.write(stage + "\\n")
 outputs = {
@@ -799,7 +802,8 @@ else:
         "tools":{"totalCalls":0,"byName":{}},"files":{"totalLinesAdded":0,"totalLinesRemoved":0},
     }}))
 """
-        from code_sensei.persona_workflow import DEFAULT_RECIPE_ID, OVERLAY_SCHEMA, explain_staged_workflow
+        from code_sensei.persona_workflow import ADVISORY_OUTPUT_WIRE_SCHEMA, DEFAULT_RECIPE_ID, OVERLAY_SCHEMA, explain_staged_workflow
+        from code_sensei.staged_runner import STAGE_OUTPUT_SCHEMAS
 
         class Crash(BaseException):
             pass
@@ -815,6 +819,9 @@ else:
                 fixture = root / "fixture-cli"
                 fixture.write_text(f"#!{sys.executable}\nPROVIDER = {provider!r}\nMODEL = {model!r}\n" + launcher)
                 fixture.chmod(0o700)
+                (root / "stage-schemas.json").write_text(json.dumps({
+                    **STAGE_OUTPUT_SCHEMAS, "protocol-advice": ADVISORY_OUTPUT_WIRE_SCHEMA,
+                }))
                 launches = root / "launches"
                 route = {
                     "provider": provider, "model": model, "profile_id": provider + "-fixture",
@@ -884,6 +891,17 @@ else:
                 self.assertNotIn("fixtureonlynotacredential", str(held.exception))
                 self.assertEqual(launches.read_text().splitlines()[4:],
                                  ["ImplementationPlanner", "protocol-advice", "Coder"])
+                self.assertFalse((root / "redacted-candidate").exists())
+                with (mock.patch("code_sensei.staged_cli.native_cli_binding",
+                                 side_effect=AssertionError("must not relaunch the held request")),
+                      Store(root / "state") as store):
+                    for _ in range(2):
+                        quarantined = reconcile_staged_workflow(store, **other)
+                        self.assertEqual(quarantined["held_stage"], "attempt:0")
+                        self.assertEqual(quarantined["acknowledgment_state"], "unknown")
+                        self.assertEqual(quarantined["next_safe_action"], "hold")
+                        self.assertEqual(quarantined["new_model_calls"], 0)
+                self.assertEqual(len(launches.read_text().splitlines()), 7)
                 self.assertFalse((root / "redacted-candidate").exists())
 
     def test_held_mandatory_native_cli_later_stage_blocks_runnable_planner(self):
