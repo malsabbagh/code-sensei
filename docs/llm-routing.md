@@ -190,12 +190,12 @@ qualified. An implementation or a fixture pass is not a live qualification.
 | `openai` | First-party Responses at `api.openai.com/v1/responses` | `OPENAI_API_KEY` |
 | `gemini` | Native Gemini `generateContent` at `generativelanguage.googleapis.com` | `GEMINI_API_KEY` |
 | `openrouter` | OpenRouter Chat Completions at `openrouter.ai/api/v1/chat/completions`, with one explicit `provider_options.openrouter.upstream` slug | `OPENROUTER_API_KEY` |
-| `local-ollama` | Ollama `/api/chat` at literal `127.0.0.1:11434` | None; select a locally installed model |
 | `cloud-ollama` | Direct Ollama Cloud `ollama.com/api/chat` | `OLLAMA_API_KEY` |
 
 No profile or env override can redirect those built-in API hosts. A generic
 `openai-compatible` endpoint is not a first-party route and remains unsupported
-for staged execution. This does not change standalone `run --provider`,
+for staged execution. `local-ollama` is not admitted for staged execution;
+this is not a claim about any existing standalone capabilities. This does not change standalone `run --provider`,
 configured provider profiles or the separately qualified API fixture below.
 
 For example, after qualifying the exact route, supply this as a staged
@@ -224,8 +224,8 @@ earlier stage can dispatch. Do not put credentials in native config or YAML.
 
 These APIs receive one bounded, sanitized text request per admitted stage call,
 without tools, remote filesystem grants, prior conversation, implicit retries,
-or provider fallback. Local Ollama requests its native JSON schema; Ollama Cloud
-receives JSON instructions and the same schema as text, not a claim of server
+or provider fallback. Ollama Cloud receives JSON instructions and the same
+schema as text, not a claim of server
 schema enforcement. Every result must still pass the runner's original typed
 schema, scope and independent checks. A provider-reported different model,
 tool/refusal or incomplete terminal does not advance the workflow. Usage and
@@ -233,7 +233,8 @@ charge are preserved only where reported; replay never estimates or invents
 missing values. After an ambiguous request, reconcile the original claim,
 rather than replaying it against a different provider/account. The transport is
 bounded by the same POSIX process supervision used by the staged CLI runner.
-Hosted APIs use the installed Python runtime's normal verified TLS trust.
+The HTTP response must fit the wire limit and fully match any declared body
+length. Hosted APIs use the installed Python runtime's normal verified TLS trust.
 For example, a Mac Python installation with an absent or broken CA bundle
 must be repaired by the operator; `stage_api_tls_unavailable` never relaxes
 certificate verification or switches to another provider.

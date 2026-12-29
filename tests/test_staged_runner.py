@@ -738,12 +738,27 @@ class StagedRunnerTest(unittest.TestCase):
         dispatch.assert_not_called()
         self.assertEqual(caught.exception.code, "stage_route_unavailable")
 
+    def test_staged_workflow_does_not_dispatch_unavailable_local_ollama(self):
+        repo, base = _init_repo(self.root)
+        config = _config()
+        config["stage_overrides"]["SelfReviewer"] = {
+            "provider": "local-ollama", "model": "qwen3:8b",
+            "profile_id": "local-draft", "qualified": True,
+            "route_mode": "live_provider", "capabilities": ["review"],
+        }
+        with (mock.patch("code_sensei.staged_runner._invoke_stage") as dispatch,
+              self.assertRaises(CodeSenseiError) as caught):
+            run_staged_workflow(self.store, repository=repo, base_commit=base, config=config,
+                                task=_task(), run_id=str(uuid.uuid4()), operation_key="local-unavailable")
+        self.assertEqual(caught.exception.code, "stage_route_unavailable")
+        dispatch.assert_not_called()
+
     def test_installed_direct_api_routes_complete_stage_contract_and_replay(self):
         from code_sensei.staged_api import API_ROUTES
 
         models = {
             "openai": "gpt-6.2-sol", "openrouter": "deepseek/deepseek-v4.1-flash",
-            "gemini": "gemini-2.5-flash", "local-ollama": "qwen3:8b",
+            "gemini": "gemini-2.5-flash",
             "cloud-ollama": "deepseek-v4.1-flash:1214",
         }
 
@@ -787,7 +802,7 @@ class StagedRunnerTest(unittest.TestCase):
 
                 def exchange(actual_provider, actual_model, request, *, credential, timeout_seconds):
                     self.assertEqual((actual_provider, actual_model), (provider, model))
-                    self.assertEqual(credential, "synthetic-key" if adapter.credential else "")
+                    self.assertEqual(credential, "synthetic-key")
                     self.assertGreater(timeout_seconds, 0)
                     if provider == "openai":
                         self.assertEqual(request["max_output_tokens"], 256)
@@ -806,7 +821,8 @@ class StagedRunnerTest(unittest.TestCase):
                             })
                         else:
                             self.assertEqual(request["options"]["num_predict"], 256)
-                            self.assertEqual("format" in request, provider == "local-ollama")
+                            self.assertNotIn("format", request)
+                            self.assertIn("JSON output schema:", prompt)
                     self.assertNotIn("tools", request)
                     envelope, _ = json.JSONDecoder().raw_decode(prompt.split("STAGE_INPUT_ENVELOPE_JSON:\n", 1)[1])
                     stage = envelope["stage"]
@@ -845,7 +861,7 @@ class StagedRunnerTest(unittest.TestCase):
                                     "message": {"role": "assistant", "content": encoded}}
                     return json.dumps(response).encode()
 
-                environment = {adapter.credential: "synthetic-key"} if adapter.credential else {}
+                environment = {adapter.credential: "synthetic-key"}
                 out = root / "candidate"
                 with mock.patch.dict(os.environ, environment), mock.patch("code_sensei.staged_api._exchange", side_effect=exchange):
                     rc, result = cli([*prefix, "run", *args, "--base-commit", base, "--task", str(task),
@@ -922,6 +938,31 @@ class StagedRunnerTest(unittest.TestCase):
             )
             response.read.assert_not_called()
             self.assertEqual(stdout.buffer.getvalue(), b"302\n")
+
+    def test_staged_http_worker_refuses_truncated_declared_body_with_valid_json_prefix(self):
+        from http.client import HTTPResponse
+        from types import SimpleNamespace
+        from code_sensei.staged_api import _http_worker
+
+        packet = {"provider": "cloud-ollama", "model": "deepseek-v4.1-flash:1214",
+                  "credential": "synthetic-key", "timeout_seconds": 10, "request": {"stream": False}}
+        body = b'{"done":true}'
+        for truncated in (True, False):
+            with self.subTest(truncated=truncated):
+                declared = len(body) + (4 if truncated else 0)
+                # Use the real bounded HTTPResponse parser against a peer's
+                # headers, syntactically valid JSON prefix, and immediate EOF.
+                raw = f"HTTP/1.1 200 OK\r\nContent-Length: {declared}\r\n\r\n".encode() + body
+                response = HTTPResponse(SimpleNamespace(makefile=lambda _mode: io.BytesIO(raw)))
+                response.begin()
+                stdin = SimpleNamespace(buffer=io.BytesIO(json.dumps(packet).encode()))
+                stdout = SimpleNamespace(buffer=io.BytesIO())
+                with (mock.patch("code_sensei.staged_api.sys.stdin", stdin),
+                      mock.patch("code_sensei.staged_api.sys.stdout", stdout),
+                      mock.patch("code_sensei.staged_api.http.client.HTTPSConnection") as factory):
+                    factory.return_value.getresponse.return_value = response
+                    self.assertEqual(_http_worker(), 1 if truncated else 0)
+                    self.assertEqual(stdout.buffer.getvalue(), b"" if truncated else b"200\n" + body)
 
     def test_missing_staged_api_credential_refuses_before_earlier_stage_dispatch(self):
         repo, base = _init_repo(self.root)

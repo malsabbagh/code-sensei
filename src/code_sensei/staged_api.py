@@ -26,11 +26,10 @@ class ApiRoute:
     profile: str
     host: str
     path: str
-    credential: str | None
+    credential: str
 
 
 API_ROUTES = {
-    "local-ollama": ApiRoute("ollama.local.chat.v1", "127.0.0.1", "/api/chat", None),
     "cloud-ollama": ApiRoute("ollama.cloud.chat.v1", "ollama.com", "/api/chat", "OLLAMA_API_KEY"),
     "gemini": ApiRoute("gemini.generate-content.v1", "generativelanguage.googleapis.com",
                        "/v1beta/models/{model}:generateContent", "GEMINI_API_KEY"),
@@ -67,8 +66,6 @@ def validate_api_route(provider: str, model: str, options: dict[str, Any]) -> di
 
 def _credential(provider: str) -> str:
     name = API_ROUTES[provider].credential
-    if name is None:
-        return ""
     value = os.environ.get(name, "")
     if not value or len(value) > 4096 or any(not 33 <= ord(c) <= 126 for c in value):
         _not_sent("stage_route_unavailable", f"The selected staged API requires a valid {name} environment binding.")
@@ -110,13 +107,11 @@ def _request(
             }},
             **({"max_tokens": output_limit} if output_limit is not None else {}),
         }
-    # Local Ollama supports JSON Schema at the protocol level. Ollama Cloud
-    # does not, so request JSON in the text and still enforce the same schema locally.
-    if provider == "cloud-ollama":
-        prompt += "\nJSON output schema:\n" + canonical_bytes(schema).decode("utf-8") + "\n"
+    # Ollama Cloud does not support native JSON Schema. Enforce it locally.
+    assert provider == "cloud-ollama"
+    prompt += "\nJSON output schema:\n" + canonical_bytes(schema).decode("utf-8") + "\n"
     return {
         "model": model, "messages": [{"role": "user", "content": prompt}], "stream": False,
-        **({"format": schema} if provider == "local-ollama" else {}),
         **({"options": {"num_predict": output_limit}} if output_limit is not None else {}),
     }
 
@@ -133,15 +128,12 @@ def _http_worker() -> int:
         packet = json.loads(sys.stdin.buffer.read(_MAX_HTTP_PACKET_BYTES + 1))
         provider = packet["provider"]
         adapter = API_ROUTES[provider]
-        if provider == "local-ollama":
-            connection = http.client.HTTPConnection(adapter.host, 11434, timeout=packet["timeout_seconds"])
-        else:
-            connection = http.client.HTTPSConnection(adapter.host, timeout=packet["timeout_seconds"])
+        connection = http.client.HTTPSConnection(adapter.host, timeout=packet["timeout_seconds"])
         headers = {"Content-Type": "application/json", "Accept": "application/json"}
         credential = packet["credential"]
         if provider == "gemini":
             headers["x-goog-api-key"] = credential
-        elif adapter.credential is not None:
+        else:
             headers["Authorization"] = f"Bearer {credential}"
         try:
             # Distinguish a failed TLS handshake, before any authorized POST
@@ -152,10 +144,20 @@ def _http_worker() -> int:
                 return 2
             connection.request("POST", adapter.path.format(model=packet["model"]), _encode(packet["request"]), headers)
             with connection.getresponse() as response:
-                sys.stdout.buffer.write(f"{response.status}\n".encode("ascii"))
                 # The Python client does not follow redirects or retry this request.
+                body = b""
                 if response.status == 200:
-                    sys.stdout.buffer.write(response.read(MAX_STAGE_WIRE_BYTES + 1))
+                    declared_length = response.length
+                    if declared_length is not None and declared_length > MAX_STAGE_WIRE_BYTES:
+                        return 1
+                    body = response.read(MAX_STAGE_WIRE_BYTES + 1)
+                    # A bounded read can return early without an IncompleteRead
+                    # even when the peer declared additional bytes.
+                    if (len(body) > MAX_STAGE_WIRE_BYTES
+                            or (declared_length is not None and len(body) != declared_length)):
+                        return 1
+                sys.stdout.buffer.write(f"{response.status}\n".encode("ascii"))
+                sys.stdout.buffer.write(body)
         finally:
             connection.close()
     except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError):

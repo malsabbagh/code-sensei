@@ -15,7 +15,6 @@
       "xhigh"
     ],
     "gemini": [],
-    "local-ollama": [],
     "openai": [
       "none",
       "low",
