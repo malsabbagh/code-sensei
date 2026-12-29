@@ -991,6 +991,70 @@ class StagedRunnerTest(unittest.TestCase):
         self.assertTrue(result.termination_confirmed and result.group_termination_confirmed)
         self.assertFalse(result.output_limited)
 
+    @unittest.skipUnless(os.name == "posix", "stage API worker requires the owned POSIX runtime")
+    def test_installed_staged_api_exchange_returns_complete_framed_response(self):
+        import sys
+        from code_sensei.process import run_bounded
+        from code_sensei.staged_api import _exchange
+
+        body = b'{"message":"r\xc3\xa9ponse"}'
+        child = r"""
+import http.client
+import io
+import runpy
+import socket
+import sys
+from types import SimpleNamespace
+
+
+def unexpected_connection(*args, **kwargs):
+    raise AssertionError("the test peer is in memory")
+
+
+class FixturePeer:
+    def __init__(self, host, *, timeout):
+        assert (host, timeout) == ("ollama.com", 10)
+        self.connected = False
+        self.sent = False
+
+    def connect(self):
+        self.connected = True
+
+    def request(self, method, path, body, headers):
+        assert self.connected and not self.sent
+        assert (method, path, body) == ("POST", "/api/chat", b'{"prompt":"fixture request"}')
+        self.sent = True
+
+    def getresponse(self):
+        assert self.sent
+        body = bytes.fromhex(sys.argv[1])
+        wire = b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % len(body) + body
+        response = self.response_class(SimpleNamespace(makefile=lambda mode: io.BytesIO(wire)))
+        response.begin()
+        return response
+
+    def close(self):
+        pass
+
+
+socket.create_connection = unexpected_connection
+http.client.HTTPSConnection = FixturePeer
+runpy.run_module("code_sensei.staged_api", run_name="__main__")
+"""
+
+        def supervise_fixture(argv, **options):
+            self.assertEqual(argv, [sys.executable, "-I", "-B", "-m", "code_sensei.staged_api"])
+            # Install the in-memory peer in the child, then run the installed
+            # module with the same isolation flags, pipes and capture.
+            return run_bounded([*argv[:3], "-c", child, body.hex()], **options)
+
+        with mock.patch("code_sensei.staged_api.run_bounded", side_effect=supervise_fixture) as launch:
+            result = _exchange("cloud-ollama", "fixture-model", {"prompt": "fixture request"},
+                               credential="", timeout_seconds=10)
+        launch.assert_called_once()
+        self.assertEqual(result, body)
+        self.assertFalse(Path(launch.call_args.kwargs["cwd"]).exists())
+
     def test_staged_http_worker_requires_a_complete_chunked_trailer_boundary(self):
         from http.client import HTTPResponse
         from types import SimpleNamespace
