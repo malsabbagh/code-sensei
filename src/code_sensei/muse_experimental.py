@@ -21,6 +21,7 @@ from .artifact_io import read_regular, _file_state, _parent, _regular, _unchange
 from .errors import CodeSenseiError
 from .experimental_process import FOREGROUND_EXPERIMENT, run_foreground_experiment
 from .muse_production import _observe_file
+from .muse_wire import native_argv_v1, session_records_v1
 from .process import ProcessBoundaryError, minimal_environment, redact
 from .store import identifier, now
 from .supervised_muse_runner import _uuid7
@@ -216,20 +217,17 @@ def _checked_configuration(config):
 
 
 def _argv(config, *, provider, workspace, prompt, session, output_schema=None):
-    argv = [config["binary"]["path"], "exec", "--json", "--provider", provider, "--session-id", session,
-            "--preset", "empty", "--permission-profile", ":read-only", "--workspace", str(workspace),
-            "--prompt-file", str(prompt), "--max-model-steps", "1", "--disable-reminders", "--disable-web-tools",
-            "--disable-write", "--disable-shell", "--disable-request-user-input", "--contributor-mode", "off"]
-    if config["context"] == "native-only": argv.append("--no-foreign-personal-context")
-    if provider == "meta":
-        argv += ["--model", config["model"], "--reasoning-effort", config["reasoning_effort"], "--no-parallel-tool-calls"]
+    model = config["model"] if provider == "meta" else None
+    effort = config["reasoning_effort"] if provider == "meta" else None
     if config.get("format") == schema.FORMAT and provider == "meta":
         if output_schema is None:
             _fail("provider_schema_missing", "Schema transport requires its private bound schema file.")
-        argv += ["--output-schema", str(output_schema)]
     elif output_schema is not None:
         _fail("provider_schema_invalid", "Legacy invocations cannot acquire a new response contract.")
-    return argv
+    return native_argv_v1(
+        config["binary"]["path"], provider=provider, workspace=workspace, prompt=prompt, session=session,
+        native_only=config["context"] == "native-only", model=model, effort=effort, output_schema=output_schema,
+    )
 
 
 class _JournalDecimal(str):
@@ -684,22 +682,7 @@ def context_snapshot(store, *, output):
 
 def _session_records(raw, session, *, max_records=2048):
     try:
-        rows = [_native_json(line) for line in raw.splitlines() if line]
-        if type(max_records) is not int or max_records not in (2048,8192) or not 1 <= len(rows) <= max_records: raise ValueError()
-        run = None; sequence = 0
-        for row in rows:
-            if (type(row) is not dict or type(row.get("schema_version")) is not int or row["schema_version"] != 1
-                    or row.get("stream") != {"kind":"session","id":session}
-                    or type(row.get("sequence")) is not int or row["sequence"] <= sequence): raise ValueError()
-            sequence = row["sequence"]; payload = row.get("payload", {})
-            if type(payload) is not dict or type(row.get("payload_type", "")) is not str: raise ValueError()
-            reference = payload.get("run_stream")
-            if reference is not None:
-                if type(reference) is not dict or reference.get("kind") != "run" or type(reference.get("id")) is not str: raise ValueError()
-                if run is None: run = reference["id"]
-                if reference["id"] != run: raise ValueError()
-        if run is None: raise ValueError()
-        return rows, run
+        return session_records_v1(raw, session, max_records=max_records, load_record=_native_json)
     except (ValueError, TypeError, AttributeError, KeyError, UnicodeError, RecursionError):
         _fail("provider_response_unrecognized", "The captured native output has no unambiguous completed response; preserve it without redispatch.", outcome="uncertain")
 

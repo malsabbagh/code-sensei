@@ -200,6 +200,7 @@ include src/code_sensei/muse_result_recovery.py
 include src/code_sensei/muse_retained_frames.py
 include src/code_sensei/muse_runtime.py
 include src/code_sensei/muse_successor.py
+include src/code_sensei/muse_wire.py
 include src/code_sensei/opaque_handoff.py
 include src/code_sensei/paths.py
 include src/code_sensei/persona_workflow.py

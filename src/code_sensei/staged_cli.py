@@ -8,13 +8,12 @@ from __future__ import annotations
 
 import hashlib
 import tempfile
+import uuid
 from pathlib import Path
 from typing import Any
 
 from .errors import CodeSenseiError
-from .muse_experimental import _argv as _muse_argv, _session_records
-from .muse_experimental import _uuid7
-from .muse_response_schema import FORMAT as _MUSE_SCHEMA_FORMAT
+from .muse_wire import native_argv_v1, session_records_v1
 from .process import ProcessBoundaryError, fingerprint, minimal_environment, run_bounded
 from .staged_cli_contract import validate_cli_contract
 from .validation import MAX_STAGE_WIRE_BYTES, canonical_bytes, loads_stage_wire
@@ -80,31 +79,35 @@ def _parse_gemini(raw: bytes, model: str) -> tuple[dict[str, Any], dict[str, int
         _refuse("Gemini CLI returned an error, warning, or unknown envelope.")
     stats = _record(whole["stats"])
     models = _record(stats.get("models"))
-    if set(models) != {model}:
-        _refuse("Gemini CLI did not report only the selected model in its aggregate statistics.")
+    if set(stats) != {"models", "tools", "files"} or set(models) != {model}:
+        _refuse("Gemini CLI returned unsupported statistics or did not report only the selected model.")
     metrics = _record(models[model])
     api = _record(metrics.get("api"))
     tools = _record(stats.get("tools"))
     files = _record(stats.get("files"))
-    if (_count(api.get("totalRequests")) != 1 or _count(api.get("totalErrors")) != 0
-            or _count(tools.get("totalCalls")) != 0 or tools.get("byName") != {}
-            or any(key in tools and _count(tools[key]) != 0 for key in ("totalSuccess", "totalFail"))
-            or any(_count(value) != 0 for value in _record(tools.get("totalDecisions", {})).values())
-            or _count(files.get("totalLinesAdded")) != 0 or _count(files.get("totalLinesRemoved")) != 0
-            or stats.get("roles") or stats.get("modelRoles")):
-        _refuse("Gemini CLI did not report one request, no errors, no additional roles and no tool or file effects.")
+    decisions = _record(tools.get("totalDecisions", {}))
     tokens = _record(metrics.get("tokens"))
     fields = {
         "prompt": "input_tokens", "candidates": "output_tokens", "cached": "cached_input_tokens",
         "total": "total_tokens", "thoughts": "reasoning_tokens",
     }
-    usage = {}
-    for source, target in fields.items():
-        if source in tokens:
-            count = _count(tokens[source])
-            if count is None:
-                _refuse("Gemini CLI reported an invalid token counter.")
-            usage[target] = count
+    if (set(metrics) - {"api", "tokens", "roles"} or metrics.get("roles", {}) != {}
+            or set(api) - {"totalRequests", "totalErrors", "totalLatencyMs"}
+            or ("totalLatencyMs" in api and _count(api["totalLatencyMs"]) is None)
+            or _count(api.get("totalRequests")) != 1 or _count(api.get("totalErrors")) != 0
+            or set(tools) - {"totalCalls", "totalSuccess", "totalFail", "totalDurationMs", "totalDecisions", "byName"}
+            or _count(tools.get("totalCalls")) != 0 or tools.get("byName") != {}
+            or any(key in tools and _count(tools[key]) != 0
+                   for key in ("totalSuccess", "totalFail", "totalDurationMs"))
+            or set(decisions) - {"accept", "reject", "modify", "auto_accept"}
+            or any(_count(value) != 0 for value in decisions.values())
+            or set(files) != {"totalLinesAdded", "totalLinesRemoved"}
+            or _count(files["totalLinesAdded"]) != 0 or _count(files["totalLinesRemoved"]) != 0
+            or set(tokens) - (set(fields) | {"input", "tool"})
+            or any(_count(value) is None for value in tokens.values())
+            or ("tool" in tokens and _count(tokens["tool"]) != 0)):
+        _refuse("Gemini CLI did not report a recognized single clean request without additional roles or effects.")
+    usage = {target: tokens[source] for source, target in fields.items() if source in tokens}
     # A telemetry row can echo the requested model; it is not observed identity.
     return _strict_text(whole.get("response")), usage
 
@@ -113,8 +116,8 @@ def _parse_muse(raw: bytes, session: str, model: str) -> dict[str, Any]:
     if not raw.endswith(b"\n"):
         _refuse("Muse CLI terminated without a complete native frame.")
     try:
-        rows, run = _session_records(raw, session)
-    except CodeSenseiError:
+        rows, run = session_records_v1(raw, session, max_records=2048, load_record=loads_stage_wire)
+    except (CodeSenseiError, ValueError):
         _refuse("Muse CLI did not report an unambiguous native session and run.")
     links = 0
     completed = None
@@ -168,7 +171,7 @@ def dispatch_stage_cli(
             stdin = (prompt + "\nJSON output schema:\n" + canonical_bytes(schema).decode("utf-8") + "\n").encode("utf-8")
             stdin_size = len(stdin)
         else:
-            session = _uuid7()
+            session = str(uuid.uuid7())
             prompt_file, schema_file = root / "prompt.txt", root / "output-schema.json"
             prompt_bytes = prompt.encode("utf-8")
             schema_bytes = canonical_bytes(schema)
@@ -180,10 +183,9 @@ def dispatch_stage_cli(
             schema_file.write_bytes(schema_bytes)
             prompt_file.chmod(0o400)
             schema_file.chmod(0o400)
-            launch = _muse_argv(
-                {"binary": {"path": pin[0]}, "context": "native-only", "model": model,
-                 "reasoning_effort": effort, "format": _MUSE_SCHEMA_FORMAT},
-                provider="meta", session=session, workspace=workspace, prompt=prompt_file, output_schema=schema_file,
+            launch = native_argv_v1(
+                pin[0], provider="meta", session=session, workspace=workspace, prompt=prompt_file,
+                native_only=True, model=model, effort=effort, output_schema=schema_file,
             )
         if stdin_size > max_input_bytes:
             _refuse("The staged native input exceeds its byte limit.", code="stage_input_capacity", outcome="not_sent")

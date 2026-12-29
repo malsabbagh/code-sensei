@@ -760,7 +760,7 @@ if PROVIDER == "muse":
     assert opt("--reasoning-effort") == "high"
     assert opt("--max-model-steps") == "1"
     assert opt("--permission-profile") == ":read-only"
-    assert {"--disable-shell", "--disable-write"} <= set(sys.argv)
+    assert {"--disable-shell", "--disable-write", "--no-foreign-personal-context"} <= set(sys.argv)
     header = Path(opt("--prompt-file")).read_text()
     received_schema = json.loads(Path(opt("--output-schema")).read_text())
 else:
@@ -801,6 +801,8 @@ else:
         "models":{MODEL:{"api":{"totalRequests":1,"totalErrors":0},"tokens":{"prompt":32,"candidates":16}}},
         "tools":{"totalCalls":0,"byName":{}},"files":{"totalLinesAdded":0,"totalLinesRemoved":0},
     }}))
+if stage == "Coder" and (Path(__file__).parent / "exit-nonzero").exists():
+    raise SystemExit(7)
 """
         from code_sensei.persona_workflow import ADVISORY_OUTPUT_WIRE_SCHEMA, DEFAULT_RECIPE_ID, OVERLAY_SCHEMA, explain_staged_workflow
         from code_sensei.staged_runner import STAGE_OUTPUT_SCHEMAS
@@ -876,33 +878,39 @@ else:
                         self.assertEqual(replay["handoff"]["digest"], result["handoff"]["digest"])
                 self.assertEqual(len(launches.read_text().splitlines()), 4)
 
-                # This fixture emits valid typed JSON even after the process
-                # redactor changes Coder's replacement text. Never accept or
-                # checkpoint the changed response as the original proposal.
-                (root / "mutate-code-capture").touch()
-                other = kwargs | {"run_id": str(uuid.uuid4()), "operation_key": "redacted-coder",
-                                  "worktree_output": root / "redacted-candidate"}
-                with (mock.patch("code_sensei.staged_cli.native_cli_binding",
-                                 return_value=(str(fixture), fingerprint(fixture))),
-                      Store(root / "state") as store, self.assertRaises(CodeSenseiError) as held):
-                    run_staged_workflow(store, **other)
-                self.assertEqual((held.exception.code, held.exception.effect_outcome),
-                                 ("stage_output_incomplete", "unknown"))
-                self.assertNotIn("fixtureonlynotacredential", str(held.exception))
-                self.assertEqual(launches.read_text().splitlines()[4:],
-                                 ["ImplementationPlanner", "protocol-advice", "Coder"])
-                self.assertFalse((root / "redacted-candidate").exists())
-                with (mock.patch("code_sensei.staged_cli.native_cli_binding",
-                                 side_effect=AssertionError("must not relaunch the held request")),
-                      Store(root / "state") as store):
-                    for _ in range(2):
-                        quarantined = reconcile_staged_workflow(store, **other)
-                        self.assertEqual(quarantined["held_stage"], "attempt:0")
-                        self.assertEqual(quarantined["acknowledgment_state"], "unknown")
-                        self.assertEqual(quarantined["next_safe_action"], "hold")
-                        self.assertEqual(quarantined["new_model_calls"], 0)
-                self.assertEqual(len(launches.read_text().splitlines()), 7)
-                self.assertFalse((root / "redacted-candidate").exists())
+                # Valid typed JSON is not a successful observation if the
+                # process exits nonzero or the supervisor has to redact it.
+                expected_launches = 4
+                for marker, code in (("mutate-code-capture", "stage_output_incomplete"),
+                                     ("exit-nonzero", "stage_provider_failed")):
+                    with self.subTest(provider=provider, terminal=marker):
+                        control = root / marker
+                        control.touch()
+                        output = root / f"candidate-{marker}"
+                        other = kwargs | {"run_id": str(uuid.uuid4()), "operation_key": marker,
+                                          "worktree_output": output}
+                        with (mock.patch("code_sensei.staged_cli.native_cli_binding",
+                                         return_value=(str(fixture), fingerprint(fixture))),
+                              Store(root / "state") as store, self.assertRaises(CodeSenseiError) as held):
+                            run_staged_workflow(store, **other)
+                        control.unlink()
+                        self.assertEqual((held.exception.code, held.exception.effect_outcome), (code, "unknown"))
+                        self.assertNotIn("fixtureonlynotacredential", str(held.exception))
+                        self.assertEqual(launches.read_text().splitlines()[expected_launches:],
+                                         ["ImplementationPlanner", "protocol-advice", "Coder"])
+                        expected_launches += 3
+                        self.assertFalse(output.exists())
+                        with (mock.patch("code_sensei.staged_cli.native_cli_binding",
+                                         side_effect=AssertionError("must not relaunch the held request")),
+                              Store(root / "state") as store):
+                            for _ in range(2):
+                                quarantined = reconcile_staged_workflow(store, **other)
+                                self.assertEqual(quarantined["held_stage"], "attempt:0")
+                                self.assertEqual(quarantined["acknowledgment_state"], "unknown")
+                                self.assertEqual(quarantined["next_safe_action"], "hold")
+                                self.assertEqual(quarantined["new_model_calls"], 0)
+                        self.assertEqual(len(launches.read_text().splitlines()), expected_launches)
+                        self.assertFalse(output.exists())
 
     def test_held_mandatory_native_cli_later_stage_blocks_runnable_planner(self):
         from code_sensei.staged_cli import preflight_cli_route
@@ -933,7 +941,10 @@ else:
             "files": {"totalLinesAdded": 0, "totalLinesRemoved": 0},
         }}
         self.assertEqual(_parse_gemini(json.dumps(headless).encode(), model), ({"clean": True}, {"input_tokens": 3}))
-        for mutation in ("extra_model", "retry", "tool", "tool_success", "tool_fail", "tool_bool", "error", "malformed"):
+        for mutation in (
+            "extra_model", "retry", "tool", "tool_success", "tool_fail", "tool_bool", "tool_tokens",
+            "deleted_files", "unknown_tool_metric", "unknown_token_metric", "roles", "error", "malformed",
+        ):
             value = copy.deepcopy(headless)
             if mutation == "extra_model":
                 value["stats"]["models"]["other-model"] = {}
@@ -947,6 +958,16 @@ else:
                 value["stats"]["tools"]["totalFail"] = 1
             elif mutation == "tool_bool":
                 value["stats"]["tools"]["totalSuccess"] = False
+            elif mutation == "tool_tokens":
+                value["stats"]["models"][model]["tokens"]["tool"] = 8
+            elif mutation == "deleted_files":
+                value["stats"]["files"]["deletedFiles"] = ["src/calc.py"]
+            elif mutation == "unknown_tool_metric":
+                value["stats"]["tools"]["unrecognized"] = 0
+            elif mutation == "unknown_token_metric":
+                value["stats"]["models"][model]["tokens"]["unrecognized"] = 0
+            elif mutation == "roles":
+                value["stats"]["models"][model]["roles"] = {"unexpected": {"totalRequests": 1}}
             elif mutation == "error":
                 value["error"] = {}
             else:
