@@ -184,10 +184,11 @@ profiles are not a direct first-party OpenAI API-key adapter. Selecting
 
 `gemini-cli` and `muse` have explicit offline staged protocol profiles, distinct
 from the `gemini` API and standalone Muse.
-`staged-workflow explain --workflow-version 3` labels these profiles `cli_live_admission: "held"`. Gemini requires a concrete model
-name, not an auto selector. Earlier explanation versions retain their original
-shape. Muse's preview requires
-`muse-wonder-full-1.0` and an explicit supported native effort on that route.
+`staged-workflow explain --workflow-version 3` labels these profiles
+`cli_live_admission: "held"`. Each stage takes its explicit model ID from the
+configured named profile. The model ID is carried through unchanged, including
+any revision suffix. Muse also requires a supported native effort declared by
+that route. Earlier explanation versions retain their original shape.
 
 Offline verification uses counted executable fixtures, not real account
 auth. The [Gemini headless JSON](https://geminicli.com/docs/cli/headless/)

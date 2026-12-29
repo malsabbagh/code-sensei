@@ -5,6 +5,11 @@
   "$defs": {
     "heldNativePreview": {
       "properties": {
+        "model": {
+          "maxLength": 256,
+          "pattern": "^[A-Za-z0-9]",
+          "not": {"pattern": "[^A-Za-z0-9_.:/@+-]"}
+        },
         "route_mode": {"const": "live_provider"},
         "qualified": {"const": true},
         "health": {"enum": ["healthy", "degraded"]},
@@ -77,7 +82,6 @@
                 "$ref": "#/$defs/heldNativePreview",
                 "properties": {
                   "provider": {"const": "gemini-cli"},
-                  "model": {"pattern": "^gemini-[0-9][A-Za-z0-9.-]{0,254}$", "not": {"pattern": "[\\r\\n]"}},
                   "cli_profile": {"const": "gemini.cli.headless-json.v1"}
                 },
                 "not": {"anyOf": [{"required": ["native_reasoning_effort"]}, {"required": ["reasoning"]},
@@ -87,7 +91,6 @@
                 "allOf": [{"$ref": "#/$defs/heldNativePreview"}, {"$ref": "#/$defs/museNativeEffort"}],
                 "properties": {
                   "provider": {"const": "muse"},
-                  "model": {"const": "muse-wonder-full-1.0"},
                   "cli_profile": {"const": "muse.cli.staged-jsonl.v1"}
                 }
               },

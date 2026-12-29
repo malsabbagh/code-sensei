@@ -769,8 +769,8 @@ else:
     model = opt("--model")
     header = sys.stdin.read()
     received_schema = json.loads(header.rsplit("\\nJSON output schema:\\n", 1)[1])
-assert model == MODEL
 stage = json.JSONDecoder().raw_decode(header.split("STAGE_INPUT_ENVELOPE_JSON:\\n", 1)[1])[0]["stage"]
+assert model == (REVIEW_MODEL if stage == "SelfReviewer" else MODEL)
 stage_schemas = json.loads(Path(__file__).with_name("stage-schemas.json").read_text())
 assert received_schema == stage_schemas[stage]
 with (Path(__file__).parent / "launches").open("a") as f:
@@ -794,11 +794,11 @@ if PROVIDER == "muse":
     base = {"schema_version":1,"stream":{"kind":"session","id":session}}
     print(json.dumps(base | {"sequence":1,"payload_type":"session.run.linked","payload":{"run_stream":run}}))
     print(json.dumps(base | {"sequence":2,"payload_type":"run.terminal.completed","payload":{
-        "kind":"run_terminal","terminal":"completed","run_stream":run,"text": result,
+        "kind":"run_terminal","terminal":"completed","run_stream":run,"text": result,"model":model,
     }}))
 else:
     print(json.dumps({"response":result,"stats":{
-        "models":{MODEL:{"api":{"totalRequests":1,"totalErrors":0},"tokens":{"prompt":32,"candidates":16}}},
+        "models":{model:{"api":{"totalRequests":1,"totalErrors":0},"tokens":{"prompt":32,"candidates":16}}},
         "tools":{"totalCalls":0,"byName":{}},"files":{"totalLinesAdded":0,"totalLinesRemoved":0},
     }}))
 if stage == "Coder" and (Path(__file__).parent / "exit-nonzero").exists():
@@ -811,15 +811,17 @@ if stage == "Coder" and (Path(__file__).parent / "exit-nonzero").exists():
             pass
 
         for provider, model, error in (
-            ("gemini-cli", "gemini-2.5-flash", "stage_route_unavailable"),
-            ("muse", "muse-wonder-full-1.0", "provider_context_exclusion_unsupported"),
+            ("gemini-cli", "example/synthetic-plan@v1", "stage_route_unavailable"),
+            ("muse", "example/synthetic-plan@v1", "provider_context_exclusion_unsupported"),
         ):
             with self.subTest(provider=provider):
                 root = self.root / provider
                 root.mkdir()
                 repo, base = _init_repo(root)
                 fixture = root / "fixture-cli"
-                fixture.write_text(f"#!{sys.executable}\nPROVIDER = {provider!r}\nMODEL = {model!r}\n" + launcher)
+                review_model = "example/synthetic-review@v2+test"
+                fixture.write_text(f"#!{sys.executable}\nPROVIDER = {provider!r}\nMODEL = {model!r}\n"
+                                   f"REVIEW_MODEL = {review_model!r}\n" + launcher)
                 fixture.chmod(0o700)
                 (root / "stage-schemas.json").write_text(json.dumps({
                     **STAGE_OUTPUT_SCHEMAS, "protocol-advice": ADVISORY_OUTPUT_WIRE_SCHEMA,
@@ -832,7 +834,9 @@ if stage == "Coder" and (Path(__file__).parent / "exit-nonzero").exists():
                                     + (["reasoning:high"] if provider == "muse" else []),
                     **({"reasoning": "high"} if provider == "muse" else {}),
                 }
-                cfg = {"schema": STAGE_CONFIG_SCHEMA_V2, "default_route": route}
+                cfg = {"schema": STAGE_CONFIG_SCHEMA_V2, "default_route": route,
+                       "stage_overrides": {"SelfReviewer": dict(route, model=review_model,
+                                                               profile_id=provider + "-review-fixture")}}
                 overlay = {
                     "schema": OVERLAY_SCHEMA, "recipe": DEFAULT_RECIPE_ID,
                     "add": [{"id": "protocol-advice", "before": "Coder", "kind": "advisory/1",
@@ -846,6 +850,10 @@ if stage == "Coder" and (Path(__file__).parent / "exit-nonzero").exists():
                 desc = explain_staged_workflow(cfg, overlay=overlay, workflow_version=3)
                 self.assertEqual(desc["schema"], "sensei.code.effective-workflow/3.0")
                 self.assertTrue(all(s["route"]["cli_live_admission"] == "held" for s in desc["stages"]))
+                self.assertEqual({s["id"]: s["route"]["model"] for s in desc["stages"]}, {
+                    "ImplementationPlanner": model, "protocol-advice": model,
+                    "Coder": model, "SelfReviewer": review_model,
+                })
                 self.assertEqual(desc["invariants"]["calls_performed"], 0)
                 kwargs = dict(repository=repo, base_commit=base, config=cfg, task=_task(),
                               run_id=str(uuid.uuid4()), operation_key="native", max_repairs=0, overlay=overlay)
@@ -884,6 +892,9 @@ if stage == "Coder" and (Path(__file__).parent / "exit-nonzero").exists():
                 receipt = result["stage_receipts"]["Coder"]["receipts"][-1]
                 self.assertEqual(receipt["requested_route"]["model"], model)
                 self.assertEqual(receipt["observed_route"], "unknown")
+                reviewer_receipt = result["stage_receipts"]["SelfReviewer"]["receipts"][-1]
+                self.assertEqual(reviewer_receipt["requested_route"]["model"], review_model)
+                self.assertEqual(reviewer_receipt["observed_route"], "unknown")
                 with Store(root / "state") as store, mock.patch(
                     "code_sensei.staged_cli.native_cli_binding", side_effect=AssertionError("must not resolve or relaunch")
                 ):
@@ -995,8 +1006,8 @@ if stage == "Coder" and (Path(__file__).parent / "exit-nonzero").exists():
 
         schema = files("code_sensei.resources").joinpath("schemas/v2.14/effective-workflow-v3.schema.json")
         validator = Draft202012Validator(json.loads(schema.read_text()))
-        variants = (("gemini-cli", "gemini-2.5-flash", "gemini.cli.headless-json.v1"),
-                    ("muse", "muse-wonder-full-1.0", "muse.cli.staged-jsonl.v1"))
+        variants = (("gemini-cli", "example/fixture@revision-1", "gemini.cli.headless-json.v1"),
+                    ("muse", "example/fixture@revision-2+test", "muse.cli.staged-jsonl.v1"))
         for i, (provider, model, profile) in enumerate(variants):
             route = {"provider": provider, "model": model, "profile_id": "synthetic-preview",
                      "qualified": True, "route_mode": "live_provider", "capabilities": ["plan", "edit", "review"]}
@@ -1008,9 +1019,10 @@ if stage == "Coder" and (Path(__file__).parent / "exit-nonzero").exists():
             validator.validate(doc)
             self.assertEqual(doc["stages"][0]["route"]["cli_profile"], profile)
             mutations = ["missing_hold", "missing_profile", "swapped_profile", "unknown_profile",
-                         "ordinary_route", "unnamed", "unqualified", "local_mode", "output_tokens"]
-            mutations += (["model", "missing_effort", "unsupported_effort", "missing_effort_capability", "conflicting_reasoning"] if provider == "muse"
-                          else ["model", "unexpected_effort"])
+                         "ordinary_route", "unnamed", "unqualified", "local_mode", "output_tokens",
+                         "missing_model", "model_with_newline", "model_with_flag", "model_too_long"]
+            mutations += (["missing_effort", "unsupported_effort", "missing_effort_capability", "conflicting_reasoning"]
+                          if provider == "muse" else ["unexpected_effort"])
             for mutation in mutations:
                 with self.subTest(provider=provider, mutation=mutation):
                     changed = copy.deepcopy(doc)
@@ -1033,8 +1045,14 @@ if stage == "Coder" and (Path(__file__).parent / "exit-nonzero").exists():
                         wire["route_mode"] = "deterministic_local"
                     elif mutation == "output_tokens":
                         wire["budget"]["max_output_tokens"]["requested"] = 12
-                    elif mutation == "model":
-                        wire["model"] = "arbitrary-model"
+                    elif mutation == "missing_model":
+                        wire.pop("model")
+                    elif mutation == "model_with_newline":
+                        wire["model"] += "\n"
+                    elif mutation == "model_with_flag":
+                        wire["model"] = "-fixture"
+                    elif mutation == "model_too_long":
+                        wire["model"] = "x" * 257
                     elif mutation == "missing_effort":
                         wire.pop("native_reasoning_effort")
                     elif mutation == "unsupported_effort":
@@ -1145,12 +1163,14 @@ if stage == "Coder" and (Path(__file__).parent / "exit-nonzero").exists():
         }}
         self.assertEqual(_parse_gemini(json.dumps(headless).encode(), model), ({"clean": True}, {"input_tokens": 3}))
         for mutation in (
-            "extra_model", "retry", "tool", "tool_success", "tool_fail", "tool_bool", "tool_tokens",
+            "extra_model", "wrong_model", "retry", "tool", "tool_success", "tool_fail", "tool_bool", "tool_tokens",
             "deleted_files", "unknown_tool_metric", "unknown_token_metric", "roles", "error", "malformed",
         ):
             value = copy.deepcopy(headless)
             if mutation == "extra_model":
                 value["stats"]["models"]["other-model"] = {}
+            elif mutation == "wrong_model":
+                value["stats"]["models"]["other-model"] = value["stats"]["models"].pop(model)
             elif mutation == "retry":
                 value["stats"]["models"][model]["api"]["totalRequests"] = 2
             elif mutation == "tool":
@@ -1205,7 +1225,8 @@ if stage == "Coder" and (Path(__file__).parent / "exit-nonzero").exists():
                 _parse_muse(raw, session, "muse-wonder-full-1.0")
         with self.assertRaises(CodeSenseiError):
             _parse_muse(stream(frames), "different-session", "muse-wonder-full-1.0")
-        for mutation in ("empty_run", "blank_run", "link_fields", "terminal_fields", "unknown_frame_fields"):
+        for mutation in ("empty_run", "blank_run", "link_fields", "terminal_fields", "unknown_frame_fields",
+                         "wrong_model"):
             rows = copy.deepcopy(frames)
             if mutation in {"empty_run", "blank_run"}:
                 for row in rows:
@@ -1214,6 +1235,8 @@ if stage == "Coder" and (Path(__file__).parent / "exit-nonzero").exists():
                 rows[0]["payload"]["unexpected"] = "link-effect"
             elif mutation == "terminal_fields":
                 rows[1]["payload"]["unexpected"] = "terminal-effect"
+            elif mutation == "wrong_model":
+                rows[1]["payload"]["model"] = "example/different@r2"
             else:
                 rows[1]["unexpected"] = {"status": "other"}
             with self.subTest(mutation=mutation), self.assertRaises(CodeSenseiError):
