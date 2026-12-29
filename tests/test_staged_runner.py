@@ -969,7 +969,11 @@ if stage == "Coder" and (Path(__file__).parent / "exit-nonzero").exists():
                                           workflow_version=3)
             validator.validate(doc)
             self.assertEqual(doc["stages"][0]["route"]["cli_profile"], profile)
-            for mutation in ("missing_hold", "missing_profile", "swapped_profile", "unknown_profile", "ordinary_route"):
+            mutations = ["missing_hold", "missing_profile", "swapped_profile", "unknown_profile",
+                         "ordinary_route", "unnamed", "unqualified", "local_mode", "output_tokens"]
+            mutations += (["model", "missing_effort", "unsupported_effort"] if provider == "muse"
+                          else ["model", "unexpected_effort"])
+            for mutation in mutations:
                 with self.subTest(provider=provider, mutation=mutation):
                     changed = copy.deepcopy(doc)
                     wire = changed["stages"][0]["route"]
@@ -981,10 +985,58 @@ if stage == "Coder" and (Path(__file__).parent / "exit-nonzero").exists():
                         wire["cli_profile"] = variants[1-i][2]
                     elif mutation == "unknown_profile":
                         wire["cli_profile"] = "unknown.protocol"
-                    else:
+                    elif mutation == "ordinary_route":
                         wire["provider"] = "claude-code"
+                    elif mutation == "unnamed":
+                        wire.pop("profile_id")
+                    elif mutation == "unqualified":
+                        wire["qualified"] = False
+                    elif mutation == "local_mode":
+                        wire["route_mode"] = "deterministic_local"
+                    elif mutation == "output_tokens":
+                        wire["budget"]["max_output_tokens"]["requested"] = 12
+                    elif mutation == "model":
+                        wire["model"] = "arbitrary-model"
+                    elif mutation == "missing_effort":
+                        wire.pop("native_reasoning_effort")
+                    elif mutation == "unsupported_effort":
+                        wire["native_reasoning_effort"] = "unsupported"
+                    else:
+                        wire["native_reasoning_effort"] = "high"
                     self.assertFalse(validator.is_valid(changed))
         validator.validate(explain_staged_workflow(_config(), workflow_version=3))
+
+    def test_staged_native_explicit_output_token_limit_refuses_before_any_launch(self):
+        repo, base = _init_repo(self.root)
+        for provider, model in (("gemini-cli", "gemini-2.5-flash"), ("muse", "muse-wonder-full-1.0")):
+            route = {"provider": provider, "model": model, "profile_id": "synthetic-held-reviewer",
+                     "qualified": True, "route_mode": "live_provider", "capabilities": ["review"]}
+            if provider == "muse":
+                route["reasoning"] = "high"
+                route["capabilities"].append("reasoning:high")
+            cfg = _config()
+            cfg["schema"] = STAGE_CONFIG_SCHEMA_V2
+            for source in ("stage", "invocation"):
+                if source == "stage":
+                    cfg["stage_overrides"]["SelfReviewer"] = route | {"max_output_tokens": 12}
+                    invocation = None
+                else:
+                    cfg = {"schema": STAGE_CONFIG_SCHEMA_V2, "default_route": route | {
+                        "capabilities": [*route["capabilities"], "plan", "edit"],
+                    }}
+                    invocation = {"max_output_tokens": 12}
+                with (self.subTest(route=provider, source=source),
+                      mock.patch("code_sensei.staged_runner._invoke_stage") as any_stage,
+                      mock.patch("code_sensei.staged_cli.native_cli_binding") as native_binding,
+                      self.assertRaises(CodeSenseiError) as refused):
+                    run_staged_workflow(self.store, repository=repo, base_commit=base, config=cfg,
+                                        task=_task(), run_id=str(uuid.uuid4()),
+                                        operation_key="unsupported-token-budget", invocation=invocation)
+                self.assertEqual((refused.exception.code, refused.exception.effect_outcome),
+                                 ("llm_route_incompatible", "not_sent"))
+                self.assertIn("max_output_tokens", str(refused.exception))
+                any_stage.assert_not_called()
+                native_binding.assert_not_called()
 
     def test_held_mandatory_native_cli_later_stage_blocks_runnable_planner(self):
         from code_sensei.staged_cli import preflight_cli_route

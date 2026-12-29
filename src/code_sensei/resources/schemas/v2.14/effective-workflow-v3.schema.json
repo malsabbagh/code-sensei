@@ -2,6 +2,28 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "urn:code-sensei:schema:v2.14:effective-workflow-v3",
   "$comment": "Resolved effective staged persona workflow plan (offline native preview with explicit live admission, zero calls).",
+  "$defs": {
+    "heldNativePreview": {
+      "properties": {
+        "route_mode": {"const": "live_provider"},
+        "qualified": {"const": true},
+        "health": {"enum": ["healthy", "degraded"]},
+        "budget": {
+          "properties": {
+            "max_output_tokens": {
+              "properties": {
+                "requested": {"type": "null"},
+                "effective": {"type": "null"},
+                "default": {"type": "null"},
+                "source": {"const": "default"}
+              }
+            }
+          }
+        }
+      },
+      "required": ["profile_id", "cli_profile", "cli_live_admission"]
+    }
+  },
   "type": "object",
   "properties": {
     "schema": {"const": "sensei.code.effective-workflow/3.0"},
@@ -35,18 +57,24 @@
             "type": "object",
             "oneOf": [
               {
+                "$ref": "#/$defs/heldNativePreview",
                 "properties": {
                   "provider": {"const": "gemini-cli"},
+                  "model": {"pattern": "^gemini-[0-9][A-Za-z0-9.-]{0,254}$", "not": {"pattern": "[\\r\\n]"}},
                   "cli_profile": {"const": "gemini.cli.headless-json.v1"}
                 },
-                "required": ["cli_profile", "cli_live_admission"]
+                "not": {"anyOf": [{"required": ["native_reasoning_effort"]}, {"required": ["reasoning"]},
+                                  {"required": ["native_reasoning_source"]}, {"required": ["reasoning_source"]}]}
               },
               {
+                "$ref": "#/$defs/heldNativePreview",
                 "properties": {
                   "provider": {"const": "muse"},
+                  "model": {"const": "muse-wonder-full-1.0"},
+                  "native_reasoning_effort": {"enum": ["low", "medium", "high", "xhigh", "max", "ultra"]},
                   "cli_profile": {"const": "muse.cli.staged-jsonl.v1"}
                 },
-                "required": ["cli_profile", "cli_live_admission"]
+                "required": ["native_reasoning_effort"]
               },
               {
                 "properties": {"provider": {"not": {"enum": ["gemini-cli", "muse"]}}},
