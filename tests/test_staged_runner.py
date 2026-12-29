@@ -854,7 +854,8 @@ class StagedRunnerTest(unittest.TestCase):
                                         "role": "model", "parts": [{"text": encoded}],
                                     }}]}
                     elif provider == "openrouter":
-                        response = {"model": model, "usage": {"prompt_tokens": 111, "cost": 0.00123},
+                        response = {"model": model, "provider": "DeepSeek",
+                                    "usage": {"prompt_tokens": 111, "cost": 0.00123},
                                     "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": encoded}}]}
                     else:
                         response = {"model": model, "done": True, "done_reason": "stop", "prompt_eval_count": 111,
@@ -915,23 +916,46 @@ class StagedRunnerTest(unittest.TestCase):
             ]},
             "gemini": {"candidates": [{"finishReason": "STOP",
                                        "content": {"role": "model", "parts": [{"text": encoded}]}}]},
-            "openrouter": {"choices": [{"finish_reason": "stop", "message": message}]},
+            "openrouter": {"provider": "DeepSeek", "choices": [{"finish_reason": "stop", "message": message}]},
             "cloud-ollama": {"done": True, "done_reason": "stop", "message": message},
         }
         for provider, envelope in envelopes.items():
             field = "modelVersion" if provider == "gemini" else "model"
+            upstream = "deepseek" if provider == "openrouter" else None
             with self.subTest(provider=provider, case="matching"):
                 decoded = _decode(provider, json.dumps(envelope | {field: model}).encode(), model=model,
-                                  credential="synthetic-key")
+                                  credential="synthetic-key", upstream=upstream)
                 self.assertEqual(decoded["observed_route"], {"provider": provider, "model": model})
             cases = {"omitted": {}, "null": {field: None}, "mismatched": {field: "other-model"}}
             for case, fields in cases.items():
                 with self.subTest(provider=provider, case=case):
                     with self.assertRaises(CodeSenseiError) as caught:
                         _decode(provider, json.dumps(envelope | fields).encode(), model=model,
-                                credential="synthetic-key")
+                                credential="synthetic-key", upstream=upstream)
                     self.assertEqual(caught.exception.code, "stage_output_incomplete")
                     self.assertEqual(caught.exception.effect_outcome, "unknown")
+
+    def test_staged_openrouter_requires_matching_response_provider(self):
+        from code_sensei.staged_api import _decode
+
+        model = "deepseek/deepseek-v4.1-flash"
+        base = {"model": model, "choices": [{"finish_reason": "stop",
+                "message": {"role": "assistant", "content": '{"clean":true}'}}]}
+        decoded = _decode("openrouter", json.dumps(base | {"provider": "DeepSeek"}).encode(),
+                          model=model, credential="synthetic-key", upstream="deepseek")
+        self.assertEqual(decoded["observed_route"],
+                         {"provider": "openrouter", "model": model})
+        for case, payload in (
+            ("missing", base),
+            ("null", base | {"provider": None}),
+            ("wrong_provider", base | {"provider": "Together"}),
+            ("blank_provider", base | {"provider": "  "}),
+        ):
+            with self.subTest(case=case), self.assertRaises(CodeSenseiError) as caught:
+                _decode("openrouter", json.dumps(payload).encode(),
+                        model=model, credential="synthetic-key", upstream="deepseek")
+            self.assertEqual((caught.exception.code, caught.exception.effect_outcome),
+                             ("stage_output_incomplete", "unknown"))
 
     def test_staged_openrouter_model_routers_refuse_before_exchange(self):
         from code_sensei.staged_api import dispatch_stage_api, validate_api_route

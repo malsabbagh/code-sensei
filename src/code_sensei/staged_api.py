@@ -47,6 +47,29 @@ _OPENROUTER_ROUTER_MODELS = frozenset({
     "openrouter/free", "openrouter/pareto-code", "openrouter/fusion",
     "nvidia/switchyard", "typesafe/jev-router",
 })
+_OPENROUTER_PROVIDER_NAMES: dict[str, frozenset[str]] = {
+    "amazon-bedrock": frozenset({"amazon bedrock", "bedrock"}),
+    "anthropic": frozenset({"anthropic"}),
+    "azure": frozenset({"azure"}),
+    "bedrock": frozenset({"amazon bedrock", "bedrock"}),
+    "cerebras": frozenset({"cerebras"}),
+    "chutes": frozenset({"chutes"}),
+    "deepinfra": frozenset({"deepinfra"}),
+    "deepseek": frozenset({"deepseek"}),
+    "fireworks": frozenset({"fireworks"}),
+    "google-ai-studio": frozenset({"google", "google ai studio"}),
+    "google-vertex": frozenset({"google", "google vertex"}),
+    "groq": frozenset({"groq"}),
+    "meta-llama": frozenset({"meta", "meta-llama"}),
+    "mistral": frozenset({"mistral", "mistral ai"}),
+    "nebius": frozenset({"nebius", "nebius ai studio"}),
+    "novita": frozenset({"novita", "novita ai"}),
+    "openai": frozenset({"openai"}),
+    "openrouter": frozenset({"openrouter"}),
+    "sambanova": frozenset({"sambanova"}),
+    "together": frozenset({"together", "together ai"}),
+    "xai": frozenset({"xai"}),
+}
 _JSON_ESCAPES = {"\\": "\\", '"': '"', "/": "/", "b": "\b", "f": "\f",
                  "n": "\n", "r": "\r", "t": "\t"}
 _MAX_HTTP_PACKET_BYTES = MAX_STAGE_WIRE_BYTES
@@ -358,7 +381,26 @@ def _contains_credential(value: Any, credential: str) -> bool:
     return False
 
 
-def _decode(provider: str, raw: bytes, *, model: str, credential: str) -> dict[str, Any]:
+def _openrouter_provider_matches(upstream: str, observed: Any) -> bool:
+    if type(observed) is not str:
+        return False
+    norm = observed.strip().lower()
+    if not norm:
+        return False
+    slug = upstream.lower()
+    allowed = _OPENROUTER_PROVIDER_NAMES.get(slug)
+    if allowed is not None:
+        return norm in allowed
+    if norm == slug:
+        return True
+    if "/" not in slug:
+        return re.sub(r"[^a-z0-9]+", "", norm) == re.sub(r"[^a-z0-9]+", "", slug)
+    return False
+
+
+def _decode(
+    provider: str, raw: bytes, *, model: str, credential: str, upstream: str | None = None,
+) -> dict[str, Any]:
     if not raw or len(raw) > MAX_STAGE_WIRE_BYTES:
         _held("The staged API returned an empty or oversized response.")
     try:
@@ -402,6 +444,8 @@ def _decode(provider: str, raw: bytes, *, model: str, credential: str) -> dict[s
         usage_fields = ("promptTokenCount", "candidatesTokenCount", "totalTokenCount")
     else:
         if provider == "openrouter":
+            if upstream is None or not _openrouter_provider_matches(upstream, response.get("provider")):
+                _held("The observed OpenRouter upstream did not match the selected upstream.")
             choice = _one(response.get("choices"))
             stop = choice.get("finish_reason") == "stop"
             message = _record(choice.get("message"))
@@ -461,7 +505,7 @@ def dispatch_stage_api(
     if len(_encode(request)) > max_input_bytes:
         _not_sent("stage_input_capacity", "The complete staged API request exceeds max_input_bytes. No request was sent.")
     response = _exchange(provider, model, request, credential=credential, timeout_seconds=timeout_seconds)
-    return _decode(provider, response, model=model, credential=credential)
+    return _decode(provider, response, model=model, credential=credential, upstream=upstream)
 
 
 if __name__ == "__main__":
