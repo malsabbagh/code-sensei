@@ -950,6 +950,42 @@ if stage == "Coder" and (Path(__file__).parent / "exit-nonzero").exists():
                 self.assertEqual(recovered["new_model_calls"], 0)
                 self.assertEqual(len(launches.read_text().splitlines()), expected_launches)
 
+    def test_v3_explanation_requires_exact_held_metadata_only_for_native_previews(self):
+        from importlib.resources import files
+        from jsonschema import Draft202012Validator
+        from code_sensei.persona_workflow import explain_staged_workflow
+
+        schema = files("code_sensei.resources").joinpath("schemas/v2.14/effective-workflow-v3.schema.json")
+        validator = Draft202012Validator(json.loads(schema.read_text()))
+        variants = (("gemini-cli", "gemini-2.5-flash", "gemini.cli.headless-json.v1"),
+                    ("muse", "muse-wonder-full-1.0", "muse.cli.staged-jsonl.v1"))
+        for i, (provider, model, profile) in enumerate(variants):
+            route = {"provider": provider, "model": model, "profile_id": "synthetic-preview",
+                     "qualified": True, "route_mode": "live_provider", "capabilities": ["plan", "edit", "review"]}
+            if provider == "muse":
+                route["reasoning"] = "high"
+                route["capabilities"].append("reasoning:high")
+            doc = explain_staged_workflow({"schema": STAGE_CONFIG_SCHEMA_V2, "default_route": route},
+                                          workflow_version=3)
+            validator.validate(doc)
+            self.assertEqual(doc["stages"][0]["route"]["cli_profile"], profile)
+            for mutation in ("missing_hold", "missing_profile", "swapped_profile", "unknown_profile", "ordinary_route"):
+                with self.subTest(provider=provider, mutation=mutation):
+                    changed = copy.deepcopy(doc)
+                    wire = changed["stages"][0]["route"]
+                    if mutation == "missing_hold":
+                        wire.pop("cli_live_admission")
+                    elif mutation == "missing_profile":
+                        wire.pop("cli_profile")
+                    elif mutation == "swapped_profile":
+                        wire["cli_profile"] = variants[1-i][2]
+                    elif mutation == "unknown_profile":
+                        wire["cli_profile"] = "unknown.protocol"
+                    else:
+                        wire["provider"] = "claude-code"
+                    self.assertFalse(validator.is_valid(changed))
+        validator.validate(explain_staged_workflow(_config(), workflow_version=3))
+
     def test_held_mandatory_native_cli_later_stage_blocks_runnable_planner(self):
         from code_sensei.staged_cli import preflight_cli_route
 

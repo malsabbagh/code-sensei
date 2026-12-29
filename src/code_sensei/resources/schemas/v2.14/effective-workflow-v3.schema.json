@@ -33,6 +33,26 @@
           "allowed_effects": {"type": "array", "items": {"type": "string", "minLength": 1}},
           "route": {
             "type": "object",
+            "oneOf": [
+              {
+                "properties": {
+                  "provider": {"const": "gemini-cli"},
+                  "cli_profile": {"const": "gemini.cli.headless-json.v1"}
+                },
+                "required": ["cli_profile", "cli_live_admission"]
+              },
+              {
+                "properties": {
+                  "provider": {"const": "muse"},
+                  "cli_profile": {"const": "muse.cli.staged-jsonl.v1"}
+                },
+                "required": ["cli_profile", "cli_live_admission"]
+              },
+              {
+                "properties": {"provider": {"not": {"enum": ["gemini-cli", "muse"]}}},
+                "not": {"anyOf": [{"required": ["cli_profile"]}, {"required": ["cli_live_admission"]}]}
+              }
+            ],
             "properties": {
               "provider": {"type": "string", "minLength": 1},
               "model": {"type": "string", "minLength": 1},
