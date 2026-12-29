@@ -906,6 +906,7 @@
     "tests/test_muse_schema_compatibility.py",
     "tests/test_muse_store.py",
     "tests/test_muse_successor.py",
+    "tests/test_muse_wire.py",
     "tests/test_ollama_driver.py",
     "tests/test_ollama_profiles.py",
     "tests/test_ollama_store.py",

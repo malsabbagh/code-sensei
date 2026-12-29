@@ -54,25 +54,6 @@ def sized_response(bundle_digest, size, *, unicode=False):
     return value
 
 
-def _run_frames_for_separator():
-    from code_sensei.muse_experimental import _session_records
-    session = "synthetic-session"
-    rows = [
-        {"schema_version": 1, "stream": {"kind": "session", "id": session}, "sequence": sequence,
-         "payload_type": "fixture", "payload": {"run_stream": {"kind": "run", "id": "fixture-run"}}}
-        for sequence in (1, 2, 3)
-    ]
-    raw = [json.dumps(row).encode() for row in rows]
-    return _session_records(raw[0] + b"\r" + raw[1] + b"\r\n" + raw[2] + b"\n", session), rows
-
-
-class MuseWireCompatibilityTest(unittest.TestCase):
-    def test_retained_session_accepts_existing_cr_and_crlf_separators(self):
-        (records, run), expected = _run_frames_for_separator()
-        self.assertEqual(records, expected)
-        self.assertEqual(run, "fixture-run")
-
-
 @unittest.skipUnless(os.name=='posix','Private descriptor staging requires POSIX')
 class ExperimentalMuseTests(unittest.TestCase):
     def setUp(self):

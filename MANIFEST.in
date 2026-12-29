@@ -558,6 +558,7 @@ include tests/test_muse_retained_frames.py
 include tests/test_muse_schema_compatibility.py
 include tests/test_muse_store.py
 include tests/test_muse_successor.py
+include tests/test_muse_wire.py
 include tests/test_ollama_driver.py
 include tests/test_ollama_profiles.py
 include tests/test_ollama_store.py
