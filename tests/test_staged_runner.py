@@ -956,6 +956,18 @@ class StagedRunnerTest(unittest.TestCase):
                         model=model, credential="synthetic-key", upstream="deepseek")
             self.assertEqual((caught.exception.code, caught.exception.effect_outcome),
                              ("stage_output_incomplete", "unknown"))
+        # Ambiguous "Google" must not satisfy either distinct Google upstream slug.
+        for slug, exact_label in (
+            ("google-ai-studio", "Google AI Studio"),
+            ("google-vertex", "Google Vertex"),
+        ):
+            ok = _decode("openrouter", json.dumps(base | {"provider": exact_label}).encode(),
+                         model=model, credential="synthetic-key", upstream=slug)
+            self.assertEqual(ok["observed_route"], {"provider": "openrouter", "model": model})
+            for rejected in ("Google", "Google Vertex" if slug == "google-ai-studio" else "Google AI Studio"):
+                with self.subTest(slug=slug, rejected=rejected), self.assertRaises(CodeSenseiError):
+                    _decode("openrouter", json.dumps(base | {"provider": rejected}).encode(),
+                            model=model, credential="synthetic-key", upstream=slug)
 
     def test_staged_openrouter_model_routers_refuse_before_exchange(self):
         from code_sensei.staged_api import dispatch_stage_api, validate_api_route
