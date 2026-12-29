@@ -942,6 +942,10 @@ class StagedRunnerTest(unittest.TestCase):
             "openrouter/fusion-flash", "openrouter/fusion-flash:free",
             "nvidia/switchyard", "typesafe/jev-router", "OpenRouter/Auto:free",
             "openai/auto", "anthropic/auto", "Anthropic/Auto:free",
+            "deepseek/deepseek-v4.1-flash:online", "deepseek/deepseek-v4.1-flash:free",
+            "openrouter/horizon-beta:online",
+            "deepseek/deepseek-v4.1-flash@preset/search",
+            "openrouter/horizon-beta@preset/team-routing",
         ):
             with self.subTest(model=model), mock.patch("code_sensei.staged_api._exchange") as send:
                 with self.assertRaises(CodeSenseiError) as caught:
@@ -954,6 +958,36 @@ class StagedRunnerTest(unittest.TestCase):
             with self.subTest(concrete_model=model):
                 self.assertEqual(validate_api_route("openrouter", model, {"upstream": "deepseek"})["api_upstream"],
                                  "deepseek")
+
+    def test_staged_api_refuses_active_credential_in_outbound_request(self):
+        from code_sensei.staged_api import API_ROUTES, dispatch_stage_api
+
+        models = {"openai": "gpt-6.2-sol", "gemini": "gemini-2.5-flash",
+                  "openrouter": "deepseek/deepseek-v4.1-flash", "cloud-ollama": "fixture-model"}
+        for provider, model in models.items():
+            binding = API_ROUTES[provider].credential
+            for credential in ("synthetic-account-credential", "synthetic\\bkey", "synthetic\\nkey",
+                               "synthetic\\tkey", "synthetic\\\\key", 'synthetic"key'):
+                cases = [
+                    ("task contains " + credential, {"type": "object"}),
+                    ("ordinary task", {"type": "object", "properties": {credential: {"type": "string"}}}),
+                    (json.dumps({"task": credential}), {"type": "object"}),
+                    (json.dumps({"source": json.dumps({"task": credential})}), {"type": "object"}),
+                ]
+                if "\\" not in credential:
+                    cases.append(("task contains \\u0073" + credential[1:], {"type": "object"}))
+                for prompt, schema in cases:
+                    with self.subTest(provider=provider, credential=credential, prompt=prompt), \
+                         mock.patch.dict(os.environ, {binding: credential}), \
+                         mock.patch("code_sensei.staged_api._exchange") as send:
+                        with self.assertRaises(CodeSenseiError) as caught:
+                            dispatch_stage_api(provider, model, prompt, schema, timeout_seconds=5,
+                                               max_input_bytes=4096,
+                                               upstream="deepseek" if provider == "openrouter" else None)
+                        self.assertEqual((caught.exception.code, caught.exception.effect_outcome),
+                                         ("sanitization_rejected", "not_sent"))
+                        self.assertNotIn(credential, str(caught.exception))
+                        send.assert_not_called()
 
     def test_staged_api_rejects_credential_reconstructed_at_both_json_layers(self):
         from code_sensei.staged_api import _decode
@@ -1003,6 +1037,18 @@ class StagedRunnerTest(unittest.TestCase):
                     "message": {"role": "assistant", "content": json.dumps({"summary": "ordinary \\u006eote"})}}
         self.assertEqual(_decode("cloud-ollama", json.dumps(ordinary).encode(), model=model,
                                  credential=credential)["output"], {"summary": "ordinary \\u006eote"})
+
+    def test_staged_api_rejects_backslash_credential_in_decoded_result(self):
+        from code_sensei.staged_api import _decode
+
+        for credential in ("synthetic\\bkey", "synthetic\\nkey", "synthetic\\\\key"):
+            response = {"model": "fixture", "done": True, "done_reason": "stop",
+                        "message": {"role": "assistant", "content": json.dumps({"summary": credential})}}
+            with self.subTest(credential=credential), self.assertRaises(CodeSenseiError) as caught:
+                _decode("cloud-ollama", json.dumps(response).encode(), model="fixture", credential=credential)
+            self.assertEqual((caught.exception.code, caught.exception.effect_outcome),
+                             ("stage_output_incomplete", "unknown"))
+            self.assertNotIn(credential, str(caught.exception))
 
     def test_staged_http_worker_requires_verified_connect_before_post(self):
         from ssl import SSLCertVerificationError

@@ -233,6 +233,12 @@ charge are preserved only where reported; replay never estimates or invents
 missing values. After an ambiguous request, reconcile the original claim,
 rather than replaying it against a different provider/account. The transport is
 bounded by the same POSIX process supervision used by the staged CLI runner.
+
+The OpenRouter staged route admits no model modifier suffixes or combined
+presets, including `:online`, `:free` and `@preset/…`; a variant requires its
+own contract and qualification.
+The active API credential travels only in the authentication header. If the
+final request fields contain it, the stage refuses before dispatch.
 The HTTP response must fit the wire limit and use unambiguous framing. It must
 fully match any declared body length. If process redaction changes the captured
 body, the stage holds rather than decoding the changed bytes. The Gemini API

@@ -67,7 +67,12 @@ def validate_api_route(provider: str, model: str, options: dict[str, Any]) -> di
         _not_sent("stage_route_unavailable", "The selected API model is not a valid exact model name.")
     binding = {"api_profile": adapter.profile}
     if provider == "openrouter":
-        model_id = model.partition(":")[0].lower()
+        # OpenRouter suffixes and presets can change how the request is
+        # processed (for example, :online enables web search). Neither is
+        # admitted by this text-only staged contract.
+        if ":" in model or "@" in model:
+            _not_sent("stage_route_unavailable", "OpenRouter model modifiers and presets are not admitted.")
+        model_id = model.lower()
         if (model_id in _OPENROUTER_ROUTER_MODELS
                 or (model_id.count("/") == 1 and model_id.endswith("/auto"))
                 or model_id.startswith("openrouter/fusion-")):
@@ -297,27 +302,30 @@ def _one(value: Any) -> dict[str, Any]:
     return _record(value[0])
 
 
-def _json_escape_shadow(value: str) -> str:
-    """Decode nested JSON escapes only for screening; never change stage data."""
+def _json_unescape_once(value: str) -> tuple[str, bool]:
+    """Decode one escape layer for screening, without changing stage data."""
     normalized: list[str] = []
-    for character in value:
-        normalized.append(character)
-        # Each replacement removes at least one input character, so even
-        # repeated escaped-backslash layers require bounded linear work.
-        while True:
-            if (len(normalized) >= 6 and normalized[-6] == "\\" and normalized[-5] == "u"
-                    and all(c in "0123456789abcdefABCDEF" for c in normalized[-4:])):
-                codepoint = int("".join(normalized[-4:]), 16)
-                del normalized[-6:]
-                normalized.append(chr(codepoint))
+    index = 0
+    changed = False
+    while index < len(value):
+        character = value[index]
+        if character == "\\" and index + 1 < len(value):
+            next_char = value[index + 1]
+            if (next_char == "u" and index + 5 < len(value)
+                    and all(c in "0123456789abcdefABCDEF" for c in value[index + 2:index + 6])):
+                normalized.append(chr(int(value[index + 2:index + 6], 16)))
+                index += 6
+                changed = True
                 continue
-            if len(normalized) >= 2 and normalized[-2] == "\\":
-                decoded = _JSON_ESCAPES.get(normalized[-1])
-                if decoded is not None:
-                    normalized[-2:] = [decoded]
-                    continue
-            break
-    return "".join(normalized)
+            decoded = _JSON_ESCAPES.get(next_char)
+            if decoded is not None:
+                normalized.append(decoded)
+                index += 2
+                changed = True
+                continue
+        normalized.append(character)
+        index += 1
+    return "".join(normalized), changed
 
 
 def _contains_credential(value: Any, credential: str) -> bool:
@@ -325,8 +333,23 @@ def _contains_credential(value: Any, credential: str) -> bool:
     while pending:
         item = pending.pop()
         if type(item) is str:
-            if credential in item or ("\\" in item and credential in _json_escape_shadow(item)):
+            if credential in item:
                 return True
+            # Test each layer before decoding again. Otherwise a literal
+            # backslash in an active key can be consumed as a new escape
+            # before the rest of that key has been compared.
+            candidate = item
+            work = 0
+            work_limit = max(65536, 16 * len(item))
+            while "\\" in candidate:
+                work += len(candidate)
+                if work > work_limit:
+                    return True  # Complex nested escapes cannot be cleared safely.
+                candidate, changed = _json_unescape_once(candidate)
+                if not changed:
+                    break
+                if credential in candidate:
+                    return True
         elif type(item) is dict:
             pending.extend(item.keys())
             pending.extend(item.values())
@@ -432,6 +455,8 @@ def dispatch_stage_api(
     validate_api_route(provider, model, {"upstream": upstream} if upstream is not None else {})
     credential = _credential(provider)
     request = _request(provider, model, prompt, schema, output_limit=output_limit, effort=effort, upstream=upstream)
+    if _contains_credential(request, credential):
+        _not_sent("sanitization_rejected", "The staged API request contains its active credential.")
     if len(_encode(request)) > max_input_bytes:
         _not_sent("stage_input_capacity", "The complete staged API request exceeds max_input_bytes. No request was sent.")
     response = _exchange(provider, model, request, credential=credential, timeout_seconds=timeout_seconds)
