@@ -1020,6 +1020,22 @@ if stage == "Coder" and (Path(__file__).parent / "exit-nonzero").exists():
             with self.assertRaises(CodeSenseiError):
                 _parse_muse(stream([frames[0], event, dict(frames[1], sequence=3)]), session, "muse-wonder-full-1.0")
 
+    def test_native_cli_preserves_process_owner_outcome(self):
+        from code_sensei.process import ProcessBoundaryError
+        from code_sensei.staged_cli import dispatch_stage_cli
+
+        with (mock.patch("code_sensei.staged_cli.native_cli_binding", return_value=("synthetic", "fingerprint")),
+              mock.patch("code_sensei.staged_cli._check_pin"),
+              mock.patch("code_sensei.staged_cli.run_bounded") as launch):
+            for process_outcome, expected in (("not_sent", "not_sent"), ("uncertain", "unknown")):
+                with self.subTest(process_outcome=process_outcome), self.assertRaises(CodeSenseiError) as caught:
+                    launch.side_effect = ProcessBoundaryError("synthetic gate outcome", effect_outcome=process_outcome)
+                    dispatch_stage_cli("gemini-cli", "gemini-2.5-flash", "synthetic", {}, timeout_seconds=2,
+                                       max_input_bytes=256, effort=None)
+                self.assertEqual((caught.exception.code, caught.exception.effect_outcome),
+                                 ("stage_provider_failed", expected))
+        self.assertEqual(launch.call_count, 2)
+
     @unittest.skipUnless(os.name == "posix", "native stage process ownership requires POSIX")
     def test_native_cli_measures_full_multibyte_input_before_dispatch(self):
         import sys
@@ -1045,7 +1061,7 @@ if "--session-id" in sys.argv:
     }}))
 else:
     model = arg("--model")
-    size = len(sys.stdin.buffer.read())
+    size = len(sys.stdin.buffer.read()) + len(arg("-p").encode("utf-8"))
     print(json.dumps({"response": result, "stats": {
         "models": {model: {"api": {"totalRequests": 1, "totalErrors": 0}, "tokens": {}}},
         "tools": {"totalCalls": 0, "byName": {}}, "files": {"totalLinesAdded": 0, "totalLinesRemoved": 0},
@@ -1060,10 +1076,13 @@ with Path(__file__).with_name("byte-counts").open("a") as log:
         schema = {"type": "object", "properties": {"sample": {"type": "boolean"}}, "additionalProperties": False}
         prompt = "Synthetic request: résumé 雪"
         base_bytes = len(prompt.encode("utf-8")) + len(canonical_bytes(schema))
+        fixed_gemini_prompt = (
+            b"Use the supplied stdin context only. Return one JSON object matching the supplied stage schema."
+        )
         with mock.patch("code_sensei.staged_cli.native_cli_binding",
                         return_value=(str(fixture), fingerprint(fixture))):
             for provider, model, effort, overhead in (
-                ("gemini-cli", "gemini-2.5-flash", None, len(b"\nJSON output schema:\n\n")),
+                ("gemini-cli", "gemini-2.5-flash", None, len(fixed_gemini_prompt) + len(b"\nJSON output schema:\n\n")),
                 ("muse", "muse-wonder-full-1.0", "high", 0),
             ):
                 with self.subTest(provider=provider):

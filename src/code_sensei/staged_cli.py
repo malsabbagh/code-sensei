@@ -177,15 +177,15 @@ def dispatch_stage_cli(
         if provider == "gemini-cli":
             launch = [pin[0], "--model", model, "--output-format", "json", "-p", GEMINI_INSTRUCTION]
             stdin = (prompt + "\nJSON output schema:\n" + canonical_bytes(schema).decode("utf-8") + "\n").encode("utf-8")
-            stdin_size = len(stdin)
+            input_size = len(stdin) + len(GEMINI_INSTRUCTION.encode("utf-8"))
         else:
             session = new_session_id_v1()
             prompt_file, schema_file = root / "prompt.txt", root / "output-schema.json"
             prompt_bytes = prompt.encode("utf-8")
             schema_bytes = canonical_bytes(schema)
             stdin = b""
-            stdin_size = len(prompt_bytes) + len(schema_bytes)
-            if stdin_size > max_input_bytes:
+            input_size = len(prompt_bytes) + len(schema_bytes)
+            if input_size > max_input_bytes:
                 _refuse("The staged native input exceeds its byte limit.", code="stage_input_capacity", outcome="not_sent")
             prompt_file.write_bytes(prompt_bytes)
             schema_file.write_bytes(schema_bytes)
@@ -195,7 +195,7 @@ def dispatch_stage_cli(
                 pin[0], provider="meta", session=session, workspace=workspace, prompt=prompt_file,
                 native_only=True, model=model, effort=effort, output_schema=schema_file,
             )
-        if stdin_size > max_input_bytes:
+        if input_size > max_input_bytes:
             _refuse("The staged native input exceeds its byte limit.", code="stage_input_capacity", outcome="not_sent")
         try:
             proc = run_bounded(
@@ -204,7 +204,10 @@ def dispatch_stage_cli(
                 on_spawn=lambda _receipt: _check_pin(pin, after_launch=True),
                 _capture_private_output=capture_output_integrity,
             )
-        except (OSError, ProcessBoundaryError):
+        except ProcessBoundaryError as exc:
+            _refuse("The staged CLI process could not be settled.", code="stage_provider_failed",
+                    outcome="not_sent" if exc.effect_outcome == "not_sent" else "unknown")
+        except OSError:
             _refuse("The staged CLI process could not be settled.", code="stage_provider_failed")
         _check_pin(pin, after_launch=True)
         if (proc.exit_code != 0 or proc.timed_out or proc.cancelled or proc.output_limited
