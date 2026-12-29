@@ -1380,6 +1380,34 @@ if stage == "Coder" and (Path(__file__).parent / "exit-nonzero").exists():
                 launch.assert_called_once()
 
     @unittest.skipUnless(os.name == "posix", "native stage process ownership requires POSIX")
+    def test_native_cli_on_spawn_pin_mismatch_refuses_without_launching(self):
+        import sys
+        from code_sensei.process import fingerprint
+        from code_sensei.staged_cli import dispatch_stage_cli
+
+        launches = self.root / "on-spawn-launches"
+        fixture = self.root / "on-spawn-fixture"
+        fixture.write_text(
+            f"#!{sys.executable}\n"
+            f"from pathlib import Path\n"
+            f"Path({str(launches)!r}).write_text('launched\\n')\n"
+        )
+        fixture.chmod(0o700)
+        original_pin = fingerprint(fixture)
+        mismatched_pin = "0" * 64 if original_pin != "0" * 64 else "1" * 64
+        with (mock.patch("code_sensei.staged_cli.native_cli_binding",
+                         return_value=(str(fixture), original_pin)),
+              mock.patch("code_sensei.staged_cli.fingerprint",
+                         side_effect=[original_pin, mismatched_pin]) as check_fp,
+              self.assertRaises(CodeSenseiError) as caught):
+            dispatch_stage_cli("gemini-cli", "gemini-2.5-flash", "synthetic", {},
+                               timeout_seconds=10, max_input_bytes=1024, effort=None)
+        self.assertEqual((caught.exception.code, caught.exception.effect_outcome),
+                         ("stage_provider_failed", "unknown"))
+        self.assertEqual(check_fp.call_count, 2)
+        self.assertFalse(launches.exists())
+
+    @unittest.skipUnless(os.name == "posix", "native stage process ownership requires POSIX")
     def test_native_cli_measures_full_multibyte_input_before_dispatch(self):
         import sys
         from code_sensei.process import fingerprint
