@@ -2757,6 +2757,7 @@ def _execute_advisory_stage(
     *,
     journal: dict[str, Any],
     checkpoint_hook: Callable[[str, dict[str, Any]], None] | None,
+    check_mandatory_dispatchers: Callable[[], None],
     stage_spec: dict[str, Any],
     runtime_info: dict[str, Any],
     run_id: str,
@@ -2935,6 +2936,7 @@ def _execute_advisory_stage(
         extra_lims = [f"Reused from base_run_id (fingerprint={fp[:12]})."]
         was_dispatched = False
     else:
+        check_mandatory_dispatchers()
         checkpoint("intent_committed", "not_started", "not_sent", "resume",
                    dispatched=False, event="before_launch")
         checkpoint("dispatched_unacknowledged", "running", "unknown", "reconcile",
@@ -3243,15 +3245,25 @@ def _run_staged_workflow(
             )
             if replayed is not None:
                 return replayed
-    # Preserve historical replay. For a new live execution, reject a missing
-    # mandatory adapter before any earlier stage can incur a call.
-    if stage_executor is None:
+    # A fresh live workflow checks every mandatory adapter before any stage
+    # can incur a call. Receipt-only recovery needs only retained evidence.
+    # Reconciliation checks the same gate before its first new dispatch.
+    dispatchers_checked = False
+
+    def check_mandatory_dispatchers() -> None:
+        nonlocal dispatchers_checked
+        if dispatchers_checked or stage_executor is not None:
+            return
         for spec in effective_wf["stages"]:
             if spec["mandatory"]:
                 provider = resolved_routes[spec["id"]]["provider"]
                 _stage_dispatcher(provider)
                 if provider in CLI_PROFILES:
                     preflight_cli_route(provider)
+        dispatchers_checked = True
+
+    if _reconcile_ctx is None:
+        check_mandatory_dispatchers()
     rec_ctx = _reconcile_ctx or {}
 
     # Validate base_run_id (if supplied) strictly against (repo_label, base_commit)
@@ -3487,6 +3499,7 @@ def _run_staged_workflow(
             store,
             journal=ckpt_journal,
             checkpoint_hook=_checkpoint_hook,
+            check_mandatory_dispatchers=check_mandatory_dispatchers,
             stage_spec=adv_spec,
             runtime_info=runtime_map[adv_spec["id"]],
             run_id=run_id,
@@ -3590,6 +3603,7 @@ def _run_staged_workflow(
             hook=_checkpoint_hook,
             hook_event="before_launch:ImplementationPlanner",
         )
+        check_mandatory_dispatchers()
         if before_dispatch is not None:
             before_dispatch()
         _ckpt_record(
@@ -3726,6 +3740,7 @@ def _run_staged_workflow(
             store,
             journal=ckpt_journal,
             checkpoint_hook=_checkpoint_hook,
+            check_mandatory_dispatchers=check_mandatory_dispatchers,
             stage_spec=adv_spec,
             runtime_info=runtime_map[adv_spec["id"]],
             run_id=run_id,
@@ -3880,6 +3895,7 @@ def _run_staged_workflow(
                     hook=_checkpoint_hook,
                     hook_event="before_launch:Coder",
                 )
+                check_mandatory_dispatchers()
                 if before_dispatch is not None:
                     before_dispatch()
                 _ckpt_record(
@@ -4214,6 +4230,7 @@ def _run_staged_workflow(
                     store,
                     journal=ckpt_journal,
                     checkpoint_hook=_checkpoint_hook,
+                    check_mandatory_dispatchers=check_mandatory_dispatchers,
                     stage_spec=adv_spec,
                     runtime_info=runtime_map[adv_spec["id"]],
                     run_id=run_id,
@@ -4322,6 +4339,7 @@ def _run_staged_workflow(
                     hook=_checkpoint_hook,
                     hook_event="before_launch:SelfReviewer",
                 )
+                check_mandatory_dispatchers()
                 if before_dispatch is not None:
                     before_dispatch()
                 _ckpt_record(

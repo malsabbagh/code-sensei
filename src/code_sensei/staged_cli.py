@@ -124,7 +124,7 @@ def _parse_muse(raw: bytes, session: str, model: str) -> dict[str, Any]:
         rows, run = session_records_v1(raw, session, max_records=2048, load_record=loads_stage_wire)
     except (CodeSenseiError, ValueError):
         _refuse("Muse CLI did not report an unambiguous native session and run.")
-    if not run or len(run) > 128 or not run.isprintable():
+    if not run.strip() or len(run) > 128 or not run.isprintable():
         _refuse("Muse CLI did not provide a usable linked run identity.")
     links = 0
     completed = None
@@ -170,55 +170,63 @@ def dispatch_stage_cli(
         nonlocal original_stdout_digest
         original_stdout_digest = hashlib.sha256(stdout).digest()
 
-    with tempfile.TemporaryDirectory(prefix="cs-staged-cli-") as directory:
-        root = Path(directory)
-        workspace = root / "workspace"
-        workspace.mkdir(mode=0o700)
-        if provider == "gemini-cli":
-            launch = [pin[0], "--model", model, "--output-format", "json", "-p", GEMINI_INSTRUCTION]
-            stdin = (prompt + "\nJSON output schema:\n" + canonical_bytes(schema).decode("utf-8") + "\n").encode("utf-8")
-            input_size = len(stdin) + len(GEMINI_INSTRUCTION.encode("utf-8"))
-        else:
-            session = new_session_id_v1()
-            prompt_file, schema_file = root / "prompt.txt", root / "output-schema.json"
-            prompt_bytes = prompt.encode("utf-8")
-            schema_bytes = canonical_bytes(schema)
-            stdin = b""
-            input_size = len(prompt_bytes) + len(schema_bytes)
+    launch_started = False
+    try:
+        with tempfile.TemporaryDirectory(prefix="cs-staged-cli-") as directory:
+            root = Path(directory)
+            workspace = root / "workspace"
+            workspace.mkdir(mode=0o700)
+            if provider == "gemini-cli":
+                launch = [pin[0], "--model", model, "--output-format", "json", "-p", GEMINI_INSTRUCTION]
+                stdin = (prompt + "\nJSON output schema:\n" + canonical_bytes(schema).decode("utf-8") + "\n").encode("utf-8")
+                input_size = len(stdin) + len(GEMINI_INSTRUCTION.encode("utf-8"))
+            else:
+                session = new_session_id_v1()
+                prompt_file, schema_file = root / "prompt.txt", root / "output-schema.json"
+                prompt_bytes = prompt.encode("utf-8")
+                schema_bytes = canonical_bytes(schema)
+                stdin = b""
+                input_size = len(prompt_bytes) + len(schema_bytes)
+                if input_size > max_input_bytes:
+                    _refuse("The staged native input exceeds its byte limit.", code="stage_input_capacity", outcome="not_sent")
+                prompt_file.write_bytes(prompt_bytes)
+                schema_file.write_bytes(schema_bytes)
+                prompt_file.chmod(0o400)
+                schema_file.chmod(0o400)
+                launch = native_argv_v1(
+                    pin[0], provider="meta", session=session, workspace=workspace, prompt=prompt_file,
+                    native_only=True, model=model, effort=effort, output_schema=schema_file,
+                )
             if input_size > max_input_bytes:
                 _refuse("The staged native input exceeds its byte limit.", code="stage_input_capacity", outcome="not_sent")
-            prompt_file.write_bytes(prompt_bytes)
-            schema_file.write_bytes(schema_bytes)
-            prompt_file.chmod(0o400)
-            schema_file.chmod(0o400)
-            launch = native_argv_v1(
-                pin[0], provider="meta", session=session, workspace=workspace, prompt=prompt_file,
-                native_only=True, model=model, effort=effort, output_schema=schema_file,
-            )
-        if input_size > max_input_bytes:
-            _refuse("The staged native input exceeds its byte limit.", code="stage_input_capacity", outcome="not_sent")
-        try:
-            proc = run_bounded(
-                launch, cwd=workspace, stdin=stdin, env=minimal_environment(), timeout_seconds=timeout_seconds,
-                max_stdin_bytes=max_input_bytes, max_output_bytes=MAX_STAGE_WIRE_BYTES,
-                on_spawn=lambda _receipt: _check_pin(pin, after_launch=True),
-                _capture_private_output=capture_output_integrity,
-            )
-        except ProcessBoundaryError as exc:
-            _refuse("The staged CLI process could not be settled.", code="stage_provider_failed",
-                    outcome="not_sent" if exc.effect_outcome == "not_sent" else "unknown")
-        except OSError:
-            _refuse("The staged CLI process could not be settled.", code="stage_provider_failed")
-        _check_pin(pin, after_launch=True)
-        if (proc.exit_code != 0 or proc.timed_out or proc.cancelled or proc.output_limited
-                or not proc.termination_confirmed or not proc.group_termination_confirmed or proc.stderr.strip()):
-            _refuse("The staged CLI did not end with a bounded clean result.", code="stage_provider_failed")
-        if original_stdout_digest != hashlib.sha256(proc.stdout).digest():
-            _refuse("The staged CLI response was not available unchanged after bounded capture.")
-        if provider == "gemini-cli":
-            output, observed = _parse_gemini(proc.stdout, model)
-            usage = {"provider": provider, "usage": observed, "total_cost_usd": "unknown"}
-        else:
-            output = _parse_muse(proc.stdout, session, model)
+            launch_started = True
+            try:
+                proc = run_bounded(
+                    launch, cwd=workspace, stdin=stdin, env=minimal_environment(), timeout_seconds=timeout_seconds,
+                    max_stdin_bytes=max_input_bytes, max_output_bytes=MAX_STAGE_WIRE_BYTES,
+                    on_spawn=lambda _receipt: _check_pin(pin, after_launch=True),
+                    _capture_private_output=capture_output_integrity,
+                )
+            except ProcessBoundaryError as exc:
+                _refuse("The staged CLI process could not be settled.", code="stage_provider_failed",
+                        outcome="not_sent" if exc.effect_outcome == "not_sent" else "unknown")
+            except OSError:
+                _refuse("The staged CLI process could not be settled.", code="stage_provider_failed")
+            _check_pin(pin, after_launch=True)
+            if (proc.exit_code != 0 or proc.timed_out or proc.cancelled or proc.output_limited
+                    or not proc.termination_confirmed or not proc.group_termination_confirmed or proc.stderr.strip()):
+                _refuse("The staged CLI did not end with a bounded clean result.", code="stage_provider_failed")
+            if original_stdout_digest != hashlib.sha256(proc.stdout).digest():
+                _refuse("The staged CLI response was not available unchanged after bounded capture.")
+            if provider == "gemini-cli":
+                output, observed = _parse_gemini(proc.stdout, model)
+                usage = {"provider": provider, "usage": observed, "total_cost_usd": "unknown"}
+            else:
+                output = _parse_muse(proc.stdout, session, model)
+    except OSError:
+        if launch_started:
+            _refuse("The staged CLI workspace could not be cleaned after launch.", code="stage_provider_failed")
+        _refuse("The staged CLI inputs could not be prepared.",
+                code="stage_provider_staging_failed", outcome="not_sent")
     # One controller launch, not proof of one provider-side request or its cost.
     return {"output": output, "observed_route": "unknown", "usage_cost": usage, "finish_reason": "completed", "calls": 1}

@@ -912,6 +912,29 @@ if stage == "Coder" and (Path(__file__).parent / "exit-nonzero").exists():
                         self.assertEqual(len(launches.read_text().splitlines()), expected_launches)
                         self.assertFalse(output.exists())
 
+                # A receipt-only recovery after the final result must not
+                # require an executable or authorize any additional launch.
+                receipt_only = kwargs | {"run_id": str(uuid.uuid4()), "operation_key": "final-receipt",
+                                         "worktree_output": None}
+
+                def stop_final(event, _entry):
+                    if event == "after_result_before_receipt:SelfReviewer":
+                        raise Crash
+
+                with (mock.patch("code_sensei.staged_cli.native_cli_binding",
+                                 return_value=(str(fixture), fingerprint(fixture))),
+                      Store(root / "state") as store, self.assertRaises(Crash)):
+                    run_staged_workflow(store, **receipt_only, _checkpoint_hook=stop_final)
+                expected_launches += 4
+                self.assertEqual(len(launches.read_text().splitlines()), expected_launches)
+                with (mock.patch("code_sensei.staged_cli.native_cli_binding",
+                                 side_effect=AssertionError("receipt-only recovery has no executable binding")),
+                      Store(root / "state") as store):
+                    recovered = reconcile_staged_workflow(store, **receipt_only)
+                self.assertTrue(recovered["verified_pass"], recovered)
+                self.assertEqual(recovered["new_model_calls"], 0)
+                self.assertEqual(len(launches.read_text().splitlines()), expected_launches)
+
     def test_held_mandatory_native_cli_later_stage_blocks_runnable_planner(self):
         from code_sensei.staged_cli import preflight_cli_route
 
@@ -1002,11 +1025,11 @@ if stage == "Coder" and (Path(__file__).parent / "exit-nonzero").exists():
                 _parse_muse(raw, session, "muse-wonder-full-1.0")
         with self.assertRaises(CodeSenseiError):
             _parse_muse(stream(frames), "different-session", "muse-wonder-full-1.0")
-        for mutation in ("empty_run", "link_fields", "terminal_fields", "unknown_frame_fields"):
+        for mutation in ("empty_run", "blank_run", "link_fields", "terminal_fields", "unknown_frame_fields"):
             rows = copy.deepcopy(frames)
-            if mutation == "empty_run":
+            if mutation in {"empty_run", "blank_run"}:
                 for row in rows:
-                    row["payload"]["run_stream"]["id"] = ""
+                    row["payload"]["run_stream"]["id"] = "" if mutation == "empty_run" else "  "
             elif mutation == "link_fields":
                 rows[0]["payload"]["unexpected"] = "link-effect"
             elif mutation == "terminal_fields":
@@ -1019,6 +1042,20 @@ if stage == "Coder" and (Path(__file__).parent / "exit-nonzero").exists():
         for event in (delta, dict(delta, payload=delta["payload"] | {"run_stream": {"kind": "run", "id": "bound-run"}})):
             with self.assertRaises(CodeSenseiError):
                 _parse_muse(stream([frames[0], event, dict(frames[1], sequence=3)]), session, "muse-wonder-full-1.0")
+
+    def test_native_cli_staging_failure_is_proven_not_sent(self):
+        from code_sensei.staged_cli import dispatch_stage_cli
+
+        with (mock.patch("code_sensei.staged_cli.native_cli_binding", return_value=("synthetic", "fingerprint")),
+              mock.patch("code_sensei.staged_cli._check_pin"),
+              mock.patch("code_sensei.staged_cli.Path.write_bytes", side_effect=OSError("synthetic staging failure")),
+              mock.patch("code_sensei.staged_cli.run_bounded") as launch,
+              self.assertRaises(CodeSenseiError) as caught):
+            dispatch_stage_cli("muse", "muse-wonder-full-1.0", "synthetic", {},
+                               timeout_seconds=2, max_input_bytes=256, effort="high")
+        self.assertEqual((caught.exception.code, caught.exception.effect_outcome),
+                         ("stage_provider_staging_failed", "not_sent"))
+        launch.assert_not_called()
 
     def test_native_cli_preserves_process_owner_outcome(self):
         from code_sensei.process import ProcessBoundaryError
