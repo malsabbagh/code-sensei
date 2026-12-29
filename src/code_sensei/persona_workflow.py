@@ -974,8 +974,8 @@ def resolve_effective_workflow(
     max_repairs: int = 1,
     workflow_version: int = 1,
 ) -> dict[str, Any]:
-    """Keep the original shape by default; v3 opts into held native previews."""
-    effective, _ = resolve_effective_workflow_runtime(
+    """Keep the original shape for non-held routes; refuse held native previews outside v3."""
+    effective, runtime_prompts = resolve_effective_workflow_runtime(
         config,
         overlay=overlay,
         overlay_dir=overlay_dir,
@@ -984,6 +984,14 @@ def resolve_effective_workflow(
         invocation=invocation, max_repairs=max_repairs,
         workflow_version=workflow_version,
     )
+    if workflow_version != 3 and any(
+        entry["resolved_route"].get("cli_live_admission") == "held"
+        for entry in runtime_prompts.values()
+    ):
+        _refuse(
+            "stage_projection_invalid",
+            "Held native CLI preview routes cannot be explained in workflow_version 1 or 2; use workflow_version=3 (--workflow-version 3).",
+        )
     return effective
 
 

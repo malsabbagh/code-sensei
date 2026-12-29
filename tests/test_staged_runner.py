@@ -844,10 +844,10 @@ if stage == "Coder" and (Path(__file__).parent / "exit-nonzero").exists():
                              "reads": ["prepared.acceptance"], "deliver_to": "Coder.advice"}],
                 }
                 for legacy_version in (1, 2):
-                    legacy = explain_staged_workflow(cfg, overlay=overlay, workflow_version=legacy_version)
-                    self.assertEqual(legacy["schema"], f"sensei.code.effective-workflow/{legacy_version}.0")
-                    self.assertTrue(all(set(s["route"]).isdisjoint({"cli_profile", "cli_live_admission"})
-                                        for s in legacy["stages"]))
+                    with self.assertRaises(CodeSenseiError) as legacy_err:
+                        explain_staged_workflow(cfg, overlay=overlay, workflow_version=legacy_version)
+                    self.assertEqual(legacy_err.exception.code, "stage_projection_invalid")
+                    self.assertIn("workflow_version=3", str(legacy_err.exception))
                 desc = explain_staged_workflow(cfg, overlay=overlay, workflow_version=3)
                 self.assertEqual(desc["schema"], "sensei.code.effective-workflow/3.0")
                 self.assertTrue(all(s["route"]["cli_live_admission"] == "held" for s in desc["stages"]))
@@ -1077,6 +1077,8 @@ if stage == "Coder" and (Path(__file__).parent / "exit-nonzero").exists():
                     else:
                         wire["native_reasoning_effort"] = "high"
                     self.assertFalse(validator.is_valid(changed))
+        for non_held_version in (1, 2, 3):
+            explain_staged_workflow(_config(), workflow_version=non_held_version)
         validator.validate(explain_staged_workflow(_config(), workflow_version=3))
         mixed_cfg = {
             "schema": STAGE_CONFIG_SCHEMA_V2,
@@ -1100,6 +1102,11 @@ if stage == "Coder" and (Path(__file__).parent / "exit-nonzero").exists():
                 },
             },
         }
+        for legacy_version in (1, 2):
+            with self.assertRaises(CodeSenseiError) as legacy_err:
+                explain_staged_workflow(mixed_cfg, workflow_version=legacy_version)
+            self.assertEqual(legacy_err.exception.code, "stage_projection_invalid")
+            self.assertIn("workflow_version=3", str(legacy_err.exception))
         mixed_doc = explain_staged_workflow(mixed_cfg, workflow_version=3)
         validator.validate(mixed_doc)
         api_stages = [row for row in mixed_doc["stages"] if row["id"] != "SelfReviewer"]
