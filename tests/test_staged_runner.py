@@ -1125,8 +1125,10 @@ if stage == "Coder" and (Path(__file__).parent / "exit-nonzero").exists():
         preflight.assert_called_once_with("gemini-cli")
         earlier.assert_not_called()
 
-    def test_reconcile_later_held_cli_prevents_earlier_runnable_coder(self):
+    def test_reconcile_later_held_cli_prevents_earlier_runnable_coder_or_advisory(self):
+        from code_sensei.persona_workflow import DEFAULT_RECIPE_ID, OVERLAY_SCHEMA
         from code_sensei.staged_cli import preflight_cli_route
+        from code_sensei.staged_runner import _execute_advisory_stage
 
         class Crash(BaseException):
             pass
@@ -1137,8 +1139,6 @@ if stage == "Coder" and (Path(__file__).parent / "exit-nonzero").exists():
             "provider": "gemini-cli", "model": "gemini-2.5-flash", "profile_id": "synthetic-native",
             "qualified": True, "route_mode": "live_provider", "capabilities": ["review"],
         }
-        kwargs = dict(repository=repo, base_commit=base, config=cfg, task=_task(),
-                      run_id=str(uuid.uuid4()), operation_key="mixed-held-resume")
 
         def executor(*, stage, **_):
             self.assertEqual(stage, "ImplementationPlanner")
@@ -1146,20 +1146,46 @@ if stage == "Coder" and (Path(__file__).parent / "exit-nonzero").exists():
                     "steps": [{"step_id": "fix-add", "description": "Add operands", "order": 1,
                                "target_paths": ["src/calc.py"], "verification_checks": ["unit-calc"]}]}
 
-        def stop(event, _entry):
-            if event == "before_launch:Coder":
-                raise Crash
+        advisory_id = "pending-advice"
+        advisory_overlay = {
+            "schema": OVERLAY_SCHEMA, "recipe": DEFAULT_RECIPE_ID,
+            "add": [{"id": advisory_id, "before": "Coder", "kind": "advisory/1",
+                     "reads": ["prepared.acceptance"], "deliver_to": "Coder.advice",
+                     "optional": True, "route": dict(cfg["stage_overrides"]["Coder"],
+                                                    capabilities=["structured_output"])}],
+        }
+        for pending_stage, overlay in (("Coder", None), (advisory_id, advisory_overlay)):
+            with self.subTest(pending_stage=pending_stage):
+                kwargs = dict(repository=repo, base_commit=base, config=cfg, task=_task(),
+                              run_id=str(uuid.uuid4()), operation_key=f"mixed-held-resume-{pending_stage}",
+                              overlay=overlay)
 
-        with self.assertRaises(Crash):
-            run_staged_workflow(self.store, **kwargs, stage_executor=executor, _checkpoint_hook=stop)
-        with (mock.patch("code_sensei.staged_runner._dispatch_codex",
-                         side_effect=AssertionError("held reviewer must block the earlier Codex coder")) as earlier,
-              mock.patch("code_sensei.staged_runner.preflight_cli_route", wraps=preflight_cli_route) as preflight,
-              self.assertRaises(CodeSenseiError) as caught):
-            reconcile_staged_workflow(self.store, **kwargs)
-        self.assertEqual((caught.exception.code, caught.exception.effect_outcome), ("stage_route_unavailable", "not_sent"))
-        preflight.assert_called_once_with("gemini-cli")
-        earlier.assert_not_called()
+                def stop(event, _entry):
+                    if event == f"before_launch:{pending_stage}":
+                        raise Crash(event)
+
+                with self.assertRaisesRegex(Crash, f"before_launch:{pending_stage}"):
+                    run_staged_workflow(self.store, **kwargs, stage_executor=executor, _checkpoint_hook=stop)
+
+                with (mock.patch("code_sensei.staged_runner._dispatch_codex",
+                                 side_effect=AssertionError("held reviewer must block earlier Codex dispatch")) as earlier,
+                      mock.patch("code_sensei.staged_runner._dispatch_claude_code",
+                                 side_effect=AssertionError("retained planner must replay without dispatch")) as planner,
+                      mock.patch("code_sensei.staged_runner._execute_advisory_stage",
+                                 wraps=_execute_advisory_stage) as advisory,
+                      mock.patch("code_sensei.staged_runner.preflight_cli_route", wraps=preflight_cli_route) as preflight,
+                      self.assertRaises(CodeSenseiError) as caught):
+                    reconcile_staged_workflow(self.store, **kwargs)
+                self.assertEqual((caught.exception.code, caught.exception.effect_outcome),
+                                 ("stage_route_unavailable", "not_sent"))
+                preflight.assert_called_once_with("gemini-cli")
+                earlier.assert_not_called()
+                planner.assert_not_called()
+                if overlay is not None:
+                    advisory.assert_called_once()
+                    advisory_call = advisory.call_args.kwargs
+                    self.assertEqual(advisory_call["stage_spec"]["id"], advisory_id)
+                    self.assertEqual(advisory_call["runtime_info"]["resolved_route"]["provider"], "codex")
 
     def test_native_cli_decoders_hold_on_extra_route_or_incomplete_terminal(self):
         from code_sensei.staged_cli import _parse_gemini, _parse_muse
