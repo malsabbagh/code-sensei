@@ -738,6 +738,210 @@ class StagedRunnerTest(unittest.TestCase):
         dispatch.assert_not_called()
         self.assertEqual(caught.exception.code, "stage_route_unavailable")
 
+    def test_installed_direct_api_routes_complete_stage_contract_and_replay(self):
+        from code_sensei.staged_api import API_ROUTES
+
+        models = {
+            "openai": "gpt-6.2-sol", "openrouter": "deepseek/deepseek-v4.1-flash",
+            "gemini": "gemini-2.5-flash", "local-ollama": "qwen3:8b",
+            "cloud-ollama": "deepseek-v4.1-flash:1214",
+        }
+
+        def cli(argv):
+            out = io.StringIO()
+            with redirect_stdout(out), redirect_stderr(io.StringIO()):
+                rc = cli_main(argv)
+            return rc, json.loads(out.getvalue())
+
+        for provider, model in models.items():
+            with self.subTest(provider=provider):
+                adapter = API_ROUTES[provider]
+                root = self.root / provider
+                root.mkdir()
+                repo, base = _init_repo(root)
+                route = {"provider": provider, "model": model, "profile_id": adapter.profile,
+                         "qualified": True, "route_mode": "live_provider",
+                         "capabilities": ["plan", "edit", "review"], "max_output_tokens": 256}
+                if provider == "openrouter":
+                    route["provider_options"] = {"openrouter": {"upstream": "deepseek"}}
+                config = root / "config.json"
+                task = root / "task.json"
+                config.write_text(json.dumps({"schema": STAGE_CONFIG_SCHEMA_V2, "default_route": route}))
+                task.write_text(json.dumps(_task()))
+                run_id = str(uuid.uuid4())
+                prefix = ["--state-dir", str(root / "state"), "staged-workflow"]
+                args = ["--repository", str(repo), "--config", str(config), "--json"]
+                rc, explained = cli([*prefix, "explain", "--workflow-version", "2", *args])
+                self.assertEqual(rc, 0, explained)
+                self.assertTrue(all(row["route"]["api_profile"] == adapter.profile for row in explained["data"]["stages"]))
+                if provider == "openrouter":
+                    self.assertTrue(all(row["route"]["api_upstream"] == "deepseek" for row in explained["data"]["stages"]))
+
+                calls: list[str] = []
+                coder_output = {
+                    "summary": "Fix addition",
+                    "changes": [{"path": "src/calc.py", "content": "def add(a: int, b: int) -> int:\n    return a + b\n"}],
+                    "claimed_steps": ["fix-add"], "claimed_outcomes": ["ac-add-sum"],
+                    "claimed_effects": ["modify"], "claimed_checks": [], "unresolved_work": [],
+                }
+
+                def exchange(actual_provider, actual_model, request, *, credential, timeout_seconds):
+                    self.assertEqual((actual_provider, actual_model), (provider, model))
+                    self.assertEqual(credential, "synthetic-key" if adapter.credential else "")
+                    self.assertGreater(timeout_seconds, 0)
+                    if provider == "openai":
+                        self.assertEqual(request["max_output_tokens"], 256)
+                        self.assertIs(request["store"], False)
+                        self.assertEqual(request["text"]["format"]["type"], "json_schema")
+                        prompt = request["input"]
+                    elif provider == "gemini":
+                        self.assertEqual(request["generationConfig"]["maxOutputTokens"], 256)
+                        self.assertEqual(request["generationConfig"]["responseMimeType"], "application/json")
+                        prompt = request["contents"][0]["parts"][0]["text"]
+                    else:
+                        prompt = request["messages"][0]["content"]
+                        if provider == "openrouter":
+                            self.assertEqual(request["provider"], {
+                                "only": ["deepseek"], "allow_fallbacks": False, "require_parameters": True,
+                            })
+                        else:
+                            self.assertEqual(request["options"]["num_predict"], 256)
+                            self.assertEqual("format" in request, provider == "local-ollama")
+                    self.assertNotIn("tools", request)
+                    envelope, _ = json.JSONDecoder().raw_decode(prompt.split("STAGE_INPUT_ENVELOPE_JSON:\n", 1)[1])
+                    stage = envelope["stage"]
+                    calls.append(stage)
+                    if stage == "ImplementationPlanner":
+                        output = {"summary": "Fix addition", "scope_summary": ["src/calc.py"], "risks": [],
+                                  "steps": [{"step_id": "fix-add", "description": "Add the two operands",
+                                             "order": 1, "target_paths": ["src/calc.py"],
+                                             "verification_checks": ["unit-calc"]}]}
+                    elif stage == "Coder":
+                        output = copy.deepcopy(coder_output)
+                        if calls.count("Coder") == 1:
+                            output["changes"][0]["content"] = "def add(a: int, b: int) -> int:\n    return a - b + 0\n"
+                        else:
+                            self.assertIsNotNone(envelope["payload"]["targeted_diagnostic"])
+                    else:
+                        self.assertEqual(stage, "SelfReviewer")
+                        # A false clean claim must not mask the independently measured failure.
+                        output = {"summary": "No blocking findings", "clean": True, "findings": []}
+                    encoded = json.dumps(output)
+                    if provider == "openai":
+                        response = {"object": "response", "status": "completed", "model": model,
+                                    "usage": {"input_tokens": 111, "output_tokens": 38},
+                                    "output": [{"type": "message", "role": "assistant", "status": "completed",
+                                                "content": [{"type": "output_text", "text": encoded}]}]}
+                    elif provider == "gemini":
+                        response = {"modelVersion": model, "usageMetadata": {"promptTokenCount": 111},
+                                    "candidates": [{"finishReason": "STOP", "content": {
+                                        "role": "model", "parts": [{"text": encoded}],
+                                    }}]}
+                    elif provider == "openrouter":
+                        response = {"model": model, "usage": {"prompt_tokens": 111, "cost": 0.00123},
+                                    "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": encoded}}]}
+                    else:
+                        response = {"model": model, "done": True, "done_reason": "stop", "prompt_eval_count": 111,
+                                    "message": {"role": "assistant", "content": encoded}}
+                    return json.dumps(response).encode()
+
+                environment = {adapter.credential: "synthetic-key"} if adapter.credential else {}
+                out = root / "candidate"
+                with mock.patch.dict(os.environ, environment), mock.patch("code_sensei.staged_api._exchange", side_effect=exchange):
+                    rc, result = cli([*prefix, "run", *args, "--base-commit", base, "--task", str(task),
+                                      "--run-id", run_id, "--key", "api-stage", "--worktree-output", str(out)])
+                self.assertEqual(rc, 0, result)
+                data = result["data"]
+                self.assertTrue(data["verified_pass"])
+                self.assertEqual(data["repairs_performed"], 1)
+                self.assertEqual(calls, ["ImplementationPlanner", "Coder", "SelfReviewer", "Coder", "SelfReviewer"])
+                receipt = data["stage_receipts"]["Coder"]["receipts"][-1]
+                self.assertEqual(receipt["requested_route"]["api_profile"], adapter.profile)
+                self.assertEqual(receipt["observed_route"], {"provider": provider, "model": model})
+                self.assertEqual(receipt["usage_cost"]["usage"]["input_tokens"], 111)
+                self.assertEqual(receipt["usage_cost"]["total_cost_usd"], "0.00123" if provider == "openrouter" else "unknown")
+                self.assertEqual(_git(out, "diff", "--name-only", base, "HEAD"), "src/calc.py")
+                self.assertEqual(_git(repo, "status", "--porcelain"), "")
+                for flag in ("qa_passed", "native_review_approved", "delivery_authorized"):
+                    self.assertFalse(data["handoff"][flag])
+                with mock.patch("code_sensei.staged_api._exchange", side_effect=AssertionError("no replay request")) as send:
+                    rc, replay = cli([*prefix, "replay", "--run-id", run_id, "--json"])
+                self.assertEqual(rc, 0, replay)
+                send.assert_not_called()
+                self.assertEqual(replay["data"]["new_model_calls"], 0)
+                self.assertEqual(replay["data"]["handoff"]["digest"], data["handoff"]["digest"])
+
+    def test_staged_api_rejects_incomplete_surrogate_or_wrong_model_output(self):
+        from code_sensei.staged_api import _decode
+        base = {"model": "fixture", "done": True, "done_reason": "stop",
+                "message": {"role": "assistant", "content": '{"clean":true}'}}
+        for response in (
+            dict(base, done_reason="length"), dict(base, model="other-model"), dict(base, done=False),
+            dict(base, message={"role": "assistant", "content": "\ud800"}),
+            dict(base, message={"role": "assistant", "content": '{"clean":true,"clean":false}'}),
+            dict(base, message={"role": "assistant", "content": '{"clean":true}', "tool_calls": [{}]}),
+        ):
+            with self.subTest(response=response), self.assertRaises(CodeSenseiError) as caught:
+                _decode("cloud-ollama", json.dumps(response).encode(), model="fixture")
+            self.assertEqual(caught.exception.code, "stage_output_incomplete")
+            self.assertEqual(caught.exception.effect_outcome, "unknown")
+
+    def test_staged_http_worker_requires_verified_connect_before_post(self):
+        from ssl import SSLCertVerificationError
+        from types import SimpleNamespace
+        from code_sensei.staged_api import _http_worker
+
+        packet = {"provider": "cloud-ollama", "model": "deepseek-v4.1-flash:1214",
+                  "credential": "synthetic-key", "timeout_seconds": 10, "request": {"stream": False}}
+        stdin = SimpleNamespace(buffer=io.BytesIO(json.dumps(packet).encode()))
+        stdout = SimpleNamespace(buffer=io.BytesIO())
+        with (mock.patch("code_sensei.staged_api.sys.stdin", stdin),
+              mock.patch("code_sensei.staged_api.sys.stdout", stdout),
+              mock.patch("code_sensei.staged_api.http.client.HTTPSConnection") as factory):
+            connection = factory.return_value
+            connection.connect.side_effect = SSLCertVerificationError("certificate validation refused")
+            self.assertEqual(_http_worker(), 2)
+            factory.assert_called_once_with("ollama.com", timeout=10)
+            connection.request.assert_not_called()
+            connection.close.assert_called_once()
+            self.assertEqual(stdout.buffer.getvalue(), b"")
+
+        stdin.buffer.seek(0)
+        with (mock.patch("code_sensei.staged_api.sys.stdin", stdin),
+              mock.patch("code_sensei.staged_api.sys.stdout", stdout),
+              mock.patch("code_sensei.staged_api.http.client.HTTPSConnection") as factory):
+            connection = factory.return_value
+            response = connection.getresponse.return_value.__enter__.return_value
+            response.status = 302
+            self.assertEqual(_http_worker(), 0)
+            connection.connect.assert_called_once()
+            connection.request.assert_called_once_with(
+                "POST", "/api/chat", b'{"stream":false}',
+                {"Content-Type": "application/json", "Accept": "application/json",
+                 "Authorization": "Bearer synthetic-key"},
+            )
+            response.read.assert_not_called()
+            self.assertEqual(stdout.buffer.getvalue(), b"302\n")
+
+    def test_missing_staged_api_credential_refuses_before_earlier_stage_dispatch(self):
+        repo, base = _init_repo(self.root)
+        config = _config()
+        config["stage_overrides"]["SelfReviewer"] = {
+            "provider": "openai", "model": "gpt-6.2-sol", "profile_id": "openai.responses.text.v1",
+            "qualified": True, "route_mode": "live_provider", "capabilities": ["review"],
+        }
+        env = dict(os.environ)
+        env.pop("OPENAI_API_KEY", None)
+        with (mock.patch.dict(os.environ, env, clear=True),
+              mock.patch("code_sensei.staged_runner._dispatch_claude_code",
+                         side_effect=AssertionError("must not dispatch earlier stage")) as earlier,
+              self.assertRaises(CodeSenseiError) as caught):
+            run_staged_workflow(self.store, repository=repo, base_commit=base, config=config,
+                                task=_task(), run_id=str(uuid.uuid4()), operation_key="missing-api-key")
+        self.assertEqual(caught.exception.code, "stage_route_unavailable")
+        self.assertEqual(caught.exception.effect_outcome, "not_sent")
+        earlier.assert_not_called()
+
     def test_full_cycle_with_deliberate_defect_repair_handoff_and_replay(self) -> None:
         repo, base = _init_repo(self.root, with_secret=True)
         run_id = str(uuid.uuid4())

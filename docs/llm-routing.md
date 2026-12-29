@@ -145,7 +145,7 @@ Use integer values in YAML and decimal integers in the environment.
 | `timeout_seconds` | 300 seconds per provider CLI launch. An explicit timeout must fit the platform timer. Use `task.check_timeout_seconds` for independent checks and `task.build.timeout_seconds` for the build. |
 | `max_calls` | One launch per stage occurrence, including one for each permitted correction. A smaller ceiling limits repair passes. Zero blocks launch. |
 | `max_retries` | Zero automatic provider retries. A higher ceiling never grants a replay. `--max-repairs` independently bounds corrections after a completed stage. |
-| `max_output_tokens` | Unset. These native staged CLIs have no qualified wire token control. Supplying it fails before launch. |
+| `max_output_tokens` | Unset. Explicit values map to the selected staged API’s native token field. Native staged CLIs have no qualified token control and refuse this setting before launch. |
 
 For example, `SENSEI_CODE_MAX_SOURCE_BYTES=3145728` with
 `SENSEI_CODE_MAX_INPUT_BYTES=4194304` allows up to 3 MiB of selected text
@@ -166,19 +166,77 @@ on the exact selected profile for 1–64 Claude turns, default 3. Turns inside
 the CLI are distinct from controller launches and confirmed billable calls.
 
 The [staged adapter manifest](../src/code_sensei/resources/llm/staged-adapters-v1.json)
-lists the effort levels each CLI can express. It supplies no models or
+lists the effort levels each staged transport can express. It supplies no models or
 defaults. For staged calls, the exact native route must declare a matching
 `reasoning:<level>` capability, for example `reasoning:xhigh` alongside
 `edit`. Code carries the validated setting into the known Codex or Claude
-CLI parameter and retained route receipt. This is requested effort, not
+CLI parameter, or into the explicit first-party Responses profile for an exact
+model and effort admitted by the bundled capability catalog. This is requested effort, not
 independent proof of actual backend effort. Missing capability fails before
 any model call; there is no downgrade. No override changes a pre-approved
 architecture plan or already-sealed Muse/AutoFix request.
 
-Code's existing account-backed Codex CLI and separately qualified native
-profiles are not a direct first-party OpenAI API-key adapter. Selecting
-`openai-compatible` here does not create that adapter or authorize it.
+### Direct staged provider APIs
 
+Direct model APIs are distinct from account-backed `codex` and other native
+CLI profiles. For staged planner, coder, self-review and declared advisory
+roles, an explicit named route with `qualified: true`, `route_mode:
+live_provider` and the role's `plan`, `edit`, `review` or `structured_output`
+capability is required. Mark only independently admitted model/stage tuples
+qualified. An implementation or a fixture pass is not a live qualification.
+
+| Provider | Exact protocol | Credential |
+| --- | --- | --- |
+| `openai` | First-party Responses at `api.openai.com/v1/responses` | `OPENAI_API_KEY` |
+| `gemini` | Native Gemini `generateContent` at `generativelanguage.googleapis.com` | `GEMINI_API_KEY` |
+| `openrouter` | OpenRouter Chat Completions at `openrouter.ai/api/v1/chat/completions`, with one explicit `provider_options.openrouter.upstream` slug | `OPENROUTER_API_KEY` |
+| `local-ollama` | Ollama `/api/chat` at literal `127.0.0.1:11434` | None; select a locally installed model |
+| `cloud-ollama` | Direct Ollama Cloud `ollama.com/api/chat` | `OLLAMA_API_KEY` |
+
+No profile or env override can redirect those built-in API hosts. A generic
+`openai-compatible` endpoint is not a first-party route and remains unsupported
+for staged execution. This does not change standalone `run --provider`,
+configured provider profiles or the separately qualified API fixture below.
+
+For example, after qualifying the exact route, supply this as a staged
+config v2; the example intentionally does not grant qualification.
+
+```json
+{
+  "schema": "sensei.code.staged-workflow-config/2",
+  "default_route": {
+    "provider": "openai",
+    "model": "gpt-6.2-sol",
+    "profile_id": "team-openai-responses",
+    "route_mode": "live_provider",
+    "qualified": false,
+    "capabilities": ["plan", "edit", "review", "structured_output"],
+    "max_output_tokens": 4096
+  }
+}
+```
+
+`staged-workflow explain --workflow-version 2` reports the selected protocol,
+profile, model and explicit upstream, without credentials or network traffic.
+An omitted effort sends no reasoning setting. An unsupported effort, missing
+mandatory API credential, or absent OpenRouter upstream refuses before an
+earlier stage can dispatch. Do not put credentials in native config or YAML.
+
+These APIs receive one bounded, sanitized text request per admitted stage call,
+without tools, remote filesystem grants, prior conversation, implicit retries,
+or provider fallback. Local Ollama requests its native JSON schema; Ollama Cloud
+receives JSON instructions and the same schema as text, not a claim of server
+schema enforcement. Every result must still pass the runner's original typed
+schema, scope and independent checks. A provider-reported different model,
+tool/refusal or incomplete terminal does not advance the workflow. Usage and
+charge are preserved only where reported; replay never estimates or invents
+missing values. After an ambiguous request, reconcile the original claim,
+rather than replaying it against a different provider/account. The transport is
+bounded by the same POSIX process supervision used by the staged CLI runner.
+Hosted APIs use the installed Python runtime's normal verified TLS trust.
+For example, a Mac Python installation with an absent or broken CA bundle
+must be repaired by the operator; `stage_api_tls_unavailable` never relaxes
+certificate verification or switches to another provider.
 
 ### Offline first-party Responses fixture
 
@@ -186,8 +244,9 @@ The private `integrations.openai_proposal` seam has only an injected synthetic
 transport. It takes a pinned `openai` Responses profile, an already shaped
 Code proposal plan, and an explicit unified-diff representation. It does
 not resolve gateway aliases, read API keys, connect to any endpoint, or
-register with a runtime. No staged dispatcher, GitHub Action, CLI verb, or
-native REVIEW integration can reach this fixture seam.
+register with a runtime. Its proposal/patch codec and injected fixture
+transport are not the staged Responses adapter described above; no standalone
+CLI verb, GitHub Action, or native REVIEW integration invokes that fixture.
 
 The shared [capability catalog](../src/code_sensei/resources/llm/capabilities.json)
 is versioned, non-selecting adapter data. A specified effort needs both the

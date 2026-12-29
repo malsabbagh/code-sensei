@@ -371,6 +371,7 @@ include src/code_sensei/runtime_qualification.py
 include src/code_sensei/sanitization.py
 include src/code_sensei/sensei_ports.py
 include src/code_sensei/session_sharing.py
+include src/code_sensei/staged_api.py
 include src/code_sensei/staged_evidence.py
 include src/code_sensei/staged_runner.py
 include src/code_sensei/staged_workflow.py
