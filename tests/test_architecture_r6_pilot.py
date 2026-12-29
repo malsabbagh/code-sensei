@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from functools import partial
 from pathlib import Path
@@ -23,6 +24,8 @@ from code_sensei.architecture_observation import _build_receipt, _qa_row, _qa_tr
 from code_sensei.architecture_repair import fingerprint
 from code_sensei.architecture_retry import retry_finding_id
 from code_sensei.errors import CodeSenseiError
+from code_sensei.store import Store
+from code_sensei.story_routing import read_story_routing
 
 R6_FIX = Path(__file__).parent / "fixtures/architecture/r6"
 PAYMENT = {"amount": 100, "currency": "USD"}
@@ -493,6 +496,15 @@ payload = json.loads(sys.stdin.read().split("STAGE_INPUT_ENVELOPE_JSON:\n")[1])
 stage = payload["stage"]
 with (root / "calls").open("a") as f:
     f.write(stage + "\n")
+if MODE == "pause_after_launch":
+    import fcntl, time
+    with (root / "fixture-active").open("a") as lifetime:
+        fcntl.flock(lifetime, fcntl.LOCK_EX)
+        (root / "fixture-ready").touch()
+        deadline = time.monotonic() + 30
+        while not (root / "fixture-release").exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+    raise SystemExit(0)
 target = "service.py"
 if MODE == "fix_sibling":
     target = "service/billing.py"
@@ -520,6 +532,8 @@ elif stage == "Coder":
 else:
     value = dict(summary="Bounded service-only repair verified", clean=True, findings=[])
 Path(sys.argv[sys.argv.index("--output-last-message") + 1]).write_text(json.dumps(value))
+if MODE != "missing_turn_start":
+    print('{"type":"turn.started"}')
 print('{"type":"turn.completed"}')
 '''
     )
@@ -906,7 +920,7 @@ class R6RetryAmplificationPilotTests(unittest.TestCase):
         self.env = dict(os.environ, PATH=str(self.root) + os.pathsep + os.environ["PATH"])
         write_r6_provider(self.root)
 
-    def cli(self, action: str, *args: str, ok: bool = True):
+    def cli(self, action: str, *args: str, ok: bool = True, expected_exit: int | None = None):
         exe = os.environ.get("ARCHITECTURE_CODE_BIN")
         cmd = [exe] if exe else [sys.executable, "-B", "-m", "code_sensei"]
         proc = subprocess.run(
@@ -919,6 +933,8 @@ class R6RetryAmplificationPilotTests(unittest.TestCase):
         self.assertTrue(proc.stdout, proc.stderr)
         payload = json.loads(proc.stdout)
         self.assertEqual(proc.returncode == 0, ok, (proc.returncode, proc.stderr, payload.get("errors")))
+        if expected_exit is not None:
+            self.assertEqual(proc.returncode, expected_exit, payload)
         if action == "observe" and payload["ok"] and payload["data"]["state"] == "incomplete":
             self.assertEqual(proc.returncode, 3)
         return payload["data"] if payload["ok"] else payload["errors"][0]
@@ -1340,7 +1356,11 @@ class R6RetryAmplificationPilotTests(unittest.TestCase):
         self.assertEqual(result["review"]["repair_repo_id"], "app")
         self.assertEqual(result["review"]["repair_path"], "service.py")
         self.assertEqual(self.calls.read_text().splitlines(), ["ImplementationPlanner", "Coder", "SelfReviewer"])
-        self.assertEqual(self.cli("run", *run_flags, "--approve", approved["approval_sha256"])["new_model_calls"], 0)
+        replay = self.cli("run", *run_flags, "--approve", approved["approval_sha256"])
+        self.assertEqual(replay["new_model_calls"], 0)
+        self.assertEqual({key: replay[key] for key in ("subject", "portable", "qa", "review")},
+                         {key: result[key] for key in ("subject", "portable", "qa", "review")})
+        self.assertEqual(self.calls.read_text().splitlines(), ["ImplementationPlanner", "Coder", "SelfReviewer"])
 
         # Source repo untouched; candidate repo changed ONLY service.py.
         self.assertEqual(git(repo, "rev-parse", "HEAD"), base_commit)
@@ -1351,6 +1371,15 @@ class R6RetryAmplificationPilotTests(unittest.TestCase):
         self.assertEqual(git(candidate, "diff", "--name-only", base_commit, "HEAD"), "service.py")
         for rel, digest in protected_before.items():
             self.assertEqual(fingerprint(candidate / rel), digest)
+
+        # The frozen check measures actual transport invocations, not the report's static bound.
+        old_check = subprocess.run([sys.executable, "-B", "check.py"], cwd=repo, text=True,
+                                   capture_output=True, timeout=15)
+        self.assertEqual(old_check.returncode, 1)
+        self.assertIn("expected 3 attempts, got 9", old_check.stderr)
+        new_check = subprocess.run([sys.executable, "-B", "check.py"], cwd=candidate, text=True,
+                                   capture_output=True, timeout=15)
+        self.assertEqual(new_check.returncode, 0, new_check.stderr)
 
         # #154: Fresh Review complete-path assessment (9 -> 3) passes; negative controls fail!
         after_req = make_retry_request(candidate, baseline, snapshot=result["review"]["after"],
@@ -1657,6 +1686,98 @@ class R6RetryAmplificationPilotTests(unittest.TestCase):
             _qa_row(no_limit_idx, qa_binding, "after", expected_bound=3)
         self.assertEqual(ctx.exception.code, "architecture_policy_conflict")
 
+    def assert_dispatch_held(self, run_flags, approval, *, reason: str, calls: list[str]):
+        args = [*run_flags, "--approve", approval]
+        err = self.cli("run", *args, ok=False, expected_exit=5)
+        self.assertEqual(err["code"], "architecture_dispatch_held")
+        key = run_flags[run_flags.index("--key") + 1]
+        held = self.cli("read", "--key", key)
+        self.assertEqual(held["state"], "held_unknown")
+        self.assertEqual(held["attempt_id"], self.cli("run", *args, ok=False)["attempt_id"])
+        frozen = self.cli("read", "--key", key)
+        self.assertNotIn("portable", frozen)
+        with Store(self.state, _existing_only=True) as store:
+            route = read_story_routing(store, run_id=held["run_id"])
+        self.assertEqual(route["hold"]["reason"], reason)
+        self.assertEqual(self.calls.read_text().splitlines(), calls)
+        self.assertFalse(list(self.state.glob("candidate-*")))
+
+    def test_codex_completed_without_turn_start_holds_at_lifecycle_validator(self):
+        repo, baseline = build_single_repo_fixture(self.root)
+        write_r6_provider(self.root, mode="missing_turn_start")
+        req = make_retry_request(repo, baseline)
+        rep = make_retry_report({"app": repo}, req, {"gateway": 0, "service": 2, "http-client": 2})
+        args = self.flags(req, rep, {"app": repo})
+        view = self.cli("preview", *args)
+        plan_file = write(self.root / "plan.json", make_plan(self.root, view))
+        run_flags = [*args, "--plan", str(plan_file), "--key", "r6-pilot"]
+        approval = self.cli("preview", *run_flags)["approval_sha256"]
+        self.assert_dispatch_held(run_flags, approval, reason="stage_output_incomplete", calls=["ImplementationPlanner"])
+        self.assertEqual(git(repo, "status", "--porcelain"), "")
+
+    @unittest.skipUnless(os.name == "posix", "staged process ownership uses POSIX")
+    def test_controller_death_after_fixture_dispatch_never_relaunches(self):
+        import fcntl
+
+        repo, baseline = build_single_repo_fixture(self.root)
+        write_r6_provider(self.root, mode="pause_after_launch")
+        req = make_retry_request(repo, baseline)
+        rep = make_retry_report({"app": repo}, req, {"gateway": 0, "service": 2, "http-client": 2})
+        args = self.flags(req, rep, {"app": repo})
+        view = self.cli("preview", *args)
+        plan_file = write(self.root / "plan.json", make_plan(self.root, view))
+        run_flags = [*args, "--plan", str(plan_file), "--key", "r6-pilot"]
+        approval = self.cli("preview", *run_flags)["approval_sha256"]
+        run_flags.extend(["--approve", approval])
+        # Use the same installed entry point as preview/read/replay. The fake
+        # provider pauses after recording a real launch and before a terminal
+        # result. Kill only the test's controller, then release the fake worker.
+        exe = os.environ.get("ARCHITECTURE_CODE_BIN")
+        cmd = [exe] if exe else [sys.executable, "-B", "-m", "code_sensei"]
+        with subprocess.Popen(
+            [*cmd, "--state-dir", str(self.state), "architecture-repair", "run", "--json", *run_flags],
+            env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        ) as controller:
+            try:
+                deadline = time.monotonic() + 15
+                while not (self.root / "fixture-ready").exists() and controller.poll() is None:
+                    self.assertLess(time.monotonic(), deadline, "synthetic provider did not launch")
+                    time.sleep(0.02)
+                self.assertTrue((self.root / "fixture-ready").exists())
+                self.assertIsNone(controller.poll())
+                controller.kill()
+                controller.wait(timeout=10)
+                self.assertLess(controller.returncode, 0)
+            finally:
+                if controller.poll() is None:
+                    controller.kill()
+                    controller.wait(timeout=10)
+                (self.root / "fixture-release").touch()
+                # The fixture's own lifetime lock is independent of the
+                # controller's output and makes test cleanup observable.
+                lifetime = self.root / "fixture-active"
+                if lifetime.exists():
+                    with lifetime.open("r") as stream:
+                        deadline = time.monotonic() + 10
+                        while True:
+                            try:
+                                fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                                break
+                            except BlockingIOError:
+                                self.assertLess(time.monotonic(), deadline, "synthetic provider did not stop")
+                                time.sleep(0.02)
+        held = self.cli("read", "--key", "r6-pilot")
+        self.assertEqual(held["state"], "held_unknown")
+        replay = self.cli("run", *run_flags, ok=False)
+        self.assertEqual(replay["attempt_id"], held["attempt_id"])
+        self.assertEqual(replay["new_model_calls"], 0)
+        readback = self.cli("read", "--key", "r6-pilot")
+        self.assertEqual(readback["state"], "held_unknown")
+        self.assertEqual(readback["attempt_id"], held["attempt_id"])
+        self.assertNotIn("portable", readback)
+        self.assertFalse(list(self.state.glob("candidate-*")))
+        self.assertEqual(self.calls.read_text().splitlines(), ["ImplementationPlanner"])
+
     def test_coder_touching_client_refused(self):
         repo, baseline = build_single_repo_fixture(self.root)
         write_r6_provider(self.root, mode="touch_client")
@@ -1667,9 +1788,10 @@ class R6RetryAmplificationPilotTests(unittest.TestCase):
         plan_file = write(self.root / "plan.json", make_plan(self.root, view))
         run_flags = [*args, "--plan", str(plan_file), "--key", "r6-pilot"]
         approved = self.cli("preview", *run_flags)
-        err = self.cli("run", *run_flags, "--approve", approved["approval_sha256"], ok=False)
-        self.assertEqual(err["code"], "architecture_dispatch_held")
-        self.assertFalse(list(self.state.glob("candidate-*")))
+        self.assert_dispatch_held(
+            run_flags, approved["approval_sha256"], reason="stage_scope_violation",
+            calls=["ImplementationPlanner", "Coder"],
+        )
         self.assertEqual(git(repo, "status", "--porcelain"), "")
 
     def test_27_call_partial_and_multi_repo_hold_153_154(self):
