@@ -1020,6 +1020,67 @@ if stage == "Coder" and (Path(__file__).parent / "exit-nonzero").exists():
             with self.assertRaises(CodeSenseiError):
                 _parse_muse(stream([frames[0], event, dict(frames[1], sequence=3)]), session, "muse-wonder-full-1.0")
 
+    @unittest.skipUnless(os.name == "posix", "native stage process ownership requires POSIX")
+    def test_native_cli_measures_full_multibyte_input_before_dispatch(self):
+        import sys
+        from code_sensei.process import fingerprint
+        from code_sensei.staged_cli import dispatch_stage_cli
+
+        launcher = r"""
+import json, sys
+from pathlib import Path
+def arg(name):
+    return sys.argv[sys.argv.index(name) + 1]
+result = '{"sample":true}'
+if "--session-id" in sys.argv:
+    session = arg("--session-id")
+    model = arg("--model")
+    size = Path(arg("--prompt-file")).stat().st_size + Path(arg("--output-schema")).stat().st_size
+    reference = {"kind": "run", "id": "bounded-fixture"}
+    frame = {"schema_version": 1, "stream": {"kind": "session", "id": session}}
+    print(json.dumps(frame | {"sequence": 1, "payload_type": "session.run.linked",
+                              "payload": {"run_stream": reference}}))
+    print(json.dumps(frame | {"sequence": 2, "payload_type": "run.terminal.completed", "payload": {
+        "kind": "run_terminal", "terminal": "completed", "run_stream": reference, "text": result,
+    }}))
+else:
+    model = arg("--model")
+    size = len(sys.stdin.buffer.read())
+    print(json.dumps({"response": result, "stats": {
+        "models": {model: {"api": {"totalRequests": 1, "totalErrors": 0}, "tokens": {}}},
+        "tools": {"totalCalls": 0, "byName": {}}, "files": {"totalLinesAdded": 0, "totalLinesRemoved": 0},
+    }}))
+with Path(__file__).with_name("byte-counts").open("a") as log:
+    log.write(f"{size}\n")
+"""
+        fixture = self.root / "wire-budget-fixture"
+        fixture.write_text(f"#!{sys.executable}\n" + launcher)
+        fixture.chmod(0o700)
+        log = self.root / "byte-counts"
+        schema = {"type": "object", "properties": {"sample": {"type": "boolean"}}, "additionalProperties": False}
+        prompt = "Synthetic request: résumé 雪"
+        base_bytes = len(prompt.encode("utf-8")) + len(canonical_bytes(schema))
+        with mock.patch("code_sensei.staged_cli.native_cli_binding",
+                        return_value=(str(fixture), fingerprint(fixture))):
+            for provider, model, effort, overhead in (
+                ("gemini-cli", "gemini-2.5-flash", None, len(b"\nJSON output schema:\n\n")),
+                ("muse", "muse-wonder-full-1.0", "high", 0),
+            ):
+                with self.subTest(provider=provider):
+                    cap = base_bytes + overhead
+                    complete = dispatch_stage_cli(provider, model, prompt, schema, timeout_seconds=10,
+                                                  max_input_bytes=cap, effort=effort)
+                    self.assertEqual(complete["output"], {"sample": True})
+                    previous = log.read_text().splitlines()
+                    self.assertEqual(previous[-1], str(cap))
+                    with self.assertRaises(CodeSenseiError) as refused:
+                        dispatch_stage_cli(provider, model, prompt + "x", schema, timeout_seconds=10,
+                                           max_input_bytes=cap, effort=effort)
+                    self.assertEqual((refused.exception.code, refused.exception.effect_outcome),
+                                     ("stage_input_capacity", "not_sent"))
+                    self.assertEqual(log.read_text().splitlines(), previous)
+        self.assertEqual(len(log.read_text().splitlines()), 2)
+
     def test_native_cli_launcher_rejects_unsupported_effort_before_binding(self):
         from code_sensei.staged_cli import dispatch_stage_cli
         with mock.patch("code_sensei.staged_cli.native_cli_binding") as binding:
