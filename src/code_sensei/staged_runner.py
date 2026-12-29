@@ -32,8 +32,7 @@ import threading
 import time
 import uuid
 from decimal import Decimal, InvalidOperation
-from functools import wraps
-from functools import partial
+from functools import partial, wraps
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Mapping
 
@@ -63,6 +62,7 @@ from .persona_workflow import (
 )
 from .process import ProcessBoundaryError, minimal_environment, run_bounded
 from .sanitization import SANITIZATION_MODES, SanitizationSession
+from .staged_api import API_ROUTES, dispatch_stage_api, preflight_api_route
 from .staged_cli import dispatch_stage_cli, preflight_cli_route
 from .staged_cli_contract import CLI_PROFILES
 from .staged_evidence import (
@@ -691,7 +691,7 @@ def _stage_input_fingerprint(
             "route_id": resolved_route["route_id"],
             "harness": req_route.get("harness"),
             "profile_id": req_route.get("profile_id"),
-            **{k: req_route[k] for k in ("reasoning", "native_reasoning_effort", "cli_profile", "cli_live_admission")
+            **{k: req_route[k] for k in ("reasoning", "native_reasoning_effort", "api_profile", "api_upstream", "cli_profile", "cli_live_admission")
                if k in req_route},
         },
         "qualified_skills": qualified_skills,
@@ -1541,6 +1541,26 @@ def _dispatch_codex(
     }
 
 
+def _dispatch_api(
+    *, provider: str, stage: str, model: str, envelope: dict[str, Any], timeout_seconds: int,
+    output_schema: dict[str, Any] | None = None, system_instruction: str | None = None,
+    reasoning_effort: str | None = None, max_input_bytes: int = MAX_DOCUMENT_BYTES,
+    output_limit: int | None = None, upstream: str | None = None,
+    executable_pin: tuple[str, str] | None = None,
+) -> dict[str, Any]:
+    if executable_pin is not None:
+        _refuse("stage_route_unavailable", "An approved CLI executable cannot dispatch a direct API route.")
+    wire_schema = output_schema if output_schema is not None else STAGE_OUTPUT_SCHEMAS[stage]
+    prompt = _format_stage_prompt(stage, envelope, system_instruction=system_instruction)
+    result = dispatch_stage_api(provider, model, prompt, wire_schema, timeout_seconds=timeout_seconds,
+                                max_input_bytes=max_input_bytes, output_limit=output_limit,
+                                effort=reasoning_effort, upstream=upstream)
+    result["output"] = _validate_output_schema(stage, result["output"], output_schema=wire_schema)
+    result["observed_route"] = _validate_observed_route(result["observed_route"], stage)
+    result["usage_cost"] = _validate_usage_cost(result["usage_cost"], stage)
+    return result
+
+
 def _dispatch_cli(
     *, provider: str, stage: str, model: str, envelope: dict[str, Any], timeout_seconds: int,
     output_schema: dict[str, Any] | None = None, system_instruction: str | None = None,
@@ -1564,6 +1584,8 @@ def _stage_dispatcher(provider: str) -> Callable[..., dict[str, Any]]:
         return _dispatch_claude_code
     if provider == "codex":
         return _dispatch_codex
+    if provider in API_ROUTES:
+        return partial(_dispatch_api, provider=provider)
     if provider in CLI_PROFILES:
         return partial(_dispatch_cli, provider=provider)
     _refuse("stage_route_unavailable", "The selected provider has no built-in staged dispatcher.")
@@ -1648,6 +1670,9 @@ def _invoke_stage(
             extra_kwargs["max_turns"] = limits["max_turns"]["effective"]
         if limits["max_input_bytes"]["effective"] != MAX_DOCUMENT_BYTES:
             extra_kwargs["max_input_bytes"] = limits["max_input_bytes"]["effective"]
+    if provider in API_ROUTES:
+        extra_kwargs["upstream"] = resolved_route.get("api_upstream")
+        extra_kwargs["output_limit"] = resolved_route.get("budget", {}).get("max_output_tokens", {}).get("effective")
     result = dispatch(stage=stage, model=model, envelope=envelope, timeout_seconds=timeout_seconds, **extra_kwargs)
     result["finish_reason"] = _finish_reason(result, "completed", allowed=_RECORDED_TERMINALS)
     return result
@@ -3261,6 +3286,8 @@ def _run_staged_workflow(
             if spec["mandatory"] and spec["id"] not in finished_dispatch_stages:
                 provider = resolved_routes[spec["id"]]["provider"]
                 _stage_dispatcher(provider)
+                if provider in API_ROUTES:
+                    preflight_api_route(provider)
                 if provider in CLI_PROFILES:
                     preflight_cli_route(provider)
         dispatchers_checked = True

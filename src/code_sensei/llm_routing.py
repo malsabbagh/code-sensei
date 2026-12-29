@@ -407,9 +407,10 @@ def require_staged_adapter(provider: str) -> None:
 
 def staged_native_effort(selected: SelectedRoute, capabilities: set[str]) -> str | None:
     """Return explicit native effort only when this exact route qualifies it."""
-    if selected.provider == "claude-code" and "max_turns" in (selected.provider_options or {}):
+    adapter_option = {"claude-code": "max_turns", "openrouter": "upstream"}.get(selected.provider)
+    if adapter_option and adapter_option in (selected.provider_options or {}):
         selected = replace(selected, provider_options={
-            k: v for k, v in (selected.provider_options or {}).items() if k != "max_turns"
+            k: v for k, v in (selected.provider_options or {}).items() if k != adapter_option
         })
     effort = selected.explicit_native_effort()
     if effort is None:
@@ -418,4 +419,11 @@ def staged_native_effort(selected: SelectedRoute, capabilities: set[str]) -> str
             or f"reasoning:{selected.reasoning or effort}" not in capabilities):
         _invalid("The exact staged provider and model do not qualify this reasoning level.",
                  code="llm_route_incompatible")
+    if selected.provider == "openai":
+        from .integrations.openai_proposal import _catalog
+        _, model_caps = _catalog()
+        native, portable = model_caps.get(selected.model, (frozenset(), {}))
+        if effort not in native or (selected.reasoning is not None and portable.get(selected.reasoning) != effort):
+            _invalid("The first-party Responses profile does not declare this exact model effort.",
+                     code="llm_route_incompatible")
     return effort

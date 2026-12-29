@@ -10,6 +10,7 @@ from typing import Any
 
 from .errors import CodeSenseiError
 from .llm_routing import SelectedRoute
+from .staged_api import API_ROUTES
 from .validation import MAX_DOCUMENT_BYTES, MAX_STAGE_WIRE_BYTES, canonical_bytes, digest, stage_wire_bytes, stage_wire_size
 from .workspace import git
 
@@ -26,8 +27,13 @@ def stage_budget(selected: SelectedRoute, *, launches: int) -> dict[str, dict[st
     """Describe controller limits separately from the provider's token context."""
     controls = dict(selected.operational)
     if "max_output_tokens" in controls:
-        raise CodeSenseiError("llm_route_incompatible",
-                              "The selected staged CLI cannot enforce max_output_tokens.")
+        if selected.provider not in API_ROUTES:
+            raise CodeSenseiError("llm_route_incompatible",
+                                  "The selected staged CLI cannot enforce max_output_tokens.")
+        minimum = 16 if selected.provider == "openai" else 1
+        if not minimum <= controls["max_output_tokens"][0] <= 2**31 - 1:
+            raise CodeSenseiError("llm_route_incompatible",
+                                  "max_output_tokens is outside the selected staged API's wire range.")
     defaults = {"timeout_seconds": DEFAULT_STAGE_TIMEOUT, "max_source_bytes": DEFAULT_SOURCE_BYTES,
                 "max_input_bytes": MAX_DOCUMENT_BYTES, "max_calls": launches, "max_retries": 0,
                 "max_output_tokens": None}

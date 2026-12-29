@@ -721,6 +721,7 @@ def _format_public_route(resolved: dict[str, Any], source: str, *, show_native_p
         "fallback_used": False,
     }
     out.update({k: resolved[k] for k in ("reasoning", "reasoning_source", "native_reasoning_effort", "native_reasoning_source") if k in resolved})
+    out.update({key: resolved[key] for key in ("api_profile", "api_upstream") if key in resolved})
     if show_native_preview:
         out.update({key: resolved[key] for key in ("cli_profile", "cli_live_admission") if key in resolved})
     req = resolved.get("requested_route", {})

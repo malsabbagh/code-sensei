@@ -30,6 +30,7 @@ from typing import Any, Callable
 from jsonschema import Draft202012Validator
 
 from .errors import CodeSenseiError
+from .staged_api import API_ROUTES, validate_api_route
 from .staged_cli_contract import CLI_PROFILES, validate_cli_contract
 from .staged_evidence import (
     MAX_RETAINED_SOURCE_BYTES, StageInputBudget, capacity_error, project_source_batches, projected_utf8_pages, stage_budget, wire_digest,
@@ -561,8 +562,18 @@ def resolve_route_entry(
     req_caps = set(_nonempty_str_list(list(required_capabilities), "required_capabilities", allow_empty=True, code="stage_route_invalid"))
 
     provider = norm_route["provider"]
+    api_binding: dict[str, str] = {}
     if norm_route["route_mode"] == "live_provider":
         require_staged_adapter(provider)
+    if provider in API_ROUTES:
+        if (norm_route["route_mode"] != "live_provider" or not norm_route.get("profile_id")
+                or norm_route.get("qualified") is not True):
+            _refuse("stage_route_unavailable", "A staged API requires an explicitly qualified named live profile.")
+        # Stage selection resolves provider-specific options before admission.
+        # Direct resolve callers (without a SelectedRoute) use the same rules.
+        if selected is None:
+            selected = SelectedRoute(provider, norm_route["model"], source, source).with_options(source, norm_route)
+        api_binding = validate_api_route(provider, norm_route["model"], selected.provider_options or {})
     if provider in CLI_PROFILES and (
         norm_route["route_mode"] != "live_provider" or not norm_route.get("profile_id")
         or norm_route.get("qualified") is not True
@@ -617,6 +628,7 @@ def resolve_route_entry(
         "route_id": norm_route["route_id"],
         "source": source,
         **effort_fields,
+        **api_binding,
         **cli_binding,
     }
     if "harness" in norm_route:
@@ -640,6 +652,7 @@ def resolve_route_entry(
         "prompt_version": prompt_version,
         "requested_route": requested_route,
         **effort_fields,
+        **api_binding,
         **cli_binding,
     }
 

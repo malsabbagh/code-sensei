@@ -1503,6 +1503,622 @@ with Path(__file__).with_name("byte-counts").open("a") as log:
             session_records_v1(b"{}\n" * 2100, session, max_records=2048, load_record=load_record)
         self.assertEqual(calls, 2048)
 
+    def test_staged_workflow_does_not_dispatch_unavailable_local_ollama(self):
+        repo, base = _init_repo(self.root)
+        config = _config()
+        config["stage_overrides"]["SelfReviewer"] = {
+            "provider": "local-ollama", "model": "qwen3:8b",
+            "profile_id": "local-draft", "qualified": True,
+            "route_mode": "live_provider", "capabilities": ["review"],
+        }
+        with (mock.patch("code_sensei.staged_runner._invoke_stage") as dispatch,
+              self.assertRaises(CodeSenseiError) as caught):
+            run_staged_workflow(self.store, repository=repo, base_commit=base, config=config,
+                                task=_task(), run_id=str(uuid.uuid4()), operation_key="local-unavailable")
+        self.assertEqual(caught.exception.code, "stage_route_unavailable")
+        dispatch.assert_not_called()
+
+    def test_installed_direct_api_routes_complete_stage_contract_and_replay(self):
+        from code_sensei.staged_api import API_ROUTES
+
+        models = {
+            "openai": "gpt-6.2-sol", "openrouter": "deepseek/deepseek-v4.1-flash",
+            "gemini": "gemini-2.5-flash",
+            "cloud-ollama": "deepseek-v4.1-flash:1214",
+        }
+
+        def cli(argv):
+            out = io.StringIO()
+            with redirect_stdout(out), redirect_stderr(io.StringIO()):
+                rc = cli_main(argv)
+            return rc, json.loads(out.getvalue())
+
+        for provider, model in models.items():
+            with self.subTest(provider=provider):
+                adapter = API_ROUTES[provider]
+                root = self.root / provider
+                root.mkdir()
+                repo, base = _init_repo(root)
+                route = {"provider": provider, "model": model, "profile_id": adapter.profile,
+                         "qualified": True, "route_mode": "live_provider",
+                         "capabilities": ["plan", "edit", "review"], "max_output_tokens": 256}
+                if provider == "openrouter":
+                    route["provider_options"] = {"openrouter": {"upstream": "deepseek"}}
+                config = root / "config.json"
+                task = root / "task.json"
+                config.write_text(json.dumps({"schema": STAGE_CONFIG_SCHEMA_V2, "default_route": route}))
+                task.write_text(json.dumps(_task()))
+                run_id = str(uuid.uuid4())
+                prefix = ["--state-dir", str(root / "state"), "staged-workflow"]
+                args = ["--repository", str(repo), "--config", str(config), "--json"]
+                rc, explained = cli([*prefix, "explain", "--workflow-version", "2", *args])
+                self.assertEqual(rc, 0, explained)
+                self.assertTrue(all(row["route"]["api_profile"] == adapter.profile for row in explained["data"]["stages"]))
+                if provider == "openrouter":
+                    self.assertTrue(all(row["route"]["api_upstream"] == "deepseek" for row in explained["data"]["stages"]))
+
+                calls: list[str] = []
+                coder_output = {
+                    "summary": "Fix addition",
+                    "changes": [{"path": "src/calc.py", "content": "def add(a: int, b: int) -> int:\n    return a + b\n"}],
+                    "claimed_steps": ["fix-add"], "claimed_outcomes": ["ac-add-sum"],
+                    "claimed_effects": ["modify"], "claimed_checks": [], "unresolved_work": [],
+                }
+
+                def exchange(actual_provider, actual_model, request, *, credential, timeout_seconds):
+                    self.assertEqual((actual_provider, actual_model), (provider, model))
+                    self.assertEqual(credential, "synthetic-key")
+                    self.assertGreater(timeout_seconds, 0)
+                    if provider == "openai":
+                        self.assertEqual(request["max_output_tokens"], 256)
+                        self.assertIs(request["store"], False)
+                        self.assertEqual(request["text"]["format"]["type"], "json_schema")
+                        prompt = request["input"]
+                    elif provider == "gemini":
+                        self.assertEqual(request["generationConfig"]["maxOutputTokens"], 256)
+                        self.assertEqual(request["generationConfig"]["responseMimeType"], "application/json")
+                        prompt = request["contents"][0]["parts"][0]["text"]
+                    else:
+                        prompt = request["messages"][0]["content"]
+                        if provider == "openrouter":
+                            self.assertEqual(request["provider"], {
+                                "only": ["deepseek"], "allow_fallbacks": False, "require_parameters": True,
+                            })
+                        else:
+                            self.assertEqual(request["options"]["num_predict"], 256)
+                            self.assertNotIn("format", request)
+                            self.assertIn("JSON output schema:", prompt)
+                    self.assertNotIn("tools", request)
+                    envelope, _ = json.JSONDecoder().raw_decode(prompt.split("STAGE_INPUT_ENVELOPE_JSON:\n", 1)[1])
+                    stage = envelope["stage"]
+                    calls.append(stage)
+                    if stage == "ImplementationPlanner":
+                        output = {"summary": "Fix addition", "scope_summary": ["src/calc.py"], "risks": [],
+                                  "steps": [{"step_id": "fix-add", "description": "Add the two operands",
+                                             "order": 1, "target_paths": ["src/calc.py"],
+                                             "verification_checks": ["unit-calc"]}]}
+                    elif stage == "Coder":
+                        output = copy.deepcopy(coder_output)
+                        if calls.count("Coder") == 1:
+                            output["changes"][0]["content"] = "def add(a: int, b: int) -> int:\n    return a - b + 0\n"
+                        else:
+                            self.assertIsNotNone(envelope["payload"]["targeted_diagnostic"])
+                    else:
+                        self.assertEqual(stage, "SelfReviewer")
+                        # A false clean claim must not mask the independently measured failure.
+                        output = {"summary": "No blocking findings", "clean": True, "findings": []}
+                    encoded = json.dumps(output)
+                    if provider == "openai":
+                        response = {"object": "response", "status": "completed", "model": model,
+                                    "usage": {"input_tokens": 111, "output_tokens": 38},
+                                    "output": [{"type": "message", "role": "assistant", "status": "completed",
+                                                "content": [{"type": "output_text", "text": encoded}]}]}
+                    elif provider == "gemini":
+                        response = {"modelVersion": model, "usageMetadata": {"promptTokenCount": 111},
+                                    "candidates": [{"finishReason": "STOP", "content": {
+                                        "role": "model", "parts": [{"text": encoded}],
+                                    }}]}
+                    elif provider == "openrouter":
+                        response = {"model": model, "provider": "DeepSeek",
+                                    "usage": {"prompt_tokens": 111, "cost": 0.00123},
+                                    "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": encoded}}]}
+                    else:
+                        response = {"model": model, "done": True, "done_reason": "stop", "prompt_eval_count": 111,
+                                    "message": {"role": "assistant", "content": encoded}}
+                    return json.dumps(response).encode()
+
+                environment = {adapter.credential: "synthetic-key"}
+                out = root / "candidate"
+                with mock.patch.dict(os.environ, environment), mock.patch("code_sensei.staged_api._exchange", side_effect=exchange):
+                    rc, result = cli([*prefix, "run", *args, "--base-commit", base, "--task", str(task),
+                                      "--run-id", run_id, "--key", "api-stage", "--worktree-output", str(out)])
+                self.assertEqual(rc, 0, result)
+                data = result["data"]
+                self.assertTrue(data["verified_pass"])
+                self.assertEqual(data["repairs_performed"], 1)
+                self.assertEqual(calls, ["ImplementationPlanner", "Coder", "SelfReviewer", "Coder", "SelfReviewer"])
+                receipt = data["stage_receipts"]["Coder"]["receipts"][-1]
+                self.assertEqual(receipt["requested_route"]["api_profile"], adapter.profile)
+                self.assertEqual(receipt["observed_route"], {"provider": provider, "model": model})
+                self.assertEqual(receipt["usage_cost"]["usage"]["input_tokens"], 111)
+                self.assertEqual(receipt["usage_cost"]["total_cost_usd"], "0.00123" if provider == "openrouter" else "unknown")
+                self.assertEqual(_git(out, "diff", "--name-only", base, "HEAD"), "src/calc.py")
+                self.assertEqual(_git(repo, "status", "--porcelain"), "")
+                for flag in ("qa_passed", "native_review_approved", "delivery_authorized"):
+                    self.assertFalse(data["handoff"][flag])
+                with mock.patch("code_sensei.staged_api._exchange", side_effect=AssertionError("no replay request")) as send:
+                    rc, replay = cli([*prefix, "replay", "--run-id", run_id, "--json"])
+                self.assertEqual(rc, 0, replay)
+                send.assert_not_called()
+                self.assertEqual(replay["data"]["new_model_calls"], 0)
+                self.assertEqual(replay["data"]["handoff"]["digest"], data["handoff"]["digest"])
+
+    def test_staged_api_rejects_incomplete_surrogate_or_wrong_model_output(self):
+        from code_sensei.staged_api import _decode
+        base = {"model": "fixture", "done": True, "done_reason": "stop",
+                "message": {"role": "assistant", "content": '{"clean":true}'}}
+        for response in (
+            dict(base, done_reason="length"), dict(base, model="other-model"), dict(base, done=False),
+            dict(base, message={"role": "assistant", "content": "\ud800"}),
+            dict(base, message={"role": "assistant", "content": '{"clean":true,"clean":false}'}),
+            dict(base, message={"role": "assistant", "content": '{"clean":true}', "tool_calls": [{}]}),
+        ):
+            with self.subTest(response=response), self.assertRaises(CodeSenseiError) as caught:
+                _decode("cloud-ollama", json.dumps(response).encode(), model="fixture", credential="synthetic-key")
+            self.assertEqual(caught.exception.code, "stage_output_incomplete")
+            self.assertEqual(caught.exception.effect_outcome, "unknown")
+
+    def test_staged_api_requires_explicit_matching_response_model(self):
+        from code_sensei.staged_api import _decode
+
+        model = "fixture-model"
+        encoded = '{"clean":true}'
+        message = {"role": "assistant", "content": encoded}
+        envelopes = {
+            "openai": {"object": "response", "status": "completed", "output": [
+                {"type": "message", "role": "assistant", "status": "completed",
+                 "content": [{"type": "output_text", "text": encoded}]},
+            ]},
+            "gemini": {"candidates": [{"finishReason": "STOP",
+                                       "content": {"role": "model", "parts": [{"text": encoded}]}}]},
+            "openrouter": {"provider": "DeepSeek", "choices": [{"finish_reason": "stop", "message": message}]},
+            "cloud-ollama": {"done": True, "done_reason": "stop", "message": message},
+        }
+        for provider, envelope in envelopes.items():
+            field = "modelVersion" if provider == "gemini" else "model"
+            upstream = "deepseek" if provider == "openrouter" else None
+            with self.subTest(provider=provider, case="matching"):
+                decoded = _decode(provider, json.dumps(envelope | {field: model}).encode(), model=model,
+                                  credential="synthetic-key", upstream=upstream)
+                self.assertEqual(decoded["observed_route"], {"provider": provider, "model": model})
+            cases = {"omitted": {}, "null": {field: None}, "mismatched": {field: "other-model"}}
+            for case, fields in cases.items():
+                with self.subTest(provider=provider, case=case):
+                    with self.assertRaises(CodeSenseiError) as caught:
+                        _decode(provider, json.dumps(envelope | fields).encode(), model=model,
+                                credential="synthetic-key", upstream=upstream)
+                    self.assertEqual(caught.exception.code, "stage_output_incomplete")
+                    self.assertEqual(caught.exception.effect_outcome, "unknown")
+
+    def test_staged_openrouter_requires_matching_response_provider(self):
+        from code_sensei.staged_api import _decode
+
+        model = "deepseek/deepseek-v4.1-flash"
+        base = {"model": model, "choices": [{"finish_reason": "stop",
+                "message": {"role": "assistant", "content": '{"clean":true}'}}]}
+        decoded = _decode("openrouter", json.dumps(base | {"provider": "DeepSeek"}).encode(),
+                          model=model, credential="synthetic-key", upstream="deepseek")
+        self.assertEqual(decoded["observed_route"],
+                         {"provider": "openrouter", "model": model})
+        for case, payload in (
+            ("missing", base),
+            ("null", base | {"provider": None}),
+            ("wrong_provider", base | {"provider": "Together"}),
+            ("blank_provider", base | {"provider": "  "}),
+        ):
+            with self.subTest(case=case), self.assertRaises(CodeSenseiError) as caught:
+                _decode("openrouter", json.dumps(payload).encode(),
+                        model=model, credential="synthetic-key", upstream="deepseek")
+            self.assertEqual((caught.exception.code, caught.exception.effect_outcome),
+                             ("stage_output_incomplete", "unknown"))
+        # Ambiguous "Google" must not satisfy either distinct Google upstream slug.
+        for slug, exact_label in (
+            ("google-ai-studio", "Google AI Studio"),
+            ("google-vertex", "Google Vertex"),
+        ):
+            ok = _decode("openrouter", json.dumps(base | {"provider": exact_label}).encode(),
+                         model=model, credential="synthetic-key", upstream=slug)
+            self.assertEqual(ok["observed_route"], {"provider": "openrouter", "model": model})
+            for rejected in ("Google", "Google Vertex" if slug == "google-ai-studio" else "Google AI Studio"):
+                with self.subTest(slug=slug, rejected=rejected), self.assertRaises(CodeSenseiError):
+                    _decode("openrouter", json.dumps(base | {"provider": rejected}).encode(),
+                            model=model, credential="synthetic-key", upstream=slug)
+
+    def test_staged_openrouter_model_routers_refuse_before_exchange(self):
+        from code_sensei.staged_api import dispatch_stage_api, validate_api_route
+
+        for model in (
+            "openrouter/auto", "openrouter/auto-beta", "openrouter/auto-code",
+            "openrouter/free", "openrouter/pareto-code", "openrouter/fusion",
+            "openrouter/fusion-flash", "openrouter/fusion-flash:free",
+            "nvidia/switchyard", "typesafe/jev-router", "OpenRouter/Auto:free",
+            "openai/auto", "anthropic/auto", "Anthropic/Auto:free",
+            "deepseek/deepseek-v4.1-flash:online", "deepseek/deepseek-v4.1-flash:free",
+            "openrouter/horizon-beta:online",
+            "deepseek/deepseek-v4.1-flash@preset/search",
+            "openrouter/horizon-beta@preset/team-routing",
+        ):
+            with self.subTest(model=model), mock.patch("code_sensei.staged_api._exchange") as send:
+                with self.assertRaises(CodeSenseiError) as caught:
+                    dispatch_stage_api("openrouter", model, "synthetic prompt", {"type": "object"},
+                                       timeout_seconds=5, max_input_bytes=4096, upstream="deepseek")
+                self.assertEqual((caught.exception.code, caught.exception.effect_outcome),
+                                 ("stage_route_unavailable", "not_sent"))
+                send.assert_not_called()
+        for model in ("deepseek/deepseek-v4.1-flash", "openrouter/horizon-beta"):
+            with self.subTest(concrete_model=model):
+                self.assertEqual(validate_api_route("openrouter", model, {"upstream": "deepseek"})["api_upstream"],
+                                 "deepseek")
+
+    def test_staged_api_refuses_active_credential_in_outbound_request(self):
+        from code_sensei.staged_api import API_ROUTES, dispatch_stage_api
+
+        models = {"openai": "gpt-6.2-sol", "gemini": "gemini-2.5-flash",
+                  "openrouter": "deepseek/deepseek-v4.1-flash", "cloud-ollama": "fixture-model"}
+        for provider, model in models.items():
+            binding = API_ROUTES[provider].credential
+            for credential in ("synthetic-account-credential", "synthetic\\bkey", "synthetic\\nkey",
+                               "synthetic\\tkey", "synthetic\\\\key", 'synthetic"key'):
+                cases = [
+                    ("task contains " + credential, {"type": "object"}),
+                    ("ordinary task", {"type": "object", "properties": {credential: {"type": "string"}}}),
+                    (json.dumps({"task": credential}), {"type": "object"}),
+                    (json.dumps({"source": json.dumps({"task": credential})}), {"type": "object"}),
+                ]
+                if "\\" not in credential:
+                    cases.append(("task contains \\u0073" + credential[1:], {"type": "object"}))
+                for prompt, schema in cases:
+                    with self.subTest(provider=provider, credential=credential, prompt=prompt), \
+                         mock.patch.dict(os.environ, {binding: credential}), \
+                         mock.patch("code_sensei.staged_api._exchange") as send:
+                        with self.assertRaises(CodeSenseiError) as caught:
+                            dispatch_stage_api(provider, model, prompt, schema, timeout_seconds=5,
+                                               max_input_bytes=4096,
+                                               upstream="deepseek" if provider == "openrouter" else None)
+                        self.assertEqual((caught.exception.code, caught.exception.effect_outcome),
+                                         ("sanitization_rejected", "not_sent"))
+                        self.assertNotIn(credential, str(caught.exception))
+                        send.assert_not_called()
+
+    def test_staged_gemini_refuses_active_credential_in_request_target(self):
+        from code_sensei.staged_api import dispatch_stage_api
+
+        model = "gemini-2.5-flash-001"
+        with mock.patch.dict(os.environ, {"GEMINI_API_KEY": model}), \
+             mock.patch("code_sensei.staged_api._exchange") as send:
+            with self.assertRaises(CodeSenseiError) as caught:
+                dispatch_stage_api("gemini", model, "ordinary task", {"type": "object"},
+                                   timeout_seconds=5, max_input_bytes=4096)
+            self.assertEqual((caught.exception.code, caught.exception.effect_outcome),
+                             ("sanitization_rejected", "not_sent"))
+            self.assertNotIn(model, str(caught.exception))
+            send.assert_not_called()
+
+    def test_staged_api_rejects_credential_reconstructed_at_both_json_layers(self):
+        from code_sensei.staged_api import _decode
+
+        credential = "synthetic-account-credential"
+        model = "fixture-model"
+        for stage_output in ({"summary": credential}, {"field-" + credential: "ordinary"}):
+            response = {"model": model, "done": True, "done_reason": "stop",
+                        "message": {"role": "assistant", "content": json.dumps(stage_output)}}
+            for layer in (1, 2):
+                raw = json.dumps(response).replace(credential, "\\" * layer + "u0073" + credential[1:])
+                self.assertNotIn(credential, raw)
+                with self.subTest(stage_output=stage_output, layer=layer), self.assertRaises(CodeSenseiError) as caught:
+                    _decode("cloud-ollama", raw.encode(), model=model, credential=credential)
+                self.assertEqual((caught.exception.code, caught.exception.effect_outcome),
+                                 ("stage_output_incomplete", "unknown"))
+                self.assertNotIn(credential, str(caught.exception))
+        for extra in ({"metadata": credential}, {"metadata-" + credential: "ordinary"}):
+            response = {"model": model, "done": True, "done_reason": "stop",
+                        "message": {"role": "assistant", "content": '{"summary":"ordinary"}'}, **extra}
+            raw = json.dumps(response).replace(credential, "\\u0073" + credential[1:])
+            self.assertNotIn(credential, raw)
+            with self.subTest(envelope_extra=extra), self.assertRaises(CodeSenseiError) as caught:
+                _decode("cloud-ollama", raw.encode(), model=model, credential=credential)
+            self.assertEqual((caught.exception.code, caught.exception.effect_outcome),
+                             ("stage_output_incomplete", "unknown"))
+            self.assertNotIn(credential, str(caught.exception))
+        concealed_values = (
+            "\\u0073" + credential[1:],
+            "\\\\u0073" + credential[1:],
+            "\\u005cu0073" + credential[1:],
+            "\\" * 64 + "u0073" + credential[1:],
+            "\\u005c" + "u005c" * 32 + "u0073" + credential[1:],
+        )
+        for concealed in concealed_values:
+            for stage_output in ({"summary": concealed}, {"field-" + concealed: "ordinary"}):
+                response = {"model": model, "done": True, "done_reason": "stop",
+                            "message": {"role": "assistant", "content": json.dumps(stage_output)}}
+                raw = json.dumps(response)
+                self.assertNotIn(credential, raw)
+                with self.subTest(concealed=concealed, stage_output=stage_output), self.assertRaises(CodeSenseiError) as caught:
+                    _decode("cloud-ollama", raw.encode(), model=model, credential=credential)
+                self.assertEqual((caught.exception.code, caught.exception.effect_outcome),
+                                 ("stage_output_incomplete", "unknown"))
+                self.assertNotIn(credential, str(caught.exception))
+        ordinary = {"model": model, "done": True, "done_reason": "stop",
+                    "message": {"role": "assistant", "content": json.dumps({"summary": "ordinary \\u006eote"})}}
+        self.assertEqual(_decode("cloud-ollama", json.dumps(ordinary).encode(), model=model,
+                                 credential=credential)["output"], {"summary": "ordinary \\u006eote"})
+
+    def test_staged_api_rejects_backslash_credential_in_decoded_result(self):
+        from code_sensei.staged_api import _decode
+
+        for credential in ("synthetic\\bkey", "synthetic\\nkey", "synthetic\\\\key"):
+            response = {"model": "fixture", "done": True, "done_reason": "stop",
+                        "message": {"role": "assistant", "content": json.dumps({"summary": credential})}}
+            with self.subTest(credential=credential), self.assertRaises(CodeSenseiError) as caught:
+                _decode("cloud-ollama", json.dumps(response).encode(), model="fixture", credential=credential)
+            self.assertEqual((caught.exception.code, caught.exception.effect_outcome),
+                             ("stage_output_incomplete", "unknown"))
+            self.assertNotIn(credential, str(caught.exception))
+
+    def test_staged_http_worker_requires_verified_connect_before_post(self):
+        from ssl import SSLCertVerificationError
+        from types import SimpleNamespace
+        from code_sensei.staged_api import _http_worker
+
+        packet = {"provider": "cloud-ollama", "model": "deepseek-v4.1-flash:1214",
+                  "credential": "synthetic-key", "timeout_seconds": 10, "request": {"stream": False}}
+        stdin = SimpleNamespace(buffer=io.BytesIO(json.dumps(packet).encode()))
+        stdout = SimpleNamespace(buffer=io.BytesIO())
+        with (mock.patch("code_sensei.staged_api.sys.stdin", stdin),
+              mock.patch("code_sensei.staged_api.sys.stdout", stdout),
+              mock.patch("code_sensei.staged_api.http.client.HTTPSConnection") as factory):
+            connection = factory.return_value
+            connection.connect.side_effect = SSLCertVerificationError("certificate validation refused")
+            self.assertEqual(_http_worker(), 2)
+            factory.assert_called_once_with("ollama.com", timeout=10)
+            connection.request.assert_not_called()
+            connection.close.assert_called_once()
+            self.assertEqual(stdout.buffer.getvalue(), b"")
+
+        stdin.buffer.seek(0)
+        with (mock.patch("code_sensei.staged_api.sys.stdin", stdin),
+              mock.patch("code_sensei.staged_api.sys.stdout", stdout),
+              mock.patch("code_sensei.staged_api.http.client.HTTPSConnection") as factory):
+            connection = factory.return_value
+            response = connection.getresponse.return_value.__enter__.return_value
+            response.status = 302
+            self.assertEqual(_http_worker(), 0)
+            connection.connect.assert_called_once()
+            connection.request.assert_called_once_with(
+                "POST", "/api/chat", b'{"stream":false}',
+                {"Content-Type": "application/json", "Accept": "application/json",
+                 "Authorization": f"Bearer {packet['credential']}"},
+            )
+            response.read.assert_not_called()
+            self.assertEqual(stdout.buffer.getvalue(), b"302\n")
+
+    def test_staged_http_worker_refuses_truncated_or_invalid_declared_body(self):
+        from http.client import HTTPResponse
+        from types import SimpleNamespace
+        from code_sensei.staged_api import _http_worker
+
+        packet = {"provider": "cloud-ollama", "model": "deepseek-v4.1-flash:1214",
+                  "credential": "synthetic-key", "timeout_seconds": 10, "request": {"stream": False}}
+        body = b'{"done":true}'
+        complete = f"Content-Length: {len(body)}"
+        for headers, accepted in (
+            (complete, True),
+            ("", False),
+            (f"Content-Length: {len(body) + 4}", False),
+            ("Content-Length: invalid", False),
+            (complete + "\r\nContent-Length: 999", False),
+            (complete + "\r\n" + complete, False),
+            (complete + "\r\nTransfer-Encoding: chunked", False),
+        ):
+            with self.subTest(headers=headers):
+                # Use the real HTTP parser against peer headers, a valid JSON
+                # prefix, and immediate EOF.
+                head = "\r\n".join(("HTTP/1.1 200 OK", *headers.splitlines(), "", ""))
+                raw = head.encode() + body
+                response = HTTPResponse(SimpleNamespace(makefile=lambda _mode: io.BytesIO(raw)))
+                response.begin()
+                stdin = SimpleNamespace(buffer=io.BytesIO(json.dumps(packet).encode()))
+                stdout = SimpleNamespace(buffer=io.BytesIO())
+                with (mock.patch("code_sensei.staged_api.sys.stdin", stdin),
+                      mock.patch("code_sensei.staged_api.sys.stdout", stdout),
+                      mock.patch("code_sensei.staged_api.http.client.HTTPSConnection") as factory):
+                    factory.return_value.getresponse.return_value = response
+                    self.assertEqual(_http_worker(), 0 if accepted else 1)
+                    self.assertEqual(stdout.buffer.getvalue(), b"200\n" + body if accepted else b"")
+
+    @unittest.skipUnless(os.name == "posix", "stage API worker requires the owned POSIX runtime")
+    def test_installed_staged_api_worker_entry_refuses_before_connect(self):
+        import sys
+        from code_sensei.process import minimal_environment, run_bounded
+
+        # This is the installed child entry point and actual supervision, not
+        # a direct call into the parent. Invalid provider cannot construct a
+        # connection, and a missing module would produce nonempty stderr.
+        with tempfile.TemporaryDirectory(dir=self.root) as cwd:
+            result = run_bounded(
+                [sys.executable, "-I", "-B", "-m", "code_sensei.staged_api"], cwd=cwd,
+                stdin=b'{"provider":"not-a-transport"}', env=minimal_environment(),
+                timeout_seconds=10, max_output_bytes=4096,
+            )
+        self.assertEqual((result.exit_code, result.stdout, result.stderr), (1, b"", b""))
+        self.assertTrue(result.termination_confirmed and result.group_termination_confirmed)
+        self.assertFalse(result.output_limited)
+
+    @unittest.skipUnless(os.name == "posix", "stage API worker requires the owned POSIX runtime")
+    def test_installed_staged_api_exchange_returns_complete_framed_response(self):
+        import sys
+        from code_sensei.process import run_bounded
+        from code_sensei.staged_api import _exchange
+
+        body = b'{"message":"r\xc3\xa9ponse"}'
+        child = r"""
+import http.client
+import io
+import runpy
+import socket
+import sys
+from types import SimpleNamespace
+
+
+def unexpected_connection(*args, **kwargs):
+    raise AssertionError("the test peer is in memory")
+
+
+class FixturePeer:
+    def __init__(self, host, *, timeout):
+        assert (host, timeout) == ("ollama.com", 10)
+        self.connected = False
+        self.sent = False
+
+    def connect(self):
+        self.connected = True
+
+    def request(self, method, path, body, headers):
+        assert self.connected and not self.sent
+        assert (method, path, body) == ("POST", "/api/chat", b'{"prompt":"fixture request"}')
+        self.sent = True
+
+    def getresponse(self):
+        assert self.sent
+        body = bytes.fromhex(sys.argv[1])
+        wire = b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % len(body) + body
+        response = self.response_class(SimpleNamespace(makefile=lambda mode: io.BytesIO(wire)))
+        response.begin()
+        return response
+
+    def close(self):
+        pass
+
+
+socket.create_connection = unexpected_connection
+http.client.HTTPSConnection = FixturePeer
+runpy.run_module("code_sensei.staged_api", run_name="__main__")
+"""
+
+        def supervise_fixture(argv, **options):
+            self.assertEqual(argv, [sys.executable, "-I", "-B", "-m", "code_sensei.staged_api"])
+            # Install the in-memory peer in the child, then run the installed
+            # module with the same isolation flags, pipes and capture.
+            return run_bounded([*argv[:3], "-c", child, body.hex()], **options)
+
+        with mock.patch("code_sensei.staged_api.run_bounded", side_effect=supervise_fixture) as launch:
+            result = _exchange("cloud-ollama", "fixture-model", {"prompt": "fixture request"},
+                               credential="", timeout_seconds=10)
+        launch.assert_called_once()
+        self.assertEqual(result, body)
+        self.assertFalse(Path(launch.call_args.kwargs["cwd"]).exists())
+
+    def test_staged_http_worker_requires_a_complete_chunked_trailer_boundary(self):
+        from http.client import HTTPResponse
+        from types import SimpleNamespace
+        from code_sensei.staged_api import _http_worker
+
+        packet = {"provider": "cloud-ollama", "model": "test-model", "credential": "synthetic-key",
+                  "timeout_seconds": 10, "request": {"stream": False}}
+        body = b'{"done":true}'
+        for size, delimiter, trailers, accepted in (
+            (b"d\r\n", b"\r\n", b"\r\n", True),
+            (b"d\r\n", b"\r\n", b"Proof: verified\r\n\r\n", True),
+            (b"d\r\n", b"\r\n", b"", False),
+            (b"d\r\n", b"\r\n", b"Proof: verified\r\n", False),
+            (b"d\r\n", b"\r\n", b"\n", False),
+            (b"d\r\n", b"xx", b"\r\n", False),
+            (b"d\n", b"\r\n", b"\r\n", False),
+            (b"+d\r\n", b"\r\n", b"\r\n", False),
+        ):
+            with self.subTest(size=size, delimiter=delimiter, trailers=trailers):
+                raw = (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+                       + size + body + delimiter + b"0\r\n" + trailers)
+                stdin = SimpleNamespace(buffer=io.BytesIO(json.dumps(packet).encode()))
+                stdout = SimpleNamespace(buffer=io.BytesIO())
+
+                def response_for_connection():
+                    parser = connection.response_class
+                    parser = parser if isinstance(parser, type) else HTTPResponse
+                    response = parser(SimpleNamespace(makefile=lambda _mode: io.BytesIO(raw)))
+                    response.begin()
+                    return response
+
+                with (mock.patch("code_sensei.staged_api.sys.stdin", stdin),
+                      mock.patch("code_sensei.staged_api.sys.stdout", stdout),
+                      mock.patch("code_sensei.staged_api.http.client.HTTPSConnection") as factory):
+                    connection = factory.return_value
+                    connection.getresponse.side_effect = response_for_connection
+                    self.assertEqual(_http_worker(), 0 if accepted else 1)
+                    self.assertEqual(stdout.buffer.getvalue(), b"200\n" + body if accepted else b"")
+
+    def test_staged_api_exchange_never_accepts_a_redacted_replacement(self):
+        from code_sensei.process import redact
+        from code_sensei.staged_api import _exchange
+
+        credential = "synthetic-account-credential"
+        raw = b'200\n{"text":"unchanged"}'
+
+        def capture(*_args, **kwargs):
+            private = kwargs.get("_capture_private_output")
+            if private is not None:
+                private(raw, b"")
+            public = redact(raw, kwargs["secrets"])
+            return _proc_result(public.decode())
+
+        with mock.patch("code_sensei.staged_api.run_bounded", side_effect=capture):
+            params = ("openai", "test-model", {"input": "test"})
+            self.assertEqual(_exchange(*params, credential=credential, timeout_seconds=10),
+                             b'{"text":"unchanged"}')
+            raw = b'200\n' + json.dumps({"text": "candidate with " + credential}).encode()
+            with self.assertRaises(CodeSenseiError) as caught:
+                _exchange(*params, credential=credential, timeout_seconds=10)
+            self.assertEqual((caught.exception.code, caught.exception.effect_outcome),
+                             ("stage_output_incomplete", "unknown"))
+            self.assertNotIn(credential, str(caught.exception))
+
+    def test_staged_gemini_text_may_have_discarded_thought_signature(self):
+        from code_sensei.staged_api import _decode
+        model = "gemini-2.5-flash"
+        part = {"text": '{"clean":true}', "thoughtSignature": "b3BhcXVl"}
+        response = {"modelVersion": model, "candidates": [{"finishReason": "STOP", "content": {
+            "role": "model", "parts": [part],
+        }}]}
+        result = _decode("gemini", json.dumps(response).encode(), model=model, credential="synthetic-key")
+        self.assertEqual(result["output"], {"clean": True})
+        self.assertNotIn(part["thoughtSignature"], json.dumps(result))
+        for invalid in ({"thought": True}, {"thoughtSignature": {}}, {"functionCall": {"name": "unsafe"}}):
+            part.update(invalid)
+            with self.subTest(invalid=invalid), self.assertRaises(CodeSenseiError):
+                _decode("gemini", json.dumps(response).encode(), model=model, credential="synthetic-key")
+            for key in invalid:
+                part.pop(key)
+            part["thoughtSignature"] = "b3BhcXVl"
+
+    def test_missing_staged_api_credential_refuses_before_earlier_stage_dispatch(self):
+        repo, base = _init_repo(self.root)
+        config = _config()
+        config["stage_overrides"]["SelfReviewer"] = {
+            "provider": "openai", "model": "gpt-6.2-sol", "profile_id": "openai.responses.text.v1",
+            "qualified": True, "route_mode": "live_provider", "capabilities": ["review"],
+        }
+        env = dict(os.environ)
+        env.pop("OPENAI_API_KEY", None)
+        with (mock.patch.dict(os.environ, env, clear=True),
+              mock.patch("code_sensei.staged_runner._dispatch_claude_code",
+                         side_effect=AssertionError("must not dispatch earlier stage")) as earlier,
+              self.assertRaises(CodeSenseiError) as caught):
+            run_staged_workflow(self.store, repository=repo, base_commit=base, config=config,
+                                task=_task(), run_id=str(uuid.uuid4()), operation_key="missing-api-key")
+        self.assertEqual(caught.exception.code, "stage_route_unavailable")
+        self.assertEqual(caught.exception.effect_outcome, "not_sent")
+        earlier.assert_not_called()
+
     def test_full_cycle_with_deliberate_defect_repair_handoff_and_replay(self) -> None:
         repo, base = _init_repo(self.root, with_secret=True)
         run_id = str(uuid.uuid4())

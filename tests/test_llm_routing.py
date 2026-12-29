@@ -53,8 +53,7 @@ llm:
         self.assertEqual(set(data), {"schema", "reasoning_efforts"})
         self.assertEqual(data["schema"], "sensei.code.staged-adapters/1")
         self.assertEqual(set(data["reasoning_efforts"]), {
-            "codex", "claude-code",
-            "gemini-cli", "muse",
+            "codex", "claude-code", "cloud-ollama", "gemini", "gemini-cli", "muse", "openrouter", "openai",
         })
         with self.assertRaises(CodeSenseiError) as missing:
             self.resolve()
@@ -63,8 +62,15 @@ llm:
             self.assertTrue(callable(_stage_dispatcher(provider)))
             for level in levels:
                 with self.subTest(provider=provider, level=level):
-                    selected = self.resolve(native={"provider": provider, "model": "user-model", "reasoning": level})
-                    self.assertEqual(staged_native_effort(selected, {"reasoning:" + level}), level)
+                    first_party_model = "gpt-5.1" if level == "none" else "gpt-6.2-sol"
+                    reasoning = "off" if level == "none" else level
+                    route = {"provider": provider, "model": first_party_model if provider == "openai" else "user-model"}
+                    if provider == "openai" and level in {"xhigh", "max"}:
+                        route["provider_options"] = {provider: {"reasoning_effort": level}}
+                    else:
+                        route["reasoning"] = reasoning
+                    selected = self.resolve(native=route)
+                    self.assertEqual(staged_native_effort(selected, {"reasoning:" + reasoning}), level)
                     with self.assertRaises(CodeSenseiError) as unqualified:
                         staged_native_effort(selected, set())
                     self.assertEqual(unqualified.exception.code, "llm_route_incompatible")
