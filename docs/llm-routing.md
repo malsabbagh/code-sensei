@@ -238,7 +238,8 @@ The OpenRouter staged route admits no model modifier suffixes or combined
 presets, including `:online`, `:free` and `@preset/…`; a variant requires its
 own contract and qualification.
 The active API credential travels only in the authentication header. If the
-final request fields contain it, the stage refuses before dispatch.
+final request fields or request target contain it, the stage refuses before
+dispatch.
 The HTTP response must fit the wire limit and use unambiguous framing. It must
 fully match any declared body length. If process redaction changes the captured
 body, the stage holds rather than decoding the changed bytes. The Gemini API

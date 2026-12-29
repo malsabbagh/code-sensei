@@ -989,6 +989,20 @@ class StagedRunnerTest(unittest.TestCase):
                         self.assertNotIn(credential, str(caught.exception))
                         send.assert_not_called()
 
+    def test_staged_gemini_refuses_active_credential_in_request_target(self):
+        from code_sensei.staged_api import dispatch_stage_api
+
+        model = "gemini-2.5-flash-001"
+        with mock.patch.dict(os.environ, {"GEMINI_API_KEY": model}), \
+             mock.patch("code_sensei.staged_api._exchange") as send:
+            with self.assertRaises(CodeSenseiError) as caught:
+                dispatch_stage_api("gemini", model, "ordinary task", {"type": "object"},
+                                   timeout_seconds=5, max_input_bytes=4096)
+            self.assertEqual((caught.exception.code, caught.exception.effect_outcome),
+                             ("sanitization_rejected", "not_sent"))
+            self.assertNotIn(model, str(caught.exception))
+            send.assert_not_called()
+
     def test_staged_api_rejects_credential_reconstructed_at_both_json_layers(self):
         from code_sensei.staged_api import _decode
 

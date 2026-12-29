@@ -455,8 +455,9 @@ def dispatch_stage_api(
     validate_api_route(provider, model, {"upstream": upstream} if upstream is not None else {})
     credential = _credential(provider)
     request = _request(provider, model, prompt, schema, output_limit=output_limit, effort=effort, upstream=upstream)
-    if _contains_credential(request, credential):
-        _not_sent("sanitization_rejected", "The staged API request contains its active credential.")
+    target = API_ROUTES[provider].path.format(model=model)
+    if _contains_credential(request, credential) or _contains_credential(target, credential):
+        _not_sent("sanitization_rejected", "The staged API request cannot be screened safely.")
     if len(_encode(request)) > max_input_bytes:
         _not_sent("stage_input_capacity", "The complete staged API request exceeds max_input_bytes. No request was sent.")
     response = _exchange(provider, model, request, credential=credential, timeout_seconds=timeout_seconds)
