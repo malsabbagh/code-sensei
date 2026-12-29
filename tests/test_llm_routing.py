@@ -52,7 +52,10 @@ llm:
         data = loads(files("code_sensei.resources").joinpath("llm/staged-adapters-v1.json").read_bytes())
         self.assertEqual(set(data), {"schema", "reasoning_efforts"})
         self.assertEqual(data["schema"], "sensei.code.staged-adapters/1")
-        self.assertEqual(set(data["reasoning_efforts"]), {"codex", "claude-code"})
+        self.assertEqual(set(data["reasoning_efforts"]), {
+            "codex", "claude-code",
+            "gemini-cli", "muse",
+        })
         with self.assertRaises(CodeSenseiError) as missing:
             self.resolve()
         self.assertEqual(missing.exception.code, "llm_route_unconfigured")

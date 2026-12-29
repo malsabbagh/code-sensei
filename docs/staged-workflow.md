@@ -90,7 +90,10 @@ selection uses the stage override first, then `default_route`. A stage binding
 that matches the selected pair owns the role even if a general profile uses
 that pair too. An unqualified or unavailable binding, a missing required
 capability or ambiguous evidence returns `stage_route_unavailable` before
-dispatch. Live runs also check every mandatory dispatcher before planning.
+dispatch. Live runs check every mandatory dispatcher before planning. The offline
+[native CLI previews](llm-routing.md#staged-gemini-and-muse-cli-protocol-previews-offline-only)
+for Gemini and Muse have an explicit live hold, even when specified in a
+named route.
 
 `--available-routes` accepts a JSON array or an object with a `routes` array.
 A named profile matches only a record with the same provider, model and

@@ -33,6 +33,7 @@ import time
 import uuid
 from decimal import Decimal, InvalidOperation
 from functools import wraps
+from functools import partial
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Mapping
 
@@ -62,6 +63,7 @@ from .persona_workflow import (
 )
 from .process import ProcessBoundaryError, minimal_environment, run_bounded
 from .sanitization import SANITIZATION_MODES, SanitizationSession
+from .staged_cli import CLI_PROFILES, dispatch_stage_cli, preflight_cli_route
 from .staged_evidence import (
     DEFAULT_CLAUDE_TURNS, DEFAULT_STAGE_TIMEOUT, StageInputBudget, capacity_error, projected_utf8_pages,
     read_pinned_sources as _read_pinned_source_snippets, source_inventory, wire_digest,
@@ -688,7 +690,8 @@ def _stage_input_fingerprint(
             "route_id": resolved_route["route_id"],
             "harness": req_route.get("harness"),
             "profile_id": req_route.get("profile_id"),
-            **{k: req_route[k] for k in ("reasoning", "native_reasoning_effort") if k in req_route},
+            **{k: req_route[k] for k in ("reasoning", "native_reasoning_effort", "cli_profile", "cli_live_admission")
+               if k in req_route},
         },
         "qualified_skills": qualified_skills,
         "budget": resolved_route.get("budget"),
@@ -1537,12 +1540,31 @@ def _dispatch_codex(
     }
 
 
+def _dispatch_cli(
+    *, provider: str, stage: str, model: str, envelope: dict[str, Any], timeout_seconds: int,
+    output_schema: dict[str, Any] | None = None, system_instruction: str | None = None,
+    reasoning_effort: str | None = None, max_input_bytes: int = MAX_DOCUMENT_BYTES,
+    executable_pin: tuple[str, str] | None = None,
+) -> dict[str, Any]:
+    if executable_pin is not None:
+        _refuse("stage_route_unavailable", "A distinct native CLI requires its own staged admission.")
+    wire_schema = output_schema if output_schema is not None else STAGE_OUTPUT_SCHEMAS[stage]
+    prompt = _format_stage_prompt(stage, envelope, system_instruction=system_instruction)
+    result = dispatch_stage_cli(provider, model, prompt, wire_schema, timeout_seconds=timeout_seconds,
+                                max_input_bytes=max_input_bytes, effort=reasoning_effort)
+    result["output"] = _validate_output_schema(stage, result["output"], output_schema=wire_schema)
+    result["usage_cost"] = _validate_usage_cost(result["usage_cost"], stage)
+    return result
+
+
 def _stage_dispatcher(provider: str) -> Callable[..., dict[str, Any]]:
     """Look up an implementation without choosing a provider or running it."""
     if provider == "claude-code":
         return _dispatch_claude_code
     if provider == "codex":
         return _dispatch_codex
+    if provider in CLI_PROFILES:
+        return partial(_dispatch_cli, provider=provider)
     _refuse("stage_route_unavailable", "The selected provider has no built-in staged dispatcher.")
     raise AssertionError("unreachable")
 
@@ -3225,7 +3247,10 @@ def _run_staged_workflow(
     if stage_executor is None:
         for spec in effective_wf["stages"]:
             if spec["mandatory"]:
-                _stage_dispatcher(resolved_routes[spec["id"]]["provider"])
+                provider = resolved_routes[spec["id"]]["provider"]
+                _stage_dispatcher(provider)
+                if provider in CLI_PROFILES:
+                    preflight_cli_route(provider)
     rec_ctx = _reconcile_ctx or {}
 
     # Validate base_run_id (if supplied) strictly against (repo_label, base_commit)

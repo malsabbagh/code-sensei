@@ -19,6 +19,7 @@ from code_sensei.staged_runner import (
     _dispatch_codex,
     _remove_worktree,
     _run_independent_checks,
+    reconcile_staged_workflow,
     replay_staged_workflow,
     run_staged_workflow,
 )
@@ -737,6 +738,224 @@ class StagedRunnerTest(unittest.TestCase):
                 )
         dispatch.assert_not_called()
         self.assertEqual(caught.exception.code, "stage_route_unavailable")
+
+    @unittest.skipUnless(os.name == "posix", "native stage process ownership requires POSIX")
+    def test_held_native_cli_protocols_with_counted_fixture_and_checkpoint_replay(self):
+        import sys
+        from code_sensei.process import fingerprint
+
+        # No PATH search or operator profile can open this gate. The private
+        # test binding selects a synthetic executable for the real argv and
+        # output decoders. No native vendor login is used.
+        launcher = """
+import json, sys
+from pathlib import Path
+
+def opt(name):
+    return sys.argv[sys.argv.index(name)+1]
+
+if PROVIDER == "muse":
+    session = opt("--session-id")
+    model = opt("--model")
+    assert opt("--reasoning-effort") == "high"
+    assert opt("--max-model-steps") == "1"
+    assert opt("--permission-profile") == ":read-only"
+    assert {"--disable-shell", "--disable-write"} <= set(sys.argv)
+    header = Path(opt("--prompt-file")).read_text()
+    assert json.loads(Path(opt("--output-schema")).read_text())["additionalProperties"] is False
+else:
+    assert opt("--output-format") == "json"
+    assert opt("-p") == "Use the supplied stdin context only. Return one JSON object matching the supplied stage schema."
+    model = opt("--model")
+    header = sys.stdin.read()
+assert model == MODEL
+stage = json.JSONDecoder().raw_decode(header.split("STAGE_INPUT_ENVELOPE_JSON:\\n", 1)[1])[0]["stage"]
+with (Path(__file__).parent / "launches").open("a") as f:
+    f.write(stage + "\\n")
+outputs = {
+ "ImplementationPlanner": {"summary":"Fix addition","scope_summary":["src/calc.py"],"risks":[],
+   "steps":[{"step_id":"fix-add","description":"Add operands","order":1,"target_paths":["src/calc.py"],
+             "verification_checks":["unit-calc"]}]},
+ "protocol-advice": {"summary":"Check addition","notes":["Use existing unit check"],"risks":[],"constraints":[],
+                     "questions":[],"limitations":[]},
+ "Coder": {"summary":"Add operands","changes":[{"path":"src/calc.py","content":"def add(a: int, b: int) -> int:\\n    return a + b\\n"}],
+           "claimed_steps":["fix-add"],"claimed_outcomes":["ac-add-sum"],"claimed_effects":["modify"],
+           "claimed_checks":[],"unresolved_work":[]},
+ "SelfReviewer": {"summary":"Addition implemented","clean":True,"findings":[]},
+}
+if stage == "Coder" and (Path(__file__).parent / "mutate-code-capture").exists():
+    outputs[stage]["changes"][0]["content"] += "# " + "sk-" + "fixtureonlynotacredential" + "\\n"
+result = json.dumps(outputs[stage])
+if PROVIDER == "muse":
+    run = {"kind":"run","id":"synthetic-test-run"}
+    base = {"schema_version":1,"stream":{"kind":"session","id":session}}
+    print(json.dumps(base | {"sequence":1,"payload_type":"session.run.linked","payload":{"run_stream":run}}))
+    print(json.dumps(base | {"sequence":2,"payload_type":"run.terminal.completed","payload":{
+        "kind":"run_terminal","terminal":"completed","run_stream":run,"text": result,
+    }}))
+else:
+    print(json.dumps({"response":result,"stats":{
+        "models":{MODEL:{"api":{"totalRequests":1,"totalErrors":0},"tokens":{"prompt":32,"candidates":16}}},
+        "tools":{"totalCalls":0,"byName":{}},"files":{"totalLinesAdded":0,"totalLinesRemoved":0},
+    }}))
+"""
+        from code_sensei.persona_workflow import DEFAULT_RECIPE_ID, OVERLAY_SCHEMA, explain_staged_workflow
+
+        class Crash(BaseException):
+            pass
+
+        for provider, model, error in (
+            ("gemini-cli", "gemini-2.5-flash", "stage_route_unavailable"),
+            ("muse", "muse-wonder-full-1.0", "provider_context_exclusion_unsupported"),
+        ):
+            with self.subTest(provider=provider):
+                root = self.root / provider
+                root.mkdir()
+                repo, base = _init_repo(root)
+                fixture = root / "fixture-cli"
+                fixture.write_text(f"#!{sys.executable}\nPROVIDER = {provider!r}\nMODEL = {model!r}\n" + launcher)
+                fixture.chmod(0o700)
+                launches = root / "launches"
+                route = {
+                    "provider": provider, "model": model, "profile_id": provider + "-fixture",
+                    "qualified": True, "route_mode": "live_provider",
+                    "capabilities": ["plan", "edit", "review", "structured_output"]
+                                    + (["reasoning:high"] if provider == "muse" else []),
+                    **({"reasoning": "high"} if provider == "muse" else {}),
+                }
+                cfg = {"schema": STAGE_CONFIG_SCHEMA_V2, "default_route": route}
+                overlay = {
+                    "schema": OVERLAY_SCHEMA, "recipe": DEFAULT_RECIPE_ID,
+                    "add": [{"id": "protocol-advice", "before": "Coder", "kind": "advisory/1",
+                             "reads": ["prepared.acceptance"], "deliver_to": "Coder.advice"}],
+                }
+                desc = explain_staged_workflow(cfg, overlay=overlay, workflow_version=2)
+                self.assertTrue(all(s["route"]["cli_live_admission"] == "held" for s in desc["stages"]))
+                self.assertEqual(desc["invariants"]["calls_performed"], 0)
+                kwargs = dict(repository=repo, base_commit=base, config=cfg, task=_task(),
+                              run_id=str(uuid.uuid4()), operation_key="native", max_repairs=0, overlay=overlay,
+                              worktree_output=root / "candidate")
+                with Store(root / "state") as store, self.assertRaises(CodeSenseiError) as caught:
+                    run_staged_workflow(store, **kwargs)
+                self.assertEqual((caught.exception.code, caught.exception.effect_outcome), (error, "not_sent"))
+                self.assertFalse(launches.exists())
+
+                def stop(event, _entry):
+                    if event == "after_result_before_receipt:Coder":
+                        raise Crash
+
+                with mock.patch("code_sensei.staged_cli.native_cli_binding", return_value=(str(fixture), fingerprint(fixture))):
+                    with Store(root / "state") as store, self.assertRaises(Crash):
+                        run_staged_workflow(store, **kwargs, _checkpoint_hook=stop)
+                    self.assertEqual(launches.read_text().splitlines(),
+                                     ["ImplementationPlanner", "protocol-advice", "Coder"])
+                    with Store(root / "state") as store:
+                        result = reconcile_staged_workflow(store, **kwargs)
+                self.assertTrue(result["verified_pass"], result)
+                self.assertEqual(result["new_model_calls"], 1)
+                self.assertEqual(launches.read_text().splitlines(),
+                                 ["ImplementationPlanner", "protocol-advice", "Coder", "SelfReviewer"])
+                self.assertEqual(_git(root / "candidate", "diff", "--name-only", base, "HEAD"), "src/calc.py")
+                self.assertFalse(result["handoff"]["delivery_authorized"])
+                receipt = result["stage_receipts"]["Coder"]["receipts"][-1]
+                self.assertEqual(receipt["requested_route"]["model"], model)
+                self.assertEqual(receipt["observed_route"], "unknown")
+                with Store(root / "state") as store, mock.patch(
+                    "code_sensei.staged_cli.native_cli_binding", side_effect=AssertionError("must not resolve or relaunch")
+                ):
+                    for _ in range(2):
+                        replay = replay_staged_workflow(store, run_id=kwargs["run_id"])
+                        self.assertEqual(replay["new_model_calls"], 0)
+                        self.assertEqual(replay["handoff"]["digest"], result["handoff"]["digest"])
+                self.assertEqual(len(launches.read_text().splitlines()), 4)
+
+                # This fixture emits valid typed JSON even after the process
+                # redactor changes Coder's replacement text. Never accept or
+                # checkpoint the changed response as the original proposal.
+                (root / "mutate-code-capture").touch()
+                other = kwargs | {"run_id": str(uuid.uuid4()), "operation_key": "redacted-coder",
+                                  "worktree_output": root / "redacted-candidate"}
+                with (mock.patch("code_sensei.staged_cli.native_cli_binding",
+                                 return_value=(str(fixture), fingerprint(fixture))),
+                      Store(root / "state") as store, self.assertRaises(CodeSenseiError) as held):
+                    run_staged_workflow(store, **other)
+                self.assertEqual((held.exception.code, held.exception.effect_outcome),
+                                 ("stage_output_incomplete", "unknown"))
+                self.assertNotIn("fixtureonlynotacredential", str(held.exception))
+                self.assertEqual(launches.read_text().splitlines()[4:],
+                                 ["ImplementationPlanner", "protocol-advice", "Coder"])
+                self.assertFalse((root / "redacted-candidate").exists())
+
+    def test_held_mandatory_native_cli_later_stage_blocks_runnable_planner(self):
+        from code_sensei.staged_cli import preflight_cli_route
+
+        repo, base = _init_repo(self.root)
+        cfg = _config()
+        cfg["stage_overrides"]["SelfReviewer"] = {
+            "provider": "gemini-cli", "model": "gemini-2.5-flash", "profile_id": "synthetic-native",
+            "qualified": True, "route_mode": "live_provider", "capabilities": ["review"],
+        }
+        with (mock.patch("code_sensei.staged_runner._dispatch_claude_code") as earlier,
+              mock.patch("code_sensei.staged_runner.preflight_cli_route", wraps=preflight_cli_route) as preflight,
+              self.assertRaises(CodeSenseiError) as caught):
+            run_staged_workflow(self.store, repository=repo, base_commit=base, config=cfg,
+                                task=_task(), run_id=str(uuid.uuid4()), operation_key="late-held-cli")
+        self.assertEqual((caught.exception.code, caught.exception.effect_outcome),
+                         ("stage_route_unavailable", "not_sent"))
+        preflight.assert_called_once_with("gemini-cli")
+        earlier.assert_not_called()
+
+    def test_native_cli_decoders_hold_on_extra_route_or_incomplete_terminal(self):
+        from code_sensei.staged_cli import _parse_gemini, _parse_muse
+
+        model = "gemini-2.5-flash"
+        headless = {"response": '{"clean":true}', "stats": {
+            "models": {model: {"api": {"totalRequests": 1, "totalErrors": 0}, "tokens": {"prompt": 3}}},
+            "tools": {"totalCalls": 0, "totalSuccess": 0, "totalFail": 0, "byName": {}},
+            "files": {"totalLinesAdded": 0, "totalLinesRemoved": 0},
+        }}
+        self.assertEqual(_parse_gemini(json.dumps(headless).encode(), model), ({"clean": True}, {"input_tokens": 3}))
+        for mutation in ("extra_model", "retry", "tool", "tool_success", "tool_fail", "tool_bool", "error", "malformed"):
+            value = copy.deepcopy(headless)
+            if mutation == "extra_model":
+                value["stats"]["models"]["other-model"] = {}
+            elif mutation == "retry":
+                value["stats"]["models"][model]["api"]["totalRequests"] = 2
+            elif mutation == "tool":
+                value["stats"]["tools"]["totalCalls"] = 1
+            elif mutation == "tool_success":
+                value["stats"]["tools"]["totalSuccess"] = 1
+            elif mutation == "tool_fail":
+                value["stats"]["tools"]["totalFail"] = 1
+            elif mutation == "tool_bool":
+                value["stats"]["tools"]["totalSuccess"] = False
+            elif mutation == "error":
+                value["error"] = {}
+            else:
+                value["response"] = '{"clean":'
+            with self.subTest(mutation=mutation), self.assertRaises(CodeSenseiError):
+                _parse_gemini(json.dumps(value).encode(), model)
+        session = "test-session"
+        frames = [
+            {"sequence": 1, "payload_type": "session.run.linked", "payload": {
+                "run_stream": {"kind": "run", "id": "bound-run"},
+            }},
+            {"sequence": 2, "payload_type": "run.terminal.completed", "payload": {
+                "run_stream": {"kind": "run", "id": "bound-run"}, "kind": "run_terminal",
+                "terminal": "completed", "text": '{"clean":true}',
+            }},
+        ]
+
+        def stream(rows):
+            return b"".join(canonical_bytes({"schema_version": 1, "stream": {"kind": "session", "id": session}}
+                                            | row) + b"\n" for row in rows)
+
+        self.assertEqual(_parse_muse(stream(frames), session, "muse-wonder-full-1.0"), {"clean": True})
+        for raw in (stream(frames[:1]), stream(frames)[:-1], stream(frames + [dict(frames[1], sequence=3)])):
+            with self.assertRaises(CodeSenseiError):
+                _parse_muse(raw, session, "muse-wonder-full-1.0")
+        with self.assertRaises(CodeSenseiError):
+            _parse_muse(stream(frames), "different-session", "muse-wonder-full-1.0")
 
     def test_full_cycle_with_deliberate_defect_repair_handoff_and_replay(self) -> None:
         repo, base = _init_repo(self.root, with_secret=True)

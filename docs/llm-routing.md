@@ -180,6 +180,32 @@ profiles are not a direct first-party OpenAI API-key adapter. Selecting
 `openai-compatible` here does not create that adapter or authorize it.
 
 
+### Staged Gemini and Muse CLI protocol previews (offline only)
+
+`gemini-cli` and `muse` have explicit offline staged protocol profiles, distinct
+from the `gemini` API and standalone Muse. `staged-workflow explain` labels
+these profiles `cli_live_admission: "held"`. Gemini requires a concrete model
+name, not an auto selector. Muse's preview requires
+`muse-wonder-full-1.0` and an explicit supported native effort on that route.
+
+Offline verification uses counted executable fixtures, not real account
+auth. The [Gemini headless JSON](https://geminicli.com/docs/cli/headless/)
+decoder accepts one strict stage result and rejects extra models, reported
+requests, roles, errors, and tool or file effects. Gemini's model-statistics
+key is not independent identity evidence. Muse's staged decoder accepts one
+complete terminal response bound to the selected synthetic session and run,
+then validates the text against the stage schema rather than a standalone
+file-change envelope. Neither preview claims an observed upstream model or
+cost from those records. If process redaction would silently change a stage
+response, the preview holds instead of decoding changed bytes.
+
+A mandatory held route stops execution before an earlier stage can dispatch.
+An installed CLI, account, or `qualified: true` setting cannot open this gate.
+Live execution and isolation have not been qualified; Muse's unsupported
+context exclusion stays a refusal. The existing standalone Muse, staged
+Codex, and staged Claude routes are unchanged. Offline recovery reuses the
+original receipts and never relaunches a completed or uncertain call.
+
 ### Offline first-party Responses fixture
 
 The private `integrations.openai_proposal` seam has only an injected synthetic
