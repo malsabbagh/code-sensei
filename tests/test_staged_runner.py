@@ -1323,7 +1323,8 @@ if stage == "Coder" and (Path(__file__).parent / "exit-nonzero").exists():
             },
         }))
         for condition in ({}, {"timed_out": True}, {"termination_confirmed": False},
-                          {"group_termination_confirmed": False}):
+                          {"group_termination_confirmed": False}, {"output_limited": True},
+                          {"cancelled": True}):
             def result_with_capture(*_argv, _capture_private_output, **_options):
                 _capture_private_output(complete.stdout, complete.stderr)
                 return replace(complete, **condition)
