@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from functools import partial
 from pathlib import Path
@@ -495,6 +496,15 @@ payload = json.loads(sys.stdin.read().split("STAGE_INPUT_ENVELOPE_JSON:\n")[1])
 stage = payload["stage"]
 with (root / "calls").open("a") as f:
     f.write(stage + "\n")
+if MODE == "pause_after_launch":
+    import fcntl, time
+    with (root / "fixture-active").open("a") as lifetime:
+        fcntl.flock(lifetime, fcntl.LOCK_EX)
+        (root / "fixture-ready").touch()
+        deadline = time.monotonic() + 30
+        while not (root / "fixture-release").exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+    raise SystemExit(0)
 target = "service.py"
 if MODE == "fix_sibling":
     target = "service/billing.py"
@@ -1705,8 +1715,12 @@ class R6RetryAmplificationPilotTests(unittest.TestCase):
         self.assert_dispatch_held(run_flags, approval, reason="stage_output_incomplete", calls=["ImplementationPlanner"])
         self.assertEqual(git(repo, "status", "--porcelain"), "")
 
+    @unittest.skipUnless(os.name == "posix", "staged process ownership uses POSIX")
     def test_controller_death_after_fixture_dispatch_never_relaunches(self):
+        import fcntl
+
         repo, baseline = build_single_repo_fixture(self.root)
+        write_r6_provider(self.root, mode="pause_after_launch")
         req = make_retry_request(repo, baseline)
         rep = make_retry_report({"app": repo}, req, {"gateway": 0, "service": 2, "http-client": 2})
         args = self.flags(req, rep, {"app": repo})
@@ -1715,33 +1729,53 @@ class R6RetryAmplificationPilotTests(unittest.TestCase):
         run_flags = [*args, "--plan", str(plan_file), "--key", "r6-pilot"]
         approval = self.cli("preview", *run_flags)["approval_sha256"]
         run_flags.extend(["--approve", approval])
-        # Let the real dispatcher launch and reap the synthetic executable,
-        # then kill the controller before it can persist the stage receipt.
-        script = """
-import os, sys
-from code_sensei import staged_runner
-from code_sensei.cli import main
-
-invoke = staged_runner._invoke_stage
-def die_after_dispatch(**kwargs):
-    invoke(**kwargs)
-    os._exit(89)
-
-staged_runner._invoke_stage = die_after_dispatch
-raise SystemExit(main(sys.argv[1:]))
-"""
-        stopped = subprocess.run(
-            [sys.executable, "-B", "-c", script, "--state-dir", str(self.state), "architecture-repair", "run",
-             "--json", *run_flags],
-            env=self.env, capture_output=True, text=True, timeout=90,
-        )
-        self.assertEqual(stopped.returncode, 89, (stopped.stdout, stopped.stderr))
+        # Use the same installed entry point as preview/read/replay. The fake
+        # provider pauses after recording a real launch and before a terminal
+        # result. Kill only the test's controller, then release the fake worker.
+        exe = os.environ.get("ARCHITECTURE_CODE_BIN")
+        cmd = [exe] if exe else [sys.executable, "-B", "-m", "code_sensei"]
+        with subprocess.Popen(
+            [*cmd, "--state-dir", str(self.state), "architecture-repair", "run", "--json", *run_flags],
+            env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        ) as controller:
+            try:
+                deadline = time.monotonic() + 15
+                while not (self.root / "fixture-ready").exists() and controller.poll() is None:
+                    self.assertLess(time.monotonic(), deadline, "synthetic provider did not launch")
+                    time.sleep(0.02)
+                self.assertTrue((self.root / "fixture-ready").exists())
+                self.assertIsNone(controller.poll())
+                controller.kill()
+                controller.wait(timeout=10)
+                self.assertLess(controller.returncode, 0)
+            finally:
+                if controller.poll() is None:
+                    controller.kill()
+                    controller.wait(timeout=10)
+                (self.root / "fixture-release").touch()
+                # The fixture's own lifetime lock is independent of the
+                # controller's output and makes test cleanup observable.
+                lifetime = self.root / "fixture-active"
+                if lifetime.exists():
+                    with lifetime.open("r") as stream:
+                        deadline = time.monotonic() + 10
+                        while True:
+                            try:
+                                fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                                break
+                            except BlockingIOError:
+                                self.assertLess(time.monotonic(), deadline, "synthetic provider did not stop")
+                                time.sleep(0.02)
         held = self.cli("read", "--key", "r6-pilot")
         self.assertEqual(held["state"], "held_unknown")
         replay = self.cli("run", *run_flags, ok=False)
         self.assertEqual(replay["attempt_id"], held["attempt_id"])
         self.assertEqual(replay["new_model_calls"], 0)
-        self.assertNotIn("portable", replay)
+        readback = self.cli("read", "--key", "r6-pilot")
+        self.assertEqual(readback["state"], "held_unknown")
+        self.assertEqual(readback["attempt_id"], held["attempt_id"])
+        self.assertNotIn("portable", readback)
+        self.assertFalse(list(self.state.glob("candidate-*")))
         self.assertEqual(self.calls.read_text().splitlines(), ["ImplementationPlanner"])
 
     def test_coder_touching_client_refused(self):
