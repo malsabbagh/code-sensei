@@ -995,6 +995,19 @@ if stage == "Coder" and (Path(__file__).parent / "exit-nonzero").exists():
                 _parse_muse(raw, session, "muse-wonder-full-1.0")
         with self.assertRaises(CodeSenseiError):
             _parse_muse(stream(frames), "different-session", "muse-wonder-full-1.0")
+        for mutation in ("empty_run", "link_fields", "terminal_fields", "unknown_frame_fields"):
+            rows = copy.deepcopy(frames)
+            if mutation == "empty_run":
+                for row in rows:
+                    row["payload"]["run_stream"]["id"] = ""
+            elif mutation == "link_fields":
+                rows[0]["payload"]["unexpected"] = "link-effect"
+            elif mutation == "terminal_fields":
+                rows[1]["payload"]["unexpected"] = "terminal-effect"
+            else:
+                rows[1]["unexpected"] = {"status": "other"}
+            with self.subTest(mutation=mutation), self.assertRaises(CodeSenseiError):
+                _parse_muse(stream(rows), session, "muse-wonder-full-1.0")
         delta = {"sequence": 2, "payload_type": "run.output.delta", "payload": {"text": "unbound"}}
         for event in (delta, dict(delta, payload=delta["payload"] | {"run_stream": {"kind": "run", "id": "bound-run"}})):
             with self.assertRaises(CodeSenseiError):

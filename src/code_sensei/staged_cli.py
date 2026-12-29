@@ -118,9 +118,13 @@ def _parse_muse(raw: bytes, session: str, model: str) -> dict[str, Any]:
         rows, run = session_records_v1(raw, session, max_records=2048, load_record=loads_stage_wire)
     except (CodeSenseiError, ValueError):
         _refuse("Muse CLI did not report an unambiguous native session and run.")
+    if not run or len(run) > 128 or not run.isprintable():
+        _refuse("Muse CLI did not provide a usable linked run identity.")
     links = 0
     completed = None
     for row in rows:
+        if set(row) != {"schema_version", "stream", "sequence", "payload_type", "payload"}:
+            _refuse("Muse CLI returned an unknown staged frame shape.")
         kind = row.get("payload_type")
         payload = _record(row.get("payload"))
         reference = payload.get("run_stream")
@@ -128,10 +132,12 @@ def _parse_muse(raw: bytes, session: str, model: str) -> dict[str, Any]:
             _refuse("Muse CLI emitted extra output after its terminal result.")
         if kind == "session.run.linked":
             links += 1
-            if links != 1 or reference != {"kind": "run", "id": run}:
+            if links != 1 or set(payload) != {"run_stream"} or reference != {"kind": "run", "id": run}:
                 _refuse("Muse CLI did not bind one native run.")
         elif kind == "run.terminal.completed":
-            if (links != 1 or reference != {"kind": "run", "id": run}
+            required = {"kind", "terminal", "run_stream", "text"}
+            if (links != 1 or not required <= set(payload) or set(payload) - (required | {"model"})
+                    or reference != {"kind": "run", "id": run}
                     or payload.get("kind") != "run_terminal" or payload.get("terminal") != "completed"
                     or ("model" in payload and payload["model"] != model)):
                 _refuse("Muse CLI did not report one matching completed run.")

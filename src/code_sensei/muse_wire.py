@@ -6,8 +6,8 @@ interpretation. Neither primitive authorizes a native provider operation.
 
 from __future__ import annotations
 
-from io import BytesIO
 from pathlib import Path
+import re
 import time
 import uuid
 from typing import Any, Callable
@@ -39,6 +39,19 @@ def native_argv_v1(
     return argv
 
 
+_SESSION_SEPARATORS = re.compile(rb"\r\n|[\r\n]")
+
+
+def _session_lines(raw: bytes):
+    """Mirror bytes.splitlines() without allocating every frame up front."""
+    start = 0
+    for separator in _SESSION_SEPARATORS.finditer(raw):
+        yield raw[start:separator.start()]
+        start = separator.end()
+    if start < len(raw):
+        yield raw[start:]
+
+
 def session_records_v1(
     raw: bytes, session: str, *, max_records: int, load_record: Callable[[bytes], Any],
 ) -> tuple[list[dict[str, Any]], str]:
@@ -47,8 +60,7 @@ def session_records_v1(
     rows = []
     run = None
     sequence = 0
-    for raw_line in BytesIO(raw):
-        line = raw_line.rstrip(b"\r\n")
+    for line in _session_lines(raw):
         if not line:
             continue
         if len(rows) >= max_records:
