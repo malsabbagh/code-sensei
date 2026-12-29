@@ -54,8 +54,6 @@ def sized_response(bundle_digest, size, *, unicode=False):
     return value
 
 
-@unittest.skipUnless(os.name=='posix','Private descriptor staging requires POSIX')
-
 def _run_frames_for_separator():
     from code_sensei.muse_experimental import _session_records
     session = "synthetic-session"
@@ -74,6 +72,8 @@ class MuseWireCompatibilityTest(unittest.TestCase):
         self.assertEqual(records, expected)
         self.assertEqual(run, "fixture-run")
 
+
+@unittest.skipUnless(os.name=='posix','Private descriptor staging requires POSIX')
 class ExperimentalMuseTests(unittest.TestCase):
     def setUp(self):
         self.root=Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()

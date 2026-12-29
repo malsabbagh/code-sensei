@@ -989,7 +989,14 @@ if stage == "Coder" and (Path(__file__).parent / "exit-nonzero").exists():
             return b"".join(canonical_bytes({"schema_version": 1, "stream": {"kind": "session", "id": session}}
                                             | row) + b"\n" for row in rows)
 
-        self.assertEqual(_parse_muse(stream(frames), session, "muse-wonder-full-1.0"), {"clean": True})
+        complete = stream(frames)
+        self.assertEqual(_parse_muse(complete, session, "muse-wonder-full-1.0"), {"clean": True})
+        self.assertEqual(_parse_muse(complete.replace(b"\n", b"\r\n"), session, "muse-wonder-full-1.0"),
+                         {"clean": True})
+        for malformed in (complete.replace(b"\n", b"\r", 1), complete + b"\n",
+                          complete.replace(b"\n", b"\n\n", 1)):
+            with self.assertRaises(CodeSenseiError):
+                _parse_muse(malformed, session, "muse-wonder-full-1.0")
         for raw in (stream(frames[:1]), stream(frames)[:-1], stream(frames + [dict(frames[1], sequence=3)])):
             with self.assertRaises(CodeSenseiError):
                 _parse_muse(raw, session, "muse-wonder-full-1.0")

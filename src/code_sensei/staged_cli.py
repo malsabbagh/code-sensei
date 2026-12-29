@@ -112,8 +112,14 @@ def _parse_gemini(raw: bytes, model: str) -> tuple[dict[str, Any], dict[str, int
 
 
 def _parse_muse(raw: bytes, session: str, model: str) -> dict[str, Any]:
-    if not raw.endswith(b"\n"):
-        _refuse("Muse CLI terminated without a complete native frame.")
+    # The staged profile admits only link + terminal JSONL, not the shared
+    # standalone reader's legacy empty-frame or bare-CR separators.
+    if not raw.endswith(b"\n") or raw.count(b"\n") != 2:
+        _refuse("Muse CLI did not emit exactly two complete staged JSONL frames.")
+    for record in raw[:-1].split(b"\n"):
+        frame = record[:-1] if record.endswith(b"\r") else record
+        if not frame.strip() or b"\r" in frame:
+            _refuse("Muse CLI emitted an empty frame or an unsupported staged delimiter.")
     try:
         rows, run = session_records_v1(raw, session, max_records=2048, load_record=loads_stage_wire)
     except (CodeSenseiError, ValueError):
