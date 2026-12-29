@@ -997,13 +997,19 @@ class StagedRunnerTest(unittest.TestCase):
         packet = {"provider": "cloud-ollama", "model": "test-model", "credential": "synthetic-key",
                   "timeout_seconds": 10, "request": {"stream": False}}
         body = b'{"done":true}'
-        for trailers, accepted in (
-            (b"\r\n", True), (b"Proof: verified\r\n\r\n", True),
-            (b"", False), (b"Proof: verified\r\n", False), (b"\n", False),
+        for size, delimiter, trailers, accepted in (
+            (b"d\r\n", b"\r\n", b"\r\n", True),
+            (b"d\r\n", b"\r\n", b"Proof: verified\r\n\r\n", True),
+            (b"d\r\n", b"\r\n", b"", False),
+            (b"d\r\n", b"\r\n", b"Proof: verified\r\n", False),
+            (b"d\r\n", b"\r\n", b"\n", False),
+            (b"d\r\n", b"xx", b"\r\n", False),
+            (b"d\n", b"\r\n", b"\r\n", False),
+            (b"+d\r\n", b"\r\n", b"\r\n", False),
         ):
-            with self.subTest(trailers=trailers):
+            with self.subTest(size=size, delimiter=delimiter, trailers=trailers):
                 raw = (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
-                       + f"{len(body):x}\r\n".encode() + body + b"\r\n0\r\n" + trailers)
+                       + size + body + delimiter + b"0\r\n" + trailers)
                 stdin = SimpleNamespace(buffer=io.BytesIO(json.dumps(packet).encode()))
                 stdout = SimpleNamespace(buffer=io.BytesIO())
 

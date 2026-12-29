@@ -124,7 +124,28 @@ def _encode(value: Any) -> bytes:
 
 
 class _CompleteHTTPResponse(http.client.HTTPResponse):
-    """Require the final empty trailer line, not just EOF after the last chunk."""
+    """Ensure CPython's bounded reader only returns completely framed chunks."""
+
+    def _get_chunk_left(self) -> int | None:
+        if self.chunk_left == 0:
+            if self._safe_read(2) != b"\r\n":
+                raise http.client.HTTPException("Invalid HTTP data-chunk delimiter.")
+            # The delimiter was consumed above, so read the next size.
+            self.chunk_left = None
+        return super()._get_chunk_left()
+
+    def _read_next_chunk_size(self) -> int:
+        limit = 64 * 1024
+        line = self.fp.readline(limit + 1)
+        if len(line) > limit or not line.endswith(b"\r\n"):
+            raise http.client.HTTPException("Incomplete or oversized HTTP chunk size.")
+        size = line[:-2].partition(b";")[0]
+        if re.fullmatch(rb"[0-9A-Fa-f]+", size) is None:
+            raise http.client.HTTPException("Invalid HTTP chunk size.")
+        value = int(size, 16)
+        if value > MAX_STAGE_WIRE_BYTES:
+            raise http.client.HTTPException("Oversized HTTP chunk.")
+        return value
 
     def _read_and_discard_trailer(self) -> None:
         # CPython's chunk parser calls this only after the terminating zero
