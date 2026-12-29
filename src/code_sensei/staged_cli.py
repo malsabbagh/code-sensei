@@ -124,6 +124,8 @@ def _parse_muse(raw: bytes, session: str, model: str) -> dict[str, Any]:
         rows, run = session_records_v1(raw, session, max_records=2048, load_record=loads_stage_wire)
     except (CodeSenseiError, ValueError):
         _refuse("Muse CLI did not report an unambiguous native session and run.")
+    if len(rows) != 2 or rows[1]["sequence"] != rows[0]["sequence"] + 1:
+        _refuse("Muse CLI staged session frames are not consecutive.")
     if not run.strip() or len(run) > 128 or not run.isprintable():
         _refuse("Muse CLI did not provide a usable linked run identity.")
     links = 0

@@ -757,6 +757,7 @@ def opt(name):
 if PROVIDER == "muse":
     session = opt("--session-id")
     model = opt("--model")
+    assert opt("--provider") == "meta"
     assert opt("--reasoning-effort") == "high"
     assert opt("--max-model-steps") == "1"
     assert opt("--permission-profile") == ":read-only"
@@ -1224,6 +1225,13 @@ if stage == "Coder" and (Path(__file__).parent / "exit-nonzero").exists():
         self.assertEqual(_parse_muse(complete, session, "muse-wonder-full-1.0"), {"clean": True})
         self.assertEqual(_parse_muse(complete.replace(b"\n", b"\r\n"), session, "muse-wonder-full-1.0"),
                          {"clean": True})
+        consecutive = stream([dict(frames[0], sequence=7), dict(frames[1], sequence=8)])
+        self.assertEqual(_parse_muse(consecutive, session, "muse-wonder-full-1.0"), {"clean": True})
+        missing_middle = stream([frames[0], dict(frames[1], sequence=3)])
+        with self.assertRaises(CodeSenseiError) as incomplete:
+            _parse_muse(missing_middle, session, "muse-wonder-full-1.0")
+        self.assertEqual((incomplete.exception.code, incomplete.exception.effect_outcome),
+                         ("stage_output_incomplete", "unknown"))
         for malformed in (complete.replace(b"\n", b"\r", 1), complete + b"\n",
                           complete.replace(b"\n", b"\n\n", 1)):
             with self.assertRaises(CodeSenseiError):
