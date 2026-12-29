@@ -1019,7 +1019,7 @@ if stage == "Coder" and (Path(__file__).parent / "exit-nonzero").exists():
             validator.validate(doc)
             self.assertEqual(doc["stages"][0]["route"]["cli_profile"], profile)
             mutations = ["missing_hold", "missing_profile", "swapped_profile", "unknown_profile",
-                         "ordinary_route", "unnamed", "unqualified", "local_mode", "output_tokens",
+                         "ordinary_route", "unnamed", "unqualified", "local_mode", "output_tokens", "turn_limit",
                          "missing_model", "model_with_newline", "model_with_flag", "model_too_long"]
             mutations += (["missing_effort", "unsupported_effort", "missing_effort_capability", "conflicting_reasoning"]
                           if provider == "muse" else ["unexpected_effort"])
@@ -1045,6 +1045,10 @@ if stage == "Coder" and (Path(__file__).parent / "exit-nonzero").exists():
                         wire["route_mode"] = "deterministic_local"
                     elif mutation == "output_tokens":
                         wire["budget"]["max_output_tokens"]["requested"] = 12
+                    elif mutation == "turn_limit":
+                        wire["budget"]["max_turns"] = {
+                            "requested": 5, "effective": 5, "default": 5, "source": "default",
+                        }
                     elif mutation == "missing_model":
                         wire.pop("model")
                     elif mutation == "model_with_newline":
@@ -1225,6 +1229,14 @@ if stage == "Coder" and (Path(__file__).parent / "exit-nonzero").exists():
                 _parse_muse(raw, session, "muse-wonder-full-1.0")
         with self.assertRaises(CodeSenseiError):
             _parse_muse(stream(frames), "different-session", "muse-wonder-full-1.0")
+        for terminal_stream in ("missing", None, {"kind": "run", "id": "different-run"}):
+            rows = copy.deepcopy(frames)
+            if terminal_stream == "missing":
+                del rows[1]["payload"]["run_stream"]
+            else:
+                rows[1]["payload"]["run_stream"] = terminal_stream
+            with self.subTest(terminal_stream=terminal_stream), self.assertRaises(CodeSenseiError):
+                _parse_muse(stream(rows), session, "muse-wonder-full-1.0")
         for mutation in ("empty_run", "blank_run", "link_fields", "terminal_fields", "unknown_frame_fields",
                          "wrong_model"):
             rows = copy.deepcopy(frames)
