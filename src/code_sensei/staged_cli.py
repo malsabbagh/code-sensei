@@ -8,12 +8,11 @@ from __future__ import annotations
 
 import hashlib
 import tempfile
-import uuid
 from pathlib import Path
 from typing import Any
 
 from .errors import CodeSenseiError
-from .muse_wire import native_argv_v1, session_records_v1
+from .muse_wire import native_argv_v1, new_session_id_v1, session_records_v1
 from .process import ProcessBoundaryError, fingerprint, minimal_environment, run_bounded
 from .staged_cli_contract import validate_cli_contract
 from .validation import MAX_STAGE_WIRE_BYTES, canonical_bytes, loads_stage_wire
@@ -131,9 +130,6 @@ def _parse_muse(raw: bytes, session: str, model: str) -> dict[str, Any]:
             links += 1
             if links != 1 or reference != {"kind": "run", "id": run}:
                 _refuse("Muse CLI did not bind one native run.")
-        elif kind == "run.output.delta":
-            if links != 1:
-                _refuse("Muse CLI emitted output before binding the native run.")
         elif kind == "run.terminal.completed":
             if (links != 1 or reference != {"kind": "run", "id": run}
                     or payload.get("kind") != "run_terminal" or payload.get("terminal") != "completed"
@@ -171,7 +167,7 @@ def dispatch_stage_cli(
             stdin = (prompt + "\nJSON output schema:\n" + canonical_bytes(schema).decode("utf-8") + "\n").encode("utf-8")
             stdin_size = len(stdin)
         else:
-            session = str(uuid.uuid7())
+            session = new_session_id_v1()
             prompt_file, schema_file = root / "prompt.txt", root / "output-schema.json"
             prompt_bytes = prompt.encode("utf-8")
             schema_bytes = canonical_bytes(schema)

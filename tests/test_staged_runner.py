@@ -995,6 +995,26 @@ if stage == "Coder" and (Path(__file__).parent / "exit-nonzero").exists():
                 _parse_muse(raw, session, "muse-wonder-full-1.0")
         with self.assertRaises(CodeSenseiError):
             _parse_muse(stream(frames), "different-session", "muse-wonder-full-1.0")
+        delta = {"sequence": 2, "payload_type": "run.output.delta", "payload": {"text": "unbound"}}
+        for event in (delta, dict(delta, payload=delta["payload"] | {"run_stream": {"kind": "run", "id": "bound-run"}})):
+            with self.assertRaises(CodeSenseiError):
+                _parse_muse(stream([frames[0], event, dict(frames[1], sequence=3)]), session, "muse-wonder-full-1.0")
+
+    def test_native_muse_framing_never_decodes_past_its_record_ceiling(self):
+        from code_sensei.muse_wire import new_session_id_v1, session_records_v1
+        session = new_session_id_v1()
+        self.assertEqual(uuid.UUID(session).version, 7)
+        calls = 0
+
+        def load_record(_line):
+            nonlocal calls
+            calls += 1
+            return {"schema_version": 1, "stream": {"kind": "session", "id": session},
+                    "sequence": calls, "payload": {"run_stream": {"kind": "run", "id": "synthetic"}}}
+
+        with self.assertRaisesRegex(ValueError, "record count"):
+            session_records_v1(b"{}\n" * 2100, session, max_records=2048, load_record=load_record)
+        self.assertEqual(calls, 2048)
 
     def test_full_cycle_with_deliberate_defect_repair_handoff_and_replay(self) -> None:
         repo, base = _init_repo(self.root, with_secret=True)
