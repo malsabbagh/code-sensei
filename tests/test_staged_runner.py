@@ -1022,7 +1022,8 @@ if stage == "Coder" and (Path(__file__).parent / "exit-nonzero").exists():
             mutations = ["missing_hold", "missing_profile", "swapped_profile", "unknown_profile",
                          "ordinary_route", "unnamed", "unqualified", "local_mode", "output_tokens", "turn_limit",
                          "null_timeout", "zero_timeout",
-                         "missing_model", "model_with_newline", "model_with_flag", "model_too_long"]
+                         "missing_model", "model_with_newline", "model_with_flag", "model_too_long",
+                         "api_profile", "api_upstream"]
             mutations += (["missing_effort", "unsupported_effort", "missing_effort_capability", "conflicting_reasoning"]
                           if provider == "muse" else ["unexpected_effort"])
             for mutation in mutations:
@@ -1061,6 +1062,10 @@ if stage == "Coder" and (Path(__file__).parent / "exit-nonzero").exists():
                         wire["model"] = "-fixture"
                     elif mutation == "model_too_long":
                         wire["model"] = "x" * 257
+                    elif mutation == "api_profile":
+                        wire["api_profile"] = "openai.responses.v1"
+                    elif mutation == "api_upstream":
+                        wire["api_upstream"] = "deepseek"
                     elif mutation == "missing_effort":
                         wire.pop("native_reasoning_effort")
                     elif mutation == "unsupported_effort":
@@ -1073,6 +1078,38 @@ if stage == "Coder" and (Path(__file__).parent / "exit-nonzero").exists():
                         wire["native_reasoning_effort"] = "high"
                     self.assertFalse(validator.is_valid(changed))
         validator.validate(explain_staged_workflow(_config(), workflow_version=3))
+        mixed_cfg = {
+            "schema": STAGE_CONFIG_SCHEMA_V2,
+            "default_route": {
+                "provider": "openrouter",
+                "model": "deepseek/deepseek-chat",
+                "profile_id": "openrouter.chat.text.v1",
+                "provider_options": {"openrouter": {"upstream": "deepseek"}},
+                "qualified": True,
+                "route_mode": "live_provider",
+                "capabilities": ["plan", "edit", "review"],
+            },
+            "stage_overrides": {
+                "SelfReviewer": {
+                    "provider": "gemini-cli",
+                    "model": "example/fixture@revision-1",
+                    "profile_id": "synthetic-preview",
+                    "qualified": True,
+                    "route_mode": "live_provider",
+                    "capabilities": ["review"],
+                },
+            },
+        }
+        mixed_doc = explain_staged_workflow(mixed_cfg, workflow_version=3)
+        validator.validate(mixed_doc)
+        api_stages = [row for row in mixed_doc["stages"] if row["id"] != "SelfReviewer"]
+        self.assertTrue(api_stages)
+        for row in api_stages:
+            self.assertEqual(row["route"]["api_profile"], "openrouter.chat.text.v1")
+            self.assertEqual(row["route"]["api_upstream"], "deepseek")
+        reviewer_stage = next(row for row in mixed_doc["stages"] if row["id"] == "SelfReviewer")
+        self.assertEqual(reviewer_stage["route"]["cli_profile"], "gemini.cli.headless-json.v1")
+        self.assertEqual(reviewer_stage["route"]["cli_live_admission"], "held")
 
     def test_staged_native_explicit_output_token_limit_refuses_before_any_launch(self):
         repo, base = _init_repo(self.root)
