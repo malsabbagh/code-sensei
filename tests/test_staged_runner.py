@@ -842,8 +842,7 @@ if stage == "Coder" and (Path(__file__).parent / "exit-nonzero").exists():
                 self.assertTrue(all(s["route"]["cli_live_admission"] == "held" for s in desc["stages"]))
                 self.assertEqual(desc["invariants"]["calls_performed"], 0)
                 kwargs = dict(repository=repo, base_commit=base, config=cfg, task=_task(),
-                              run_id=str(uuid.uuid4()), operation_key="native", max_repairs=0, overlay=overlay,
-                              worktree_output=root / "candidate")
+                              run_id=str(uuid.uuid4()), operation_key="native", max_repairs=0, overlay=overlay)
                 with Store(root / "state") as store, self.assertRaises(CodeSenseiError) as caught:
                     run_staged_workflow(store, **kwargs)
                 self.assertEqual((caught.exception.code, caught.exception.effect_outcome), (error, "not_sent"))
@@ -856,15 +855,25 @@ if stage == "Coder" and (Path(__file__).parent / "exit-nonzero").exists():
                 with mock.patch("code_sensei.staged_cli.native_cli_binding", return_value=(str(fixture), fingerprint(fixture))):
                     with Store(root / "state") as store, self.assertRaises(Crash):
                         run_staged_workflow(store, **kwargs, _checkpoint_hook=stop)
-                    self.assertEqual(launches.read_text().splitlines(),
-                                     ["ImplementationPlanner", "protocol-advice", "Coder"])
-                    with Store(root / "state") as store:
-                        result = reconcile_staged_workflow(store, **kwargs)
+                self.assertEqual(launches.read_text().splitlines(),
+                                 ["ImplementationPlanner", "protocol-advice", "Coder"])
+                # With Coder retained, this recovery still owes a mandatory
+                # SelfReviewer. The real held binder must refuse that call.
+                with Store(root / "state") as store, self.assertRaises(CodeSenseiError) as blocked:
+                    reconcile_staged_workflow(store, **kwargs)
+                self.assertEqual((blocked.exception.code, blocked.exception.effect_outcome), (error, "not_sent"))
+                self.assertEqual(launches.read_text().splitlines(),
+                                 ["ImplementationPlanner", "protocol-advice", "Coder"])
+                with (mock.patch("code_sensei.staged_cli.native_cli_binding",
+                                 return_value=(str(fixture), fingerprint(fixture))),
+                      Store(root / "state") as store):
+                    result = reconcile_staged_workflow(store, **kwargs)
                 self.assertTrue(result["verified_pass"], result)
                 self.assertEqual(result["new_model_calls"], 1)
                 self.assertEqual(launches.read_text().splitlines(),
                                  ["ImplementationPlanner", "protocol-advice", "Coder", "SelfReviewer"])
-                self.assertEqual(_git(root / "candidate", "diff", "--name-only", base, "HEAD"), "src/calc.py")
+                self.assertEqual(_git(repo, "diff", "--name-only", base, result["subject"]["candidate_commit"]),
+                                 "src/calc.py")
                 self.assertFalse(result["handoff"]["delivery_authorized"])
                 receipt = result["stage_receipts"]["Coder"]["receipts"][-1]
                 self.assertEqual(receipt["requested_route"]["model"], model)
@@ -1056,6 +1065,23 @@ if stage == "Coder" and (Path(__file__).parent / "exit-nonzero").exists():
         self.assertEqual((caught.exception.code, caught.exception.effect_outcome),
                          ("stage_provider_staging_failed", "not_sent"))
         launch.assert_not_called()
+
+    def test_native_cli_cleanup_failure_does_not_mask_proven_closed_gate(self):
+        from code_sensei.process import ProcessBoundaryError
+        from code_sensei.staged_cli import dispatch_stage_cli
+
+        with (mock.patch("code_sensei.staged_cli.native_cli_binding", return_value=("synthetic", "fingerprint")),
+              mock.patch("code_sensei.staged_cli._check_pin"),
+              mock.patch("code_sensei.staged_cli.tempfile.TemporaryDirectory") as tmp,
+              mock.patch("code_sensei.staged_cli.run_bounded",
+                         side_effect=ProcessBoundaryError("gate closed", effect_outcome="not_sent")),
+              self.assertRaises(CodeSenseiError) as caught):
+            tmp.return_value.__enter__.return_value = str(self.root)
+            tmp.return_value.__exit__.side_effect = OSError("synthetic cleanup failure")
+            dispatch_stage_cli("gemini-cli", "gemini-2.5-flash", "synthetic", {},
+                               timeout_seconds=2, max_input_bytes=256, effort=None)
+        self.assertEqual((caught.exception.code, caught.exception.effect_outcome),
+                         ("stage_provider_cleanup_failed", "not_sent"))
 
     def test_native_cli_preserves_process_owner_outcome(self):
         from code_sensei.process import ProcessBoundaryError

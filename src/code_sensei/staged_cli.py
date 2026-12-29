@@ -170,7 +170,8 @@ def dispatch_stage_cli(
         nonlocal original_stdout_digest
         original_stdout_digest = hashlib.sha256(stdout).digest()
 
-    launch_started = False
+    owner_invoked = False
+    owner_outcome = "not_sent"
     try:
         with tempfile.TemporaryDirectory(prefix="cs-staged-cli-") as directory:
             root = Path(directory)
@@ -199,7 +200,8 @@ def dispatch_stage_cli(
                 )
             if input_size > max_input_bytes:
                 _refuse("The staged native input exceeds its byte limit.", code="stage_input_capacity", outcome="not_sent")
-            launch_started = True
+            owner_invoked = True
+            owner_outcome = "unknown"
             try:
                 proc = run_bounded(
                     launch, cwd=workspace, stdin=stdin, env=minimal_environment(), timeout_seconds=timeout_seconds,
@@ -208,8 +210,9 @@ def dispatch_stage_cli(
                     _capture_private_output=capture_output_integrity,
                 )
             except ProcessBoundaryError as exc:
+                owner_outcome = "not_sent" if exc.effect_outcome == "not_sent" else "unknown"
                 _refuse("The staged CLI process could not be settled.", code="stage_provider_failed",
-                        outcome="not_sent" if exc.effect_outcome == "not_sent" else "unknown")
+                        outcome=owner_outcome)
             except OSError:
                 _refuse("The staged CLI process could not be settled.", code="stage_provider_failed")
             _check_pin(pin, after_launch=True)
@@ -224,8 +227,9 @@ def dispatch_stage_cli(
             else:
                 output = _parse_muse(proc.stdout, session, model)
     except OSError:
-        if launch_started:
-            _refuse("The staged CLI workspace could not be cleaned after launch.", code="stage_provider_failed")
+        if owner_invoked:
+            _refuse("The staged CLI workspace could not be cleaned after invoking the process owner.",
+                    code="stage_provider_cleanup_failed", outcome=owner_outcome)
         _refuse("The staged CLI inputs could not be prepared.",
                 code="stage_provider_staging_failed", outcome="not_sent")
     # One controller launch, not proof of one provider-side request or its cost.
