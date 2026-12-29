@@ -3247,15 +3247,18 @@ def _run_staged_workflow(
                 return replayed
     # A fresh live workflow checks every mandatory adapter before any stage
     # can incur a call. Receipt-only recovery needs only retained evidence.
-    # Reconciliation checks the same gate before its first new dispatch.
+    # Before a new call, reconciliation checks every mandatory stage that
+    # can still dispatch; completed one-shot stages need their saved evidence,
+    # not a new executable binding. A repairable Coder is still pending.
     dispatchers_checked = False
+    finished_dispatch_stages: set[str] = set()
 
     def check_mandatory_dispatchers() -> None:
         nonlocal dispatchers_checked
         if dispatchers_checked or stage_executor is not None:
             return
         for spec in effective_wf["stages"]:
-            if spec["mandatory"]:
+            if spec["mandatory"] and spec["id"] not in finished_dispatch_stages:
                 provider = resolved_routes[spec["id"]]["provider"]
                 _stage_dispatcher(provider)
                 if provider in CLI_PROFILES:
@@ -3528,6 +3531,7 @@ def _run_staged_workflow(
             reused_stages=reused_stages,
             executed_stages=executed_stages,
         )
+        finished_dispatch_stages.add(adv_spec["id"])
         total_calls += adv_calls
         advisory_outputs = [
             item for item in advisory_outputs
@@ -3734,6 +3738,8 @@ def _run_staged_workflow(
                    **_completion(planner_fp, plan_wire_blob, plan_finish)},
     )
 
+    finished_dispatch_stages.add("ImplementationPlanner")
+
     # --- Advisory stages before Coder ---
     for adv_spec in advisories_before["Coder"]:
         adv_art, adv_calls = _execute_advisory_stage(
@@ -3769,6 +3775,7 @@ def _run_staged_workflow(
             reused_stages=reused_stages,
             executed_stages=executed_stages,
         )
+        finished_dispatch_stages.add(adv_spec["id"])
         total_calls += adv_calls
         advisory_outputs = [
             item for item in advisory_outputs
@@ -3953,6 +3960,9 @@ def _run_staged_workflow(
                     hook=_checkpoint_hook,
                     hook_event="after_result_before_receipt:Coder",
                 )
+
+            if attempt == repair_limit:
+                finished_dispatch_stages.add("Coder")
 
             if exact_modify_path is not None:
                 if "Coder" not in executed_stages or "Coder" in reused_stages:
@@ -4259,6 +4269,8 @@ def _run_staged_workflow(
                     reused_stages=reused_stages,
                     executed_stages=executed_stages,
                 )
+                if attempt == repair_limit:
+                    finished_dispatch_stages.add(adv_spec["id"])
                 total_calls += adv_calls
                 advisory_outputs = [
                     item for item in advisory_outputs

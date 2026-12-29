@@ -950,6 +950,44 @@ if stage == "Coder" and (Path(__file__).parent / "exit-nonzero").exists():
                 self.assertEqual(recovered["new_model_calls"], 0)
                 self.assertEqual(len(launches.read_text().splitlines()), expected_launches)
 
+                # A retained native planner does not require rebinding when
+                # the remaining stages can run on other selected adapters.
+                mixed_config = _config()
+                mixed_config["schema"] = STAGE_CONFIG_SCHEMA_V2
+                mixed_config["stage_overrides"]["ImplementationPlanner"] = route
+                mixed = dict(repository=repo, base_commit=base, config=mixed_config, task=_task(),
+                             run_id=str(uuid.uuid4()), operation_key="retained-native-plan", max_repairs=0)
+
+                def stop_after_native_plan(event, _entry):
+                    if event == "after_result_before_receipt:ImplementationPlanner":
+                        raise Crash
+
+                with (mock.patch("code_sensei.staged_cli.native_cli_binding",
+                                 return_value=(str(fixture), fingerprint(fixture))),
+                      Store(root / "state") as store, self.assertRaises(Crash)):
+                    run_staged_workflow(store, **mixed, _checkpoint_hook=stop_after_native_plan)
+                self.assertEqual(launches.read_text().splitlines()[expected_launches:], ["ImplementationPlanner"])
+                coder_wire = {"summary": "Add operands",
+                              "changes": [{"path": "src/calc.py", "content": "def add(a, b):\n    return a + b\n"}],
+                              "claimed_steps": ["fix-add"], "claimed_outcomes": ["ac-add-sum"],
+                              "claimed_effects": ["modify"], "claimed_checks": [], "unresolved_work": []}
+                reviewer_wire = {"summary": "Addition implemented", "clean": True, "findings": []}
+                with (mock.patch("code_sensei.staged_cli.native_cli_binding",
+                                 side_effect=AssertionError("retained native planner must not be rebound")),
+                      mock.patch("code_sensei.staged_runner._dispatch_codex",
+                                 return_value={"output": coder_wire, "observed_route": "unknown",
+                                               "usage_cost": "unknown", "calls": 1}) as coder,
+                      mock.patch("code_sensei.staged_runner._dispatch_claude_code",
+                                 return_value={"output": reviewer_wire, "observed_route": "unknown",
+                                               "usage_cost": "unknown", "calls": 1}) as reviewer,
+                      Store(root / "state") as store):
+                    mixed_finished = reconcile_staged_workflow(store, **mixed)
+                self.assertTrue(mixed_finished["verified_pass"], mixed_finished)
+                self.assertEqual(mixed_finished["new_model_calls"], 2)
+                self.assertEqual(coder.call_args.kwargs["stage"], "Coder")
+                self.assertEqual(reviewer.call_args.kwargs["stage"], "SelfReviewer")
+                self.assertEqual(len(launches.read_text().splitlines()), expected_launches + 1)
+
     def test_v3_explanation_requires_exact_held_metadata_only_for_native_previews(self):
         from importlib.resources import files
         from jsonschema import Draft202012Validator
