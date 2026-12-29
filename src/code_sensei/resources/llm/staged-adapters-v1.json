@@ -1,7 +1,29 @@
 {
-  "schema": "sensei.code.staged-adapters/1",
   "reasoning_efforts": {
-    "claude-code": ["low", "medium", "high", "xhigh", "max"],
-    "codex": ["low", "medium", "high", "xhigh"]
-  }
+    "claude-code": [
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+      "max"
+    ],
+    "cloud-ollama": [],
+    "codex": [
+      "low",
+      "medium",
+      "high",
+      "xhigh"
+    ],
+    "gemini": [],
+    "openai": [
+      "none",
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+      "max"
+    ],
+    "openrouter": []
+  },
+  "schema": "sensei.code.staged-adapters/1"
 }

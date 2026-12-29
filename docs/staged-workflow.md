@@ -90,7 +90,9 @@ selection uses the stage override first, then `default_route`. A stage binding
 that matches the selected pair owns the role even if a general profile uses
 that pair too. An unqualified or unavailable binding, a missing required
 capability or ambiguous evidence returns `stage_route_unavailable` before
-dispatch. Live runs also check every mandatory dispatcher before planning.
+dispatch. Live runs also check every mandatory dispatcher and its required
+direct API credential before planning. See [direct staged provider APIs](llm-routing.md#direct-staged-provider-apis)
+for endpoint and stage-configuration distinctions.
 
 `--available-routes` accepts a JSON array or an object with a `routes` array.
 A named profile matches only a record with the same provider, model and
