@@ -389,6 +389,11 @@ def _staged_adapters() -> dict[str, frozenset[str]]:
     return {provider: frozenset(levels) for provider, levels in adapters.items()}
 
 
+def staged_adapter_efforts(provider: str) -> frozenset[str]:
+    """Native effort values declared by the staged transport manifest."""
+    return _staged_adapters().get(provider, frozenset())
+
+
 def require_staged_adapter(provider: str) -> None:
     if provider not in _staged_adapters():
         raise CodeSenseiError("stage_route_unavailable", "The selected provider has no staged adapter.", exit_code=3)
@@ -403,7 +408,7 @@ def staged_native_effort(selected: SelectedRoute, capabilities: set[str]) -> str
     effort = selected.explicit_native_effort()
     if effort is None:
         return None
-    if (effort not in _staged_adapters().get(selected.provider, ())
+    if (effort not in staged_adapter_efforts(selected.provider)
             or f"reasoning:{selected.reasoning or effort}" not in capabilities):
         _invalid("The exact staged provider and model do not qualify this reasoning level.",
                  code="llm_route_incompatible")

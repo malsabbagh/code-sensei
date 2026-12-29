@@ -1020,6 +1020,22 @@ if stage == "Coder" and (Path(__file__).parent / "exit-nonzero").exists():
             with self.assertRaises(CodeSenseiError):
                 _parse_muse(stream([frames[0], event, dict(frames[1], sequence=3)]), session, "muse-wonder-full-1.0")
 
+    def test_native_cli_launcher_rejects_unsupported_effort_before_binding(self):
+        from code_sensei.staged_cli import dispatch_stage_cli
+        with mock.patch("code_sensei.staged_cli.native_cli_binding") as binding:
+            for provider, model, effort in (
+                ("gemini-cli", "gemini-2.5-flash", "low"),
+                ("muse", "muse-wonder-full-1.0", None),
+                ("muse", "muse-wonder-full-1.0", "minimal"),
+                ("muse", "muse-wonder-full-1.0", "arbitrary"),
+            ):
+                with self.subTest(provider=provider, effort=effort), self.assertRaises(CodeSenseiError) as caught:
+                    dispatch_stage_cli(provider, model, "synthetic", {}, timeout_seconds=2,
+                                       max_input_bytes=100, effort=effort)
+                self.assertEqual((caught.exception.code, caught.exception.effect_outcome),
+                                 ("llm_route_incompatible", "not_sent"))
+            binding.assert_not_called()
+
     def test_native_muse_framing_never_decodes_past_its_record_ceiling(self):
         from code_sensei.muse_wire import new_session_id_v1, session_records_v1
         session = new_session_id_v1()
