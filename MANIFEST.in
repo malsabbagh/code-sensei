@@ -200,6 +200,7 @@ include src/code_sensei/muse_result_recovery.py
 include src/code_sensei/muse_retained_frames.py
 include src/code_sensei/muse_runtime.py
 include src/code_sensei/muse_successor.py
+include src/code_sensei/muse_wire.py
 include src/code_sensei/opaque_handoff.py
 include src/code_sensei/paths.py
 include src/code_sensei/persona_workflow.py
@@ -281,6 +282,7 @@ include src/code_sensei/resources/schemas/v2.14/advisory-output-v1.schema.json
 include src/code_sensei/resources/schemas/v2.14/candidate-handoff.schema.json
 include src/code_sensei/resources/schemas/v2.14/effective-workflow-v1.schema.json
 include src/code_sensei/resources/schemas/v2.14/effective-workflow-v2.schema.json
+include src/code_sensei/resources/schemas/v2.14/effective-workflow-v3.schema.json
 include src/code_sensei/resources/schemas/v2.14/implementation-plan-v1.schema.json
 include src/code_sensei/resources/schemas/v2.14/integrity-receipt.schema.json
 include src/code_sensei/resources/schemas/v2.14/local-sanitization.schema.json
@@ -372,6 +374,8 @@ include src/code_sensei/sanitization.py
 include src/code_sensei/sensei_ports.py
 include src/code_sensei/session_sharing.py
 include src/code_sensei/staged_api.py
+include src/code_sensei/staged_cli.py
+include src/code_sensei/staged_cli_contract.py
 include src/code_sensei/staged_evidence.py
 include src/code_sensei/staged_runner.py
 include src/code_sensei/staged_workflow.py
@@ -555,6 +559,7 @@ include tests/test_muse_retained_frames.py
 include tests/test_muse_schema_compatibility.py
 include tests/test_muse_store.py
 include tests/test_muse_successor.py
+include tests/test_muse_wire.py
 include tests/test_ollama_driver.py
 include tests/test_ollama_profiles.py
 include tests/test_ollama_store.py

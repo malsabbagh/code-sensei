@@ -92,7 +92,12 @@ that pair too. An unqualified or unavailable binding, a missing required
 capability or ambiguous evidence returns `stage_route_unavailable` before
 dispatch. Live runs also check every mandatory dispatcher and its required
 direct API credential before planning. See [direct staged provider APIs](llm-routing.md#direct-staged-provider-apis)
-for endpoint and stage-configuration distinctions.
+for endpoint and stage-configuration distinctions. The offline
+[native CLI previews](llm-routing.md#staged-gemini-and-muse-cli-protocol-previews-offline-only)
+for Gemini and Muse have an explicit live hold, even when specified in a
+named route. Inspect that hold with `explain --workflow-version 3`; versions 1
+and 2 keep their original closed schema and version 2 still drives runtime
+replay identity.
 
 `--available-routes` accepts a JSON array or an object with a `routes` array.
 A named profile matches only a record with the same provider, model and

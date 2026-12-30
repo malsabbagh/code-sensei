@@ -43,6 +43,11 @@ _MODEL_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:/@+-]{0,255}$")
 _STAGE_ID = re.compile(r"^[a-z][a-z0-9_-]{0,79}$")
 
 
+def is_model_id(value: object) -> bool:
+    """Check the shared model ID syntax without selecting a model."""
+    return type(value) is str and _MODEL_ID.fullmatch(value) is not None
+
+
 def _invalid(message: str, *, code: str = "llm_route_invalid") -> None:
     raise CodeSenseiError(code, message, exit_code=2, effect_outcome="not_sent")
 
@@ -69,8 +74,9 @@ def route_fields(value: dict[str, Any], label: str) -> dict[str, Any]:
         if field not in value:
             continue
         field_value = value[field]
-        pattern = _MODEL_ID if field == "model" else _LABEL
-        if type(field_value) is not str or not pattern.fullmatch(field_value):
+        valid = (is_model_id(field_value) if field == "model"
+                 else type(field_value) is str and _LABEL.fullmatch(field_value) is not None)
+        if not valid:
             _invalid(f"{label}.{field} must be an explicit nonempty route identifier.")
         if field == "reasoning" and field_value not in _LEVELS:
             _invalid(f"{label}.reasoning must be a documented portable or provider-native level.")
@@ -389,6 +395,11 @@ def _staged_adapters() -> dict[str, frozenset[str]]:
     return {provider: frozenset(levels) for provider, levels in adapters.items()}
 
 
+def staged_adapter_efforts(provider: str) -> frozenset[str]:
+    """Native effort values declared by the staged transport manifest."""
+    return _staged_adapters().get(provider, frozenset())
+
+
 def require_staged_adapter(provider: str) -> None:
     if provider not in _staged_adapters():
         raise CodeSenseiError("stage_route_unavailable", "The selected provider has no staged adapter.", exit_code=3)
@@ -404,7 +415,7 @@ def staged_native_effort(selected: SelectedRoute, capabilities: set[str]) -> str
     effort = selected.explicit_native_effort()
     if effort is None:
         return None
-    if (effort not in _staged_adapters().get(selected.provider, ())
+    if (effort not in staged_adapter_efforts(selected.provider)
             or f"reasoning:{selected.reasoning or effort}" not in capabilities):
         _invalid("The exact staged provider and model do not qualify this reasoning level.",
                  code="llm_route_incompatible")

@@ -19,6 +19,7 @@ from code_sensei.staged_runner import (
     _dispatch_codex,
     _remove_worktree,
     _run_independent_checks,
+    reconcile_staged_workflow,
     replay_staged_workflow,
     run_staged_workflow,
 )
@@ -737,6 +738,814 @@ class StagedRunnerTest(unittest.TestCase):
                 )
         dispatch.assert_not_called()
         self.assertEqual(caught.exception.code, "stage_route_unavailable")
+
+    @unittest.skipUnless(os.name == "posix", "native stage process ownership requires POSIX")
+    def test_held_native_cli_protocols_with_counted_fixture_and_checkpoint_replay(self):
+        import sys
+        from code_sensei.process import fingerprint
+
+        # No PATH search or operator profile can open this gate. The private
+        # test binding selects a synthetic executable for the real argv and
+        # output decoders. No native vendor login is used.
+        launcher = """
+import json, sys
+from pathlib import Path
+
+def opt(name):
+    return sys.argv[sys.argv.index(name)+1]
+
+if PROVIDER == "muse":
+    session = opt("--session-id")
+    model = opt("--model")
+    assert opt("--provider") == "meta"
+    assert opt("--reasoning-effort") == "high"
+    assert opt("--max-model-steps") == "1"
+    assert opt("--permission-profile") == ":read-only"
+    assert {"--disable-shell", "--disable-write", "--no-foreign-personal-context"} <= set(sys.argv)
+    header = Path(opt("--prompt-file")).read_text()
+    received_schema = json.loads(Path(opt("--output-schema")).read_text())
+else:
+    assert opt("--output-format") == "json"
+    assert opt("-p") == "Use the supplied stdin context only. Return one JSON object matching the supplied stage schema."
+    model = opt("--model")
+    header = sys.stdin.read()
+    received_schema = json.loads(header.rsplit("\\nJSON output schema:\\n", 1)[1])
+stage = json.JSONDecoder().raw_decode(header.split("STAGE_INPUT_ENVELOPE_JSON:\\n", 1)[1])[0]["stage"]
+assert model == (REVIEW_MODEL if stage == "SelfReviewer" else MODEL)
+stage_schemas = json.loads(Path(__file__).with_name("stage-schemas.json").read_text())
+assert received_schema == stage_schemas[stage]
+with (Path(__file__).parent / "launches").open("a") as f:
+    f.write(stage + "\\n")
+outputs = {
+ "ImplementationPlanner": {"summary":"Fix addition","scope_summary":["src/calc.py"],"risks":[],
+   "steps":[{"step_id":"fix-add","description":"Add operands","order":1,"target_paths":["src/calc.py"],
+             "verification_checks":["unit-calc"]}]},
+ "protocol-advice": {"summary":"Check addition","notes":["Use existing unit check"],"risks":[],"constraints":[],
+                     "questions":[],"limitations":[]},
+ "Coder": {"summary":"Add operands","changes":[{"path":"src/calc.py","content":"def add(a: int, b: int) -> int:\\n    return a + b\\n"}],
+           "claimed_steps":["fix-add"],"claimed_outcomes":["ac-add-sum"],"claimed_effects":["modify"],
+           "claimed_checks":[],"unresolved_work":[]},
+ "SelfReviewer": {"summary":"Addition implemented","clean":True,"findings":[]},
+}
+if stage == "Coder" and (Path(__file__).parent / "mutate-code-capture").exists():
+    outputs[stage]["changes"][0]["content"] += "# " + "sk-" + "fixtureonlynotacredential" + "\\n"
+result = json.dumps(outputs[stage])
+if PROVIDER == "muse":
+    run = {"kind":"run","id":"synthetic-test-run"}
+    base = {"schema_version":1,"stream":{"kind":"session","id":session}}
+    print(json.dumps(base | {"sequence":1,"payload_type":"session.run.linked","payload":{"run_stream":run}}))
+    print(json.dumps(base | {"sequence":2,"payload_type":"run.terminal.completed","payload":{
+        "kind":"run_terminal","terminal":"completed","run_stream":run,"text": result,"model":model,
+    }}))
+else:
+    print(json.dumps({"response":result,"stats":{
+        "models":{model:{"api":{"totalRequests":1,"totalErrors":0},"tokens":{"prompt":32,"candidates":16}}},
+        "tools":{"totalCalls":0,"byName":{}},"files":{"totalLinesAdded":0,"totalLinesRemoved":0},
+    }}))
+if stage == "Coder" and (Path(__file__).parent / "exit-nonzero").exists():
+    raise SystemExit(7)
+"""
+        from code_sensei.persona_workflow import ADVISORY_OUTPUT_WIRE_SCHEMA, DEFAULT_RECIPE_ID, OVERLAY_SCHEMA, explain_staged_workflow
+        from code_sensei.staged_runner import STAGE_OUTPUT_SCHEMAS
+
+        class Crash(BaseException):
+            pass
+
+        for provider, model, error in (
+            ("gemini-cli", "example/synthetic-plan@v1", "stage_route_unavailable"),
+            ("muse", "example/synthetic-plan@v1", "provider_context_exclusion_unsupported"),
+        ):
+            with self.subTest(provider=provider):
+                root = self.root / provider
+                root.mkdir()
+                repo, base = _init_repo(root)
+                fixture = root / "fixture-cli"
+                review_model = "example/synthetic-review@v2+test"
+                fixture.write_text(f"#!{sys.executable}\nPROVIDER = {provider!r}\nMODEL = {model!r}\n"
+                                   f"REVIEW_MODEL = {review_model!r}\n" + launcher)
+                fixture.chmod(0o700)
+                (root / "stage-schemas.json").write_text(json.dumps({
+                    **STAGE_OUTPUT_SCHEMAS, "protocol-advice": ADVISORY_OUTPUT_WIRE_SCHEMA,
+                }))
+                launches = root / "launches"
+                route = {
+                    "provider": provider, "model": model, "profile_id": provider + "-fixture",
+                    "qualified": True, "route_mode": "live_provider",
+                    "capabilities": ["plan", "edit", "review", "structured_output"]
+                                    + (["reasoning:high"] if provider == "muse" else []),
+                    **({"reasoning": "high"} if provider == "muse" else {}),
+                }
+                cfg = {"schema": STAGE_CONFIG_SCHEMA_V2, "default_route": route,
+                       "stage_overrides": {"SelfReviewer": dict(route, model=review_model,
+                                                               profile_id=provider + "-review-fixture")}}
+                overlay = {
+                    "schema": OVERLAY_SCHEMA, "recipe": DEFAULT_RECIPE_ID,
+                    "add": [{"id": "protocol-advice", "before": "Coder", "kind": "advisory/1",
+                             "reads": ["prepared.acceptance"], "deliver_to": "Coder.advice"}],
+                }
+                for legacy_version in (1, 2):
+                    with self.assertRaises(CodeSenseiError) as legacy_err:
+                        explain_staged_workflow(cfg, overlay=overlay, workflow_version=legacy_version)
+                    self.assertEqual(legacy_err.exception.code, "stage_projection_invalid")
+                    self.assertIn("workflow_version=3", str(legacy_err.exception))
+                desc = explain_staged_workflow(cfg, overlay=overlay, workflow_version=3)
+                self.assertEqual(desc["schema"], "sensei.code.effective-workflow/3.0")
+                self.assertTrue(all(s["route"]["cli_live_admission"] == "held" for s in desc["stages"]))
+                self.assertEqual({s["id"]: s["route"]["model"] for s in desc["stages"]}, {
+                    "ImplementationPlanner": model, "protocol-advice": model,
+                    "Coder": model, "SelfReviewer": review_model,
+                })
+                self.assertEqual(desc["invariants"]["calls_performed"], 0)
+                kwargs = dict(repository=repo, base_commit=base, config=cfg, task=_task(),
+                              run_id=str(uuid.uuid4()), operation_key="native", max_repairs=0, overlay=overlay)
+                with Store(root / "state") as store, self.assertRaises(CodeSenseiError) as caught:
+                    run_staged_workflow(store, **kwargs)
+                self.assertEqual((caught.exception.code, caught.exception.effect_outcome), (error, "not_sent"))
+                self.assertFalse(launches.exists())
+
+                def stop(event, _entry):
+                    if event == "after_result_before_receipt:Coder":
+                        raise Crash
+
+                with mock.patch("code_sensei.staged_cli.native_cli_binding", return_value=(str(fixture), fingerprint(fixture))):
+                    with Store(root / "state") as store, self.assertRaises(Crash):
+                        run_staged_workflow(store, **kwargs, _checkpoint_hook=stop)
+                self.assertEqual(launches.read_text().splitlines(),
+                                 ["ImplementationPlanner", "protocol-advice", "Coder"])
+                # With Coder retained, this recovery still owes a mandatory
+                # SelfReviewer. The real held binder must refuse that call.
+                with Store(root / "state") as store, self.assertRaises(CodeSenseiError) as blocked:
+                    reconcile_staged_workflow(store, **kwargs)
+                self.assertEqual((blocked.exception.code, blocked.exception.effect_outcome), (error, "not_sent"))
+                self.assertEqual(launches.read_text().splitlines(),
+                                 ["ImplementationPlanner", "protocol-advice", "Coder"])
+                with (mock.patch("code_sensei.staged_cli.native_cli_binding",
+                                 return_value=(str(fixture), fingerprint(fixture))),
+                      Store(root / "state") as store):
+                    result = reconcile_staged_workflow(store, **kwargs)
+                self.assertTrue(result["verified_pass"], result)
+                self.assertEqual(result["new_model_calls"], 1)
+                self.assertEqual(launches.read_text().splitlines(),
+                                 ["ImplementationPlanner", "protocol-advice", "Coder", "SelfReviewer"])
+                self.assertEqual(_git(repo, "diff", "--name-only", base, result["subject"]["candidate_commit"]),
+                                 "src/calc.py")
+                self.assertFalse(result["handoff"]["delivery_authorized"])
+                receipt = result["stage_receipts"]["Coder"]["receipts"][-1]
+                self.assertEqual(receipt["requested_route"]["model"], model)
+                self.assertEqual(receipt["observed_route"], "unknown")
+                reviewer_receipt = result["stage_receipts"]["SelfReviewer"]["receipts"][-1]
+                self.assertEqual(reviewer_receipt["requested_route"]["model"], review_model)
+                self.assertEqual(reviewer_receipt["observed_route"], "unknown")
+                with Store(root / "state") as store, mock.patch(
+                    "code_sensei.staged_cli.native_cli_binding", side_effect=AssertionError("must not resolve or relaunch")
+                ):
+                    for _ in range(2):
+                        replay = replay_staged_workflow(store, run_id=kwargs["run_id"])
+                        self.assertEqual(replay["new_model_calls"], 0)
+                        self.assertEqual(replay["handoff"]["digest"], result["handoff"]["digest"])
+                self.assertEqual(len(launches.read_text().splitlines()), 4)
+
+                # Valid typed JSON is not a successful observation if the
+                # process exits nonzero or the supervisor has to redact it.
+                expected_launches = 4
+                for marker, code in (("mutate-code-capture", "stage_output_incomplete"),
+                                     ("exit-nonzero", "stage_provider_failed")):
+                    with self.subTest(provider=provider, terminal=marker):
+                        control = root / marker
+                        control.touch()
+                        output = root / f"candidate-{marker}"
+                        other = kwargs | {"run_id": str(uuid.uuid4()), "operation_key": marker,
+                                          "worktree_output": output}
+                        with (mock.patch("code_sensei.staged_cli.native_cli_binding",
+                                         return_value=(str(fixture), fingerprint(fixture))),
+                              Store(root / "state") as store, self.assertRaises(CodeSenseiError) as held):
+                            run_staged_workflow(store, **other)
+                        control.unlink()
+                        self.assertEqual((held.exception.code, held.exception.effect_outcome), (code, "unknown"))
+                        self.assertNotIn("fixtureonlynotacredential", str(held.exception))
+                        self.assertEqual(launches.read_text().splitlines()[expected_launches:],
+                                         ["ImplementationPlanner", "protocol-advice", "Coder"])
+                        expected_launches += 3
+                        self.assertFalse(output.exists())
+                        with (mock.patch("code_sensei.staged_cli.native_cli_binding",
+                                         side_effect=AssertionError("must not relaunch the held request")),
+                              Store(root / "state") as store):
+                            for _ in range(2):
+                                quarantined = reconcile_staged_workflow(store, **other)
+                                self.assertEqual(quarantined["held_stage"], "attempt:0")
+                                self.assertEqual(quarantined["acknowledgment_state"], "unknown")
+                                self.assertEqual(quarantined["next_safe_action"], "hold")
+                                self.assertEqual(quarantined["new_model_calls"], 0)
+                        self.assertEqual(len(launches.read_text().splitlines()), expected_launches)
+                        self.assertFalse(output.exists())
+
+                # A receipt-only recovery after the final result must not
+                # require an executable or authorize any additional launch.
+                receipt_only = kwargs | {"run_id": str(uuid.uuid4()), "operation_key": "final-receipt",
+                                         "worktree_output": None}
+
+                def stop_final(event, _entry):
+                    if event == "after_result_before_receipt:SelfReviewer":
+                        raise Crash
+
+                with (mock.patch("code_sensei.staged_cli.native_cli_binding",
+                                 return_value=(str(fixture), fingerprint(fixture))),
+                      Store(root / "state") as store, self.assertRaises(Crash)):
+                    run_staged_workflow(store, **receipt_only, _checkpoint_hook=stop_final)
+                expected_launches += 4
+                self.assertEqual(len(launches.read_text().splitlines()), expected_launches)
+                with (mock.patch("code_sensei.staged_cli.native_cli_binding",
+                                 side_effect=AssertionError("receipt-only recovery has no executable binding")),
+                      Store(root / "state") as store):
+                    recovered = reconcile_staged_workflow(store, **receipt_only)
+                self.assertTrue(recovered["verified_pass"], recovered)
+                self.assertEqual(recovered["new_model_calls"], 0)
+                self.assertEqual(len(launches.read_text().splitlines()), expected_launches)
+
+                # A retained native planner does not require rebinding when
+                # the remaining stages can run on other selected adapters.
+                mixed_config = _config()
+                mixed_config["schema"] = STAGE_CONFIG_SCHEMA_V2
+                mixed_config["stage_overrides"]["ImplementationPlanner"] = route
+                mixed = dict(repository=repo, base_commit=base, config=mixed_config, task=_task(),
+                             run_id=str(uuid.uuid4()), operation_key="retained-native-plan", max_repairs=0)
+
+                def stop_after_native_plan(event, _entry):
+                    if event == "after_result_before_receipt:ImplementationPlanner":
+                        raise Crash
+
+                with (mock.patch("code_sensei.staged_cli.native_cli_binding",
+                                 return_value=(str(fixture), fingerprint(fixture))),
+                      Store(root / "state") as store, self.assertRaises(Crash)):
+                    run_staged_workflow(store, **mixed, _checkpoint_hook=stop_after_native_plan)
+                self.assertEqual(launches.read_text().splitlines()[expected_launches:], ["ImplementationPlanner"])
+                coder_wire = {"summary": "Add operands",
+                              "changes": [{"path": "src/calc.py", "content": "def add(a, b):\n    return a + b\n"}],
+                              "claimed_steps": ["fix-add"], "claimed_outcomes": ["ac-add-sum"],
+                              "claimed_effects": ["modify"], "claimed_checks": [], "unresolved_work": []}
+                reviewer_wire = {"summary": "Addition implemented", "clean": True, "findings": []}
+                with (mock.patch("code_sensei.staged_cli.native_cli_binding",
+                                 side_effect=AssertionError("retained native planner must not be rebound")),
+                      mock.patch("code_sensei.staged_runner._dispatch_codex",
+                                 return_value={"output": coder_wire, "observed_route": "unknown",
+                                               "usage_cost": "unknown", "calls": 1}) as coder,
+                      mock.patch("code_sensei.staged_runner._dispatch_claude_code",
+                                 return_value={"output": reviewer_wire, "observed_route": "unknown",
+                                               "usage_cost": "unknown", "calls": 1}) as reviewer,
+                      Store(root / "state") as store):
+                    mixed_finished = reconcile_staged_workflow(store, **mixed)
+                self.assertTrue(mixed_finished["verified_pass"], mixed_finished)
+                self.assertEqual(mixed_finished["new_model_calls"], 2)
+                self.assertEqual(coder.call_args.kwargs["stage"], "Coder")
+                self.assertEqual(reviewer.call_args.kwargs["stage"], "SelfReviewer")
+                self.assertEqual(len(launches.read_text().splitlines()), expected_launches + 1)
+
+    def test_v3_explanation_requires_exact_held_metadata_only_for_native_previews(self):
+        from importlib.resources import files
+        from jsonschema import Draft202012Validator
+        from code_sensei.persona_workflow import explain_staged_workflow
+
+        schema = files("code_sensei.resources").joinpath("schemas/v2.14/effective-workflow-v3.schema.json")
+        validator = Draft202012Validator(json.loads(schema.read_text()))
+        variants = (("gemini-cli", "example/fixture@revision-1", "gemini.cli.headless-json.v1"),
+                    ("muse", "example/fixture@revision-2+test", "muse.cli.staged-jsonl.v1"))
+        for i, (provider, model, profile) in enumerate(variants):
+            route = {"provider": provider, "model": model, "profile_id": "synthetic-preview",
+                     "qualified": True, "route_mode": "live_provider", "capabilities": ["plan", "edit", "review"]}
+            if provider == "muse":
+                route["reasoning"] = "high"
+                route["capabilities"].append("reasoning:high")
+            doc = explain_staged_workflow({"schema": STAGE_CONFIG_SCHEMA_V2, "default_route": route},
+                                          workflow_version=3)
+            validator.validate(doc)
+            self.assertEqual(doc["stages"][0]["route"]["cli_profile"], profile)
+            mutations = ["missing_hold", "missing_profile", "swapped_profile", "unknown_profile",
+                         "ordinary_route", "unnamed", "unqualified", "local_mode", "output_tokens", "turn_limit",
+                         "null_timeout", "zero_timeout",
+                         "missing_model", "model_with_newline", "model_with_flag", "model_too_long",
+                         "api_profile", "api_upstream"]
+            mutations += (["missing_effort", "unsupported_effort", "missing_effort_capability", "conflicting_reasoning"]
+                          if provider == "muse" else ["unexpected_effort"])
+            for mutation in mutations:
+                with self.subTest(provider=provider, mutation=mutation):
+                    changed = copy.deepcopy(doc)
+                    wire = changed["stages"][0]["route"]
+                    if mutation == "missing_hold":
+                        wire.pop("cli_live_admission")
+                    elif mutation == "missing_profile":
+                        wire.pop("cli_profile")
+                    elif mutation == "swapped_profile":
+                        wire["cli_profile"] = variants[1-i][2]
+                    elif mutation == "unknown_profile":
+                        wire["cli_profile"] = "unknown.protocol"
+                    elif mutation == "ordinary_route":
+                        wire["provider"] = "claude-code"
+                    elif mutation == "unnamed":
+                        wire.pop("profile_id")
+                    elif mutation == "unqualified":
+                        wire["qualified"] = False
+                    elif mutation == "local_mode":
+                        wire["route_mode"] = "deterministic_local"
+                    elif mutation == "output_tokens":
+                        wire["budget"]["max_output_tokens"]["requested"] = 12
+                    elif mutation == "turn_limit":
+                        wire["budget"]["max_turns"] = {
+                            "requested": 5, "effective": 5, "default": 5, "source": "default",
+                        }
+                    elif mutation in ("null_timeout", "zero_timeout"):
+                        wire["budget"]["timeout_seconds"]["effective"] = None if mutation == "null_timeout" else 0
+                    elif mutation == "missing_model":
+                        wire.pop("model")
+                    elif mutation == "model_with_newline":
+                        wire["model"] += "\n"
+                    elif mutation == "model_with_flag":
+                        wire["model"] = "-fixture"
+                    elif mutation == "model_too_long":
+                        wire["model"] = "x" * 257
+                    elif mutation == "api_profile":
+                        wire["api_profile"] = "openai.responses.v1"
+                    elif mutation == "api_upstream":
+                        wire["api_upstream"] = "deepseek"
+                    elif mutation == "missing_effort":
+                        wire.pop("native_reasoning_effort")
+                    elif mutation == "unsupported_effort":
+                        wire["native_reasoning_effort"] = "unsupported"
+                    elif mutation == "missing_effort_capability":
+                        wire["capabilities"].remove("reasoning:high")
+                    elif mutation == "conflicting_reasoning":
+                        wire["reasoning"] = "low"
+                    else:
+                        wire["native_reasoning_effort"] = "high"
+                    self.assertFalse(validator.is_valid(changed))
+        for non_held_version in (1, 2, 3):
+            explain_staged_workflow(_config(), workflow_version=non_held_version)
+        validator.validate(explain_staged_workflow(_config(), workflow_version=3))
+        mixed_cfg = {
+            "schema": STAGE_CONFIG_SCHEMA_V2,
+            "default_route": {
+                "provider": "openrouter",
+                "model": "deepseek/deepseek-chat",
+                "profile_id": "openrouter.chat.text.v1",
+                "provider_options": {"openrouter": {"upstream": "deepseek"}},
+                "qualified": True,
+                "route_mode": "live_provider",
+                "capabilities": ["plan", "edit", "review"],
+            },
+            "stage_overrides": {
+                "SelfReviewer": {
+                    "provider": "gemini-cli",
+                    "model": "example/fixture@revision-1",
+                    "profile_id": "synthetic-preview",
+                    "qualified": True,
+                    "route_mode": "live_provider",
+                    "capabilities": ["review"],
+                },
+            },
+        }
+        for legacy_version in (1, 2):
+            with self.assertRaises(CodeSenseiError) as legacy_err:
+                explain_staged_workflow(mixed_cfg, workflow_version=legacy_version)
+            self.assertEqual(legacy_err.exception.code, "stage_projection_invalid")
+            self.assertIn("workflow_version=3", str(legacy_err.exception))
+        mixed_doc = explain_staged_workflow(mixed_cfg, workflow_version=3)
+        validator.validate(mixed_doc)
+        api_stages = [row for row in mixed_doc["stages"] if row["id"] != "SelfReviewer"]
+        self.assertTrue(api_stages)
+        for row in api_stages:
+            self.assertEqual(row["route"]["api_profile"], "openrouter.chat.text.v1")
+            self.assertEqual(row["route"]["api_upstream"], "deepseek")
+        reviewer_stage = next(row for row in mixed_doc["stages"] if row["id"] == "SelfReviewer")
+        self.assertEqual(reviewer_stage["route"]["cli_profile"], "gemini.cli.headless-json.v1")
+        self.assertEqual(reviewer_stage["route"]["cli_live_admission"], "held")
+
+    def test_staged_native_explicit_output_token_limit_refuses_before_any_launch(self):
+        repo, base = _init_repo(self.root)
+        for provider, model in (("gemini-cli", "gemini-2.5-flash"), ("muse", "muse-wonder-full-1.0")):
+            route = {"provider": provider, "model": model, "profile_id": "synthetic-held-reviewer",
+                     "qualified": True, "route_mode": "live_provider", "capabilities": ["review"]}
+            if provider == "muse":
+                route["reasoning"] = "high"
+                route["capabilities"].append("reasoning:high")
+            cfg = _config()
+            cfg["schema"] = STAGE_CONFIG_SCHEMA_V2
+            for source in ("stage", "invocation"):
+                if source == "stage":
+                    cfg["stage_overrides"]["SelfReviewer"] = route | {"max_output_tokens": 12}
+                    invocation = None
+                else:
+                    cfg = {"schema": STAGE_CONFIG_SCHEMA_V2, "default_route": route | {
+                        "capabilities": [*route["capabilities"], "plan", "edit"],
+                    }}
+                    invocation = {"max_output_tokens": 12}
+                with (self.subTest(route=provider, source=source),
+                      mock.patch("code_sensei.staged_runner._invoke_stage") as any_stage,
+                      mock.patch("code_sensei.staged_cli.native_cli_binding") as native_binding,
+                      self.assertRaises(CodeSenseiError) as refused):
+                    run_staged_workflow(self.store, repository=repo, base_commit=base, config=cfg,
+                                        task=_task(), run_id=str(uuid.uuid4()),
+                                        operation_key="unsupported-token-budget", invocation=invocation)
+                self.assertEqual((refused.exception.code, refused.exception.effect_outcome),
+                                 ("llm_route_incompatible", "not_sent"))
+                self.assertIn("max_output_tokens", str(refused.exception))
+                any_stage.assert_not_called()
+                native_binding.assert_not_called()
+
+    def test_held_mandatory_native_cli_later_stage_blocks_runnable_planner(self):
+        from code_sensei.staged_cli import preflight_cli_route
+
+        repo, base = _init_repo(self.root)
+        cfg = _config()
+        cfg["stage_overrides"]["SelfReviewer"] = {
+            "provider": "gemini-cli", "model": "gemini-2.5-flash", "profile_id": "synthetic-native",
+            "qualified": True, "route_mode": "live_provider", "capabilities": ["review"],
+        }
+        with (mock.patch("code_sensei.staged_runner._dispatch_claude_code") as earlier,
+              mock.patch("code_sensei.staged_runner.preflight_cli_route", wraps=preflight_cli_route) as preflight,
+              self.assertRaises(CodeSenseiError) as caught):
+            run_staged_workflow(self.store, repository=repo, base_commit=base, config=cfg,
+                                task=_task(), run_id=str(uuid.uuid4()), operation_key="late-held-cli")
+        self.assertEqual((caught.exception.code, caught.exception.effect_outcome),
+                         ("stage_route_unavailable", "not_sent"))
+        preflight.assert_called_once_with("gemini-cli")
+        earlier.assert_not_called()
+
+    def test_reconcile_later_held_cli_prevents_earlier_runnable_coder_or_advisory(self):
+        from code_sensei.persona_workflow import DEFAULT_RECIPE_ID, OVERLAY_SCHEMA
+        from code_sensei.staged_cli import preflight_cli_route
+        from code_sensei.staged_runner import _execute_advisory_stage
+
+        class Crash(BaseException):
+            pass
+
+        repo, base = _init_repo(self.root)
+        cfg = _config()
+        cfg["stage_overrides"]["SelfReviewer"] = {
+            "provider": "gemini-cli", "model": "gemini-2.5-flash", "profile_id": "synthetic-native",
+            "qualified": True, "route_mode": "live_provider", "capabilities": ["review"],
+        }
+
+        def executor(*, stage, **_):
+            self.assertEqual(stage, "ImplementationPlanner")
+            return {"summary": "Fix addition", "scope_summary": ["src/calc.py"], "risks": [],
+                    "steps": [{"step_id": "fix-add", "description": "Add operands", "order": 1,
+                               "target_paths": ["src/calc.py"], "verification_checks": ["unit-calc"]}]}
+
+        advisory_id = "pending-advice"
+        advisory_overlay = {
+            "schema": OVERLAY_SCHEMA, "recipe": DEFAULT_RECIPE_ID,
+            "add": [{"id": advisory_id, "before": "Coder", "kind": "advisory/1",
+                     "reads": ["prepared.acceptance"], "deliver_to": "Coder.advice",
+                     "optional": True, "route": dict(cfg["stage_overrides"]["Coder"],
+                                                    capabilities=["structured_output"])}],
+        }
+        for pending_stage, overlay in (("Coder", None), (advisory_id, advisory_overlay)):
+            with self.subTest(pending_stage=pending_stage):
+                kwargs = dict(repository=repo, base_commit=base, config=cfg, task=_task(),
+                              run_id=str(uuid.uuid4()), operation_key=f"mixed-held-resume-{pending_stage}",
+                              overlay=overlay)
+
+                def stop(event, _entry):
+                    if event == f"before_launch:{pending_stage}":
+                        raise Crash(event)
+
+                with self.assertRaisesRegex(Crash, f"before_launch:{pending_stage}"):
+                    run_staged_workflow(self.store, **kwargs, stage_executor=executor, _checkpoint_hook=stop)
+
+                with (mock.patch("code_sensei.staged_runner._dispatch_codex",
+                                 side_effect=AssertionError("held reviewer must block earlier Codex dispatch")) as earlier,
+                      mock.patch("code_sensei.staged_runner._dispatch_claude_code",
+                                 side_effect=AssertionError("retained planner must replay without dispatch")) as planner,
+                      mock.patch("code_sensei.staged_runner._execute_advisory_stage",
+                                 wraps=_execute_advisory_stage) as advisory,
+                      mock.patch("code_sensei.staged_runner.preflight_cli_route", wraps=preflight_cli_route) as preflight,
+                      self.assertRaises(CodeSenseiError) as caught):
+                    reconcile_staged_workflow(self.store, **kwargs)
+                self.assertEqual((caught.exception.code, caught.exception.effect_outcome),
+                                 ("stage_route_unavailable", "not_sent"))
+                preflight.assert_called_once_with("gemini-cli")
+                earlier.assert_not_called()
+                planner.assert_not_called()
+                if overlay is not None:
+                    advisory.assert_called_once()
+                    advisory_call = advisory.call_args.kwargs
+                    self.assertEqual(advisory_call["stage_spec"]["id"], advisory_id)
+                    self.assertEqual(advisory_call["runtime_info"]["resolved_route"]["provider"], "codex")
+
+    def test_native_cli_decoders_hold_on_extra_route_or_incomplete_terminal(self):
+        from code_sensei.staged_cli import _parse_gemini, _parse_muse
+
+        model = "gemini-2.5-flash"
+        headless = {"response": '{"clean":true}', "stats": {
+            "models": {model: {"api": {"totalRequests": 1, "totalErrors": 0}, "tokens": {"prompt": 3}}},
+            "tools": {"totalCalls": 0, "totalSuccess": 0, "totalFail": 0, "byName": {}},
+            "files": {"totalLinesAdded": 0, "totalLinesRemoved": 0},
+        }}
+        self.assertEqual(_parse_gemini(json.dumps(headless).encode(), model), ({"clean": True}, {"input_tokens": 3}))
+        for mutation in (
+            "extra_model", "wrong_model", "retry", "tool", "tool_success", "tool_fail", "tool_bool", "tool_tokens",
+            "deleted_files", "unknown_tool_metric", "unknown_token_metric", "roles", "error", "malformed",
+        ):
+            value = copy.deepcopy(headless)
+            if mutation == "extra_model":
+                value["stats"]["models"]["other-model"] = {}
+            elif mutation == "wrong_model":
+                value["stats"]["models"]["other-model"] = value["stats"]["models"].pop(model)
+            elif mutation == "retry":
+                value["stats"]["models"][model]["api"]["totalRequests"] = 2
+            elif mutation == "tool":
+                value["stats"]["tools"]["totalCalls"] = 1
+            elif mutation == "tool_success":
+                value["stats"]["tools"]["totalSuccess"] = 1
+            elif mutation == "tool_fail":
+                value["stats"]["tools"]["totalFail"] = 1
+            elif mutation == "tool_bool":
+                value["stats"]["tools"]["totalSuccess"] = False
+            elif mutation == "tool_tokens":
+                value["stats"]["models"][model]["tokens"]["tool"] = 8
+            elif mutation == "deleted_files":
+                value["stats"]["files"]["deletedFiles"] = ["src/calc.py"]
+            elif mutation == "unknown_tool_metric":
+                value["stats"]["tools"]["unrecognized"] = 0
+            elif mutation == "unknown_token_metric":
+                value["stats"]["models"][model]["tokens"]["unrecognized"] = 0
+            elif mutation == "roles":
+                value["stats"]["models"][model]["roles"] = {"unexpected": {"totalRequests": 1}}
+            elif mutation == "error":
+                value["error"] = {}
+            else:
+                value["response"] = '{"clean":'
+            with self.subTest(mutation=mutation), self.assertRaises(CodeSenseiError):
+                _parse_gemini(json.dumps(value).encode(), model)
+        session = "test-session"
+        frames = [
+            {"sequence": 1, "payload_type": "session.run.linked", "payload": {
+                "run_stream": {"kind": "run", "id": "bound-run"},
+            }},
+            {"sequence": 2, "payload_type": "run.terminal.completed", "payload": {
+                "run_stream": {"kind": "run", "id": "bound-run"}, "kind": "run_terminal",
+                "terminal": "completed", "text": '{"clean":true}',
+            }},
+        ]
+
+        def stream(rows):
+            return b"".join(canonical_bytes({"schema_version": 1, "stream": {"kind": "session", "id": session}}
+                                            | row) + b"\n" for row in rows)
+
+        complete = stream(frames)
+        self.assertEqual(_parse_muse(complete, session, "muse-wonder-full-1.0"), {"clean": True})
+        self.assertEqual(_parse_muse(complete.replace(b"\n", b"\r\n"), session, "muse-wonder-full-1.0"),
+                         {"clean": True})
+        missing_prefix = stream([dict(frames[0], sequence=7), dict(frames[1], sequence=8)])
+        missing_middle = stream([frames[0], dict(frames[1], sequence=3)])
+        for gap, incomplete_frames in (("prefix", missing_prefix), ("middle", missing_middle)):
+            with self.subTest(gap=gap):
+                with self.assertRaises(CodeSenseiError) as incomplete:
+                    _parse_muse(incomplete_frames, session, "muse-wonder-full-1.0")
+                self.assertEqual((incomplete.exception.code, incomplete.exception.effect_outcome),
+                                 ("stage_output_incomplete", "unknown"))
+        for malformed in (complete.replace(b"\n", b"\r", 1), complete + b"\n",
+                          complete.replace(b"\n", b"\n\n", 1)):
+            with self.assertRaises(CodeSenseiError):
+                _parse_muse(malformed, session, "muse-wonder-full-1.0")
+        for raw in (stream(frames[:1]), stream(frames)[:-1], stream(frames + [dict(frames[1], sequence=3)])):
+            with self.assertRaises(CodeSenseiError):
+                _parse_muse(raw, session, "muse-wonder-full-1.0")
+        with self.assertRaises(CodeSenseiError):
+            _parse_muse(stream(frames), "different-session", "muse-wonder-full-1.0")
+        for terminal_stream in ("missing", None, {"kind": "run", "id": "different-run"}):
+            rows = copy.deepcopy(frames)
+            if terminal_stream == "missing":
+                del rows[1]["payload"]["run_stream"]
+            else:
+                rows[1]["payload"]["run_stream"] = terminal_stream
+            with self.subTest(terminal_stream=terminal_stream), self.assertRaises(CodeSenseiError):
+                _parse_muse(stream(rows), session, "muse-wonder-full-1.0")
+        for mutation in ("empty_run", "blank_run", "link_fields", "terminal_fields", "unknown_frame_fields",
+                         "wrong_model"):
+            rows = copy.deepcopy(frames)
+            if mutation in {"empty_run", "blank_run"}:
+                for row in rows:
+                    row["payload"]["run_stream"]["id"] = "" if mutation == "empty_run" else "  "
+            elif mutation == "link_fields":
+                rows[0]["payload"]["unexpected"] = "link-effect"
+            elif mutation == "terminal_fields":
+                rows[1]["payload"]["unexpected"] = "terminal-effect"
+            elif mutation == "wrong_model":
+                rows[1]["payload"]["model"] = "example/different@r2"
+            else:
+                rows[1]["unexpected"] = {"status": "other"}
+            with self.subTest(mutation=mutation), self.assertRaises(CodeSenseiError):
+                _parse_muse(stream(rows), session, "muse-wonder-full-1.0")
+        delta = {"sequence": 2, "payload_type": "run.output.delta", "payload": {"text": "unbound"}}
+        for event in (delta, dict(delta, payload=delta["payload"] | {"run_stream": {"kind": "run", "id": "bound-run"}})):
+            with self.assertRaises(CodeSenseiError):
+                _parse_muse(stream([frames[0], event, dict(frames[1], sequence=3)]), session, "muse-wonder-full-1.0")
+
+    def test_native_cli_staging_failure_is_proven_not_sent(self):
+        from code_sensei.staged_cli import dispatch_stage_cli
+
+        with (mock.patch("code_sensei.staged_cli.native_cli_binding", return_value=("synthetic", "fingerprint")),
+              mock.patch("code_sensei.staged_cli._check_pin"),
+              mock.patch("code_sensei.staged_cli.Path.write_bytes", side_effect=OSError("synthetic staging failure")),
+              mock.patch("code_sensei.staged_cli.run_bounded") as launch,
+              self.assertRaises(CodeSenseiError) as caught):
+            dispatch_stage_cli("muse", "muse-wonder-full-1.0", "synthetic", {},
+                               timeout_seconds=2, max_input_bytes=256, effort="high")
+        self.assertEqual((caught.exception.code, caught.exception.effect_outcome),
+                         ("stage_provider_staging_failed", "not_sent"))
+        launch.assert_not_called()
+
+    def test_native_cli_cleanup_failure_does_not_mask_proven_closed_gate(self):
+        from code_sensei.process import ProcessBoundaryError
+        from code_sensei.staged_cli import dispatch_stage_cli
+
+        with (mock.patch("code_sensei.staged_cli.native_cli_binding", return_value=("synthetic", "fingerprint")),
+              mock.patch("code_sensei.staged_cli._check_pin"),
+              mock.patch("code_sensei.staged_cli.tempfile.TemporaryDirectory") as tmp,
+              mock.patch("code_sensei.staged_cli.run_bounded",
+                         side_effect=ProcessBoundaryError("gate closed", effect_outcome="not_sent")),
+              self.assertRaises(CodeSenseiError) as caught):
+            tmp.return_value.__enter__.return_value = str(self.root)
+            tmp.return_value.__exit__.side_effect = OSError("synthetic cleanup failure")
+            dispatch_stage_cli("gemini-cli", "gemini-2.5-flash", "synthetic", {},
+                               timeout_seconds=2, max_input_bytes=256, effort=None)
+        self.assertEqual((caught.exception.code, caught.exception.effect_outcome),
+                         ("stage_provider_cleanup_failed", "not_sent"))
+
+    def test_native_cli_preserves_process_owner_outcome(self):
+        from code_sensei.process import ProcessBoundaryError
+        from code_sensei.staged_cli import dispatch_stage_cli
+
+        with (mock.patch("code_sensei.staged_cli.native_cli_binding", return_value=("synthetic", "fingerprint")),
+              mock.patch("code_sensei.staged_cli._check_pin"),
+              mock.patch("code_sensei.staged_cli.run_bounded") as launch):
+            for process_outcome, expected in (("not_sent", "not_sent"), ("uncertain", "unknown")):
+                with self.subTest(process_outcome=process_outcome), self.assertRaises(CodeSenseiError) as caught:
+                    launch.side_effect = ProcessBoundaryError("synthetic gate outcome", effect_outcome=process_outcome)
+                    dispatch_stage_cli("gemini-cli", "gemini-2.5-flash", "synthetic", {}, timeout_seconds=2,
+                                       max_input_bytes=256, effort=None)
+                self.assertEqual((caught.exception.code, caught.exception.effect_outcome),
+                                 ("stage_provider_failed", expected))
+        self.assertEqual(launch.call_count, 2)
+
+    def test_native_cli_requires_a_settled_process_even_with_a_complete_response(self):
+        from dataclasses import replace
+        from code_sensei.staged_cli import dispatch_stage_cli
+
+        model = "fixture/model@r1"
+        complete = _proc_result(json.dumps({
+            "response": '{"clean":true}',
+            "stats": {
+                "models": {model: {"api": {"totalRequests": 1, "totalErrors": 0}, "tokens": {"prompt": 3}}},
+                "tools": {"totalCalls": 0, "byName": {}},
+                "files": {"totalLinesAdded": 0, "totalLinesRemoved": 0},
+            },
+        }))
+        for condition in ({}, {"timed_out": True}, {"termination_confirmed": False},
+                          {"group_termination_confirmed": False}, {"output_limited": True},
+                          {"cancelled": True}):
+            def result_with_capture(*_argv, _capture_private_output, **_options):
+                _capture_private_output(complete.stdout, complete.stderr)
+                return replace(complete, **condition)
+
+            with (self.subTest(condition=condition),
+                  mock.patch("code_sensei.staged_cli.native_cli_binding", return_value=("synthetic", "fingerprint")),
+                  mock.patch("code_sensei.staged_cli._check_pin"),
+                  mock.patch("code_sensei.staged_cli.run_bounded", side_effect=result_with_capture) as launch):
+                args = ("gemini-cli", model, "synthetic", {})
+                options = {"timeout_seconds": 2, "max_input_bytes": 1024, "effort": None}
+                if condition:
+                    with self.assertRaises(CodeSenseiError) as caught:
+                        dispatch_stage_cli(*args, **options)
+                    self.assertEqual((caught.exception.code, caught.exception.effect_outcome),
+                                     ("stage_provider_failed", "unknown"))
+                else:
+                    self.assertEqual(dispatch_stage_cli(*args, **options)["output"], {"clean": True})
+                launch.assert_called_once()
+
+    @unittest.skipUnless(os.name == "posix", "native stage process ownership requires POSIX")
+    def test_native_cli_on_spawn_pin_mismatch_refuses_without_launching(self):
+        import sys
+        from code_sensei.process import fingerprint
+        from code_sensei.staged_cli import dispatch_stage_cli
+
+        launches = self.root / "on-spawn-launches"
+        fixture = self.root / "on-spawn-fixture"
+        fixture.write_text(
+            f"#!{sys.executable}\n"
+            f"from pathlib import Path\n"
+            f"Path({str(launches)!r}).write_text('launched\\n')\n"
+        )
+        fixture.chmod(0o700)
+        original_pin = fingerprint(fixture)
+        mismatched_pin = "0" * 64 if original_pin != "0" * 64 else "1" * 64
+        with (mock.patch("code_sensei.staged_cli.native_cli_binding",
+                         return_value=(str(fixture), original_pin)),
+              mock.patch("code_sensei.staged_cli.fingerprint",
+                         side_effect=[original_pin, mismatched_pin]) as check_fp,
+              self.assertRaises(CodeSenseiError) as caught):
+            dispatch_stage_cli("gemini-cli", "gemini-2.5-flash", "synthetic", {},
+                               timeout_seconds=10, max_input_bytes=1024, effort=None)
+        self.assertEqual((caught.exception.code, caught.exception.effect_outcome),
+                         ("stage_provider_failed", "unknown"))
+        self.assertEqual(check_fp.call_count, 2)
+        self.assertFalse(launches.exists())
+
+    @unittest.skipUnless(os.name == "posix", "native stage process ownership requires POSIX")
+    def test_native_cli_measures_full_multibyte_input_before_dispatch(self):
+        import sys
+        from code_sensei.process import fingerprint
+        from code_sensei.staged_cli import dispatch_stage_cli
+
+        launcher = r"""
+import json, sys
+from pathlib import Path
+def arg(name):
+    return sys.argv[sys.argv.index(name) + 1]
+result = '{"sample":true}'
+if "--session-id" in sys.argv:
+    session = arg("--session-id")
+    model = arg("--model")
+    size = Path(arg("--prompt-file")).stat().st_size + Path(arg("--output-schema")).stat().st_size
+    reference = {"kind": "run", "id": "bounded-fixture"}
+    frame = {"schema_version": 1, "stream": {"kind": "session", "id": session}}
+    print(json.dumps(frame | {"sequence": 1, "payload_type": "session.run.linked",
+                              "payload": {"run_stream": reference}}))
+    print(json.dumps(frame | {"sequence": 2, "payload_type": "run.terminal.completed", "payload": {
+        "kind": "run_terminal", "terminal": "completed", "run_stream": reference, "text": result,
+    }}))
+else:
+    model = arg("--model")
+    size = len(sys.stdin.buffer.read()) + len(arg("-p").encode("utf-8"))
+    print(json.dumps({"response": result, "stats": {
+        "models": {model: {"api": {"totalRequests": 1, "totalErrors": 0}, "tokens": {}}},
+        "tools": {"totalCalls": 0, "byName": {}}, "files": {"totalLinesAdded": 0, "totalLinesRemoved": 0},
+    }}))
+with Path(__file__).with_name("byte-counts").open("a") as log:
+    log.write(f"{size}\n")
+"""
+        fixture = self.root / "wire-budget-fixture"
+        fixture.write_text(f"#!{sys.executable}\n" + launcher)
+        fixture.chmod(0o700)
+        log = self.root / "byte-counts"
+        schema = {"type": "object", "properties": {"sample": {"type": "boolean"}}, "additionalProperties": False}
+        prompt = "Synthetic request: résumé 雪"
+        base_bytes = len(prompt.encode("utf-8")) + len(canonical_bytes(schema))
+        fixed_gemini_prompt = (
+            b"Use the supplied stdin context only. Return one JSON object matching the supplied stage schema."
+        )
+        with mock.patch("code_sensei.staged_cli.native_cli_binding",
+                        return_value=(str(fixture), fingerprint(fixture))):
+            for provider, model, effort, overhead in (
+                ("gemini-cli", "gemini-2.5-flash", None, len(fixed_gemini_prompt) + len(b"\nJSON output schema:\n\n")),
+                ("muse", "muse-wonder-full-1.0", "high", 0),
+            ):
+                with self.subTest(provider=provider):
+                    cap = base_bytes + overhead
+                    complete = dispatch_stage_cli(provider, model, prompt, schema, timeout_seconds=10,
+                                                  max_input_bytes=cap, effort=effort)
+                    self.assertEqual(complete["output"], {"sample": True})
+                    previous = log.read_text().splitlines()
+                    self.assertEqual(previous[-1], str(cap))
+                    with self.assertRaises(CodeSenseiError) as refused:
+                        dispatch_stage_cli(provider, model, prompt + "x", schema, timeout_seconds=10,
+                                           max_input_bytes=cap, effort=effort)
+                    self.assertEqual((refused.exception.code, refused.exception.effect_outcome),
+                                     ("stage_input_capacity", "not_sent"))
+                    self.assertEqual(log.read_text().splitlines(), previous)
+        self.assertEqual(len(log.read_text().splitlines()), 2)
+
+    def test_native_cli_launcher_rejects_unsupported_effort_before_binding(self):
+        from code_sensei.staged_cli import dispatch_stage_cli
+        with mock.patch("code_sensei.staged_cli.native_cli_binding") as binding:
+            for provider, model, effort in (
+                ("gemini-cli", "gemini-2.5-flash", "low"),
+                ("muse", "muse-wonder-full-1.0", None),
+                ("muse", "muse-wonder-full-1.0", "minimal"),
+                ("muse", "muse-wonder-full-1.0", "arbitrary"),
+            ):
+                with self.subTest(provider=provider, effort=effort), self.assertRaises(CodeSenseiError) as caught:
+                    dispatch_stage_cli(provider, model, "synthetic", {}, timeout_seconds=2,
+                                       max_input_bytes=100, effort=effort)
+                self.assertEqual((caught.exception.code, caught.exception.effect_outcome),
+                                 ("llm_route_incompatible", "not_sent"))
+            binding.assert_not_called()
+
+    def test_native_muse_framing_never_decodes_past_its_record_ceiling(self):
+        from code_sensei.muse_wire import new_session_id_v1, session_records_v1
+        session = new_session_id_v1()
+        self.assertEqual(uuid.UUID(session).version, 7)
+        calls = 0
+
+        def load_record(_line):
+            nonlocal calls
+            calls += 1
+            return {"schema_version": 1, "stream": {"kind": "session", "id": session},
+                    "sequence": calls, "payload": {"run_stream": {"kind": "run", "id": "synthetic"}}}
+
+        with self.assertRaisesRegex(ValueError, "record count"):
+            session_records_v1(b"{}\n" * 2100, session, max_records=2048, load_record=load_record)
+        self.assertEqual(calls, 2048)
 
     def test_staged_workflow_does_not_dispatch_unavailable_local_ollama(self):
         repo, base = _init_repo(self.root)

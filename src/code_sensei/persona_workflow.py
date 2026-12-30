@@ -59,6 +59,7 @@ OVERLAY_SCHEMA = "sensei.code.persona-overlay/1"
 OVERLAY_SCHEMA_V2 = "sensei.code.persona-overlay/2"
 EFFECTIVE_WORKFLOW_SCHEMA = "sensei.code.effective-workflow/1.0"
 EFFECTIVE_WORKFLOW_SCHEMA_V2 = "sensei.code.effective-workflow/2.0"
+EFFECTIVE_WORKFLOW_SCHEMA_V3 = "sensei.code.effective-workflow/3.0"
 ADVISORY_KIND = "advisory/1"
 
 MAX_OVERLAY_BYTES = 64 * 1024
@@ -706,7 +707,7 @@ def _resolve_route_spec(
     return resolved, source
 
 
-def _format_public_route(resolved: dict[str, Any], source: str) -> dict[str, Any]:
+def _format_public_route(resolved: dict[str, Any], source: str, *, show_native_preview: bool = False) -> dict[str, Any]:
     out: dict[str, Any] = {
         "provider": resolved["provider"],
         "budget": copy.deepcopy(resolved["budget"]),
@@ -721,6 +722,8 @@ def _format_public_route(resolved: dict[str, Any], source: str) -> dict[str, Any
     }
     out.update({k: resolved[k] for k in ("reasoning", "reasoning_source", "native_reasoning_effort", "native_reasoning_source") if k in resolved})
     out.update({key: resolved[key] for key in ("api_profile", "api_upstream") if key in resolved})
+    if show_native_preview:
+        out.update({key: resolved[key] for key in ("cli_profile", "cli_live_admission") if key in resolved})
     req = resolved.get("requested_route", {})
     if "harness" in req:
         out["harness"] = req["harness"]
@@ -775,11 +778,11 @@ def resolve_effective_workflow_runtime(
     """Resolve both the public effective-workflow document and internal prompt runtime map.
 
     Prompt texts are returned ONLY in the second element for trusted execution
-    and are never embedded in either public workflow document. Execution
+    and are never embedded in a public workflow document. Execution
     and reconciliation use version 2 so budgets are part of replay identity.
     """
-    if type(workflow_version) is not int or workflow_version not in (1, 2):
-        _refuse("stage_projection_invalid", "workflow_version must be 1 or 2.")
+    if type(workflow_version) is not int or workflow_version not in (1, 2, 3):
+        _refuse("stage_projection_invalid", "workflow_version must be 1, 2 or 3.")
     norm_config = validate_stage_config(config)
     loaded = _coerce_loaded_overlay(overlay, overlay_dir=overlay_dir)
     overlay_applied = loaded is not None
@@ -819,7 +822,7 @@ def resolve_effective_workflow_runtime(
                 routing=routing,
                 launches=1 + max_repairs if builtin_name == "SelfReviewer" else 1,
             )
-            public_route = _format_public_route(resolved_r, r_source)
+            public_route = _format_public_route(resolved_r, r_source, show_native_preview=workflow_version == 3)
             producers_ordered: list[str] = []
             for port in spec["reads"]:
                 prod = AVAILABLE_PORTS[port]["producer"]
@@ -878,7 +881,7 @@ def resolve_effective_workflow_runtime(
             routing=routing,
             launches=1 if builtin_name == "ImplementationPlanner" else 1 + max_repairs,
         )
-        public_route = _format_public_route(resolved_r, r_source)
+        public_route = _format_public_route(resolved_r, r_source, show_native_preview=workflow_version == 3)
 
         prompt_source = ov.get("prompt_source", base_spec["prompt_source"])
         prompt_text = ov.get("prompt_text", BUILTIN_STAGE_PROMPTS[builtin_name])
@@ -938,7 +941,7 @@ def resolve_effective_workflow_runtime(
         }
 
     body: dict[str, Any] = {
-        "schema": EFFECTIVE_WORKFLOW_SCHEMA_V2,
+        "schema": EFFECTIVE_WORKFLOW_SCHEMA_V3 if workflow_version == 3 else EFFECTIVE_WORKFLOW_SCHEMA_V2,
         "recipe": DEFAULT_RECIPE_ID,
         "overlay_applied": overlay_applied,
         "overlay_sha256": overlay_sha256,
@@ -971,8 +974,8 @@ def resolve_effective_workflow(
     max_repairs: int = 1,
     workflow_version: int = 1,
 ) -> dict[str, Any]:
-    """Keep the original public plan by default. Version 2 includes budgets."""
-    effective, _ = resolve_effective_workflow_runtime(
+    """Keep the original shape for non-held routes; refuse held native previews outside v3."""
+    effective, runtime_prompts = resolve_effective_workflow_runtime(
         config,
         overlay=overlay,
         overlay_dir=overlay_dir,
@@ -981,6 +984,14 @@ def resolve_effective_workflow(
         invocation=invocation, max_repairs=max_repairs,
         workflow_version=workflow_version,
     )
+    if workflow_version != 3 and any(
+        entry["resolved_route"].get("cli_live_admission") == "held"
+        for entry in runtime_prompts.values()
+    ):
+        _refuse(
+            "stage_projection_invalid",
+            "Held native CLI preview routes cannot be explained in workflow_version 1 or 2; use workflow_version=3 (--workflow-version 3).",
+        )
     return effective
 
 

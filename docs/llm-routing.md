@@ -251,6 +251,36 @@ For example, a Mac Python installation with an absent or broken CA bundle
 must be repaired by the operator; `stage_api_tls_unavailable` never relaxes
 certificate verification or switches to another provider.
 
+### Staged Gemini and Muse CLI protocol previews (offline only)
+
+`gemini-cli` and `muse` have explicit offline staged protocol profiles, distinct
+from the `gemini` API and standalone Muse.
+`staged-workflow explain --workflow-version 3` labels these profiles
+`cli_live_admission: "held"`. Each stage takes its explicit model ID from the
+configured named profile. The model ID is carried through unchanged, including
+any revision suffix. Muse also requires a supported native effort declared by
+that route. Earlier explanation versions (1 and 2) retain their original shape
+for non-held routes and refuse held native CLI previews with a message directing
+callers to `--workflow-version 3`.
+
+Offline verification uses counted executable fixtures, not real account
+auth. The [Gemini headless JSON](https://geminicli.com/docs/cli/headless/)
+decoder accepts one strict stage result and rejects extra models, reported
+requests, roles, errors, and tool or file effects. Gemini's model-statistics
+key is not independent identity evidence. Muse's offline staged profile
+expects two JSONL frames for a fresh synthetic session and run, with the link
+at sequence 1 and the completed response at sequence 2. It validates that
+response against the stage schema. Neither preview claims an observed
+upstream model or cost from those records. If process redaction would
+silently change a stage response, the preview holds.
+
+A mandatory held route stops execution before an earlier stage can dispatch.
+An installed CLI, account, or `qualified: true` setting cannot open this gate.
+Live execution and isolation have not been qualified; Muse's unsupported
+context exclusion stays a refusal. The existing standalone Muse, staged
+Codex, and staged Claude routes are unchanged. Offline recovery reuses the
+original receipts and never relaunches a completed or uncertain call.
+
 ### Offline first-party Responses fixture
 
 The private `integrations.openai_proposal` seam has only an injected synthetic

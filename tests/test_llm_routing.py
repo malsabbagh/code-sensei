@@ -53,7 +53,7 @@ llm:
         self.assertEqual(set(data), {"schema", "reasoning_efforts"})
         self.assertEqual(data["schema"], "sensei.code.staged-adapters/1")
         self.assertEqual(set(data["reasoning_efforts"]), {
-            "codex", "claude-code", "cloud-ollama", "gemini", "openrouter", "openai",
+            "codex", "claude-code", "cloud-ollama", "gemini", "gemini-cli", "muse", "openrouter", "openai",
         })
         with self.assertRaises(CodeSenseiError) as missing:
             self.resolve()

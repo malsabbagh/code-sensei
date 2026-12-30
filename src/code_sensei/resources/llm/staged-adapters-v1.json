@@ -15,6 +15,15 @@
       "xhigh"
     ],
     "gemini": [],
+    "gemini-cli": [],
+    "muse": [
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+      "max",
+      "ultra"
+    ],
     "openai": [
       "none",
       "low",

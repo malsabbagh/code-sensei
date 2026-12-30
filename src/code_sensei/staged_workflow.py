@@ -31,6 +31,7 @@ from jsonschema import Draft202012Validator
 
 from .errors import CodeSenseiError
 from .staged_api import API_ROUTES, validate_api_route
+from .staged_cli_contract import CLI_PROFILES, validate_cli_contract
 from .staged_evidence import (
     MAX_RETAINED_SOURCE_BYTES, StageInputBudget, capacity_error, project_source_batches, projected_utf8_pages, stage_budget, wire_digest,
 )
@@ -573,6 +574,13 @@ def resolve_route_entry(
         if selected is None:
             selected = SelectedRoute(provider, norm_route["model"], source, source).with_options(source, norm_route)
         api_binding = validate_api_route(provider, norm_route["model"], selected.provider_options or {})
+    if provider in CLI_PROFILES and (
+        norm_route["route_mode"] != "live_provider" or not norm_route.get("profile_id")
+        or norm_route.get("qualified") is not True
+    ):
+        _refuse("stage_route_unavailable", "A staged native CLI requires an explicitly qualified named profile.")
+    if provider in CLI_PROFILES and selected is None:
+        selected = SelectedRoute(provider, norm_route["model"], source, source).with_options(source, norm_route)
     if not norm_route.get("qualified", True):
         _refuse("stage_route_unavailable", f"Resolved {source} for {label!r} is not qualified (no hidden fallback).")
     if norm_route["health"] == "unavailable":
@@ -612,6 +620,8 @@ def resolve_route_entry(
             effort_fields["reasoning"] = selected.reasoning
         if selected.reasoning_source is not None:
             effort_fields["reasoning_source"] = selected.reasoning_source
+    cli_binding = (validate_cli_contract(provider, norm_route["model"], effort_fields.get("native_reasoning_effort"))
+                   if provider in CLI_PROFILES else {})
     requested_route: dict[str, Any] = {
         "provider": norm_route["provider"],
         "model": norm_route["model"],
@@ -619,6 +629,7 @@ def resolve_route_entry(
         "source": source,
         **effort_fields,
         **api_binding,
+        **cli_binding,
     }
     if "harness" in norm_route:
         requested_route["harness"] = norm_route["harness"]
@@ -642,6 +653,7 @@ def resolve_route_entry(
         "requested_route": requested_route,
         **effort_fields,
         **api_binding,
+        **cli_binding,
     }
 
 

@@ -12,6 +12,7 @@ import uuid
 from . import supervised_pilot as pilot
 from .muse_mac_probe import BINARY_SHA256, SCHEMA_FINGERPRINT
 from .muse_production import _observe_file
+from .muse_wire import new_session_id_v1 as _uuid7
 from .validation import canonical_bytes, digest, loads
 from .artifact_io import read_regular
 
@@ -24,11 +25,6 @@ AXES = {"filesystem": "sandboxed", "network": "restricted", "approval": "onReque
 
 def _fail(code):
     pilot._fail(code)
-
-
-def _uuid7():
-    value = (int(time.time() * 1000) << 80) | (7 << 76) | (uuid.uuid4().int & ((1 << 76) - 1))
-    return str(uuid.UUID(int=(value & ~(3 << 62)) | (2 << 62)))
 
 
 def _uuid(value):
