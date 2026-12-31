@@ -19,7 +19,9 @@ from code_sensei.provider_contracts import (
     DispatchLimits, Intent, inspect_provider_usage, ledger_key, preflight_workflow, provider_session,
     reconcile_original, stage_attempt,
 )
-from code_sensei.staged_runner import _provider_resolution, reconcile_staged_workflow, run_staged_workflow
+from code_sensei.staged_runner import (
+    _ckpt_key, _live_run_key, _provider_resolution, reconcile_staged_workflow, run_staged_workflow,
+)
 from code_sensei.staged_workflow import STAGE_CONFIG_SCHEMA_V2
 from code_sensei.store import Store
 from code_sensei.validation import canonical_bytes
@@ -62,6 +64,21 @@ def _owner(peer):
         kwargs.setdefault("on_spawn", lambda _receipt: None)
         return peer.run(*args, **kwargs)
     return native
+
+
+def _staged_answer(body):
+    packet = json.loads(body["input"].split("STAGE_INPUT_ENVELOPE_JSON:\n", 1)[1])
+    stage = packet["stage"]
+    if stage == "ImplementationPlanner":
+        return {"summary": "Fix addition", "scope_summary": ["src/calc.py"], "risks": [],
+                "steps": [{"step_id": "fix", "description": "Add the operands", "order": 1,
+                           "target_paths": ["src/calc.py"], "verification_checks": ["unit-calc"]}]}
+    if stage == "Coder":
+        return {"summary": "Fix addition", "changes": [{"path": "src/calc.py",
+                 "content": "def add(a: int, b: int) -> int:\n    return a + b\n"}],
+                "claimed_steps": ["fix"], "claimed_outcomes": ["ac-add-sum"],
+                "claimed_effects": ["modify"], "claimed_checks": [], "unresolved_work": []}
+    return {"summary": "No blocking findings", "clean": True, "findings": []}
 
 
 class CoreProviderTests(unittest.TestCase):
@@ -428,21 +445,7 @@ class CoreProviderTests(unittest.TestCase):
     def test_staged_integration_composes_with_privacy_and_native_acceptance(self):
         from code_sensei.outbound_privacy import outbound_privacy
 
-        def answer(body):
-            packet = json.loads(body["input"].split("STAGE_INPUT_ENVELOPE_JSON:\n", 1)[1])
-            stage = packet["stage"]
-            if stage == "ImplementationPlanner":
-                return {"summary": "Fix addition", "scope_summary": ["src/calc.py"], "risks": [],
-                        "steps": [{"step_id": "fix", "description": "Add the operands", "order": 1,
-                                   "target_paths": ["src/calc.py"], "verification_checks": ["unit-calc"]}]}
-            if stage == "Coder":
-                return {"summary": "Fix addition", "changes": [{"path": "src/calc.py",
-                         "content": "def add(a: int, b: int) -> int:\n    return a + b\n"}],
-                        "claimed_steps": ["fix"], "claimed_outcomes": ["ac-add-sum"],
-                        "claimed_effects": ["modify"], "claimed_checks": [], "unresolved_work": []}
-            return {"summary": "No blocking findings", "clean": True, "findings": []}
-
-        peer, privacy = _HTTP(answer), _Screen()
+        peer, privacy = _HTTP(_staged_answer), _Screen()
         with self._scope(), outbound_privacy(privacy, require_clean=privacy.clean), \
                 mock.patch.object(staged_api, "run_bounded", side_effect=_owner(peer)):
             result = run_staged_workflow(self.store, **self._run_args())
@@ -459,8 +462,6 @@ class CoreProviderTests(unittest.TestCase):
         transport.assert_not_called()
 
     def test_native_checkpoint_retains_proven_not_sent(self):
-        from code_sensei.staged_runner import _ckpt_key
-
         with self._scope(), mock.patch.object(staged_api, "_credential", side_effect=CodeSenseiError("fixture_auth", "missing")), \
                 mock.patch.object(staged_api, "run_bounded") as transport, self.assertRaises(CodeSenseiError) as caught:
             run_staged_workflow(self.store, **self._run_args())
@@ -502,3 +503,46 @@ class CoreProviderTests(unittest.TestCase):
         self.assertEqual([row["outcome"] for row in report["receipts"]], ["unknown", "confirmed"])
         self.assertEqual(report["receipts"][1]["corrects"], report["receipts"][0]["event"])
         self.assertEqual(report["receipts"][1]["request"], report["receipts"][0]["request"])
+
+        with self._scope(), mock.patch.object(staged_api, "run_bounded") as transport, \
+                self.assertRaises(CodeSenseiError) as refused:
+            run_staged_workflow(self.store, **self._run_args())
+        self.assertEqual(refused.exception.code, "provider_contract_reconcile_original")
+        transport.assert_not_called()
+        self.assertEqual(inspect_provider_usage(self.store, self.run), report)
+
+    def test_final_integrated_provider_receipt_reconciles_without_continuing(self):
+        class Interrupted(Exception):
+            pass
+
+        def interrupt(event, _entry):
+            if event == "after_result_before_receipt:SelfReviewer":
+                raise Interrupted
+
+        peer = _HTTP(_staged_answer)
+        args = self._run_args()
+        with self._scope(), mock.patch.object(staged_api, "run_bounded", side_effect=_owner(peer)), \
+                self.assertRaises(Interrupted):
+            run_staged_workflow(self.store, **args, _checkpoint_hook=interrupt)
+
+        self.assertEqual(len(peer.requests), 3)
+        journal = self.store.setting(_ckpt_key(self.run))
+        self.assertEqual(journal["stages"]["self-review:0"]["acknowledgment_state"], "receipt_staged")
+        for stage in ("plan", "attempt:0", "self-review:0"):
+            self.assertTrue(journal["stages"][stage]["wire_blob_sha"])
+        self.assertNotIn("handoff", journal["stages"])
+        self.assertIsNone(self.store.setting(_live_run_key(self.run)))
+        usage = inspect_provider_usage(self.store, self.run)
+        self.assertEqual((usage["acknowledged"], usage["held"]), (3, 0))
+
+        with Store(self.store.root) as reopened, mock.patch.object(staged_api, "run_bounded") as transport:
+            for _ in range(2):
+                held = reconcile_staged_workflow(reopened, **args)
+                self.assertEqual((held["status"], held["reason"], held["reconciled"]),
+                                 ("held", "provider_contract_reconcile_original", True))
+                for counter in ("new_model_calls", "new_checks", "new_builds", "new_handoffs"):
+                    self.assertEqual(held[counter], 0)
+                self.assertEqual(reopened.setting(_ckpt_key(self.run)), journal)
+                self.assertEqual(inspect_provider_usage(reopened, self.run), usage)
+                self.assertIsNone(reopened.setting(_live_run_key(self.run)))
+            transport.assert_not_called()
