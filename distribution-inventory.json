@@ -920,6 +920,7 @@
     "tests/test_context_repair.py",
     "tests/test_context_selection.py",
     "tests/test_context_semantic.py",
+    "tests/test_context_snapshot_regressions.py",
     "tests/test_context_validation.py",
     "tests/test_contracts.py",
     "tests/test_crash_recovery.py",

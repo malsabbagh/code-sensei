@@ -128,23 +128,31 @@ def _read_source_blob(repo_path: Path, path: str, oid: str, size: int, *, verify
     return {"path": path, "content": content, "sha256": _sha(raw)}
 
 
-def _tree_rows(repo_path: Path, tree: str, paths: set[str], *, recursive: bool = False) -> Iterator[tuple[str, list[bytes]]]:
+_TREE_RECORD_BYTES = 4096 + 128
+_TREE_STREAM_BYTES = 32 * 1024 * 1024
+
+
+def _tree_record(record: bytes) -> tuple[str, list[bytes]]:
+    try:
+        header, name = record.split(b"\t", 1)
+        fields = header.split()
+        if len(fields) != 3 or not name or len(record) > _TREE_RECORD_BYTES:
+            raise ValueError
+        return name.decode("utf-8"), fields
+    except (ValueError, UnicodeError):
+        raise CodeSenseiError("stage_source_unsupported", "Cannot represent the pinned source inventory.") from None
+
+
+def _tree_rows(repo_path: Path, tree: str, paths: set[str]) -> Iterator[tuple[str, list[bytes]]]:
     # Bound argv even for the longest allowed product paths. Literal pathspecs
     # keep special filenames from turning a narrow selection into a query.
-    flags = ["-z", "-t"]
-    if recursive:
-        flags.append("-r")
     ordered = sorted(paths)
     for start in range(0, len(ordered), 24):
         specs = [":(literal)" + path for path in ordered[start:start + 24]]
-        raw = git(repo_path, "ls-tree", *flags, tree, "--", *specs, binary=True, failure_code="git_source_mismatch")
+        raw = git(repo_path, "ls-tree", "-z", "-t", tree, "--", *specs, binary=True, failure_code="git_source_mismatch")
         for row in raw.split(b"\0"):
             if row:
-                try:
-                    header, name = row.split(b"\t", 1)
-                    yield name.decode("utf-8"), header.split()
-                except (ValueError, UnicodeError) as exc:
-                    raise CodeSenseiError("stage_source_unsupported", "Cannot represent the pinned source inventory.") from exc
+                yield _tree_record(row)
 
 
 def pinned_context_objects(repo_path: Path, tree: str, paths: set[str]) -> dict[str, tuple[bytes, ...]]:
@@ -152,12 +160,55 @@ def pinned_context_objects(repo_path: Path, tree: str, paths: set[str]) -> dict[
     return {name: tuple(fields) for name, fields in _tree_rows(repo_path, tree, paths) if name in paths}
 
 
-def pinned_context_entries(repo_path: Path, tree: str, *, paths: set[str], required_dirs: set[str]) -> dict[str, bytes]:
-    """List occupied names and Git types without opening unselected blobs."""
+def pinned_context_entries(
+    repo_path: Path, tree: str, *, paths: set[str], required_dirs: set[str],
+    approved_paths: set[str] | None = None, max_entries: int = 4096,
+) -> dict[str, bytes]:
+    """Read exact metadata and stream scoped directories under fixed bounds."""
     entries = {name: header[1] for name, header in _tree_rows(repo_path, tree, paths) if name in paths}
-    recursive = {scope.removesuffix("/") for scope in required_dirs}
-    entries.update((name, header[1]) for name, header in _tree_rows(repo_path, tree, recursive, recursive=True)
-                   if header[1] != b"tree" and any(name.startswith(scope) for scope in required_dirs))
+    roots = []
+    for scope in sorted(required_dirs):
+        if not roots or not scope.startswith(roots[-1]):
+            roots.append(scope)
+
+    observed = set()
+    received = 0
+
+    def consume(_writer, reader):
+        nonlocal received
+        pending = b""
+        while chunk := reader.read(16 * 1024):
+            received += len(chunk)
+            if received > _TREE_STREAM_BYTES:
+                raise capacity_error("source_tree_bytes", received, _TREE_STREAM_BYTES, lower_bound=True)
+            block = pending + chunk
+            start = 0
+            while (end := block.find(b"\0", start)) != -1:
+                name, (_, kind, _) = _tree_record(block[start:end])
+                start = end + 1
+                if kind == b"tree" or not any(name.startswith(scope) for scope in roots):
+                    continue
+                if approved_paths is not None and name not in approved_paths:
+                    raise CodeSenseiError("stage_required_source_missing",
+                                          "A required source is outside the approved selection.")
+                observed.add(name)
+                if len(observed) > max_entries:
+                    raise CodeSenseiError(
+                        "stage_input_capacity", "The required directory exceeds the evidence item limit.",
+                        recovery=[{"action": "review_evidence_budget", "allowed_items": max_entries,
+                                   "required_items": len(observed)}],
+                    )
+                entries[name] = kind
+            pending = block[start:]
+            if len(pending) > _TREE_RECORD_BYTES:
+                raise CodeSenseiError("stage_source_unsupported", "Cannot represent the pinned source inventory.")
+        if pending:
+            raise CodeSenseiError("stage_source_unsupported", "Cannot represent the pinned source inventory.")
+
+    for start in range(0, len(roots), 24):
+        specs = [":(literal)" + scope.removesuffix("/") for scope in roots[start:start + 24]]
+        _git(repo_path, "ls-tree", "-r", "-z", tree, "--", *specs,
+             stream_reader=consume, failure_code="git_source_mismatch")
     return entries
 
 
