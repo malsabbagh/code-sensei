@@ -12,6 +12,7 @@ from unittest.mock import patch
 from code_sensei.context_components import preview_component
 from code_sensei.context_contracts import ContextRequest
 from code_sensei.context_profiles import SelectionPlan
+
 ENTRY, LIBRARY = "src/entry.ts", "src/format.ts"
 PATHS = (ENTRY, LIBRARY)
 SOURCES = {
@@ -167,6 +168,8 @@ class OptionalComponentTests(unittest.TestCase):
 
     def test_frozen_full_scope_selection_and_outcomes_agree(self):
         result = self.evaluation.replay()
+        self.assertTrue(result["baseline_verified"])
+        self.assertEqual(result["oracle_mismatches"], [])
         self.assertTrue(result["agrees"])
         self.assertEqual(len(result["cases"]), 9)
         self.assertEqual(sum(row["preview"]["reason"] == "verified_preview" for row in result["cases"]), 7)
@@ -199,3 +202,47 @@ class OptionalComponentTests(unittest.TestCase):
                 result = preview_component(request, repository=self.repo, native=native,
                                            raw=raw, pin=pin, measure_wire=lambda _: 128)
                 self.assertEqual((result.status, result.reason), expected)
+
+
+class FrozenReplayTests(unittest.TestCase):
+    def test_equal_component_rows_fail_when_the_full_scope_baseline_drifts(self):
+        from evaluation import context_benchmark, context_components
+
+        run_case = context_benchmark.run_case
+
+        def shared_drift(case, *args, **kwargs):
+            row = run_case(case, *args, **kwargs)
+            if case.id == "H01-band":
+                row["full_inventory"]["sha256"] = "f" * 64
+            return row
+
+        with patch.object(context_benchmark, "run_case", side_effect=shared_drift):
+            result = context_components.replay()
+        self.assertTrue(all(row["equal"] for row in result["cases"]))
+        self.assertEqual(result["oracle_mismatches"], [])
+        self.assertFalse(result["baseline_verified"])
+        self.assertFalse(result["agrees"])
+
+    def test_semantic_capacity_refusal_preserves_the_independent_hold(self):
+        from code_sensei.context_semantic import RankingPreview
+        from evaluation import context_semantic
+        from evaluation.fixtures import CASES, build_history, git, pinned_files
+
+        temporary = self.enterContext(TemporaryDirectory(prefix="code-semantic-hold-test-"))
+        root, commit = build_history(Path(temporary).resolve(), "workshop")
+        tree = git(root, "rev-parse", f"{commit}^{{tree}}").decode().strip()
+        files = pinned_files(root, commit)
+        cases = {case.id: case for case in CASES}
+        for case_id, preflight in (
+            ("H01-band", "selector_hold"),
+            ("H09-capacity", "stage_input_capacity"),
+        ):
+            with (
+                self.subTest(case=case_id),
+                patch.object(context_semantic, "preview_ranking", return_value=RankingPreview("hold", "capacity")),
+            ):
+                row, evidence = context_semantic._trial(cases[case_id], root, commit, tree, files, "lexical", {})
+                self.assertEqual(evidence["preview"]["reason"], "capacity")
+                self.assertEqual(row["preflight"], preflight)
+                self.assertEqual(row["outcome"]["decision"], "hold")
+                self.assertEqual(row["usage"]["simulated_calls"], 0)

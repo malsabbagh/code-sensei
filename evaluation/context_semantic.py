@@ -90,20 +90,32 @@ def _trial(case, root, commit, tree, files, method, scores):
         if not scores.keys() <= set(paths) - mandatory:
             raise ValueError("frozen ranking names an unavailable optional fixture")
         raw, pin = receipt(pin_ranking(method, approved, bench_request.inventory, mandatory, scores))
+
+        def wire_bytes(sources):
+            return max(measure(
+                role, bench_request.max_attempts, bench_request, sources,
+            ) for role in bench_request.roles)
+
         decision = preview_ranking(
             approved, repository=root, native=native, pin=pin, raw=raw,
-            measure_wire=lambda sources: max(measure(
-                role, case.max_attempts, bench_request,
+            measure_wire=lambda sources: wire_bytes(
                 [Evidence(source["path"], source["content"]) for source in sources],
-            ) for role in bench_request.roles),
+            ),
         )
         reports.append(decision.redacted())
         if decision.status == "selected":
             return Selection(decision.paths)
-        if decision.reason == "capacity":
-            # Let the frozen benchmark independently observe the same mandatory
-            # capacity hold without scheduling any scripted model step.
-            return Selection(native.required_paths)
+        if (decision.status, decision.reason) == ("hold", "capacity"):
+            # Pass through only if the benchmark's scope and evidence gates
+            # succeed and its own packet measurement proves the capacity hold.
+            available = set(paths)
+            covered = all(
+                available.isdisjoint(group) or mandatory.intersection(group)
+                for group in ORACLES[case.id].required
+            )
+            sources = [entry for entry in bench_request.inventory if entry.path in mandatory]
+            if mandatory <= available and covered and wire_bytes(sources) > bench_request.max_input_bytes:
+                return Selection(native.required_paths)
         return Selection(hold=True)
 
     row = run_case(case, commit, files, Adapter(method, PROTOCOL, select))
