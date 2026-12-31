@@ -129,6 +129,7 @@ include src/code_sensei/candidate_receipt.py
 include src/code_sensei/cli.py
 include src/code_sensei/command_sandbox.py
 include src/code_sensei/configured_handoff.py
+include src/code_sensei/configured_selection.py
 include src/code_sensei/contracts.py
 include src/code_sensei/delivery_integrity.py
 include src/code_sensei/docker_backend.py
@@ -705,6 +706,7 @@ include tests/test_context_index.py
 include docs/context-profiles.md
 include src/code_sensei/context_profiles.py
 include tests/test_context_selection.py
+include tests/test_context_provider.py
 include docs/context-preflight.md
 include src/code_sensei/context_index.py
 include src/code_sensei/context_preflight.py
