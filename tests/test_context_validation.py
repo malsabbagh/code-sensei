@@ -164,6 +164,38 @@ class ContextValidationTests(unittest.TestCase):
         self.assertEqual(final.envelope["payload"]["source_coverage"]["entries"][0]["source_sha256"],
                          self.inventory.files[CALLER].sha256)
 
+    def test_optional_privacy_rejection_keeps_verified_sources_and_continues(self):
+        blocked = "https://user:fixture@'"
+        self.inventory, self.sources = native(CONTENT | {TEST: blocked})
+        plan = replace(self.plan(), optional_paths=(TEST, TARGET))
+        before = self.sanitizer.report()
+        preview = self.preflight(plan=plan)
+        self.assertEqual((preview.status, preview.reasons, preview.selected), ("ready", (), (CALLER, TARGET)))
+        self.assertIn((TEST, "sanitization"), preview.omitted)
+        self.assertEqual(self.sanitizer.report(), before)
+        packet = self.packet()
+        final = finalize_context(self.subject, self.inventory, preview, packet=packet, sources=self.sources,
+                                 sanitizer=self.sanitizer)
+        self.assertNotIn(blocked.encode(), final.wire)
+        required = self.preflight(plan=self.mandatory_only(), obligations=(Obligation(RULE, (TEST,)),))
+        self.assertEqual((required.status, required.reasons, required.wire_digest), ("hold", ("sanitization",), None))
+
+    def test_optional_probe_keeps_stage_wide_failures_fail_closed(self):
+        plan = replace(self.plan(), optional_paths=(TEST, TARGET))
+        for code, reason in (("sanitization_unavailable", "sanitization"),
+                             ("sanitization_restricted", "sanitization"),
+                             ("context_projection_mismatch", "projection")):
+            def project(rows, targets, session, budget):
+                if any(row["path"] == TEST for row in rows):
+                    raise CodeSenseiError(code, "Synthetic stage-wide failure")
+                return self.native_project(rows, targets, session, budget)
+
+            with self.subTest(code=code):
+                native = Mock(side_effect=project)
+                preview = self.preflight(plan=plan, packet=self.packet(project=native))
+                self.assertEqual((preview.status, preview.reasons, preview.wire_digest), ("hold", (reason,), None))
+                self.assertEqual(native.call_count, 2)
+
     def test_compact_coverage_is_lossless_for_masked_and_paged_source(self):
         from code_sensei.context_preflight import _verify_pages
         from code_sensei.staged_evidence import COMPACT_SOURCE_COVERAGE
@@ -279,6 +311,56 @@ class ContextValidationTests(unittest.TestCase):
                               obligations=obligations)
         self.assertEqual((held.status, held.reasons), ("hold", ("capacity",)))
         project.assert_not_called()
+
+    def test_alternate_cover_backtracks_under_source_limit(self):
+        self.inventory, self.sources = native(CONTENT | {
+            CALLER: "", TARGET: "cheap", TEST: "last!", POLICY: "complete",
+        })
+        self.subject = request(stage=PLANNER, budget={
+            "max_source_bytes": 8, "max_input_bytes": 4096, "max_evidence_items": 6,
+        })
+        obligations = tuple(Obligation(str(index) * 64, paths) for index, paths in enumerate(
+            [(TARGET, POLICY)] * 3 + [(TEST, POLICY)], 1,
+        ))
+        plan = self.mandatory_only()
+        preview = self.preflight(plan=plan, obligations=obligations)
+        self.assertEqual((preview.status, preview.selected, preview.sizing.source_bytes),
+                         ("ready", (POLICY, CALLER), 8))
+        self.assertEqual(preview, self.preflight(plan=plan, obligations=obligations[::-1], sources=self.sources[::-1]))
+        self.assertEqual({row.evidence_id for row in preview.coverage}, {
+            digest({"path": POLICY, "sha256": self.inventory.files[POLICY].sha256}),
+        })
+
+    def test_alternate_cover_fits_exact_rendered_wire(self):
+        self.inventory, self.sources = native(CONTENT | {TARGET: "x", POLICY: "longer"})
+        plan = self.mandatory_only()
+        frame = self.packet()
+
+        def render(envelope):
+            wire = frame.render(envelope)
+            if any(row["path"] == TARGET for row in envelope["payload"]["source_snippets"]):
+                return wire + b" " * 2000
+            return wire
+
+        packet = replace(frame, render=render)
+        baseline = self.preflight(plan=plan, packet=packet, obligations=(Obligation(RULE, (POLICY,)),))
+        exact = baseline.sizing.input_bytes
+        packet = replace(packet, budget=replace(packet.budget, max_input_bytes=exact))
+        alternate = (Obligation(RULE, (TARGET, POLICY)),)
+        preview = self.preflight(plan=plan, packet=packet, obligations=alternate)
+        self.assertEqual((preview.status, preview.selected, preview.sizing.input_bytes),
+                         ("ready", (POLICY, CALLER), exact))
+        final = finalize_context(self.subject, self.inventory, preview, packet=packet, sources=self.sources,
+                                 sanitizer=self.sanitizer)
+        self.assertEqual(len(final.wire), exact)
+        too_small = replace(packet, budget=replace(packet.budget, max_input_bytes=exact - 1))
+        overflow = self.preflight(plan=plan, packet=too_small, obligations=alternate)
+        self.assertEqual((overflow.status, overflow.reasons, overflow.failure_bytes),
+                         ("hold", ("capacity",), (exact, exact - 1)))
+        with patch("code_sensei.context_preflight._MAX_COVER_STATES", 1):
+            limited = self.preflight(plan=plan, packet=packet, obligations=alternate)
+        self.assertEqual((limited.status, limited.reasons, limited.failure_bytes, limited.wire_digest),
+                         ("hold", ("coverage_search_exhausted",), None, None))
 
     def test_provisional_or_mismatching_final_wire_never_becomes_dispatchable(self):
         provisional = self.packet(provisional=True)

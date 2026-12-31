@@ -3,7 +3,8 @@ from __future__ import annotations
 
 import hashlib
 import re
-from collections.abc import Callable, Mapping, Sequence
+from collections import Counter
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
 from fractions import Fraction
 
@@ -16,6 +17,7 @@ from .validation import MAX_DOCUMENT_BYTES, digest, stage_projection_digest, sta
 
 _SHA = re.compile(r"[a-f0-9]{64}")
 _MAX_PROBES = 64
+_MAX_COVER_STATES = 64
 _REMEDIATION = {
     "scope_denied": "review_original_read_scope",
     "missing": "supply_required_evidence",
@@ -24,6 +26,7 @@ _REMEDIATION = {
     "stale": "refresh_pinned_evidence",
     "unsupported": "supply_supported_complete_source",
     "capacity": "review_stage_budget",
+    "coverage_search_exhausted": "narrow_mandatory_evidence_alternatives",
     "sanitization": "review_local_sanitization_policy",
     "projection": "rebuild_native_stage_projection",
 }
@@ -37,6 +40,10 @@ def _hash(data: bytes) -> str:
 
 def _refuse(code: str, message: str, *, action: str = "rebuild_stage_preflight") -> None:
     raise CodeSenseiError(code, message, effect_outcome="not_sent", recovery=[{"action": action}])
+
+
+def _projection_reason(error: CodeSenseiError) -> str:
+    return "sanitization" if error.code == "sensitive_input" or error.code.startswith("sanitization_") else "projection"
 
 
 @dataclass(frozen=True)
@@ -273,40 +280,46 @@ def _manifest(subject: dict, request: ContextRequest, inventory: PinnedInventory
     return SelectionManifest.seal(evidence, request=request, inventory=inventory)
 
 
-def _fit_shared_coverage(
-    required: set[str], alternatives: Mapping[str, set[str]], inventory: PinnedInventory, limit: int,
-) -> tuple[set[str], int] | None:
-    """Try a cover by lowest source bytes per newly covered obligation."""
-    picked = required.copy()
-    size = sum(inventory.files[path].bytes for path in picked)
-    if size > limit:
-        return None
+class _CoverSearchExhausted(Exception):
+    pass
 
-    coverage_by_path: dict[str, set[str]] = {}
-    for identifier, paths in alternatives.items():
-        if paths.isdisjoint(required):
-            for path in paths:
-                coverage_by_path.setdefault(path, set()).add(identifier)
 
-    # Each pass consumes a path from the accounted native inventory. Updating
-    # its neighbors visits each covered obligation's alternatives only once.
-    while coverage_by_path:
-        affordable = (path for path in coverage_by_path if inventory.files[path].bytes <= limit - size)
-        path = min(affordable, key=lambda item: (
-            Fraction(inventory.files[item].bytes, len(coverage_by_path[item])),
-            inventory.files[item].bytes, item,
-        ), default=None)
-        if path is None:
-            return None
-        size += inventory.files[path].bytes
-        picked.add(path)
-        for identifier in coverage_by_path.pop(path):
-            for other in alternatives[identifier] & coverage_by_path.keys():
-                remaining = coverage_by_path[other]
-                remaining.remove(identifier)
-                if not remaining:
-                    del coverage_by_path[other]
-    return picked, size
+def _mandatory_covers(
+    initial: set[str], initial_size: int, required: set[str], alternatives: Mapping[str, set[str]],
+    inventory: PinnedInventory, limit: int,
+) -> Iterator[tuple[set[str], int]]:
+    """Yield complete covers within the source ceiling, starting with the preferred cover."""
+    if initial_size <= limit:
+        yield initial, initial_size
+
+    base_size = sum(inventory.files[path].bytes for path in required)
+    outstanding = {key: paths for key, paths in alternatives.items() if paths.isdisjoint(required)}
+    if base_size > limit or not outstanding:
+        return
+    seen = {frozenset(initial)}
+
+    def visit(picked: frozenset[str], size: int) -> Iterator[tuple[set[str], int]]:
+        if picked in seen:
+            return
+        if len(seen) >= _MAX_COVER_STATES:
+            raise _CoverSearchExhausted
+        seen.add(picked)
+        uncovered = {key: paths for key, paths in outstanding.items() if paths.isdisjoint(picked)}
+        if not uncovered:
+            yield set(picked), size
+            return
+
+        first = min(uncovered, key=lambda key: (len(uncovered[key]), key))
+        affordable = {path for path in uncovered[first] if inventory.files[path].bytes <= limit - size}
+        gain = Counter(path for paths in uncovered.values() for path in paths & affordable)
+        # Every complete cover must pick one of these paths. Stop growing a
+        # branch when it covers all obligations; optional files are tried later.
+        for path in sorted(affordable, key=lambda item: (
+            Fraction(inventory.files[item].bytes, gain[item]), inventory.files[item].bytes, item,
+        )):
+            yield from visit(picked | {path}, size + inventory.files[path].bytes)
+
+    yield from visit(frozenset(required), base_size)
 
 
 def preflight_context(
@@ -348,13 +361,10 @@ def preflight_context(
         identifiers.add(obligation.id)
         acceptable = set(obligation.paths) & authorized
         available = acceptable & rows.keys()
-        quality, evidence_id = obligation.quality, None
+        quality = obligation.quality
         if quality == "verified":
             if available:
                 alternatives[obligation.id] = available
-                path = min(available, key=lambda item: (item not in required, inventory.files[item].bytes, item))
-                required.add(path)
-                evidence_id = digest({"path": path, "sha256": rows[path]["sha256"]})
             elif not acceptable and obligation.paths:
                 quality = "scope_denied"
             else:
@@ -362,8 +372,11 @@ def preflight_context(
                                 if any(absent.get(path, ("missing",))[0] == state for path in acceptable)), "missing")
         if quality != "verified":
             reasons.add(quality)
-        coverage.append(Coverage(obligation.id, quality, evidence_id))
+        coverage.append(Coverage(obligation.id, quality, None))
 
+    for key in sorted(alternatives):
+        paths = alternatives[key]
+        required.add(min(paths, key=lambda path: (path not in required, inventory.files[path].bytes, path)))
     picked = required & rows.keys()
     for path in required - picked:
         if path in authorized:
@@ -378,81 +391,95 @@ def preflight_context(
     # reserve capacity even though they carry no source bytes.
     if len(authorized) + len(targets) > max_items:
         reasons.add("capacity")
-    if source_size > max_source and not reasons:
-        shared = _fit_shared_coverage(native_required, alternatives, inventory, max_source)
-        if shared is not None:
-            picked, source_size = shared
-            for index, row in enumerate(coverage):
-                path = min(alternatives[row.id] & picked, key=lambda item: (inventory.files[item].bytes, item))
-                coverage[index] = replace(row, evidence_id=digest({"path": path, "sha256": rows[path]["sha256"]}))
-    if source_size > max_source:
+    fixed_size = sum(inventory.files[path].bytes for path in native_required & picked)
+    if fixed_size > max_source:
         reasons.add("capacity")
-        failure = (source_size, max_source)
+        failure = (fixed_size, max_source)
 
     final, envelope_size, estimated, manifest = None, None, None, None
     status = "hold"
     if not reasons:
-        observed_fix = (fix is not None and verify_fix is not None and _SHA.fullmatch(fix.receipt_digest)
+        def project(paths: set[str]):
+            return _project(subject, packet, sanitizer.preview_copy(), [rows[path] for path in sorted(paths)],
+                            targets, limit)
+
+        covers = _mandatory_covers(picked, source_size, native_required, alternatives, inventory, max_source)
+        try:
+            for index, (paths, size) in enumerate(covers):
+                if (index == 0 and fix is not None and verify_fix is not None and _SHA.fullmatch(fix.receipt_digest)
                         and (fix.request_digest, fix.commit, fix.tree) == (
                             subject["digest"], inventory.commit, inventory.tree)
-                        and verify_fix(fix) is True)
-        if observed_fix:
-            status = "no_change"
-        else:
-            def project(paths: set[str]):
-                return _project(subject, packet, sanitizer.preview_copy(), [rows[path] for path in sorted(paths)],
-                                targets, limit)
-
-            try:
-                final, envelope_size = project(picked)
-            except CodeSenseiError as error:
-                if error.code == "stage_input_capacity":
-                    reasons.add("capacity")
+                        and verify_fix(fix) is True):
+                    picked, source_size, status = paths, size, "no_change"
+                    break
+                try:
+                    final, envelope_size = project(paths)
+                except CodeSenseiError as error:
+                    if error.code != "stage_input_capacity":
+                        reasons.add(_projection_reason(error))
+                        failure = None
+                        break
                     if error.recovery:
                         details = error.recovery[0]
-                        failure = (details["required_bytes"], details["allowed_bytes"])
+                        measured = (details["required_bytes"], details["allowed_bytes"])
+                        failure = measured if failure is None else min(failure, measured)
+                    continue
+                picked, source_size, failure = paths, size, None
+                break
+            else:
+                reasons.add("capacity")
+        except _CoverSearchExhausted:
+            reasons.add("coverage_search_exhausted")
+            failure = None
+
+        if final is not None:
+            for index, path in enumerate(plan.optional_paths):
+                if path in picked:
+                    continue
+                if index >= _MAX_PROBES:
+                    omitted[path] = "probe_limit"
+                elif path not in rows:
+                    omitted[path] = absent.get(path, ("missing",))[0]
+                elif source_size + inventory.files[path].bytes > max_source:
+                    omitted[path] = "source_capacity"
                 else:
-                    reasons.add("sanitization" if error.code.startswith("sanitization_") or error.code == "sensitive_input" else "projection")
+                    candidate_paths = picked | {path}
+                    try:
+                        candidate, candidate_size = project(candidate_paths)
+                    except CodeSenseiError as error:
+                        if error.code == "stage_input_capacity":
+                            omitted[path] = "wire_capacity"
+                            continue
+                        if error.code == "sensitive_input":
+                            # This fresh probe only added one optional file to a
+                            # packet that already passed the native screen.
+                            omitted[path] = "sanitization"
+                            continue
+                        reasons.add(_projection_reason(error))
+                        final, envelope_size = None, None
+                        break
+                    final, envelope_size = candidate, candidate_size
+                    source_size += inventory.files[path].bytes
+                    picked = candidate_paths
 
-            if final is not None:
-                for index, path in enumerate(plan.optional_paths):
-                    if path in picked:
-                        continue
-                    if index >= _MAX_PROBES:
-                        omitted[path] = "probe_limit"
-                    elif path not in rows:
-                        omitted[path] = absent.get(path, ("missing",))[0]
-                    elif source_size + inventory.files[path].bytes > max_source:
-                        omitted[path] = "source_capacity"
-                    else:
-                        candidate_paths = picked | {path}
-                        try:
-                            candidate, candidate_size = project(candidate_paths)
-                        except CodeSenseiError as error:
-                            if error.code == "stage_input_capacity":
-                                omitted[path] = "wire_capacity"
-                                continue
-                            reasons.add("sanitization" if error.code.startswith("sanitization_") or error.code == "sensitive_input" else "projection")
-                            final, envelope_size = None, None
-                            break
-                        final, envelope_size = candidate, candidate_size
-                        source_size += inventory.files[path].bytes
-                        picked = candidate_paths
-
-            if final is not None:
-                manifest = _manifest(subject, request, inventory, rows, picked, authorized)
-                manifest.require_ready()
-                status = "provisional" if packet.provisional else "ready"
-                if estimate_tokens is not None:
-                    name, estimator = estimate_tokens
-                    value = estimator(final.wire)
-                    if type(name) is not str or not name or type(value) is not int or value < 0:
-                        _refuse("context_estimator_invalid", "The token estimator returned an invalid estimate.")
-                    estimated = (name, value)
+        if final is not None:
+            manifest = _manifest(subject, request, inventory, rows, picked, authorized)
+            manifest.require_ready()
+            status = "provisional" if packet.provisional else "ready"
+            if estimate_tokens is not None:
+                name, estimator = estimate_tokens
+                value = estimator(final.wire)
+                if type(name) is not str or not name or type(value) is not int or value < 0:
+                    _refuse("context_estimator_invalid", "The token estimator returned an invalid estimate.")
+                estimated = (name, value)
 
     if status in ("hold", "no_change"):
         # No packet was built for an authorized stage dispatch.
         final, envelope_size = None, None
+    for index, row in enumerate(coverage):
+        if row.id in alternatives:
+            path = min(alternatives[row.id] & picked, key=lambda item: (inventory.files[item].bytes, item))
+            coverage[index] = replace(row, evidence_id=digest({"path": path, "sha256": rows[path]["sha256"]}))
     omitted.update((path, "not_selected") for path in authorized - picked - omitted.keys())
     return Preflight(subject["digest"], plan.identity, subject["stage"], packet.route, status,
                      tuple(sorted(coverage, key=lambda row: row.id)), tuple(sorted(picked)), targets,
