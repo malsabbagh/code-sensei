@@ -147,7 +147,7 @@ def _verify_pages(envelope: dict, snippets: list[dict[str, str]], subject: dict,
                                             if key != "request_digest"}) != envelope["request_digest"]):
             raise ValueError
         payload = envelope["payload"]
-        if stage == "Coder" and subject["mode"] == "selected":
+        if stage == "Coder" and not advisory and subject["mode"] == "selected":
             if set(payload["writable_outputs"]) != {row["path"] for row in subject["edit_targets"]}:
                 raise ValueError
         if advisory:

@@ -131,6 +131,27 @@ def _artifact_status(artifact: IndexArtifact, *, grant: dict, roots: dict, mode:
             "age_seconds": age, "age_basis": "observed_mtime" if age is not None else None}
 
 
+def _lookup(client: ContextIndexClient, query: IndexQuery) -> IndexArtifact | None:
+    try:
+        artifact = client.lookup(deepcopy(query))
+    except (AttributeError, CodeSenseiError, OSError, ValueError):
+        raise _error("unavailable", "The local index lookup could not complete.") from None
+    if artifact is not None and not isinstance(artifact, IndexArtifact):
+        raise _error("invalid", "The index client returned an invalid artifact.")
+    return artifact
+
+
+def lookup_context_index_artifact(
+    *, grant: dict, roots: dict, client: ContextIndexClient, cache: IndexCache,
+) -> IndexArtifact | None:
+    """Look up an explicit cache. The consumer must still verify returned bytes."""
+    _capability(client, LOOKUP, command="sensei-core knowledge inspect")
+    if cache is None:
+        raise _error("unsafe_root", "Index lookup requires a separate private cache parent.")
+    query = _validated_query(grant, roots, cache=cache, no_cache=False, protected_roots=())
+    return _lookup(client, query)
+
+
 def context_index_status(
     *, artifact: IndexArtifact | None = None, grant: dict | None = None, roots: dict | None = None,
     client: ContextIndexClient | None = None, cache: IndexCache | None = None, no_cache: bool = False,
@@ -150,10 +171,7 @@ def context_index_status(
     q = _validated_query(grant, roots, cache=cache, no_cache=no_cache, protected_roots=protected_roots)
     if artifact is not None:
         return _artifact_status(artifact, grant=q.grant, roots=q.roots, mode="artifact")
-    try:
-        found = client.lookup(deepcopy(q))
-    except (AttributeError, CodeSenseiError, OSError, ValueError):
-        raise _error("unavailable", "The local index lookup could not complete.") from None
+    found = _lookup(client, q)
     if found is None:
         return {"status": "miss", "mode": "client", "scope": _summary(q.grant)}
     return _artifact_status(found, grant=q.grant, roots=q.roots, mode="client")

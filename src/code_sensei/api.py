@@ -7,6 +7,10 @@ import shutil
 import sqlite3
 
 from .context_index import context_index_maintenance, context_index_status
+from .context_operations import (
+    ContextExplanation, ContextPlanManifest, ContextPlanResult, ContextTask, ContextValidation,
+    context_explain, context_plan, context_validate,
+)
 from .errors import CodeSenseiError
 from .paths import default_state_dir
 from .store import Store, identifier

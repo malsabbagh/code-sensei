@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import redirect_stderr
+from io import StringIO
 import json
 import os
 from pathlib import Path
@@ -78,6 +80,22 @@ def _architecture_commands(parser):
 
 def _context_commands(parser):
     context = parser.add_subparsers(dest="action", required=True)
+    for action in ("plan", "explain", "validate"):
+        command = context.add_parser(action, allow_abbrev=False)
+        command.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+        if action != "plan":
+            command.add_argument("--manifest", required=True)
+        if action != "explain":
+            command.add_argument("--task", required=True, help="Local context task JSON.")
+            command.add_argument("--repo", required=True)
+            command.add_argument("--base", required=True)
+            command.add_argument("--no-cache", action="store_true")
+            command.add_argument("--snapshot")
+            command.add_argument("--grant")
+        if action == "plan":
+            command.add_argument("--stage", choices=("ImplementationPlanner", "Coder", "SelfReviewer"), required=True)
+            command.add_argument("--output", help="Fresh private manifest file outside the repository.")
+            command.add_argument("--ranking", help="Request-bound local K4 ranking response JSON.")
     index = context.add_parser("index", allow_abbrev=False)
     actions = index.add_subparsers(dest="index_action", required=True)
     for action in ("status", "build", "refresh", "prune"):
@@ -449,20 +467,93 @@ def _stage_invocation(args):
     return {key: getattr(args, key) for key in OPERATION_FIELDS if getattr(args, key) is not None}
 
 
+def _run_context_preview(args):
+    from .api import ContextPlanManifest, ContextTask, context_explain, context_plan, context_validate
+    from .context_index import read_index_input
+    from .context_operations import context_result_error, read_context_document
+    from .context_profiles import RANKING_CAPABILITY
+
+    if args.action == "explain":
+        saved = ContextPlanManifest(read_context_document(args.manifest, manifest=True))
+        return context_explain(saved), None
+    task = ContextTask(read_context_document(args.task))
+    if bool(args.snapshot) != bool(args.grant):
+        raise CodeSenseiError("invalid_cli", "Supply --snapshot and --grant together.")
+    options = {"repo": args.repo, "base": args.base, "no_cache": args.no_cache}
+    if args.snapshot:
+        options["artifact"] = read_index_input(args.snapshot).raw
+        options["grant"] = read_context_document(args.grant, manifest=True)
+    if args.action == "validate":
+        saved = ContextPlanManifest(read_context_document(args.manifest, manifest=True))
+        return context_validate(saved, task, **options), None
+    if args.ranking:
+        document = read_context_document(args.ranking, manifest=True)
+
+        class SavedRanking:
+            capability = RANKING_CAPABILITY
+
+            def rank(self, request):
+                if (set(document) != {"request_digest", "ranking"}
+                        or document["request_digest"] != request.request_digest
+                        or type(document["ranking"]) is not dict):
+                    raise CodeSenseiError("context_ranking_invalid",
+                                          "The saved ranking does not belong to the exact context request.")
+                return document["ranking"]
+
+        options["ranker"] = SavedRanking()
+    planned = context_plan(task, stage=args.stage, **options)
+    if args.output:
+        planned.manifest.save(args.output, repo=Path(args.repo).resolve())
+    result = planned.redacted()
+    return result, context_result_error(result)
+
+
+def _context_preview_text(result):
+    coverage = result["coverage"]
+    sizing = result["sizing"]
+    print(f'{result["stage"]} {result["mode"]} context {result["status"]}')
+    print(f'Base {result["base_commit"]}')
+    print(f'Manifest {result["manifest_digest"]}')
+    print(f'Route projection {result["route"]["provider"]}')
+    print(f'{coverage["selected"]} selected, {coverage["excluded"]} excluded, {coverage["missing"]} missing')
+    print(f'Stage input {sizing["input_bytes"] if sizing["input_bytes"] is not None else "unavailable"} '
+          f'of {sizing["max_input_bytes"]} bytes')
+    if result["reasons"]:
+        print("Reasons " + ", ".join(result["reasons"]))
+    print(f'Next action {result["next_action"]}')
+
+
 def main(argv=None):
     arguments = list(sys.argv[1:] if argv is None else argv)
     json_output = "--json" in arguments or "--jsonl" in arguments
     args = None
+    context_preview = "context" in arguments and any(action in arguments for action in ("plan", "explain", "validate"))
     try:
         try:
-            args = parser().parse_args(arguments)
+            if context_preview:
+                with redirect_stderr(StringIO()):
+                    args = parser().parse_args(arguments)
+            else:
+                args = parser().parse_args(arguments)
         except SystemExit as exc:
-            if exc.code and json_output:
+            if exc.code:
                 error = CodeSenseiError("invalid_cli", "The command syntax is invalid; use --help.")
-                print(json.dumps(envelope("unknown", error=error), ensure_ascii=False))
+                if json_output:
+                    print(json.dumps(envelope("unknown", error=error), ensure_ascii=False))
+                elif context_preview:
+                    print(f"{error.code}: {error.message}", file=sys.stderr)
             return exc.code
         if args.command == "provider-operation" and args.include_reservation and not json_output:
             raise CodeSenseiError("invalid_cli", "Use --json with --include-reservation.")
+        if args.command == "context" and args.action in ("plan", "explain", "validate"):
+            result, error = _run_context_preview(args)
+            if error is not None and not json_output:
+                print(f"{error.code}: {error.message}", file=sys.stderr)
+            if json_output:
+                print(canonical_bytes(envelope("context", data=result, error=error)).decode())
+            else:
+                _context_preview_text(result)
+            return error.exit_code if error is not None else 0
         if args.command == "context" and args.action == "index":
             from .context_index import cli_index
             from .workspace_checkpoint import resolve_sensei_root
