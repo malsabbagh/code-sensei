@@ -154,12 +154,15 @@ def _selection(subject, native, value):
     order = (*native.required_paths, *native.optional_paths)
     allowed = set(subject["candidates"])
     _require(len(set(order)) == len(order) and set(order) <= allowed, "native_plan_hold")
-    targets = {row["path"] for row in subject["edit_targets"] if row["operation"] != "create"}
+    edits = subject["edit_targets"]
+    creates = tuple(row["path"] for row in edits if row["operation"] == "create")
+    _require(native.new_targets == creates, "native_plan_hold")
+    targets = {row["path"] for row in edits if row["operation"] != "create"}
     _require(targets <= set(native.required_paths), "native_plan_hold")
     _require(all(any(path_in_scope(path, scope) for path in native.required_paths)
                  for scope in subject["required_reads"]), "native_plan_hold")
     # Native preflight accounts for all candidates, including excluded rows, plus create targets.
-    _require(len(allowed) + len(native.new_targets) <= subject["budget"]["max_evidence_items"], "capacity")
+    _require(len(allowed) + len(creates) <= subject["budget"]["max_evidence_items"], "capacity")
     _require(type(value) is list and len(value) <= len(allowed))
     _require(all(type(path) is str and path in allowed for path in value), "scope_denied")
     _require(tuple(value) == order, "selection_disagreement")

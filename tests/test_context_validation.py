@@ -8,6 +8,7 @@ from dataclasses import replace
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+from code_sensei.context_contracts import ContextRequest
 from code_sensei.context_preflight import ExistingFix, Obligation, StagePacket, finalize_context, preflight_context
 from code_sensei.context_profiles import NativeReference, TaskSignals, select_context
 from code_sensei.errors import CodeSenseiError
@@ -20,6 +21,7 @@ from code_sensei.staged_workflow import (
 )
 from code_sensei.store import Store
 from code_sensei.validation import digest, stage_projection_digest
+from test_context_components import ENTRY, LIBRARY, SOURCES, ComponentFixture
 from test_context_selection import (
     CALLER, CONTENT, DISTRACTOR, FORBIDDEN, GRAPH, POLICY, RULE, TARGET, TEST, FixtureRanker, native, request,
 )
@@ -456,6 +458,43 @@ class ContextValidationTests(unittest.TestCase):
                                 obligations=(Obligation(RULE, (FORBIDDEN,)),))
         self.assertEqual(denied.status, "hold")
 
+    def assert_component_create_capacity(self):
+        temp = self.enterContext(tempfile.TemporaryDirectory(prefix="code-component-installed-"))
+        fixture = ComponentFixture()
+        fixture.prepare(Path(temp).resolve())
+        created = "src/new.ts"
+        (fixture.repo / ENTRY).write_bytes(b"dirty working tree canary")
+
+        def measure(rows):
+            self.assertEqual({row["path"]: row["content"] for row in rows}, SOURCES)
+            return 4096
+
+        for limit in (2, 3):
+            request = ContextRequest.seal({
+                **fixture.subject,
+                "budget": {**fixture.subject["budget"], "max_evidence_items": limit},
+                "write_scopes": [ENTRY, created],
+                "edit_targets": [*fixture.subject["edit_targets"], {"path": created, "operation": "create"}],
+            })
+            native = replace(fixture.native, request_digest=request.to_document()["digest"],
+                             new_targets=(created,))
+            payload = {**fixture.payload, "request": native.request_digest}
+            with self.subTest(component_items=limit):
+                result = fixture.preview(payload, request=request, native=native, measure_wire=measure)
+                expected = ("hold", "capacity") if limit == 2 else ("agreement", "verified_preview")
+                self.assertEqual((result.status, result.reason), expected)
+                if limit == 3:
+                    self.assertEqual((result.files, result.selected, result.omissions), (2, 2, 0))
+                with patch("code_sensei.context_components.read_exact_pinned_sources") as read:
+                    for targets in ((), (LIBRARY,), (created, created)):
+                        wrong = fixture.preview(payload, request=request, native=replace(native, new_targets=targets))
+                        self.assertEqual((wrong.status, wrong.reason), ("hold", "native_plan_hold"))
+                    outside = {**payload, "files": [payload["files"][0], {
+                        **payload["files"][1], "path": "outside/hidden.ts",
+                    }]}
+                    self.assertEqual(fixture.preview(outside, request=request, native=native).reason, "scope_denied")
+                    read.assert_not_called()
+
     def test_concrete_coder_create_markers_and_legacy_full_scope(self):
         self.subject = request(stage="Coder", write_scopes=[CALLER, NEW_FILE],
                                edit_targets=[{"path": CALLER, "operation": "modify"},
@@ -476,6 +515,7 @@ class ContextValidationTests(unittest.TestCase):
                                  sanitizer=self.sanitizer)
         self.assertEqual(final.envelope["payload"]["writable_outputs"], [CALLER, NEW_FILE])
         self.assertNotIn(NEW_FILE, ready.selected)
+        self.assert_component_create_capacity()
 
         self.subject = request(selected=False, stage=PLANNER)
         full = self.preflight()

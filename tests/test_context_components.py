@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import unittest
 from copy import deepcopy
 from dataclasses import replace
@@ -9,12 +10,15 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from code_sensei.context_components import preview_component
+from code_sensei.context_components import SCHEMA, ComponentPin, preview_component
 from code_sensei.context_contracts import ContextRequest
 from code_sensei.context_profiles import SelectionPlan
+from code_sensei.validation import canonical_bytes
+from code_sensei.workspace import git, isolated_git
 
 ENTRY, LIBRARY = "src/entry.ts", "src/format.ts"
 PATHS = (ENTRY, LIBRARY)
+PRODUCER, BUILD, SNAPSHOT = "public-fixture", "7" * 64, "9" * 64
 SOURCES = {
     ENTRY: "import { normalize as display } from './format';\nexport function entry(s: string) { return display(s); }\n",
     LIBRARY: "export function normalize(s: string): string { return s.trim(); }\n",
@@ -22,25 +26,31 @@ SOURCES = {
 
 
 def load_tests(_loader, tests, _pattern):
+    # The producer excludes this source suite from the installed schedule.
     return unittest.TestSuite() if Path(__file__).parent.name == "installed-tests" else tests
 
 
-class OptionalComponentTests(unittest.TestCase):
-    def setUp(self):
-        from evaluation import context_components
-        from evaluation.fixtures import git
+def component_receipt(value):
+    raw = canonical_bytes(value)
+    return raw, ComponentPin(value["capability"], PRODUCER, BUILD, SNAPSHOT, hashlib.sha256(raw).hexdigest())
 
-        self.evaluation = context_components
-        temp = self.enterContext(TemporaryDirectory(prefix="code-context-component-test-"))
-        self.repo = Path(temp).resolve()
-        git(self.repo, "init", "--quiet", "--template=", "--object-format=sha1")
-        for path, content in SOURCES.items():
-            target = self.repo / path
-            target.parent.mkdir(exist_ok=True)
-            target.write_text(content, encoding="utf-8")
-        git(self.repo, "add", "--all")
-        git(self.repo, "commit", "--quiet", "-m", "Synthetic TypeScript")
-        commit, tree = git(self.repo, "rev-parse", "HEAD", "HEAD^{tree}").decode().splitlines()
+
+class ComponentFixture:
+    """Synthetic pinned sources usable with either the checkout or the installed package."""
+
+    def prepare(self, repository):
+        self.repo = repository
+        with isolated_git():
+            git(self.repo, "init", "--quiet", "--template=", "--object-format=sha1")
+            for path, content in SOURCES.items():
+                target = self.repo / path
+                target.parent.mkdir(exist_ok=True)
+                target.write_bytes(content.encode())
+            git(self.repo, "add", "--all")
+            git(self.repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                "-c", "commit.gpgsign=false", "commit", "--quiet", "-m", "Synthetic TypeScript")
+            commit, tree = git(self.repo, "rev-parse", "HEAD", "HEAD^{tree}").splitlines()
+            blobs = {path: git(self.repo, "rev-parse", f"{commit}:{path}") for path in PATHS}
         self.subject = {
             "repo": "workshop", "base_commit": commit, "base_tree": tree, "task_digest": "1" * 64,
             "acceptance_digest": "2" * 64, "stage": "Coder", "attempt": 1,
@@ -50,26 +60,38 @@ class OptionalComponentTests(unittest.TestCase):
             "read_scopes": ["src/"], "required_reads": [ENTRY], "write_scopes": [ENTRY],
             "edit_targets": [{"path": ENTRY, "operation": "modify"}],
             "mode": "selected", "candidates": list(PATHS), "include_hints": [], "allow_partial": False,
-            "input_refs": [{"port": "ranking.graph", "digest": context_components.SNAPSHOT}],
+            "input_refs": [{"port": "ranking.graph", "digest": SNAPSHOT}],
         }
         self.request = ContextRequest.seal(self.subject)
         self.native = SelectionPlan(
             self.request.to_document()["digest"], "selected", "bug", "implementation",
             None, (ENTRY,), (LIBRARY,), (), (), (),
         )
-        self.payload = context_components.fixture_payload("tree-sitter", self.request, [
-            context_components.observed_file(ENTRY, SOURCES[ENTRY], spans=[{"start": 2, "end": 2, "symbol": "entry"}]),
-            context_components.observed_file(LIBRARY, SOURCES[LIBRARY], spans=[{"start": 1, "end": 1, "symbol": "normalize"}]),
-        ], PATHS, links=[{"source": ENTRY, "target": LIBRARY, "kind": "import"}])
+        files = [
+            {"path": path, "blob": blobs[path], "sha256": hashlib.sha256(SOURCES[path].encode()).hexdigest(),
+             "language": "typescript", "coverage": "covered", "spans": [{"start": line, "end": line, "symbol": symbol}]}
+            for path, line, symbol in ((ENTRY, 2, "entry"), (LIBRARY, 1, "normalize"))
+        ]
+        self.payload = {
+            "schema": SCHEMA, "capability": "tree-sitter", "producer": PRODUCER, "build": BUILD,
+            "snapshot": SNAPSHOT, "request": self.native.request_digest, "files": files, "order": list(PATHS),
+            "links": [{"source": ENTRY, "target": LIBRARY, "kind": "import"}],
+        }
 
-    def preview(self, value=None, **overrides):
-        raw, pin = self.evaluation.receipt(self.payload if value is None else value)
-        return preview_component(self.request, **{
+    def preview(self, value=None, *, request=None, **overrides):
+        raw, pin = component_receipt(self.payload if value is None else value)
+        return preview_component(self.request if request is None else request, **{
             "repository": self.repo, "native": self.native, "raw": raw, "pin": pin,
             "native_links": frozenset({(ENTRY, LIBRARY, "import")}),
             "measure_wire": lambda rows: sum(len(row["content"].encode()) for row in rows) + 100,
             **overrides,
         })
+
+
+class OptionalComponentTests(ComponentFixture, unittest.TestCase):
+    def setUp(self):
+        temp = self.enterContext(TemporaryDirectory(prefix="code-context-component-test-"))
+        self.prepare(Path(temp).resolve())
 
     def test_authorized_typescript_uses_complete_pinned_originals(self):
         (self.repo / ENTRY).write_text("dirty working tree canary")
@@ -93,7 +115,7 @@ class OptionalComponentTests(unittest.TestCase):
         unknown = {**self.payload, "capability": "external-unknown"}
         for payload in (outdated, unknown):
             self.assertEqual(self.preview(payload).reason, "incompatible")
-        _, pin = self.evaluation.receipt(self.payload)
+        _, pin = component_receipt(self.payload)
         self.assertEqual(self.preview(pin=replace(pin, producer="another")).reason, "untrusted")
 
     def test_legacy_full_mode_ignores_even_malformed_projection(self):
@@ -147,7 +169,9 @@ class OptionalComponentTests(unittest.TestCase):
         self.assertEqual((over.status, over.reason, over.wire_bytes), ("hold", "capacity", 4097))
 
     def test_component_capacity_hold_disagrees_with_feasible_native_preflight(self):
-        preview_component = self.evaluation.preview_component
+        from evaluation import context_components
+
+        preview_component = context_components.preview_component
 
         def hold_for_capacity(*args, **kwargs):
             preview = preview_component(*args, **kwargs)
@@ -155,8 +179,8 @@ class OptionalComponentTests(unittest.TestCase):
                 return replace(preview, status="hold", reason="capacity")
             return preview
 
-        with patch.object(self.evaluation, "preview_component", side_effect=hold_for_capacity):
-            result = self.evaluation.replay()
+        with patch.object(context_components, "preview_component", side_effect=hold_for_capacity):
+            result = context_components.replay()
         rows = {row["id"]: row for row in result["cases"]}
         self.assertFalse(result["agrees"])
         self.assertFalse(rows["H01-band"]["equal"])
@@ -167,7 +191,9 @@ class OptionalComponentTests(unittest.TestCase):
         self.assertEqual(result["summary"]["simulated_calls"], 0)
 
     def test_frozen_full_scope_selection_and_outcomes_agree(self):
-        result = self.evaluation.replay()
+        from evaluation import context_components
+
+        result = context_components.replay()
         self.assertTrue(result["baseline_verified"])
         self.assertEqual(result["oracle_mismatches"], [])
         self.assertTrue(result["agrees"])
@@ -197,10 +223,9 @@ class OptionalComponentTests(unittest.TestCase):
                 native = replace(self.native, request_digest=request.to_document()["digest"],
                                  optional_paths=(), new_targets=new_targets)
                 # Only ENTRY is proposed, but the native manifest must account for LIBRARY too.
-                payload = self.evaluation.fixture_payload("tree-sitter", request, self.payload["files"][:1], (ENTRY,))
-                raw, pin = self.evaluation.receipt(payload)
-                result = preview_component(request, repository=self.repo, native=native,
-                                           raw=raw, pin=pin, measure_wire=lambda _: 128)
+                payload = {**self.payload, "request": native.request_digest, "files": self.payload["files"][:1],
+                           "order": [ENTRY], "links": []}
+                result = self.preview(payload, request=request, native=native)
                 self.assertEqual((result.status, result.reason), expected)
 
 
