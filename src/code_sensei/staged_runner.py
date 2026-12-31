@@ -5981,12 +5981,13 @@ def _reconcile_staged_workflow(
                             }
 
             # Resolve possible sends only through the original native operation probe.
+            settlement_only = integrated_reconciliation or protected_reconciliation
             for stage_key, entry in list(stages.items()):
                 advisory_spec = _advisory_checkpoint_spec(
                     stage_key, entry, advisory_specs, operation_key, max_repairs,
                 )
                 if entry.get("acknowledgment_state") != "dispatched_unacknowledged" and not (
-                    (advisory_spec is not None or protected_reconciliation)
+                    (advisory_spec is not None or settlement_only)
                     and entry.get("acknowledgment_state") == "unknown"
                     and original_status_probe is not None
                 ):
@@ -6002,7 +6003,7 @@ def _reconcile_staged_workflow(
                     probe_res = None
                 probe_status = (probe_res or {}).get("status", "unknown")
                 native_operation = entry.get("native_operation_id")
-                protected_binding_invalid = protected_reconciliation and (
+                original_binding_invalid = settlement_only and (
                     not isinstance(native_operation, str) or not native_operation
                     or (probe_res or {}).get("native_operation_id") != native_operation
                 )
@@ -6010,8 +6011,8 @@ def _reconcile_staged_workflow(
                     if (
                         stage_name is None
                         or entry.get("dispatched") is not True
-                        or protected_binding_invalid
-                        or ((advisory_spec is not None or integrated_reconciliation)
+                        or original_binding_invalid
+                        or (advisory_spec is not None
                             and (probe_res or {}).get("native_operation_id") != native_operation)
                     ):
                         _ckpt_record(
@@ -6070,7 +6071,7 @@ def _reconcile_staged_workflow(
                         or type(raw_calls) is not int
                         or isinstance(raw_calls, bool)
                         or raw_calls < 1
-                        or protected_binding_invalid
+                        or original_binding_invalid
                         or (protected_reconciliation and raw_calls != 1)
                         or (exp_op_id is not None and got_op_id != exp_op_id)
                     ):
@@ -6245,7 +6246,7 @@ def _reconcile_staged_workflow(
                         reconcile_original(store, run_id, operation, not_sent=True)
                     elif entry["acknowledgment_state"] in {"receipt_staged", "acknowledged"} and entry.get("calls") == 1:
                         reconcile_original(store, run_id, operation, not_sent=False, usage=entry.get("usage_cost", "unknown"))
-            if integrated_reconciliation or protected_reconciliation:
+            if settlement_only:
                 return {
                     "state": "held", "status": "held", "run_id": run_id, "operation_key": operation_key,
                     "next_safe_action": "hold",

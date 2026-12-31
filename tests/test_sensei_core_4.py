@@ -558,20 +558,49 @@ class CoreProviderTests(unittest.TestCase):
         with self._scope(), mock.patch.object(staged_api, "run_bounded", side_effect=lose_reply), \
                 self.assertRaises(CodeSenseiError):
             run_staged_workflow(self.store, **self._run_args())
-        self.assertEqual(inspect_provider_usage(self.store, self.run)["held"], 1)
+        before = inspect_provider_usage(self.store, self.run)
+        self.assertEqual(before["held"], 1)
+        checkpoint = _ckpt_key(self.run)
+        original = self.store.setting(checkpoint)["stages"]["plan"]
+        operation = original["native_operation_id"]
+        self.assertEqual(original["acknowledgment_state"], "dispatched_unacknowledged")
 
         def original_status(stage, record):
-            self.assertEqual(stage, "plan")
-            return {"status": "completed", "native_operation_id": record["native_operation_id"], "calls": 1,
+            self.assertEqual((stage, record["native_operation_id"], record["acknowledgment_state"]),
+                             ("plan", operation, "unknown"))
+            return {"status": "completed", "native_operation_id": operation, "calls": 1,
                     "output": {"summary": "Fix", "scope_summary": ["src/calc.py"], "risks": [],
                                 "steps": [{"step_id": "fix", "description": "Add the operands", "order": 1,
                                            "target_paths": ["src/calc.py"], "verification_checks": ["unit-calc"]}]},
                     "usage_cost": {"provider": "openai", "total_cost_usd": "0.125", "usage": {"input_tokens": 12}}}
 
         with mock.patch.object(staged_api, "run_bounded") as transport:
-            held = reconcile_staged_workflow(self.store, **self._run_args(), original_status_probe=original_status)
+            unknown = mock.Mock(return_value={"status": "unknown"})
+            held = reconcile_staged_workflow(self.store, **self._run_args(), original_status_probe=unknown)
+            unknown.assert_called_once_with("plan", original)
+            self.assertEqual((held["reason"], held["new_model_calls"], held["reconciled"]),
+                             ("original_provider_status_unknown", 0, False))
+            self.assertEqual(inspect_provider_usage(self.store, self.run), before)
+            unresolved = self.store.setting(checkpoint)["stages"]["plan"]
+            self.assertEqual((unresolved["native_operation_id"], unresolved["acknowledgment_state"]),
+                             (operation, "unknown"))
+
+            wrong = mock.Mock(return_value={"status": "not_sent", "native_operation_id": "another-operation"})
+            held = reconcile_staged_workflow(self.store, **self._run_args(), original_status_probe=wrong)
+            wrong.assert_called_once_with("plan", unresolved)
+            self.assertEqual((held["reason"], held["new_model_calls"]), ("probe_output_invalid", 0))
+            self.assertEqual(inspect_provider_usage(self.store, self.run), before)
+
+            observed = mock.Mock(side_effect=original_status)
+            for _ in range(2):
+                held = reconcile_staged_workflow(self.store, **self._run_args(), original_status_probe=observed)
+                self.assertEqual((held["status"], held["reason"], held["reconciled"]),
+                                 ("held", "provider_contract_reconcile_original", True))
+                for counter in ("new_model_calls", "new_checks", "new_builds", "new_handoffs"):
+                    self.assertEqual(held[counter], 0)
+            observed.assert_called_once()
             transport.assert_not_called()
-        self.assertEqual(held["new_model_calls"], 0)
+        self.assertIsNone(self.store.setting(_live_run_key(self.run)))
         report = inspect_provider_usage(self.store, self.run)
         self.assertEqual(report["held"], 0)
         self.assertEqual(report["measured_usd"], "0.125")
