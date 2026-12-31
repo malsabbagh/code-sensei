@@ -421,13 +421,14 @@ def plan_repair(
                           retained=len(prior & current), newly_prioritized=len(current - prior), required=len(required))
 
 
-def _module(path):
-    parts = list(PurePosixPath(path).with_suffix("").parts)
-    if parts[0] == "src":
-        parts.pop(0)
-    if parts and parts[-1] == "__init__":
-        parts.pop()
-    return ".".join(parts) if parts and all(piece.isidentifier() for piece in parts) else None
+def _module_names(path):
+    parts = PurePosixPath(path).with_suffix("").parts
+    if parts[-1] == "__init__":
+        parts = parts[:-1]
+    if not parts or not all(piece.isidentifier() for piece in parts):
+        return ()
+    name = ".".join(parts)
+    return (".".join(parts[1:]), name) if parts[0] == "src" and len(parts) > 1 else (name,)
 
 
 def source_links(sources: Sequence[Mapping[str, str]]) -> tuple[EvidenceLink, ...]:
@@ -436,16 +437,15 @@ def source_links(sources: Sequence[Mapping[str, str]]) -> tuple[EvidenceLink, ..
     for row in sources:
         path, text = row["path"], row["content"]
         if path.endswith(".py") and len(text.encode()) <= _MAX_AST_BYTES:
-            name = _module(path)
-            if name:
-                python[path] = (name, text)
+            names = _module_names(path)
+            if names:
+                python[path] = (names, text)
     modules = defaultdict(list)
-    for path, (name, _) in python.items():
-        modules[name].append(path)
-        if path.startswith("src/"):
-            modules[f"src.{name}"].append(path)
+    for path, (names, _) in python.items():
+        for name in names:
+            modules[name].append(path)
     links = set()
-    for path, (name, text) in sorted(python.items())[:_MAX_AST_FILES]:
+    for path, (names, text) in sorted(python.items())[:_MAX_AST_FILES]:
         try:
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore", SyntaxWarning)
@@ -453,27 +453,37 @@ def source_links(sources: Sequence[Mapping[str, str]]) -> tuple[EvidenceLink, ..
                 syntax = ast.parse(text)
         except (SyntaxError, ValueError, RecursionError):
             continue
+        packages = [name.split(".") for name in names]
+        if not path.endswith("/__init__.py"):
+            packages = [parts[:-1] for parts in packages]
         use = []
         for index, node in enumerate(ast.walk(syntax)):
             if index >= _MAX_AST_NODES:
                 use = []
                 break
             if isinstance(node, ast.Import):
-                use.extend(alias.name for alias in node.names)
+                use.extend((alias.name,) for alias in node.names)
             elif isinstance(node, ast.ImportFrom):
-                parts = name.split(".")
-                package = parts if path.endswith("/__init__.py") else parts[:-1]
-                if node.level > len(package):
-                    continue
-                prefix = package[:len(package) - node.level + 1] if node.level else []
-                module = ".".join(filter(None, (*prefix, node.module)))
-                use.extend(f"{module}.{alias.name}" for alias in node.names if alias.name != "*")
-                if module:
-                    use.append(module)
-        for token in use:
-            possible = modules.get(token)
-            if possible and len(possible) == 1 and possible[0] != path:
-                target = possible[0]
+                if node.level:
+                    bases = tuple(
+                        ".".join(filter(None, (*parts[:len(parts) - node.level + 1], node.module)))
+                        for parts in packages if node.level <= len(parts)
+                    )
+                else:
+                    bases = (node.module,)
+                if bases:
+                    use.extend(tuple(f"{base}.{alias.name}" for base in bases)
+                               for alias in node.names if alias.name != "*")
+                    use.append(bases)
+        for alternatives in use:
+            # Aliases are alternative interpretations of one import. Only a
+            # unique authorized path can support a link.
+            matches = [modules[name] for name in alternatives if name in modules]
+            if not matches or any(len(paths) != 1 for paths in matches):
+                continue
+            targets = {paths[0] for paths in matches}
+            if len(targets) == 1 and path not in targets:
+                target, = targets
                 kind = "test" if path.split("/")[-1].startswith("test_") else "caller"
                 additions = {EvidenceLink(path, target, kind), EvidenceLink(target, path, "caller")} - links
                 remaining = _MAX_LINKS - len(links)
