@@ -47,11 +47,11 @@ class IndexStatusTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.base = Path(tmp.name).resolve()
         self.repo = self.base / "repo"
-        self.repo.mkdir()
+        self.repo.mkdir(mode=0o700)
         self.cache = self.base / "derived"
         self.cache.mkdir(mode=0o700)
         self.state = self.base / "native"
-        self.state.mkdir()
+        self.state.mkdir(mode=0o700)
         self.checkpoint = self.state / "frozen-receipt.json"
         self.checkpoint.write_bytes(b'{"existing":"native-evidence"}')
         self.db = self.state / "state.sqlite3"
@@ -153,6 +153,7 @@ class IndexStatusTests(unittest.TestCase):
             with self.subTest(location=location), self.assertRaises(CodeSenseiError) as error:
                 context_index_status(client=client, **{**self.options, "cache": IndexCache(location, "tenant")})
             self.assertEqual(error.exception.code, "context_index_unsafe_root")
+            self.assertIn("The cache parent overlaps", error.exception.message)
         grant = deepcopy(self.grant)
         grant["repositories"][0]["commit"] = "f" * 40
         with self.assertRaises(CodeSenseiError) as error:
