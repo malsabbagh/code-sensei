@@ -1847,7 +1847,7 @@ def _invoke_stage(
     if expected_wire_sha256 is not None:
         wire = _render_context_wire(stage, resolved_route, envelope, system_instruction, wire_schema)
         if hashlib.sha256(wire).hexdigest() != expected_wire_sha256:
-            _refuse("context_projection_mismatch", "The final API wire differs from the approved stage context.")
+            raise StageApiNotSent("context_projection_mismatch", "The final API wire differs from the approved stage context.")
     if stage_executor is not None:
         refuse_opaque_outbound()
         # Internal/test seam only (never exposed via CLI). All returned fields

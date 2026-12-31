@@ -4228,6 +4228,50 @@ class SelectedStageRunnerTest(unittest.TestCase):
         self.assertEqual(exc.exception.effect_outcome, "not_sent")
         self.assertEqual(tuple(self.wires), ("ImplementationPlanner",))
 
+    def test_selected_final_wire_mismatch_settles_native_checkpoint_as_not_sent(self):
+        from code_sensei import staged_runner
+
+        args = self.args(stage_executor=None)
+        provisional = []
+        real_render = staged_runner._render_context_wire
+
+        def observe_intent(event, entry):
+            if event == "after_launch_intent:ImplementationPlanner":
+                provisional.append(entry)
+
+        def render_with_late_drift(*args, **kwargs):
+            wire = real_render(*args, **kwargs)
+            return wire + b"\n" if provisional else wire
+
+        with (
+            mock.patch.dict(os.environ, {"OPENAI_API_KEY": "synthetic-local-api-key"}),
+            mock.patch.object(staged_runner, "_render_context_wire", side_effect=render_with_late_drift),
+            mock.patch.object(staged_runner, "_dispatch_api") as transport,
+            self.assertRaises(CodeSenseiError) as refused,
+        ):
+            run_staged_workflow(
+                self.store, **args, selected_context=self.selection(), _checkpoint_hook=observe_intent,
+            )
+
+        self.assertEqual((refused.exception.code, refused.exception.effect_outcome),
+                         ("context_projection_mismatch", "not_sent"))
+        transport.assert_not_called()
+        provisional_entry, = provisional
+        self.assertEqual(provisional_entry["acknowledgment_state"], "dispatched_unacknowledged")
+
+        with Store(self.root / "state") as reopened:
+            journal = reopened.setting(staged_runner._ckpt_key(args["run_id"]))
+        entry = journal["stages"]["plan"]
+        self.assertEqual(
+            (entry["acknowledgment_state"], entry["execution_state"], entry["effect_certainty"],
+             entry["next_safe_action"], entry["dispatched"], entry.get("reason")),
+            ("not_sent", "not_started", "not_sent", "hold", False, "context_projection_mismatch"),
+        )
+        self.assertEqual(entry["native_operation_id"], provisional_entry["native_operation_id"])
+        self.assertEqual(entry["context_binding_sha256"], provisional_entry["context_binding_sha256"])
+        self.assertNotIn("wire_blob_sha", entry)
+        self.assertEqual(journal["counters"]["model_calls"], 0)
+
     def test_selected_unknown_dispatch_holds_without_new_selection(self):
         from code_sensei.staged_context import SelectedContext
 
