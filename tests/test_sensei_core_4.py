@@ -15,7 +15,7 @@ import unittest
 from unittest import mock
 import uuid
 
-from code_sensei import local_provider_runtime, staged_api, staged_cli
+from code_sensei import local_provider_runtime, staged_api, staged_cli, staged_runner
 from code_sensei.errors import CodeSenseiError
 from code_sensei.persona_workflow import resolve_effective_workflow_runtime
 from code_sensei.process import ProcessBoundaryError, fingerprint
@@ -557,6 +557,16 @@ class CoreProviderTests(unittest.TestCase):
             on_spawn(None)
             raise ProcessBoundaryError("fixture closed after release", effect_outcome="uncertain")
 
+        with self.subTest(mode="integrated"):
+            self._check_integrated_reconciliation_restart(lose_reply)
+        for name, artifact in (("missing", {}), ("invalid", {"output": {"summary": "No valid plan"}})):
+            with self.subTest(artifact=name), Store(self.root / f"protected-{name}") as store:
+                self._check_protected_completion(store, lose_reply, artifact)
+
+    def _check_integrated_reconciliation_restart(self, lose_reply):
+        class Interrupted(Exception):
+            pass
+
         with self._scope(), mock.patch.object(staged_api, "run_bounded", side_effect=lose_reply), \
                 self.assertRaises(CodeSenseiError):
             run_staged_workflow(self.store, **self._run_args())
@@ -593,14 +603,33 @@ class CoreProviderTests(unittest.TestCase):
             self.assertEqual((held["reason"], held["new_model_calls"]), ("probe_output_invalid", 0))
             self.assertEqual(inspect_provider_usage(self.store, self.run), before)
 
+            multiple = mock.Mock(side_effect=lambda stage, entry: {**original_status(stage, entry), "calls": 2})
+            held = reconcile_staged_workflow(self.store, **self._run_args(), original_status_probe=multiple)
+            self.assertEqual((held["reason"], held["new_model_calls"]), ("probe_output_invalid", 0))
+            self.assertNotIn("calls", self.store.setting(checkpoint)["stages"]["plan"])
+            self.assertEqual(inspect_provider_usage(self.store, self.run), before)
+
             observed = mock.Mock(side_effect=original_status)
-            for _ in range(2):
-                held = reconcile_staged_workflow(self.store, **self._run_args(), original_status_probe=observed)
-                self.assertEqual((held["status"], held["reason"], held["reconciled"]),
-                                 ("held", "provider_contract_reconcile_original", True))
-                for counter in ("new_model_calls", "new_checks", "new_builds", "new_handoffs"):
-                    self.assertEqual(held[counter], 0)
+            with mock.patch.object(staged_runner, "reconcile_original", side_effect=Interrupted) as settle, \
+                    self.assertRaises(Interrupted):
+                reconcile_staged_workflow(self.store, **self._run_args(), original_status_probe=observed)
+            settle.assert_called_once()
             observed.assert_called_once()
+            journal = self.store.setting(checkpoint)
+            self.assertEqual(journal["stages"]["plan"]["acknowledgment_state"], "receipt_staged")
+            self.assertEqual(journal["stages"]["plan"]["calls"], 1)
+            self.assertEqual(inspect_provider_usage(self.store, self.run), before)
+
+            with Store(self.store.root) as reopened:
+                unused_probe = mock.Mock()
+                for _ in range(2):
+                    held = reconcile_staged_workflow(reopened, **self._run_args(), original_status_probe=unused_probe)
+                    self.assertEqual((held["status"], held["reason"], held["reconciled"]),
+                                     ("held", "provider_contract_reconcile_original", True))
+                    for counter in ("new_model_calls", "new_checks", "new_builds", "new_handoffs"):
+                        self.assertEqual(held[counter], 0)
+                    self.assertEqual(reopened.setting(checkpoint), journal)
+                unused_probe.assert_not_called()
             transport.assert_not_called()
         self.assertIsNone(self.store.setting(_live_run_key(self.run)))
         report = inspect_provider_usage(self.store, self.run)
@@ -616,6 +645,53 @@ class CoreProviderTests(unittest.TestCase):
         self.assertEqual(refused.exception.code, "provider_contract_reconcile_original")
         transport.assert_not_called()
         self.assertEqual(inspect_provider_usage(self.store, self.run), report)
+
+    def _check_protected_completion(self, store, lose_reply, artifact):
+        from code_sensei.outbound_privacy import outbound_privacy
+
+        run_id = str(uuid.uuid4())
+        args = {**self._run_args(), "run_id": run_id}
+        privacy = _Screen()
+        with (provider_session(store, run_id=run_id, adapter=self.adapter, limits=LIMITS),
+              outbound_privacy(privacy, require_clean=privacy.clean),
+              mock.patch.object(staged_api, "run_bounded", side_effect=lose_reply),
+              self.assertRaises(CodeSenseiError) as caught):
+            run_staged_workflow(store, **args)
+        self.assertEqual(caught.exception.effect_outcome, "unknown")
+        key = _ckpt_key(run_id)
+        original = store.setting(key)["stages"]["plan"]
+        self.assertEqual(original["acknowledgment_state"], "dispatched_unacknowledged")
+        self.assertEqual(inspect_provider_usage(store, run_id)["held"], 1)
+
+        observed = mock.Mock(return_value={
+            "status": "completed", "native_operation_id": original["native_operation_id"], "calls": 1,
+            "usage_cost": {"provider": "openai", "total_cost_usd": "0.125", "usage": {"input_tokens": 12}},
+            **artifact,
+        })
+        with (mock.patch.object(staged_api, "run_bounded") as transport,
+              mock.patch.object(staged_runner, "_run_staged_workflow") as continuation,
+              mock.patch.object(store, "put_blob") as put_blob):
+            for _ in range(2):
+                held = reconcile_staged_workflow(store, **args, original_status_probe=observed)
+                self.assertEqual((held["status"], held["reason"], held["reconciled"], held["next_safe_action"]),
+                                 ("held", "outbound_privacy_recovery_required", True, "hold"))
+                for counter in ("new_model_calls", "new_checks", "new_builds", "new_handoffs"):
+                    self.assertEqual(held[counter], 0)
+            observed.assert_called_once_with("plan", original)
+            transport.assert_not_called()
+            continuation.assert_not_called()
+            put_blob.assert_not_called()
+        journal = store.setting(key)
+        settled = journal["stages"]["plan"]
+        self.assertEqual((settled["acknowledgment_state"], settled["effect_certainty"], settled["calls"]),
+                         ("acknowledged", "confirmed", 1))
+        self.assertEqual(journal["counters"]["model_calls"], 1)
+        for field in ("wire_blob_sha", "completion_digest", "finish_reason"):
+            self.assertNotIn(field, settled)
+        usage = inspect_provider_usage(store, run_id)
+        self.assertEqual((usage["held"], usage["acknowledged"], usage["measured_usd"]), (0, 1, "0.125"))
+        self.assertEqual([row["outcome"] for row in usage["receipts"]], ["unknown", "confirmed"])
+        self.assertIsNone(store.setting(_live_run_key(run_id)))
 
     def test_final_integrated_provider_receipt_reconciles_without_continuing(self):
         class Interrupted(Exception):
