@@ -133,8 +133,22 @@ def retry(files: dict[str, str]) -> dict:
     immediate, immediate_calls = successful_value(timeout_first=False)
     recovered, recovered_calls = successful_value(timeout_first=True)
     success = immediate and recovered
+    sentinel = RuntimeError("synthetic non-timeout failure")
+    non_timeout_calls = 0
+
+    def non_timeout_failure():
+        nonlocal non_timeout_calls
+        non_timeout_calls += 1
+        raise sentinel
+
+    propagated = False
+    try:
+        module.edge(non_timeout_failure)
+    except Exception as error:
+        propagated = error is sentinel and non_timeout_calls == 1
+
     return {"passed": (counts == {"relay": 1, "client": 1, "leaf": 3} and preserved and success
-                       and (immediate_calls, recovered_calls) == (1, 2)),
+                       and (immediate_calls, recovered_calls) == (1, 2) and propagated),
             "downstream_attempts": counts["leaf"], "boundaries": counts,
             "last_failure_preserved": preserved, "value_preserved": success}
 
