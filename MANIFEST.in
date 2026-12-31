@@ -730,3 +730,5 @@ include docs/context-cli.md
 include src/code_sensei/context_operations.py
 include tests/context_cli_fixture.py
 include tests/test_context_cli.py
+include src/code_sensei/context_enrichment.py
+include tests/test_context_enrichment.py

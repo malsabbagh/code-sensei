@@ -8,6 +8,7 @@ from hashlib import sha256
 from pathlib import Path
 
 from .context_contracts import ContextRequest, PinnedFile, PinnedInventory, SelectionManifest
+from .context_enrichment import OVERLAY_PORT
 from .context_preflight import FinalPacket, Preflight, _verify_pages
 from .errors import CodeSenseiError
 from .staged_evidence import pinned_context_entries, read_exact_pinned_sources
@@ -79,13 +80,15 @@ class ContextCheckpoint:
 
     authority: ContextAuthority
     admit: Callable[[StageContextInput], ContextAdmission] | None = None
+    verify_overlay: Callable[[str], bool] | None = None
 
 
 def authority_document(context):
     if context is None:
         return None
     if (type(context) is not ContextCheckpoint or type(context.authority) is not ContextAuthority
-            or context.admit is not None and not callable(context.admit)):
+            or context.admit is not None and not callable(context.admit)
+            or context.verify_overlay is not None and not callable(context.verify_overlay)):
         _refuse("context_authority_invalid")
     return context.authority.document()
 
@@ -117,6 +120,23 @@ def _check_subject(subject, journal, stage_key, base_tree):
                 subject["policy"]["scope_digest"])
     if expected != observed:
         _refuse("context_subject_changed")
+    overlay = _overlay_ref(subject)
+    if overlay is not None and overlay != authority["overlay_digest"]:
+        _refuse("context_overlay_binding_mismatch")
+
+
+def _overlay_ref(subject):
+    return next((ref["digest"] for ref in subject["input_refs"] if ref["port"] == OVERLAY_PORT), None)
+
+
+def _require_overlay(checkpoint, address):
+    try:
+        verified = (checkpoint is not None and checkpoint.verify_overlay is not None
+                    and checkpoint.verify_overlay(address))
+    except (CodeSenseiError, OSError, ImportError, TypeError, ValueError):
+        _refuse("context_overlay_frozen_unavailable")
+    if verified is not True:
+        _refuse("context_overlay_frozen_unavailable")
 
 
 def _within_native_scope(requested, permitted):
@@ -213,7 +233,7 @@ def stage_refs(journal):
             if _stage_identity(key) is not None}
 
 
-def verify_history(store, journal, *, checkout=None, base_tree=None):
+def verify_history(store, journal, *, checkout=None, base_tree=None, checkpoint=None):
     """Verify each bound intent before recovery probes or terminal replay."""
     if _AUTHORITY not in journal:
         if any(_REF in entry for entry in journal.get("stages", {}).values()):
@@ -222,14 +242,26 @@ def verify_history(store, journal, *, checkout=None, base_tree=None):
     refs = stage_refs(journal)
     if type(journal[_AUTHORITY]) is not dict or journal.get(_INDEX, {}) != refs:
         _refuse("context_checkpoint_missing" if None in refs.values() else "context_checkpoint_invalid")
+    overlays = set()
     for stage_key in refs:
-        _load(store, journal, stage_key, journal["stages"][stage_key], checkout=checkout, base_tree=base_tree)
+        record = _load(store, journal, stage_key, journal["stages"][stage_key],
+                       checkout=checkout, base_tree=base_tree)
+        overlay = _overlay_ref(record["request"])
+        if overlay is not None:
+            overlays.add(overlay)
+    if checkout is not None:
+        for overlay in overlays:
+            _require_overlay(checkpoint, overlay)
 
 
 def record_stage_ref(journal, stage_key, entry):
     """Commit the intent and its reference together in the native journal."""
     if _AUTHORITY not in journal or _stage_identity(stage_key) is None:
         return
+    prior = journal.get("stages", {}).get(stage_key)
+    if (entry.get("acknowledgment_state") == "intent_committed" and prior is not None
+            and prior.get("acknowledgment_state") not in {"intent_committed", "not_sent"}):
+        _refuse("context_reconcile_required")
     address = entry.get(_REF)
     if not _sha(address):
         _refuse("context_checkpoint_missing")
@@ -290,6 +322,9 @@ def bind_stage(store, journal, checkpoint, *, checkout, stage_key, operation_id,
                       key=lambda row: row["path"])
     _verify_pages(final.envelope, selected, subject, stage_key.startswith("advisory:"))
     _manifest(request, manifest, checkout)
+    overlay = _overlay_ref(subject)
+    if overlay is not None:
+        _require_overlay(checkpoint, overlay)
     record = {"schema": _SCHEMA, "native": _native_pins(journal, stage_key, operation_id, fingerprint),
               "request": subject, "manifest": manifest, "input": inputs,
               "selection_digest": preview.selection_digest}

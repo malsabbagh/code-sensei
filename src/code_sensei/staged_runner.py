@@ -3377,8 +3377,11 @@ def _run_staged_workflow(
 
         context_checkpoint = context_receipts.ContextCheckpoint(selected_context.authority, admit_selected)
     context_authority = context_receipts.authority_document(context_checkpoint)
-    if context_checkpoint is not None and base_run_id is not None:
-        _refuse("context_reuse_unsupported", "A context checkpoint requires its own original stage intent.")
+    if context_checkpoint is not None:
+        if base_run_id is not None:
+            _refuse("context_reuse_unsupported", "A context checkpoint requires its own original stage intent.")
+        if resume_interrupted and _reconcile_ctx is None:
+            _refuse("context_reconcile_required", "Resume frozen context through native reconciliation.")
     if base_run_id is not None:
         base_run_id = _uuid_str(base_run_id, "base_run_id")
     if privacy_enabled() and (stage_executor is not None or base_run_id is not None or executable_pin is not None
@@ -5678,7 +5681,9 @@ def reconcile_staged_workflow(
                 context_receipts.require_authority(store.setting(_live_op_key(operation_key)) or {}, context_authority)
                 if context_authority is not None:
                     root, _, tree = _reobserve_git_repo(repository, base_commit)
-                    context_receipts.verify_history(store, journal, checkout=root, base_tree=tree)
+                    context_receipts.verify_history(
+                        store, journal, checkout=root, base_tree=tree, checkpoint=context_checkpoint,
+                    )
                 else:
                     context_receipts.verify_history(store, journal)
             except CodeSenseiError as exc:
