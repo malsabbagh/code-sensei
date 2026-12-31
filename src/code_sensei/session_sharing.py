@@ -21,7 +21,6 @@ from __future__ import annotations
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
-from functools import partial
 import hashlib
 import json
 import os
@@ -47,7 +46,7 @@ from .outbound_privacy import (
     verify_packet,
 )
 from .sanitization import SanitizationSession, sanitize_outbound_call
-from .validation import MAX_DOCUMENT_BYTES, canonical_bytes, digest, loads_stage_wire, screen_sensitive
+from .validation import MAX_DOCUMENT_BYTES, canonical_bytes, digest, loads_stage_wire, screen_sensitive, stage_wire_bytes
 
 ShareMode = Literal["native-continuation", "sanitized-handoff"]
 ContentKind = Literal["artifact", "summary", "sanitized_context", "native_session"]
@@ -254,21 +253,41 @@ class SharingLedger:
             self._load()
 
     @contextmanager
-    def _locked(self) -> Iterator[None]:
+    def _locked(self, *, blocking: bool = True) -> Iterator[bool]:
         if self._ledger_path is None or _fcntl is None:
-            yield
+            yield True
             return
         self._ledger_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         lock_path = self._ledger_path.with_suffix(self._ledger_path.suffix + ".lock")
         fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
         try:
-            _fcntl.flock(fd, _fcntl.LOCK_EX)
+            operation = _fcntl.LOCK_EX if blocking else _fcntl.LOCK_EX | _fcntl.LOCK_NB
             try:
-                yield
+                _fcntl.flock(fd, operation)
+            except BlockingIOError:
+                if blocking:
+                    raise
+                yield False
+                return
+            try:
+                yield True
             finally:
                 _fcntl.flock(fd, _fcntl.LOCK_UN)
         finally:
             os.close(fd)
+
+    @contextmanager
+    def _lock_for_export(self, verified: VerifiedPacket, packet: dict[str, Any]) -> Iterator[None]:
+        while True:
+            # Authorization can write to this ledger. If the writer lock is
+            # busy, wait for it to clear and obtain fresh authorization.
+            verified.confirm(packet)
+            with self._locked(blocking=False) as acquired:
+                if acquired:
+                    yield
+                    return
+            with self._locked():
+                pass
 
     def record(
         self,
@@ -285,7 +304,7 @@ class SharingLedger:
         _refresh_first: bool = True,
         _export_expires_at: datetime | None = None,
         _now_utc: datetime | None = None,
-        _prepare_export: Callable[[LedgerEntry], Callable[[], None] | None] | None = None,
+        _prepare_export: Callable[[LedgerEntry], tuple[VerifiedPacket, dict[str, Any]] | None] | None = None,
     ) -> LedgerEntry:
         entry_id = str(uuid.uuid4())
         selected_digests = tuple(content_digests)
@@ -314,19 +333,21 @@ class SharingLedger:
             retraction_note=retraction_note,
             entry_digest=digest(body),
         )
-        # The verifier may revoke the grant through this ledger. Give it the
-        # candidate receipt before taking the writer lock, then confirm under it.
-        confirm_export = (
+        # Screen the candidate receipt before taking the writer lock.
+        prepared = (
             _prepare_export(entry) if event == "exported" and _prepare_export is not None else None
         )
-        with self._locked():
-            if _refresh_first:
+        lock = self._locked() if prepared is None else self._lock_for_export(*prepared)
+        with lock:
+            if _refresh_first or event == "exported":
                 self._refresh()
             if event == "exported":
                 if grant_id in self._revoked:
                     refuse("execution_sharing_unauthorized", "Session sharing grant has been revoked.")
-                if confirm_export is not None:
-                    confirm_export()
+                if prepared is not None:
+                    verified, packet = prepared
+                    if stage_wire_bytes(packet) != verified.wire:
+                        refuse("outbound_privacy_changed", "Outbound privacy verification refused the operation.")
                 if _export_expires_at is not None:
                     current = datetime.now(timezone.utc) if _now_utc is None else _now_utc
                     if current >= _export_expires_at:
@@ -634,12 +655,12 @@ def export_selected(
         }
         if active_sanitizer is not None:
             result["sanitization"] = active_sanitizer.report()
-        def prepare_export(entry: LedgerEntry) -> Callable[[], None] | None:
+        def prepare_export(entry: LedgerEntry) -> tuple[VerifiedPacket, dict[str, Any]] | None:
             result.update(ledger_entry_id=entry.entry_id, ledger_entry_digest=entry.entry_digest)
             if not privacy_required:
                 return None
             sealed = _screen_export(result, secrets=secrets, allow_changes=sanitize_and_continue)
-            return partial(sealed.confirm, result)
+            return sealed, result
 
         ledger.record(
             event="exported",
