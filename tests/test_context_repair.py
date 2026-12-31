@@ -50,22 +50,22 @@ def _native(subject=SUBJECT, **changes):
     return obs, sha, {sha: raw}.__getitem__
 
 
-def _peer_record(subject=SUBJECT, *, producer="review", stale_report=False):
+def _peer_record(subject=SUBJECT, *, producer="review", stale_report=False, path="gateway.py", store=None):
     pins = [{"repo_id": subject.repository, "commit": subject.candidate_commit,
              "tree": "d" * 40 if stale_report else subject.candidate_tree}]
     if producer == "review":
         report = {"schema": "architecture-report/v1", "snapshot": pins, "report_digest": "d" * 64,
                   "findings": [{"finding_id": FINDING, "disposition": "confirmed_drift",
-                                "expected": "Keep retry policy local.", "scope": "gateway.py",
+                                "expected": "Keep retry policy local.", "scope": path,
                                 "repo_id": subject.repository,
-                                "evidence": [{"repo_id": subject.repository, "path": "gateway.py", "line": 8}]}]}
+                                "evidence": [{"repo_id": subject.repository, "path": path, "line": 8}]}]}
         sha, raw = _seal(report)
         review = {"status": "failed", "verifier_sha256": "8" * 64, "report_digest": "d" * 64,
                   "retained_sha256": sha, "blocking_finding_ids": [FINDING]}
         qa = {"status": "missing"}
     else:
         check = {"check_id": CHECK, "status": "failed", "reason": "expected_mismatch",
-                 "observed": {"count": 3, "repair_path": "gateway.py"}, "expected": {"count": 1}}
+                 "observed": {"count": 3, "repair_path": path}, "expected": {"count": 1}}
         report = {"schema": "sensei.qa.architecture-evidence/1.0", "stage": "pre_merge",
                   "snapshot": pins, "frozen_sha256": "9" * 64,
                   "rules": [{"obligation_id": "ac-1", "evidence": {"checks": [check]}}]}
@@ -80,11 +80,17 @@ def _peer_record(subject=SUBJECT, *, producer="review", stale_report=False):
                            "candidate_tree": subject.candidate_tree},
                "resolved": False, "delivery_authorized": False, "review": review, "qa": qa}
     digest, receipt_raw = _seal(receipt)
-    prefix = _name("fixture-observation") + ":observation:"
-    store = Mock()
-    qualified_refs = {prefix + digest: {"sha256": digest}}
-    store.setting.side_effect = qualified_refs.get
-    store.get_blob.side_effect = {sha: raw, digest: receipt_raw}.__getitem__
+    owner_key = _name("fixture-observation") + ":observation:" + digest
+    owner = {"sha256": digest}
+    blobs = {sha: raw, digest: receipt_raw}
+    if store is None:
+        store = Mock()
+        store.setting.side_effect = {owner_key: owner}.get
+        store.get_blob.side_effect = blobs.__getitem__
+    else:
+        for blob_sha, payload in blobs.items():
+            assert store.put_blob(payload)["sha256"] == blob_sha
+        store.set_setting(owner_key, owner)
     return store, PeerReference("fixture-observation", digest, producer, FINDING if producer == "review" else CHECK)
 
 
@@ -167,6 +173,19 @@ class RepairEvidenceTests(unittest.TestCase):
         self.assertEqual([decision.status for decision in decisions], ["ready", "ready"])
         self.assertNotEqual(decisions[0].signature, decisions[1].signature)
 
+    def test_same_values_at_distinct_assertion_sites_are_not_grouped(self):
+        failures = []
+        for line in (4, 8):
+            observed = {"count": 2, "location": {"path": "test_gateway.py", "line": line, "symbol": "test_fetch"}}
+            obs, sha, read = _native(observed=observed)
+            failures.append(native_failure(SUBJECT, obs, diagnostic_sha256=sha,
+                                           diagnostic_kind="assertion_report", read_blob=read))
+        first, second = failures
+        original = _repair(failures=(first,))
+        distinct = _repair(failures=(second,), previous_signature=original.signature)
+        self.assertEqual(distinct.status, "ready")
+        self.assertNotEqual(distinct.signature, original.signature)
+
     def test_no_action_for_budget_unknown_scope_or_lost_original_evidence(self):
         variations = (
             ({"repairs_remaining": 0}, "repair_budget_exhausted"),
@@ -213,7 +232,7 @@ class RepairEvidenceTests(unittest.TestCase):
 
 
 class SelectedRepairRunnerTests(unittest.TestCase):
-    def _scenario(self, *, repeated=False, repair_limit=2, restart=False):
+    def _scenario(self, *, repeated=False, repair_limit=2, restart=False, peer=None):
         import hashlib
         import sys
 
@@ -293,7 +312,8 @@ sys.exit(value != 5)
             stages.append(stage)
             if stage == "Coder":
                 coders.append(envelope)
-                content = "return a - b + 0" if len(coders) == 1 or repeated else "return a + b"
+                failing_assertion = peer is None and (len(coders) == 1 or repeated)
+                content = "return a - b + 0" if failing_assertion else "return a + b"
                 return {"summary": "Repair addition", "changes": [
                     {"path": "src/calc.py",
                      "content": f"diagnostic_attempt = {len(coders)}\ndef add(a, b):\n    {content}\n"},
@@ -305,7 +325,15 @@ sys.exit(value != 5)
                                 attempt_id=attempt_id, output_schema=output_schema)
 
         args = fixture.args(task=task, stage_executor=execute, max_repairs=repair_limit)
-        context = SelectedContext(original.authority, select)
+        def peer_observations(subject):
+            if len(coders) > 1:
+                return ()
+            _, reference = _peer_record(subject, path="src/caller.py", stale_report=peer == "stale",
+                                        store=None if peer == "missing" else fixture.store)
+            return (reference,)
+
+        context = SelectedContext(original.authority, select,
+                                  repair_observations=peer_observations if peer is not None else None)
         if restart:
             class Interrupted(Exception):
                 pass
@@ -361,6 +389,30 @@ sys.exit(value != 5)
         self.assertNotIn("fixture@example.org", diagnostic)
         self.assertEqual(result["context_selection"]["attempt:1"]["repair_delta"],
                          {"added": 2, "removed": 1, "retained": 2})
+
+    def test_verified_peer_failure_changes_next_packet_after_passing_local_checks(self):
+        result, coders, stages = self._scenario(repair_limit=1, peer="verified")
+        self.assertEqual(stages, ["ImplementationPlanner", "Coder", "SelfReviewer", "Coder", "SelfReviewer"])
+        self.assertEqual(result["repair_trigger"], "verified_peer_failure")
+        self.assertTrue(result["verified_pass"], result["repair_blocked_reason"])
+        initial, repair = (coder["payload"] for coder in coders)
+        self.assertNotIn("src/caller.py", {row["path"] for row in initial["read_context"]})
+        self.assertIn("src/caller.py", {row["path"] for row in repair["read_context"]})
+        self.assertEqual(coders[0]["subject"], coders[1]["subject"])
+        self.assertTrue(repair["targeted_diagnostic"]["diagnostic_id"].startswith("repair:"))
+        self.assertEqual(result["context_selection"]["attempt:1"]["repair_delta"],
+                         {"added": 2, "removed": 1, "retained": 2})
+
+    def test_unverified_peer_reference_holds_without_another_coder_call(self):
+        for peer, reason in (("missing", "repair_receipt_missing"), ("stale", "repair_candidate_stale")):
+            with self.subTest(peer=peer):
+                result, coders, stages = self._scenario(repair_limit=1, peer=peer)
+                self.assertEqual(stages, ["ImplementationPlanner", "Coder", "SelfReviewer"])
+                self.assertEqual(len(coders), 1)
+                self.assertEqual(result["new_model_calls"], 3)
+                self.assertEqual(result["status"], "held")
+                self.assertEqual(result["repair_blocked_reason"], reason)
+                self.assertIsNone(result["repair_trigger"])
 
     def test_repair_after_restart_preserves_the_original_mandatory_set(self):
         result, coders, stages = self._scenario(repair_limit=1, restart=True)
