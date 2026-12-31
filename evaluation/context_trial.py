@@ -400,11 +400,13 @@ def _tuning_control(base, cache, held_out_hits):
     paths, native = _observe(case, commit, tree, files, prepared, selected=True, graph=graph)
     legacy = benchmark.run_case(case, commit, files, None)
     chosen = benchmark.run_case(case, commit, files, _adapter(commit, paths, native))
+    full_outcome, selected_outcome = legacy["outcome"], chosen["outcome"]
     report = {
         "passed": native["status"] == "ready" and not native["regressions"]
-        and legacy["outcome"] == chosen["outcome"],
+        and full_outcome["matches_oracle"] and selected_outcome["matches_oracle"]
+        and full_outcome == selected_outcome,
         "case": case.id, "native": native,
-        "fixture_decision": chosen["outcome"]["decision"],
+        "fixture_decision": selected_outcome["decision"],
         "fixture_full_bytes": sum(sum(x) for x in legacy["payload"]["simulated_stage_bytes"].values()),
         "fixture_selected_bytes": sum(sum(x) for x in chosen["payload"]["simulated_stage_bytes"].values()),
     }
@@ -493,8 +495,18 @@ def run(selected):
         stable = legacy["stable"]
         if any(row["commit"] != histories[row["repository"]][1] for row in stable["cases"]):
             raise RuntimeError("trial_frozen_cases_changed")
-    return {"mode": "selected" if selected else "full", "benchmark": stable, "native": native,
-            "controls": controls, "environment": environment}
+    # Keep these observations outside the frozen benchmark document. Candidate
+    # paths come from the fixture replay rather than the native preview alone.
+    selected_source_bytes = {}
+    for row in stable["cases"]:
+        files = histories[row["repository"]][3]
+        selected_source_bytes[row["id"]] = sum(
+            len(files[path].encode("utf-8")) for path in row["selection"]["files"]
+        )
+    return {
+        "mode": "selected" if selected else "full", "benchmark": stable, "native": native,
+        "controls": controls, "environment": environment, "fixture_selected_source_bytes": selected_source_bytes,
+    }
 
 
 def main():

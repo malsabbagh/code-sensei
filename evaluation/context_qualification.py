@@ -135,6 +135,8 @@ def _comparison(full, selected):
     expected = json.loads((SOURCE / "expected.json").read_bytes())["held-out"]
     before = {row["id"]: row for row in full["benchmark"]["cases"]}
     after = {row["id"]: row for row in selected["benchmark"]["cases"]} if selected else {}
+    full_source_bytes = full.get("fixture_selected_source_bytes", {})
+    selected_source_bytes = selected.get("fixture_selected_source_bytes", {}) if selected else {}
     regressions = []
     if baseline_digest != expected:
         regressions.append({"scope": "baseline", "reason": "frozen_baseline_mismatch"})
@@ -181,8 +183,10 @@ def _comparison(full, selected):
                 "settings": original["settings"], "inventory": original["full_inventory"],
                 "commit": original["commit"], "route": full["benchmark"]["route"],
             }),
-            "full": _case_metrics(original, full["native"][key]),
-            "selected": _case_metrics(chosen, selected["native"][key]) if chosen else None,
+            "full": _case_metrics(original, full["native"][key], full_source_bytes.get(key)),
+            "selected": (
+                _case_metrics(chosen, selected["native"][key], selected_source_bytes.get(key)) if chosen else None
+            ),
         })
     return {
         "baseline_sha256": baseline_digest, "expected_baseline_sha256": expected,
@@ -193,15 +197,18 @@ def _comparison(full, selected):
     }
 
 
-def _case_metrics(row, native):
+def _case_metrics(row, native, selected_source_bytes=None):
     outcome = row["outcome"]
+    inventory_source_bytes = row["full_inventory"]["source_bytes"]
     return {
         "decision": outcome["decision"], "reason": outcome["reason"],
         "first_attempt_success": outcome["first_attempt_success"], "repairs": outcome["repairs"],
         "false_hold": outcome["false_hold"], "bypass": outcome["bypass"],
         "available_required_recall": row["selection"]["available_required_recall"],
         "checks": [outcome["baseline_check"], *(attempt["observed"] for attempt in outcome["attempts"])],
-        "fixture_source_bytes": row["full_inventory"]["source_bytes"],
+        "fixture_source_bytes": inventory_source_bytes,  # Preserve the v1 inventory metric.
+        "fixture_inventory_source_bytes": inventory_source_bytes,
+        "fixture_selected_source_bytes": selected_source_bytes,
         "fixture_preview_bytes": row["payload"]["preview_bytes"],
         "fixture_sent_bytes": sum(sum(sizes) for sizes in row["payload"]["simulated_stage_bytes"].values()),
         "simulated_calls": row["usage"]["simulated_calls"],
