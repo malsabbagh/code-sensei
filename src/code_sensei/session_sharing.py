@@ -714,9 +714,14 @@ def _screen_export(result: dict, *, secrets: Sequence[str | bytes], allow_change
         content = item["content"]
         if item["kind"] == "sanitized_context" and content.lstrip().startswith(("{", "[")):
             try:
-                content = loads_stage_wire(b'{"content":' + content.encode("utf-8") + b"}")["content"]
+                wrapped = loads_stage_wire(b'{"content":' + content.encode("utf-8") + b"}")
             except CodeSenseiError:
+                wrapped = {}
+            # The object-only loader also validates arrays through this wrapper.
+            # Any additional member means the attachment was not one JSON value.
+            if wrapped.keys() != {"content"}:
                 refuse("outbound_privacy_unavailable", "Selected attachment is not a bounded JSON document.")
+            content = wrapped["content"]
         contents.append(content)
     projected = project_packet({"contents": contents}, channel="session-handoff", destination=destination,
                                allow_changes=allow_changes, max_bytes=MAX_DOCUMENT_BYTES)

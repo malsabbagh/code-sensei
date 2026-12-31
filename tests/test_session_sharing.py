@@ -508,6 +508,49 @@ class SessionSharingTests(unittest.TestCase):
         self.assertEqual(verified, [stage_wire_bytes(exported)])
 
     @unittest.skipUnless(os.name == "posix", "Requires POSIX file locking")
+    def test_structured_attachment_requires_one_bounded_json_value(self):
+        policy = SharingPolicy(enabled=True, approved_destinations=frozenset({"dest-alpha"}))
+        for label, data, expected in (
+            ("trailing-wrapper-member", b'{"fixture":true},"extra":42', None),
+            ("trailing-array-member", b'[],"extra":42', None),
+            ("duplicate-wrapper-member", b'[],"content":{}', None),
+            ("duplicate-object-key", b'{"fixture":true,"fixture":false}', None),
+            ("trailing-document", b'{}[]', None),
+            ("object", b' {"fixture": true}\n', {"fixture": True}),
+            ("array", b' [{"fixture": true}, 42]\n', [{"fixture": True}, 42]),
+            ("plain-text", b"Clean handoff text", "Clean handoff text"),
+        ):
+            with self.subTest(label=label):
+                ledger = self._durable_ledger()
+                backend = Mock()
+                backend.sanitize.side_effect = lambda packet, *, native_action: packet
+                verifier = Mock(return_value=None)
+                args = dict(
+                    policy=policy, grant=_grant(data), payloads={"art-1": data},
+                    target_cli_name="claude-code", target_cli_version="2.0.0",
+                    requested_destination="dest-alpha", requested_owner="owner-alice",
+                    worker_id="worker-1", ownership=SessionOwnershipRegistry(), ledger=ledger, now_utc=_NOW,
+                )
+                with outbound_privacy(nullcontext(backend), require_clean=verifier):
+                    if expected is None:
+                        with self.assertRaises(CodeSenseiError) as refused:
+                            export_selected(**args)
+                    else:
+                        result = export_selected(**args)
+                if expected is None:
+                    self.assertEqual(refused.exception.code, "outbound_privacy_unavailable")
+                    self.assertEqual(refused.exception.effect_outcome, "not_sent")
+                    self.assertEqual(str(refused.exception), "Selected attachment is not a bounded JSON document.")
+                    self.assertIsNone(refused.exception.__context__)
+                    backend.sanitize.assert_not_called()
+                    verifier.assert_not_called()
+                    self.assertEqual(ledger.entries(), ())
+                else:
+                    backend.sanitize.assert_called_once_with({"contents": [expected]}, native_action="continue")
+                    self.assertEqual(result["items"][0]["content"], data.decode("utf-8"))
+                    self.assertEqual([entry.event for entry in ledger.entries()], ["exported"])
+
+    @unittest.skipUnless(os.name == "posix", "Requires POSIX file locking")
     def test_receipt_policy_refusal_or_mutation_leaves_no_export_record(self):
         data = b"clean handoff text"
         for mutate, expected in ((False, "outbound_privacy_unavailable"), (True, "outbound_privacy_changed")):
