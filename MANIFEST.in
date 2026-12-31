@@ -732,3 +732,6 @@ include tests/context_cli_fixture.py
 include tests/test_context_cli.py
 include src/code_sensei/context_enrichment.py
 include tests/test_context_enrichment.py
+include src/code_sensei/context_repair.py
+include src/code_sensei/staged_context_repair.py
+include tests/test_context_repair.py

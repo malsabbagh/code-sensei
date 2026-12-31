@@ -169,3 +169,124 @@ class RepairEvidenceTests(unittest.TestCase):
             native_failure(SUBJECT, obs, diagnostic_sha256=sha, diagnostic_kind="assertion_report",
                            read_blob=lambda _: b"different bytes")
         self.assertEqual(problem.exception.code, "repair_receipt_invalid")
+
+
+class SelectedRepairRunnerTests(unittest.TestCase):
+    def _scenario(self, *, repeated=False, repair_limit=2):
+        import hashlib
+        import sys
+
+        from code_sensei.staged_context import SelectedContext, StageEvidence
+        from test_staged_runner import SelectedStageRunnerTest, _git, _task
+
+        from code_sensei.context_contracts import (
+            ContextRequest,
+            PinnedFile,
+            PinnedInventory,
+        )
+        from code_sensei.context_preflight import Obligation
+        from code_sensei.staged_runner import (
+            replay_staged_workflow,
+            run_staged_workflow,
+        )
+
+        fixture = SelectedStageRunnerTest()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        test_path = fixture.repo / "tests/test_calc.py"
+        test_path.write_text(test_path.read_text().split("# fixture padding")[0], encoding="utf-8")
+        (fixture.repo / "src/caller.py").write_text("from src.calc import add\ndef total(): return add(2, 3)\n")
+        (fixture.repo / "src/logging_notes.md").write_text("irrelevant-log-seal " + "x" * 260 + "\n")
+        _git(fixture.repo, "add", ".")
+        _git(fixture.repo, "commit", "-m", "Bounded repair fixture")
+        fixture.base = _git(fixture.repo, "rev-parse", "HEAD")
+        for stage in ("Coder", "SelfReviewer"):
+            fixture.config["stage_overrides"][stage]["max_calls"] = 3
+        original = fixture.selection()
+        code_paths = ("src/calc.py", "tests/test_calc.py")
+        optional_paths = ("src/logging_notes.md", "src/caller.py", "src/contract.md")
+        budget = sum((fixture.repo / path).stat().st_size for path in code_paths) + 290
+
+        def select(target):
+            initial = original.select(target)
+            if target.stage != "Coder":
+                return initial
+            raw = initial.request.to_document()
+            request = ContextRequest.seal({**raw, "candidates": [*code_paths, *optional_paths],
+                                           "budget": {**raw["budget"], "max_source_bytes": budget}})
+            sources = []
+            for path in (*code_paths, *optional_paths):
+                text = (fixture.repo / path).read_text(encoding="utf-8")
+                sources.append({"path": path, "content": text, "sha256": hashlib.sha256(text.encode()).hexdigest()})
+            inventory = PinnedInventory(target.repo, target.base_commit, target.base_tree, {
+                row["path"]: PinnedFile(row["sha256"], len(row["content"].encode())) for row in sources
+            })
+            plan = replace(initial.selection, request_digest=request.to_document()["digest"],
+                           optional_paths=optional_paths)
+            return StageEvidence(request, inventory, plan, tuple(sources),
+                                 (Obligation("ac-add-sum", ("src/calc.py", "src/contract.md")),))
+
+        checks = _task()["checks"]
+        checks[0]["command"] = [sys.executable, "-B", "-c", """
+import json, sys
+from src.calc import add
+value = add(2, 3)
+if value != 5:
+    print('unrelated console log fixture@example.org', file=sys.stderr)
+    print(json.dumps({'schema': 'sensei.code.assertion-failure/1.0', 'check_id': 'unit-calc',
+                      'outcome_ids': ['ac-add-sum'], 'expected': {'value': 5},
+                      'observed': {'value': value, 'location': {'path':'tests/test_calc.py', 'line': 7}}}))
+sys.exit(value != 5)
+"""]
+        checks[0]["repair_evidence"] = "sensei.code.assertion-failure/1.0"
+        task = _task() | {"checks": checks}
+        coders, stages = [], []
+
+        def execute(*, stage, route, envelope, attempt_id, output_schema):
+            stages.append(stage)
+            if stage == "Coder":
+                coders.append(envelope)
+                content = "return a - b + 0" if len(coders) == 1 or repeated else "return a + b"
+                return {"summary": "Repair addition", "changes": [
+                    {"path": "src/calc.py", "content": f"def add(a, b):\n    {content}\n"},
+                ], "claimed_steps": ["s1"], "claimed_outcomes": ["ac-add-sum"],
+                    "claimed_effects": ["modify"], "claimed_checks": [], "unresolved_work": []}
+            if stage == "SelfReviewer":
+                return {"clean": True, "summary": "No additional local findings.", "findings": []}
+            return fixture.fake(stage=stage, route=route, envelope=envelope,
+                                attempt_id=attempt_id, output_schema=output_schema)
+
+        args = fixture.args(task=task, stage_executor=execute, max_repairs=repair_limit)
+        result = run_staged_workflow(fixture.store, **args, selected_context=SelectedContext(original.authority, select))
+        if repair_limit and not repeated:
+            replay = replay_staged_workflow(fixture.store, run_id=args["run_id"])
+            self.assertEqual(replay["new_model_calls"], 0)
+            self.assertTrue(replay["replayed"])
+        return result, coders, stages
+
+    def test_selected_retry_changes_evidence_and_preserves_initial_task(self):
+        import json
+
+        result, coders, stages = self._scenario(repair_limit=1)
+        self.assertEqual(stages, ["ImplementationPlanner", "Coder", "SelfReviewer", "Coder", "SelfReviewer"])
+        self.assertEqual(result["new_model_calls"], 5)
+        self.assertTrue(result["verified_pass"])
+        initial, repair = (x["payload"] for x in coders)
+        selected_initial = {row["path"] for row in initial["read_context"]}
+        selected_repair = {row["path"] for row in repair["read_context"]}
+        self.assertEqual(selected_initial - selected_repair, {"src/logging_notes.md"})
+        self.assertEqual(selected_repair - selected_initial, {"src/caller.py", "src/contract.md"})
+        self.assertEqual(coders[0]["subject"], coders[1]["subject"])
+        diagnostic = json.dumps(repair["targeted_diagnostic"])
+        self.assertIn("candidate-bound failure evidence", diagnostic)
+        self.assertNotIn("unrelated console log", diagnostic)
+        self.assertNotIn("fixture@example.org", diagnostic)
+        self.assertEqual(result["context_selection"]["attempt:1"]["repair_delta"],
+                         {"added": 2, "removed": 1, "retained": 2})
+
+    def test_repeated_unchanged_failure_holds_before_third_attempt(self):
+        result, coders, stages = self._scenario(repeated=True)
+        self.assertEqual(len(coders), 2)
+        self.assertEqual(len(stages), 5)
+        self.assertFalse(result["verified_pass"])
+        self.assertEqual(result["repair_blocked_reason"], "repair_evidence_unchanged")
