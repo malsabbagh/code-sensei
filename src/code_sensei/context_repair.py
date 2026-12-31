@@ -4,6 +4,7 @@ from __future__ import annotations
 import ast
 import hashlib
 import re
+import warnings
 from collections import defaultdict, deque
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass
@@ -109,6 +110,7 @@ class RepairDecision:
     status: str
     reason: str | None = None
     priority_paths: tuple[str, ...] = ()
+    anchor_paths: tuple[str, ...] = ()
     signature: str | None = None
     evidence_identity: str | None = None
     retained: int = 0
@@ -339,7 +341,7 @@ def plan_repair(
         return RepairDecision("hold", "repair_evidence_unchanged", signature=signature)
     identity = _digest([asdict(subject), sorted(f.evidence_digest for f in failures), signature])
     current = set(priority)
-    return RepairDecision("ready", priority_paths=priority, signature=signature, evidence_identity=identity,
+    return RepairDecision("ready", priority_paths=priority, anchor_paths=seeds, signature=signature, evidence_identity=identity,
                           retained=len(prior & current), newly_prioritized=len(current - prior), required=len(required))
 
 
@@ -364,10 +366,15 @@ def source_links(sources: Sequence[Mapping[str, str]]) -> tuple[EvidenceLink, ..
     modules = defaultdict(list)
     for path, (name, _) in python.items():
         modules[name].append(path)
+        if path.startswith("src/"):
+            modules[f"src.{name}"].append(path)
     links = set()
     for path, (name, text) in sorted(python.items())[:_MAX_AST_FILES]:
         try:
-            syntax = ast.parse(text)
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", SyntaxWarning)
+                warnings.simplefilter("ignore", DeprecationWarning)
+                syntax = ast.parse(text)
         except (SyntaxError, ValueError, RecursionError):
             continue
         use = []
