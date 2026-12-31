@@ -5,12 +5,14 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
 import stat
 import subprocess
 import sys
+import uuid
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -105,6 +107,13 @@ def _run(command, *, cwd, env, timeout, failure):
     return result.stdout
 
 
+def _finite_float(value):
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError("nonfinite trial output")
+    return number
+
+
 def _trial(root, wheelhouse, code, core=None):
     root.mkdir(mode=0o700)
     scratch = root / "temp"
@@ -135,7 +144,7 @@ def _trial(root, wheelhouse, code, core=None):
         cwd=operator, env=env, timeout=120, failure="installed_trial_failed",
     )
     try:
-        result = json.loads(stdout)
+        result = json.loads(stdout, parse_float=_finite_float, parse_constant=_finite_float)
         version = result["environment"]["code_sensei"]
     except (KeyError, TypeError, ValueError, RecursionError):
         raise QualificationError("invalid_installed_trial_result") from None
@@ -189,8 +198,46 @@ def _decode_wire(encoded, limit):
     return wire if len(encoded) == 2 * len(wire) else b""
 
 
+def _expected_planner_context(case, commit):
+    """Reconstruct the frozen task projection and upstream commitments independently."""
+    subject = {"repo": case.repository, "base": commit, "head": None}
+    run_id = str(uuid.uuid5(uuid.NAMESPACE_OID, f"context-qualification:{case.id}:{commit}"))
+    projection = {
+        "goal": case.task, "non_goals": ["No provider calls"], "acceptance_criteria": [case.task],
+        "read_scope": sorted(set(case.read)), "permitted_write_scope": sorted(set(case.write)),
+        "developer_checks": ["offline-fixture"], "constraints": ["strict JSON only"],
+    }
+    task = {
+        **projection,
+        "schema": "CodeTaskInput/v1", "run_id": run_id, "repository": case.repository,
+        "base_commit": commit, "story_id": case.id, "story_revision": 1,
+        "read_scope": list(case.read), "permitted_write_scope": list(case.write),
+        "permitted_effects": ["local_edit"], "data_restrictions": ["no_secrets"], "method_version": "1.0",
+        "qualified_skills": [{"skill_id": "code-sensei-run", "version": "1.0.0", "sha256": "1" * 64}],
+    }
+    task_digest = benchmark.digest(task)
+    prepared = {
+        **projection,
+        "schema": "sensei.code.prepared-task/1.0",
+        "artifact_id": f"prepared-task:{run_id}:{task_digest[:12]}",
+        "run_id": run_id, "subject": subject, "story_id": case.id, "story_revision": 1,
+        "permitted_effects": task["permitted_effects"], "data_restrictions": task["data_restrictions"],
+        "task_input_digest": task_digest,
+    }
+    return {
+        "schema": "sensei.code.implementation-planner-input/2.0", "stage": "ImplementationPlanner",
+        "subject": subject,
+        "upstream": [{
+            "artifact_id": prepared["artifact_id"], "artifact_digest": benchmark.digest(prepared),
+            "projection_digest": benchmark.digest(projection),
+        }],
+        "payload": {**projection, "prompt_version": "1.0", "qualified_skills": [],
+                    "chat_history_included": False},
+    }
+
+
 def _matches_source_pages(wire, case, commit, paths):
-    """Bind the rendered planner pages to unredacted, public fixture sources."""
+    """Verify the complete offline planner envelope and its public fixture sources."""
     if not wire.startswith(_OFFLINE_PLANNER_PREFIX) or not wire.endswith(b"\n"):
         return False
     encoded = wire[len(_OFFLINE_PLANNER_PREFIX):-1]
@@ -198,41 +245,43 @@ def _matches_source_pages(wire, case, commit, paths):
     files = COMMON | initial | change
     try:
         envelope = json.loads(encoded.decode("utf-8"))
-        if (benchmark.wire(envelope) != encoded
-                or envelope["stage"] != "ImplementationPlanner"
-                or envelope["schema"] != "sensei.code.implementation-planner-input/2.0"
-                or envelope["subject"] != {"repo": case.repository, "base": commit, "head": None}
-                or envelope["request_digest"] != benchmark.digest({
-                    key: value for key, value in envelope.items() if key != "request_digest"
-                })):
+        parts, coverage = (envelope["payload"][key] for key in ("source_snippets", "source_coverage"))
+        expected_envelope = _expected_planner_context(case, commit)
+        expected_envelope["payload"].update(source_snippets=parts, source_coverage=coverage)
+        expected_envelope["request_digest"] = benchmark.digest(expected_envelope)
+        if benchmark.wire(expected_envelope) != encoded:
             return False
-        payload = envelope["payload"]
-        parts, coverage = payload["source_snippets"], payload["source_coverage"]
+
         entries, batches = coverage["entries"], coverage["batches"]
+        coverage_fields = {"complete", "files", "source_bytes", "assembly", "entries", "batches", "digest"}
+        encoding = coverage.get("encoding")
+        if encoding == "projection-inherits-source/1":
+            coverage_fields.add("encoding")
+        if (coverage.keys() != coverage_fields
+                or coverage["assembly"] != "For each file concatenate snippet contents in [start, stop) order. Read all batches."):
+            return False
         if (any(type(rows) is not list for rows in (parts, entries, batches))
                 or coverage["complete"] is not True or coverage["files"] != len(paths)
                 or len(entries) != len(paths) or coverage["digest"] != benchmark.digest({
                     key: value for key, value in coverage.items() if key != "digest"
                 })):
             return False
-        encoding = coverage.get("encoding")
-        if encoding not in (None, "projection-inherits-source/1"):
-            return False
         cursor, sizes = 0, []
         for path, entry in zip(paths, entries, strict=True):
             stop = entry["stop"]
-            if type(stop) is not int or entry["start"] != cursor or not cursor < stop <= len(parts):
+            if type(stop) is not int or not cursor < stop <= len(parts):
                 return False
             expected = files[path].encode("utf-8")
             source_hash = hashlib.sha256(expected).hexdigest()
-            projected_hash = entry.get("projected_sha256", source_hash if encoding else None)
-            if (entry["source_sha256"] != source_hash or projected_hash != source_hash
-                    or entry["bytes"] != len(expected)):
+            expected_entry = {"start": cursor, "stop": stop, "bytes": len(expected), "source_sha256": source_hash}
+            if not encoding:
+                expected_entry["projected_sha256"] = source_hash
+            if entry != expected_entry:
                 return False
             contents = []
             for page in parts[cursor:stop]:
                 content = page["content"].encode("utf-8")
-                if page["path"] != path or page["sha256"] != hashlib.sha256(content).hexdigest():
+                if page != {"path": path, "content": page["content"], "sha256": hashlib.sha256(content).hexdigest()}:
                     return False
                 contents.append(content)
                 sizes.append(len(content))
@@ -244,8 +293,8 @@ def _matches_source_pages(wire, case, commit, paths):
         cursor = 0
         for batch in batches:
             stop = batch["stop"]
-            if (type(stop) is not int or batch["start"] != cursor or not cursor < stop <= len(parts)
-                    or batch["bytes"] != sum(sizes[cursor:stop])):
+            if (type(stop) is not int or not cursor < stop <= len(parts)
+                    or batch != {"start": cursor, "stop": stop, "bytes": sum(sizes[cursor:stop])}):
                 return False
             cursor = stop
         return cursor == len(parts)
@@ -276,6 +325,7 @@ def _comparison(full, selected):
         regressions.append({"scope": "selected", "reason": "comparison_route_changed"})
     before = {row["id"]: row for row in full_cases}
     after = {row["id"]: row for row in selected_cases}
+    native_by_scope = {}
     fixture_source_bytes = {"full": {}, "selected": {}}
     verified_wires = {"full": set(), "selected": set()}
     for scope, lane, case_rows in (("full", full, full_cases), ("selected", selected, selected_cases)):
@@ -284,6 +334,23 @@ def _comparison(full, selected):
         expected_mode = "full-scope" if scope == "full" else "selected"
         if lane.get("mode") != scope or lane["benchmark"].get("mode") != expected_mode:
             regressions.append({"scope": scope, "reason": "trial_lane_mismatch"})
+        reported_native = lane.get("native")
+        if type(reported_native) is not dict:
+            regressions.append({"scope": scope, "reason": "invalid_native_observations"})
+            reported_native = {}
+        extra = reported_native.keys() - _FROZEN_CASES.keys()
+        if extra:
+            regressions.append({"scope": scope, "reason": "unexpected_native_observation", "count": len(extra)})
+        native = {}
+        for case in _FROZEN_CASES:
+            if case not in reported_native:
+                regressions.append({"case": case, "scope": scope, "reason": "missing_native_observation"})
+            elif type(reported_native[case]) is not dict:
+                regressions.append({"case": case, "scope": scope, "reason": "invalid_native_observation"})
+            else:
+                native[case] = reported_native[case]
+        native_by_scope[scope] = native
+
         fixture_paths = {}
         finalized_wire = lane.get("finalized_wire_hex", {})
         if type(finalized_wire) is not dict:
@@ -295,12 +362,12 @@ def _comparison(full, selected):
             if type(calls) is not int or calls != 0:
                 regressions.append({"case": case_id, "scope": scope, "reason": "unexpected_model_calls"})
             fixture_regressions, source_bytes = _fixture_evidence(
-                row, lane["native"].get(case_id, {}), before.get(case_id), selected=scope == "selected",
+                row, native.get(case_id, {}), before.get(case_id), selected=scope == "selected",
             )
             fixture_source_bytes[scope][case_id] = source_bytes
             for reason in fixture_regressions:
                 regressions.append({"case": case_id, "scope": scope, "reason": reason})
-        for case, value in lane["native"].items():
+        for case, value in native.items():
             oracle = ORACLES.get(case)
             if oracle is not None:
                 hold = _NATIVE_HOLD_REASONS.get(oracle.expected[1])
@@ -348,8 +415,8 @@ def _comparison(full, selected):
             if type(fingerprints) is not dict:
                 regressions.append({"scope": "selection", "reason": "invalid_rollback_fingerprints"})
             else:
-                for case, native in full["native"].items():
-                    if benchmark.digest(planner_identity(native)) != fingerprints.get(case):
+                for case, observation in native_by_scope["full"].items():
+                    if benchmark.digest(planner_identity(observation)) != fingerprints.get(case):
                         regressions.append({"case": case, "scope": "selection", "reason": "native_full_rollback_changed"})
     rows = []
     for key, original in before.items():
@@ -377,12 +444,12 @@ def _comparison(full, selected):
                 "commit": original["commit"], "route": full["benchmark"]["route"],
             }),
             "full": _case_metrics(
-                original, full["native"][key], fixture_source_bytes["full"].get(key),
+                original, native_by_scope["full"].get(key), fixture_source_bytes["full"].get(key),
                 wire_verified=key in verified_wires["full"],
             ),
             "selected": (
                 _case_metrics(
-                    chosen, selected["native"][key], fixture_source_bytes["selected"].get(key),
+                    chosen, native_by_scope["selected"].get(key), fixture_source_bytes["selected"].get(key),
                     wire_verified=key in verified_wires["selected"],
                 ) if chosen else None
             ),
@@ -399,9 +466,11 @@ def _comparison(full, selected):
 def _case_metrics(row, native, selected_source_bytes, *, wire_verified):
     outcome = row["outcome"]
     inventory_source_bytes = row["full_inventory"]["source_bytes"]
-    native_planner = {key: value for key, value in native.items() if key != "regressions"}
-    if native.get("status") == "ready" and not wire_verified:
-        native_planner.update(wire_bytes=None, wire_sha256=None)
+    native_planner = None
+    if native is not None:
+        native_planner = {key: value for key, value in native.items() if key != "regressions"}
+        if native.get("status") == "ready" and not wire_verified:
+            native_planner.update(wire_bytes=None, wire_sha256=None)
     return {
         "decision": outcome["decision"], "reason": outcome["reason"],
         "first_attempt_success": outcome["first_attempt_success"], "repairs": outcome["repairs"],
