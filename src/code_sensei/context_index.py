@@ -131,11 +131,18 @@ def _artifact_status(artifact: IndexArtifact, *, grant: dict, roots: dict, mode:
             "age_seconds": age, "age_basis": "observed_mtime" if age is not None else None}
 
 
-def _lookup(client: ContextIndexClient, query: IndexQuery) -> IndexArtifact | None:
+def _invoke(client: ContextIndexClient | None, operation: str, query: IndexQuery) -> IndexArtifact | None:
     try:
-        artifact = client.lookup(deepcopy(query))
-    except (AttributeError, CodeSenseiError, OSError, ValueError):
-        raise _error("unavailable", "The local index lookup could not complete.") from None
+        method = getattr(client, operation, None)
+        if callable(method):
+            return method(deepcopy(query))
+    except (AttributeError, CodeSenseiError, OSError, TypeError, ValueError):
+        pass
+    raise _error("unavailable", f"The local index {operation} could not complete.") from None
+
+
+def _lookup(client: ContextIndexClient | None, query: IndexQuery) -> IndexArtifact | None:
+    artifact = _invoke(client, "lookup", query)
     if artifact is not None and not isinstance(artifact, IndexArtifact):
         raise _error("invalid", "The index client returned an invalid artifact.")
     return artifact
@@ -205,10 +212,7 @@ def context_index_maintenance(
     if dry_run:
         return {"status": "dry_run", "action": action, "scope": _summary(q.grant), "core_command": command,
                 "effects": ["build_in_memory"] if no_cache else ["update_derived_index"]}
-    try:
-        built = client.build(deepcopy(q))
-    except (AttributeError, CodeSenseiError, OSError, ValueError):
-        raise _error("unavailable", "The local index build could not complete.") from None
+    built = _invoke(client, "build", q)
     if built is None:
         return {"status": "built", "mode": "no_cache" if no_cache else "client", "scope": _summary(q.grant)}
     return _artifact_status(built, grant=q.grant, roots=q.roots, mode="no_cache" if no_cache else "client")

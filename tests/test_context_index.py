@@ -9,9 +9,12 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
+from code_sensei.api import context_index_maintenance, context_index_status
 from code_sensei.context_contracts import ContextRequest, PinnedFile, SelectionManifest
+from code_sensei.context_index import BUILD, LOOKUP, IndexCache, lookup_context_index_artifact
 from code_sensei.core_snapshot import read_context_snapshot, verify_snapshot
 from code_sensei.errors import CodeSenseiError
 from code_sensei.staged_evidence import read_pinned_sources, source_inventory
@@ -125,6 +128,27 @@ class ContextIndexTests(unittest.TestCase):
         self.assertNotIn(str(self.root), json.dumps(actual))
         self.assertNotIn("gateway.py", json.dumps(actual))
         return actual
+
+    def test_malformed_advertised_index_methods_return_typed_errors(self):
+        directory = self.enterContext(tempfile.TemporaryDirectory(prefix="code-context-index-cache-"))
+        cache = IndexCache(Path(directory).resolve(), "fixture")
+        options = {"grant": self.grant, "roots": {"app": self.root}, "cache": cache}
+
+        def wrong_signature():
+            self.fail("An incompatible signature must reject the query before entering the method.")
+
+        for api, method, capability, args in (
+            (context_index_status, "lookup", LOOKUP, ()),
+            (lookup_context_index_artifact, "lookup", LOOKUP, ()),
+            (context_index_maintenance, "build", BUILD, ("build",)),
+        ):
+            for malformed in (None, wrong_signature):
+                with self.subTest(api=api.__name__, callable=callable(malformed)):
+                    client = SimpleNamespace(capabilities=frozenset({capability}), **{method: malformed})
+                    with self.assertRaises(CodeSenseiError) as error:
+                        api(*args, client=client, **options)
+                    self.assertEqual(error.exception.code, "context_index_unavailable")
+        self.assertEqual(list(cache.parent.iterdir()), [])
 
     def test_pins_project_to_native_inventory_and_selection(self):
         self.assertEqual(self.verify(status="verified")["fact_count"], len(self.fact_rows))
