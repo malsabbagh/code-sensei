@@ -454,6 +454,16 @@ def _advisory_checkpoint_spec(
     return spec
 
 
+def _checkpoint_context_mode(journal: dict[str, Any]) -> str | None:
+    # Before an explicit mode was stored, only selected runs used compact coverage.
+    if journal.get("source_coverage_encoding") == COMPACT_SOURCE_COVERAGE:
+        return "selected" if journal.get("context_mode", "selected") == "selected" else None
+    if journal.get("context_mode") == "full":
+        return "full"
+    # Older context-bound claims without a mode cannot authorize continuation.
+    return None if "context_authority" in journal else "full"
+
+
 def _ckpt_init(
     db: Any,
     *,
@@ -468,6 +478,7 @@ def _ckpt_init(
     overlay_sha256: str | None,
     authority_digest: str | None,
     max_repairs: int,
+    context_mode: str,
     context_authority: dict | None = None,
     compact_coverage: bool = False,
 ) -> dict[str, Any]:
@@ -484,6 +495,7 @@ def _ckpt_init(
             or existing.get("overlay_sha256") != overlay_sha256
             or existing.get("authority_digest") != authority_digest
             or existing.get("max_repairs") != max_repairs
+            or _checkpoint_context_mode(existing) != context_mode
             or existing.get("source_coverage_encoding") != coverage_encoding
         ):
             _refuse(
@@ -520,6 +532,7 @@ def _ckpt_init(
         journal["source_coverage_encoding"] = coverage_encoding
     if context_authority is not None:
         journal["context_authority"] = context_authority
+        journal["context_mode"] = context_mode
     db.execute("INSERT INTO settings VALUES (?,?)", (_ckpt_key(run_id), canonical_bytes(journal).decode()))
     return journal
 
@@ -3773,6 +3786,9 @@ def _run_staged_workflow(
 
     # Validate any existing checkpoint journal pins BEFORE mutating _live_op_key or journal.
     existing_ckpt = store.setting(_ckpt_key(run_id))
+    context_mode = "selected" if selected_context is not None else "full"
+    if isinstance(existing_ckpt, dict) and _checkpoint_context_mode(existing_ckpt) != context_mode:
+        _refuse("context_selection_mode_changed", "The staged run requires its original context selection mode.")
     # An admitted run keeps its original wire format. New runs opt into compact
     # coverage through selected context. Stage reuse still requires an exact fingerprint.
     compact_coverage = (
@@ -3916,6 +3932,7 @@ def _run_staged_workflow(
             authority_digest=authority_digest,
             max_repairs=max_repairs,
             context_authority=context_authority,
+            context_mode=context_mode,
             compact_coverage=compact_coverage,
         )
     if selected_execution is not None:
@@ -5108,9 +5125,10 @@ def _run_staged_workflow(
                 else:
                     last_repair_trigger = None
                 if selected_execution is not None and attempt >= repair_limit:
-                    repair_needed = True
                     repair_blocked_reason = "repair_budget_exhausted"
-                    break
+                    if sr_repair_needed or not repairable_mandatory_failures:
+                        repair_needed = True
+                        break
                 # If SelfReviewer is clean and no repair attempts remain, fall through
                 # to deterministic #138 reconciliation so the rejected integrity receipt
                 # records mandatory_check_failed / missing_required_outcome discrepancies.
@@ -5967,6 +5985,10 @@ def _reconcile_staged_workflow(
             try:
                 context_receipts.require_authority(journal, context_authority)
                 context_receipts.require_authority(store.setting(_live_op_key(operation_key)) or {}, context_authority)
+                original_context_mode = _checkpoint_context_mode(journal)
+                context_mode = "selected" if selected_context is not None else "full"
+                if original_context_mode is not None and original_context_mode != context_mode:
+                    return held_checkpoint("context_selection_mode_changed")
                 if context_authority is not None:
                     root, _, tree = _reobserve_git_repo(repository, base_commit)
                     context_receipts.verify_history(
@@ -6315,6 +6337,9 @@ def _reconcile_staged_workflow(
                     "new_model_calls": 0, "new_checks": 0, "new_builds": 0, "new_handoffs": 0,
                     "reconciled": True,
                 }
+
+            if original_context_mode is None:
+                return held_checkpoint("context_selection_mode_unrecorded")
 
             before_counters = dict(journal.get("counters") or {})
             res = _run_staged_workflow(

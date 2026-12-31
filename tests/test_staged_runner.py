@@ -4509,6 +4509,86 @@ class SelectedStageRunnerTest(unittest.TestCase):
         forbidden.assert_not_called()
         transport.assert_called_once()
 
+    def test_selected_reconciliation_rejects_plain_checkpoint_before_first_binding(self):
+        from code_sensei import staged_runner
+        from code_sensei.context_checkpoint import ContextCheckpoint
+
+        class Interrupted(Exception):
+            pass
+
+        selected = self.selection()
+        execute = mock.Mock(side_effect=self.fake)
+        args = self.args(stage_executor=execute)
+        self.config["stage_overrides"]["ImplementationPlanner"]["max_input_bytes"] = 65536
+        key = staged_runner._ckpt_key(args["run_id"])
+        with (mock.patch.object(staged_runner, "prepare_code_task", side_effect=Interrupted),
+              self.assertRaises(Interrupted)):
+            run_staged_workflow(self.store, **args, selected_context=selected)
+
+        journal = self.store.setting(key)
+        self.assertEqual(journal["context_mode"], "selected")
+        self.assertEqual(set(journal["stages"]), {"prepare"})
+        execute.assert_not_called()
+        admit = mock.Mock(side_effect=AssertionError("the full-source admission must not run"))
+        probe = mock.Mock(side_effect=AssertionError("there is no provider operation to probe"))
+        with mock.patch.object(staged_runner, "_read_pinned_source_snippets",
+                               wraps=staged_runner._read_pinned_source_snippets) as full_source:
+            result = reconcile_staged_workflow(
+                self.store, **args, context_checkpoint=ContextCheckpoint(selected.authority, admit),
+                original_status_probe=probe,
+            )
+        self.assertEqual((result["status"], result["reason"], result["new_model_calls"]),
+                         ("held", "context_selection_mode_changed", 0))
+        self.assertEqual(self.store.setting(key), journal)
+        full_source.assert_not_called()
+        admit.assert_not_called()
+        probe.assert_not_called()
+        execute.assert_not_called()
+
+        # Before the wire-encoding marker, a context-bound claim could be either mode.
+        legacy = {k: v for k, v in journal.items() if k != "context_mode"}
+        unrecorded = {k: v for k, v in legacy.items() if k != "source_coverage_encoding"}
+        self.store.set_setting(key, unrecorded)
+        held = reconcile_staged_workflow(self.store, **args, selected_context=selected)
+        self.assertEqual((held["reason"], held["new_model_calls"]), ("context_selection_mode_unrecorded", 0))
+        self.assertEqual(self.store.setting(key), unrecorded)
+        execute.assert_not_called()
+
+        # The compact wire marker identifies a selected claim written before this fix.
+        self.store.set_setting(key, legacy)
+        result = reconcile_staged_workflow(self.store, **args, selected_context=selected)
+        self.assertTrue(result["verified_pass"])
+        self.assertEqual(result["new_model_calls"], 3)
+        self.assertNotIn("coder-tests-seal", json.dumps(self.wires["ImplementationPlanner"]))
+
+    def test_selected_last_attempt_preserves_mandatory_rejection_receipt(self):
+        from code_sensei.staged_runner import _ckpt_key
+
+        def execute(**kwargs):
+            output = self.fake(**kwargs)
+            if kwargs["stage"] == "Coder":
+                output["changes"][0]["content"] = "def add(a, b):\n    return a - b + 0\n"
+            return output
+
+        executor = mock.Mock(side_effect=execute)
+        args = self.args(stage_executor=executor)
+        result = run_staged_workflow(
+            self.store, **args, selected_context=self.selection(),
+        )
+
+        self.assertEqual((result["status"], result["repair_blocked_reason"], result["repairs_performed"]),
+                         ("rejected", "repair_budget_exhausted", 0))
+        self.assertIsNone(result["handoff"])
+        self.assertEqual([call.kwargs["stage"] for call in executor.call_args_list],
+                         ["ImplementationPlanner", "Coder", "SelfReviewer"])
+        receipt = result["integrity_receipt"]
+        self.assertEqual(receipt["status"], "rejected")
+        discrepancies = {item["code"]: item["detail"] for item in receipt["discrepancies"]}
+        self.assertIn("unit-calc", discrepancies["mandatory_check_failed"])
+        self.assertIn("ac-add-sum", discrepancies["missing_required_outcome"])
+        stage = self.store.setting(_ckpt_key(args["run_id"]))["stages"]["handoff"]
+        self.assertEqual(json.loads(self.store.get_blob(stage["integrity_receipt_blob_sha"])), receipt)
+
     def test_all_known_mandatory_inputs_and_native_visibility_hold_before_launch(self):
         with self.assertRaises(CodeSenseiError) as exc:
             run_staged_workflow(
