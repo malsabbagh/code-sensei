@@ -73,7 +73,7 @@ class ContextValidationTests(unittest.TestCase):
     def packet(self, *, route_limit=8192, **changes):
         render = lambda envelope: _format_stage_prompt(PLANNER, envelope, system_instruction=FRAME).encode()
         framing = len(render({})) - 2
-        return replace(StagePacket("local-fixture", StageInputBudget(route_limit, framing), self.native_project,
+        return replace(StagePacket("offline/local-fixture", StageInputBudget(route_limit, framing), self.native_project,
                                    render), **changes)
 
     def preflight(self, *, packet=None, plan=None, **changes):
@@ -124,6 +124,31 @@ class ContextValidationTests(unittest.TestCase):
                                      sources=self.sources, sanitizer=self.sanitizer)
                 self.assertEqual(refused.exception.code, "context_projection_mismatch")
 
+    def test_custom_route_requires_a_wire_provider_for_plain_and_http_renderings(self):
+        plain = self.packet().render
+
+        def gemini(envelope):
+            return _encode(_request("gemini", "fixture-model", plain(envelope).decode(), {},
+                                    output_limit=None, effort=None, upstream=None))
+
+        for provider, render in (("offline", plain), ("gemini", gemini)):
+            with self.subTest(provider=provider):
+                plan = self.mandatory_only()
+                packet = self.packet(route="custom-stage-route", wire_provider=provider, render=render)
+                ready = self.preflight(plan=plan, packet=packet)
+                self.assertEqual(ready.status, "ready")
+                options = {"sources": self.sources, "sanitizer": self.sanitizer}
+                final = finalize_context(self.subject, self.inventory, ready, packet=packet, **options)
+                self.assertEqual(len(final.wire), ready.sizing.input_bytes)
+
+                ambiguous = replace(packet, wire_provider=None)
+                with self.assertRaises(CodeSenseiError) as preview_error:
+                    self.preflight(plan=plan, packet=ambiguous)
+                with self.assertRaises(CodeSenseiError) as final_error:
+                    finalize_context(self.subject, self.inventory, ready, packet=ambiguous, **options)
+                for error in (preview_error.exception, final_error.exception):
+                    self.assertEqual((error.code, error.effect_outcome), ("context_packet_invalid", "not_sent"))
+
     def test_api_render_counts_schema_multibyte_escaping_and_redaction_expansion(self):
         self.inventory, self.sources = native(CONTENT | {CALLER: SPECIAL})
         cli_packet = self.packet()
@@ -134,7 +159,7 @@ class ContextValidationTests(unittest.TestCase):
             return _encode(_request("openai", "fixture-model", prompt, schema,
                                     output_limit=100, effort=None, upstream=None))
 
-        api = replace(cli_packet, route="offline-api-fixture", render=render)
+        api = replace(cli_packet, route="offline-api-fixture", wire_provider="openai", render=render)
         preview = self.preflight(packet=api, plan=self.mandatory_only())
         self.assertEqual(preview.status, "ready")
         self.assertGreater(preview.sizing.input_bytes, preview.sizing.envelope_bytes)
@@ -595,7 +620,7 @@ class ContextValidationTests(unittest.TestCase):
                                      input_version=2, sanitizer=session, _packet_budget=budget)
 
         formatter = lambda envelope: _format_stage_prompt("Coder", envelope, system_instruction=FRAME).encode()
-        packet = StagePacket("local-fixture", StageInputBudget(8192), coder, formatter)
+        packet = StagePacket("offline/local-fixture", StageInputBudget(8192), coder, formatter)
         ready = self.preflight(packet=packet)
         self.assertEqual(ready.status, "ready")
         self.assertEqual(ready.new_targets, (NEW_FILE,))
