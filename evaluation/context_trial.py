@@ -21,6 +21,7 @@ from . import context_benchmark as benchmark
 from .fixtures import CASES, DISTRACTOR, NOTES, PROTOCOL, ROUTE, build_history, git, pinned_files
 
 STAGE = "ImplementationPlanner"
+_EXPECTED_NATIVE_HOLDS = {"H08-peer": "missing", "H09-capacity": "capacity"}
 
 
 def _digest(raw):
@@ -28,6 +29,7 @@ def _digest(raw):
 
 
 def _audit(event, args):
+    """Detect unexpected audited effects after startup in a trusted wheel trial."""
     if event.startswith("socket.") or event in ("os.system", "os.exec", "os.spawn"):
         raise RuntimeError("trial_external_effect_refused")
     if event == "subprocess.Popen" and Path(os.fsdecode(args[0])).name != "git":
@@ -322,6 +324,18 @@ def _tuning_control(base, cache):
     return {"tuning_native_selection": report, **_snapshot_controls(repo, case, commit, tree, files, cache)}
 
 
+def _check_native_preflight(case_id, observation):
+    expected_reason = _EXPECTED_NATIVE_HOLDS.get(case_id)
+    expected_status = "hold" if expected_reason is not None else "ready"
+    if observation["status"] != expected_status:
+        issue = ("native_capacity_holds_frozen_admission"
+                 if expected_status == "ready" and "capacity" in observation["reasons"]
+                 else "unexpected_native_preflight_decision")
+        observation["regressions"].append(issue)
+    elif expected_reason is not None and observation["reasons"] != [expected_reason]:
+        observation["regressions"].append("unexpected_native_hold_reason")
+
+
 def run(selected):
     environment = _environment(selected)
     observations, native, histories, rollback_native = [], {}, {}, {}
@@ -343,13 +357,7 @@ def run(selected):
             graph, stats = (_index(case, repo, commit, tree, files, cache) if indexed else (None, None))
             chosen, current = _observe(case, commit, tree, files, prepared, selected=selected, graph=graph)
             current["tree"] = tree
-            expected_ready = case.id not in ("H08-peer", "H09-capacity")
-            if (current["status"] == "ready") != expected_ready:
-                issue = (
-                    "native_capacity_holds_frozen_admission" if "capacity" in current["reasons"]
-                    else "unexpected_native_preflight_decision"
-                )
-                current["regressions"].append(issue)
+            _check_native_preflight(case.id, current)
             if indexed:
                 warm, hit = _index(case, repo, commit, tree, files, cache)
                 bypass, uncached = _index(case, repo, commit, tree, files, cache, no_cache=True)

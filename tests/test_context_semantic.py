@@ -5,32 +5,39 @@ from __future__ import annotations
 import hashlib
 import unittest
 from dataclasses import replace
+from pathlib import Path
 from unittest.mock import patch
 
 import test_context_components as component_tests
 
 from code_sensei.context_contracts import ContextRequest
 from code_sensei.context_semantic import preview_ranking
-from evaluation.context_benchmark import Evidence, wire
-from evaluation.context_semantic import pin_ranking, receipt, replay
 
 ENTRY, LIBRARY, PATHS, SOURCES = (
     component_tests.ENTRY, component_tests.LIBRARY, component_tests.PATHS, component_tests.SOURCES,
 )
 
 
+def load_tests(_loader, tests, _pattern):
+    return unittest.TestSuite() if Path(__file__).parent.name == "installed-tests" else tests
+
+
 class SemanticControls(unittest.TestCase):
     def setUp(self):
+        from evaluation import context_benchmark, context_semantic
+
+        self.benchmark = context_benchmark
+        self.evaluation = context_semantic
         fixture = component_tests.OptionalComponentTests()
         self.addCleanup(fixture.doCleanups)
         fixture.setUp()
         self.fixture = fixture
         self.subject = fixture.request
-        evidence = tuple(Evidence(path, content) for path, content in SOURCES.items())
-        self.record = pin_ranking("semantic", self.subject, evidence, {ENTRY}, {LIBRARY: 9})
+        evidence = tuple(context_benchmark.Evidence(path, content) for path, content in SOURCES.items())
+        self.record = context_semantic.pin_ranking("semantic", self.subject, evidence, {ENTRY}, {LIBRARY: 9})
 
     def preview(self, value=None, **overrides):
-        raw, pin = receipt(self.record if value is None else value)
+        raw, pin = self.evaluation.receipt(self.record if value is None else value)
         return preview_ranking(self.subject, **{
             "repository": self.fixture.repo, "native": self.fixture.native, "raw": raw, "pin": pin,
             "measure_wire": lambda rows: sum(len(row["content"].encode()) for row in rows),
@@ -65,20 +72,20 @@ class SemanticControls(unittest.TestCase):
         subject = ContextRequest.seal({
             **self.fixture.subject, "read_scopes": [ENTRY], "candidates": [ENTRY],
         })
-        raw, pin = receipt(self.record)
+        raw, pin = self.evaluation.receipt(self.record)
         result = preview_ranking(subject, repository=self.fixture.repo, raw=raw, pin=pin, required=True)
         self.assertEqual((result.status, result.reason, result.paths), ("hold", "stale_scope", ()))
 
     def test_encoder_pin_ties_and_obligations_cannot_be_reordered(self):
-        raw, pin = receipt(self.record)
+        raw, pin = self.evaluation.receipt(self.record)
         changed = {**self.record, "encoder_build": "1" * 64}
-        raw = wire(changed)
+        raw = self.benchmark.wire(changed)
         stale = replace(pin, payload_sha256=hashlib.sha256(raw).hexdigest())
         self.assertEqual(self.preview(pin=stale, raw=raw).reason, "encoder_mismatch")
         changed_score = {**self.record, "candidates": [
             {**self.record["candidates"][0], "score": 0}, self.record["candidates"][1],
         ]}
-        self.assertEqual(self.preview(pin=pin, raw=wire(changed_score)).reason, "untrusted")
+        self.assertEqual(self.preview(pin=pin, raw=self.benchmark.wire(changed_score)).reason, "untrusted")
 
         rows = [{**row, "score": 0} for row in self.record["candidates"]]
         tied = {**self.record, "candidates": rows}
@@ -92,7 +99,7 @@ class SemanticControls(unittest.TestCase):
         self.assertEqual(self.preview({**self.record, "candidates": rows}).reason, "mandatory_score")
 
     def test_frozen_held_out_vocabulary_win_and_near_match(self):
-        evaluation = replay()
+        evaluation = self.evaluation.replay()
         methods = evaluation["methods"]
         lexical = {row["case"]: row for row in methods["lexical"]["cases"]}
         semantic = {row["case"]: row for row in methods["semantic"]["cases"]}

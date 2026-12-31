@@ -77,7 +77,8 @@ class ContextCliTests(unittest.TestCase):
         self.assertEqual(expected["scope"]["reads"], 4)
         self.assertEqual(expected["coverage"], {"selected": 5, "excluded": 0, "missing": 0})
         self.assertEqual(expected["approved_instructions"], 1)
-        self.assertEqual(stat.S_IMODE(self.manifest.stat().st_mode), 0o400)
+        if os.name == "posix":
+            self.assertEqual(stat.S_IMODE(self.manifest.stat().st_mode), 0o400)
         manifest = self.view()
         self.assertEqual(context_explain(manifest), expected)
         self.assertEqual(self.run_cli("explain", "--manifest", self.manifest)["data"], expected)
@@ -92,6 +93,22 @@ class ContextCliTests(unittest.TestCase):
         self.assertEqual(api_plan.redacted()["selection_digest"], result["selection_digest"])
         self.assertNotIn("def caption", self.manifest.read_text())
         self.assertNotIn(str(self.repo), self.manifest.read_text())
+
+    def test_fixture_git_ignores_ambient_git_paths(self):
+        scratch = self.local / "fixture"
+        scratch.mkdir()
+        git_dir = self.local / "foreign-git"
+        index = self.local / "foreign-index"
+        with patch.dict(os.environ, {
+            "GIT_DIR": str(git_dir),
+            "GIT_WORK_TREE": str(self.local),
+            "GIT_INDEX_FILE": str(index),
+        }):
+            repo, base = make_fixture(scratch)
+        self.assertTrue((repo / ".git").is_dir())
+        self.assertEqual((scratch / "base").read_text().strip(), base)
+        self.assertFalse(git_dir.exists())
+        self.assertFalse(index.exists())
 
     def test_preexisting_explicit_coverage_plan_still_validates(self):
         from code_sensei import context_operations

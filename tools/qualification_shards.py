@@ -93,11 +93,13 @@ def discover_inventory(root: Path):
     suite = loader.discover(str(root / 'tests'))
     if loader.errors:
         raise ValueError('producer inventory discovery failed')
-    ids = [
-        identifier
-        for identifier in flatten(suite)
-        if not identifier.startswith(('test_distribution.', 'test_skills.', 'test_context_benchmark.'))
-    ]
+    # Source-only evaluator suites run in the producer's behavior test step.
+    # The installed harness copies tests, while evaluation/ stays in the sdist.
+    source_only = (
+        'test_distribution.', 'test_skills.', 'test_context_benchmark.', 'test_context_components.',
+        'test_context_qualification.', 'test_context_semantic.',
+    )
+    ids = [identifier for identifier in flatten(suite) if not identifier.startswith(source_only)]
     make_schedule(ids)
     return sorted(ids)
 

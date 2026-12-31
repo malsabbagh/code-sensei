@@ -79,11 +79,22 @@ class IndexStatusTests(unittest.TestCase):
                         "protected_roots": (self.state,)}
 
     def git(self, *args):
-        env = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+        env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
+        env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
         return subprocess.check_output(["git", "-C", str(self.repo), "-c", "user.name=Fixture",
                                         "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false",
                                         "-c", "core.hooksPath=/dev/null", *args], env=env, text=True,
                                        stderr=subprocess.PIPE, timeout=10).strip()
+
+    def test_fixture_git_ignores_ambient_git_paths(self):
+        with patch.dict(os.environ, {
+            "GIT_DIR": str(self.base / "foreign-git"),
+            "GIT_WORK_TREE": str(self.state),
+            "GIT_INDEX_FILE": str(self.base / "foreign-index"),
+        }):
+            commit = self.git("rev-parse", "HEAD")
+        self.assertEqual(commit, self.grant["repositories"][0]["commit"])
+        self.assertFalse((self.base / "foreign-index").exists())
 
     def test_standalone_and_supplied_snapshot_with_read_only_root(self):
         self.assertEqual(context_index_status(), {"status": "standalone", "mode": "full"})

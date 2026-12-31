@@ -156,6 +156,15 @@ class ContextQualificationTests(unittest.TestCase):
                     self.assertEqual((full["status"], selected["status"]), ("hold", "hold"))
                     self.assertIsNone(full["wire_bytes"])
                     self.assertIsNone(selected["wire_bytes"])
+                    reason = "missing" if case.id == "H08-peer" else "capacity"
+                    wrong_reason = "capacity" if reason == "missing" else "missing"
+                    for observation in (full, selected):
+                        self.assertEqual(observation["reasons"], [reason])
+                        trial._check_native_preflight(case.id, observation)
+                        self.assertEqual(observation["regressions"], [])
+                        wrong = observation | {"reasons": [wrong_reason], "regressions": []}
+                        trial._check_native_preflight(case.id, wrong)
+                        self.assertEqual(wrong["regressions"], ["unexpected_native_hold_reason"])
                     if case.id == "H08-peer":
                         self.assertEqual(selected["rank_calls"], 0)
                     else:

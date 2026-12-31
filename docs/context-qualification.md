@@ -24,8 +24,12 @@ Pass `--code-revision` and `--core-revision` with the 40-character revisions
 from the wheel producer if available. Code compares the supplied wheel hashes
 to the exact installed inputs. A source revision is caller-supplied build
 provenance. Omit both Core flags to measure standalone behavior only. The
-runner validates the installed CLI version, ignores ambient Python paths and
-prohibits inference, network and foreign child processes in the trial child.
+runner validates the installed CLI version and ignores ambient Python paths.
+Use trusted product and dependency wheels and a trusted Git executable.
+The trial exercises local fixture planning with zero model calls. A best-effort
+Python audit hook rejects socket activity and unexpected subprocesses after
+the child starts. Python site initialization runs before the hook is installed,
+and the hook does not provide operating-system isolation for installed code.
 Input repositories, native preparation stores, derived caches and wheel
 environments are disposable.
 
@@ -37,7 +41,9 @@ responses and budgets in both modes. Selected mode calls the installed Core
 ranker and Code's native selector and planner preflight. Code finalizes the
 exact measured local planner packet. The fixture driver independently scores
 the selected inventory and its scripted candidates. Native ranker refusals
-remain holds, with no simulated send or full-scope fallback.
+remain holds, with no simulated send or full-scope fallback. The native
+planner must report missing evidence for H08 and capacity for H09. A hold
+with the wrong reason is a regression even if the scripted outcome matches.
 
 The report includes frozen baseline integrity, per-case input fingerprints,
 wire and source bytes, cache work and elapsed time, first-attempt and verified
