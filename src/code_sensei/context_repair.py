@@ -164,7 +164,10 @@ def _failure(subject, producer, identifier, location, expected, observed, eviden
                    evidence, trust, assertion_fingerprint, finding_fingerprint)
 
 
-def _assertion_fingerprint(outcomes, location, expected, observed):
+def _assertion_fingerprint(
+    outcomes, location, expected, observed, *,
+    mismatch_reason="repair_failure_invalid", repair_path_is_anchor=False,
+):
     """Identify the comparison independently of the full, retained assertion report."""
     compared = observed
     if type(observed) is dict:
@@ -175,11 +178,20 @@ def _assertion_fingerprint(outcomes, location, expected, observed):
         for field in ("diagnostics", "log"):
             if field not in expected_fields:
                 compared.pop(field, None)
-        if "location" not in expected_fields and type(observed.get("location")) is dict:
-            compared.pop("location")
+        if repair_path_is_anchor and "repair_path" not in expected_fields:
+            compared.pop("repair_path", None)
+        observed_location = observed.get("location")
+        if type(observed_location) is dict:
+            if "location" not in expected_fields:
+                compared.pop("location")
+            elif type(expected_fields["location"]) is dict:
+                asserted_location = expected_fields["location"]
+                compared["location"] = {
+                    key: value for key, value in observed_location.items() if key in asserted_location
+                }
 
     if _same_json(compared, expected):
-        _refuse("repair_failure_invalid")
+        _refuse(mismatch_reason)
     assertion_id = location.get("assertion_id")
     if _match(_ID, assertion_id):
         site = ["assertion_id", assertion_id]
@@ -220,8 +232,7 @@ def native_failure(
                 or report["schema"] != _ASSERTION or report["check_id"] != check["check_id"]
                 or type(report["outcome_ids"]) is not list
                 or not all(type(item) is str for item in report["outcome_ids"])
-                or sorted(set(report["outcome_ids"])) != check["outcome_ids"]
-                or _same_json(report["expected"], report["observed"])):
+                or sorted(set(report["outcome_ids"])) != check["outcome_ids"]):
             _refuse("repair_failure_invalid")
         expected, observed = report["expected"], report["observed"]
         anchor = observed.get("location") if type(observed) is dict else None
@@ -323,20 +334,15 @@ def _qa_failure(subject, reference, observed, report):
     row = _find(report["rules"], "obligation_id", contract["obligation_id"])
     trusted_check = _find(observed["evidence"]["checks"], "check_id", reference.identifier)
     check = _find(row["evidence"]["checks"], "check_id", reference.identifier)
-    if (not _same_json(check, trusted_check) or check["status"] != "failed" or check["reason"] != "expected_mismatch"
-            or _same_json(check["expected"], check["observed"])):
+    if not _same_json(check, trusted_check) or check["status"] != "failed" or check["reason"] != "expected_mismatch":
         _refuse("repair_finding_unavailable")
     payload = check["observed"]
     location = payload.get("location", {"path": payload.get("repair_path")}) if type(payload) is dict else {}
     expected = check["expected"]
-    compared = payload
-    expected_location = expected.get("location") if type(expected) is dict else None
-    if (type(location) is dict and "line" in location
-            and type(expected_location) is dict and "line" not in expected_location):
-        # A reported source coordinate is diagnostic unless the check expects it.
-        compared = {**payload, "location": {key: value for key, value in location.items() if key != "line"}}
     fingerprint = _assertion_fingerprint(
-        [contract["obligation_id"]], location if type(location) is dict else {}, expected, compared,
+        [contract["obligation_id"]], location if type(location) is dict else {}, expected, payload,
+        mismatch_reason="repair_finding_unavailable",
+        repair_path_is_anchor=type(payload) is dict and "location" not in payload,
     )
     return _failure(subject, "qa", reference.identifier, location, expected, payload,
                     reference.observation_digest, "native_peer_verifier", assertion_fingerprint=fingerprint)
@@ -356,7 +362,7 @@ def _walk_paths(seeds, links, allowed):
         path, depth = queue.popleft()
         if depth >= 2:
             continue
-        for _, target in sorted(set(graph[path]))[:_MAX_REPAIR_PATHS]:
+        for _, target in sorted(set(graph[path])):
             if target in seen:
                 continue
             priority.append(target)
