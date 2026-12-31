@@ -33,6 +33,7 @@ from test_sensei_core_3 import _HTTP, _reply, _Screen
 from test_staged_runner import _init_repo, _task
 
 MODEL = "fixture-model"
+SYNTHETIC_AUTH = "synthetic-auth-local-only"
 SCHEMA = {"type": "object", "properties": {"summary": {"type": "string"}}}
 LIMITS = DispatchLimits(max_calls=5, max_input_bytes=65536, max_response_bytes=65536, timeout_seconds=180)
 
@@ -92,7 +93,7 @@ class CoreProviderTests(unittest.TestCase):
         self.store = self.enterContext(Store(self.root / "state"))
         self.run = str(uuid.uuid4())
         self.adapter = _Adapter()
-        self.enterContext(mock.patch.dict(os.environ, {"OPENAI_API_KEY": "synthetic-auth-local-only"}))
+        self.enterContext(mock.patch.dict(os.environ, {"OPENAI_API_KEY": SYNTHETIC_AUTH}))
 
     def _scope(self, *, limits=LIMITS, rates=None):
         return provider_session(self.store, run_id=self.run, adapter=self.adapter, limits=limits, rates=rates)
@@ -134,7 +135,8 @@ class CoreProviderTests(unittest.TestCase):
         self.assertEqual([row["attempt"] for row in report["receipts"]], [1, 2])
         self.assertEqual(len(peer.requests), 3)
         self.assertEqual(len({req[2] for req in peer.requests}), 1)
-        self.assertNotIn("synthetic-auth-local-only", json.dumps(self.adapter.packets))
+        self.assertTrue(self.adapter.packets)
+        self.assertNotIn(SYNTHETIC_AUTH, json.dumps(self.adapter.packets))
 
     def test_refusal_precedes_credential_and_process(self):
         with mock.patch.object(staged_api, "_credential") as credentials, \

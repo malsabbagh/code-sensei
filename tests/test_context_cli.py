@@ -312,6 +312,34 @@ class ContextCliTests(unittest.TestCase):
         finally:
             caller.write_bytes(original)
 
+    def test_only_preview_commands_redact_argparse_errors(self):
+        option = "--unexpected-private-fixture"
+        cases = (
+            (["configure-provider", "context", "--config", "plan", option], False),
+            (["--workspace-config", "plan", "context", "index", "status", option], False),
+            (["--json", "context", "--workspace-config=fixture", "explain",
+              "--manifest", "fixture.json", option], True),
+            (["--state-dir", "context", "context", "--sensei-dir", "plan", "explain",
+              "--manifest", "fixture.json", option], True),
+            (["context", "plan", "--stage", "private-stage-fixture"], True),
+        )
+        for argv, preview in cases:
+            with self.subTest(argv=argv):
+                stdout, stderr = StringIO(), StringIO()
+                with redirect_stdout(stdout), redirect_stderr(stderr):
+                    self.assertEqual(main(argv), 2)
+                if not preview:
+                    self.assertEqual(stdout.getvalue(), "")
+                    self.assertIn(f"unrecognized arguments: {option}", stderr.getvalue())
+                elif "--json" in argv:
+                    self.assertEqual(stderr.getvalue(), "")
+                    error = json.loads(stdout.getvalue())["errors"][0]
+                    self.assertEqual(error["code"], "invalid_cli")
+                    self.assertNotIn(option, stdout.getvalue())
+                else:
+                    self.assertEqual(stdout.getvalue(), "")
+                    self.assertEqual(stderr.getvalue(), "invalid_cli: The command syntax is invalid; use --help.\n")
+
     def test_malformed_and_sealed_forgeries_are_rejected(self):
         self.plan_cli()
         decoded = self.view().to_document()
