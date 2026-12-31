@@ -42,14 +42,21 @@ class _Privacy:
     authorize: Callable[[str, str], bool] | None
     counters: PrivacyCounters
     task: tuple[str, str] | None = None
+    closed: bool = False
+
+    def require_open(self, *, outcome: str = "not_sent") -> None:
+        if self.closed:
+            _refuse("outbound_privacy_unavailable", outcome=outcome)
 
     def check_grant(self, channel: str, destination: str, *, outcome: str = "not_sent") -> None:
+        self.require_open(outcome=outcome)
         if self.authorize is None:
             return
         try:
             allowed = self.authorize(channel, destination)
         except Exception:
             allowed = False
+        self.require_open(outcome=outcome)
         if allowed is not True:
             _refuse("outbound_privacy_grant_changed", outcome=outcome)
 
@@ -81,10 +88,13 @@ def outbound_privacy(
         if not valid:
             _refuse("outbound_privacy_unavailable")
         counters = PrivacyCounters()
-        token = _active.set(_Privacy(entered, require_clean, frozen_policy, authorize, counters))
+        active = _Privacy(entered, require_clean, frozen_policy, authorize, counters)
+        token = _active.set(active)
         try:
             yield counters
         finally:
+            # A copied context can still hold this binding during teardown.
+            active.closed = True
             _active.reset(token)
     finally:
         try:
@@ -97,6 +107,7 @@ def bind_privacy_task(kind: str, identity: str) -> None:
     """Prevent reuse of one active projection session by another product job."""
     active = _active.get()
     if active is not None:
+        active.require_open()
         task = (kind, identity)
         if active.task is not None and active.task != task:
             _refuse("outbound_privacy_task_changed")
@@ -104,6 +115,7 @@ def bind_privacy_task(kind: str, identity: str) -> None:
 
 
 def privacy_enabled() -> bool:
+    """Report the privacy requirement even in a retained closed context."""
     return _active.get() is not None
 
 

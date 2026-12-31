@@ -2,7 +2,8 @@
 
 import copy
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, nullcontext, redirect_stderr, redirect_stdout
+from contextlib import ExitStack, closing, contextmanager, nullcontext, redirect_stderr, redirect_stdout
+from contextvars import copy_context
 from email.message import Message
 import io
 import json
@@ -20,7 +21,9 @@ import uuid
 from code_sensei import autofix, local_provider_runtime, staged_api, staged_cli, staged_runner
 from code_sensei.autofix_contract import load_request
 from code_sensei.errors import CodeSenseiError
-from code_sensei.outbound_privacy import outbound_privacy, staged_run_requires_privacy
+from code_sensei.outbound_privacy import (
+    bind_privacy_task, outbound_privacy, privacy_enabled, project_packet, staged_run_requires_privacy, verify_packet,
+)
 from code_sensei.process import ProcessBoundaryError
 from code_sensei.persona_workflow import ADVISORY_KIND, DEFAULT_RECIPE_ID, OVERLAY_SCHEMA
 from code_sensei.provider_contracts import DispatchLimits, inspect_provider_usage, ledger_key, provider_session
@@ -191,6 +194,76 @@ class FinalPrivacyTests(unittest.TestCase):
             self.assertIn(first.encode(), data)
             self.assertNotIn(fourth.encode(), data)
         self.assertEqual(stdout.getvalue() + stderr.getvalue(), "")
+
+    def test_copied_context_refuses_during_and_after_privacy_teardown(self):
+        screen = _Screen()
+        verifier = mock.Mock(wraps=screen.clean)
+        authorize = mock.Mock(return_value=True)
+        channel = {"channel": "model-request", "destination": "https://fixture.example.test"}
+        packet = {"prompt": EMAIL}
+
+        def assert_closed(phase):
+            self.assertTrue(child.run(privacy_enabled))
+            for operation, invoke, outcome in (
+                ("project", lambda: project_packet(packet, allow_changes=True, **channel), "not_sent"),
+                ("verify", lambda: verify_packet(projected, outcome="unknown", **channel), "unknown"),
+                ("confirm", lambda: seal.confirm(projected), "not_sent"),
+                ("bind", lambda: bind_privacy_task("session-handoff", "fixture"), "not_sent"),
+            ):
+                with self.subTest(phase=phase, operation=operation):
+                    with self.assertRaises(CodeSenseiError) as refused:
+                        child.run(invoke)
+                    self.assertEqual((refused.exception.code, refused.exception.effect_outcome),
+                                     ("outbound_privacy_unavailable", outcome))
+
+        @contextmanager
+        def session():
+            with screen:
+                yield screen
+                assert_closed("session teardown")
+
+        with mock.patch.object(screen, "sanitize", wraps=screen.sanitize) as sanitize:
+            with outbound_privacy(session(), require_clean=verifier, authorize=authorize) as counters:
+                child = copy_context()
+                projected = child.run(project_packet, packet, allow_changes=True, **channel)
+                self.assertNotEqual(projected, packet)
+                seal = child.run(verify_packet, projected, **channel)
+                self.assertIsNotNone(seal)
+                child.run(seal.confirm, projected)
+                sanitize.reset_mock()
+                verifier.reset_mock()
+                authorize.reset_mock()
+            self.assertFalse(privacy_enabled())
+            self.assertEqual(screen.aliases, {})
+            assert_closed("after scope exit")
+            sanitize.assert_not_called()
+            verifier.assert_not_called()
+            authorize.assert_not_called()
+        self.assertEqual((counters.projected, counters.changed, counters.verified), (1, 1, 1))
+        with mock.patch.object(staged_api, "run_bounded") as launch, self.assertRaises(CodeSenseiError) as refused:
+            child.run(self.dispatch)
+        self.assertEqual((refused.exception.code, refused.exception.effect_outcome),
+                         ("outbound_privacy_unavailable", "not_sent"))
+        launch.assert_not_called()
+
+    def test_seal_refuses_if_authorization_closes_the_privacy_scope(self):
+        packet = {"prompt": "fixture"}
+        authorize = mock.Mock(return_value=True)
+        with ExitStack() as scope:
+            scope.enter_context(outbound_privacy(_Screen(), require_clean=_Screen.clean, authorize=authorize))
+            seal = verify_packet(packet, channel="model-request", destination="https://fixture.example.test")
+            self.assertIsNotNone(seal)
+
+            def close_and_allow(_channel, _destination):
+                scope.close()
+                return True
+
+            authorize.side_effect = close_and_allow
+            with self.assertRaises(CodeSenseiError) as refused:
+                seal.confirm(packet)
+        self.assertEqual((refused.exception.code, refused.exception.effect_outcome),
+                         ("outbound_privacy_unavailable", "not_sent"))
+        self.assertFalse(privacy_enabled())
 
     def test_filter_errors_capacity_strict_native_and_mutation_never_launch(self):
         def broken(_packet, *, native_action):
