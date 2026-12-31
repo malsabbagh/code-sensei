@@ -20,6 +20,8 @@ from .validation import MAX_DOCUMENT_BYTES, _pairs, digest, loads_stage_wire, st
 _SHA = re.compile(r"[a-f0-9]{64}")
 _MAX_PROBES = 64
 _MAX_COVER_STATES = 64
+_PLAIN_PROMPT_PROVIDERS = frozenset({"offline", "codex", "claude-code"})
+_HTTP_PROMPT_FIELDS = {"openai": "input", "gemini": "contents", "openrouter": "messages", "cloud-ollama": "messages"}
 _REMEDIATION = {
     "scope_denied": "review_original_read_scope",
     "missing": "supply_required_evidence",
@@ -74,7 +76,7 @@ class ExistingFix:
 
 @dataclass(frozen=True)
 class StagePacket:
-    """Caller-owned native envelope builder and exact route renderer."""
+    """Native packet builder. Supply the resolved provider for custom route names."""
 
     route: str
     budget: StageInputBudget
@@ -83,6 +85,7 @@ class StagePacket:
     advisory: bool = False
     provisional: bool = False
     max_file_bytes: int = MAX_DOCUMENT_BYTES
+    wire_provider: str | None = None
 
 
 @dataclass(frozen=True)
@@ -140,6 +143,9 @@ class FinalPacket:
 
 def _check_packet(subject: dict, packet: StagePacket) -> int:
     if (type(packet.route) is not str or not packet.route
+            or packet.wire_provider is not None and (
+                type(packet.wire_provider) is not str
+                or packet.wire_provider not in _PLAIN_PROMPT_PROVIDERS | _HTTP_PROMPT_FIELDS.keys())
             or type(packet.budget.framing_bytes) is not int or packet.budget.framing_bytes < 0
             or packet.budget.lower_bound
             or type(packet.max_file_bytes) is not int or not 1 <= packet.max_file_bytes <= MAX_DOCUMENT_BYTES):
@@ -214,18 +220,22 @@ def _verify_pages(
         _refuse("context_projection_mismatch", "The native stage projection changed its subject or whole-file coverage.")
 
 
-def _verify_rendered_envelope(wire: bytes, envelope: bytes) -> None:
+def _verify_rendered_envelope(wire: bytes, envelope: bytes, provider: str) -> None:
     """Read the verified stage document back from the native prompt field."""
     marker = "\n\nSTAGE_INPUT_ENVELOPE_JSON:\n"
     try:
         prompt = wire.decode("utf-8")
-        if marker not in prompt:
+        if provider in _HTTP_PROMPT_FIELDS or (
+            provider not in _PLAIN_PROMPT_PROVIDERS and marker not in prompt
+        ):
             # The API renderer wraps the prompt in JSON. Its aggregate prompt
             # string can be larger than an individual stage envelope field.
             request = json.loads(prompt, object_pairs_hook=_pairs)
             if type(request) is not dict:
                 raise ValueError
             field, = {"input", "contents", "messages"} & request.keys()
+            if provider in _HTTP_PROMPT_FIELDS and field != _HTTP_PROMPT_FIELDS[provider]:
+                raise ValueError
             if field == "input":
                 prompt = request["input"]
             else:
@@ -237,6 +247,9 @@ def _verify_rendered_envelope(wire: bytes, envelope: bytes) -> None:
                     prompt = part["text"]
                 else:
                     prompt = message["content"]
+                    if (provider == "openrouter" and "response_format" not in request
+                            or provider == "cloud-ollama" and "response_format" in request):
+                        raise ValueError
                     if "response_format" not in request:  # Ollama Cloud appends the schema to the prompt.
                         prompt, separator, _ = prompt.rpartition("\nJSON output schema:\n")
                         if not separator:
@@ -265,7 +278,8 @@ def _project(
         _refuse("context_projection_mismatch", "The route renderer omitted the complete packet or framing.")
     if len(wire) > limit:
         raise capacity_error("max_input_bytes", len(wire), limit, stage=subject["stage"])
-    _verify_rendered_envelope(wire, encoded_envelope)
+    provider = packet.wire_provider or packet.route.partition("/")[0]
+    _verify_rendered_envelope(wire, encoded_envelope, provider)
     return FinalPacket(envelope, wire), envelope_size
 
 
