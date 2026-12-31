@@ -268,7 +268,7 @@ def run_fixture(store, config, plan, prompt, *, request, output, run_id, deadlin
             if owner._cancelled(store, record, control):
                 refuse("cancel_pending", "The selected fixture is cancelled.")
             remaining()
-            owner._claim(store, record, plan)
+            owner._claim(store, record, plan, task=request["task"])
             claimed = True
             record = owner._event(store, record, root, "starting", controller_submissions=1,
                                   workspace_visibility=visibility)

@@ -230,17 +230,32 @@ def _snapshot(root, relative, mode, oid, size, data, limits):
     return {"content": text, "sha256": sha, "bytes": size, "git_blob": oid, "git_mode": mode}
 
 
+_CLAIM_SUBJECT_FIELDS = ("repository_identity", "base_commit", "provider", "backend", "model",
+                         "reasoning_effort", "context_policy")
+
+
+def _selected_intent(plan, task_digest):
+    # Keep the historical selected claim key available even from a legacy plan.
+    return digest({key: plan[key] for key in _CLAIM_SUBJECT_FIELDS} | {
+        "format": PLAN_FORMAT, "task_digest": task_digest, "writable_outputs": plan["writable_outputs"],
+    })
+
+
+def cross_mode_intent(plan, task_digest):
+    # The pinned base and output paths identify the write grant independent of projection.
+    return digest({key: plan[key] for key in _CLAIM_SUBJECT_FIELDS} | {
+        "task_digest": task_digest, "writable_paths": sorted(plan["writable_outputs"]),
+    })
+
+
 def _intent(plan):
     # Transport format and budget changes cannot manufacture a new task identity.
-    subject = {key: plan[key] for key in ("repository_identity", "base_commit", "task", "provider",
-        "backend", "model", "reasoning_effort", "context_policy", "read_context", "writable_outputs")}
     if plan["format"] == PLAN_FORMAT:
         # A different selection or excluded candidate set cannot enable another attempt.
-        subject.pop("read_context")
-        subject.pop("task")
-        subject["task_digest"] = plan["selection"]["task_digest"]
-        subject["format"] = PLAN_FORMAT
-    return digest(subject)
+        return _selected_intent(plan, plan["selection"]["task_digest"])
+    return digest({key: plan[key] for key in _CLAIM_SUBJECT_FIELDS + (
+        "task", "read_context", "writable_outputs",
+    )})
 
 
 def _observe_raw_plan(repository, *, base_commit, task, provider, model, reasoning_effort,

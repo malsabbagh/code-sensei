@@ -24,9 +24,10 @@ from code_sensei.cli import main
 from code_sensei.context_contracts import ContextRequest, PinnedFile, PinnedInventory, SelectionManifest
 from code_sensei.errors import CodeSenseiError
 from code_sensei.local_provider_tasks import validate_plan
+from code_sensei.process import ProcessReceipt
 from code_sensei.store import Store
 from code_sensei.validation import canonical_bytes, digest
-from test_local_provider_adapters import configuration
+from test_local_provider_adapters import configuration, wire
 
 OMITTED = "privacy-canary-synthetic-only"
 PAST = "previous-revision-synthetic-only"
@@ -231,6 +232,95 @@ class ConfiguredVisibilityTests(unittest.TestCase):
             self.execute(edited, changed_plan, key="different")
         self.assertEqual(replay.exception.code, "provider_already_submitted")
         self.assertEqual(len(self.calls), 1)
+
+    def test_selected_claim_blocks_legacy_retry_even_without_a_mode_record(self):
+        selected = self.choose()
+        plan = self.prepare(selected)
+        with self.fixture(plan, self.inspect_and_reply):
+            first = self.execute(selected, plan)
+        legacy = {key: value for key, value in selected.items() if key != "context_selection"}
+        legacy_plan = self.prepare(legacy)
+        self.assertNotEqual(legacy_plan["intent_digest"], plan["intent_digest"])
+        self.output = self.root / "legacy-retry"
+
+        for key in ("legacy-retry", "historical-selected-retry"):
+            with self.subTest(key=key), patch.object(owner, "_process") as native:
+                with self.assertRaises(CodeSenseiError) as caught:
+                    self.execute(legacy, legacy_plan, key=key)
+                self.assertEqual(caught.exception.code, "provider_already_submitted")
+                native.assert_not_called()
+            self.assertFalse(self.output.exists())
+            with self.service._store.transaction() as db:
+                db.execute("DELETE FROM settings WHERE name LIKE 'configured-provider-mode-claim:%'")
+
+        self.assertEqual(len(self.calls), 1)
+        claim = self.service._store.setting("configured-provider-claim:" + plan["intent_digest"])
+        self.assertEqual(claim["run_id"], first["run_id"])
+        self.assertIsNone(self.service._store.setting("configured-provider-claim:" + legacy_plan["intent_digest"]))
+
+    def test_legacy_claim_blocks_selected_retry_and_keeps_its_historical_identity(self):
+        selected = self.choose()
+        selected_plan = self.prepare(selected)
+        legacy = {key: value for key, value in selected.items() if key != "context_selection"}
+        legacy_plan = self.prepare(legacy)
+        self.assertEqual(legacy_plan["intent_digest"], digest({key: legacy_plan[key] for key in (
+            "repository_identity", "base_commit", "task", "provider", "backend", "model", "reasoning_effort",
+            "context_policy", "read_context", "writable_outputs",
+        )}))
+
+        def launch_mock(config, prepared, invocation, *, output_chunk, cancelled, spawned):
+            receipt = ProcessReceipt("synthetic-invocation", 100, 100, 101, 1234567,
+                                     sha256(self.exe.read_bytes()).hexdigest())
+            spawned(receipt)
+            output = wire({"type": "thread.started", "thread_id": "synthetic-session"},
+                          {"type": "turn.completed", "usage": {"input_tokens": 3}})
+            output_chunk("stdout", output)
+            result = Path(prepared["result_file"])
+            result.write_bytes(canonical_bytes({"bundle_digest": prepared["bundle_digest"],
+                                                "changes": {"existing.py": "value = 2\n"}}))
+            result.chmod(0o600)
+            return {"receipt": receipt.to_dict(), "root_exit_code": 0, "root_exit_observed": True,
+                    "group_termination_confirmed": True, "descendant_cessation": "unknown",
+                    "timed_out": False, "cancelled": False, "output_limited": False,
+                    "observed_output_bytes": len(output), "termination_confirmed": False}
+
+        with patch.object(owner, "_process", side_effect=launch_mock) as native:
+            first = self.execute(legacy, legacy_plan, key="legacy-original")
+        native.assert_called_once()
+        self.assertEqual(first["state"], "proposal_ready")
+        self.output = self.root / "selected-retry"
+        with self.fixture(selected_plan, self.inspect_and_reply), patch.object(owner, "_process") as native:
+            with self.assertRaises(CodeSenseiError) as caught:
+                self.execute(selected, selected_plan, key="selected-retry")
+            self.assertEqual(caught.exception.code, "provider_already_submitted")
+            native.assert_not_called()
+        self.assertFalse(self.output.exists())
+        self.assertEqual(self.calls, [])
+        claim = self.service._store.setting("configured-provider-claim:" + legacy_plan["intent_digest"])
+        self.assertEqual(claim["run_id"], first["run_id"])
+        self.assertIsNone(self.service._store.setting("configured-provider-claim:" + selected_plan["intent_digest"]))
+        with self.service._store.transaction() as db:
+            db.execute("DELETE FROM settings WHERE name LIKE 'configured-provider-mode-claim:%'")
+        with patch.object(owner, "_process") as native, self.assertRaises(CodeSenseiError) as old:
+            self.execute(legacy, legacy_plan, key="historical-legacy-retry")
+        self.assertEqual(old.exception.code, "provider_already_submitted")
+        native.assert_not_called()
+        with self.fixture(selected_plan, self.inspect_and_reply), patch.object(owner, "_process") as native:
+            with self.assertRaises(CodeSenseiError) as historical_selected:
+                self.execute(selected, selected_plan, key="historical-legacy-to-selected")
+            self.assertEqual(historical_selected.exception.code, "provider_already_submitted")
+            native.assert_not_called()
+        self.assertEqual(self.calls, [])
+        self.assertFalse(self.output.exists())
+        operation, _ = owner._operation_identity("codex", selected, str(self.output), "historical-legacy-to-selected")
+        self.assertIsNone(self.service._store.setting(operation))
+        independent = self.choose(task="Run a separate synthetic task.")
+        independent_plan = self.prepare(independent)
+        with self.fixture(independent_plan, self.inspect_and_reply), patch.object(owner, "_process") as native:
+            result = self.execute(independent, independent_plan, key="independent-selected")
+        self.assertEqual(result["state"], "fixture_proposal_ready")
+        self.assertEqual(len(self.calls), 1)
+        native.assert_not_called()
 
     def test_cooperative_fixture_timeout_retires_workspace_and_keeps_claim(self):
         request = self.choose()
