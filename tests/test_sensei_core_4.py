@@ -725,6 +725,53 @@ class CoreProviderTests(unittest.TestCase):
         self.assertEqual(inspect_provider_usage(self.store, self.run), before)
         transport.assert_not_called()
 
+    def test_integrated_privacy_withholds_output_and_settles_only_decoded_responses(self):
+        from code_sensei.outbound_privacy import outbound_privacy
+        from test_sensei_core_3 import EMAIL
+
+        def reply_with_usage(provider, model, output):
+            return {**_reply(provider, model, output),
+                    "usage": {"input_tokens": 31, "output_tokens": 7, "total_tokens": 38}}
+
+        cases = (
+            ({"summary": EMAIL}, "outbound_privacy_rejected", "confirmed"),
+            ({"summary": "fixture-canary-only"}, "outbound_privacy_unavailable", "confirmed"),
+            ("invalid stage output", "stage_output_incomplete", "unknown"),
+        )
+        for response, code, outcome in cases:
+            with self.subTest(code=code):
+                self.run = str(uuid.uuid4())
+                privacy = _Screen()
+                peer = _HTTP(lambda _body: response)
+                operation = "withheld-answer-fixture"
+                with (
+                    self._scope(),
+                    outbound_privacy(privacy, require_clean=privacy.clean),
+                    mock.patch("test_sensei_core_3._reply", side_effect=reply_with_usage),
+                    mock.patch.object(staged_api, "run_bounded", side_effect=_owner(peer)),
+                ):
+                    route = self._native_descriptor()
+                    with stage_attempt("ImplementationPlanner", operation), self.assertRaises(CodeSenseiError) as caught:
+                        self._api(route)
+                    self.assertEqual((caught.exception.code, caught.exception.effect_outcome), (code, "unknown"))
+                    with stage_attempt("ImplementationPlanner", operation), self.assertRaises(CodeSenseiError) as repeated:
+                        self._api(route)
+                    self.assertEqual(repeated.exception.code, "provider_contract_already_claimed")
+
+                self.assertEqual(len(peer.requests), 1)
+                with Store(self.store.root) as reopened:
+                    report = inspect_provider_usage(reopened, self.run)
+                    ledger = reopened.setting(ledger_key(self.run))
+                (receipt,) = report["effective_receipts"]
+                self.assertEqual((report["acknowledged"], report["held"], report["not_sent"]),
+                                 (int(outcome == "confirmed"), int(outcome == "unknown"), 0))
+                self.assertEqual((receipt["outcome"], receipt["source"], receipt["units"]),
+                                 (outcome, "unavailable", {}))
+                self.assertEqual(report["unknown_cost"], 1)
+                self.assertFalse(report["estimates"])
+                self.assertNotIn(EMAIL, json.dumps(ledger))
+                self.assertNotIn("fixture-canary-only", json.dumps(ledger))
+
     def test_native_checkpoint_retains_proven_not_sent(self):
         with self._scope(), mock.patch.object(staged_api, "_credential", side_effect=CodeSenseiError("fixture_auth", "missing")), \
                 mock.patch.object(staged_api, "run_bounded") as transport, self.assertRaises(CodeSenseiError) as caught:

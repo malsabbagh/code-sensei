@@ -4527,6 +4527,40 @@ class SelectedStageRunnerTest(unittest.TestCase):
         self.assertNotIn("wire_blob_sha", entry)
         self.assertEqual(journal["counters"]["model_calls"], 0)
 
+    def test_selected_context_refuses_privacy_source_rewrite_before_transport(self):
+        from code_sensei import staged_api, staged_runner
+        from code_sensei.outbound_privacy import outbound_privacy
+
+        args = self.args(stage_executor=None)
+        backend = mock.Mock()
+        clean = mock.Mock(return_value=None)
+
+        def rewrite(packet, *, native_action):
+            self.assertEqual(native_action, "continue")
+            self.assertEqual(packet["source"], ["planner-architecture-seal\n"])
+            return {**packet, "source": ["projected fixture source\n"]}
+
+        backend.sanitize.side_effect = rewrite
+        with (
+            mock.patch.dict(os.environ, {"OPENAI_API_KEY": "synthetic-local-api-key"}),
+            outbound_privacy(nullcontext(backend), require_clean=clean),
+            mock.patch.object(staged_api, "_exchange") as exchange,
+            self.assertRaises(CodeSenseiError) as refused,
+        ):
+            run_staged_workflow(self.store, **args, selected_context=self.selection())
+
+        self.assertEqual((refused.exception.code, refused.exception.effect_outcome),
+                         ("outbound_privacy_rejected", "not_sent"))
+        backend.sanitize.assert_called_once()
+        clean.assert_not_called()
+        exchange.assert_not_called()
+        journal = self.store.setting(staged_runner._ckpt_key(args["run_id"]))
+        stage = journal["stages"]["plan"]
+        self.assertEqual((stage["effect_certainty"], stage["dispatched"], stage["next_safe_action"]),
+                         ("not_sent", False, "hold"))
+        self.assertIn("context_binding_sha256", stage)
+        self.assertEqual(journal["counters"]["model_calls"], 0)
+
     def test_selected_unknown_dispatch_holds_without_new_selection(self):
         from code_sensei.staged_context import SelectedContext
 
