@@ -1812,9 +1812,10 @@ def _dispatch_api(
                                     effort=reasoning_effort, upstream=upstream, **privacy_options)
     except CodeSenseiError as exc:
         # For a bound selected packet, retain the owned API's affirmative
-        # staging or closed-gate proof even without optional integrations.
+        # size, staging or closed-gate proof even without optional integrations.
         if (expected_wire_sha256 is not None and exc.effect_outcome == "not_sent"
-                and exc.code in {"stage_provider_staging_failed", "stage_provider_cleanup_failed"}):
+                and exc.code in {"stage_input_capacity", "stage_provider_staging_failed",
+                                 "stage_provider_cleanup_failed"}):
             raise StageApiNotSent(exc.code, exc.message, exit_code=exc.exit_code) from None
         raise
     result["output"] = _validate_output_schema(stage, result["output"], output_schema=wire_schema)
@@ -1894,38 +1895,47 @@ def _invoke_stage(
         refuse_opaque_outbound()
         # Internal/test seam only (never exposed via CLI). All returned fields
         # are strictly validated and screened before entering receipts or disk.
-        raw_result = stage_executor(
-            stage=stage,
-            route=copy.deepcopy(resolved_route),
-            envelope=copy.deepcopy(envelope),
-            attempt_id=attempt_id,
-            output_schema=copy.deepcopy(wire_schema),
-        )
-        if type(raw_result) is not dict:
-            _refuse("stage_artifact_invalid", f"stage_executor for {stage!r} must return a dict.", exit_code=2)
-        if "output" in raw_result:
-            finish_reason = _finish_reason(raw_result, "completed")
-            output_raw = raw_result["output"]
-            observed_route = _validate_observed_route(raw_result.get("observed_route", "unknown"), stage)
-            usage_cost = _validate_usage_cost(raw_result.get("usage_cost", "unknown"), stage)
-            calls = raw_result.get("calls", 1)
-            if type(calls) is not int or isinstance(calls, bool) or calls < 0:
-                _refuse("stage_artifact_invalid", f"stage_executor calls for {stage!r} must be a non-negative integer.", exit_code=2)
-        else:
-            output_raw = raw_result
-            finish_reason = "completed"
-            observed_route = "unknown"
-            usage_cost = "unknown"
-            calls = 1
-        output = _normalize_and_validate_stage_output(stage, output_raw, output_schema=wire_schema)
-        screen_sensitive(output)
-        return {
-            "output": output,
-            "observed_route": observed_route,
-            "usage_cost": usage_cost,
-            "finish_reason": finish_reason,
-            "calls": calls,
-        }
+        try:
+            raw_result = stage_executor(
+                stage=stage,
+                route=copy.deepcopy(resolved_route),
+                envelope=copy.deepcopy(envelope),
+                attempt_id=attempt_id,
+                output_schema=copy.deepcopy(wire_schema),
+            )
+            if type(raw_result) is not dict:
+                _refuse("stage_artifact_invalid", f"stage_executor for {stage!r} must return a dict.", exit_code=2)
+            if "output" in raw_result:
+                finish_reason = _finish_reason(raw_result, "completed")
+                output_raw = raw_result["output"]
+                observed_route = _validate_observed_route(raw_result.get("observed_route", "unknown"), stage)
+                usage_cost = _validate_usage_cost(raw_result.get("usage_cost", "unknown"), stage)
+                calls = raw_result.get("calls", 1)
+                if type(calls) is not int or isinstance(calls, bool) or calls < 0:
+                    _refuse("stage_artifact_invalid", f"stage_executor calls for {stage!r} must be a non-negative integer.", exit_code=2)
+            else:
+                output_raw = raw_result
+                finish_reason = "completed"
+                observed_route = "unknown"
+                usage_cost = "unknown"
+                calls = 1
+            output = _normalize_and_validate_stage_output(stage, output_raw, output_schema=wire_schema)
+            screen_sensitive(output)
+            return {
+                "output": output,
+                "observed_route": observed_route,
+                "usage_cost": usage_cost,
+                "finish_reason": finish_reason,
+                "calls": calls,
+            }
+        except CodeSenseiError as exc:
+            if exc.effect_outcome == "unknown":
+                raise
+            # The invocation and any output validation follow the dispatch
+            # checkpoint. Only the owned transport can prove non-dispatch.
+            raise CodeSenseiError(
+                exc.code, exc.message, exit_code=exc.exit_code, effect_outcome="unknown",
+            ) from None
 
     provider = resolved_route["provider"]
     model = resolved_route["model"]
