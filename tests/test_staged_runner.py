@@ -4298,11 +4298,30 @@ class SelectedStageRunnerTest(unittest.TestCase):
                     execution.verify_known(existing=None, run_id="source-size-fixture")
 
     def test_selected_coder_wire_overflow_never_sends_coder(self):
-        self.config["stage_overrides"]["Coder"]["max_input_bytes"] = 8192
+        path = "tests/test_calc.py"
+        source = self.repo / path
+        head, _padding = source.read_text(encoding="utf-8").split("\n# coder-tests-seal\n", 1)
+        source.write_text(head, encoding="utf-8")
+        _git(self.repo, "add", path)
+        _git(self.repo, "commit", "-m", "Pin a small test source for the late Coder overflow")
+        self.base = _git(self.repo, "rev-parse", "HEAD")
+        ceiling = 8192
+        self.config["stage_overrides"]["Coder"]["max_input_bytes"] = ceiling
+
+        def execute(**kwargs):
+            result = self.fake(**kwargs)
+            if kwargs["stage"] == "ImplementationPlanner":
+                result["steps"][0]["description"] = "Update the addition logic and verify the sum. " * 180
+            return result
+
         with self.assertRaises(CodeSenseiError) as exc:
-            run_staged_workflow(self.store, **self.args(), selected_context=self.selection())
+            run_staged_workflow(self.store, **self.args(stage_executor=execute), selected_context=self.selection())
         self.assertEqual(exc.exception.code, "stage_input_capacity")
         self.assertEqual(exc.exception.effect_outcome, "not_sent")
+        recovery, = exc.exception.recovery
+        self.assertEqual((recovery["stage"], recovery["allowed_bytes"], recovery["lower_bound"]),
+                         ("Coder", ceiling, False))
+        self.assertGreater(recovery["required_bytes"], ceiling)
         self.assertEqual(tuple(self.wires), ("ImplementationPlanner",))
 
     def test_selected_final_wire_mismatch_settles_native_checkpoint_as_not_sent(self):
