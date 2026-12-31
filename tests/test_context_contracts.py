@@ -11,6 +11,7 @@ from pathlib import Path
 from jsonschema import Draft202012Validator
 
 from code_sensei.context_contracts import ContextRequest, PinnedFile, PinnedInventory, SelectionManifest, _path
+from code_sensei.context_contracts import validate_context_path_uniqueness
 from code_sensei.errors import CodeSenseiError
 from code_sensei.validation import digest, loads
 
@@ -51,6 +52,7 @@ class ContextContractTests(unittest.TestCase):
             schema = loads(directory.joinpath(name + ".schema.json").read_bytes())
             Draft202012Validator.check_schema(schema)
             Draft202012Validator(schema).validate(example)
+            validate_context_path_uniqueness(example)
 
     def test_packaged_path_rules_match_native_literal_paths(self):
         schemas = files("code_sensei.resources").joinpath("schemas", "context-v1")
@@ -118,6 +120,9 @@ class ContextContractTests(unittest.TestCase):
                 same_row = operation == "create"
                 self.assertEqual(validator.is_valid(document), not same_row)
                 expected = "context_schema_invalid" if same_row else "context_duplicate"
+                with self.assertRaises(CodeSenseiError) as portable:
+                    validate_context_path_uniqueness(document)
+                self.assertEqual(portable.exception.code, expected)
                 with self.assertRaises(CodeSenseiError) as seal_error:
                     ContextRequest.seal(body)
                 self.assertEqual(seal_error.exception.code, expected)
@@ -129,8 +134,12 @@ class ContextContractTests(unittest.TestCase):
         resource = files("code_sensei.resources").joinpath("schemas", "context-v1", "selection-manifest.schema.json")
         validator = Draft202012Validator(loads(resource.read_bytes()))
         rows = self.manifest_doc["evidence"]
+        excluded = next(row for row in rows if row["disposition"] == "excluded").copy()
+        excluded["path"] = rows[0]["path"]
+        excluded["id"] = digest({key: value for key, value in excluded.items() if key != "id"})
         for evidence, expected in (
             ([*rows, rows[0]], "context_schema_invalid"),
+            ([*rows, excluded], "context_duplicate"),
             ([*rows, rows[0] | {"id": "0" * 64}], "context_duplicate"),
             ([rows[0], rows[1] | {"id": rows[0]["id"]}, *rows[2:]], "context_digest_mismatch"),
         ):
@@ -138,6 +147,10 @@ class ContextContractTests(unittest.TestCase):
                 document = self.manifest_doc | {"evidence": evidence}
                 document["digest"] = digest(document)
                 self.assertEqual(validator.is_valid(document), expected != "context_schema_invalid")
+                if expected != "context_digest_mismatch":
+                    with self.assertRaises(CodeSenseiError) as portable:
+                        validate_context_path_uniqueness(document)
+                    self.assertEqual(portable.exception.code, expected)
                 with self.assertRaises(CodeSenseiError) as refused:
                     SelectionManifest(document, request=self.request, inventory=self.inventory())
                 self.assertEqual(refused.exception.code, expected)

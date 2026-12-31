@@ -29,6 +29,23 @@ Consumers must run native request validation with `ContextRequest(document)`
 or `ContextRequest.seal(fields)` before using edit targets. This validation
 enforces uniqueness by path in addition to the published JSON Schema checks.
 
+Each manifest path must likewise appear once across all evidence dispositions.
+JSON Schema `uniqueItems` compares complete objects. Before indexing either
+array, validate its shape and compare its length with the number of distinct
+`path` strings. Reject any difference, even if the rows carry different
+operations, evidence IDs or dispositions. The installed package exposes this
+check without a checkout or inventory.
+
+```python
+from code_sensei.context_contracts import validate_context_path_uniqueness
+
+validate_context_path_uniqueness(request_document)
+validate_context_path_uniqueness(manifest_document)
+```
+
+Both calls raise `CodeSenseiError` on invalid shape or duplicate paths.
+Use the full readers for identity, base-tree and coverage checks.
+
 The optional index reference pins the W1 interface, producer, extractor and
 snapshot digest. The request also pins repository, commit, tree, task,
 acceptance criteria, stage, attempt, effective policy and scope digests,

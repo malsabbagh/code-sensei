@@ -190,7 +190,7 @@
       "uniqueItems": true
     },
     "edit_targets": {
-      "description": "Each path may appear only once across all edit operations. Validate with the native ContextRequest reader to enforce uniqueness by path.",
+      "description": "Each path may appear only once across all edit operations. After shape validation, reject the array if the number of distinct path strings differs from its length. Use code_sensei.context_contracts.validate_context_path_uniqueness(document) or the full ContextRequest reader.",
       "type": "array",
       "maxItems": 4096,
       "uniqueItems": true,

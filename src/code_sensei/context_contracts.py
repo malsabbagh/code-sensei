@@ -44,6 +44,21 @@ def _ordered(rows: list[dict], key: str) -> list[dict]:
     return sorted(rows, key=lambda row: row[key])
 
 
+def validate_context_path_uniqueness(document: dict[str, Any]) -> None:
+    """Check record shape and per-array path uniqueness without a checkout.
+
+    Consumers still need the native readers for identities, permissions and
+    coverage. Reject conflicting rows before constructing a path-keyed map.
+    """
+    schema = document.get("schema") if type(document) is dict else None
+    if schema == REQUEST_SCHEMA:
+        _ordered(_closed("context-request", document)["edit_targets"], "path")
+    elif schema == MANIFEST_SCHEMA:
+        _ordered(_closed("selection-manifest", document)["evidence"], "path")
+    else:
+        _refuse("context_schema_invalid", "Expected a context request or selection manifest.")
+
+
 def path_in_scope(path: str, scope: str) -> bool:
     """Treat a slash-terminated scope as a directory and others as literal files."""
     return path.startswith(scope) if scope.endswith("/") else path == scope

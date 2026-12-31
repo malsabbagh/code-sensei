@@ -40,7 +40,7 @@
       "uniqueItems": true
     },
     "evidence": {
-      "description": "Use the native SelectionManifest reader to enforce uniqueness by path and verify each canonical evidence identity.",
+      "description": "Each path may appear only once across all evidence dispositions. After shape validation, reject the array if the number of distinct path strings differs from its length. Use code_sensei.context_contracts.validate_context_path_uniqueness(document) or the full SelectionManifest reader. Only the full reader verifies coverage and evidence identities.",
       "type": "array",
       "maxItems": 4096,
       "uniqueItems": true,
