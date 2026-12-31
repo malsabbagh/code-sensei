@@ -6060,10 +6060,12 @@ def _reconcile_staged_workflow(
                     stages[stage_key] = entry
                     if integrated_reconciliation and isinstance(entry.get("native_operation_id"), str):
                         reconcile_original(store, run_id, entry["native_operation_id"], not_sent=True)
-                elif probe_status == "completed" and isinstance((probe_res or {}).get("output"), dict):
-                    raw_calls = probe_res.get("calls") if isinstance(probe_res, dict) else None
-                    exp_op_id = entry.get("native_operation_id")
-                    got_op_id = probe_res.get("native_operation_id") if isinstance(probe_res, dict) else None
+                elif probe_status == "completed" and probe_res is not None and (
+                    protected_reconciliation or isinstance(probe_res.get("output"), dict)
+                ):
+                    raw_calls = probe_res.get("calls")
+                    exp_op_id = native_operation
+                    got_op_id = probe_res.get("native_operation_id")
                     if (
                         stage_name is None
                         or entry.get("dispatched") is not True
@@ -6072,22 +6074,27 @@ def _reconcile_staged_workflow(
                         or isinstance(raw_calls, bool)
                         or raw_calls < 1
                         or original_binding_invalid
-                        or (protected_reconciliation and raw_calls != 1)
+                        or (settlement_only and raw_calls != 1)
                         or (exp_op_id is not None and got_op_id != exp_op_id)
                     ):
                         probe_err = "probe_output_invalid"
                     else:
                         probe_err = None
                         try:
-                            probe_finish = _finish_reason(probe_res, "completed", allowed=_RECORDED_TERMINALS)
-                            validated_out = _normalize_and_validate_stage_output(
-                                stage_name, probe_res["output"],
-                                output_schema=ADVISORY_OUTPUT_WIRE_SCHEMA if advisory_spec is not None else None,
-                            )
-                            if advisory_spec is not None:
-                                screen_sensitive(validated_out)
-                            validated_route = _validate_observed_route(probe_res.get("observed_route", "unknown"), stage_name)
                             validated_cost = _validate_usage_cost(probe_res.get("usage_cost", "unknown"), stage_name)
+                            # The protected path settles only the confirmed effect.
+                            # Artifact checks apply when a reusable receipt is staged.
+                            if not protected_reconciliation:
+                                probe_finish = _finish_reason(probe_res, "completed", allowed=_RECORDED_TERMINALS)
+                                validated_out = _normalize_and_validate_stage_output(
+                                    stage_name, probe_res["output"],
+                                    output_schema=ADVISORY_OUTPUT_WIRE_SCHEMA if advisory_spec is not None else None,
+                                )
+                                if advisory_spec is not None:
+                                    screen_sensitive(validated_out)
+                                validated_route = _validate_observed_route(
+                                    probe_res.get("observed_route", "unknown"), stage_name,
+                                )
                         except CodeSenseiError:
                             probe_err = "probe_output_invalid"
                     if probe_err is not None:
