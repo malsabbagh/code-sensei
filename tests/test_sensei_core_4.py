@@ -1,7 +1,8 @@
 """Offline provider resolution, one-use native effects, and usage accounting."""
 
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import ExitStack, closing
+from contextvars import copy_context
 import copy
 import json
 import os
@@ -105,6 +106,19 @@ class CoreProviderTests(unittest.TestCase):
         with self.store.transaction() as db:
             db.execute("INSERT INTO settings VALUES (?,?)", (ledger_key(self.run), canonical_bytes(ledger).decode()))
         return request
+
+    def _copied_attempt(self, operation):
+        owner = copy_context()
+        scopes = ExitStack()
+
+        def close_session():
+            owner.run(scopes.close)
+
+        self.addCleanup(close_session)
+        owner.run(scopes.enter_context, self._scope())
+        route = owner.run(self._native_descriptor)
+        owner.run(scopes.enter_context, stage_attempt("ImplementationPlanner", operation))
+        return route, owner.run(copy_context), close_session
 
     def _api(self, contract=None):
         return staged_api.dispatch_stage_api("openai", MODEL, "synthetic task", SCHEMA, timeout_seconds=6,
@@ -281,6 +295,85 @@ class CoreProviderTests(unittest.TestCase):
             self.assertEqual(caught.exception.code, "provider_contract_route_refused")
         self.assertEqual(peer.requests, [])
         self.assertEqual(inspect_provider_usage(self.store, self.run)["not_sent"], 1)
+
+    def test_copied_attempt_cannot_reserve_after_provider_scope_exits(self):
+        route, copied, close_session = self._copied_attempt("closed-before-reservation")
+        close_session()
+
+        with (
+            mock.patch.object(staged_api, "_credential", wraps=staged_api._credential) as credentials,
+            mock.patch.object(staged_api, "run_bounded", side_effect=_owner(_HTTP())) as transport,
+            self.assertRaises(CodeSenseiError) as caught,
+        ):
+            copied.run(self._api, route)
+
+        self.assertEqual((caught.exception.code, caught.exception.effect_outcome),
+                         ("provider_contract_grant_changed", "not_sent"))
+        credentials.assert_not_called()
+        transport.assert_not_called()
+        self.assertEqual(self.store.setting(ledger_key(self.run))["attempts"], [])
+
+    def test_provider_scope_exit_during_ledger_wait_prevents_post(self):
+        route, copied, close_session = self._copied_attempt("closed-during-release")
+        peer = _HTTP()
+        lock_held, claim_started = Event(), Event()
+
+        def close_while_locked():
+            with closing(sqlite3.connect(self.store.db_path)) as writer:
+                writer.execute("BEGIN IMMEDIATE")
+                lock_held.set()
+                try:
+                    self.assertTrue(claim_started.wait(timeout=4))
+                    close_session()
+                finally:
+                    writer.rollback()
+
+        def observe_claim(sql):
+            if sql == "BEGIN IMMEDIATE":
+                claim_started.set()
+
+        def run_with_writer(*args, **kwargs):
+            with ThreadPoolExecutor(max_workers=1) as workers:
+                writer = workers.submit(close_while_locked)
+                self.assertTrue(lock_held.wait(timeout=4))
+                self.store.db.set_trace_callback(observe_claim)
+                try:
+                    return peer.run(*args, **kwargs)
+                finally:
+                    self.store.db.set_trace_callback(None)
+                    writer.result(timeout=5)
+
+        with (
+            mock.patch.object(staged_api, "run_bounded", side_effect=run_with_writer),
+            self.assertRaises(CodeSenseiError) as caught,
+        ):
+            copied.run(self._api, route)
+
+        self.assertEqual((caught.exception.code, caught.exception.effect_outcome),
+                         ("provider_contract_grant_changed", "not_sent"))
+        self.assertEqual(len(peer.launches), 1)
+        self.assertEqual(peer.requests, [])
+        usage = inspect_provider_usage(self.store, self.run)
+        self.assertEqual((usage["not_sent"], usage["held"], usage["receipts"]), (1, 0, []))
+
+    def test_exchange_released_before_scope_exit_settles_after_exit(self):
+        route, copied, close_session = self._copied_attempt("closed-after-post")
+
+        def reply_after_scope_exit(_body):
+            close_session()
+            return {"summary": "clean"}
+
+        peer = _HTTP(output=reply_after_scope_exit)
+        with mock.patch.object(staged_api, "run_bounded", side_effect=peer.run):
+            result = copied.run(self._api, route)
+
+        self.assertEqual(result["output"], {"summary": "clean"})
+        self.assertEqual([request[0] for request in peer.requests], ["POST"])
+        ledger = self.store.setting(ledger_key(self.run))
+        self.assertEqual([row["state"] for row in ledger["attempts"]], ["acknowledged"])
+        usage = inspect_provider_usage(self.store, self.run)
+        self.assertEqual((usage["acknowledged"], usage["held"]), (1, 0))
+        self.assertEqual([receipt["outcome"] for receipt in usage["receipts"]], ["confirmed"])
 
     def test_route_revoked_while_claim_waits_never_releases_native_worker(self):
         for provider, native, expected_code in (
