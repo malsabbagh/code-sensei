@@ -9,6 +9,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import asdict, dataclass, replace
 from fractions import Fraction
+from typing import NoReturn
 
 from .context_contracts import ContextRequest, PinnedInventory, SelectionManifest, path_in_scope
 from .context_profiles import SelectionPlan
@@ -42,7 +43,7 @@ def _hash(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def _refuse(code: str, message: str, *, action: str = "rebuild_stage_preflight") -> None:
+def _refuse(code: str, message: str, *, action: str = "rebuild_stage_preflight") -> NoReturn:
     raise CodeSenseiError(code, message, effect_outcome="not_sent", recovery=[{"action": action}])
 
 
@@ -141,15 +142,21 @@ class FinalPacket:
     wire: bytes
 
 
+def _wire_provider(packet: StagePacket) -> str:
+    if type(packet.route) is not str or not packet.route:
+        _refuse("context_packet_invalid", "An exact stage route is required.")
+    provider = packet.wire_provider if packet.wire_provider is not None else packet.route.partition("/")[0]
+    if type(provider) is not str or (provider not in _PLAIN_PROMPT_PROVIDERS and provider not in _HTTP_PROMPT_FIELDS):
+        _refuse("context_packet_invalid", "A supported wire provider is required for the stage route.")
+    return provider
+
+
 def _check_packet(subject: dict, packet: StagePacket) -> int:
-    if (type(packet.route) is not str or not packet.route
-            or packet.wire_provider is not None and (
-                type(packet.wire_provider) is not str
-                or packet.wire_provider not in _PLAIN_PROMPT_PROVIDERS | _HTTP_PROMPT_FIELDS.keys())
-            or type(packet.budget.framing_bytes) is not int or packet.budget.framing_bytes < 0
+    _wire_provider(packet)
+    if (type(packet.budget.framing_bytes) is not int or packet.budget.framing_bytes < 0
             or packet.budget.lower_bound
             or type(packet.max_file_bytes) is not int or not 1 <= packet.max_file_bytes <= MAX_DOCUMENT_BYTES):
-        _refuse("context_packet_invalid", "An exact route, complete-file limit and stage budget are required.")
+        _refuse("context_packet_invalid", "A complete-file limit and stage budget are required.")
     cap = packet.budget.max_input_bytes
     if cap is not None and (type(cap) is not int or cap < 1):
         _refuse("context_packet_invalid", "The stage wire limit is invalid.")
@@ -225,16 +232,12 @@ def _verify_rendered_envelope(wire: bytes, envelope: bytes, provider: str) -> No
     marker = "\n\nSTAGE_INPUT_ENVELOPE_JSON:\n"
     try:
         prompt = wire.decode("utf-8")
-        if provider in _HTTP_PROMPT_FIELDS or (
-            provider not in _PLAIN_PROMPT_PROVIDERS and marker not in prompt
-        ):
+        field = _HTTP_PROMPT_FIELDS.get(provider)
+        if field is not None:
             # The API renderer wraps the prompt in JSON. Its aggregate prompt
             # string can be larger than an individual stage envelope field.
             request = json.loads(prompt, object_pairs_hook=_pairs)
-            if type(request) is not dict:
-                raise ValueError
-            field, = {"input", "contents", "messages"} & request.keys()
-            if provider in _HTTP_PROMPT_FIELDS and field != _HTTP_PROMPT_FIELDS[provider]:
+            if type(request) is not dict or {"input", "contents", "messages"} & request.keys() != {field}:
                 raise ValueError
             if field == "input":
                 prompt = request["input"]
@@ -265,6 +268,7 @@ def _project(
     subject: dict, packet: StagePacket, session: SanitizationSession, rows: list[dict[str, str]],
     new_targets: tuple[str, ...], limit: int,
 ) -> tuple[FinalPacket, int]:
+    provider = _wire_provider(packet)
     budget = replace(packet.budget, max_input_bytes=limit)
     envelope = packet.project([dict(row) for row in rows], new_targets, session, budget)
     # Reuse the native stage's sanitizer field cache and alias order without
@@ -278,7 +282,6 @@ def _project(
         _refuse("context_projection_mismatch", "The route renderer omitted the complete packet or framing.")
     if len(wire) > limit:
         raise capacity_error("max_input_bytes", len(wire), limit, stage=subject["stage"])
-    provider = packet.wire_provider or packet.route.partition("/")[0]
     _verify_rendered_envelope(wire, encoded_envelope, provider)
     return FinalPacket(envelope, wire), envelope_size
 

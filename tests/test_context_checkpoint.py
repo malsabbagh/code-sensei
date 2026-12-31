@@ -100,8 +100,9 @@ def stage_admission(repo, native, *, overlay_digest=None, cached_index=None):
         snapshot = read_context_snapshot(req, artifact.raw, grant=grant, root=repo, selected_paths=set(paths))
         sources, inv = snapshot.sources, snapshot.inventory
     plan = _fixture_plan(req, paths)
+    provider = _config()["stage_overrides"][native.stage]["provider"]
     packet = StagePacket(native.route, StageInputBudget(65536), lambda *_: native.envelope,
-                         lambda _: native.wire)
+                         lambda _: native.wire, wire_provider=provider)
     session = SanitizationSession(task_scope="context-checkpoint-fixture")
     preview = preflight_context(req, inv, plan, packet=packet, sources=sources, sanitizer=session)
     final = finalize_context(req, inv, preview, packet=packet, sources=sources, sanitizer=session)
