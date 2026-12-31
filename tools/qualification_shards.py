@@ -96,7 +96,7 @@ def discover_inventory(root: Path):
     # Source-only evaluator suites run in the producer's behavior test step.
     # The installed harness copies tests, while evaluation/ stays in the sdist.
     source_only = (
-        'test_distribution.', 'test_skills.', 'test_context_benchmark.', 'test_context_components.',
+        'test_distribution.', 'test_skills.', 'test_context_benchmark.', 'test_context_components.FrozenReplayTests.',
         'test_context_qualification.', 'test_context_qualification_dependencies.', 'test_context_semantic.',
     )
     ids = [identifier for identifier in flatten(suite) if not identifier.startswith(source_only)]

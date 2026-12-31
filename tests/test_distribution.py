@@ -52,6 +52,22 @@ class ReviewArchiveTests(unittest.TestCase):
 class QualificationShardTests(unittest.TestCase):
     """The final gate must fail closed when a shard result is incomplete."""
 
+    def test_component_checks_survive_installed_discovery_without_the_evaluator(self):
+        import test_context_components as component
+
+        root = Path(__file__).resolve().parents[1]
+        loader = unittest.TestLoader()
+        tests = loader.loadTestsFromModule(component)
+        native = sorted(case.id() for case in loader.loadTestsFromTestCase(component.OptionalComponentTests))
+        self.assertIn("test_context_components.OptionalComponentTests.test_required_directory_covers_all_pinned_files",
+                      native)
+        self.assertGreater(tests.countTestCases(), len(native))
+        with mock.patch.object(unittest.TestLoader, 'discover', return_value=tests):
+            self.assertEqual(self.shards.discover_inventory(root), native)
+        installed = root / 'installed-tests' / Path(component.__file__).name
+        with mock.patch.object(component, '__file__', str(installed)):
+            self.assertEqual(sorted(case.id() for case in loader.loadTestsFromModule(component)), native)
+
     def test_dependency_comparison_runs_only_in_the_producer(self):
         root = Path(__file__).resolve().parents[1]
         name = 'test_context_qualification_dependencies'

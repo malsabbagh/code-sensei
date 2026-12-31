@@ -26,9 +26,10 @@ SOURCES = {
 }
 
 
-def load_tests(_loader, tests, _pattern):
-    # The producer excludes this source suite from the installed schedule.
-    return unittest.TestSuite() if Path(__file__).parent.name == "installed-tests" else tests
+def load_tests(loader, tests, _pattern):
+    if Path(__file__).parent.name == "installed-tests":
+        return loader.loadTestsFromTestCase(OptionalComponentTests)
+    return tests
 
 
 def component_receipt(value):
@@ -207,6 +208,34 @@ class OptionalComponentTests(ComponentFixture, unittest.TestCase):
         over = self.preview(measure_wire=lambda _: 4097)
         self.assertEqual((over.status, over.reason, over.wire_bytes), ("hold", "capacity", 4097))
 
+    def test_component_capacity_counts_excluded_candidates_and_create_targets(self):
+        created = ("src/new.ts",)
+        for new_targets, limit, expected in (
+            ((), 1, ("hold", "capacity")),
+            ((), 2, ("agreement", "verified_preview")),
+            (created, 2, ("hold", "capacity")),
+            (created, 3, ("agreement", "verified_preview")),
+        ):
+            with self.subTest(new_targets=new_targets, limit=limit):
+                request = ContextRequest.seal({
+                    **self.subject,
+                    "budget": {**self.subject["budget"], "max_evidence_items": limit},
+                    "write_scopes": [*self.subject["write_scopes"], *new_targets],
+                    "edit_targets": [
+                        *self.subject["edit_targets"],
+                        *({"path": path, "operation": "create"} for path in new_targets),
+                    ],
+                })
+                native = replace(self.native, request_digest=request.to_document()["digest"],
+                                 optional_paths=(), new_targets=new_targets)
+                # Only ENTRY is proposed, but the native manifest must account for LIBRARY too.
+                payload = {**self.payload, "request": native.request_digest, "files": self.payload["files"][:1],
+                           "order": [ENTRY], "links": []}
+                result = self.preview(payload, request=request, native=native)
+                self.assertEqual((result.status, result.reason), expected)
+
+
+class FrozenReplayTests(unittest.TestCase):
     def test_component_capacity_hold_disagrees_with_feasible_native_preflight(self):
         from evaluation import context_components
 
@@ -241,34 +270,6 @@ class OptionalComponentTests(ComponentFixture, unittest.TestCase):
         self.assertEqual(result["summary"]["model_calls"], 0)
         self.assertEqual(result["summary"]["forbidden_selection_cases"], 0)
 
-    def test_component_capacity_counts_excluded_candidates_and_create_targets(self):
-        created = ("src/new.ts",)
-        for new_targets, limit, expected in (
-            ((), 1, ("hold", "capacity")),
-            ((), 2, ("agreement", "verified_preview")),
-            (created, 2, ("hold", "capacity")),
-            (created, 3, ("agreement", "verified_preview")),
-        ):
-            with self.subTest(new_targets=new_targets, limit=limit):
-                request = ContextRequest.seal({
-                    **self.subject,
-                    "budget": {**self.subject["budget"], "max_evidence_items": limit},
-                    "write_scopes": [*self.subject["write_scopes"], *new_targets],
-                    "edit_targets": [
-                        *self.subject["edit_targets"],
-                        *({"path": path, "operation": "create"} for path in new_targets),
-                    ],
-                })
-                native = replace(self.native, request_digest=request.to_document()["digest"],
-                                 optional_paths=(), new_targets=new_targets)
-                # Only ENTRY is proposed, but the native manifest must account for LIBRARY too.
-                payload = {**self.payload, "request": native.request_digest, "files": self.payload["files"][:1],
-                           "order": [ENTRY], "links": []}
-                result = self.preview(payload, request=request, native=native)
-                self.assertEqual((result.status, result.reason), expected)
-
-
-class FrozenReplayTests(unittest.TestCase):
     def test_agreement_cannot_restore_rows_missing_from_measured_packet(self):
         from evaluation import context_components
 

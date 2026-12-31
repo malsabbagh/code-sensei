@@ -14,6 +14,8 @@ from code_sensei.errors import CodeSenseiError
 from code_sensei.persona_workflow import ADVISORY_KIND, ADVISORY_OUTPUT_WIRE_SCHEMA
 from code_sensei.sanitization import SanitizationSession
 from code_sensei.staged_context import SelectedExecution, _CompactSourcePreview
+from code_sensei.staged_workflow import _build_envelope
+from code_sensei.validation import stage_wire_size
 from code_sensei.staged_runner import (
     _ckpt_key,
     _format_stage_prompt,
@@ -248,7 +250,13 @@ class SelectedStageCapacityTest(TestCase):
                     "native_reasoning_effort": "medium" if provider == "openai" else None,
                     "api_upstream": "example" if provider == "openrouter" else None,
                 }
-                wire_bytes = self._empty_stage_wire_size(stage, route, instruction)
+                framing = self._empty_stage_wire_size(stage, route, instruction) - len(b"{}")
+                envelope = _build_envelope(
+                    stage=stage, subject={}, upstream=[], input_version=2, is_advisory=True,
+                    payload={"chat_history_included": False, "projected_reads": {}}, sanitizer=None,
+                )
+                # This is a floor. Quoting the envelope in an API request can add bytes.
+                wire_bytes = framing + stage_wire_size(envelope)
                 document = {"budget": {"max_input_bytes": wire_bytes}}
                 evidence = SimpleNamespace(request=mock.Mock())
                 evidence.request.to_document.return_value = document
