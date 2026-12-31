@@ -165,10 +165,11 @@ def _assertion_fingerprint(outcomes, location, expected, observed):
     if type(observed) is dict:
         expected_fields = expected if type(expected) is dict else {}
         compared = observed.copy()
-        # Drivers can attach context in diagnostics and source coordinates in location.
+        # Legacy drivers can attach a top-level log rather than diagnostics.
         # Keep either field when the expectation explicitly compares it.
-        if "diagnostics" not in expected_fields:
-            compared.pop("diagnostics", None)
+        for field in ("diagnostics", "log"):
+            if field not in expected_fields:
+                compared.pop(field, None)
         if "location" not in expected_fields and type(observed.get("location")) is dict:
             compared.pop("location")
 
