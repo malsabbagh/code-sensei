@@ -136,8 +136,10 @@ def _verified_source(root, path, record, size):
 def _measure(measure_wire, sources):
     _require(measure_wire is not None, "measurement_unavailable")
     try:
-        result = measure_wire(tuple(sources))
-    except (CodeSenseiError, TypeError, ValueError):
+        result = measure_wire(tuple(dict(row) for row in sources))
+    except (CodeSenseiError, TypeError, ValueError) as error:
+        if isinstance(error, CodeSenseiError) and error.code == "stage_input_capacity":
+            raise
         raise _Hold("measurement_unavailable") from None
     _require(type(result) is int and result >= 0, "invalid_measurement")
     return result
@@ -172,9 +174,14 @@ def preview_ranking(
                  "capacity")
         selected = [_verified_source(root, path, records[path], sizes[path]) for path in paths]
         verified_bytes = count
-        wire = _measure(measure_wire, selected)
+        try:
+            wire = _measure(measure_wire, selected)
+        except CodeSenseiError as error:
+            if error.code != "stage_input_capacity":
+                raise
+            wire = None
         budget = subject["budget"]
-        if count > budget["max_source_bytes"] or wire > budget["max_input_bytes"]:
+        if count > budget["max_source_bytes"] or wire is None or wire > budget["max_input_bytes"]:
             return RankingPreview("hold", "capacity", required_count=len(mandatory),
                                   omitted_count=len(records), source_bytes=count, wire_bytes=wire)
         capacity = budget["max_evidence_items"] - len(native.new_targets)
@@ -189,7 +196,12 @@ def preview_ranking(
             source = _verified_source(root, path, entry, size)
             # Charge every verified body, including candidates rejected by wire measurement.
             verified_bytes += size
-            measured = _measure(measure_wire, [*selected, source])
+            try:
+                measured = _measure(measure_wire, [*selected, source])
+            except CodeSenseiError as error:
+                if error.code == "stage_input_capacity":
+                    continue
+                raise
             if measured <= budget["max_input_bytes"]:
                 selected.append(source)
                 paths.append(path)
