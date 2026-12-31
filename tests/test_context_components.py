@@ -13,6 +13,7 @@ from unittest.mock import Mock, patch
 from code_sensei.context_components import SCHEMA, ComponentPin, preview_component
 from code_sensei.context_contracts import ContextRequest
 from code_sensei.context_profiles import SelectionPlan
+from code_sensei.staged_evidence import read_exact_pinned_sources
 from code_sensei.validation import canonical_bytes
 from code_sensei.workspace import git, isolated_git
 
@@ -153,6 +154,29 @@ class OptionalComponentTests(ComponentFixture, unittest.TestCase):
             )
         self.assertEqual(self.preview({**self.payload, "files": self.payload["files"][1:],
                                       "links": []}).reason, "missing_evidence")
+
+    def test_required_directory_covers_all_pinned_files(self):
+        (self.repo / LIBRARY).unlink()
+        scoped = {**self.subject, "required_reads": ["src/"]}
+        measure = Mock(return_value=42)
+        for candidates in (list(PATHS), [ENTRY]):
+            with self.subTest(candidates=candidates):
+                request = ContextRequest.seal({**scoped, "candidates": candidates})
+                native = replace(self.native, request_digest=request.to_document()["digest"], optional_paths=())
+                omitted = {**self.payload, "request": native.request_digest, "files": self.payload["files"][:1],
+                           "order": [ENTRY], "links": []}
+                with patch("code_sensei.context_components.read_exact_pinned_sources",
+                           wraps=read_exact_pinned_sources) as read:
+                    result = self.preview(omitted, request=request, native=native, measure_wire=measure)
+                self.assertEqual((result.status, result.reason), ("hold", "native_plan_hold"))
+                read.assert_not_called()
+        measure.assert_not_called()
+
+        request = ContextRequest.seal(scoped)
+        native = replace(self.native, request_digest=request.to_document()["digest"],
+                         required_paths=PATHS, optional_paths=())
+        result = self.preview({**self.payload, "request": native.request_digest}, request=request, native=native)
+        self.assertEqual((result.status, result.selected), ("agreement", 2))
 
     def test_wrong_locations_links_order_scope_and_wire_capacity(self):
         cases = []
