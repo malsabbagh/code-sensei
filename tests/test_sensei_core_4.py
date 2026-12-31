@@ -107,7 +107,7 @@ class CoreProviderTests(unittest.TestCase):
             db.execute("INSERT INTO settings VALUES (?,?)", (ledger_key(self.run), canonical_bytes(ledger).decode()))
         return request
 
-    def _copied_attempt(self, operation):
+    def _copied_attempt(self, operation, *, stage_only):
         owner = copy_context()
         scopes = ExitStack()
 
@@ -117,8 +117,10 @@ class CoreProviderTests(unittest.TestCase):
         self.addCleanup(close_session)
         owner.run(scopes.enter_context, self._scope())
         route = owner.run(self._native_descriptor)
-        owner.run(scopes.enter_context, stage_attempt("ImplementationPlanner", operation))
-        return route, owner.run(copy_context), close_session
+        stage = owner.run(scopes.enter_context, ExitStack())
+        owner.run(stage.enter_context, stage_attempt("ImplementationPlanner", operation))
+        expire = (lambda: owner.run(stage.close)) if stage_only else close_session
+        return route, owner.run(copy_context), expire
 
     def _api(self, contract=None):
         return staged_api.dispatch_stage_api("openai", MODEL, "synthetic task", SCHEMA, timeout_seconds=6,
@@ -297,8 +299,14 @@ class CoreProviderTests(unittest.TestCase):
         self.assertEqual(inspect_provider_usage(self.store, self.run)["not_sent"], 1)
 
     def test_copied_attempt_cannot_reserve_after_provider_scope_exits(self):
-        route, copied, close_session = self._copied_attempt("closed-before-reservation")
-        close_session()
+        self._assert_expired_attempt_cannot_reserve(stage_only=False)
+
+    def test_copied_attempt_cannot_reserve_after_stage_scope_exits(self):
+        self._assert_expired_attempt_cannot_reserve(stage_only=True)
+
+    def _assert_expired_attempt_cannot_reserve(self, *, stage_only):
+        route, copied, expire = self._copied_attempt("closed-before-reservation", stage_only=stage_only)
+        expire()
 
         with (
             mock.patch.object(staged_api, "_credential", wraps=staged_api._credential) as credentials,
@@ -314,7 +322,13 @@ class CoreProviderTests(unittest.TestCase):
         self.assertEqual(self.store.setting(ledger_key(self.run))["attempts"], [])
 
     def test_provider_scope_exit_during_ledger_wait_prevents_post(self):
-        route, copied, close_session = self._copied_attempt("closed-during-release")
+        self._assert_scope_exit_during_ledger_wait_prevents_post(stage_only=False)
+
+    def test_stage_scope_exit_during_ledger_wait_prevents_post(self):
+        self._assert_scope_exit_during_ledger_wait_prevents_post(stage_only=True)
+
+    def _assert_scope_exit_during_ledger_wait_prevents_post(self, *, stage_only):
+        route, copied, expire = self._copied_attempt("closed-during-release", stage_only=stage_only)
         peer = _HTTP()
         lock_held, claim_started = Event(), Event()
 
@@ -324,7 +338,7 @@ class CoreProviderTests(unittest.TestCase):
                 lock_held.set()
                 try:
                     self.assertTrue(claim_started.wait(timeout=4))
-                    close_session()
+                    expire()
                 finally:
                     writer.rollback()
 
@@ -357,10 +371,16 @@ class CoreProviderTests(unittest.TestCase):
         self.assertEqual((usage["not_sent"], usage["held"], usage["receipts"]), (1, 0, []))
 
     def test_exchange_released_before_scope_exit_settles_after_exit(self):
-        route, copied, close_session = self._copied_attempt("closed-after-post")
+        self._assert_released_exchange_settles_after_scope_exit(stage_only=False)
+
+    def test_exchange_released_before_stage_scope_exit_settles_after_exit(self):
+        self._assert_released_exchange_settles_after_scope_exit(stage_only=True)
+
+    def _assert_released_exchange_settles_after_scope_exit(self, *, stage_only):
+        route, copied, expire = self._copied_attempt("closed-after-post", stage_only=stage_only)
 
         def reply_after_scope_exit(_body):
-            close_session()
+            expire()
             return {"summary": "clean"}
 
         peer = _HTTP(output=reply_after_scope_exit)
