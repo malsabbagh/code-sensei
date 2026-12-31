@@ -8,6 +8,12 @@ directory and removes them when the run finishes.
 ```sh
 PYTHONDONTWRITEBYTECODE=1 python3 -B -m evaluation.context_benchmark
 PYTHONDONTWRITEBYTECODE=1 python3 -B -m evaluation.context_benchmark --split tuning
+```
+
+The benchmark regression test requires `jsonschema` to validate the result
+schema.
+
+```sh
 PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest discover -s tests -p test_context_benchmark.py
 ```
 
