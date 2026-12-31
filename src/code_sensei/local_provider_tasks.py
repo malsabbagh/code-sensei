@@ -13,6 +13,7 @@ import re
 
 from .outbound_privacy import refuse_opaque_outbound
 from .artifact_io import read_regular, require_absent
+from .configured_selection import PLAN_FORMAT, check_projected_prompt, observe_selection, validate_selection_binding
 from .errors import CodeSenseiError
 from .local_sanitizer import LocalSanitizer, current_sanitizer
 from .paths import contained_path
@@ -231,13 +232,20 @@ def _snapshot(root, relative, mode, oid, size, data, limits):
 
 def _intent(plan):
     # Transport format and budget changes cannot manufacture a new task identity.
-    return digest({key: plan[key] for key in ("repository_identity", "base_commit", "task", "provider",
-        "backend", "model", "reasoning_effort", "context_policy", "read_context", "writable_outputs")})
+    subject = {key: plan[key] for key in ("repository_identity", "base_commit", "task", "provider",
+        "backend", "model", "reasoning_effort", "context_policy", "read_context", "writable_outputs")}
+    if plan["format"] == PLAN_FORMAT:
+        # A different selection or excluded candidate set cannot enable another attempt.
+        subject.pop("read_context")
+        subject.pop("task")
+        subject["task_digest"] = plan["selection"]["task_digest"]
+        subject["format"] = PLAN_FORMAT
+    return digest(subject)
 
 
 def _observe_raw_plan(repository, *, base_commit, task, provider, model, reasoning_effort,
                       writable_paths, read_paths=(), backend=None, context_policy="include",
-                      artifact_format="file-replacements/1", task_limits=None):
+                      artifact_format="file-replacements/1", task_limits=None, context_selection=None):
     """Observe clean selected Git text and explicit outputs without screening or writes."""
     if os.name != "posix":
         _fail("provider_task_observer_unsupported", "The current owned Git observer supports POSIX hosts.")
@@ -255,6 +263,10 @@ def _observe_raw_plan(repository, *, base_commit, task, provider, model, reasoni
     options = {} if task_limits is None else {"task_limits": task_limits}
     limits = task_limits_for(options)
     reads, writes = _scope(read_paths, writable_paths, limits)
+    selection = None
+    if context_selection is not None:
+        selection = observe_selection(context_selection, task=task, reads=reads, writes=writes)
+        reads = list(selection.reads)
     if provider == "codex":
         from .local_provider_workspace import _MAX_ENTRIES
 
@@ -270,12 +282,26 @@ def _observe_raw_plan(repository, *, base_commit, task, provider, model, reasoni
         if observed["head"] != base_commit:
             _fail("provider_task_base_changed", "The selected checkout differs from the intended base commit.")
         root = Path(observed["path"])
+        if selection is not None:
+            base_tree = git(root, "rev-parse", base_commit + "^{tree}")
+            subject = selection.subject.to_document()
+            if (subject["repo"], subject["base_commit"], subject["base_tree"]) != (
+                observed["identity"], base_commit, base_tree
+            ):
+                _fail("provider_selection_subject_changed", "The selected repository or base differs from the context subject.")
         before, outputs = _snapshots(root, base_commit, reads, writes, limits)
         if _repository(root) != observed:
             _fail("provider_task_base_changed", "Repository identity changed during snapshot observation.")
-        base_tree = git(root, "rev-parse", base_commit + "^{tree}")
-    return {"format": FORMAT_V2 if options else FORMAT,
-        **({"task_limits": task_limits.copy()} if options else {}),
+        if selection is None:
+            base_tree = git(root, "rev-parse", base_commit + "^{tree}")
+    if task_limits is not None:
+        options["task_limits"] = task_limits.copy()
+    if selection is not None:
+        binding = selection.bind(identity=observed["identity"], commit=base_commit, tree=base_tree,
+                                 read_context=before, writable_outputs=outputs)
+        options["selection"] = binding
+    return {"format": PLAN_FORMAT if selection is not None else FORMAT_V2 if options else FORMAT,
+        **options,
         "repository_identity": observed["identity"], "base_commit": base_commit,
         "base_tree": base_tree, "task": task, "provider": provider,
         "backend": backend, "model": model, "reasoning_effort": reasoning_effort, "context_policy": context_policy,
@@ -315,7 +341,7 @@ def _snapshot_sizes(plan):
 def prepare_task(repository, *, base_commit, task, provider, model, reasoning_effort,
                  writable_paths, read_paths=(), backend=None, context_policy="include",
                  artifact_format="file-replacements/1", sanitization_mode="reject",
-                 sanitization_session=None, task_limits=None, _measurements=None):
+                 sanitization_session=None, task_limits=None, context_selection=None, _measurements=None):
     """Observe clean selected Git text and explicit outputs; perform no writes."""
     if type(sanitization_mode) is not str or sanitization_mode not in SANITIZATION_MODES:
         _fail("provider_task_invalid", "Select a supported sanitization mode.")
@@ -332,6 +358,7 @@ def prepare_task(repository, *, base_commit, task, provider, model, reasoning_ef
         context_policy=context_policy,
         artifact_format=artifact_format,
         task_limits=task_limits,
+        context_selection=context_selection,
     )
     # Keep pre-projection counts out of the sealed plan and the model packet.
     if _measurements is not None:
@@ -353,6 +380,9 @@ def prepare_task(repository, *, base_commit, task, provider, model, reasoning_ef
                     snapshot["content"], path_label=f"{role}:{rel_path}"
                 )
                 if sanitized_content != snapshot["content"]:
+                    if plan["format"] == PLAN_FORMAT and role == "writable_outputs":
+                        _fail("provider_selection_baseline_restricted",
+                              "A selected writable baseline must remain exact after sanitization.")
                     raw = sanitized_content.encode("utf-8")
                     _check_size(len(raw), limits["max_file_bytes"], "max_file_bytes")
                     snapshot = {
@@ -385,13 +415,17 @@ def validate_plan(plan):
     """Validate shape/integrity only, without trusting a document's source claims."""
     if (type(plan) is not dict or not (
             plan.get("format") == FORMAT and set(plan) == _FIELDS
-            or plan.get("format") == FORMAT_V2 and set(plan) == _FIELDS | {"task_limits"})
+            or plan.get("format") == FORMAT_V2 and set(plan) == _FIELDS | {"task_limits"}
+            or plan.get("format") == PLAN_FORMAT and set(plan) in (
+                _FIELDS | {"selection"}, _FIELDS | {"selection", "task_limits"}))
             or plan.get("manual_application_required") is not True or plan.get("automatic_retry_allowed") is not False
             or plan.get("snapshot_provenance") != "observed-selected-git"):
         _fail("provider_task_plan_invalid", "A closed versioned task plan is required.")
     # The sealed document includes the digest field that digest(plan)
     # omits. Bound the entire plan before validating its component fields.
     canonical_bytes(plan)
+    if plan["format"] == PLAN_FORMAT:
+        validate_selection_binding(plan["selection"])
     for key in ("read_context", "writable_outputs"):
         if type(plan[key]) is not dict:
             _fail("provider_task_plan_invalid", "Snapshot roles must be explicit maps.")
@@ -436,7 +470,7 @@ def validate_plan(plan):
     return plan
 
 
-def verify_task(plan, *, repository, sanitization_mode="reject", sanitization_session=None):
+def verify_task(plan, *, repository, sanitization_mode="reject", sanitization_session=None, selection_request=None):
     """Reobserve the owner-selected repository instead of trusting sealed JSON.
 
     In ``sanitize-and-continue`` mode, verifies exact repository provenance
@@ -447,21 +481,33 @@ def verify_task(plan, *, repository, sanitization_mode="reject", sanitization_se
     validate_plan(plan)
     if type(sanitization_mode) is not str or sanitization_mode not in SANITIZATION_MODES:
         _fail("provider_task_invalid", "Select a supported sanitization mode.")
-    if sanitization_mode == "sanitize-and-continue":
+    selected = plan["format"] == PLAN_FORMAT
+    if selected and (type(selection_request) is not dict
+                     or not {"context_selection", "task", "writable_paths"} <= selection_request.keys()
+                     or type(selection_request["context_selection"]) is not dict):
+        _fail("provider_selection_invalid", "Rechecking selection requires the original authorized request.")
+    if selected or sanitization_mode == "sanitize-and-continue":
         raw = _observe_raw_plan(
             repository,
             base_commit=plan["base_commit"],
-            task=plan["task"],
+            task=selection_request["task"] if selected else plan["task"],
             provider=plan["provider"],
             backend=plan["backend"],
             model=plan["model"],
             reasoning_effort=plan["reasoning_effort"],
-            writable_paths=list(plan["writable_outputs"]),
-            read_paths=list(plan["read_context"]),
+            writable_paths=selection_request["writable_paths"] if selected else list(plan["writable_outputs"]),
+            read_paths=selection_request.get("read_paths", []) if selected else list(plan["read_context"]),
             context_policy=plan["context_policy"],
             artifact_format=plan["artifact_format"],
             task_limits=plan.get("task_limits"),
+            context_selection=selection_request["context_selection"] if selected else None,
         )
+        if selected and (raw["selection"] != plan["selection"]
+                         or raw["writable_outputs"] != plan["writable_outputs"]):
+            _fail("provider_task_plan_changed", "The selected source or exact output baselines changed.")
+        if selected and sanitization_mode == "reject":
+            if raw != {key: value for key, value in plan.items() if key not in {"digest", "intent_digest"}}:
+                _fail("provider_task_plan_changed", "The selected plan differs from its pinned source.")
         if canonical_bytes(_provenance(raw)) != canonical_bytes(_provenance(plan)):
             _fail("provider_task_plan_changed", "The actual repository/snapshots differ from the reviewed plan.")
         return plan
@@ -507,4 +553,6 @@ def render_prompt(plan, *, sanitization_session=None):
     if len(prompt) > MAX_DOCUMENT_BYTES:
         _fail("provider_prompt_too_large",
               f"The complete native input requires {len(prompt)} bytes and exceeds the one MiB packet limit.")
+    if plan["format"] == PLAN_FORMAT:
+        check_projected_prompt(plan, prompt)
     return prompt

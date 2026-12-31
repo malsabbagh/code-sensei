@@ -16,6 +16,7 @@ import time
 import uuid
 
 from .artifact_io import read_regular, _parent, _unchanged_directories
+from . import configured_selection
 from .errors import CodeSenseiError
 from .local_provider_artifacts import _blob, proposal_shapes, validate_response
 from .local_sanitizer import privacy_task
@@ -187,11 +188,13 @@ def _observe_request(config, request, *, session, mode, measurements=None):
     if type(request) is not dict:
         _fail("provider_task_invalid", "Supply a scoped repository task request.")
     required = {"repository", "base_commit", "task", "writable_paths"}
-    optional = {"read_paths", "artifact_format", "sanitization_mode", "task_limits"}
+    optional = {"read_paths", "artifact_format", "sanitization_mode", "task_limits", "context_selection"}
     if not required <= set(request) or set(request) - required - optional:
         _fail("provider_task_invalid", "Declare repository, base, task and writable paths; reference paths remain read-only.")
     if "task_limits" in request:
         task_limits_for(request)
+    if "context_selection" in request and type(request["context_selection"]) is not dict:
+        _fail("provider_selection_invalid", "Select a versioned context request and manifest or omit selection.")
     sanitization_mode = _resolve_sanitization_mode(request, mode)
     inner = config["adapter_configuration"]
     return prepare_task(request["repository"], base_commit=request["base_commit"], task=request["task"],
@@ -200,7 +203,7 @@ def _observe_request(config, request, *, session, mode, measurements=None):
         writable_paths=request["writable_paths"], read_paths=request.get("read_paths", []),
         artifact_format=request.get("artifact_format", "file-replacements/1"),
         sanitization_mode=sanitization_mode, sanitization_session=session, task_limits=request.get("task_limits"),
-        _measurements=measurements)
+        context_selection=request.get("context_selection"), _measurements=measurements)
 
 
 def _projected_git_objects(files):
@@ -430,6 +433,8 @@ def budget(store, provider, *, request):
             "effective_timeout_ceiling_seconds": min(limits.attempt_seconds, native_timeout or limits.attempt_seconds),
             "plan_digest": plan["digest"], "intent_digest": plan["intent_digest"],
             "prompt_bytes": len(prompt), "limits": limits.to_dict(),
+            **({"selection": {"digest": plan["selection"]["selection_digest"], "native_dispatch": "unsupported"}}
+               if plan["format"] == configured_selection.PLAN_FORMAT else {}),
             "response_fit_guaranteed": False, "input_echo_contract": "unknown",
             "sanitization": session.report()}
 
@@ -459,7 +464,8 @@ def _claim(store, record, plan):
             "format": "configured-provider-claim/1", "run_id": record["run_id"],
             "plan_digest": plan["digest"], "intent_digest": plan["intent_digest"],
             "configuration_digest": record["configuration_digest"],
-            "reserved_controller_submissions": 1, "remote_usage": "unknown",
+            "reserved_controller_submissions": 1,
+            "remote_usage": "not_sent" if record.get("fixture_only") is True else "unknown",
             "automatic_retry_allowed": False}).decode()))
 
 
@@ -582,6 +588,8 @@ def run(store, provider, *, request, output=None, _run_id=None, _admit=None, _de
         _admit(config, plan)
     # Dispatch the exact bytes measured during this fresh preparation.
     prompt, = rendered
+    if plan["format"] == configured_selection.PLAN_FORMAT:
+        _fail("provider_selection_transport_unsupported", "Selected native dispatch requires proven tool visibility.")
     limits = ProviderLimits.from_dict(config["limits"])
     _check_executables(config)
     # Budget or artifact-format changes do not create fresh dispatch authority.
@@ -882,8 +890,12 @@ def _reserved_result(store, reservation, key, payload, provider, *, retain, expe
         if (result.get("provider") != provider or result["configuration_digest"] != reservation["configuration_digest"]
                 or result.get("request_digest") != reservation["plan_digest"]):
             _fail("provider_history_conflict", "The reserved run and native event disagree.", uncertain=True)
-        if result["state"] in {"proposal_ready", "failed", "blocked"}:
+        if result["state"] in {"proposal_ready", "fixture_proposal_ready", "failed", "blocked"}:
             result.pop("runtime_observation")
+            if result.get("fixture_only") is True and any(item is None for item in expected):
+                _fail("provider_approval_mismatch", "Use both original digests to read the selected fixture.")
+            if result["state"] == "fixture_proposal_ready":
+                configured_selection.verify_fixture_result(store, result)
             if result["state"] == "proposal_ready":
                 from .provider_evidence import retained_proposal, validated_proposal
                 read = retained_proposal if retain else validated_proposal
@@ -956,6 +968,7 @@ def run_once(store, provider, *, request, output, key,
             backend=_sanitization_backend,
             restriction_hook=_restriction_hook,
         )
+    rendered = [] if type(request) is dict and "context_selection" in request else None
     plan = prepare(
         store,
         provider,
@@ -964,12 +977,21 @@ def run_once(store, provider, *, request, output, key,
         _sanitization_session=sanitization_session if sanitization_mode == "sanitize-and-continue" else None,
         _sanitization_mode=sanitization_mode,
         _route_configuration_digest=_route_configuration_digest,
+        _prompt_out=rendered,
     )
+    exchange = None
+    if plan["format"] == configured_selection.PLAN_FORMAT:
+        exchange = configured_selection.require_fixture(config, plan, independent=_autofix is None and handoff_digest is None)
+        if any(item is None for item in expected):
+            _fail("provider_approval_mismatch", "A selected fixture requires both prepared and configured digests.")
+
     with store.transaction() as db:
         previous = store.setting(name)
         if previous is None:
             _check_handoff(handoff_digest, expected, None)
             _check_approval(expected, plan["digest"], config["digest"], reserved=False)
+            if exchange is not None and store.setting("configured-provider-claim:" + plan["intent_digest"]) is not None:
+                _fail("provider_already_submitted", "Inspect the original logical task without redispatch.")
             reservation = {"operation_key": key, "payload_digest": payload, "run_id": identifier(),
                            "configuration_digest": config["digest"], "plan_digest": plan["digest"],
                            "deadline_ms": int(time.time() * 1000) + 1000 * config["limits"]["attempt_seconds"]}
@@ -995,6 +1017,12 @@ def run_once(store, provider, *, request, output, key,
         if _autofix is not None:
             _autofix.admit(store, reservation, current_plan)
 
+    if exchange is not None:
+        prompt, = rendered
+        return configured_selection.run_fixture(
+            store, config, plan, prompt, request=request, output=output, run_id=reservation["run_id"],
+            deadline_ms=reservation["deadline_ms"], admit=admit, mode=sanitization_mode, exchange=exchange,
+        )
     return run(store, provider, request=request, output=output, _run_id=reservation["run_id"],
                _deadline_ms=reservation["deadline_ms"], _admit=admit,
                _sanitization_backend=_sanitization_backend,

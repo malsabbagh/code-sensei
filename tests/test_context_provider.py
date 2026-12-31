@@ -1,0 +1,322 @@
+"""Configured selection visibility conformance using only original offline fixtures."""
+
+from __future__ import annotations
+
+from hashlib import sha256
+from pathlib import Path
+import contextlib
+import io
+import json
+import os
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from code_sensei import local_provider_runtime as owner
+from code_sensei import local_provider_workspace as workspace_owner
+from code_sensei.api import RunService
+from code_sensei.cli import main
+from code_sensei.configured_selection import selection_fixture
+from code_sensei.context_contracts import ContextRequest, PinnedFile, PinnedInventory, SelectionManifest
+from code_sensei.errors import CodeSenseiError
+from code_sensei.local_provider_tasks import validate_plan
+from code_sensei.validation import canonical_bytes, digest
+from test_local_provider_adapters import configuration
+
+OMITTED = "privacy-canary-synthetic-only"
+PAST = "previous-revision-synthetic-only"
+SELECTED = "Visible fixture reference.\n"
+ORIGINAL = "value = 1\n"
+REFERENCE_MAIL = "synthetic-example@privacy.invalid"
+
+
+@unittest.skipUnless(os.name == "posix", "Configured owner requires POSIX")
+class ConfiguredVisibilityTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name).resolve()
+        self.repo = self.root / "source"
+        self.repo.mkdir()
+        self.output = self.root / "proposal"
+        self.service = RunService(self.root / "state")
+        self.addCleanup(self.service.close)
+        environment = patch.dict(os.environ, {key: value for key, value in os.environ.items()
+            if not key.startswith(("GIT_", "SENSEI_")) and key != "CODEX_HOME"}
+            | {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}, clear=True)
+        environment.start()
+        self.addCleanup(environment.stop)
+        self.git(self.repo, "init", "--template=", "-b", "main")
+        self.git(self.repo, "config", "user.name", "Synthetic Tester")
+        self.git(self.repo, "config", "user.email", "synthetic@example.invalid")
+        (self.repo / "past.txt").write_text(PAST, encoding="utf-8")
+        self.git(self.repo, "add", ".")
+        self.git(self.repo, "commit", "-m", "Synthetic history")
+        self.past = self.git(self.repo, "rev-parse", "HEAD")
+        self.git(self.repo, "rm", "past.txt")
+        for name, text in {"reference.txt": SELECTED, "omitted.txt": OMITTED,
+                           "existing.py": ORIGINAL, "private-reference.txt": REFERENCE_MAIL}.items():
+            (self.repo / name).write_text(text, encoding="utf-8")
+        self.git(self.repo, "add", ".")
+        self.git(self.repo, "commit", "-m", "Synthetic base")
+        self.base = self.git(self.repo, "rev-parse", "HEAD")
+        self.tree = self.git(self.repo, "rev-parse", "HEAD^{tree}")
+        self.exe = self.root / "inert-fixture-descriptor"
+        self.exe.write_bytes(b"Test-only inert identity")
+        self.exe.chmod(0o700)
+        self.profile = self.configure()
+        self.calls = []
+
+    def git(self, directory, *args, required=True):
+        cmd = ["git", "-c", "core.hooksPath=" + os.devnull, "-c", "commit.gpgSign=false", "-C", str(directory), *args]
+        result = subprocess.run(cmd, capture_output=True, check=required, timeout=12)
+        return result.stdout.decode("utf-8").strip() if required else result
+
+    def configure(self, *, policy="native-only", provider="codex"):
+        config = configuration(provider)
+        config["adapter_configuration"]["context"] = policy
+        config["adapter_configuration"]["executable"] = {
+            "path": str(self.exe), "version": "synthetic", "sha256": sha256(self.exe.read_bytes()).hexdigest(),
+        }
+        return self.service.configure_provider(provider, config)
+
+    def choose(self, *, artifact_format="file-replacements/1", private=False, max_input_bytes=1048576):
+        request = {
+            "repository": str(self.repo), "base_commit": self.base, "task": "Update the synthetic code.",
+            "read_paths": ["reference.txt", "omitted.txt"], "writable_paths": ["existing.py", "new.py"],
+            "artifact_format": artifact_format,
+        }
+        if private:
+            request["read_paths"].append("private-reference.txt")
+            request["sanitization_mode"] = "sanitize-and-continue"
+        seed = self.service.prepare_provider_task("codex", request={**request, "read_paths": []})
+        reads = ["private-reference.txt"] if private else ["reference.txt"]
+        required = set(reads) | {"existing.py"}
+        candidates = set(request["read_paths"]) | {"existing.py"}
+        context = ContextRequest.seal({
+            "mode": "selected", "repo": seed["repository_identity"], "base_commit": self.base, "base_tree": self.tree,
+            "task_digest": digest({"task": request["task"]}), "acceptance_digest": "a" * 64,
+            "stage": "proposal", "attempt": 1,
+            "policy": {"digest": "b" * 64, "scope_digest": digest({
+                "read_paths": sorted(request["read_paths"]), "writable_paths": sorted(request["writable_paths"]),
+            })},
+            "budget": {"max_source_bytes": 1024, "max_input_bytes": max_input_bytes, "max_evidence_items": 8},
+            "algorithms": {"selection": "synthetic", "coverage": "code-coverage.v1"},
+            "read_scopes": request["read_paths"], "required_reads": reads, "write_scopes": request["writable_paths"],
+            "candidates": sorted(candidates), "edit_targets": [
+                {"path": "existing.py", "operation": "modify"}, {"path": "new.py", "operation": "create"},
+            ],
+            "include_hints": [], "input_refs": [], "allow_partial": False,
+        })
+        pins = {name: PinnedFile(sha256(raw).hexdigest(), len(raw)) for name in candidates
+                if (raw := (self.repo / name).read_bytes())}
+        rows = []
+        for name in sorted(candidates):
+            selected = name in required
+            rows.append({
+                "path": name, "sha256": pins[name].sha256 if selected else None,
+                "bytes": pins[name].bytes if selected else 0, "origin": "observed",
+                "provenance": "pinned_git", "confidence": "exact", "reference_digest": None,
+                "reason": ("edit_baseline" if name == "existing.py" else "required_read") if selected else "not_selected",
+                "coverage": "complete" if selected else "omitted", "disposition": "selected" if selected else "excluded",
+            })
+        manifest = SelectionManifest.seal(rows, request=context,
+                                          inventory=PinnedInventory(seed["repository_identity"], self.base, self.tree, pins))
+        request["context_selection"] = {
+            "format": "configured-provider-selection/1", "context_request": context.to_document(),
+            "selection_manifest": manifest.to_document(),
+        }
+        return request
+
+    def prepare(self, request):
+        return self.service.prepare_provider_task("codex", request=request)
+
+    def execute(self, request, plan, *, key="selected", configuration_digest=None):
+        return self.service.run_provider("codex", request=request, output=str(self.output), operation_key=key,
+            expected_plan_digest=plan["digest"],
+            expected_configuration_digest=configuration_digest or self.profile["configuration_digest"])
+
+    def fixture(self, plan, answer):
+        return selection_fixture(answer, plan_digest=plan["digest"],
+                                 configuration_digest=self.profile["configuration_digest"])
+
+    def assert_no_calls(self):
+        self.assertEqual(self.calls, [])
+        rows = self.service._store.db.execute(
+            "SELECT count(*) FROM settings WHERE name LIKE 'configured-provider-claim:%'"
+        ).fetchone()
+        self.assertEqual(rows[0], 0)
+
+    def inspect_and_reply(self, prompt, *, max_response_bytes):
+        self.calls.append(prompt)
+        self.assertGreater(max_response_bytes, 0)
+        packet = json.loads(prompt.split(b"\n", 1)[1])
+        (workspace,) = self.output.glob(".selected-workspace-*")
+        self.assertFalse((workspace / "omitted.txt").exists())
+        self.assertFalse((workspace / "new.py").exists())
+        self.assertFalse((workspace / ".git/objects/info/alternates").exists())
+        self.assertFalse((workspace / ".git/shallow").exists())
+        self.assertEqual(self.git(workspace, "rev-list", "--count", "--all"), "1")
+        for source_commit in (self.base, self.past):
+            self.assertNotEqual(self.git(workspace, "cat-file", "-e", source_commit, required=False).returncode, 0)
+        visible = packet["request"]["read_context"]
+        for path, snapshot in visible.items():
+            self.assertEqual((workspace / path).read_text(encoding="utf-8"), snapshot["content"])
+            self.assertEqual(self.git(workspace, "show", f"HEAD:{path}"), snapshot["content"].strip())
+        self.assertNotIn(OMITTED.encode(), prompt)
+        self.assertNotIn(REFERENCE_MAIL.encode(), prompt)
+        self.assertNotIn(PAST.encode(), prompt)
+        result = {"bundle_digest": packet["bundle_digest"]}
+        if packet["request"]["artifact_format"] == "unified-diff/1":
+            result["patch"] = ("diff --git a/existing.py b/existing.py\n--- a/existing.py\n+++ b/existing.py\n"
+                               "@@ -1 +1 @@\n-value = 1\n+value = 2\n")
+        else:
+            result["changes"] = {"existing.py": "value = 2\n", "new.py": "ready = True\n"}
+        return canonical_bytes(result)
+
+    def test_copy_receipt_and_keyed_replay_bind_selected_files(self):
+        request = self.choose()
+        plan = self.prepare(request)
+        self.assertEqual(plan["format"], "configured-provider-task-plan/3")
+        self.assertEqual(set(plan["read_context"]), {"reference.txt"})
+        self.assertIsNone(plan["writable_outputs"]["new.py"])
+        self.assertNotIn("omitted.txt", json.dumps(plan))
+        with self.fixture(plan, self.inspect_and_reply), patch.object(owner, "_process") as native:
+            result = self.execute(request, plan)
+        native.assert_not_called()
+        self.assertEqual(result["state"], "fixture_proposal_ready")
+        self.assertEqual(result["remote_usage"], "not_sent")
+        self.assertTrue(result["workspace_retired"])
+        self.assertEqual(result["workspace_visibility"]["staged_files"], 2)
+        self.assertEqual(result, self.execute(request, plan))
+        self.assertEqual(len(self.calls), 1)
+        self.assertFalse(list(self.output.glob(".selected-workspace-*")))
+        self.assertEqual((self.repo / "existing.py").read_text(encoding="utf-8"), ORIGINAL)
+        self.assertEqual((self.repo / "omitted.txt").read_text(encoding="utf-8"), OMITTED)
+        self.assertFalse((self.repo / "new.py").exists())
+        self.assertIn(b"+value = 2", (self.output / "proposed.patch").read_bytes())
+        for evidence in self.output.rglob("*"):
+            if evidence.is_file():
+                raw = evidence.read_bytes()
+                for marker in (OMITTED.encode(), PAST.encode(), b"omitted.txt"):
+                    self.assertNotIn(marker, raw)
+
+    def test_new_key_and_selection_digest_cannot_redispatch_claimed_task(self):
+        original = self.choose()
+        plan = self.prepare(original)
+        with self.fixture(plan, self.inspect_and_reply):
+            self.execute(original, plan)
+        edited = self.choose(max_input_bytes=1048575)
+        changed_plan = self.prepare(edited)
+        self.assertNotEqual(plan["selection"]["selection_digest"], changed_plan["selection"]["selection_digest"])
+        self.assertEqual(plan["intent_digest"], changed_plan["intent_digest"])
+        with self.fixture(changed_plan, self.inspect_and_reply), self.assertRaises(CodeSenseiError) as replay:
+            self.execute(edited, changed_plan, key="different")
+        self.assertEqual(replay.exception.code, "provider_already_submitted")
+        self.assertEqual(len(self.calls), 1)
+
+    def test_unified_diff_and_sanitized_workspace_remain_manual(self):
+        request = self.choose(artifact_format="unified-diff/1", private=True)
+        plan = self.prepare(request)
+        self.assertNotIn(REFERENCE_MAIL, plan["read_context"]["private-reference.txt"]["content"])
+        with self.fixture(plan, self.inspect_and_reply):
+            result = self.execute(request, plan)
+        self.assertEqual(result["proposal"]["artifact_format"], "unified-diff/1")
+        self.assertTrue(result["proposal"]["manual_application_required"])
+        self.assertFalse(result["patch_applied"])
+        self.assertEqual((self.repo / "private-reference.txt").read_text(encoding="utf-8"), REFERENCE_MAIL)
+
+    def test_changed_base_and_substituted_plan_fail_without_claim(self):
+        request = self.choose()
+        plan = self.prepare(request)
+        with self.fixture(plan, self.inspect_and_reply), self.assertRaises(CodeSenseiError) as substituted:
+            self.execute(request, {**plan, "digest": "0" * 64})
+        self.assertEqual(substituted.exception.code, "provider_approval_mismatch")
+        self.git(self.repo, "commit", "--allow-empty", "-m", "Different synthetic base")
+        with self.fixture(plan, self.inspect_and_reply), self.assertRaises(CodeSenseiError) as stale:
+            self.execute(request, plan)
+        self.assertEqual(stale.exception.code, "provider_task_base_changed")
+        self.assert_no_calls()
+
+    def test_changed_roles_invalid_path_and_feature_disabled_hold(self):
+        request = self.choose()
+        plan = self.prepare(request)
+        for errors, altered in (
+            ({"provider_selection_scope_denied"}, {**request, "writable_paths": ["existing.py"]}),
+            ({"invalid_path", "unsafe_path"}, {**request, "writable_paths": [".git/config"]}),
+            ({"provider_selection_invalid"}, {**request, "context_selection": None}),
+        ):
+            with self.subTest(errors=errors), self.assertRaises(CodeSenseiError) as denied:
+                self.execute(altered, plan)
+            self.assertIn(denied.exception.code, errors)
+        with self.assertRaises(CodeSenseiError) as no_fixture:
+            self.execute(request, plan)
+        self.assertEqual(no_fixture.exception.code, "provider_selection_transport_unsupported")
+        self.assert_no_calls()
+
+    def test_workspace_and_prompt_bounds_hold_before_submission(self):
+        request = self.choose()
+        plan = self.prepare(request)
+        with patch.object(workspace_owner, "_MAX_ENTRIES", 8), self.fixture(plan, self.inspect_and_reply):
+            with self.assertRaises(CodeSenseiError) as excessive:
+                self.execute(request, plan)
+        self.assertEqual(excessive.exception.code, "provider_capacity_insufficient")
+        with self.assertRaises(CodeSenseiError) as overflow:
+            self.prepare(self.choose(max_input_bytes=1))
+        self.assertEqual(overflow.exception.code, "provider_capacity_insufficient")
+        self.assertFalse(self.output.exists())
+        self.assert_no_calls()
+
+    def test_generated_workspace_is_rechecked_before_send(self):
+        request = self.choose()
+        plan = self.prepare(request)
+        original = workspace_owner.prepare_owned_workspace
+
+        def change_snapshot(*args, **kwargs):
+            receipt = original(*args, **kwargs)
+            workspace = Path(kwargs["workspace"])
+            workspace.chmod(0o700)
+            (workspace / "unexpected").write_text("staged-file mutation", encoding="utf-8")
+            return receipt
+
+        with self.fixture(plan, self.inspect_and_reply), patch.object(
+            workspace_owner, "prepare_owned_workspace", side_effect=change_snapshot
+        ), self.assertRaises(CodeSenseiError) as changed:
+            self.execute(request, plan)
+        self.assertEqual(changed.exception.code, "provider_workspace_invalid")
+        self.assertFalse(list(self.output.glob(".selected-workspace-*")))
+        self.assert_no_calls()
+
+    def test_context_policy_and_legacy_plan_behavior(self):
+        request = self.choose()
+        legacy = {key: value for key, value in request.items() if key != "context_selection"}
+        unselected = self.prepare(legacy)
+        limited = self.prepare({**legacy, "task_limits": {"max_read_paths": 3}})
+        self.assertEqual(unselected["format"], "configured-provider-task-plan/1")
+        self.assertEqual(limited["format"], "configured-provider-task-plan/2")
+        self.assertEqual(unselected["intent_digest"], limited["intent_digest"])
+        self.assertEqual(set(unselected["read_context"]), {"omitted.txt", "reference.txt"})
+        self.assertEqual(validate_plan(unselected), unselected)
+        self.assertEqual(validate_plan(limited), limited)
+        self.profile = self.configure(policy="include")
+        plan = self.prepare(request)
+        with self.fixture(plan, self.inspect_and_reply), self.assertRaises(CodeSenseiError) as context:
+            self.execute(request, plan)
+        self.assertEqual(context.exception.code, "provider_selection_transport_unsupported")
+        with self.assertRaises(CodeSenseiError):
+            self.configure(policy="exclude")
+        self.assert_no_calls()
+
+    def test_cli_prepares_selected_task_without_dispatch(self):
+        request = self.choose()
+        request_file = self.root / "request.json"
+        request_file.write_bytes(canonical_bytes(request))
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            result = main(["--state-dir", str(self.root / "state"), "--json", "prepare-provider-task",
+                           "codex", "--existing-state", "--request", str(request_file)])
+        self.assertEqual(result, 0)
+        self.assertEqual(json.loads(output.getvalue())["data"]["format"], "configured-provider-task-plan/3")
+        self.assertNotIn("omitted.txt", output.getvalue())
+        self.assert_no_calls()

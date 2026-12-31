@@ -19,6 +19,7 @@ import sys
 import time
 
 from .artifact_io import _parent, _unchanged_directories, read_regular, stage_regular
+from .configured_selection import PLAN_FORMAT
 from .errors import CodeSenseiError
 from .local_provider_tasks import task_limits_for, validate_plan
 from .process import ProcessBoundaryError, fingerprint, run_bounded
@@ -316,6 +317,18 @@ def _observe(plan, workspace, control, work_fd, control_fd, executable, *, deadl
             or git("ls-tree", "-r", "-z", "--full-tree", "HEAD") != _tree_bytes(plan)
             or canonical_bytes(before) != canonical_bytes(_inventory(work_fd))):
         _fail()
+    if plan["format"] == PLAN_FORMAT:
+        from .local_provider_runtime import _projected_git_objects
+
+        blobs, trees = _projected_git_objects({
+            path: snapshot for path, (_, snapshot) in _selected(plan).items() if snapshot is not None
+        })
+        expected = {f"{oid} blob".encode("ascii") for oid in blobs}
+        expected.update(f"{oid} tree".encode("ascii") for oid in trees)
+        expected.add(f"{head} commit".encode("ascii"))
+        objects = git("cat-file", "--batch-all-objects", "--batch-check=%(objectname) %(objecttype)").splitlines()
+        if len(objects) != len(expected) or set(objects) != expected:
+            _fail()
     orig_digest = plan["digest"] if original_plan_digest is None else original_plan_digest
     eff_digest = orig_digest if effective_plan_digest is None else effective_plan_digest
     return {"format": _FORMAT, "plan_digest": orig_digest,

@@ -24,7 +24,7 @@ from .validation import canonical_bytes, digest, loads
 _LIMIT = 1_048_576
 _ACTIVE = {"starting", "running", "interrupted"}
 _STATES = _ACTIVE | {"preflight", "prepared", "not_started", "blocked", "failed",
-                     "completed", "cancelled", "proposal_ready", "reserved"}
+                     "completed", "cancelled", "fixture_proposal_ready", "proposal_ready", "reserved"}
 
 
 def _fail(code="provider_control_invalid", *, uncertain=False):
