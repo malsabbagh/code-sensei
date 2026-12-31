@@ -21,7 +21,11 @@ from .context_preflight import (
 from .context_profiles import _ADVISORY_ROLES, _ROLES, SelectionPlan
 from .context_repair import FailureSubject, PeerReference
 from .errors import CodeSenseiError
-from .persona_workflow import ADVISORY_KIND, ADVISORY_OUTPUT_WIRE_SCHEMA
+from .persona_workflow import (
+    ADVISORY_KIND,
+    ADVISORY_OUTPUT_WIRE_SCHEMA,
+    project_advisory_reads,
+)
 from .sanitization import SanitizationSession
 from .staged_api import API_ROUTES
 from .staged_evidence import (
@@ -32,7 +36,11 @@ from .staged_evidence import (
     project_source_batches,
     read_exact_pinned_sources,
 )
-from .staged_workflow import _build_envelope, preflight_source_input
+from .staged_workflow import (
+    PREPARED_TASK_SCHEMA,
+    _build_envelope,
+    preflight_source_input,
+)
 from .validation import (
     MAX_DOCUMENT_BYTES,
     digest,
@@ -251,6 +259,9 @@ def acceptance_identity(task_input):
     return digest(task_input["acceptance_criteria"], exclude_digest=False)
 
 
+_SHORTEST_SANITIZATION_LABEL = len("<<CS_SSN_1>>")
+
+
 def _surviving_source_floor(text: str, projected: str) -> int:
     """Count lines that cannot disappear into a multiline substitution."""
     if text.count("\n") != projected.count("\n"):
@@ -264,7 +275,6 @@ def _surviving_source_floor(text: str, projected: str) -> int:
         if re.search(r"[\d)]$", left) and re.match(r"\(?\d", right):
             phone_lines.update((index, index + 1))
 
-    shortest_label = len("<<CS_SSN_1>>")
     total = 0
     for index, line in enumerate(original_lines):
         # Dense credentials can also span lines. An otherwise eligible line
@@ -272,7 +282,7 @@ def _surviving_source_floor(text: str, projected: str) -> int:
         # contributes that minimum, since redaction substitutes a nonempty label.
         if index in phone_lines or re.search(r'[\\\x00-\x1f]|[A-Za-z0-9+/=_-]{40}', line):
             continue
-        total += min(len(line.strip().encode("utf-8")), shortest_label)
+        total += min(len(line.strip().encode("utf-8")), _SHORTEST_SANITIZATION_LABEL)
     return total
 
 
@@ -363,6 +373,36 @@ def _alternative_input_floor(evidence, subject, mandatory, *, compact, task_scop
     return max((min(floors[path] for path in group) for group in groups if group), default=0)
 
 
+def _minimum_projected_value(value):
+    # Native sanitization preserves the structure of these prepared ports.
+    # A string can shrink if a previous stage has already learned its value.
+    if type(value) is str:
+        return " " * min(len(value.encode("utf-8")), _SHORTEST_SANITIZATION_LABEL)
+    if type(value) is list:
+        return [_minimum_projected_value(item) for item in value]
+    if type(value) is dict:
+        return {key: _minimum_projected_value(item) for key, item in value.items()}
+    return value
+
+
+def _known_advisory_reads(reads, task_input):
+    prepared_ports = {"prepared.task", "prepared.acceptance", "prepared.scope"}
+    known = tuple(port for port in reads if port in prepared_ports)
+    if not known:
+        return {}
+    projected = project_advisory_reads(known, prepared_task={**task_input, "schema": PREPARED_TASK_SCHEMA})
+    # Preparation deduplicates these fields before building the actual inputs.
+    for port, fields in (
+        ("prepared.task", ("data_restrictions",)),
+        ("prepared.acceptance", ("developer_checks",)),
+        ("prepared.scope", ("read_scope", "permitted_write_scope", "permitted_effects")),
+    ):
+        if port in projected:
+            for field in fields:
+                projected[port][field] = sorted(set(projected[port][field]))
+    return _minimum_projected_value(projected)
+
+
 class SelectedExecution:
     """Task-local stage evidence and admissions, with no cross-run cache."""
 
@@ -447,10 +487,13 @@ class SelectedExecution:
                 # JSON byte length. Quoting inside the API prompt can add bytes.
                 budget = replace(budget, framing_bytes=len(empty_wire) - len(b"{}"))
             budget = replace(budget, max_input_bytes=ceiling)
-            if is_advisory and "source.snippets" not in spec.get("reads", ()):
+            reads = spec.get("reads", ())
+            if is_advisory and "source.snippets" not in reads:
                 _build_envelope(
-                    stage=stage, subject={}, upstream=[], input_version=2, is_advisory=True,
-                    payload={"chat_history_included": False, "projected_reads": {}},
+                    stage=stage, upstream=[], input_version=2, is_advisory=True,
+                    subject={"repo": self.task_input["repository"], "base": self.base_commit, "head": None},
+                    payload={"chat_history_included": False,
+                             "projected_reads": _known_advisory_reads(reads, self.task_input)},
                     sanitizer=None, _packet_budget=budget,
                 )
                 continue
