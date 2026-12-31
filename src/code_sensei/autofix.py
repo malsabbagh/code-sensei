@@ -326,16 +326,23 @@ def sanitize_repair_context(context, *, task_scope, session=None, backend=None, 
 
 def propose(store, request, *, repository):
     """Reserve the original plan once. All duplicate or uncertain paths only read."""
-    refuse_unintegrated_provider()
-    refuse_opaque_outbound()
     validate_request(request)
     key = request["operation_key"]
     repository = repository_path(repository)
-    preflight = False
     try:
-        if store.setting(_OPERATION + key) is not None or store.setting(_SUBJECT + key) is not None:
-            return read(store, request, repository=repository)
-        preflight = True
+        recorded = store.setting(_OPERATION + key) is not None or store.setting(_SUBJECT + key) is not None
+    except CodeSenseiError:
+        return read(store, request, repository=repository)
+    except _STORAGE_ERRORS:
+        return _result(request, "held", "autofix_evidence_unavailable")
+    except _DOCUMENT_ERRORS:
+        return _result(request, "held", "autofix_history_conflict")
+    if recorded:
+        return read(store, request, repository=repository)
+    refuse_unintegrated_provider()
+    refuse_opaque_outbound()
+    preflight = True
+    try:
         require_fresh(request)
         provider = request["provider"]
         config = owner._configuration(store, provider)

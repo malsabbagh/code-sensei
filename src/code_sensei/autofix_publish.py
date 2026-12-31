@@ -158,8 +158,6 @@ def _reconcile(selected, owner, journal):
 def publish(owner, *, authorization, proposal, apply=False, push=False):
     """The caller supplies a trusted controller, never a transport in an input file."""
     require(type(apply) is bool and type(push) is bool and apply == push, "autofix_explicit_push_required")
-    if apply:
-        refuse_opaque_outbound()
     selected = subject(authorization, proposal, owner.keys,
                        delegation_key=owner.delegation_key() if delegated(authorization) else None)
     auth = selected.auth
@@ -167,8 +165,12 @@ def publish(owner, *, authorization, proposal, apply=False, push=False):
     try:
         if journal.get("claim") is not None:
             return _reconcile(selected, owner, journal)
-        if not apply:
-            return _result(auth, "held", "autofix_publication_unobserved")
+    except _FAILURES:
+        return _result(auth, "held", "autofix_write_unresolved")
+    if not apply:
+        return _result(auth, "held", "autofix_publication_unobserved")
+    refuse_opaque_outbound()
+    try:
         if selected.invalid_confirmation():
             return _result(auth, "refused", "autofix_grant_revoked")
         if not journal.insert("claim", {"authorization_sha256": selected.authorization_sha256}):

@@ -14,6 +14,7 @@ from unittest import mock
 import uuid
 
 from code_sensei import autofix, local_provider_runtime, staged_api, staged_cli, staged_runner
+from code_sensei.autofix_contract import load_request
 from code_sensei.errors import CodeSenseiError
 from code_sensei.outbound_privacy import outbound_privacy
 from code_sensei.session_sharing import SessionOwnershipRegistry, SharingLedger, SharingPolicy, export_selected
@@ -294,6 +295,9 @@ class FinalPrivacyTests(unittest.TestCase):
 
     def test_opaque_subprocess_routes_hold_before_side_effects(self):
         screen = _Screen()
+        root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="cs-privacy-opaque-"))).resolve()
+        store = self.enterContext(Store(root / "state"))
+        request = load_request(Path(__file__).with_name("fixtures") / "autofix" / "request.json")
         with (
             outbound_privacy(screen, require_clean=screen.clean),
             mock.patch.object(staged_cli, "run_bounded") as standalone_cli,
@@ -309,7 +313,7 @@ class FinalPrivacyTests(unittest.TestCase):
                 lambda: staged_runner._dispatch_codex(stage="Coder", model="fixture", envelope={}, timeout_seconds=5),
                 lambda: staged_runner._dispatch_claude_code(stage="Coder", model="fixture", envelope={}, timeout_seconds=5),
                 lambda: local_provider_runtime.run(None, "codex", request={}),
-                lambda: autofix.propose(None, {}, repository="."),
+                lambda: autofix.propose(store, request, repository=root / "repository"),
             ):
                 with self.assertRaises(CodeSenseiError) as caught:
                     unavailable()
