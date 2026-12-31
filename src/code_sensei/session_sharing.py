@@ -50,6 +50,7 @@ from .validation import MAX_DOCUMENT_BYTES, canonical_bytes, digest, loads_stage
 
 ShareMode = Literal["native-continuation", "sanitized-handoff"]
 ContentKind = Literal["artifact", "summary", "sanitized_context", "native_session"]
+_MAX_EXPORT_AUTHORIZATION_CHECKS = 3
 
 RETRACTION_DISCLOSURE = (
     "Revocation prevents subsequent authorized access; it does not retract copies already delivered to an authorized destination."
@@ -66,6 +67,13 @@ def _parse_utc(value: str, field_name: str) -> datetime:
     if parsed.utcoffset() is None or parsed.utcoffset().total_seconds() != 0:
         refuse("execution_sharing_unauthorized", f"{field_name} must use UTC offset zero.")
     return parsed
+
+
+def _require_export_unexpired(expires_at: datetime | None, now_utc: datetime | None) -> None:
+    if expires_at is not None:
+        current = datetime.now(timezone.utc) if now_utc is None else now_utc
+        if current >= expires_at:
+            refuse("execution_sharing_unauthorized", "Session sharing grant has expired.")
 
 
 @dataclass(frozen=True, slots=True)
@@ -285,12 +293,16 @@ class SharingLedger:
             os.close(fd)
 
     @contextmanager
-    def _lock_for_export(self, grant_id: str, verified: VerifiedPacket, packet: dict[str, Any]) -> Iterator[None]:
-        while True:
+    def _lock_for_export(
+        self, grant_id: str, verified: VerifiedPacket, packet: dict[str, Any],
+        *, expires_at: datetime | None, now_utc: datetime | None,
+    ) -> Iterator[None]:
+        for _ in range(_MAX_EXPORT_AUTHORIZATION_CHECKS):
             with self._locked():
                 self._refresh()
                 if grant_id in self._revoked:
                     refuse("execution_sharing_unauthorized", "Session sharing grant has been revoked.")
+                _require_export_unexpired(expires_at, now_utc)
                 generation = self._generation()
             # The authorizer can write to this ledger. Confirm outside the lock
             # and retry any wait or change before using the refreshed state.
@@ -299,6 +311,8 @@ class SharingLedger:
                 if acquired and self._generation() == generation:
                     yield
                     return
+            _require_export_unexpired(expires_at, now_utc)
+        refuse("execution_sharing_unauthorized", "Session sharing ledger could not be stabilized for export.")
 
     def record(
         self,
@@ -348,7 +362,9 @@ class SharingLedger:
         prepared = (
             _prepare_export(entry) if event == "exported" and _prepare_export is not None else None
         )
-        lock = self._locked() if prepared is None else self._lock_for_export(grant_id, *prepared)
+        lock = self._locked() if prepared is None else self._lock_for_export(
+            grant_id, *prepared, expires_at=_export_expires_at, now_utc=_now_utc,
+        )
         with lock:
             if prepared is None and (_refresh_first or event == "exported"):
                 self._refresh()
@@ -359,10 +375,7 @@ class SharingLedger:
                     verified, packet = prepared
                     if stage_wire_bytes(packet) != verified.wire:
                         refuse("outbound_privacy_changed", "Outbound privacy verification refused the operation.")
-                if _export_expires_at is not None:
-                    current = datetime.now(timezone.utc) if _now_utc is None else _now_utc
-                    if current >= _export_expires_at:
-                        refuse("execution_sharing_unauthorized", "Session sharing grant has expired.")
+                _require_export_unexpired(_export_expires_at, _now_utc)
             self._entries.append(entry)
             self._persist()
             return entry
