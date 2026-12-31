@@ -274,18 +274,7 @@ class CoreProviderTests(unittest.TestCase):
             ledger = reopened.setting(ledger_key(self.run))
             reference = ledger["rates_blob_sha256"]
             self.assertEqual(reference, ledger["rates_sha256"])
-            saved_rates = reopened.get_blob(reference)
-            self.assertEqual(saved_rates, canonical_bytes(rates))
-            retained = reopened.blob_root / reference
-            retained.write_bytes(b'{"rates":[],"version":1}')
-            try:
-                with self.assertRaises(CodeSenseiError) as corrupt:
-                    reconcile_original(reopened, self.run, "lost-response", not_sent=False, usage=usage)
-                self.assertEqual(corrupt.exception.code, "provider_contract_rate_evidence_unavailable")
-                self.assertEqual(corrupt.exception.effect_outcome, "unknown")
-                self.assertEqual(inspect_provider_usage(reopened, self.run), before)
-            finally:
-                retained.write_bytes(saved_rates)
+            self.assertEqual(reopened.get_blob(reference), canonical_bytes(rates))
 
             reconcile_original(reopened, self.run, "lost-response", not_sent=False, usage=usage)
             after = inspect_provider_usage(reopened, self.run)
@@ -299,6 +288,63 @@ class CoreProviderTests(unittest.TestCase):
             self.assertEqual(after["receipts"][1]["corrects"], before["receipts"][0]["event"])
             reconcile_original(reopened, self.run, "lost-response", not_sent=False, usage=usage)
             self.assertEqual(inspect_provider_usage(reopened, self.run), after)
+
+    def test_unavailable_rates_do_not_hold_verified_reconciliation(self):
+        counters = {"input_tokens": 10, "output_tokens": 6}
+        reported = {"provider": "openai", "usage": counters}
+        cases = (
+            ("measured-missing", {**reported, "total_cost_usd": "0.125"}, "0.125", 0, False),
+            ("no-usage", "unknown", "0", 1, False),
+            ("estimate-missing", reported, "0", 1, True),
+            ("estimate-corrupt", reported, "0", 1, True),
+        )
+
+        def lost_response(*_args, on_spawn, **_kwargs):
+            on_spawn(None)
+            raise ProcessBoundaryError("fixture lost its response", effect_outcome="uncertain")
+
+        for label, usage, measured, unknown, needs_rates in cases:
+            with self.subTest(case=label):
+                self.run = str(uuid.uuid4())
+                rates = {"version": 1, "rates": [{
+                    "provider": "openai", "model": MODEL, "currency": "USD",
+                    "rate_version": label, "per_token": {"input": "0.02", "output": "0.05"},
+                }]}
+                with self._scope(rates=rates):
+                    route = self._native_descriptor()
+                    with (
+                        mock.patch.object(staged_api, "run_bounded", side_effect=lost_response),
+                        stage_attempt("ImplementationPlanner", "lost-response"),
+                        self.assertRaises(CodeSenseiError),
+                    ):
+                        self._api(route)
+                original = inspect_provider_usage(self.store, self.run)
+                reference = self.store.setting(ledger_key(self.run))["rates_blob_sha256"]
+                retained = self.store.blob_root / reference
+                if label == "estimate-corrupt":
+                    retained.write_bytes(b'{"rates":[],"version":1}')
+                else:
+                    retained.unlink()
+
+                with mock.patch.object(self.store, "get_blob", wraps=self.store.get_blob) as lookup:
+                    reconcile_original(self.store, self.run, "lost-response", not_sent=False, usage=usage)
+                    if needs_rates:
+                        lookup.assert_called_once_with(reference)
+                    else:
+                        lookup.assert_not_called()
+
+                report = inspect_provider_usage(self.store, self.run)
+                self.assertEqual((report["held"], report["acknowledged"], report["unknown_cost"]),
+                                 (0, 1, unknown))
+                self.assertEqual((report["measured_usd"], report["estimated_usd"]), (measured, "0"))
+                self.assertEqual(report["estimates"], [])
+                expected_units = {} if usage == "unknown" else {"input": 10, "output": 6}
+                self.assertEqual(report["observed_units"], expected_units)
+                self.assertEqual(report["receipts"][0], original["receipts"][0])
+                self.assertEqual(report["effective_receipts"], [report["receipts"][1]])
+                self.assertEqual(report["receipts"][1]["corrects"], original["receipts"][0]["event"])
+                reconcile_original(self.store, self.run, "lost-response", not_sent=False, usage=usage)
+                self.assertEqual(inspect_provider_usage(self.store, self.run), report)
 
     def test_native_cli_fixture_parity_and_live_gate(self):
         wire = json.dumps({"response": json.dumps({"summary": "synthetic reply"}),

@@ -294,8 +294,13 @@ class FinalPrivacyTests(unittest.TestCase):
 
     def test_opaque_subprocess_routes_hold_before_side_effects(self):
         screen = _Screen()
-        with outbound_privacy(screen, require_clean=screen.clean), \
-                mock.patch.object(staged_cli, "run_bounded") as process_owner:
+        with (
+            outbound_privacy(screen, require_clean=screen.clean),
+            mock.patch.object(staged_cli, "run_bounded") as standalone_cli,
+            mock.patch.object(staged_runner, "run_bounded") as staged_owner,
+            mock.patch.object(local_provider_runtime, "_process") as configured_owner,
+            mock.patch.object(local_provider_runtime, "run_once") as autofix_owner,
+        ):
             for unavailable in (
                 lambda: staged_cli.dispatch_stage_cli("gemini-cli", "fixture", "", SCHEMA, timeout_seconds=5,
                                                        max_input_bytes=4096, effort=None),
@@ -309,7 +314,10 @@ class FinalPrivacyTests(unittest.TestCase):
                 with self.assertRaises(CodeSenseiError) as caught:
                     unavailable()
                 self.assertEqual(caught.exception.code, "outbound_privacy_unsupported")
-            process_owner.assert_not_called()
+            standalone_cli.assert_not_called()
+            staged_owner.assert_not_called()
+            configured_owner.assert_not_called()
+            autofix_owner.assert_not_called()
 
     def test_downgrade_of_interrupted_stage_is_refused(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="cs-privacy-downgrade-")))

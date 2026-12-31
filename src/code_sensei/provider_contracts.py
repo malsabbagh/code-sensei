@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -215,7 +215,7 @@ class Intent:
                 _refuse("provider_contract_ledger_conflict", outcome="unknown")
             if row["state"] == "reserved" and state == "unknown":
                 state = "not_sent"
-            _record(row, self.scope.run_id, state, usage, self.scope.rates)
+            _record(row, self.scope.run_id, state, usage, lambda: _rates(loads(self.scope.rates)))
             _store_document(db, self.scope.run_id, ledger)
 
 
@@ -330,8 +330,8 @@ def _billable(units: dict) -> dict:
     return counts
 
 
-def _estimate(row: dict, units: dict, rates: bytes) -> dict | None:
-    match = next((rate for rate in _rates(loads(rates))
+def _estimate(row: dict, units: dict, rates: list[dict]) -> dict | None:
+    match = next((rate for rate in rates
                   if (rate["provider"], rate["model"]) == (row["provider"], row["model"])), None)
     if match is None:
         return None
@@ -349,7 +349,10 @@ def _estimate(row: dict, units: dict, rates: bytes) -> dict | None:
                 "currency": "USD", "rate_version": match["rate_version"]}
 
 
-def _record(row: dict, run_id: str, state: str, usage: dict | str, rates: bytes, *, correction: bool = False) -> None:
+def _record(
+    row: dict, run_id: str, state: str, usage: dict | str, load_rates: Callable[[], list[dict]],
+    *, correction: bool = False,
+) -> None:
     row["state"] = state
     if state == "not_sent":
         return
@@ -374,7 +377,7 @@ def _record(row: dict, run_id: str, state: str, usage: dict | str, rates: bytes,
             receipt.update(source="provider", currency="USD", amount=amount)
         elif units:
             receipt["source"] = "provider"
-            estimated = _estimate(row, units, rates)
+            estimated = _estimate(row, units, load_rates())
             if estimated is not None:
                 row["estimate"] = estimated
     row["receipt"] = receipt
@@ -389,19 +392,15 @@ def proven_no_dispatch(store: Any, run_id: str, native_operation_id: str) -> boo
     return row is None or row["state"] == "not_sent"
 
 
-def _original_rates(store: Any, ledger: dict) -> bytes:
-    if "rates_blob_sha256" not in ledger:
-        # Older ledgers retained only a digest. Their prices cannot be recovered.
-        return _EMPTY_RATES
-    reference = ledger["rates_blob_sha256"]
+def _original_rates(store: Any, ledger: dict) -> list[dict]:
+    """Use only verified original prices for advisory estimates."""
+    reference = ledger.get("rates_blob_sha256")
     if type(reference) is not str or reference != ledger.get("rates_sha256"):
-        _refuse("provider_contract_rate_evidence_unavailable", outcome="unknown")
+        return []
     try:
-        rates = store.get_blob(reference)
-        _rates(loads(rates))
-    except CodeSenseiError:
-        _refuse("provider_contract_rate_evidence_unavailable", outcome="unknown")
-    return rates
+        return _rates(loads(store.get_blob(reference)))
+    except (CodeSenseiError, OSError):
+        return []
 
 
 def reconcile_original(store: Any, run_id: str, native_operation_id: str, *, not_sent: bool,
@@ -419,8 +418,10 @@ def reconcile_original(store: Any, run_id: str, native_operation_id: str, *, not
             _refuse("provider_contract_ledger_conflict", outcome="unknown")
         if not_sent and row.get("receipt") is not None:
             row["prior_receipt"] = row.pop("receipt")
-        rates = _EMPTY_RATES if not_sent else _original_rates(store, ledger)
-        _record(row, run_id, "not_sent" if not_sent else "acknowledged", usage, rates, correction=True)
+        _record(
+            row, run_id, "not_sent" if not_sent else "acknowledged", usage,
+            lambda: _original_rates(store, ledger), correction=True,
+        )
         _store_document(db, run_id, ledger)
 
 
