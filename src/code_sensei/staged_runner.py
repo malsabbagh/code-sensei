@@ -52,7 +52,10 @@ from .delivery_integrity import (
 )
 from .errors import CodeSenseiError
 from .llm_routing import CodeRouteOverrides, provider_resolution_request
-from .outbound_privacy import bind_privacy_task, privacy_enabled, refuse_opaque_outbound, verify_packet
+from .outbound_privacy import (
+    bind_privacy_task, privacy_enabled, refuse_opaque_outbound, staged_run_privacy_key,
+    staged_run_requires_privacy, verify_packet,
+)
 from .persona_workflow import (
     ADVISORY_KIND,
     ADVISORY_OUTPUT_WIRE_SCHEMA,
@@ -340,10 +343,6 @@ def _live_run_key(run_id: str) -> str:
 
 def _live_op_key(operation_key: str) -> str:
     return f"{_LIVE_OP_SETTING_PREFIX}{operation_key}"
-
-
-def _privacy_run_key(run_id: str) -> str:
-    return f"staged-outbound-privacy:{run_id}"
 
 
 def _live_cache_key(run_id: str) -> str:
@@ -3419,8 +3418,7 @@ def _run_staged_workflow(
     invocation = _invocation_limits(invocation, timeout_seconds)
     timeout_seconds = invocation.get("timeout_seconds", DEFAULT_STAGE_TIMEOUT)
 
-    protected = _privacy_run_key(run_id)
-    protected_run = store.setting(protected) is not None
+    protected_run = staged_run_requires_privacy(store, run_id)
     if protected_run and store.setting(_live_run_key(run_id)) is None:
         _refuse("outbound_privacy_recovery_required", "Protected run cannot redispatch without its original privacy session.")
     if privacy_enabled() and not protected_run and (
@@ -3561,7 +3559,7 @@ def _run_staged_workflow(
     base_cache: dict[str, dict[str, Any]] = {}
     base_verified_pass = False
     if base_run_id is not None:
-        if store.setting(_privacy_run_key(base_run_id)) is not None:
+        if staged_run_requires_privacy(store, base_run_id):
             _refuse("outbound_privacy_unsupported", "Protected runs cannot seed reusable stage caches.")
         base_journal = store.setting(_ckpt_key(base_run_id)) or {}
         if "context_authority" in base_journal:
@@ -3703,7 +3701,7 @@ def _run_staged_workflow(
 
         if privacy_enabled():
             db.execute("INSERT OR IGNORE INTO settings VALUES (?,?)",
-                       (protected, canonical_bytes({"mode": "required"}).decode()))
+                       (staged_run_privacy_key(run_id), canonical_bytes({"mode": "required"}).decode()))
         if provider_ledger is not None:
             db.execute("INSERT INTO settings VALUES (?,?)",
                        (ledger_key(run_id), canonical_bytes(provider_ledger).decode()))
@@ -5574,7 +5572,7 @@ def reconcile_staged_workflow(
     context_authority = context_receipts.authority_document(context_checkpoint)
     refuse_opaque_outbound()
     refuse_unintegrated_provider()
-    if store.setting(_privacy_run_key(run_id)) is not None and store.setting(_live_run_key(run_id)) is None:
+    if staged_run_requires_privacy(store, run_id) and store.setting(_live_run_key(run_id)) is None:
         _refuse("outbound_privacy_recovery_required", "Protected run cannot redispatch without its original privacy session.")
 
     norm_config = validate_stage_config(config)
@@ -5661,7 +5659,7 @@ def reconcile_staged_workflow(
                         }
                     raise
 
-        if store.setting(_privacy_run_key(run_id)) is not None and store.setting(_live_run_key(run_id)) is None:
+        if staged_run_requires_privacy(store, run_id) and store.setting(_live_run_key(run_id)) is None:
             _refuse("outbound_privacy_recovery_required", "Protected run cannot redispatch without its original privacy session.")
 
         now_epoch = int(time.time())

@@ -16,12 +16,14 @@ from unittest.mock import patch
 
 from code_sensei import local_provider_runtime as owner
 from code_sensei import local_provider_workspace as workspace_owner
+from code_sensei import workspace_checkpoint
 from code_sensei.api import RunService
 from code_sensei.cli import main
 from code_sensei.configured_selection import selection_fixture
 from code_sensei.context_contracts import ContextRequest, PinnedFile, PinnedInventory, SelectionManifest
 from code_sensei.errors import CodeSenseiError
 from code_sensei.local_provider_tasks import validate_plan
+from code_sensei.store import Store
 from code_sensei.validation import canonical_bytes, digest
 from test_local_provider_adapters import configuration
 
@@ -161,6 +163,12 @@ class ConfiguredVisibilityTests(unittest.TestCase):
         self.assertEqual(self.git(workspace, "rev-list", "--count", "--all"), "1")
         for source_commit in (self.base, self.past):
             self.assertNotEqual(self.git(workspace, "cat-file", "-e", source_commit, required=False).returncode, 0)
+        excluded_preimages = ((self.base, "omitted.txt"), (self.past, "past.txt"),
+                              (self.base, "private-reference.txt"))
+        for revision, path in excluded_preimages:
+            source_blob = self.git(self.repo, "rev-parse", "--verify", f"{revision}:{path}")
+            lookup = self.git(workspace, "cat-file", "-e", source_blob, required=False)
+            self.assertNotEqual(lookup.returncode, 0, f"staged Git contains the source blob for {path}")
         visible = packet["request"]["read_context"]
         self.assertEqual(set(visible), {expected_path})
         for path, snapshot in visible.items():
@@ -323,3 +331,32 @@ class ConfiguredVisibilityTests(unittest.TestCase):
         self.assertEqual(json.loads(output.getvalue())["data"]["format"], "configured-provider-task-plan/3")
         self.assertNotIn("omitted.txt", output.getvalue())
         self.assert_no_calls()
+
+
+@unittest.skipUnless(os.name == "posix", "Workspace owner requires POSIX")
+class WorkspacePrivacyMarkerTests(unittest.TestCase):
+    def test_existing_marker_blocks_export_without_loading_staged_runner(self):
+        with tempfile.TemporaryDirectory() as directory:
+            workspace = Path(directory).resolve() / "workspace"
+            run_id = "synthetic-protected-run"
+            registered = workspace_checkpoint.init_code_run_workspace(
+                workspace, repository_id="github:fixture/synthetic", native_run_id=run_id, subject_ref="f" * 64,
+            )
+            # Simulate a run admitted before the marker helper moved.
+            with Store(registered["state_dir"]) as store:
+                store.set_setting(f"staged-outbound-privacy:{run_id}", {"mode": "required"})
+
+            original_import = __import__
+
+            def guard_import(name, *args, **kwargs):
+                self.assertNotIn(name, {"staged_runner", "code_sensei.staged_runner"})
+                return original_import(name, *args, **kwargs)
+
+            with (patch("builtins.__import__", side_effect=guard_import),
+                  patch.object(workspace_checkpoint, "_map_staged_export") as prepare_export,
+                  self.assertRaises(CodeSenseiError) as caught):
+                workspace_checkpoint.export_code_run_to_workspace(workspace, run_namespace=registered["run_namespace"])
+            self.assertEqual(caught.exception.code, "outbound_privacy_unsupported")
+            self.assertEqual(caught.exception.message, "Protected runs cannot export through this workspace route.")
+            self.assertEqual(caught.exception.exit_code, 3)
+            prepare_export.assert_not_called()
