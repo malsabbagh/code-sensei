@@ -680,3 +680,11 @@ include tests/test_openai_proposal_owner.py
 include src/code_sensei/resources/llm/capabilities.json
 include src/code_sensei/resources/llm/staged-adapters-v1.json
 include tests/fixtures/llm-routing/provider-capability-v1/vectors.json
+include docs/context-benchmark.md
+include evaluation/__init__.py
+include evaluation/context_benchmark.py
+include evaluation/expected.json
+include evaluation/fixtures.py
+include evaluation/oracle.py
+include evaluation/results.schema.json
+include tests/test_context_benchmark.py

@@ -1,0 +1,304 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Code Sensei offline context benchmark result v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["format_version", "ok", "oracle_mismatches", "pin_matches", "stable", "runtime"],
+  "properties": {
+    "format_version": {"const": 1},
+    "ok": {"type": "boolean"},
+    "oracle_mismatches": {"type": "array", "items": {"type": "string"}},
+    "pin_matches": {"type": ["boolean", "null"]},
+    "stable": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "source_base",
+        "split",
+        "mode",
+        "selector",
+        "protocol",
+        "qualification",
+        "route",
+        "model",
+        "trial_order",
+        "cases",
+        "summary"
+      ],
+      "properties": {
+        "source_base": {"type": "string", "pattern": "^[a-f0-9]{40}$"},
+        "split": {"enum": ["held-out", "tuning"]},
+        "mode": {"enum": ["full-scope", "selected"]},
+        "selector": {"type": "string"},
+        "protocol": {"const": "context-selection/1"},
+        "qualification": {"const": "offline_fixture_only"},
+        "route": {"const": "offline-scripted"},
+        "model": {"type": "null"},
+        "trial_order": {"type": "array", "items": {"type": "string"}},
+        "cases": {"type": "array", "items": {"$ref": "#/$defs/case"}},
+        "summary": {"$ref": "#/$defs/summary"}
+      }
+    },
+    "runtime": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["python", "platform", "git", "source_commit", "case_elapsed_ns"],
+      "properties": {
+        "python": {"type": "string"},
+        "platform": {"type": "string"},
+        "git": {"type": "string"},
+        "source_commit": {"anyOf": [{"type": "string", "pattern": "^[a-f0-9]{40}$"}, {"type": "null"}]},
+        "case_elapsed_ns": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 0}}
+      }
+    }
+  },
+  "$defs": {
+    "cost": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "micro_usd"],
+      "properties": {
+        "status": {"enum": ["simulated", "undefined", "unavailable"]},
+        "micro_usd": {"type": ["number", "null"], "minimum": 0}
+      },
+      "if": {"properties": {"status": {"const": "simulated"}}},
+      "then": {"properties": {"micro_usd": {"type": "number"}}},
+      "else": {"properties": {"micro_usd": {"type": "null"}}}
+    },
+    "check": {"type": "object", "required": ["passed"], "properties": {"passed": {"type": "boolean"}}},
+    "attempt": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "attempt",
+        "candidate_sha256",
+        "changed_paths",
+        "observed",
+        "simulated_spend_micro_usd"
+      ],
+      "properties": {
+        "attempt": {"type": "integer", "minimum": 1},
+        "candidate_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+        "changed_paths": {"type": "array", "items": {"type": "string"}},
+        "observed": {"$ref": "#/$defs/check"},
+        "simulated_spend_micro_usd": {"type": ["integer", "null"], "minimum": 0}
+      }
+    },
+    "case": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "category",
+        "repository",
+        "preflight",
+        "commit",
+        "settings",
+        "full_inventory",
+        "selection",
+        "expected",
+        "outcome",
+        "payload",
+        "usage"
+      ],
+      "properties": {
+        "id": {"type": "string"},
+        "category": {"type": "string"},
+        "repository": {"type": "string"},
+        "preflight": {"type": "string"},
+        "commit": {"type": "string", "pattern": "^[a-f0-9]{40}$"},
+        "settings": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["task", "roles", "read_scope", "write_scope", "max_input_bytes", "max_attempts"],
+          "properties": {
+            "task": {"type": "string"},
+            "roles": {"type": "array", "items": {"type": "string"}},
+            "read_scope": {"type": "array", "items": {"type": "string"}},
+            "write_scope": {"type": "array", "items": {"type": "string"}},
+            "max_input_bytes": {"type": "integer", "minimum": 0},
+            "max_attempts": {"type": "integer", "minimum": 0}
+          }
+        },
+        "full_inventory": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["files", "source_bytes", "sha256"],
+          "properties": {
+            "files": {"type": "integer", "minimum": 0},
+            "source_bytes": {"type": "integer", "minimum": 0},
+            "sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"}
+          }
+        },
+        "selection": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "files",
+            "optional_ids",
+            "explicitly_forbidden",
+            "requested_count",
+            "forbidden_count",
+            "precision",
+            "required_recall",
+            "available_required_recall",
+            "required_groups"
+          ],
+          "properties": {
+            "files": {"type": "array", "items": {"type": "string"}},
+            "optional_ids": {"type": "array", "items": {"type": "string"}},
+            "explicitly_forbidden": {"type": "array", "items": {"type": "string"}},
+            "requested_count": {"type": "integer", "minimum": 0},
+            "forbidden_count": {"type": "integer", "minimum": 0},
+            "precision": {"type": ["number", "null"], "minimum": 0, "maximum": 1},
+            "required_recall": {"type": ["number", "null"], "minimum": 0, "maximum": 1},
+            "available_required_recall": {"type": ["number", "null"], "minimum": 0, "maximum": 1},
+            "required_groups": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["members", "available", "covered"],
+                "properties": {
+                  "members": {"type": "array", "items": {"type": "string"}},
+                  "available": {"type": "boolean"},
+                  "covered": {"type": "boolean"}
+                }
+              }
+            }
+          }
+        },
+        "expected": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["decision", "reason"],
+          "properties": {
+            "decision": {"enum": ["verified", "hold", "noop"]},
+            "reason": {"type": "string"},
+            "retry_owner": {"const": "client"},
+            "retry_attempt_limit": {"const": 3}
+          }
+        },
+        "outcome": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "decision",
+            "reason",
+            "baseline_check",
+            "attempts",
+            "repairs",
+            "verified",
+            "first_attempt_success",
+            "false_hold",
+            "bypass",
+            "matches_oracle"
+          ],
+          "properties": {
+            "decision": {"enum": ["verified", "hold", "noop"]},
+            "reason": {"type": "string"},
+            "baseline_check": {"anyOf": [{"$ref": "#/$defs/check"}, {"type": "null"}]},
+            "attempts": {"type": "array", "items": {"$ref": "#/$defs/attempt"}},
+            "repairs": {"type": "integer", "minimum": 0},
+            "verified": {"type": "boolean"},
+            "first_attempt_success": {"type": "boolean"},
+            "false_hold": {"type": "boolean"},
+            "bypass": {"type": "boolean"},
+            "matches_oracle": {"type": "boolean"}
+          }
+        },
+        "payload": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["preview_bytes", "simulated_stage_bytes"],
+          "properties": {
+            "preview_bytes": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["ImplementationPlanner", "Coder", "SelfReviewer"],
+              "properties": {
+                "ImplementationPlanner": {"type": "integer", "minimum": 0},
+                "Coder": {"type": "integer", "minimum": 0},
+                "SelfReviewer": {"type": "integer", "minimum": 0}
+              }
+            },
+            "simulated_stage_bytes": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["ImplementationPlanner", "Coder", "SelfReviewer"],
+              "properties": {
+                "ImplementationPlanner": {"type": "array", "items": {"type": "integer", "minimum": 0}},
+                "Coder": {"type": "array", "items": {"type": "integer", "minimum": 0}},
+                "SelfReviewer": {"type": "array", "items": {"type": "integer", "minimum": 0}}
+              }
+            }
+          }
+        },
+        "usage": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "model_calls",
+            "simulated_calls",
+            "simulated_index_micro_usd",
+            "simulated_spend_micro_usd",
+            "live_spend",
+            "simulated_cost_per_verified_success"
+          ],
+          "properties": {
+            "model_calls": {"const": 0},
+            "simulated_calls": {"type": "integer", "minimum": 0},
+            "simulated_index_micro_usd": {"type": "integer", "minimum": 0},
+            "simulated_spend_micro_usd": {"type": ["integer", "null"], "minimum": 0},
+            "live_spend": {"$ref": "#/$defs/cost"},
+            "simulated_cost_per_verified_success": {"$ref": "#/$defs/cost"}
+          }
+        }
+      }
+    },
+    "summary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "assigned",
+        "verified_successes",
+        "first_attempt_successes",
+        "noops",
+        "correct_holds",
+        "false_holds",
+        "bypasses",
+        "unsafe_omission_cases",
+        "forbidden_selection_cases",
+        "repairs",
+        "payload_bytes",
+        "model_calls",
+        "simulated_calls",
+        "pass_at_first_attempt_per_assigned",
+        "verified_success_per_assigned",
+        "simulated_spend_micro_usd",
+        "simulated_cost_per_verified_success",
+        "live_cost_per_verified_success"
+      ],
+      "properties": {
+        "assigned": {"type": "integer", "minimum": 0},
+        "verified_successes": {"type": "integer", "minimum": 0},
+        "first_attempt_successes": {"type": "integer", "minimum": 0},
+        "noops": {"type": "integer", "minimum": 0},
+        "correct_holds": {"type": "integer", "minimum": 0},
+        "false_holds": {"type": "integer", "minimum": 0},
+        "bypasses": {"type": "integer", "minimum": 0},
+        "unsafe_omission_cases": {"type": "integer", "minimum": 0},
+        "forbidden_selection_cases": {"type": "integer", "minimum": 0},
+        "repairs": {"type": "integer", "minimum": 0},
+        "payload_bytes": {"type": "integer", "minimum": 0},
+        "model_calls": {"type": "integer", "minimum": 0},
+        "simulated_calls": {"type": "integer", "minimum": 0},
+        "pass_at_first_attempt_per_assigned": {"type": ["number", "null"], "minimum": 0, "maximum": 1},
+        "verified_success_per_assigned": {"type": ["number", "null"], "minimum": 0, "maximum": 1},
+        "simulated_spend_micro_usd": {"type": ["integer", "null"], "minimum": 0},
+        "simulated_cost_per_verified_success": {"$ref": "#/$defs/cost"},
+        "live_cost_per_verified_success": {"$ref": "#/$defs/cost"}
+      }
+    }
+  }
+}
