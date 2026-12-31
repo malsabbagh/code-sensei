@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import unittest
 from importlib.resources import files
@@ -55,8 +56,10 @@ class ContextContractTests(unittest.TestCase):
         resource = files("code_sensei.resources").joinpath("schemas", "context-v1", "selection-manifest.schema.json")
         validator = Draft202012Validator(loads(resource.read_bytes()))
         selected = next(row for row in self.manifest_doc["evidence"] if row["disposition"] == "selected")
-        for changes in ({"coverage": "unavailable", "sha256": None}, {"coverage": "unavailable"},
-                        {"coverage": "omitted"}, {"sha256": None}):
+        for changes in (
+            {"coverage": "unavailable", "sha256": None}, {"coverage": "unavailable"}, {"coverage": "omitted"},
+            {"sha256": None}, {"reason": "source_unavailable"}, {"reason": "not_selected"},
+        ):
             with self.subTest(changes=changes):
                 document = {**self.manifest_doc, "evidence": [selected | changes]}
                 self.assertFalse(validator.is_valid(document))
@@ -71,10 +74,33 @@ class ContextContractTests(unittest.TestCase):
         manifest = self.seal(rows).to_document()
         validator.validate(manifest)
         missing = next(row for row in manifest["evidence"] if row["disposition"] == "missing")
-        for changes in ({"coverage": "complete"}, {"sha256": "a" * 64}, {"bytes": 1}):
+        for changes in ({"coverage": "complete"}, {"sha256": "a" * 64}, {"bytes": 1}, {"reason": "not_selected"}):
             with self.subTest(changes=changes):
                 evidence = [row | changes if row == missing else row for row in manifest["evidence"]]
                 self.assertFalse(validator.is_valid(manifest | {"evidence": evidence}))
+
+    def test_packaged_schema_requires_omitted_excluded_evidence(self):
+        resource = files("code_sensei.resources").joinpath("schemas", "context-v1", "selection-manifest.schema.json")
+        validator = Draft202012Validator(loads(resource.read_bytes()))
+        validator.validate(self.manifest_doc)
+        excluded = next(row for row in self.manifest_doc["evidence"] if row["disposition"] == "excluded")
+        for changes in (
+            {"coverage": "complete"}, {"coverage": "unavailable"}, {"sha256": "a" * 64}, {"bytes": 1},
+            {"reason": "selected_for_task"}, {"reason": "source_unavailable"},
+        ):
+            with self.subTest(changes=changes):
+                evidence = [row | changes if row == excluded else row for row in self.manifest_doc["evidence"]]
+                self.assertFalse(validator.is_valid(self.manifest_doc | {"evidence": evidence}))
+
+    def test_empty_required_file_can_be_selected(self):
+        path = "tests/test_service.py"
+        request = ContextRequest.seal(self.request_body(required_reads=[*self.request_doc["required_reads"], path]))
+        pin = PinnedFile(hashlib.sha256(b"").hexdigest(), 0)
+        self.files[path] = pin
+        rows = self.rows()
+        required = next(row for row in rows if row["path"] == path)
+        required.update(reason="required_read", sha256=pin.sha256, bytes=pin.bytes)
+        self.seal(rows, request).require_ready()
 
     def test_canonical_order_and_identity_boundaries(self):
         reordered = {key: list(reversed(value)) if isinstance(value, list) else value

@@ -139,10 +139,26 @@
             },
             "sha256": {
               "$ref": "#/$defs/sha"
+            },
+            "reason": {
+              "enum": [
+                "required_read",
+                "edit_baseline",
+                "full_inventory",
+                "selected_for_task"
+              ]
             }
           }
         },
         "else": {
+          "properties": {
+            "sha256": {
+              "type": "null"
+            },
+            "bytes": {
+              "const": 0
+            }
+          },
           "if": {
             "properties": {
               "disposition": {
@@ -155,11 +171,18 @@
               "coverage": {
                 "const": "unavailable"
               },
-              "sha256": {
-                "type": "null"
+              "reason": {
+                "const": "source_unavailable"
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "coverage": {
+                "const": "omitted"
               },
-              "bytes": {
-                "const": 0
+              "reason": {
+                "const": "not_selected"
               }
             }
           }
