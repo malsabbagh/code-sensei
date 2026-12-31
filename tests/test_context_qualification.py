@@ -277,6 +277,7 @@ class ContextQualificationTests(unittest.TestCase):
         graph = SimpleNamespace(identity="a" * 64)
         hit = {"status": "hit", "reason": "tree_hit"}
         bypass = {"status": "bypassed", "reason": "no_cache"}
+        binding = {"grant": object()}
         for number, phase in ((None, "clean"), (None, "cache_hit_in_bypass"),
                               (1, "warm"), (2, "no_cache"), (3, "rollback_full")):
             with self.subTest(phase=phase):
@@ -289,14 +290,19 @@ class ContextQualificationTests(unittest.TestCase):
                 with (patch.object(trial, "CASES", [case]),
                       patch.object(trial, "_environment", return_value={}),
                       patch.object(trial, "_privacy_control", return_value={"passed": True}),
-                      patch.object(trial, "_tuning_control", return_value={}),
+                      patch.object(trial, "_tuning_control", return_value={}) as tuning,
+                      patch.object(trial, "_index_binding", return_value=binding),
                       patch.object(trial, "_index", side_effect=index_results) as index,
                       patch.object(trial, "_observe", side_effect=[(chosen, row) for row in reruns]),
                       patch.object(benchmark, "benchmark", return_value={"ok": True, "stable": self.baseline})):
                     result = trial.run(selected=True)
                 self.assertEqual(index.call_args_list[-1].kwargs, {"no_cache": True})
+                self.assertEqual(tuning.call_args.args[-1], [index.call_args_list[1].args])
                 current = result["native"][case.id]
                 rollback = result["controls"]["rollback_full"]
+                row = result["benchmark"]["cases"][0]
+                self.assertTrue(row["outcome"]["verified"])
+                self.assertGreater(row["usage"]["simulated_calls"], 0)
                 if number is not None:
                     self.assertIn(phase + "_final_packet_changed", current["regressions"])
                 if phase == "cache_hit_in_bypass":
@@ -411,16 +417,25 @@ class ContextQualificationTests(unittest.TestCase):
             options = {"selected": True, "graph": SimpleNamespace(identity="7" * 64)}
             with patch.object(trial, "_ranker", side_effect=lambda _graph: CountingRanker()):
                 with patch("code_sensei.context_profiles.select_context", side_effect=capture_plan):
-                    _, good = trial._observe(*arguments, **options)
+                    good_paths, good = trial._observe(*arguments, **options)
                 with patch("code_sensei.context_profiles.select_context", return_value=plans[0]):
-                    _, bypassed = trial._observe(*arguments, **options)
+                    bypassed_paths, bypassed = trial._observe(*arguments, **options)
                 with patch("code_sensei.context_profiles.select_context", side_effect=rank_twice):
-                    _, repeated = trial._observe(*arguments, **options)
+                    repeated_paths, repeated = trial._observe(*arguments, **options)
         self.assertEqual((good["status"], good["rank_calls"], good["regressions"]), ("ready", 1, []))
-        for observation, calls in ((bypassed, 0), (repeated, 2)):
+        admitted = trial.benchmark.run_case(case, commit, files, trial._adapter(commit, good_paths, good))
+        self.assertTrue(admitted["outcome"]["verified"])
+        self.assertGreater(admitted["usage"]["simulated_calls"], 0)
+        for paths, observation, calls in ((bypassed_paths, bypassed, 0), (repeated_paths, repeated, 2)):
             self.assertEqual(trial.planner_identity(observation), trial.planner_identity(good))
             self.assertEqual(observation["rank_calls"], calls)
             self.assertEqual(observation["regressions"], ["unexpected_ready_rank_calls"])
+            held = trial.benchmark.run_case(case, commit, files, trial._adapter(commit, paths, observation))
+            self.assertEqual(held["preflight"], "selector_hold")
+            self.assertFalse(held["outcome"]["verified"])
+            self.assertEqual(held["usage"]["simulated_calls"], 0)
+            self.assertEqual(held["usage"]["simulated_spend_micro_usd"], 0)
+            self.assertEqual(sum(map(sum, held["payload"]["simulated_stage_bytes"].values())), 0)
 
     def test_out_of_scope_trial_reports_regression_and_holds_without_rendering(self):
         from dataclasses import replace
@@ -557,24 +572,30 @@ class ContextQualificationTests(unittest.TestCase):
 
         binding = {"commit": "1" * 40, "tree": "2" * 40, "grant": object(), "cache_parent": object()}
         repo = object()
+        held_out = [(object(), binding | {"commit": rev * 40}) for rev in ("3", "4")]
         hit = {"status": "hit", "reason": "tree_hit"}
         absent = {"status": "miss", "reason": "cache_absent"}
         busy = {"status": "miss", "reason": "cache_busy"}
         empty = {"status": "preview", "entries": 0, "bytes": 0}
         remaining = {"status": "preview", "entries": 1, "bytes": 256}
         busy_preview = {"status": "cache_busy", "entries": 0, "bytes": 0}
-        for before, after, preview, passed in (
-            (hit, absent, empty, True), (hit, hit, empty, False),
-            (hit, busy, empty, False), (absent, absent, empty, False),
-            (hit, absent, remaining, False), (hit, absent, busy_preview, False),
+        for before, after, preview, first_held_out, passed in (
+            (hit, absent, empty, absent, True), (hit, hit, empty, absent, False),
+            (hit, busy, empty, absent, False), (absent, absent, empty, absent, False),
+            (hit, absent, remaining, absent, False), (hit, absent, busy_preview, absent, False),
+            (hit, absent, empty, hit, False), (hit, absent, empty, busy, False),
         ):
-            with self.subTest(before=before, after=after, preview=preview):
-                inspect = Mock(side_effect=[before, after])
+            with self.subTest(before=before, after=after, preview=preview, first_held_out=first_held_out):
+                inspect = Mock(side_effect=[before, after, first_held_out, absent])
                 prune = Mock(side_effect=[{"status": "pruned", "entries": 7, "bytes": 1024}, preview])
-                result = trial._prune_index(repo, binding, inspect=inspect, prune=prune)
+                result = trial._prune_index(repo, binding, held_out, inspect=inspect, prune=prune)
                 self.assertEqual(result["passed"], passed)
                 self.assertEqual(result["removed_entries"], 7)
-                self.assertEqual(inspect.call_args_list, [call(repo, **binding), call(repo, **binding)])
+                expected_calls = [call(repo, **binding), call(repo, **binding)]
+                expected_calls.extend(call(root, **cached) for root, cached in held_out)
+                self.assertEqual(inspect.call_args_list, expected_calls)
+                self.assertEqual(result["held_out_checked"], 2)
+                self.assertEqual(result["held_out_absent"], 2 if first_held_out == absent else 1)
                 self.assertEqual(prune.call_args_list, [
                     call(cache_parent=binding["cache_parent"], apply=True, remove_all=True),
                     call(cache_parent=binding["cache_parent"], apply=False, remove_all=True),

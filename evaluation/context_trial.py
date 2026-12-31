@@ -20,7 +20,6 @@ from .fixtures import CASES, DISTRACTOR, NOTES, PROTOCOL, ROUTE, build_history, 
 
 STAGE = "ImplementationPlanner"
 _EXPECTED_NATIVE_HOLDS = {"H08-peer": "missing", "H09-capacity": "capacity"}
-_FINAL_PACKET_FAILURES = frozenset({"final_packet_changed", "final_packet_refused", "final_packet_over_budget"})
 _PRIVACY_CANARY = "synthetic-context-canary"
 _PRIVACY_MARKER = "fixture-visible-qualification-marker"
 
@@ -237,10 +236,9 @@ def _index_binding(case, commit, tree, files, cache):
     return {"commit": commit, "tree": tree, "grant": grant, "cache_parent": cache}
 
 
-def _index(case, repo, commit, tree, files, cache, *, no_cache=False):
+def _index(repo, binding, *, no_cache=False):
     from sensei_core.knowledge.index import index
 
-    binding = _index_binding(case, commit, tree, files, cache)
     start = perf_counter_ns()
     result = index(repo, **binding, no_cache=no_cache)
     stats = {key: result.report.get(key) for key in (
@@ -282,23 +280,28 @@ def _snapshot_scope_controls(raw, grant, roots, repository, path):
     }
 
 
-def _prune_index(repo, binding, *, inspect, prune):
+def _prune_index(repo, binding, held_out_hits, *, inspect, prune):
     before = inspect(repo, **binding)["status"]
     pruned = prune(cache_parent=binding["cache_parent"], apply=True, remove_all=True)
     after = inspect(repo, **binding)
     remaining = prune(cache_parent=binding["cache_parent"], apply=False, remove_all=True)
+    absent = ("miss", "cache_absent")
+    held_out_statuses = (inspect(root, **cached) for root, cached in held_out_hits)
+    held_out_absent = sum((row["status"], row["reason"]) == absent for row in held_out_statuses)
     return {
         "passed": (before == "hit" and pruned["status"] == "pruned" and pruned["entries"] > 0
-                   and (after["status"], after["reason"]) == ("miss", "cache_absent")
+                   and (after["status"], after["reason"]) == absent
                    and remaining["status"] in {"preview", "cache_absent"}
-                   and remaining["entries"] == remaining["bytes"] == 0),
+                   and remaining["entries"] == remaining["bytes"] == 0
+                   and held_out_absent == len(held_out_hits)),
         "cache_before": before, "cache_after": after["status"], "cache_after_reason": after["reason"],
         "removed_entries": pruned["entries"], "removed_bytes": pruned["bytes"],
         "remaining_entries": remaining["entries"], "remaining_status": remaining["status"],
+        "held_out_checked": len(held_out_hits), "held_out_absent": held_out_absent,
     }
 
 
-def _snapshot_controls(repo, case, commit, tree, files, cache):
+def _snapshot_controls(repo, case, commit, tree, files, binding, held_out_hits):
     from code_sensei.core_snapshot import verify_snapshot
     from sensei_core.artifacts.projection import project_graphs
     from sensei_core.artifacts.wire import canonical
@@ -327,8 +330,7 @@ def _snapshot_controls(repo, case, commit, tree, files, cache):
     old = grant | {"repositories": [{"id": case.repository, "commit": previous, "tree": previous_tree}]}
     stale = verify_snapshot(raw, grant=old, roots=roots)["status"]
     before = _digest(raw)
-    cache_control = _prune_index(repo, _index_binding(case, commit, tree, files, cache),
-                                 inspect=inspect, prune=prune)
+    cache_control = _prune_index(repo, binding, held_out_hits, inspect=inspect, prune=prune)
     after = verify_snapshot(raw, grant=grant, roots=roots)["status"]
     independent = _digest(raw) == before and pinned_files(repo, commit) == files and not git(repo, "status", "--porcelain")
     return {
@@ -357,7 +359,9 @@ def _privacy_control(base, *, selected):
     commit, tree = git(repo, "rev-parse", "HEAD", "HEAD^{tree}").decode().splitlines()
     files = pinned_files(repo, commit)
     prepared = _prepare(case, commit, directory / "state.sqlite")
-    graph, stats = _index(case, repo, commit, tree, files, directory, no_cache=True) if selected else (None, None)
+    graph, stats = (None, None)
+    if selected:
+        graph, stats = _index(repo, _index_binding(case, commit, tree, files, directory), no_cache=True)
     observed = {"canary_removed": False, "marker_retained": False, "count": 0}
 
     def inspect(wire, redaction_count):
@@ -372,25 +376,27 @@ def _privacy_control(base, *, selected):
 
 
 def _adapter(commit, selected, observation):
+    # Cache and rollback reruns add diagnostics after the primary admission decision.
+    admission_failed = bool(observation["regressions"])
+
     def select(request):
         if request.commit != commit:
             raise RuntimeError("trial_benchmark_subject_mismatch")
-        if (set(selected) - {item.path for item in request.inventory}
-                or _FINAL_PACKET_FAILURES.intersection(observation["regressions"])
-                or (observation["regressions"] and observation["status"] == "hold")):
+        if admission_failed or set(selected) - {item.path for item in request.inventory}:
             return benchmark.Selection(hold=True)
         return benchmark.Selection(selected)
 
     return benchmark.Adapter("installed-core-k4-native-planner", PROTOCOL, select)
 
 
-def _tuning_control(base, cache):
+def _tuning_control(base, cache, held_out_hits):
     case = next(c for c in CASES if c.split == "tuning")
     repo, commit = build_history(base, case.repository)
     tree = git(repo, "rev-parse", commit + "^{tree}").decode().strip()
     files = pinned_files(repo, commit)
     prepared = _prepare(case, commit, base / (case.id + ".sqlite"))
-    graph, _ = _index(case, repo, commit, tree, files, cache)
+    binding = _index_binding(case, commit, tree, files, cache)
+    graph, _ = _index(repo, binding)
     paths, native = _observe(case, commit, tree, files, prepared, selected=True, graph=graph)
     legacy = benchmark.run_case(case, commit, files, None)
     chosen = benchmark.run_case(case, commit, files, _adapter(commit, paths, native))
@@ -402,7 +408,8 @@ def _tuning_control(base, cache):
         "fixture_full_bytes": sum(sum(x) for x in legacy["payload"]["simulated_stage_bytes"].values()),
         "fixture_selected_bytes": sum(sum(x) for x in chosen["payload"]["simulated_stage_bytes"].values()),
     }
-    return {"tuning_native_selection": report, **_snapshot_controls(repo, case, commit, tree, files, cache)}
+    return {"tuning_native_selection": report,
+            **_snapshot_controls(repo, case, commit, tree, files, binding, held_out_hits)}
 
 
 def _check_native_preflight(case_id, observation):
@@ -420,6 +427,7 @@ def _check_native_preflight(case_id, observation):
 def run(selected):
     environment = _environment(selected)
     observations, native, histories, rollback_native = [], {}, {}, {}
+    held_out_hits = []
     rollback_clean = True
     cases = [case for case in CASES if case.split == "held-out"]
     with tempfile.TemporaryDirectory(prefix="code-context-native-") as scratch:
@@ -435,14 +443,17 @@ def run(selected):
             repo, commit, tree, files = histories[case.repository]
             prepared = _prepare(case, commit, base / (case.id + ".sqlite"))
             complete = (set(case.read) | set(case.write)) <= files.keys()
-            indexed = selected and complete
-            graph, stats = (_index(case, repo, commit, tree, files, cache) if indexed else (None, None))
+            binding = _index_binding(case, commit, tree, files, cache) if selected and complete else None
+            graph, stats = _index(repo, binding) if binding is not None else (None, None)
             chosen, current = _observe(case, commit, tree, files, prepared, selected=selected, graph=graph)
             current["tree"] = tree
             _check_native_preflight(case.id, current)
-            if indexed:
-                warm, hit = _index(case, repo, commit, tree, files, cache)
-                bypass, uncached = _index(case, repo, commit, tree, files, cache, no_cache=True)
+            adapter = _adapter(commit, chosen, current) if selected else None
+            if binding is not None:
+                warm, hit = _index(repo, binding)
+                if "hit" in (stats["status"], hit["status"]):
+                    held_out_hits.append((repo, binding))
+                bypass, uncached = _index(repo, binding, no_cache=True)
                 _, warm_trial = _observe(case, commit, tree, files, prepared, selected=True, graph=warm)
                 _, cold_trial = _observe(case, commit, tree, files, prepared, selected=True, graph=bypass)
                 current["index"] = {"initial": stats, "warm": hit, "no_cache": uncached}
@@ -458,14 +469,13 @@ def run(selected):
                     current["regressions"].append("cache_parity_changed")
             native[case.id] = current
             if selected:
-                adapter = _adapter(commit, chosen, current)
                 observations.append(benchmark.run_case(case, commit, files, adapter))
                 _, rollback_plan = _observe(case, commit, tree, files, prepared, selected=False)
                 rollback_native[case.id] = benchmark.digest(planner_identity(rollback_plan))
                 rollback_clean = rollback_clean and not rollback_plan["regressions"]
                 current["regressions"].extend(f"rollback_full_{reason}" for reason in rollback_plan["regressions"])
         if selected:
-            controls.update(_tuning_control(base, cache))
+            controls.update(_tuning_control(base, cache, held_out_hits))
             rollback = benchmark.benchmark()
             controls["rollback_full"] = {
                 "passed": rollback["ok"] and rollback_clean, "stable_sha256": benchmark.digest(rollback["stable"]),
