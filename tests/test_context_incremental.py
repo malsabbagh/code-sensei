@@ -288,6 +288,8 @@ class ContextIncrementalTests(unittest.TestCase):
                 result = self.refresh(request, raw, grant, client=client)
                 self.assertEqual(result.status, "cold_required")
                 self.assertEqual(result.reasons, (reason,))
+                self.assertEqual(result.changed_required_reads, ("gateway.py",))
+                self.assertEqual(result.redacted()["changed_required_reads"], 1)
                 self.assertIsNone(result.manifest)
                 self.assertEqual(self.manifest.to_document(), old)
         partial_request, partial_raw, partial_grant = self.projection(omissions=1)

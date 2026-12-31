@@ -184,9 +184,10 @@ def preview_ranking(
             size = sizes[path]
             if size > MAX_DOCUMENT_BYTES or count + size > budget["max_source_bytes"]:
                 continue
-            # Charge every verified body, including candidates rejected by wire measurement.
-            _require(verified_bytes + size <= verification_limit, "capacity")
+            if verified_bytes + size > verification_limit:
+                continue
             source = _verified_source(root, path, entry, size)
+            # Charge every verified body, including candidates rejected by wire measurement.
             verified_bytes += size
             measured = _measure(measure_wire, [*selected, source])
             if measured <= budget["max_input_bytes"]:

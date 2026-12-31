@@ -106,36 +106,48 @@ class SemanticControls(unittest.TestCase):
                 result = self.preview(record)
                 self.assertEqual((result.status, result.reason, result.paths), ("hold", "stale", ()))
 
-    def test_wire_rejected_body_still_counts_toward_verification_ceiling(self):
+    def test_wire_rejected_body_consumes_allowance_without_discarding_selection(self):
         from evaluation.fixtures import git
 
-        peer, content = "src/peer.ts", "export const peer = 42;\n"
+        peer, note = "src/peer.ts", "src/note.ts"
+        extra = {peer: "export const peer = 42;\n", note: "// note\n"}
         repo = self.fixture.repo
-        (repo / peer).write_text(content, encoding="utf-8")
-        git(repo, "add", "--", peer)
-        git(repo, "commit", "--quiet", "-m", "Add synthetic peer")
+        for path, content in extra.items():
+            (repo / path).write_text(content, encoding="utf-8")
+        git(repo, "add", "--", *extra)
+        git(repo, "commit", "--quiet", "-m", "Add synthetic optional candidates")
         commit, tree = git(repo, "rev-parse", "HEAD", "HEAD^{tree}").decode().splitlines()
         request = ContextRequest.seal({
-            **self.fixture.subject, "base_commit": commit, "base_tree": tree, "candidates": [*PATHS, peer],
+            **self.fixture.subject, "base_commit": commit, "base_tree": tree, "candidates": sorted([*PATHS, *extra]),
         })
         native = replace(self.fixture.native, request_digest=request.to_document()["digest"])
-        evidence = tuple(self.benchmark.Evidence(path, text) for path, text in {**SOURCES, peer: content}.items())
-        record = self.evaluation.pin_ranking("semantic", request, evidence, {ENTRY}, {LIBRARY: 9, peer: 8})
+        sources = {**SOURCES, **extra}
+        evidence = tuple(self.benchmark.Evidence(path, text) for path, text in sources.items())
+        record = self.evaluation.pin_ranking("semantic", request, evidence, {ENTRY}, {LIBRARY: 9, peer: 8, note: 7})
         raw, pin = self.evaluation.receipt(record)
-        ceiling = sum(len(SOURCES[path].encode()) for path in PATHS)
+        initial_reads = sum(len(sources[path].encode()) for path in PATHS)
 
         def measure(rows):
             if rows[-1]["path"] == LIBRARY:
                 return 4097
             return sum(len(row["content"].encode()) for row in rows)
 
-        with (
-            patch("code_sensei.context_components._MAX_VERIFY_BYTES", ceiling),
-            patch.object(staged_evidence, "_read_source_blob", wraps=staged_evidence._read_source_blob) as read,
+        for remaining, selected, bodies in (
+            (0, (ENTRY,), (ENTRY, LIBRARY)),
+            (len(sources[note].encode()), (ENTRY, note), (ENTRY, LIBRARY, note)),
         ):
-            result = preview_ranking(request, repository=repo, native=native, raw=raw, pin=pin, measure_wire=measure)
-        self.assertEqual((result.status, result.reason, result.paths), ("hold", "capacity", ()))
-        self.assertEqual([call.args[1] for call in read.call_args_list], [ENTRY, LIBRARY])
+            with self.subTest(remaining=remaining):
+                with (
+                    patch("code_sensei.context_components._MAX_VERIFY_BYTES", initial_reads + remaining),
+                    patch.object(staged_evidence, "_read_source_blob", wraps=staged_evidence._read_source_blob) as read,
+                ):
+                    result = preview_ranking(
+                        request, repository=repo, native=native, raw=raw, pin=pin, measure_wire=measure,
+                    )
+                self.assertEqual((result.status, result.reason, result.paths), ("selected", "verified_preview", selected))
+                self.assertEqual(tuple(call.args[1] for call in read.call_args_list), bodies)
+                size = sum(len(sources[path].encode()) for path in selected)
+                self.assertEqual((result.source_bytes, result.wire_bytes), (size, size))
 
     def test_scope_hidden_candidate_and_stale_revision_hold_without_reads(self):
         hidden = {**self.record, "candidates": [
