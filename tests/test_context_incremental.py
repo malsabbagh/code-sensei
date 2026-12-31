@@ -10,7 +10,7 @@ from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from code_sensei.api import refresh_context_selection
 from code_sensei.context_contracts import ContextRequest, SelectionManifest
@@ -156,6 +156,7 @@ class ContextIncrementalTests(unittest.TestCase):
 
     def refresh(self, request=None, raw=None, grant=None, **extras):
         args = {"previous_request": self.prior, "previous_manifest": self.manifest,
+                "previous_grant": self.grant,
                 "raw": self.raw if raw is None else raw, "grant": self.grant if grant is None else grant,
                 "root": self.repo, "no_cache": True}
         return refresh_context_selection(request or self.prior, **{**args, **extras})
@@ -198,6 +199,7 @@ class ContextIncrementalTests(unittest.TestCase):
                 self.assertEqual(result.manifest, self.cold_manifest(request, raw, grant))
                 self.assertEqual(chooser.call_args.kwargs["impact"].affected_paths, affected)
                 self.assertEqual(set(client.calls[0].access.grant["paths"]["app"]), PATHS)
+                self.assertEqual(client.calls[0].base_grant, self.grant)
                 self.assertEqual(self.manifest.to_document(), old)
                 if "gateway.py" in changes:
                     self.assertEqual(result.changed_required_reads, ("gateway.py",))
@@ -317,6 +319,49 @@ class ContextIncrementalTests(unittest.TestCase):
                 self.assertEqual((result.status, result.reasons), ("cold_selected", ("impact_unavailable",)))
                 self.assertEqual(result.manifest, cold)
                 self.assertEqual(result.changed_required_reads, ("gateway.py",))
+
+    def test_refresh_requires_historical_grant_before_reading_prior_tree(self):
+        self.apply("Revise gateway", {"gateway.py": INITIAL["gateway.py"] + "# new behavior\n"})
+        request, raw, grant = self.projection()
+        cold = self.cold_manifest(request, raw, grant)
+        for condition, historical, reason in (
+            ("missing", None, "base_grant_unavailable"),
+            ("current_revision", grant, "base_grant_invalid"),
+            ("broader_paths", {**self.grant, "paths": {"app": sorted(PATHS | {"private.py"})}}, "base_grant_invalid"),
+        ):
+            with self.subTest(condition=condition):
+                client = FixtureImpact(changed=("gateway.py",), affected=("gateway.py",))
+                chooser = Mock(side_effect=self.rows)
+                with (
+                    patch("code_sensei.context_incremental._root") as historical_root,
+                    patch("code_sensei.context_incremental.pinned_context_objects") as inventory,
+                ):
+                    result = self.refresh(request, raw, grant, previous_grant=historical, client=client, select=chooser)
+                historical_root.assert_not_called()
+                inventory.assert_not_called()
+                self.assertEqual(client.calls, [])
+                chooser.assert_called_once_with(request, impact=None)
+                self.assertEqual((result.status, result.reasons), ("cold_selected", (reason,)))
+                self.assertEqual(result.manifest, cold)
+
+    def test_current_grant_authorizes_both_sides_of_same_pin_comparison(self):
+        snapshot = json.loads(self.raw)
+        fact = snapshot["facts"][0]
+        fact["subject"] = "renamed_fact"
+        fact["id"] = _digest({key: value for key, value in fact.items() if key != "id"})
+        snapshot["facts"].sort(key=lambda row: row["id"])
+        snapshot["digest"] = _digest({key: value for key, value in snapshot.items() if key != "digest"})
+        grant = {**self.grant, "snapshot_digest": snapshot["digest"]}
+        prior = self.prior.to_document()
+        del prior["digest"]
+        current = ContextRequest.seal({
+            **prior, "index": {**prior["index"], "snapshot_digest": snapshot["digest"]},
+        })
+        client = FixtureImpact()
+        result = self.refresh(current, _wire(snapshot), grant, previous_grant=None, client=client, select=self.rows)
+        self.assertEqual((result.status, result.reasons), ("refreshed", ("unchanged_scoped_inventory",)))
+        self.assertEqual(client.calls[0].base_grant, grant)
+        self.assertEqual(client.calls[0].base, client.calls[0].target)
 
     def test_identity_changes_or_forged_fresh_evidence_cannot_replace_a_plan(self):
         request, raw, grant = self.projection(stage="ImplementationPlanner", write_scopes=[], edit_targets=[])

@@ -9,15 +9,17 @@ from pathlib import Path
 import stat
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from code_sensei.api import ContextPlanManifest, ContextTask, context_explain, context_plan, context_validate
 from code_sensei.cli import main
+from code_sensei.context_index import LOOKUP, IndexArtifact, IndexCache
+from code_sensei.context_preflight import Obligation
 from code_sensei.errors import CodeSenseiError
 from code_sensei.validation import digest
 from code_sensei.workspace import git, isolated_git
-from context_cli_fixture import make_fixture, signed, wire
-from test_context_selection import CALLER, FORBIDDEN, GRAPH, POLICY, TEST, FixtureRanker
+from context_cli_fixture import make_fixture, signed, wire, write
+from test_context_selection import CALLER, DISTRACTOR, FORBIDDEN, GRAPH, POLICY, TEST, FixtureRanker
 
 STAGE = "ImplementationPlanner"
 
@@ -223,6 +225,35 @@ class ContextCliTests(unittest.TestCase):
         self.assertEqual(result["failure_bytes"][1], 512)
         self.assertGreater(result["failure_bytes"][0], 512)
 
+    def test_exhausted_coverage_search_round_trips_as_saved_hold(self):
+        task = self.task("selected").to_document()
+        task["budget"]["max_input_bytes"] = 512
+        task_path = write(self.scratch, f"{self.local.name}-limited.json", task)
+        artifact = (self.scratch / "snapshot.json").read_bytes()
+        grant = json.loads((self.scratch / "grant.json").read_bytes())
+        ranker = FixtureRanker()
+        sized = context_plan(ContextTask(task), repo=self.repo, base=self.base, stage=STAGE,
+                             artifact=artifact, grant=grant, ranker=ranker, no_cache=True)
+        ranking = write(self.local, "ranking.json", {
+            "request_digest": sized.redacted()["request_digest"], "ranking": ranker.rank(ranker.seen[0]),
+        })
+        alternatives = (Obligation("a" * 64, (DISTRACTOR, TEST)),)
+        with (
+            patch("code_sensei.context_operations._approvals", return_value=alternatives),
+            patch("code_sensei.context_preflight._MAX_COVER_STATES", 1),
+        ):
+            held = self.plan_cli(task_path.stem, STAGE, *self.opt_in(), "--ranking", ranking, code=3)
+        self.assertEqual(held["errors"][0]["code"], "context_insufficient")
+        report = held["data"]
+        self.assertEqual((report["status"], report["reasons"]), ("hold", ["coverage_search_exhausted"]))
+        self.assertIsNone(report["failure_bytes"])
+        document = self.view().to_document()
+        self.assertIsNone(document["selection"])
+        self.assertIsNone(document["wire_digest"])
+        self.assertEqual(self.run_cli("explain", "--manifest", self.manifest)["data"], report)
+        refusal = self.validate_cli(task_path.stem, *self.opt_in(), code=3)
+        self.assertEqual(refusal["errors"][0]["code"], "context_insufficient")
+
     def test_task_base_policy_and_dirty_selected_bytes_are_stale(self):
         self.plan_cli()
         for alternative in (self.validate_cli("changed-policy", code=4), self.validate_cli(base="1" * 40, code=4)):
@@ -285,3 +316,36 @@ class ContextCliTests(unittest.TestCase):
                                   artifact=artifact, grant=grant, ranker=FixtureRanker(),
                                   index_client=object(), no_cache=True)
         self.assertEqual(result.redacted()["status"], "ready")
+
+    def test_lookup_requires_grant_bound_to_exact_task_and_revision(self):
+        raw = (self.scratch / "snapshot.json").read_bytes()
+        grant = json.loads((self.scratch / "grant.json").read_bytes())
+        local_cache = self.local / "index-cache"
+        local_cache.mkdir(mode=0o700)
+        cache = IndexCache(local_cache, "tenant")
+        client = Mock(capabilities=frozenset({LOOKUP}))
+        client.lookup.return_value = IndexArtifact(raw)
+
+        def plan(supplied):
+            return context_plan(self.task("selected"), repo=self.repo, base=self.base, stage=STAGE,
+                                grant=supplied, ranker=FixtureRanker(), index_client=client, cache=cache)
+
+        self.assertEqual(plan(grant).redacted()["status"], "ready")
+        client.lookup.assert_called_once()
+        self.assertEqual(client.lookup.call_args.args[0].grant, grant)
+        client.lookup.reset_mock()
+        pin = grant["repositories"][0]
+        with isolated_git():
+            other_commit = git(self.repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                               "commit-tree", pin["tree"], "-p", pin["commit"], "-m", "Different pinned revision")
+        for changes, expected in (
+            ({"paths": {"workshop": sorted([*grant["paths"]["workshop"], FORBIDDEN])}}, "context_index_denied"),
+            ({"repositories": [{**pin, "commit": other_commit}]}, "context_manifest_stale"),
+            ({"snapshot_digest": "0" * 64}, "context_manifest_stale"),
+            ({"policy_digest": "0" * 64}, "context_index_denied"),
+        ):
+            with self.subTest(fields=tuple(changes)):
+                with self.assertRaises(CodeSenseiError) as caught:
+                    plan({**grant, **changes})
+                self.assertEqual(caught.exception.code, expected)
+                client.lookup.assert_not_called()
