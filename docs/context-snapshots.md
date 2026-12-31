@@ -132,6 +132,7 @@ result = refresh_context_selection(
     current_request,
     previous_request=admitted_request,
     previous_manifest=admitted_manifest,
+    previous_grant=admitted_grant,
     raw=snapshot_bytes,
     grant=current_grant,
     root=checkout_root,
@@ -141,6 +142,11 @@ result = refresh_context_selection(
 )
 print(result.redacted())
 ```
+
+For distinct revisions, supply the trusted grant that accompanied the prior
+request. Code checks both grants before opening the previous tree or calling
+the impact adapter. An absent or invalid prior grant selects cold under the
+current grant. Identical revision pins can use the current grant for both.
 
 The product independently compares pinned Git objects within the grant. It
 uses available impact as guidance to the chooser, then reopens selected blobs
