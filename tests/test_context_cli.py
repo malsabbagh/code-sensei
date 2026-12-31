@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from contextlib import redirect_stderr, redirect_stdout
+from hashlib import sha256
 from io import StringIO
 import json
 import os
@@ -337,6 +338,47 @@ class ContextCliTests(unittest.TestCase):
         with self.assertRaises(CodeSenseiError):
             self.view().save(self.repo / "new.json", repo=self.repo)
         self.assertFalse((self.repo / "new.json").exists())
+
+    def test_validation_derives_fact_counts_from_the_fixed_selection(self):
+        grant = json.loads((self.scratch / "grant.json").read_bytes())
+        snapshot = json.loads((self.scratch / "snapshot.json").read_bytes())
+        # Discovery sees the extra advisory fact, but validation reopens only
+        # the saved selection, which excludes its source.
+        with isolated_git():
+            blob = git(self.repo, "rev-parse", f"HEAD:{DISTRACTOR}")
+        source = (self.repo / DISTRACTOR).read_bytes()
+        snapshot["facts"].append(signed({
+            "repo": "workshop", "path": DISTRACTOR, "blob": blob, "start": 1, "end": 1,
+            "kind": "hint", "subject": "example_hint", "target": "", "origin": "generated",
+            "confidence": "advisory", "evidence_digest": sha256(source).hexdigest(),
+        }))
+        snapshot["facts"].sort(key=lambda row: row["id"])
+        snapshot.pop("digest")
+        snapshot["digest"] = sha256(wire(snapshot)).hexdigest()
+        grant["snapshot_digest"] = snapshot["digest"]
+        selected = self.task("selected").to_document()
+        selected["index"]["snapshot_digest"] = snapshot["digest"]
+
+        for task, options, expected_counts in (
+            (self.task("full"), {}, (0, 0)),
+            (ContextTask(selected), {"artifact": wire(snapshot), "grant": grant}, (1, 1)),
+        ):
+            mode = task.to_document()["mode"]
+            with self.subTest(mode=mode):
+                result = context_plan(task, repo=self.repo, base=self.base, stage=STAGE,
+                                      ranker=FixtureRanker() if options else None, **options)
+                document = result.manifest.to_document()
+                if options:
+                    self.assertEqual(document["operator"]["advisory_facts"], 2)
+                    self.assertNotIn(DISTRACTOR, {row["path"] for row in document["selection"]["evidence"]
+                                                  if row["disposition"] == "selected"})
+                document["operator"].update(approved_rules=9, advisory_facts=10)
+                resealed = ContextPlanManifest(document | {"digest": digest(document)})
+                for label, manifest in (("original", result.manifest), ("resealed", resealed)):
+                    with self.subTest(manifest=label):
+                        validated = context_validate(manifest, task, repo=self.repo, base=self.base, **options)
+                        self.assertTrue(validated["validated"])
+                        self.assertEqual((validated["approved_rules"], validated["advisory_facts"]), expected_counts)
 
     def test_explicit_api_projection_is_credential_free(self):
         task = ContextTask(self.task("full").to_document() | {"route": {"provider": "openai", "model": "fixture-model"}})

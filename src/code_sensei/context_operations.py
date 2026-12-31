@@ -643,8 +643,15 @@ def context_validate(
     if (checked.status != report["status"] or checked.manifest != pinned or checked.wire_digest != doc["wire_digest"]
             or checked.redacted()["sizing"] != report["sizing"]):
         raise _stale()
-    return {**report, "validated": True, "next_action": "supply_later_stage_inputs"
-            if checked.status == "provisional" else "review_context_before_admission"}
+    # Planning counts can include facts from candidates outside the saved selection.
+    return {
+        **report,
+        "approved_rules": len(snapshot.approved_rules) if snapshot else 0,
+        "advisory_facts": len(snapshot.advisory) if snapshot else 0,
+        "validated": True,
+        "next_action": ("supply_later_stage_inputs" if checked.status == "provisional"
+                        else "review_context_before_admission"),
+    }
 
 
 def read_context_document(path: str | Path, *, manifest: bool = False) -> dict:
