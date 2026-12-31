@@ -1,0 +1,315 @@
+"""Private context receipts for the native staged checkpoint journal."""
+from __future__ import annotations
+
+import re
+from collections.abc import Callable
+from dataclasses import dataclass
+from hashlib import sha256
+from pathlib import Path
+
+from .context_contracts import ContextRequest, PinnedFile, PinnedInventory, SelectionManifest
+from .context_preflight import FinalPacket, Preflight, _verify_pages
+from .errors import CodeSenseiError
+from .staged_evidence import pinned_context_entries, read_exact_pinned_sources
+from .validation import canonical_bytes, digest, loads, screen_sensitive, stage_projection_digest
+
+_SCHEMA = "sensei.code.context-checkpoint/1"
+_REF = "context_binding_sha256"
+_INDEX = "context_stage_refs"
+_AUTHORITY = "context_authority"
+_SHA = re.compile(r"[0-9a-f]{64}")
+_PROVIDER_STAGES = {"plan": "ImplementationPlanner", "attempt": "Coder", "self-review": "SelfReviewer"}
+
+
+def _refuse(code="context_checkpoint_invalid"):
+    raise CodeSenseiError(
+        code, "The admitted context could not be verified against its native checkpoint.",
+        exit_code=4, recovery=[{"action": "preserve_and_reconcile_original_context"}],
+    )
+
+
+def _sha(value):
+    return type(value) is str and _SHA.fullmatch(value) is not None
+
+
+@dataclass(frozen=True)
+class ContextAuthority:
+    """Product-observed authority for the current grant, policy and optional hints."""
+
+    policy_digest: str
+    scope_digest: str
+    overlay_digest: str | None = None
+
+    def document(self):
+        if (not _sha(self.policy_digest) or not _sha(self.scope_digest)
+                or self.overlay_digest is not None and not _sha(self.overlay_digest)):
+            _refuse("context_authority_invalid")
+        return {"policy_digest": self.policy_digest, "scope_digest": self.scope_digest,
+                "overlay_digest": self.overlay_digest}
+
+
+@dataclass(frozen=True, repr=False)
+class StageContextInput:
+    """The native stage after normal packet assembly. Keep bytes in process."""
+
+    stage: str
+    attempt: int
+    task_digest: str
+    base_tree: str
+    route: str
+    schema_digest: str
+    read_scopes: tuple[str, ...]
+    write_scopes: tuple[str, ...]
+    envelope: dict
+    wire: bytes
+
+
+@dataclass(frozen=True, repr=False)
+class ContextAdmission:
+    """The trusted product's ready preview and live final packet for this stage."""
+
+    request: ContextRequest
+    preview: Preflight
+    final: FinalPacket
+
+
+@dataclass(frozen=True, repr=False)
+class ContextCheckpoint:
+    """Opt-in native adapter. Admit runs only for stages without an original intent."""
+
+    authority: ContextAuthority
+    admit: Callable[[StageContextInput], ContextAdmission] | None = None
+
+
+def authority_document(context):
+    if context is None:
+        return None
+    if (type(context) is not ContextCheckpoint or type(context.authority) is not ContextAuthority
+            or context.admit is not None and not callable(context.admit)):
+        _refuse("context_authority_invalid")
+    return context.authority.document()
+
+
+def require_authority(record, current):
+    if record.get(_AUTHORITY) != current:
+        _refuse("context_authority_changed")
+
+
+def _stage_identity(stage_key):
+    role, _, suffix = stage_key.partition(":")
+    if stage_key == "plan":
+        return _PROVIDER_STAGES[role], 1
+    if role == "advisory":
+        stage, separator, suffix = suffix.rpartition(":")
+        if separator and stage and suffix.isascii() and suffix.isdecimal() and len(suffix) <= 16:
+            return stage, int(suffix) + 1
+    if role in ("attempt", "self-review") and suffix.isascii() and suffix.isdecimal() and len(suffix) <= 16:
+        return _PROVIDER_STAGES[role], int(suffix) + 1
+    return None
+
+
+def _check_subject(subject, journal, stage_key, base_tree):
+    authority = journal[_AUTHORITY]
+    expected = (journal["repo"], journal["base_commit"], base_tree, journal["task_digest"],
+                _stage_identity(stage_key), authority["policy_digest"], authority["scope_digest"])
+    observed = (subject["repo"], subject["base_commit"], subject["base_tree"], subject["task_digest"],
+                (subject["stage"], subject["attempt"]), subject["policy"]["digest"],
+                subject["policy"]["scope_digest"])
+    if expected != observed:
+        _refuse("context_subject_changed")
+
+
+def _within_native_scope(requested, permitted):
+    return all(any(scope.rstrip("/") == grant.rstrip("/")
+                   or scope.startswith(grant.rstrip("/") + "/") for grant in permitted)
+               for scope in requested)
+
+
+def _inventory(root, subject, manifest):
+    """Reobserve only metadata and the frozen complete source, never the index."""
+    scopes = set(subject["required_reads"])
+    if subject["mode"] == "full":
+        scopes.update(subject["read_scopes"] + subject["write_scopes"])
+    directories = {scope for scope in scopes if scope.endswith("/")}
+    paths = (scopes - directories) | set(subject["candidates"])
+    targets = {entry["path"] for entry in subject["edit_targets"] if entry["operation"] == "create"}
+    parents = {parent.as_posix() for path in targets for parent in Path(path).parents} - {"."}
+    entries = pinned_context_entries(root, subject["base_tree"], paths=paths | targets | parents,
+                                     required_dirs=directories)
+    if targets.intersection(entries) or any(entries.get(path, b"tree") != b"tree" for path in parents):
+        _refuse("context_source_changed")
+    occupied = {path: None for path, kind in entries.items() if kind != b"tree"}
+    selected = {row["path"] for row in manifest["evidence"] if row["disposition"] == "selected"}
+    if not selected <= occupied.keys():
+        _refuse("context_source_changed")
+    sources = read_exact_pinned_sources(root, subject["base_tree"], selected,
+                                        max_source_bytes=subject["budget"]["max_source_bytes"],
+                                        expected_blobs={})
+    occupied.update((row["path"], PinnedFile(row["sha256"], len(row["content"].encode())))
+                    for row in sources)
+    return PinnedInventory(subject["repo"], subject["base_commit"], subject["base_tree"], occupied), sources
+
+
+def _manifest(request, document, root):
+    inventory, sources = _inventory(root, request.to_document(), document)
+    manifest = SelectionManifest(document, request=request, inventory=inventory)
+    manifest.require_ready()
+    return sources
+
+
+def _native_pins(journal, stage_key, operation_id, fingerprint):
+    return {
+        "run_id": journal["run_id"],
+        "operation_id": operation_id,
+        "stage_key": stage_key,
+        "task_digest": journal["task_digest"],
+        "input_fingerprint": fingerprint,
+        "workflow_digest": journal["effective_workflow_digest"],
+        "workflow_overlay_digest": journal["overlay_sha256"],
+        "native_authority_digest": journal["authority_digest"],
+        "context_authority": journal[_AUTHORITY],
+    }
+
+
+def _load(store, journal, stage_key, entry, *, checkout=None, base_tree=None):
+    address = entry.get(_REF)
+    if not _sha(address):
+        _refuse("context_checkpoint_missing")
+    try:
+        raw = store.get_blob(address)
+        record = loads(raw)
+        if (sha256(raw).hexdigest() != address or canonical_bytes(record) != raw
+                or set(record) != {"schema", "native", "request", "manifest", "input", "selection_digest"}
+                or record["schema"] != _SCHEMA or not _sha(record["selection_digest"])
+                or not _sha(entry.get("input_fingerprint"))
+                or record["native"] != _native_pins(journal, stage_key, entry["native_operation_id"],
+                                                    entry["input_fingerprint"])):
+            _refuse()
+        inputs = record["input"]
+        if (type(inputs) is not dict or set(inputs) != {
+            "envelope_digest", "wire_digest", "wire_bytes", "schema_digest",
+        }
+                or not all(_sha(inputs[key]) for key in ("envelope_digest", "wire_digest", "schema_digest"))
+                or type(inputs["wire_bytes"]) is not int or inputs["wire_bytes"] < 1):
+            _refuse()
+        request = ContextRequest(record["request"])
+        subject = request.to_document()
+        _check_subject(subject, journal, stage_key, base_tree or subject["base_tree"])
+        manifest = record["manifest"]
+        if (type(manifest) is not dict or manifest.get("request_digest") != subject["digest"]
+                or manifest.get("digest") != digest(manifest) or manifest.get("outcome") != "ready"):
+            _refuse()
+        if checkout is not None:
+            _manifest(request, manifest, checkout)
+        return record
+    except (CodeSenseiError, KeyError, TypeError, ValueError, OSError) as exc:
+        if getattr(exc, "code", "") in {"blob_missing", "context_checkpoint_missing"}:
+            _refuse("context_checkpoint_missing")
+        _refuse()
+
+
+def stage_refs(journal):
+    return {key: entry.get(_REF) for key, entry in journal.get("stages", {}).items()
+            if _stage_identity(key) is not None}
+
+
+def verify_history(store, journal, *, checkout=None, base_tree=None):
+    """Verify each bound intent before recovery probes or terminal replay."""
+    if _AUTHORITY not in journal:
+        if any(_REF in entry for entry in journal.get("stages", {}).values()):
+            _refuse()
+        return
+    refs = stage_refs(journal)
+    if type(journal[_AUTHORITY]) is not dict or journal.get(_INDEX, {}) != refs:
+        _refuse("context_checkpoint_missing" if None in refs.values() else "context_checkpoint_invalid")
+    for stage_key in refs:
+        _load(store, journal, stage_key, journal["stages"][stage_key], checkout=checkout, base_tree=base_tree)
+
+
+def record_stage_ref(journal, stage_key, entry):
+    """Commit the intent and its reference together in the native journal."""
+    if _AUTHORITY not in journal or _stage_identity(stage_key) is None:
+        return
+    address = entry.get(_REF)
+    if not _sha(address):
+        _refuse("context_checkpoint_missing")
+    refs = journal.setdefault(_INDEX, {})
+    if refs.setdefault(stage_key, address) != address:
+        _refuse()
+
+
+def require_dispatch_intent(store, journal, stage_key):
+    """Only a recorded original stage intent can advance to a possible send."""
+    if _AUTHORITY not in journal:
+        return
+    entry = journal.get("stages", {}).get(stage_key)
+    if (type(entry) is not dict or entry.get("acknowledgment_state") != "intent_committed"
+            or entry.get("dispatched") is not False
+            or entry.get(_REF) != journal.get(_INDEX, {}).get(stage_key)):
+        _refuse("context_checkpoint_missing")
+    _load(store, journal, stage_key, entry)
+
+
+def bind_stage(store, journal, checkpoint, *, checkout, stage_key, operation_id, fingerprint, stage_input):
+    """Write the immutable blob before the caller commits its original native intent."""
+    entry = journal["stages"].get(stage_key)
+    inputs = {"envelope_digest": stage_projection_digest(stage_input.envelope),
+              "wire_digest": sha256(stage_input.wire).hexdigest(), "wire_bytes": len(stage_input.wire),
+              "schema_digest": stage_input.schema_digest}
+    if entry is not None:
+        record = _load(store, journal, stage_key, entry, base_tree=stage_input.base_tree)
+        if (entry["native_operation_id"] != operation_id or entry["input_fingerprint"] != fingerprint
+                or record["input"] != inputs):
+            _refuse("context_input_changed")
+        return {_REF: entry[_REF], "input_fingerprint": fingerprint}
+
+    if checkpoint.admit is None:
+        _refuse("context_admission_required")
+    admission = checkpoint.admit(stage_input)
+    if type(admission) is not ContextAdmission:
+        _refuse()
+    request, preview, final = admission.request, admission.preview, admission.final
+    if type(request) is not ContextRequest or type(preview) is not Preflight or type(final) is not FinalPacket:
+        _refuse()
+    subject = request.to_document()
+    _check_subject(subject, journal, stage_key, stage_input.base_tree)
+    if (not _within_native_scope(subject["read_scopes"], stage_input.read_scopes)
+            or not _within_native_scope(subject["write_scopes"], stage_input.write_scopes)):
+        _refuse("context_authority_changed")
+    if (
+        (preview.status, preview.request_digest, preview.stage, preview.route, preview.wire_digest)
+        != ("ready", subject["digest"], stage_input.stage, stage_input.route, inputs["wire_digest"])
+        or type(preview.manifest) is not SelectionManifest or not _sha(preview.selection_digest)
+        or final.wire != stage_input.wire
+        or stage_projection_digest(final.envelope) != inputs["envelope_digest"]
+        or stage_projection_digest(stage_input.envelope) != inputs["envelope_digest"]
+    ):
+        _refuse("context_input_changed")
+    manifest = preview.manifest.to_document()
+    selected = sorted((row for row in manifest["evidence"] if row["disposition"] == "selected"),
+                      key=lambda row: row["path"])
+    _verify_pages(final.envelope, selected, subject, stage_key.startswith("advisory:"))
+    _manifest(request, manifest, checkout)
+    record = {"schema": _SCHEMA, "native": _native_pins(journal, stage_key, operation_id, fingerprint),
+              "request": subject, "manifest": manifest, "input": inputs,
+              "selection_digest": preview.selection_digest}
+    screen_sensitive(record)
+    address = store.put_blob(canonical_bytes(record))["sha256"]
+    return {_REF: address, "input_fingerprint": fingerprint}
+
+
+def verify_frozen(store, journal, frozen):
+    """Check that the terminal record names every original, acknowledged input."""
+    expected = frozen.get("context_checkpoints")
+    if expected is None and _AUTHORITY not in journal:
+        verify_history(store, journal)
+        return
+    if (type(expected) is not dict or expected.get("authority") != journal.get(_AUTHORITY)
+            or expected.get("stages") != stage_refs(journal)):
+        _refuse()
+    verify_history(store, journal)
+    for key in expected["stages"]:
+        entry = journal["stages"][key]
+        completion = frozen.get("stage_completions", {}).get(key, {})
+        if entry.get("input_fingerprint") != completion.get("input_fingerprint"):
+            _refuse()
