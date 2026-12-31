@@ -19,6 +19,8 @@ from . import context_benchmark as benchmark
 from .fixtures import CASES, DISTRACTOR, NOTES, PROTOCOL, ROUTE, build_history, git, pinned_files
 
 STAGE = "ImplementationPlanner"
+_OFFLINE_PLANNER_PREFIX = b"Offline comparison fixture\n\nSTAGE_INPUT_ENVELOPE_JSON:\n"
+_CAPACITY_WITNESS_LIMIT = 4096
 _EXPECTED_NATIVE_HOLDS = {"H08-peer": "missing", "H09-capacity": "capacity"}
 _PRIVACY_CANARY = "synthetic-context-canary"
 _PRIVACY_MARKER = "fixture-visible-qualification-marker"
@@ -141,7 +143,8 @@ def _ranker(graph):
     return CoreRanker()
 
 
-def _observe(case, commit, tree, files, prepared, *, selected, graph=None, on_final_wire=None):
+def _observe(case, commit, tree, files, prepared, *, selected, graph=None, on_final_wire=None,
+             on_capacity_wire=None):
     from code_sensei.context_preflight import StagePacket, finalize_context, preflight_context
     from code_sensei.context_profiles import TaskSignals, select_context
     from code_sensei.errors import CodeSenseiError
@@ -184,8 +187,24 @@ def _observe(case, commit, tree, files, prepared, *, selected, graph=None, on_fi
     def render(envelope):
         return _format_stage_prompt(STAGE, envelope, system_instruction="Offline comparison fixture").encode()
 
-    packet = StagePacket("offline-planner-wire", StageInputBudget(case.wire_limit, len(render({})) - 2, compact_coverage=True),
-                         project, render, wire_provider="offline")
+    budget_type = StageInputBudget
+    if case.id == "H09-capacity" and on_capacity_wire is not None:
+        class CapacityWitnessBudget(StageInputBudget):
+            def require(self, stage, envelope):
+                try:
+                    super().require(stage, envelope)
+                except CodeSenseiError as error:
+                    if error.code == "stage_input_capacity" and stage == STAGE:
+                        # Observe the exact pre-render envelope checked by the
+                        # budget. Keep the refusal and its original ceiling.
+                        wire = _OFFLINE_PLANNER_PREFIX + benchmark.wire(envelope) + b"\n"
+                        if len(wire) <= _CAPACITY_WITNESS_LIMIT:
+                            on_capacity_wire(wire)
+                    raise
+
+        budget_type = CapacityWitnessBudget
+    budget = budget_type(case.wire_limit, len(render({})) - 2, compact_coverage=True)
+    packet = StagePacket("offline-planner-wire", budget, project, render, wire_provider="offline")
     sanitizer = SanitizationSession(task_scope="offline-qualification")
     preview = preflight_context(subject, inventory, plan, sources=sources, packet=packet, sanitizer=sanitizer)
     wire_digest = preview.wire_digest
@@ -478,6 +497,7 @@ def run(selected):
     environment = _environment(selected)
     observations, native, histories, rollback_native = [], {}, {}, {}
     finalized_wire_hex = {}
+    capacity_wires = []
     held_out_hits = []
     rollback_clean = True
     cases = [case for case in CASES if case.split == "held-out"]
@@ -503,6 +523,7 @@ def run(selected):
 
             chosen, current = _observe(
                 case, commit, tree, files, prepared, selected=selected, graph=graph, on_final_wire=capture_wire,
+                on_capacity_wire=capacity_wires.append,
             )
             current["tree"] = tree
             _check_native_preflight(case, current)
@@ -555,6 +576,7 @@ def run(selected):
     return {
         "mode": "selected" if selected else "full", "benchmark": stable, "native": native,
         "controls": controls, "environment": environment, "finalized_wire_hex": finalized_wire_hex,
+        "capacity_wire_hex": capacity_wires[0].hex() if len(capacity_wires) == 1 else None,
     }
 
 

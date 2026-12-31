@@ -15,8 +15,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from . import context_benchmark as benchmark
-from .context_trial import _native_capacity_exceeded, planner_identity
-from .fixtures import CASES, COMMON, PROTOCOL, revisions
+from .context_trial import _CAPACITY_WITNESS_LIMIT, _OFFLINE_PLANNER_PREFIX, _native_capacity_exceeded, planner_identity
+from .fixtures import CASES, COMMON, DISTRACTOR, NOTES, PROTOCOL, revisions
 from .oracle import ORACLES
 
 SOURCE = Path(__file__).resolve().parent
@@ -179,16 +179,87 @@ def _fixture_evidence(row, native, baseline, *, selected):
     return regressions, source_bytes
 
 
-def _matches_finalized_wire(native, encoded_wire, limit):
-    size = native.get("wire_bytes")
-    if (type(size) is not int or not 0 < size <= limit
-            or type(encoded_wire) is not str or len(encoded_wire) != 2 * size):
-        return False
+def _decode_wire(encoded, limit):
+    if type(encoded) is not str or not 0 < len(encoded) <= 2 * limit:
+        return b""
     try:
-        wire = bytes.fromhex(encoded_wire)
+        wire = bytes.fromhex(encoded)
     except ValueError:
+        return b""
+    return wire if len(encoded) == 2 * len(wire) else b""
+
+
+def _matches_source_pages(wire, case, commit, paths):
+    """Bind the rendered planner pages to unredacted, public fixture sources."""
+    if not wire.startswith(_OFFLINE_PLANNER_PREFIX) or not wire.endswith(b"\n"):
         return False
-    return len(wire) == size and hashlib.sha256(wire).hexdigest() == native.get("wire_sha256")
+    encoded = wire[len(_OFFLINE_PLANNER_PREFIX):-1]
+    initial, change = revisions(case.repository)
+    files = COMMON | initial | change
+    try:
+        envelope = json.loads(encoded.decode("utf-8"))
+        if (benchmark.wire(envelope) != encoded
+                or envelope["stage"] != "ImplementationPlanner"
+                or envelope["schema"] != "sensei.code.implementation-planner-input/2.0"
+                or envelope["subject"] != {"repo": case.repository, "base": commit, "head": None}
+                or envelope["request_digest"] != benchmark.digest({
+                    key: value for key, value in envelope.items() if key != "request_digest"
+                })):
+            return False
+        payload = envelope["payload"]
+        parts, coverage = payload["source_snippets"], payload["source_coverage"]
+        entries, batches = coverage["entries"], coverage["batches"]
+        if (any(type(rows) is not list for rows in (parts, entries, batches))
+                or coverage["complete"] is not True or coverage["files"] != len(paths)
+                or len(entries) != len(paths) or coverage["digest"] != benchmark.digest({
+                    key: value for key, value in coverage.items() if key != "digest"
+                })):
+            return False
+        encoding = coverage.get("encoding")
+        if encoding not in (None, "projection-inherits-source/1"):
+            return False
+        cursor, sizes = 0, []
+        for path, entry in zip(paths, entries, strict=True):
+            stop = entry["stop"]
+            if type(stop) is not int or entry["start"] != cursor or not cursor < stop <= len(parts):
+                return False
+            expected = files[path].encode("utf-8")
+            source_hash = hashlib.sha256(expected).hexdigest()
+            projected_hash = entry.get("projected_sha256", source_hash if encoding else None)
+            if (entry["source_sha256"] != source_hash or projected_hash != source_hash
+                    or entry["bytes"] != len(expected)):
+                return False
+            contents = []
+            for page in parts[cursor:stop]:
+                content = page["content"].encode("utf-8")
+                if page["path"] != path or page["sha256"] != hashlib.sha256(content).hexdigest():
+                    return False
+                contents.append(content)
+                sizes.append(len(content))
+            if b"".join(contents) != expected:
+                return False
+            cursor = stop
+        if cursor != len(parts) or coverage["source_bytes"] != sum(sizes):
+            return False
+        cursor = 0
+        for batch in batches:
+            stop = batch["stop"]
+            if (type(stop) is not int or batch["start"] != cursor or not cursor < stop <= len(parts)
+                    or batch["bytes"] != sum(sizes[cursor:stop])):
+                return False
+            cursor = stop
+        return cursor == len(parts)
+    except (AttributeError, KeyError, TypeError, ValueError, RecursionError):
+        return False
+
+
+def _matches_capacity_witness(native, encoded, case, baseline, *, selected):
+    wire = _decode_wire(encoded, _CAPACITY_WITNESS_LIMIT)
+    paths = sorted((set(case.read) - ({NOTES, DISTRACTOR} if selected else set())) | set(case.write))
+    return (_native_capacity_exceeded(native, case.wire_limit)
+            and len(wire) == native["failure_bytes"][0]
+            and baseline is not None
+            and _matches_source_pages(wire, case, baseline["commit"], paths))
 
 
 def _comparison(full, selected):
@@ -237,15 +308,23 @@ def _comparison(full, selected):
                 if (value.get("status"), value.get("reasons")) != expected_preflight:
                     regressions.append({"case": case, "scope": scope, "reason": "native_preflight_mismatch"})
                 elif hold is None:
-                    if not _matches_finalized_wire(value, finalized_wire.get(case), _FROZEN_CASES[case].wire_limit):
+                    frozen = _FROZEN_CASES[case]
+                    wire = _decode_wire(finalized_wire.get(case), frozen.wire_limit)
+                    size = value.get("wire_bytes")
+                    if (not wire or type(size) is not int or size != len(wire)
+                            or hashlib.sha256(wire).hexdigest() != value.get("wire_sha256")):
                         regressions.append({"case": case, "scope": scope, "reason": "invalid_native_wire_proof"})
-                    elif (case not in fixture_paths
+                    elif (case not in fixture_paths or case not in before
                           or value.get("selected_sha256") != benchmark.digest(fixture_paths[case])):
                         regressions.append({"case": case, "scope": scope, "reason": "native_fixture_selection_mismatch"})
+                    elif not _matches_source_pages(wire, frozen, before[case]["commit"], fixture_paths[case]):
+                        regressions.append({"case": case, "scope": scope, "reason": "invalid_native_wire_source_pages"})
                     else:
                         verified_wires[scope].add(case)
-                elif (hold == "capacity" and not _native_capacity_exceeded(value, _FROZEN_CASES[case].wire_limit)
-                      and "invalid_native_capacity_proof" not in value["regressions"]):
+                elif (hold == "capacity" and not _matches_capacity_witness(
+                        value, lane.get("capacity_wire_hex"), _FROZEN_CASES[case], before.get(case),
+                        selected=scope == "selected",
+                ) and "invalid_native_capacity_proof" not in value["regressions"]):
                     regressions.append({"case": case, "scope": scope, "reason": "invalid_native_capacity_proof"})
             for reason in value["regressions"]:
                 regressions.append({"case": case, "scope": scope, "reason": reason})

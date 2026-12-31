@@ -24,27 +24,50 @@ class ContextQualificationTests(unittest.TestCase):
         cls.qualification = qualification
         cls.baseline = benchmark.benchmark()["stable"]
 
+    @staticmethod
+    def _planner_wire(row, *, paths=None, replacements=None):
+        from code_sensei.staged_evidence import project_source_batches
+        from evaluation import context_benchmark as benchmark
+        from evaluation.fixtures import COMMON, revisions
+
+        initial, change = revisions(row["repository"])
+        files = COMMON | initial | change | (replacements or {})
+        paths = row["selection"]["files"] if paths is None else paths
+        sources = [{"path": path, "content": files[path], "sha256": hashlib.sha256(files[path].encode()).hexdigest()}
+                   for path in paths]
+        pages, coverage = project_source_batches(sources, compact_coverage=True)
+        envelope = {
+            "stage": "ImplementationPlanner", "schema": "sensei.code.implementation-planner-input/2.0",
+            "subject": {"repo": row["repository"], "base": row["commit"], "head": None},
+            "payload": {"source_snippets": pages, "source_coverage": coverage},
+        }
+        envelope["request_digest"] = benchmark.digest(envelope)
+        return b"Offline comparison fixture\n\nSTAGE_INPUT_ENVELOPE_JSON:\n" + benchmark.wire(envelope) + b"\n"
+
     def _full(self):
         from evaluation import context_benchmark as benchmark
 
         holds = {"H08-peer": ["missing"], "H09-capacity": ["capacity"]}
-        wire = b"synthetic finalized wire"
-        proof = {"wire_bytes": len(wire), "wire_sha256": hashlib.sha256(wire).hexdigest()}
+        finalized, native = {}, {}
+        for row in self.baseline["cases"]:
+            case = row["id"]
+            native[case] = {
+                "regressions": [], "status": "hold" if case in holds else "ready", "reasons": holds.get(case, []),
+                "selected_sha256": benchmark.digest(row["selection"]["files"]),
+            }
+            if case not in holds:
+                wire = self._planner_wire(row)
+                finalized[case] = wire.hex()
+                native[case].update(wire_bytes=len(wire), wire_sha256=hashlib.sha256(wire).hexdigest())
+            elif case == "H09-capacity":
+                settings = row["settings"]
+                wire = self._planner_wire(row, paths=sorted(set(settings["read_scope"]) | set(settings["write_scope"])))
+                capacity_wire = wire.hex()
+                native[case]["failure_bytes"] = [len(wire), 64]
         return {
             "mode": "full", "benchmark": copy.deepcopy(self.baseline),
             "controls": {"privacy_projection": {"passed": True}},
-            "finalized_wire_hex": {row["id"]: wire.hex() for row in self.baseline["cases"] if row["id"] not in holds},
-            "native": {
-                case: {
-                    "regressions": [], "status": "hold" if case in holds else "ready", "reasons": holds.get(case, []),
-                    **(proof if case not in holds else {}),
-                    "selected_sha256": benchmark.digest(paths),
-                    **({"failure_bytes": [65, 64]} if case == "H09-capacity" else {}),
-                }
-                for case, paths in (
-                    (row["id"], row["selection"]["files"]) for row in self.baseline["cases"]
-                )
-            },
+            "finalized_wire_hex": finalized, "capacity_wire_hex": capacity_wire, "native": native,
         }
 
     def test_partial_evidence_preserves_frozen_denominator_and_unknown_cost(self):
@@ -64,10 +87,16 @@ class ContextQualificationTests(unittest.TestCase):
     def _matching_selected(self, full):
         from evaluation import context_benchmark as benchmark
         from evaluation.context_trial import planner_identity
+        from evaluation.fixtures import BAND
 
         selected = copy.deepcopy(full)
         selected["mode"] = "selected"
         selected["benchmark"]["mode"] = "selected"
+        case = "H09-capacity"
+        row = next(row for row in self.baseline["cases"] if row["id"] == case)
+        witness = self._planner_wire(row, paths=[BAND])
+        selected["capacity_wire_hex"] = witness.hex()
+        selected["native"][case]["failure_bytes"] = [len(witness), 64]
         selected["controls"].update({
             name: {"passed": True} for name in (
                 "cache_prune", "changed_revision", "independent_snapshot_reader",
@@ -97,7 +126,7 @@ class ContextQualificationTests(unittest.TestCase):
     def test_capacity_proof_required_in_each_lane(self):
         case = "H09-capacity"
         for scope in ("full", "selected"):
-            for observed in (None, [63, 64], [64, 64], [65, 63], [65, True]):
+            for observed in (None, [63, 64], [64, 64], [65, 64], [65, 63], [65, True]):
                 with self.subTest(scope=scope, observed=observed):
                     full = self._full()
                     selected = self._matching_selected(full) if scope == "selected" else None
@@ -112,6 +141,26 @@ class ContextQualificationTests(unittest.TestCase):
                         {"case": case, "scope": scope, "reason": "invalid_native_capacity_proof"},
                         report["regressions"],
                     )
+
+    def test_capacity_witness_requires_the_rejected_lane_packet(self):
+        case = "H09-capacity"
+        full = self._full()
+        for fault in ("missing_witness", "different_lane", "miscount"):
+            with self.subTest(fault=fault):
+                selected = self._matching_selected(full)
+                observation = selected["native"][case]
+                if fault == "different_lane":
+                    selected["capacity_wire_hex"] = full["capacity_wire_hex"]
+                    observation["failure_bytes"] = full["native"][case]["failure_bytes"]
+                elif fault == "miscount":
+                    observation["failure_bytes"][0] += 1
+                else:
+                    del selected["capacity_wire_hex"]
+                report = self.qualification._comparison(full, selected)
+                self.assertEqual(report["regressions"], [
+                    {"case": case, "scope": "selected", "reason": "invalid_native_capacity_proof"},
+                ])
+                self.assertNotIn(full["capacity_wire_hex"], json.dumps(report))
 
     def test_each_lane_requires_its_own_controls(self):
         for scope, name in (
@@ -226,6 +275,40 @@ class ContextQualificationTests(unittest.TestCase):
                     self.assertIsNone(planner["wire_bytes"])
                     self.assertIsNone(planner["wire_sha256"])
                     self.assertNotIn(encoded, json.dumps(report))
+
+    def test_rehashed_finalized_wire_requires_pinned_paths_and_source_bytes(self):
+        from evaluation.fixtures import ALIAS, revisions
+
+        case = "H03-caption"
+        row = next(row for row in self.baseline["cases"] if row["id"] == case)
+        paths = row["selection"]["files"]
+        initial, change = revisions(row["repository"])
+        pinned_alias = (initial | change)[ALIAS]
+        self.assertIn(ALIAS, paths)
+        faults = (
+            {"paths": [path for path in paths if path != ALIAS]},
+            {"replacements": {ALIAS: "X" + pinned_alias[1:]}},
+        )
+        self.assertNotEqual(faults[1]["replacements"][ALIAS], pinned_alias)
+        for scope in ("full", "selected"):
+            for fault in faults:
+                with self.subTest(scope=scope, fields=list(fault)):
+                    full = self._full()
+                    selected = self._matching_selected(full) if scope == "selected" else None
+                    lane = selected if selected is not None else full
+                    wire = self._planner_wire(row, **fault)
+                    lane["finalized_wire_hex"][case] = wire.hex()
+                    lane["native"][case].update(
+                        wire_bytes=len(wire), wire_sha256=hashlib.sha256(wire).hexdigest(),
+                    )
+                    report = self.qualification._comparison(full, selected)
+                    self.assertEqual(report["regressions"], [
+                        {"case": case, "scope": scope, "reason": "invalid_native_wire_source_pages"},
+                    ])
+                    planner = next(row[scope]["native_planner"] for row in report["cases"] if row["case"] == case)
+                    self.assertIsNone(planner["wire_bytes"])
+                    self.assertIsNone(planner["wire_sha256"])
+                    self.assertNotIn(wire.hex(), json.dumps(report))
 
     def test_appended_duplicate_cannot_report_a_clean_comparison(self):
         from evaluation import context_benchmark as benchmark
@@ -587,10 +670,12 @@ class ContextQualificationTests(unittest.TestCase):
                 arguments = (case, commit, tree, source, trial._prepare(case, commit, root / "state"))
                 with patch("code_sensei.staged_evidence.StageInputBudget", legacy):
                     before_paths, before = trial._observe(*arguments, selected=False)
-                full_paths, full = trial._observe(*arguments, selected=False)
+                full_witness, selected_witness = [], []
+                full_paths, full = trial._observe(*arguments, selected=False, on_capacity_wire=full_witness.append)
                 with patch.object(trial, "_ranker", side_effect=lambda _graph: LocalRanker(reserve_mandatory)):
                     selected_paths, selected = trial._observe(
                         *arguments, selected=True, graph=SimpleNamespace(identity="7" * 64),
+                        on_capacity_wire=selected_witness.append,
                     )
                 if case.id in original_limits:
                     self.assertEqual(before["failure_bytes"], (original_limits[case.id], 4096))
@@ -617,8 +702,15 @@ class ContextQualificationTests(unittest.TestCase):
                     if case.id == "H08-peer":
                         self.assertEqual(selected["rank_calls"], 0)
                     else:
-                        self.assertEqual(full["failure_bytes"][1], 64)
-                        self.assertEqual(selected["failure_bytes"][1], 64)
+                        for observation, witness, selected_mode in (
+                            (full, full_witness, False), (selected, selected_witness, True),
+                        ):
+                            self.assertEqual(len(witness), 1)
+                            self.assertEqual(observation["failure_bytes"], (len(witness[0]), 64))
+                            self.assertTrue(self.qualification._matches_capacity_witness(
+                                observation, witness[0].hex(), case, {"commit": commit}, selected=selected_mode,
+                            ))
+                        self.assertGreater(len(full_witness[0]), len(selected_witness[0]))
                     row = trial.benchmark.run_case(
                         case, commit, source, trial._fixture_adapter(case, commit, selected_paths, selected),
                     )
