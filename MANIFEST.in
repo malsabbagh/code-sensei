@@ -377,6 +377,7 @@ include src/code_sensei/session_sharing.py
 include src/code_sensei/staged_api.py
 include src/code_sensei/staged_cli.py
 include src/code_sensei/staged_cli_contract.py
+include src/code_sensei/staged_context.py
 include src/code_sensei/staged_evidence.py
 include src/code_sensei/staged_runner.py
 include src/code_sensei/staged_workflow.py

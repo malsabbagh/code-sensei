@@ -243,6 +243,7 @@ _PROJECT_ALLOWED_KWARGS = {
         "candidate_commit",
         "claimed_outcomes",
         "claimed_effects",
+        "read_context",
         "qualified_skills",
         "prompt_version",
         "advice",
@@ -289,6 +290,7 @@ _PAYLOAD_ALLOWED_KEYS = {
         "candidate_commit",
         "claimed_outcomes",
         "claimed_effects",
+        "read_context",
         "advice",
     }),
 }
@@ -1597,6 +1599,7 @@ def build_self_reviewer_input(
     claimed_outcomes: list[dict[str, str] | str] | tuple[dict[str, str] | str, ...],
     claimed_effects: list[dict[str, str] | str] | tuple[dict[str, str] | str, ...],
     qualified_skills: list[dict[str, Any]] | tuple[dict[str, Any], ...],
+    read_context: list[dict[str, Any]] | None = None,
     prompt_version: str = "1.0",
     advice: list[dict[str, Any]] | None = None,
     sanitizer: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
@@ -1633,6 +1636,10 @@ def build_self_reviewer_input(
         "claimed_outcomes": outcomes,
         "claimed_effects": effects,
     }
+    if read_context is not None:
+        if input_version != 2:
+            _refuse("stage_projection_invalid", "SelfReviewer governing evidence requires input version 2.")
+        payload["read_context"] = _normalize_snippets(read_context, "read_context")
     if advice is not None:
         norm_advice, adv_upstream = _normalize_advice_items(advice, "SelfReviewer.advice")
         upstream.extend(adv_upstream)
