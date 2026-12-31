@@ -599,44 +599,64 @@ class ContextQualificationTests(unittest.TestCase):
                 self.assertEqual(rollback["native_fingerprints"][case.id], clean_fingerprint)
 
     def test_narrowed_paths_are_checked_independently_of_the_scope_pin(self):
-        from context_cli_fixture import make_fixture
+        from context_cli_fixture import make_fixture, signed, wire
+        from test_context_selection import DISTRACTOR
 
         from code_sensei.core_snapshot import verify_snapshot
         from evaluation import context_trial as trial
+        from evaluation.fixtures import git
 
         with tempfile.TemporaryDirectory() as scratch:
             root = Path(scratch).resolve()
             repo, _ = make_fixture(root)
-            raw = (root / "snapshot.json").read_bytes()
+            snapshot = json.loads((root / "snapshot.json").read_bytes())
             grant = json.loads((root / "grant.json").read_bytes())
             repository = grant["repositories"][0]["id"]
-            path = json.loads(raw)["facts"][0]["path"]
+            path = snapshot["facts"][0]["path"]
+            source = (repo / DISTRACTOR).read_bytes()
+            blob = git(repo, "rev-parse", f"HEAD:{DISTRACTOR}").decode().strip()
+            snapshot["facts"].append(signed({
+                "repo": repository, "path": DISTRACTOR, "blob": blob,
+                "start": 1, "end": 1, "kind": "hint", "subject": "example_hint", "target": "",
+                "origin": "generated", "confidence": "advisory", "evidence_digest": hashlib.sha256(source).hexdigest(),
+            }))
+            snapshot["facts"].sort(key=lambda row: row["id"])
+            snapshot.pop("digest")
+            snapshot["digest"] = grant["snapshot_digest"] = hashlib.sha256(wire(snapshot)).hexdigest()
+            raw = wire(snapshot)
             roots = {repository: repo}
             self.assertEqual(verify_snapshot(raw, grant=grant, roots=roots)["status"], "verified")
-            controls = trial._snapshot_scope_controls(raw, grant, roots, repository, path)
+            with patch("code_sensei.core_snapshot.verify_snapshot", wraps=verify_snapshot) as verifier:
+                controls = trial._snapshot_scope_controls(raw, grant, roots, repository, path)
             self.assertEqual(controls, {
                 "scope_digest_mismatch": {"passed": True, "status": "denied"},
                 "narrower_scope": {
                     "passed": True, "status": "denied", "remaining_paths": len(grant["paths"][repository]) - 1,
                 },
             })
+            mismatch, denied, accepted = verifier.call_args_list
+            self.assertEqual(mismatch.args, (raw,))
+            remaining = sorted(set(grant["paths"][repository]) - {path})
+            for call, facts in ((denied, snapshot["facts"]),
+                                (accepted, [fact for fact in snapshot["facts"] if fact["path"] != path])):
+                narrowed = call.kwargs["grant"]
+                checked = json.loads(call.args[0])
+                self.assertEqual(narrowed["paths"][repository], remaining)
+                self.assertEqual(narrowed["scope_digest"], trial.benchmark.digest(remaining))
+                self.assertEqual(checked, snapshot | {
+                    "scope_digest": narrowed["scope_digest"], "digest": narrowed["snapshot_digest"], "facts": facts,
+                })
 
-            def deny_empty_only(raw, *, grant, roots):
-                return ({"status": "verified"} if grant["scope_digest"] == original_scope and grant["paths"][repository]
-                        else {"status": "denied"})
+            def ignore_fact_paths(raw, *, grant, roots):
+                return verify_snapshot(raw, grant=grant | {"paths": original_paths}, roots=roots)
 
-            original_scope = grant["scope_digest"]
-            with patch("code_sensei.core_snapshot.verify_snapshot", side_effect=deny_empty_only) as verifier:
+            original_paths = grant["paths"]
+            with patch("code_sensei.core_snapshot.verify_snapshot", side_effect=ignore_fact_paths):
                 controls = trial._snapshot_scope_controls(raw, grant, roots, repository, path)
-                single = grant | {"paths": {repository: [path]}}
-                empty_control = trial._snapshot_scope_controls(raw, single, roots, repository, path)
-            narrowed = verifier.call_args_list[1].kwargs["grant"]
-            self.assertEqual({k: v for k, v in narrowed.items() if k != "paths"},
-                             {k: v for k, v in grant.items() if k != "paths"})
-            self.assertEqual(set(narrowed["paths"][repository]), set(grant["paths"][repository]) - {path})
-            self.assertTrue(narrowed["paths"][repository])
             self.assertTrue(controls["scope_digest_mismatch"]["passed"])
             self.assertFalse(controls["narrower_scope"]["passed"])
+            single = grant | {"paths": {repository: [path]}}
+            empty_control = trial._snapshot_scope_controls(raw, single, roots, repository, path)
             self.assertEqual(empty_control["narrower_scope"],
                              {"passed": False, "status": "denied", "remaining_paths": 0})
 
@@ -806,6 +826,7 @@ class ContextQualificationTests(unittest.TestCase):
         from test_context_selection import FixtureRanker
 
         from code_sensei.context_preflight import preflight_context
+        from code_sensei.staged_runner import _format_stage_prompt
         from evaluation import context_trial as trial
         from evaluation.fixtures import (
             ALIAS,
@@ -859,6 +880,36 @@ class ContextQualificationTests(unittest.TestCase):
                     held = trial.benchmark.run_case(case, commit, files, trial._adapter(commit, chosen, native))
                     self.assertEqual(held["preflight"], "selector_hold")
                     self.assertEqual(held["usage"]["simulated_calls"], 0)
+
+            def inspect_wire(wire, _redactions):
+                envelope = json.loads(wire.rsplit(b"\n\nSTAGE_INPUT_ENVELOPE_JSON:\n", 1)[1])
+                snippets = envelope["payload"]["source_snippets"]
+                for path in (ALIAS, CALLER):
+                    self.assertEqual("".join(row["content"] for row in snippets if row["path"] == path), files[path])
+
+            def omit_from_renderer(stage, envelope, **kwargs):
+                original = _format_stage_prompt(stage, envelope, **kwargs)
+                if not envelope:
+                    return original
+                snippets = envelope["payload"]["source_snippets"]
+                self.assertIn(ALIAS, {row["path"] for row in snippets})
+                envelope["payload"]["source_snippets"] = [row for row in snippets if row["path"] != ALIAS]
+                shortened = _format_stage_prompt(stage, envelope, **kwargs)
+                # Keep the original byte count so the framing-size check alone cannot catch the omission.
+                return " " * (len(original.encode()) - len(shortened.encode())) + shortened
+
+            options = {"selected": True, "graph": SimpleNamespace(identity="7" * 64)}
+            with patch.object(trial, "_ranker", side_effect=lambda _graph: CountingRanker()):
+                _, admitted = trial._observe(*arguments, **options, on_final_wire=inspect_wire)
+                self.assertEqual((admitted["status"], admitted["regressions"]), ("ready", []))
+                self.assertIsNotNone(admitted["wire_bytes"])
+                with patch("code_sensei.staged_runner._format_stage_prompt", side_effect=omit_from_renderer):
+                    chosen, native = trial._observe(*arguments, **options,
+                                                   on_final_wire=lambda *_: self.fail("omitted source reached replay"))
+            self.assertEqual((native["status"], native["reasons"]), ("hold", ["projection"]))
+            self.assertIsNone(native["wire_bytes"])
+            held = trial.benchmark.run_case(case, commit, files, trial._adapter(commit, chosen, native))
+            self.assertEqual((held["preflight"], held["usage"]["simulated_calls"]), ("selector_hold", 0))
 
     def test_failed_final_packet_reports_regression_without_simulated_effects(self):
         from dataclasses import replace

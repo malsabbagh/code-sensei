@@ -276,14 +276,29 @@ def _snapshot_scope_controls(raw, grant, roots, repository, path):
 
     mismatched_digest = grant | {"scope_digest": benchmark.digest([])}
     allowed = grant["paths"][repository]
-    remaining = [item for item in allowed if item != path]
-    narrowed = grant | {"paths": grant["paths"] | {repository: remaining}}
+    remaining = sorted(item for item in allowed if item != path)
+    narrowed = grant | {"scope_digest": benchmark.digest(remaining),
+                        "paths": grant["paths"] | {repository: remaining}}
+    snapshot = json.loads(raw)
+    snapshot.pop("digest")
+    facts = snapshot["facts"]
+    kept = [fact for fact in facts if (fact["repo"], fact["path"]) != (repository, path)]
+    encoder = json.JSONEncoder(ensure_ascii=True, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+    def verify(rows):
+        # Rebind both snapshots without invoking producer admission on the intentionally denied input.
+        body = snapshot | {"scope_digest": narrowed["scope_digest"], "facts": rows}
+        pin = _digest(encoder.encode(body).encode("ascii"))
+        wire = encoder.encode(body | {"digest": pin}).encode("ascii")
+        return verify_snapshot(wire, grant=narrowed | {"snapshot_digest": pin}, roots=roots)["status"]
+
     digest_status = verify_snapshot(raw, grant=mismatched_digest, roots=roots)["status"]
-    path_status = verify_snapshot(raw, grant=narrowed, roots=roots)["status"]
+    path_status = verify(facts)
     return {
         "scope_digest_mismatch": {"passed": digest_status == "denied", "status": digest_status},
         "narrower_scope": {
-            "passed": path_status == "denied" and bool(remaining) and len(remaining) == len(allowed) - 1,
+            "passed": (path_status == "denied" and bool(remaining) and len(remaining) == len(allowed) - 1
+                       and 0 < len(kept) < len(facts) and verify(kept) == "verified"),
             "status": path_status, "remaining_paths": len(remaining),
         },
     }
@@ -337,8 +352,6 @@ def _snapshot_controls(repo, case, commit, tree, files, binding, held_out_hits):
     grant["snapshot_digest"] = record["digest"]
     good = verify_snapshot(raw, grant=grant, roots=roots)["status"]
     scope_controls = _snapshot_scope_controls(raw, grant, roots, case.repository, path)
-    if not any(fact["repo"] == case.repository and fact["path"] == path for fact in record["facts"]):
-        scope_controls["narrower_scope"]["passed"] = False
     previous = git(repo, "rev-parse", "HEAD^").decode().strip()
     previous_tree = git(repo, "rev-parse", previous + "^{tree}").decode().strip()
     old = grant | {"repositories": [{"id": case.repository, "commit": previous, "tree": previous_tree}]}
