@@ -282,6 +282,7 @@ class ContextSnapshot:
     observed: tuple[dict, ...]
     approved_rules: tuple[dict, ...]
     advisory: tuple[dict, ...]
+    snapshot_digest: str | None = None
 
 
 def _required_fact_error() -> CodeSenseiError:
@@ -394,4 +395,5 @@ def read_context_snapshot(
         tuple(row for row in observed if inventory.get(row["path"]) is not None),
         tuple(row for row in approved if inventory.get(row["path"]) is not None),
         tuple(row for row in advisory if inventory.get(row["path"]) is not None),
+        snapshot_digest=snapshot["digest"],
     )
