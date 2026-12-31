@@ -116,6 +116,19 @@ A blob without a journal reference grants no authority. Neither the source
 bodies nor the wire are saved by this binding. Shared workspace v1 exports
 use the existing redacted projection.
 
+Private receipt v2 (`sensei.code.context-checkpoint/2`) uses the ready
+manifest digest as `selection_digest`. The manifest binds the request and
+its complete-file evidence. Admission checks the ready preview's digest
+against that manifest and verifies the manifest against pinned Git evidence.
+The receipt reader recomputes the manifest digest and checks the stored
+selection identity. The ranking-plan digest is retained as `selector_digest`
+for provenance.
+
+Private receipt v1 (`sensei.code.context-checkpoint/1`) used `selection_digest`
+for the ranking-plan digest. V1 receipts remain readable under their original
+checks. The reader verifies their stored request and manifest without rebuilding
+the ranking plan, whose inputs were not retained.
+
 - Before intent commit, an interrupted attempt can obtain a fresh selection.
   Any unreferenced blob remains in the private store under the existing
   retention rules.

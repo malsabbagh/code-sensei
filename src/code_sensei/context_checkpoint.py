@@ -7,14 +7,31 @@ from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
 
-from .context_contracts import ContextRequest, PinnedFile, PinnedInventory, SelectionManifest, path_in_scope
+from .context_contracts import (
+    ContextRequest,
+    PinnedFile,
+    PinnedInventory,
+    SelectionManifest,
+    path_in_scope,
+)
 from .context_enrichment import OVERLAY_PORT
 from .context_preflight import FinalPacket, Preflight, _verify_pages
 from .errors import CodeSenseiError
-from .staged_evidence import capacity_error, pinned_context_entries, read_exact_pinned_sources
-from .validation import canonical_bytes, digest, loads, screen_sensitive, stage_projection_digest
+from .staged_evidence import (
+    capacity_error,
+    pinned_context_entries,
+    read_exact_pinned_sources,
+)
+from .validation import (
+    canonical_bytes,
+    digest,
+    loads,
+    screen_sensitive,
+    stage_projection_digest,
+)
 
-_SCHEMA = "sensei.code.context-checkpoint/1"
+_LEGACY_SCHEMA = "sensei.code.context-checkpoint/1"
+_SCHEMA = "sensei.code.context-checkpoint/2"
 _REF = "context_binding_sha256"
 _INDEX = "context_stage_refs"
 _AUTHORITY = "context_authority"
@@ -196,9 +213,16 @@ def _load(store, journal, stage_key, entry, *, checkout=None, base_tree=None):
     try:
         raw = store.get_blob(address)
         record = loads(raw)
+        if type(record) is not dict:
+            _refuse()
+        schema = record.get("schema")
+        fields = {"schema", "native", "request", "manifest", "input", "selection_digest"}
+        if schema == _SCHEMA:
+            fields.add("selector_digest")
         if (sha256(raw).hexdigest() != address or canonical_bytes(record) != raw
-                or set(record) != {"schema", "native", "request", "manifest", "input", "selection_digest"}
-                or record["schema"] != _SCHEMA or not _sha(record["selection_digest"])
+                or set(record) != fields or schema not in (_LEGACY_SCHEMA, _SCHEMA)
+                or not _sha(record["selection_digest"])
+                or (schema == _SCHEMA and not _sha(record["selector_digest"]))
                 or not _sha(entry.get("input_fingerprint"))
                 or record["native"] != _native_pins(journal, stage_key, entry["native_operation_id"],
                                                     entry["input_fingerprint"])):
@@ -216,8 +240,11 @@ def _load(store, journal, stage_key, entry, *, checkout=None, base_tree=None):
             _refuse()
         _check_subject(subject, journal, stage_key, base_tree or subject["base_tree"])
         manifest = record["manifest"]
+        # Version 1 kept only the selector plan digest, whose inputs are not retained.
+        # Version 2 binds the admitted selection to the manifest of complete-file evidence.
         if (type(manifest) is not dict or manifest.get("request_digest") != subject["digest"]
-                or manifest.get("digest") != digest(manifest) or manifest.get("outcome") != "ready"):
+                or manifest.get("digest") != digest(manifest) or manifest.get("outcome") != "ready"
+                or (schema == _SCHEMA and record["selection_digest"] != manifest["digest"])):
             _refuse()
         if checkout is not None:
             _manifest(request, manifest, checkout)
@@ -311,16 +338,19 @@ def bind_stage(store, journal, checkpoint, *, checkout, stage_key, operation_id,
     if (
         (preview.status, preview.request_digest, preview.stage, preview.route, preview.wire_digest)
         != ("ready", subject["digest"], stage_input.stage, stage_input.route, inputs["wire_digest"])
-        or type(preview.manifest) is not SelectionManifest or not _sha(preview.selection_digest)
+        or type(preview.manifest) is not SelectionManifest
+        or not _sha(preview.selection_digest) or not _sha(preview.selector_digest)
         or final.wire != stage_input.wire
         or stage_projection_digest(final.envelope) != inputs["envelope_digest"]
         or stage_projection_digest(stage_input.envelope) != inputs["envelope_digest"]
     ):
         _refuse("context_input_changed")
+    manifest = preview.manifest.to_document()
+    if preview.selection_digest != manifest["digest"]:
+        _refuse("context_input_changed")
     context_limit = subject["budget"]["max_input_bytes"]
     if inputs["wire_bytes"] > context_limit:
         raise capacity_error("max_input_bytes", inputs["wire_bytes"], context_limit, stage=stage_input.stage)
-    manifest = preview.manifest.to_document()
     selected = sorted((row for row in manifest["evidence"] if row["disposition"] == "selected"),
                       key=lambda row: row["path"])
     _verify_pages(final.envelope, selected, subject, stage_key.startswith("advisory:"))
@@ -330,7 +360,7 @@ def bind_stage(store, journal, checkpoint, *, checkout, stage_key, operation_id,
         _require_overlay(checkpoint, overlay)
     record = {"schema": _SCHEMA, "native": _native_pins(journal, stage_key, operation_id, fingerprint),
               "request": subject, "manifest": manifest, "input": inputs,
-              "selection_digest": preview.selection_digest}
+              "selection_digest": manifest["digest"], "selector_digest": preview.selector_digest}
     screen_sensitive(record)
     address = store.put_blob(canonical_bytes(record))["sha256"]
     return {_REF: address, "input_fingerprint": fingerprint}
