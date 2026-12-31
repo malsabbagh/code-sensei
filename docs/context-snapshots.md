@@ -114,3 +114,54 @@ A damaged cache, unavailable client or mismatched artifact returns a typed
 refusal. Roll back new tasks to the standalone full-source mode. For an
 explicit new snapshot, Core's `knowledge export` builds in memory when the
 cache arguments are omitted.
+
+## Refresh a selection at a new pin
+
+Keep the admitted request and manifest as immutable inputs. Supply a new
+request and the verified W1 artifact for the current pin and grant. An optional
+local adapter advertises `context.index.impact.v1` and projects the Core
+comparison into Code's `IndexImpact`. Give it the exact current authorized
+paths at both revisions. Map Core's changed and affected paths, caller and
+test leads, policy fact identifiers, unresolved paths, and syntax hit count.
+An unresolved edge without a path sets `has_unscoped_gap`.
+
+```python
+from code_sensei.api import refresh_context_selection
+
+result = refresh_context_selection(
+    current_request,
+    previous_request=admitted_request,
+    previous_manifest=admitted_manifest,
+    raw=snapshot_bytes,
+    grant=current_grant,
+    root=checkout_root,
+    client=local_impact_client,
+    cache=private_index_cache,
+    select=choose_evidence_rows,
+)
+print(result.redacted())
+```
+
+The product independently compares pinned Git objects within the grant. It
+uses available impact as guidance to the chooser, then reopens selected blobs
+and validates a fresh manifest. The chooser applies the same rules when
+`impact=None` invokes a cold selection. A renamed, moved, or deleted file is
+handled by its exact before and after path pins. A branch switch compares the
+verified commit and tree pairs, so switching a branch name alone needs no new
+parse. Reusing the identical request still revalidates the snapshot and native
+source against the current grant.
+
+When the policy, read or edit scope, role, budget or selection inputs change,
+Code selects cold under the current grant. Unavailable pins, incompatible
+adapters, mismatched impact and unresolved links also require cold selection.
+Omit the chooser to ask only whether recomputation is required. An incomplete
+snapshot leaves the pending selection on hold and calls for a complete fresh
+projection. Any new ready manifest applies to the supplied request. The
+admitted plan continues to use its original immutable manifest.
+
+The redacted view reports reasons, required-read counts and syntax hits.
+These diagnostics sit outside the manifest digest. Removed required-read paths
+appear only as a count, and narrowed grants admit only current evidence. The
+offline cases compare normalized cold and refreshed plans for moves, deletions,
+caller and import changes, ADR changes, tighter budgets and a newly available
+peer. Roll back future requests by selecting standalone full-source mode.
