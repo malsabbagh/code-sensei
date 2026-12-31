@@ -362,6 +362,46 @@ class ContextValidationTests(unittest.TestCase):
         self.assertEqual((limited.status, limited.reasons, limited.failure_bytes, limited.wire_digest),
                          ("hold", ("coverage_search_exhausted",), None, None))
 
+    def test_mandatory_cover_can_replace_a_screened_alternative(self):
+        blocked = "https://user:fixture@'"
+        self.inventory, self.sources = native(CONTENT | {TARGET: blocked, POLICY: "Verified caption requirements.\n"})
+        obligations = (Obligation(RULE, (TARGET, POLICY)),)
+        packet = self.packet()
+        plan = replace(self.mandatory_only(), optional_paths=(TARGET,))
+        before = self.sanitizer.report()
+        preview = self.preflight(plan=plan, packet=packet, obligations=obligations)
+        self.assertEqual((preview.status, preview.selected, preview.reasons), ("ready", (POLICY, CALLER), ()))
+        self.assertIn((TARGET, "sanitization"), preview.omitted)
+        self.assertEqual(preview.coverage[0].evidence_id,
+                         digest({"path": POLICY, "sha256": self.inventory.files[POLICY].sha256}))
+        self.assertEqual(self.sanitizer.report(), before)
+        final = finalize_context(self.subject, self.inventory, preview, packet=packet, sources=self.sources,
+                                 sanitizer=self.sanitizer)
+        self.assertNotIn(blocked.encode(), final.wire)
+
+        with patch("code_sensei.context_preflight._MAX_COVER_STATES", 1):
+            limited = self.preflight(plan=plan, packet=packet, obligations=obligations)
+        self.assertEqual((limited.reasons, limited.failure_bytes, limited.wire_digest),
+                         (("coverage_search_exhausted", "sanitization"), None, None))
+
+    def test_mandatory_privacy_failure_holds_when_fixed_or_without_clean_cover(self):
+        blocked = "https://user:fixture@'"
+        obligations = (Obligation(RULE, (TARGET, POLICY)),)
+        for refused in ((CALLER,), (TEST,), (TARGET, POLICY)):
+            with self.subTest(refused=refused):
+                self.inventory, self.sources = native(CONTENT | dict.fromkeys(refused, blocked))
+                project = Mock(side_effect=self.native_project)
+                packet = self.packet(project=project)
+                # The singleton is mandatory just like the request's fixed read.
+                must_cover = obligations + (Obligation("b" * 64, (TEST,)),)
+                preview = self.preflight(plan=self.mandatory_only(), packet=packet, obligations=must_cover)
+                self.assertEqual((preview.status, preview.reasons, preview.failure_bytes, preview.wire_digest),
+                                 ("hold", ("sanitization",), None, None))
+                seen = [{row["path"] for row in call.args[0]} for call in project.call_args_list]
+                fixed = {CALLER, TEST}
+                self.assertEqual(seen, [fixed | {POLICY}, fixed, fixed | {TARGET}]
+                                 if refused == (TARGET, POLICY) else [fixed | {TARGET}, fixed])
+
     def test_provisional_or_mismatching_final_wire_never_becomes_dispatchable(self):
         provisional = self.packet(provisional=True)
         result = self.preflight(packet=provisional)
