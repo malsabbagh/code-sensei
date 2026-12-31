@@ -1,0 +1,48 @@
+{
+  "digest": "066836bc2f37cd1685ebf4593fed99b07f42338baa03aa00a7cca5abe50db5bd",
+  "evidence": [
+    {
+      "bytes": 24,
+      "confidence": "exact",
+      "coverage": "complete",
+      "disposition": "selected",
+      "id": "7e3abb608ecba1b83d5662e13f95bb9bd31c1d5c426a17ab458441255be17cf7",
+      "origin": "observed",
+      "path": "src/service.py",
+      "provenance": "pinned_git",
+      "reason": "edit_baseline",
+      "reference_digest": null,
+      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "bytes": 0,
+      "confidence": "exact",
+      "coverage": "omitted",
+      "disposition": "excluded",
+      "id": "94634e07d7043f3cec57b3126d67d24534ae6385ba9206e8da88de4d498961b8",
+      "origin": "observed",
+      "path": "src/client.py",
+      "provenance": "pinned_git",
+      "reason": "not_selected",
+      "reference_digest": null,
+      "sha256": null
+    },
+    {
+      "bytes": 32,
+      "confidence": "advisory",
+      "coverage": "complete",
+      "disposition": "selected",
+      "id": "eba69ad89c1c3a040d1d3b2cf68eb35b2d59d3496d80544e82087e7561503777",
+      "origin": "advisory",
+      "path": "tests/test_service.py",
+      "provenance": "advisory_inference",
+      "reason": "selected_for_task",
+      "reference_digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    }
+  ],
+  "outcome": "ready",
+  "remediation": [],
+  "request_digest": "f00f1cc8a86db7755c5c4840fb6057e22725617eb4770d700e377216f1c19b36",
+  "schema": "sensei.code.selection-manifest/1"
+}

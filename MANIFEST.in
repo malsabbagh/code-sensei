@@ -688,3 +688,10 @@ include evaluation/fixtures.py
 include evaluation/oracle.py
 include evaluation/results.schema.json
 include tests/test_context_benchmark.py
+include docs/adr/0036-context-selection.md
+include src/code_sensei/context_contracts.py
+include src/code_sensei/resources/schemas/context-v1/context-request.schema.json
+include src/code_sensei/resources/schemas/context-v1/selection-manifest.schema.json
+include tests/fixtures/context-v1/manifest.json
+include tests/fixtures/context-v1/request.json
+include tests/test_context_contracts.py

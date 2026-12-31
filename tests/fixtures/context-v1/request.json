@@ -1,0 +1,70 @@
+{
+  "acceptance_digest": "4444444444444444444444444444444444444444444444444444444444444444",
+  "algorithms": {
+    "coverage": "code-coverage.v1",
+    "selection": "example.v1"
+  },
+  "allow_partial": true,
+  "attempt": 1,
+  "base_commit": "1111111111111111111111111111111111111111",
+  "base_tree": "2222222222222222222222222222222222222222",
+  "budget": {
+    "max_evidence_items": 16,
+    "max_input_bytes": 1024,
+    "max_source_bytes": 512
+  },
+  "candidates": [
+    "src/client.py",
+    "src/service.py",
+    "tests/test_service.py"
+  ],
+  "digest": "f00f1cc8a86db7755c5c4840fb6057e22725617eb4770d700e377216f1c19b36",
+  "edit_targets": [
+    {
+      "operation": "create",
+      "path": "src/report.py"
+    },
+    {
+      "operation": "modify",
+      "path": "src/service.py"
+    }
+  ],
+  "include_hints": [
+    "tests/test_service.py"
+  ],
+  "index": {
+    "extractor": "python-ast.v1",
+    "interface": "sensei.knowledge/1",
+    "producer": "example-index",
+    "snapshot_digest": "7777777777777777777777777777777777777777777777777777777777777777"
+  },
+  "input_refs": [
+    {
+      "digest": "9999999999999999999999999999999999999999999999999999999999999999",
+      "port": "criteria"
+    },
+    {
+      "digest": "8888888888888888888888888888888888888888888888888888888888888888",
+      "port": "plan"
+    }
+  ],
+  "mode": "selected",
+  "policy": {
+    "digest": "5555555555555555555555555555555555555555555555555555555555555555",
+    "scope_digest": "6666666666666666666666666666666666666666666666666666666666666666"
+  },
+  "read_scopes": [
+    "src/",
+    "tests/"
+  ],
+  "repo": "app",
+  "required_reads": [
+    "src/service.py"
+  ],
+  "schema": "sensei.code.context-request/1",
+  "stage": "Coder",
+  "task_digest": "3333333333333333333333333333333333333333333333333333333333333333",
+  "write_scopes": [
+    "src/"
+  ]
+}

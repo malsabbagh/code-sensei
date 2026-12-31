@@ -1,0 +1,262 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:code-sensei:context-v1:context-request",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "mode",
+    "repo",
+    "base_commit",
+    "base_tree",
+    "task_digest",
+    "acceptance_digest",
+    "stage",
+    "attempt",
+    "policy",
+    "budget",
+    "algorithms",
+    "index",
+    "read_scopes",
+    "required_reads",
+    "write_scopes",
+    "candidates",
+    "edit_targets",
+    "include_hints",
+    "input_refs",
+    "allow_partial",
+    "digest"
+  ],
+  "properties": {
+    "schema": {
+      "const": "sensei.code.context-request/1"
+    },
+    "mode": {
+      "enum": [
+        "full",
+        "selected"
+      ]
+    },
+    "repo": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._-]{0,63}(?![\\s\\S])"
+    },
+    "base_commit": {
+      "type": "string",
+      "pattern": "^(?:[a-f0-9]{40}|[a-f0-9]{64})(?![\\s\\S])"
+    },
+    "base_tree": {
+      "type": "string",
+      "pattern": "^(?:[a-f0-9]{40}|[a-f0-9]{64})(?![\\s\\S])"
+    },
+    "task_digest": {
+      "$ref": "#/$defs/sha"
+    },
+    "acceptance_digest": {
+      "$ref": "#/$defs/sha"
+    },
+    "stage": {
+      "type": "string",
+      "pattern": "^[a-zA-Z0-9._-]{1,128}(?![\\s\\S])"
+    },
+    "attempt": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9007199254740991
+    },
+    "policy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "digest",
+        "scope_digest"
+      ],
+      "properties": {
+        "digest": {
+          "$ref": "#/$defs/sha"
+        },
+        "scope_digest": {
+          "$ref": "#/$defs/sha"
+        }
+      }
+    },
+    "budget": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "max_source_bytes",
+        "max_input_bytes",
+        "max_evidence_items"
+      ],
+      "properties": {
+        "max_source_bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 67108864
+        },
+        "max_input_bytes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 8388608
+        },
+        "max_evidence_items": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4096
+        }
+      }
+    },
+    "algorithms": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "selection",
+        "coverage"
+      ],
+      "properties": {
+        "selection": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9._-]{1,128}(?![\\s\\S])"
+        },
+        "coverage": {
+          "const": "code-coverage.v1"
+        }
+      }
+    },
+    "index": {
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "interface",
+            "producer",
+            "extractor",
+            "snapshot_digest"
+          ],
+          "properties": {
+            "interface": {
+              "const": "sensei.knowledge/1"
+            },
+            "producer": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9._-]{0,63}(?![\\s\\S])"
+            },
+            "extractor": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9._-]{0,63}(?![\\s\\S])"
+            },
+            "snapshot_digest": {
+              "$ref": "#/$defs/sha"
+            }
+          }
+        }
+      ]
+    },
+    "read_scopes": {
+      "type": "array",
+      "maxItems": 4096,
+      "items": {
+        "$ref": "#/$defs/path"
+      },
+      "uniqueItems": true
+    },
+    "required_reads": {
+      "type": "array",
+      "maxItems": 4096,
+      "items": {
+        "$ref": "#/$defs/path"
+      },
+      "uniqueItems": true
+    },
+    "write_scopes": {
+      "type": "array",
+      "maxItems": 4096,
+      "items": {
+        "$ref": "#/$defs/path"
+      },
+      "uniqueItems": true
+    },
+    "candidates": {
+      "type": "array",
+      "maxItems": 4096,
+      "items": {
+        "$ref": "#/$defs/path"
+      },
+      "uniqueItems": true
+    },
+    "edit_targets": {
+      "type": "array",
+      "maxItems": 4096,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "path",
+          "operation"
+        ],
+        "properties": {
+          "path": {
+            "$ref": "#/$defs/path"
+          },
+          "operation": {
+            "enum": [
+              "modify",
+              "delete",
+              "create"
+            ]
+          }
+        }
+      }
+    },
+    "include_hints": {
+      "type": "array",
+      "maxItems": 4096,
+      "items": {
+        "$ref": "#/$defs/path"
+      },
+      "uniqueItems": true
+    },
+    "input_refs": {
+      "type": "array",
+      "maxItems": 4096,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "port",
+          "digest"
+        ],
+        "properties": {
+          "port": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9._-]{1,128}(?![\\s\\S])"
+          },
+          "digest": {
+            "$ref": "#/$defs/sha"
+          }
+        }
+      }
+    },
+    "allow_partial": {
+      "type": "boolean"
+    },
+    "digest": {
+      "$ref": "#/$defs/sha"
+    }
+  },
+  "$defs": {
+    "sha": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}(?![\\s\\S])"
+    },
+    "path": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096
+    }
+  }
+}

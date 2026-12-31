@@ -1,0 +1,150 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:code-sensei:context-v1:selection-manifest",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "request_digest",
+    "outcome",
+    "remediation",
+    "evidence",
+    "digest"
+  ],
+  "properties": {
+    "schema": {
+      "const": "sensei.code.selection-manifest/1"
+    },
+    "request_digest": {
+      "$ref": "#/$defs/sha"
+    },
+    "outcome": {
+      "enum": [
+        "ready",
+        "needs_evidence",
+        "blocked",
+        "partial"
+      ]
+    },
+    "remediation": {
+      "type": "array",
+      "maxItems": 4096,
+      "items": {
+        "enum": [
+          "supply_required_source",
+          "supply_candidate_source",
+          "review_source_budget",
+          "review_evidence_budget"
+        ]
+      },
+      "uniqueItems": true
+    },
+    "evidence": {
+      "type": "array",
+      "maxItems": 4096,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "path",
+          "disposition",
+          "sha256",
+          "bytes",
+          "reason",
+          "origin",
+          "provenance",
+          "reference_digest",
+          "confidence",
+          "coverage"
+        ],
+        "properties": {
+          "id": {
+            "$ref": "#/$defs/sha"
+          },
+          "path": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096
+          },
+          "disposition": {
+            "enum": [
+              "selected",
+              "excluded",
+              "missing"
+            ]
+          },
+          "sha256": {
+            "$ref": "#/$defs/optional_sha"
+          },
+          "bytes": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 1048576
+          },
+          "reason": {
+            "enum": [
+              "required_read",
+              "edit_baseline",
+              "full_inventory",
+              "selected_for_task",
+              "not_selected",
+              "source_unavailable"
+            ]
+          },
+          "origin": {
+            "enum": [
+              "observed",
+              "intended",
+              "advisory",
+              "runtime_verified"
+            ]
+          },
+          "provenance": {
+            "enum": [
+              "pinned_git",
+              "approved_rule",
+              "advisory_inference",
+              "native_verifier"
+            ]
+          },
+          "reference_digest": {
+            "$ref": "#/$defs/optional_sha"
+          },
+          "confidence": {
+            "enum": [
+              "exact",
+              "advisory"
+            ]
+          },
+          "coverage": {
+            "enum": [
+              "complete",
+              "omitted",
+              "unavailable"
+            ]
+          }
+        }
+      }
+    },
+    "digest": {
+      "$ref": "#/$defs/sha"
+    }
+  },
+  "$defs": {
+    "sha": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}(?![\\s\\S])"
+    },
+    "optional_sha": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/sha"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    }
+  }
+}
