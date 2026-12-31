@@ -258,10 +258,21 @@ class SelectedExecution:
             stage_key = self._stage_key(stage, 0)
             if stage_key in (existing or {}).get("stages", {}):
                 continue
-            _evidence, mandatory = self._evidence(stage, 0)
+            evidence, mandatory = self._evidence(stage, 0)
             if mandatory:
                 runtime = self.runtime[stage]
                 budget = self.packet_budget(stage, runtime["resolved_route"], runtime, lower_bound=True)
+                approved = evidence.request.to_document()["budget"]["max_input_bytes"]
+                budget = replace(budget, max_input_bytes=min(approved, budget.max_input_bytes))
+                if budget.compact_coverage:
+                    # Size a single empty piece per file with the smallest compact
+                    # coverage record. Preview-only text changes can add hashes
+                    # that the actual unchanged projection would omit.
+                    empty_sha = sha256(b"").hexdigest()
+                    mandatory = [
+                        {"path": row["path"], "content": "", "sha256": empty_sha}
+                        for row in mandatory
+                    ]
                 preflight_source_input(
                     stage, mandatory, is_advisory=spec["kind"] == ADVISORY_KIND,
                     sanitizer=SanitizationSession(task_scope=f"staged-run:{run_id}:preview:{stage}"),

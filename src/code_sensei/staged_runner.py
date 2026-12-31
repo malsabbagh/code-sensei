@@ -71,7 +71,12 @@ from .sanitization import SANITIZATION_MODES, SanitizationSession
 from .context_preflight import StagePacket
 from .context_repair import FailureSubject, PeerReference
 from .staged_context import SelectedContext, SelectedExecution
-from .staged_context_repair import prepare_selected_repair, repair_diagnostic, validate_repair_selection
+from .staged_context_repair import (
+    freeze_repair_required_paths,
+    prepare_selected_repair,
+    repair_diagnostic,
+    validate_repair_selection,
+)
 from .staged_api import API_ROUTES, dispatch_stage_api, preflight_api_route
 from .staged_api import _encode as _encode_api_request
 from .staged_api import _request as _build_api_request
@@ -3594,15 +3599,11 @@ def _run_staged_workflow(
 
     # Validate any existing checkpoint journal pins BEFORE mutating _live_op_key or journal.
     existing_ckpt = store.setting(_ckpt_key(run_id))
-    # An interrupted run keeps its original wire format. A fresh run that
-    # requests stage reuse also keeps the source run's format for exact reuse.
-    format_journal = existing_ckpt
-    if format_journal is None and base_run_id is not None:
-        format_journal = store.setting(_ckpt_key(base_run_id)) or {}
+    # An admitted run keeps its original wire format. New runs opt into compact
+    # coverage through selected context. Stage reuse still requires an exact fingerprint.
     compact_coverage = (
-        format_journal.get("source_coverage_encoding") == COMPACT_SOURCE_COVERAGE
-        if isinstance(format_journal, dict) else
-        context_checkpoint is None or selected_context is not None
+        existing_ckpt.get("source_coverage_encoding") == COMPACT_SOURCE_COVERAGE
+        if isinstance(existing_ckpt, dict) else selected_context is not None
     )
     packet_budget = partial(_packet_budget, compact_coverage=compact_coverage)
     checkpoint_digest = effective_workflow_digest
@@ -4256,6 +4257,10 @@ def _run_staged_workflow(
                 if "Coder" not in reused_stages:
                     reused_stages.append("Coder")
             else:
+                if selected_execution is not None and f"attempt:{attempt}" not in ckpt_journal["stages"]:
+                    coder_context.update(freeze_repair_required_paths(
+                        store, selected_execution, attempt, coder_context["context_binding_sha256"],
+                    ))
                 _ckpt_record(
                     store,
                     ckpt_journal,
