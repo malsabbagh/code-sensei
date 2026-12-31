@@ -19,6 +19,7 @@ from code_sensei.context_checkpoint import (
     ContextAdmission,
     ContextAuthority,
     ContextCheckpoint,
+    _inventory,
     _within_native_scope,
     verify_history,
 )
@@ -180,6 +181,46 @@ class ContextCheckpointTests(unittest.TestCase):
                 self.assertTrue(_within_native_scope((scope,), ("pkg/",)))
         self.assertFalse(_within_native_scope(("pkg",), ("pkg/",)))
         self.assertFalse(_within_native_scope(("pkg-other/child.py",), ("pkg/",)))
+
+    def test_checkpoint_directory_scan_stops_at_unadmitted_file(self):
+        known, created = "src/pkg/known.py", "src/pkg/new.py"
+        (self.repo / known).parent.mkdir(parents=True)
+        (self.repo / known).write_text("# fixture\n", encoding="utf-8")
+        git(self.repo, "add", known)
+        git(self.repo, "-c", "commit.gpgsign=false", "commit", "-m", "Pin nested checkpoint source")
+        commit = git(self.repo, "rev-parse", "HEAD")
+        tree = git(self.repo, "rev-parse", "HEAD^{tree}")
+        manifest = {"evidence": [{"path": known, "disposition": "selected"}]}
+        for mode, candidates in (("selected", [known]), ("full", [])):
+            with self.subTest(mode=mode):
+                subject = {
+                    "mode": mode, "repo": "fixture", "base_commit": commit, "base_tree": tree,
+                    "required_reads": ["src/pkg/"], "read_scopes": ["src/"], "write_scopes": [created],
+                    "candidates": candidates, "edit_targets": [{"path": created, "operation": "create"}],
+                    "budget": {"max_evidence_items": 2, "max_source_bytes": 1024},
+                }
+                inventory, sources = _inventory(self.repo, subject, manifest)
+                self.assertEqual(set(inventory.files), {known})
+                self.assertEqual([row["path"] for row in sources], [known])
+                self.assertFalse((self.repo / created).exists())
+
+                row = b"100644 blob " + b"a" * 40 + b"\tsrc/pkg/unadmitted.py\0"
+                stream = Mock()
+                stream.read.side_effect = [row, AssertionError("Read past an unadmitted file")]
+
+                def listing(_root, *args, stream_reader, **_kwargs):
+                    self.assertIn("-r", args)
+                    stream_reader(None, stream)
+
+                with (
+                    patch("code_sensei.staged_evidence._git", side_effect=listing),
+                    patch("code_sensei.context_checkpoint.read_exact_pinned_sources") as read,
+                    self.assertRaises(CodeSenseiError) as caught,
+                ):
+                    _inventory(self.repo, subject, manifest)
+                self.assertEqual(caught.exception.code, "context_source_changed")
+                stream.read.assert_called_once()
+                read.assert_not_called()
 
     def test_exact_context_wire_ceiling_can_bind_native_intent(self):
         self.admit.side_effect = lambda native: self.admission_with_exact_wire_ceiling(native, 0)

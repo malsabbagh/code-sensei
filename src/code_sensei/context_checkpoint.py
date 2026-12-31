@@ -163,18 +163,30 @@ def _within_native_scope(requested, permitted):
 def _inventory(root, subject, manifest):
     """Reobserve only metadata and the frozen complete source, never the index."""
     scopes = set(subject["required_reads"])
+    rows = manifest["evidence"]
+    candidates = set(subject["candidates"])
+    approved = candidates
     if subject["mode"] == "full":
         scopes.update(subject["read_scopes"] + subject["write_scopes"])
+        approved = {row["path"] for row in rows}
     directories = {scope for scope in scopes if scope.endswith("/")}
-    paths = (scopes - directories) | set(subject["candidates"])
+    paths = (scopes - directories) | candidates
     targets = {entry["path"] for entry in subject["edit_targets"] if entry["operation"] == "create"}
+    source_items = subject["budget"]["max_evidence_items"] - len(targets)
+    if len(rows) > source_items:
+        _refuse()
     parents = {parent.as_posix() for path in targets for parent in Path(path).parents} - {"."}
-    entries = pinned_context_entries(root, subject["base_tree"], paths=paths | targets | parents,
-                                     required_dirs=directories)
+    try:
+        entries = pinned_context_entries(root, subject["base_tree"], paths=paths | targets | parents,
+                                         required_dirs=directories, approved_paths=approved, max_entries=source_items)
+    except CodeSenseiError as exc:
+        if exc.code == "stage_required_source_missing":
+            _refuse("context_source_changed")
+        raise
     if targets.intersection(entries) or any(entries.get(path, b"tree") != b"tree" for path in parents):
         _refuse("context_source_changed")
     occupied = {path: None for path, kind in entries.items() if kind != b"tree"}
-    selected = {row["path"] for row in manifest["evidence"] if row["disposition"] == "selected"}
+    selected = {row["path"] for row in rows if row["disposition"] == "selected"}
     if not selected <= occupied.keys():
         _refuse("context_source_changed")
     sources = read_exact_pinned_sources(root, subject["base_tree"], selected,
