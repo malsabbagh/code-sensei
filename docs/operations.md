@@ -233,6 +233,56 @@ emitted pseudonyms, the affected send or export holds. Standalone privacy and
 independent Review, QA and manual acceptance still apply. Offline doubles
 exercise this boundary without qualifying any installed adapter or live route.
 
+
+## Optional provider contracts for staged jobs
+
+A Python host can select a local resolver and a separate clean-packet verifier
+for one new staged run. The CLI continues to use its standalone route policy.
+
+```python
+from code_sensei.provider_contracts import DispatchLimits, inspect_provider_usage, provider_session
+from code_sensei.staged_runner import run_staged_workflow
+
+limits = DispatchLimits(max_calls=5, max_input_bytes=65536,
+                        max_response_bytes=65536, timeout_seconds=180)
+with provider_session(store, run_id=run_id, adapter=adapter, limits=limits):
+    run_staged_workflow(store, run_id=run_id, **admitted_run)
+
+usage = inspect_provider_usage(store, run_id)
+```
+
+The adapter's `resolve(request)` must approve the exact version 1 object it
+receives or raise. Code Sensei supplies the provider, model, transport, profile,
+origin, target, options, structured-output requirements and native limits.
+The adapter sees no credentials and cannot select a substitute route. Its
+`require_clean(packet, *, policy=None, native_action="continue")` checks the
+assembled packet locally. A host can also enter the outbound privacy scope
+for projection before verification. No adapter is discovered or activated
+automatically.
+
+OpenAI, Gemini, OpenRouter and Ollama Cloud retain their owned staged HTTP
+transports. Provide an explicit native output token limit. Code Sensei checks
+the final request and authorizes its one-use intent before reading the API key.
+The process owner consumes that intent at release after checking the request
+digest and route again. For Gemini CLI the same accounting path can be exercised
+by an offline executable fixture. The native live gate remains held. Configured
+provider workspaces and other opaque native routes require separate qualification.
+
+Limits bound controller calls, request and response bytes, and the deadline of
+each exchange. A requested hard total token or dollar cap holds because these
+routes cannot guarantee that ceiling. A proven no-send releases capacity but
+cannot reuse the consumed intent. An unknown delivery keeps its reservation.
+Native reconciliation can record the original outcome with zero new calls.
+Closing the provider scope applies to new jobs. Admitted attempts keep their
+original route and usage identities, and an interrupted integrated run cannot
+redispatch in standalone mode.
+
+Usage inspection reads local receipts without transmitting or charging anything.
+It deduplicates the original request and separates reported tokens, inclusive
+cached and reasoning counters, measured charges, and optional rate-versioned
+estimates. Missing prices remain unknown. Recorded usage never grants review,
+QA, publication, or patch application authority.
+
 ## Archive work from before the direct cutover
 
 The last TaskAlong source before the rename was

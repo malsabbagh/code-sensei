@@ -18,6 +18,7 @@ from .autofix_source import check_plan, repository_path, source, task
 from .errors import CodeSenseiError
 from .local_provider_tasks import render_prompt, verify_task
 from .outbound_privacy import refuse_opaque_outbound
+from .provider_contracts import refuse_unintegrated_provider
 from .provider_evidence import lifetime_observation, validated_proposal
 from .sanitization import SanitizationSession, sanitize_outbound_call
 from .validation import canonical_bytes, digest, screen_sensitive
@@ -325,6 +326,7 @@ def sanitize_repair_context(context, *, task_scope, session=None, backend=None, 
 
 def propose(store, request, *, repository):
     """Reserve the original plan once. All duplicate or uncertain paths only read."""
+    refuse_unintegrated_provider()
     refuse_opaque_outbound()
     validate_request(request)
     key = request["operation_key"]

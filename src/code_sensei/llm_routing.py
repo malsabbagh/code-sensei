@@ -427,3 +427,19 @@ def staged_native_effort(selected: SelectedRoute, capabilities: set[str]) -> str
             _invalid("The first-party Responses profile does not declare this exact model effort.",
                      code="llm_route_incompatible")
     return effort
+
+
+
+def provider_resolution_request(
+    route: dict[str, Any], *, transport: str, endpoint_profile: str, origin: str,
+    target: str, options: dict[str, Any],
+) -> dict[str, Any]:
+    """Describe the exact native route; an adapter can only approve this selection."""
+    return {
+        "version": 1, "product": "code-sensei", "stage": route["stage"],
+        "provider": route["provider"], "model": route["model"], "mode": transport,
+        "endpoint_profile": endpoint_profile, "origin": origin, "target": target,
+        "profile": route["requested_route"].get("profile_id"), "selection_source": route["source"],
+        "capabilities": {"schemas": True, "tools": False, "native": route["capabilities"]},
+        "options": options, "limits": {key: row["effective"] for key, row in route["budget"].items()},
+    }
