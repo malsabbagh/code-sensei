@@ -13,24 +13,43 @@ from hashlib import sha256
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+from test_checkpoint_workspace import _config, _init_repo, _make_executor, _task
+
 from code_sensei.context_checkpoint import (
-    ContextAdmission, ContextAuthority, ContextCheckpoint, _within_native_scope,
+    ContextAdmission,
+    ContextAuthority,
+    ContextCheckpoint,
+    _within_native_scope,
+    verify_history,
 )
-from code_sensei.context_contracts import ContextRequest, PinnedFile, PinnedInventory, SelectionManifest
-from code_sensei.context_preflight import StagePacket, finalize_context, preflight_context
+from code_sensei.context_contracts import (
+    ContextRequest,
+    PinnedFile,
+    PinnedInventory,
+    SelectionManifest,
+)
+from code_sensei.context_preflight import (
+    StagePacket,
+    finalize_context,
+    preflight_context,
+)
 from code_sensei.context_profiles import SelectionPlan
 from code_sensei.errors import CodeSenseiError
 from code_sensei.sanitization import SanitizationSession
 from code_sensei.staged_evidence import StageInputBudget, read_exact_pinned_sources
 from code_sensei.staged_runner import (
-    _ckpt_key, reconcile_staged_workflow, replay_staged_workflow, run_staged_workflow,
+    _ckpt_key,
+    reconcile_staged_workflow,
+    replay_staged_workflow,
+    run_staged_workflow,
 )
 from code_sensei.store import Store
-from code_sensei.validation import loads
+from code_sensei.validation import canonical_bytes, loads
 from code_sensei.workspace_checkpoint import (
-    export_code_run_to_workspace, init_code_run_workspace, init_workspace_root,
+    export_code_run_to_workspace,
+    init_code_run_workspace,
+    init_workspace_root,
 )
-from test_checkpoint_workspace import _config, _init_repo, _make_executor, _task
 
 AUTHORITY = ContextAuthority("a" * 64, "b" * 64, "c" * 64)
 REF = "context_binding_sha256"
@@ -38,6 +57,11 @@ REF = "context_binding_sha256"
 
 class Crash(Exception):
     pass
+
+
+def _fixture_plan(request, paths):
+    return SelectionPlan(request.to_document()["digest"], "selected", None, None, None,
+                         tuple(paths), (), (), (), ())
 
 
 def stage_admission(repo, native, *, overlay_digest=None):
@@ -63,8 +87,7 @@ def stage_admission(repo, native, *, overlay_digest=None):
     inv = PinnedInventory(subject["repo"], subject["base"], native.base_tree, {
         row["path"]: PinnedFile(row["sha256"], len(row["content"].encode())) for row in sources
     })
-    plan = SelectionPlan(req.to_document()["digest"], "selected", None, None, None,
-                         tuple(paths), (), (), (), ())
+    plan = _fixture_plan(req, paths)
     packet = StagePacket(native.route, StageInputBudget(65536), lambda *_: native.envelope,
                          lambda _: native.wire)
     session = SanitizationSession(task_scope="context-checkpoint-fixture")
@@ -133,7 +156,9 @@ class ContextCheckpointTests(unittest.TestCase):
             [{key: value for key, value in row.items() if key != "id"} for row in evidence],
             request=request, inventory=inventory,
         )
-        preview = replace(admission.preview, manifest=manifest, request_digest=request.to_document()["digest"])
+        plan = _fixture_plan(request, admission.preview.selected)
+        preview = replace(admission.preview, manifest=manifest, request_digest=plan.request_digest,
+                          selection_digest=plan.identity)
         return ContextAdmission(request, preview, admission.final)
 
     def test_native_scope_distinguishes_literal_files_from_directories(self):
@@ -151,6 +176,8 @@ class ContextCheckpointTests(unittest.TestCase):
         entry = self.store.setting(_ckpt_key(self.run_id))["stages"]["plan"]
         record = loads(self.store.get_blob(entry[REF]))
         self.assertEqual(record["request"]["budget"]["max_input_bytes"], record["input"]["wire_bytes"])
+        self.assertEqual(record["selection_digest"], record["manifest"]["digest"])
+        self.assertEqual(record["selector_digest"], _fixture_plan(ContextRequest(record["request"]), ["app.py"]).identity)
         self.assertEqual(self.calls, [])
 
     def test_matching_oversized_wire_refuses_before_binding_or_dispatch(self):
@@ -231,6 +258,43 @@ class ContextCheckpointTests(unittest.TestCase):
         self.assertEqual(result["reason"], "context_checkpoint_invalid")
         original_probe.assert_not_called()
         self.assertEqual(self.calls, [])
+
+    def test_unrelated_selection_digest_holds_before_recovery_probe(self):
+        self.crash("after_launch_intent:ImplementationPlanner")
+        journal = self.store.setting(_ckpt_key(self.run_id))
+        entry = journal["stages"]["plan"]
+        record = loads(self.store.get_blob(entry[REF]))
+        record["selection_digest"] = "9" * 64
+        entry[REF] = self.store.put_blob(canonical_bytes(record))["sha256"]
+        journal["context_stage_refs"]["plan"] = entry[REF]
+        self.store.set_setting(_ckpt_key(self.run_id), journal)
+
+        with self.assertRaises(CodeSenseiError) as error:
+            verify_history(self.store, journal)
+        self.assertEqual(error.exception.code, "context_checkpoint_invalid")
+        probe = Mock(side_effect=AssertionError)
+        result = reconcile_staged_workflow(self.store, original_status_probe=probe, **self.args)
+        self.assertEqual(result["reason"], "context_checkpoint_invalid")
+        probe.assert_not_called()
+        self.assertEqual(self.calls, [])
+
+    def test_legacy_receipt_retains_its_original_selector_digest_and_resumes(self):
+        self.crash("before_launch:ImplementationPlanner")
+        journal = self.store.setting(_ckpt_key(self.run_id))
+        entry = journal["stages"]["plan"]
+        receipt = loads(self.store.get_blob(entry[REF]))
+        receipt["schema"] = "sensei.code.context-checkpoint/1"
+        receipt["selection_digest"] = receipt.pop("selector_digest")
+        legacy_ref = self.store.put_blob(canonical_bytes(receipt))["sha256"]
+        entry[REF] = journal["context_stage_refs"]["plan"] = legacy_ref
+        self.store.set_setting(_ckpt_key(self.run_id), journal)
+
+        self.admit.reset_mock()
+        result = reconcile_staged_workflow(self.store, **self.args)
+        self.assertTrue(result["verified_pass"])
+        self.assertEqual([call.args[0].stage for call in self.admit.call_args_list], ["Coder", "SelfReviewer"])
+        self.assertEqual(result["context_checkpoints"]["stages"]["plan"], legacy_ref)
+        self.assertEqual(replay_staged_workflow(self.store, run_id=self.run_id)["new_model_calls"], 0)
 
     def test_stage_swap_and_concurrent_resume_hold(self):
         self.crash("after_result_before_receipt:Coder")
