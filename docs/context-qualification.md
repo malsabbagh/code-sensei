@@ -8,6 +8,18 @@ checkout and uses only explicit local wheel inputs.
 
 ## Run the comparison
 
+The **Installed Core qualification (Linux)** job builds each Code pull request
+head with the public Core commit pinned in
+`.github/workflows/installed-core-linux.yml`. It checks both revisions,
+stages hash-locked build dependencies and runs Core’s paired-wheel script
+without network access on Ubuntu 24.04 and Python 3.14.10. The job summary
+records both revisions and wheel hashes. Update the Core pin when changing
+the reference integration. The reciprocal Core job can retain its own fixed
+Code reference while the two pull requests advance independently.
+
+The Linux result covers this nine-case offline comparison. The product
+matrix still needs separate route and platform evidence.
+
 Use Python 3.11–3.14, Git and uv. Stage compatible local wheels for Code's
 dependencies, including PyYAML and jsonschema, in a dependency wheelhouse.
 Keep the product wheel digests and the associated source revisions from the
