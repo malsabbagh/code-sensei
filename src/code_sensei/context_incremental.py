@@ -35,7 +35,7 @@ class ImpactQuery:
 
 @dataclass(frozen=True, repr=False)
 class IndexImpact:
-    """Product-local projection of a derived index comparison."""
+    """An available comparison identifies the two snapshots it actually compared."""
 
     base: Revision
     target: Revision
@@ -48,6 +48,8 @@ class IndexImpact:
     unresolved_paths: tuple[str, ...] = ()
     has_unscoped_gap: bool = False
     syntax_hits: int = 0
+    base_snapshot_digest: str | None = None
+    target_snapshot_digest: str | None = None
 
 
 class ContextImpactClient(Protocol):
@@ -106,6 +108,10 @@ def _checked_impact(report: IndexImpact, query: ImpactQuery, allowed: set[str],
         return "impact_pin_mismatch", None
     if report.status != "available":
         return "impact_incomplete", None
+    snapshots = (report.base_snapshot_digest, report.target_snapshot_digest)
+    if (any(type(digest) is not str for digest in snapshots)
+            or snapshots != (query.base_grant["snapshot_digest"], query.access.grant["snapshot_digest"])):
+        return "impact_snapshot_mismatch", None
     for paths in (report.changed_paths, report.affected_paths, report.callers, report.tests, report.unresolved_paths):
         if (type(paths) is not tuple or len(paths) > len(allowed)
                 or any(type(path) is not str or path not in allowed for path in paths)
