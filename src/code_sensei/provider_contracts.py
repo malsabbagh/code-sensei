@@ -5,10 +5,11 @@ from __future__ import annotations
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from decimal import Context, Decimal, localcontext
 import hashlib
 import re
+from threading import Event
 import time
 from typing import Any, Protocol
 
@@ -81,18 +82,26 @@ class _Scope:
     limits: DispatchLimits
     policy: bytes | None
     rates: bytes
+    closed: Event = field(default_factory=Event, compare=False, repr=False)
+
+    def require_open(self) -> None:
+        if self.closed.is_set():
+            _refuse("provider_contract_grant_changed")
 
     def approve(self, route: bytes) -> None:
+        self.require_open()
         supplied = loads(route)
         try:
             result = self.adapter.resolve(supplied)
             approved = canonical_bytes(result) == route and canonical_bytes(supplied) == route
         except Exception:
             approved = False
+        self.require_open()
         if not approved:
             _refuse("provider_contract_route_refused")
 
     def screen(self, wire: bytes) -> None:
+        self.require_open()
         supplied = loads_stage_wire(wire)
         try:
             result = self.adapter.require_clean(
@@ -101,6 +110,7 @@ class _Scope:
             verified = result is None and stage_wire_bytes(supplied) == wire
         except Exception:
             verified = False
+        self.require_open()
         if not verified:
             _refuse("provider_contract_unverified_packet")
 
@@ -121,15 +131,17 @@ def provider_session(
         _refuse("provider_contract_invalid")
     frozen_rates = _EMPTY_RATES if rates is None else canonical_bytes(rates)
     _rates(loads(frozen_rates))
-    token = _active.set(_Scope(adapter, store, run_id, limits, None if policy is None else canonical_bytes(policy),
-                               frozen_rates))
+    scope = _Scope(adapter, store, run_id, limits, None if policy is None else canonical_bytes(policy), frozen_rates)
+    token = _active.set(scope)
     try:
         yield
     finally:
+        scope.closed.set()
         _active.reset(token)
 
 
 def integration_enabled() -> bool:
+    """Preserve the integrated route requirement in a retained closed context."""
     return _active.get() is not None
 
 
@@ -151,6 +163,7 @@ def preflight_workflow(store: Any, run_id: str, routes: list[dict]) -> dict:
     scope = _active.get()
     if scope is None or scope.store is not store or scope.run_id != run_id:
         _refuse("provider_contract_wrong_task")
+    scope.require_open()
     if (len(routes) > scope.limits.max_calls or not all(
         (scope.limits.max_input_bytes, scope.limits.max_response_bytes, scope.limits.timeout_seconds)
     )):
@@ -189,20 +202,24 @@ class Intent:
 
     def begin(self, packet: dict) -> None:
         """Consume the original intent at the native process release gate."""
+        self.scope.require_open()
         wire = stage_wire_bytes(packet)
         if self.launch_sha256 != _digest(wire):
             _refuse("provider_contract_request_changed")
         with self.scope.store.transaction() as db:
+            self.scope.require_open()
             ledger, row = self._read()
             if row["state"] != "reserved" or row["launch_sha256"] != self.launch_sha256:
                 _refuse("provider_contract_already_claimed", outcome="unknown")
             row["state"] = "in_flight"
             _store_document(db, self.scope.run_id, ledger)
+            self.scope.require_open()
         # A competing writer can delay the claim. Ask the adapter to confirm
         # the pinned route after commit, while the native release gate is closed.
         self.scope.approve(self.route)
         if stage_wire_bytes(packet) != wire:
             _refuse("provider_contract_request_changed")
+        self.scope.require_open()
 
     def _read(self) -> tuple[dict, dict]:
         ledger = self.scope.store.setting(ledger_key(self.scope.run_id))
@@ -231,6 +248,7 @@ def reserve(
     scope = _active.get()
     if scope is None:
         return None
+    scope.require_open()
     attempt = _attempt.get()
     if attempt is None:
         _refuse("provider_contract_unbound_intent")
@@ -259,6 +277,7 @@ def reserve(
 
     request_id = _digest(canonical_bytes([scope.run_id, stage, operation]))
     with scope.store.transaction() as db:
+        scope.require_open()
         ledger = scope.store.setting(ledger_key(scope.run_id))
         rows = ledger["attempts"]
         if any(r["request"] == request_id for r in rows):
@@ -272,6 +291,7 @@ def reserve(
                      "model": _alias(request["model"]), "route_sha256": route_sha, "launch_sha256": _digest(wire),
                      "state": "reserved", "occurred_ms": _now()})
         _store_document(db, scope.run_id, ledger)
+        scope.require_open()
     return Intent(scope, request_id, route, _digest(wire))
 
 
