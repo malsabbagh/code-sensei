@@ -1,0 +1,240 @@
+"""Offline tests for the product-native immutable context receipt."""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+import uuid
+from dataclasses import replace
+from hashlib import sha256
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+from code_sensei.context_checkpoint import ContextAdmission, ContextAuthority, ContextCheckpoint
+from code_sensei.context_contracts import ContextRequest, PinnedFile, PinnedInventory
+from code_sensei.context_preflight import StagePacket, finalize_context, preflight_context
+from code_sensei.context_profiles import SelectionPlan
+from code_sensei.sanitization import SanitizationSession
+from code_sensei.staged_evidence import StageInputBudget, read_exact_pinned_sources
+from code_sensei.staged_runner import (
+    _ckpt_key, reconcile_staged_workflow, replay_staged_workflow, run_staged_workflow,
+)
+from code_sensei.store import Store
+from code_sensei.validation import loads
+from code_sensei.workspace_checkpoint import (
+    export_code_run_to_workspace, init_code_run_workspace, init_workspace_root,
+)
+from test_checkpoint_workspace import _config, _init_repo, _make_executor, _task
+
+AUTHORITY = ContextAuthority("a" * 64, "b" * 64, "c" * 64)
+REF = "context_binding_sha256"
+
+
+class Crash(Exception):
+    pass
+
+
+def stage_admission(repo, native):
+    subject = native.envelope["subject"]
+    planner_or_coder = native.stage in ("ImplementationPlanner", "Coder")
+    paths = ["app.py"] if planner_or_coder else []
+    req = ContextRequest.seal({
+        "mode": "selected", "repo": subject["repo"], "base_commit": subject["base"],
+        "base_tree": native.base_tree, "task_digest": native.task_digest,
+        "acceptance_digest": "d" * 64, "stage": native.stage, "attempt": native.attempt,
+        "policy": {"digest": AUTHORITY.policy_digest, "scope_digest": AUTHORITY.scope_digest},
+        "budget": {"max_source_bytes": 65536, "max_input_bytes": 65536, "max_evidence_items": 10},
+        "algorithms": {"selection": "offline-fixture.v1", "coverage": "code-coverage.v1"},
+        "index": {"interface": "sensei.knowledge/1", "producer": "fixture", "extractor": "fixture",
+                  "snapshot_digest": "e" * 64},
+        "read_scopes": paths, "required_reads": paths, "write_scopes": paths, "candidates": paths,
+        "edit_targets": [{"path": path, "operation": "modify"} for path in paths],
+        "include_hints": [], "input_refs": [], "allow_partial": False,
+    })
+    sources = read_exact_pinned_sources(repo, native.base_tree, set(paths), max_source_bytes=65536,
+                                        expected_blobs={})
+    inv = PinnedInventory(subject["repo"], subject["base"], native.base_tree, {
+        row["path"]: PinnedFile(row["sha256"], len(row["content"].encode())) for row in sources
+    })
+    plan = SelectionPlan(req.to_document()["digest"], "selected", None, None, None,
+                         tuple(paths), (), (), (), ())
+    packet = StagePacket(native.route, StageInputBudget(65536), lambda *_: native.envelope,
+                         lambda _: native.wire)
+    session = SanitizationSession(task_scope="context-checkpoint-fixture")
+    preview = preflight_context(req, inv, plan, packet=packet, sources=sources, sanitizer=session)
+    final = finalize_context(req, inv, preview, packet=packet, sources=sources, sanitizer=session)
+    return ContextAdmission(req, preview, final)
+
+
+def recover_in_child(repo, state, base, run_id, marker):
+    calls, admitted = [], []
+
+    def admit(native):
+        admitted.append(native.stage)
+        if native.stage == "ImplementationPlanner":
+            raise AssertionError("an admitted planner must never run the selection callback again")
+        return stage_admission(repo, native)
+
+    with Store(state) as store:
+        result = reconcile_staged_workflow(
+            store, repository=repo, base_commit=base, config=_config(), task=_task(check_marker=marker),
+            run_id=run_id, operation_key="fixture-op", max_repairs=0, stage_executor=_make_executor(calls),
+            context_checkpoint=ContextCheckpoint(AUTHORITY, admit),
+        )
+        refs = store.setting(_ckpt_key(run_id))["stages"]
+        return {"status": result["status"], "calls": len(calls), "admitted": admitted,
+                "plan_ref": refs["plan"][REF], "plan_fp": refs["plan"]["input_fingerprint"]}
+
+
+class ContextCheckpointTests(unittest.TestCase):
+    def setUp(self):
+        name = self.enterContext(tempfile.TemporaryDirectory(prefix="ce09-checkpoint-"))
+        self.root = Path(name).resolve()
+        self.repo, self.base = _init_repo(self.root)
+        self.store = self.enterContext(Store(self.root / "state"))
+        self.run_id = str(uuid.uuid4())
+        self.marker = self.root / "check-count"
+        self.calls = []
+        self.admit = Mock(side_effect=lambda native: stage_admission(self.repo, native))
+        self.args = {
+            "repository": self.repo, "base_commit": self.base, "config": _config(),
+            "task": _task(check_marker=self.marker), "run_id": self.run_id,
+            "operation_key": "fixture-op", "max_repairs": 0,
+            "stage_executor": _make_executor(self.calls),
+            "context_checkpoint": ContextCheckpoint(AUTHORITY, self.admit),
+        }
+
+    def crash(self, event):
+        def stop(actual, _entry):
+            if actual == event:
+                raise Crash(event)
+
+        with self.assertRaises(Crash):
+            run_staged_workflow(self.store, _checkpoint_hook=stop, **self.args)
+
+    def test_cache_eviction_fresh_process_and_receipt_only_terminal_replay(self):
+        cache = self.root / "rank-index"
+        cache.write_text("synthetic disposable index")
+        self.crash("before_launch:ImplementationPlanner")
+        self.assertEqual(self.calls, [])
+        before = self.store.setting(_ckpt_key(self.run_id))["stages"]["plan"]
+        record = loads(self.store.get_blob(before[REF]))
+        self.assertEqual(record["input"]["wire_digest"],
+                         sha256(self.admit.call_args.args[0].wire).hexdigest())
+        self.assertNotIn(b"def greet", self.store.get_blob(before[REF]))
+        self.assertEqual(record["request"]["index"]["snapshot_digest"], "e" * 64)
+        cache.unlink()
+
+        child = (
+            "import json, sys; from pathlib import Path; "
+            "from test_context_checkpoint import recover_in_child; "
+            "print(json.dumps(recover_in_child(Path(sys.argv[1]), Path(sys.argv[2]), "
+            "sys.argv[3], sys.argv[4], Path(sys.argv[5]))))"
+        )
+        env = os.environ.copy()
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        env["PYTHONPATH"] = os.pathsep.join(str(item) for item in (
+            Path(__file__).resolve().parent, Path(__file__).resolve().parents[1] / "src",
+        ))
+        completed = subprocess.run(
+            [sys.executable, "-B", "-c", child, str(self.repo), str(self.store.root),
+             self.base, self.run_id, str(self.marker)],
+            env=env, capture_output=True, text=True, check=True, timeout=60,
+        )
+        observed = json.loads(completed.stdout)
+        self.assertEqual(observed, {"status": "verified_pass", "calls": 3,
+                                    "admitted": ["Coder", "SelfReviewer"],
+                                    "plan_ref": before[REF], "plan_fp": before["input_fingerprint"]})
+        with patch("code_sensei.staged_runner._invoke_stage", side_effect=AssertionError), \
+                patch("code_sensei.staged_runner._commit_candidate", side_effect=AssertionError), \
+                patch("code_sensei.staged_runner._execute_and_record_candidate_build", side_effect=AssertionError), \
+                patch("code_sensei.staged_runner._run_independent_checks", side_effect=AssertionError), \
+                patch("code_sensei.staged_runner.build_candidate_handoff", side_effect=AssertionError):
+            result = replay_staged_workflow(self.store, run_id=self.run_id)
+            self.assertEqual(result["context_checkpoints"]["stages"]["plan"], before[REF])
+            self.assertEqual(result["new_model_calls"], 0)
+        self.assertEqual(self.marker.read_text(), "1")
+
+    def test_corruption_changed_authority_and_missing_binding_hold_before_probe(self):
+        self.crash("after_launch_intent:ImplementationPlanner")
+        journal = self.store.setting(_ckpt_key(self.run_id))
+        before = journal["stages"]["plan"].copy()
+        original_probe = Mock(side_effect=AssertionError)
+        changed = replace(self.args["context_checkpoint"], authority=replace(AUTHORITY, scope_digest="f" * 64))
+        for checkpoint in (changed, None):
+            result = reconcile_staged_workflow(
+                self.store, original_status_probe=original_probe, **(self.args | {"context_checkpoint": checkpoint}),
+            )
+            self.assertEqual((result["state"], result["reason"]), ("held", "context_authority_changed"))
+
+        del journal["stages"]["plan"][REF]
+        self.store.set_setting(_ckpt_key(self.run_id), journal)
+        result = reconcile_staged_workflow(self.store, original_status_probe=original_probe, **self.args)
+        self.assertEqual(result["reason"], "context_checkpoint_missing")
+
+        journal["stages"]["plan"] = before
+        self.store.set_setting(_ckpt_key(self.run_id), journal)
+        (self.store.blob_root / before[REF]).write_bytes(b"{}")
+        result = reconcile_staged_workflow(self.store, original_status_probe=original_probe, **self.args)
+        self.assertEqual(result["reason"], "context_checkpoint_invalid")
+        original_probe.assert_not_called()
+        self.assertEqual(self.calls, [])
+
+    def test_stage_swap_and_concurrent_resume_hold(self):
+        self.crash("after_result_before_receipt:Coder")
+        journal = self.store.setting(_ckpt_key(self.run_id))
+        original = journal["stages"]["attempt:0"][REF]
+        journal["stages"]["attempt:0"][REF] = journal["stages"]["plan"][REF]
+        self.store.set_setting(_ckpt_key(self.run_id), journal)
+        result = reconcile_staged_workflow(self.store, **self.args)
+        self.assertEqual(result["reason"], "context_checkpoint_invalid")
+        self.assertEqual(len(self.calls), 2)
+
+        journal["stages"]["attempt:0"][REF] = original
+        self.store.set_setting(_ckpt_key(self.run_id), journal)
+        with self.store.guard(self.run_id, "dispatch"), Store(self.store.root) as competitor:
+            result = reconcile_staged_workflow(competitor, **self.args)
+        self.assertEqual(result["reason"], "concurrent_writer_active")
+        self.assertEqual(len(self.calls), 2)
+        result = reconcile_staged_workflow(self.store, **self.args)
+        self.assertTrue(result["verified_pass"])
+        self.assertEqual(result["new_model_calls"], 1)
+
+    def test_unknown_send_holds_and_shared_export_contains_only_existing_fields(self):
+        self.crash("after_launch_intent:ImplementationPlanner")
+        result = reconcile_staged_workflow(self.store, **self.args)
+        self.assertEqual(result["reason"], "original_provider_status_unknown")
+        self.assertEqual(self.calls, [])
+        ws = self.root / "workspace"
+        init_workspace_root(ws)
+        registered = init_code_run_workspace(ws, repository_id="github:demo/app", native_run_id=self.run_id,
+                                             subject_ref="f" * 64)
+        export_code_run_to_workspace(ws, run_namespace=registered["run_namespace"], store=self.store)
+        checkpoints = list(ws.rglob("*.checkpoint.json"))
+        self.assertTrue(checkpoints)
+        for path in checkpoints:
+            exported = path.read_text()
+            self.assertNotIn(REF, exported)
+            self.assertNotIn("scope_digest", exported)
+            self.assertNotIn("app.py", exported)
+
+    def test_orphan_blob_does_not_authorize_dispatch(self):
+        original = self.store.set_setting
+
+        def fail_before_native_pointer(key, value):
+            if key == _ckpt_key(self.run_id) and "plan" in value["stages"]:
+                raise Crash("after blob, before intent")
+            return original(key, value)
+
+        with patch.object(self.store, "set_setting", side_effect=fail_before_native_pointer), self.assertRaises(Crash):
+            run_staged_workflow(self.store, **self.args)
+        self.assertNotIn("plan", self.store.setting(_ckpt_key(self.run_id))["stages"])
+        self.assertGreater(len(list(self.store.blob_root.iterdir())), 0)
+        self.assertEqual(self.calls, [])
+        result = reconcile_staged_workflow(self.store, **self.args)
+        self.assertTrue(result["verified_pass"])
+        self.assertEqual(self.admit.call_args_list[0].args[0].stage, "ImplementationPlanner")
+        self.assertEqual(self.admit.call_args_list[1].args[0].stage, "ImplementationPlanner")
