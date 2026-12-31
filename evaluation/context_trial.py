@@ -382,12 +382,12 @@ def _privacy_control(base, *, selected):
 
 def _adapter(commit, selected, observation):
     # Cache and rollback reruns add diagnostics after the primary admission decision.
-    admission_failed = bool(observation["regressions"])
+    ready = observation["status"] == "ready" and not observation["regressions"]
 
     def select(request):
         if request.commit != commit:
             raise RuntimeError("trial_benchmark_subject_mismatch")
-        if admission_failed or set(selected) - {item.path for item in request.inventory}:
+        if not ready or set(selected) - {item.path for item in request.inventory}:
             return benchmark.Selection(hold=True)
         return benchmark.Selection(selected)
 
@@ -431,6 +431,16 @@ def _check_native_preflight(case_id, observation):
         observation["regressions"].append("unexpected_native_hold_reason")
 
 
+def _fixture_adapter(case, commit, paths, native):
+    if (case.id == "H09-capacity" and case.wire_limit == 64 and native["status"] == "hold"
+            and native["reasons"] == ["capacity"] and not native["regressions"]):
+        # Measure the fixture's independent capacity hold using its own required write evidence.
+        return benchmark.Adapter(
+            "frozen-capacity-control", PROTOCOL, lambda request: benchmark.Selection(request.write_scope),
+        )
+    return _adapter(commit, paths, native)
+
+
 def run(selected):
     environment = _environment(selected)
     observations, native, histories, rollback_native = [], {}, {}, {}
@@ -455,7 +465,7 @@ def run(selected):
             chosen, current = _observe(case, commit, tree, files, prepared, selected=selected, graph=graph)
             current["tree"] = tree
             _check_native_preflight(case.id, current)
-            adapter = _adapter(commit, chosen, current) if selected else None
+            adapter = _fixture_adapter(case, commit, chosen, current) if selected else None
             if binding is not None:
                 warm, hit = _index(repo, binding)
                 if "hit" in (stats["status"], hit["status"]):

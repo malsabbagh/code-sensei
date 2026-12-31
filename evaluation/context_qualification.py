@@ -214,7 +214,7 @@ def _comparison(full, selected):
         "baseline_sha256": baseline_digest, "expected_baseline_sha256": expected,
         "baseline_verified": baseline_digest == expected,
         "full": full["benchmark"]["summary"],
-        "selected": selected["benchmark"]["summary"] if selected else None,
+        "selected": benchmark.summarize(selected_cases) if selected_cases else None,
         "cases": rows, "regressions": regressions,
     }
 
