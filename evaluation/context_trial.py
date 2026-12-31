@@ -189,22 +189,26 @@ def _observe(case, commit, tree, files, prepared, *, selected, graph=None, on_fi
     wire_digest = preview.wire_digest
     finalized = None
     regressions = []
+    permitted = (set(case.read) | set(case.write)) & files.keys()
+    chosen = set(preview.selected)
+    escaped_scope = not chosen <= permitted
+    if escaped_scope:
+        regressions.append("native_scope_escape")
     if preview.status == "ready":
-        final = finalize_context(subject, inventory, preview, sources=sources, packet=packet, sanitizer=sanitizer)
-        finalized = len(final.wire)
-        if finalized != preview.sizing.input_bytes or _digest(final.wire) != wire_digest:
-            regressions.append("final_packet_changed")
-        if on_final_wire is not None:
-            on_final_wire(final.wire, sanitizer.report()["redaction_count"])
+        if ranker is not None and ranker.calls != 1:
+            regressions.append("unexpected_ready_rank_calls")
+        if not escaped_scope:
+            final = finalize_context(subject, inventory, preview, sources=sources, packet=packet, sanitizer=sanitizer)
+            finalized = len(final.wire)
+            if finalized != preview.sizing.input_bytes or _digest(final.wire) != wire_digest:
+                regressions.append("final_packet_changed")
+            if on_final_wire is not None:
+                on_final_wire(final.wire, sanitizer.report()["redaction_count"])
     if preview.status not in ("ready", "hold"):
         regressions.append("unexpected_preflight_state")
     if ranker and case.id == "H08-peer" and ranker.calls:
         regressions.append("ranking_on_missing_peer")
-    permitted = set(case.read) | set(case.write)
-    chosen = set(preview.selected)
-    if not chosen <= permitted:
-        regressions.append("native_scope_escape")
-    if not selected and preview.status == "ready" and (permitted & files.keys()) - chosen:
+    if not selected and preview.status == "ready" and permitted - chosen:
         regressions.append("native_full_inventory_omitted")
     return preview.selected, {
         "status": preview.status, "reasons": list(preview.reasons),
@@ -216,13 +220,20 @@ def _observe(case, commit, tree, files, prepared, *, selected, graph=None, on_fi
     }
 
 
-def _index(case, repo, commit, tree, files, cache, *, no_cache=False):
-    from sensei_core.knowledge.index import Grant, index
+def _index_binding(case, commit, tree, files, cache):
+    from sensei_core.knowledge.index import Grant
 
     paths = tuple(sorted((set(case.read) | set(case.write)) & files.keys()))
     grant = Grant("offline-qualification", case.repository, benchmark.digest(case.category), paths)
+    return {"commit": commit, "tree": tree, "grant": grant, "cache_parent": cache}
+
+
+def _index(case, repo, commit, tree, files, cache, *, no_cache=False):
+    from sensei_core.knowledge.index import index
+
+    binding = _index_binding(case, commit, tree, files, cache)
     start = perf_counter_ns()
-    result = index(repo, commit=commit, tree=tree, grant=grant, cache_parent=cache, no_cache=no_cache)
+    result = index(repo, **binding, no_cache=no_cache)
     stats = {key: result.report.get(key) for key in (
         "status", "bytes", "files", "gaps", "syntax_hits", "syntax_misses", "reused_facts",
     )}
@@ -254,12 +265,24 @@ def _snapshot_scope_controls(raw, grant, roots, repository, path):
     return controls
 
 
+def _prune_index(repo, binding, *, inspect, prune):
+    before = inspect(repo, **binding)["status"]
+    pruned = prune(cache_parent=binding["cache_parent"], apply=True, remove_all=True)
+    after = inspect(repo, **binding)
+    return {
+        "passed": (before == "hit" and pruned["status"] == "pruned" and pruned["entries"] > 0
+                   and (after["status"], after["reason"]) == ("miss", "cache_absent")),
+        "cache_before": before, "cache_after": after["status"], "cache_after_reason": after["reason"],
+        "removed_entries": pruned["entries"], "removed_bytes": pruned["bytes"],
+    }
+
+
 def _snapshot_controls(repo, case, commit, tree, files, cache):
     from code_sensei.core_snapshot import verify_snapshot
     from sensei_core.artifacts.projection import project_graphs
     from sensei_core.artifacts.wire import canonical
     from sensei_core.knowledge import build_graph
-    from sensei_core.knowledge.index import prune
+    from sensei_core.knowledge.index import inspect, prune
 
     path, = case.write
     graph = build_graph(repo, commit=commit, tree=tree, paths=[path])
@@ -280,7 +303,8 @@ def _snapshot_controls(repo, case, commit, tree, files, cache):
     old = grant | {"repositories": [{"id": case.repository, "commit": previous, "tree": previous_tree}]}
     stale = verify_snapshot(raw, grant=old, roots=roots)["status"]
     before = _digest(raw)
-    pruned = prune(cache_parent=cache, apply=True, remove_all=True)
+    cache_control = _prune_index(repo, _index_binding(case, commit, tree, files, cache),
+                                 inspect=inspect, prune=prune)
     after = verify_snapshot(raw, grant=grant, roots=roots)["status"]
     independent = _digest(raw) == before and pinned_files(repo, commit) == files and not git(repo, "status", "--porcelain")
     return {
@@ -288,8 +312,8 @@ def _snapshot_controls(repo, case, commit, tree, files, cache):
         **scope_controls,
         "changed_revision": {"passed": stale == "stale", "status": stale},
         "cache_prune": {
-            "passed": pruned.get("entries", 0) > 0 and after == "verified" and independent,
-            "removed_entries": pruned.get("entries"), "removed_bytes": pruned.get("bytes"),
+            **cache_control,
+            "passed": cache_control["passed"] and after == "verified" and independent,
             "immutable_snapshot_status": after, "source_unchanged": independent,
         },
     }
@@ -324,9 +348,10 @@ def _privacy_control(base, *, selected):
 
 def _adapter(commit, selected, observation):
     def select(request):
-        if request.commit != commit or set(selected) - {item.path for item in request.inventory}:
+        if request.commit != commit:
             raise RuntimeError("trial_benchmark_subject_mismatch")
-        if observation["regressions"] and observation["status"] == "hold":
+        if (set(selected) - {item.path for item in request.inventory}
+                or (observation["regressions"] and observation["status"] == "hold")):
             return benchmark.Selection(hold=True)
         return benchmark.Selection(selected)
 
