@@ -14,14 +14,14 @@ from code_sensei.errors import CodeSenseiError
 from code_sensei.persona_workflow import ADVISORY_KIND, ADVISORY_OUTPUT_WIRE_SCHEMA
 from code_sensei.sanitization import SanitizationSession
 from code_sensei.staged_context import SelectedExecution, _CompactSourcePreview
-from code_sensei.staged_workflow import _build_envelope
-from code_sensei.validation import stage_wire_size
 from code_sensei.staged_runner import (
     _ckpt_key,
     _format_stage_prompt,
     _packet_budget,
     run_staged_workflow,
 )
+from code_sensei.staged_workflow import _build_envelope
+from code_sensei.validation import stage_wire_size
 
 
 class SelectedStageCapacityTest(TestCase):
@@ -233,6 +233,7 @@ class SelectedStageCapacityTest(TestCase):
     def test_known_empty_advisory_floor_uses_native_wire_for_each_transport(self):
         stage = "capacity-advisor"
         instruction = 'Advisory on "quoted" evidence.\n'
+        subject = {"repo": "fixture-repo", "base": "a" * 40, "head": None}
         for provider, model in (
             ("openai", "gpt-6.2-sol"),
             ("gemini", "gemini-3.1-pro"),
@@ -252,7 +253,7 @@ class SelectedStageCapacityTest(TestCase):
                 }
                 framing = self._empty_stage_wire_size(stage, route, instruction) - len(b"{}")
                 envelope = _build_envelope(
-                    stage=stage, subject={}, upstream=[], input_version=2, is_advisory=True,
+                    stage=stage, subject=subject, upstream=[], input_version=2, is_advisory=True,
                     payload={"chat_history_included": False, "projected_reads": {}}, sanitizer=None,
                 )
                 # This is a floor. Quoting the envelope in an API request can add bytes.
@@ -261,7 +262,8 @@ class SelectedStageCapacityTest(TestCase):
                 evidence = SimpleNamespace(request=mock.Mock())
                 evidence.request.to_document.return_value = document
                 selected = SelectedExecution(
-                    mock.Mock(), repository=mock.Mock(), base_commit="", base_tree="", task_input={},
+                    mock.Mock(), repository=mock.Mock(), base_commit=subject["base"], base_tree="",
+                    task_input={"repository": subject["repo"]},
                     task_digest="", writable_outputs=[], write_scopes=(),
                     specifications={stage: {"kind": ADVISORY_KIND}},
                     runtime={stage: {"resolved_route": route, "prompt_text": instruction}},
@@ -275,6 +277,67 @@ class SelectedStageCapacityTest(TestCase):
                 self.assertEqual(caught.exception.code, "stage_input_capacity")
                 recovery, = caught.exception.recovery
                 self.assertEqual(recovery["required_bytes"], wire_bytes)
+
+    def test_known_advisory_reads_hold_before_planner_without_guessing_plan(self):
+        from test_staged_runner import SelectedStageRunnerTest
+
+        fixture = SelectedStageRunnerTest()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        directory, overlay = fixture.advisory_overlay()
+        advisory = overlay["add"][0]
+        stage = advisory["id"]
+        ceiling = 2300
+        original = fixture.selection()
+
+        def select(target):
+            evidence = original.select(target)
+            if target.stage != stage:
+                return evidence
+            document = evidence.request.to_document()
+            del document["digest"]
+            document["budget"]["max_input_bytes"] = ceiling
+            document["candidates"] = []
+            document["required_reads"] = []
+            request = ContextRequest.seal(document)
+            return replace(
+                evidence, request=request, inventory=replace(evidence.inventory, files={}),
+                selection=replace(
+                    evidence.selection, request_digest=request.to_document()["digest"],
+                    required_paths=(), optional_paths=(), explanations=(),
+                ),
+                sources=(),
+            )
+
+        for port, field in (("prepared.task", "non_goals"), ("prepared.acceptance", "acceptance_criteria")):
+            with self.subTest(port=port):
+                advisory["reads"] = [port, "plan.steps"]
+                executor = mock.Mock(side_effect=CodeSenseiError("fixture_planner_reached", "Synthetic stop."))
+                args = fixture.args(stage_executor=executor, overlay=overlay, overlay_dir=directory,
+                                    operation_key=f"known-advisory-{field}")
+                args["task"][field] = [f"Fixture condition {i}." for i in range(125)]
+                selected = replace(original, select=select)
+                with self.assertRaises(CodeSenseiError) as caught:
+                    run_staged_workflow(fixture.store, **args, selected_context=selected)
+                error = caught.exception
+                self.assertEqual((error.code, error.effect_outcome), ("stage_input_capacity", "not_sent"))
+                recovery, = error.recovery
+                self.assertEqual((recovery["stage"], recovery["allowed_bytes"], recovery["lower_bound"]),
+                                 (stage, ceiling, True))
+                self.assertGreater(recovery["required_bytes"], ceiling)
+                executor.assert_not_called()
+                self.assertIsNone(fixture.store.setting(_ckpt_key(args["run_id"])))
+
+        advisory["reads"] = ["prepared.task", "prepared.acceptance", "prepared.scope", "plan.steps"]
+        executor.reset_mock()
+        args = fixture.args(stage_executor=executor, overlay=overlay, overlay_dir=directory,
+                            operation_key="known-advisory-fits")
+        args["task"]["data_restrictions"] = ["Fixture restriction."] * 125
+        with self.assertRaises(CodeSenseiError) as caught:
+            run_staged_workflow(fixture.store, **args, selected_context=selected)
+        self.assertEqual(caught.exception.code, "fixture_planner_reached")
+        executor.assert_called_once()
+        self.assertEqual(executor.call_args.kwargs["stage"], "ImplementationPlanner")
 
     def _empty_stage_wire_size(self, stage, route, instruction):
         provider = route["provider"]
