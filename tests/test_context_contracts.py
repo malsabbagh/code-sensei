@@ -51,6 +51,16 @@ class ContextContractTests(unittest.TestCase):
             Draft202012Validator.check_schema(schema)
             Draft202012Validator(schema).validate(example)
 
+    def test_packaged_schema_requires_complete_selected_evidence_with_digest(self):
+        resource = files("code_sensei.resources").joinpath("schemas", "context-v1", "selection-manifest.schema.json")
+        validator = Draft202012Validator(loads(resource.read_bytes()))
+        selected = next(row for row in self.manifest_doc["evidence"] if row["disposition"] == "selected")
+        for changes in ({"coverage": "unavailable", "sha256": None}, {"coverage": "unavailable"},
+                        {"coverage": "omitted"}, {"sha256": None}):
+            with self.subTest(changes=changes):
+                document = {**self.manifest_doc, "evidence": [selected | changes]}
+                self.assertFalse(validator.is_valid(document))
+
     def test_canonical_order_and_identity_boundaries(self):
         reordered = {key: list(reversed(value)) if isinstance(value, list) else value
                      for key, value in reversed(list(self.request_doc.items()))}
