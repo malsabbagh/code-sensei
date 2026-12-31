@@ -185,9 +185,9 @@ class ContextValidationTests(unittest.TestCase):
         for code, reason in (("sanitization_unavailable", "sanitization"),
                              ("sanitization_restricted", "sanitization"),
                              ("context_projection_mismatch", "projection")):
-            def project(rows, targets, session, budget):
+            def project(rows, targets, session, budget, *, refusal=code):
                 if any(row["path"] == TEST for row in rows):
-                    raise CodeSenseiError(code, "Synthetic stage-wide failure")
+                    raise CodeSenseiError(refusal, "Synthetic stage-wide failure")
                 return self.native_project(rows, targets, session, budget)
 
             with self.subTest(code=code):

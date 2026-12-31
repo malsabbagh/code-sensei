@@ -164,10 +164,11 @@ class ContextQualificationTests(unittest.TestCase):
         from importlib import import_module
         from types import SimpleNamespace
 
+        from test_context_selection import FixtureRanker
+
         from code_sensei.staged_evidence import StageInputBudget
         from evaluation import context_trial as trial
         from evaluation.fixtures import CASES, build_history, git, pinned_files
-        from test_context_selection import FixtureRanker
 
         def reserve_mandatory(row):
             row["exclusions"].extend({"id": item["id"], "reason": "no_relevance"} for item in row["optional"])
@@ -357,10 +358,11 @@ class ContextQualificationTests(unittest.TestCase):
     def test_ready_selected_trial_requires_exactly_one_rank_call(self):
         from types import SimpleNamespace
 
+        from test_context_selection import FixtureRanker
+
         from code_sensei.context_profiles import select_context
         from evaluation import context_trial as trial
         from evaluation.fixtures import CASES, build_history, git, pinned_files
-        from test_context_selection import FixtureRanker
 
         class CountingRanker(FixtureRanker):
             @property
@@ -404,10 +406,17 @@ class ContextQualificationTests(unittest.TestCase):
         from dataclasses import replace
         from types import SimpleNamespace
 
+        from test_context_selection import FixtureRanker
+
         from code_sensei.context_preflight import preflight_context
         from evaluation import context_trial as trial
-        from evaluation.fixtures import CASES, FORBIDDEN, build_history, git, pinned_files
-        from test_context_selection import FixtureRanker
+        from evaluation.fixtures import (
+            CASES,
+            FORBIDDEN,
+            build_history,
+            git,
+            pinned_files,
+        )
 
         class CountingRanker(FixtureRanker):
             @property
@@ -474,9 +483,9 @@ class ContextQualificationTests(unittest.TestCase):
                 prune.assert_called_once_with(cache_parent=binding["cache_parent"], apply=True, remove_all=True)
 
     def test_incompatible_native_ranker_maps_to_hold_with_zero_fallback(self):
+        from code_sensei.errors import CodeSenseiError
         from evaluation import context_trial as trial
         from evaluation.fixtures import CASES
-        from code_sensei.errors import CodeSenseiError
 
         case = CASES[0]
         proposal = CodeSenseiError("context_ranking_invalid", "private-marker")
