@@ -26,12 +26,15 @@ class ContextQualificationTests(unittest.TestCase):
 
     def _full(self):
         holds = {"H08-peer": ["missing"], "H09-capacity": ["capacity"]}
+        wire = b"synthetic finalized wire"
+        proof = {"wire_bytes": len(wire), "wire_sha256": hashlib.sha256(wire).hexdigest()}
         return {
             "mode": "full", "benchmark": copy.deepcopy(self.baseline),
             "controls": {"privacy_projection": {"passed": True}},
             "native": {
                 case: {
                     "regressions": [], "status": "hold" if case in holds else "ready", "reasons": holds.get(case, []),
+                    **(proof if case not in holds else {}),
                 }
                 for case in (row["id"] for row in self.baseline["cases"])
             },
@@ -147,6 +150,27 @@ class ContextQualificationTests(unittest.TestCase):
                 if scope == "selected":
                     self.assertTrue(report["baseline_verified"])
                     self.assertEqual(report["selected"]["model_calls"], 1)
+
+    def test_each_lane_requires_bounded_final_wire_proof_for_ready_cases(self):
+        case = self.baseline["cases"][0]
+        for scope in ("full", "selected"):
+            for fault in ("missing", "zero_bytes", "over_limit", "invalid_digest"):
+                with self.subTest(scope=scope, fault=fault):
+                    full = self._full()
+                    selected = self._matching_selected(full) if scope == "selected" else None
+                    lane = selected if selected is not None else full
+                    native = lane["native"][case["id"]]
+                    if fault == "missing":
+                        del native["wire_bytes"], native["wire_sha256"]
+                    elif fault == "invalid_digest":
+                        native["wire_sha256"] = "no digest"
+                    else:
+                        native["wire_bytes"] = 0 if fault == "zero_bytes" else case["settings"]["max_input_bytes"] + 1
+                    report = self.qualification._comparison(full, selected)
+                    self.assertTrue(report["baseline_verified"])
+                    self.assertEqual(report["regressions"], [
+                        {"case": case["id"], "scope": scope, "reason": "invalid_native_wire_proof"},
+                    ])
 
     def test_appended_duplicate_cannot_report_a_clean_comparison(self):
         from evaluation import context_benchmark as benchmark
@@ -264,10 +288,32 @@ class ContextQualificationTests(unittest.TestCase):
                 case = selected["benchmark"]["cases"][0]
                 case["usage"].update(changes)
                 report = self.qualification._comparison(full, selected)
-                self.assertCountEqual(
-                    report["regressions"],
-                    [{"case": case["id"], "scope": "selection", "reason": reason} for reason in reasons],
-                )
+                expected = [{"case": case["id"], "scope": "selection", "reason": reason} for reason in reasons]
+                if "simulated_calls" in changes:
+                    expected.append({"case": case["id"], "scope": "selected", "reason": "simulated_stage_bytes_mismatch"})
+                self.assertCountEqual(report["regressions"], expected)
+
+    def test_each_lane_requires_positive_bytes_for_each_simulated_role(self):
+        for scope in ("full", "selected"):
+            for fault in ("missing_role", "misallocated_call", "nonpositive_bytes"):
+                with self.subTest(scope=scope, fault=fault):
+                    full = self._full()
+                    selected = self._matching_selected(full) if scope == "selected" else None
+                    lane = selected if selected is not None else full
+                    case = next(row for row in lane["benchmark"]["cases"] if row["id"] == "H07-window")
+                    sent = case["payload"]["simulated_stage_bytes"]
+                    self.assertEqual(len(sent["SelfReviewer"]), 2)
+                    if fault == "missing_role":
+                        del sent["SelfReviewer"]
+                    elif fault == "misallocated_call":
+                        sent["Coder"].append(sent["SelfReviewer"].pop())
+                    else:
+                        sent["SelfReviewer"][0] = 0
+                    report = self.qualification._comparison(full, selected)
+                    self.assertIn(
+                        {"case": case["id"], "scope": scope, "reason": "simulated_stage_bytes_mismatch"},
+                        report["regressions"],
+                    )
 
     def test_rejects_invalid_wheel_bytes_and_symlinks(self):
         q = self.qualification
@@ -708,6 +754,67 @@ class ContextQualificationTests(unittest.TestCase):
         self.assertIn({"case": case.id, "scope": "selected", "reason": "native_scope_escape"},
                       comparison["regressions"])
         self.assertEqual(comparison["cases"][0]["selected"]["fixture_sent_bytes"], 0)
+
+    def test_missing_native_obligation_holds_even_if_fixture_oracle_would_accept(self):
+        from dataclasses import replace
+        from types import SimpleNamespace
+
+        from test_context_selection import FixtureRanker
+
+        from code_sensei.context_preflight import preflight_context
+        from evaluation import context_trial as trial
+        from evaluation.fixtures import (
+            ALIAS,
+            CALLER,
+            CASES,
+            PROTOCOL,
+            build_history,
+            git,
+            pinned_files,
+        )
+
+        class CountingRanker(FixtureRanker):
+            @property
+            def calls(self):
+                return len(self.seen)
+
+        case = next(case for case in CASES if case.id == "H03-caption")
+        incomplete_wire = b"synthetic incomplete packet"
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch).resolve()
+            repo, commit = build_history(root, case.repository)
+            tree = git(repo, "rev-parse", commit + "^{tree}").decode().strip()
+            files = pinned_files(repo, commit)
+            arguments = (case, commit, tree, files, trial._prepare(case, commit, root / "state"))
+            for omitted in (ALIAS, CALLER):
+                def omit(*args, omitted=omitted, **kwargs):
+                    preview = preflight_context(*args, **kwargs)
+                    self.assertEqual(preview.status, "ready")
+                    self.assertIn(omitted, preview.selected)
+                    return replace(
+                        preview, selected=tuple(path for path in preview.selected if path != omitted),
+                        sizing=replace(preview.sizing, input_bytes=len(incomplete_wire)),
+                        wire_digest=hashlib.sha256(incomplete_wire).hexdigest(),
+                    )
+
+                with (self.subTest(omitted=omitted),
+                      patch.object(trial, "_ranker", return_value=CountingRanker()),
+                      patch("code_sensei.context_preflight.preflight_context", side_effect=omit),
+                      patch("code_sensei.context_preflight.finalize_context",
+                            return_value=SimpleNamespace(wire=incomplete_wire)) as finalize):
+                    chosen, native = trial._observe(*arguments, selected=True, graph=SimpleNamespace(identity="7" * 64))
+                    if omitted == ALIAS:
+                        unchecked = trial.benchmark.Adapter(
+                            "omit-caption-documentation", PROTOCOL,
+                            lambda _, paths=chosen: trial.benchmark.Selection(paths),
+                        )
+                        self.assertTrue(trial.benchmark.run_case(case, commit, files, unchecked)["outcome"]["verified"])
+                    self.assertEqual(native["regressions"], ["native_required_source_omitted"])
+                    self.assertIsNone(native["wire_bytes"])
+                    finalize.assert_not_called()
+                    held = trial.benchmark.run_case(case, commit, files, trial._adapter(commit, chosen, native))
+                    self.assertEqual(held["preflight"], "selector_hold")
+                    self.assertEqual(held["usage"]["simulated_calls"], 0)
 
     def test_failed_final_packet_reports_regression_without_simulated_effects(self):
         from dataclasses import replace
