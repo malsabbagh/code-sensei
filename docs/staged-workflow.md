@@ -715,3 +715,65 @@ stage reuse (Epic #146: #147–#150), and durable keyed stage receipts. It does
   Environments and only `OLLAMA_API_KEY` configured).
 - Independent `ReviewSensei` and `QASensei` acceptance gates, which remain
   mandatory after `SelfReviewer`.
+
+## Selected context for staged Python hosts
+
+A Python host can explicitly supply a `SelectedContext` to
+`RunService.run_staged_workflow`. The normal staged entry point uses the
+original complete-source policy when no selection is supplied.
+
+```python
+from code_sensei.context_checkpoint import ContextAuthority
+from code_sensei.staged_context import SelectedContext
+
+authority = ContextAuthority(
+    policy_digest=approved_policy_digest,
+    scope_digest=approved_scope_digest,
+)
+selection = SelectedContext(authority, select=select_approved_stage)
+result = service.run_staged_workflow(**run_arguments, selected_context=selection)
+```
+
+The local selector receives a `StageTarget` with the pinned repository,
+commit, tree, task, stage, attempt, route and route ceilings. Return
+`StageEvidence` containing a selected `ContextRequest`, its observed
+`PinnedInventory`, a K4-compatible local `SelectionPlan`, complete
+source rows and any independently verified `Obligation` records. The
+[offline context preflight](context-preflight.md) uses the same coverage
+and packing logic. Predictions for stages that depend on unfinished
+upstream work remain provisional until those inputs are available.
+
+The runner checks known mandatory evidence for every configured stage
+before the first call. It builds and measures the complete packet again
+when the stage's actual inputs become available.
+
+- ImplementationPlanner gets its approved planning reads and prepared
+  requirements.
+- Coder gets the accepted plan, complete writable baselines and approved
+  implementation reads. Planner output cannot expand the original
+  concrete write targets.
+- Advisory stages get only their declared ports. A source port can carry
+  the advisory's own selected files.
+- SelfReviewer gets approved base governing evidence together with the
+  actual candidate diff, commit and claims. Independent checks and manual
+  patch review still control acceptance.
+
+The API adapter verifies its final encoded body against the admitted
+wire digest before transmission. When optional outbound privacy is
+required, the API also runs that verifier over its complete request.
+Further transformations that alter the sealed body hold the stage.
+Selected mode currently supports the direct text-only API routes.
+Native clients with unverified implicit source access hold before any
+stage dispatch.
+
+The native checkpoint retains the selection reference and exact packet
+identity. Freeze independent of the selector allows acknowledged stages
+to replay locally. Reconciliation checks the original selected request
+and does not rerank a possibly dispatched attempt. An unknown provider
+effect stays with its original operation. The local `context_selection`
+report records stage counts, wire sizes and digests.
+
+To roll back for a new task, omit `selected_context`. Resume or reconcile
+an admitted selected run under its original authority. Offline fixtures
+exercise the adapter protocol and exact wire without requiring an
+installed external selector or qualifying a live route.

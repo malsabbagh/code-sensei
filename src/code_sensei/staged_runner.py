@@ -64,6 +64,8 @@ from .persona_workflow import (
 )
 from .process import ProcessBoundaryError, minimal_environment, run_bounded
 from .sanitization import SANITIZATION_MODES, SanitizationSession
+from .context_preflight import StagePacket
+from .staged_context import SelectedContext, SelectedExecution
 from .staged_api import API_ROUTES, dispatch_stage_api, preflight_api_route
 from .staged_api import _encode as _encode_api_request
 from .staged_api import _request as _build_api_request
@@ -1203,25 +1205,30 @@ def _format_stage_prompt(stage: str, envelope: dict[str, Any], *, system_instruc
     )
 
 
+def _render_context_wire(stage, route, envelope, instruction, output_schema=None):
+    prompt = _format_stage_prompt(stage, envelope, system_instruction=instruction)
+    provider = route["provider"]
+    schema = output_schema if output_schema is not None else STAGE_OUTPUT_SCHEMAS[stage]
+    if provider in API_ROUTES:
+        return _encode_api_request(_build_api_request(
+            provider, route["model"], prompt, schema,
+            output_limit=route["budget"].get("max_output_tokens", {}).get("effective"),
+            effort=route.get("native_reasoning_effort"), upstream=route.get("api_upstream"),
+        ))
+    elif provider in {"codex", "claude-code"}:
+        return prompt.encode("utf-8")
+    else:
+        _refuse("context_wire_unsupported", "The selected route has no checkpoint wire renderer.")
+
+
 def _bound_context_input(
     store, journal, checkpoint, repo_path, base_tree, read_scopes, write_scopes, *, stage_key, operation_id,
     stage, attempt, route, envelope, fingerprint, instruction, output_schema=None,
 ):
     if checkpoint is None:
         return {}
-    prompt = _format_stage_prompt(stage, envelope, system_instruction=instruction)
-    provider = route["provider"]
+    wire = _render_context_wire(stage, route, envelope, instruction, output_schema)
     schema = output_schema if output_schema is not None else STAGE_OUTPUT_SCHEMAS[stage]
-    if provider in API_ROUTES:
-        wire = _encode_api_request(_build_api_request(
-            provider, route["model"], prompt, schema,
-            output_limit=route["budget"].get("max_output_tokens", {}).get("effective"),
-            effort=route.get("native_reasoning_effort"), upstream=route.get("api_upstream"),
-        ))
-    elif provider in {"codex", "claude-code"}:
-        wire = prompt.encode("utf-8")
-    else:
-        _refuse("context_wire_unsupported", "The selected route has no checkpoint wire renderer.")
     inputs = context_receipts.StageContextInput(
         stage, attempt + 1, journal["task_digest"], base_tree, route["route_id"],
         digest(schema, exclude_digest=False), read_scopes, write_scopes, copy.deepcopy(envelope), wire,
@@ -1239,6 +1246,32 @@ def _packet_budget(
     empty = _format_stage_prompt(stage, {}, system_instruction=runtime["prompt_text"])
     return StageInputBudget(route["budget"]["max_input_bytes"]["effective"],
                             len(empty.encode("utf-8")) - len(b"{}"), lower_bound)
+
+
+def _selected_stage_input(
+    selection, store, stage, attempt, *, route, runtime, builder, source_field, source_snippets,
+    sanitizer, advisory=False, repair_priority_paths=(),
+):
+    """Build the same native envelope for the default path or the admitted stage view."""
+    budget = _packet_budget(stage, route, runtime)
+    if selection is None:
+        return builder(**{source_field: source_snippets}, sanitizer=sanitizer, _packet_budget=budget), None
+
+    def project(rows, _new_targets, session, effective_budget):
+        return builder(**{source_field: rows}, sanitizer=session, _packet_budget=effective_budget)
+
+    def render(envelope):
+        return _render_context_wire(
+            stage, route, envelope, runtime["prompt_text"],
+            ADVISORY_OUTPUT_WIRE_SCHEMA if advisory else None,
+        )
+
+    packet = StagePacket(route["route_id"], budget, project, render, advisory=advisory)
+    final = selection.project(
+        store, stage, attempt, packet=packet, sanitizer=sanitizer,
+        repair_priority_paths=repair_priority_paths,
+    )
+    return final.envelope, hashlib.sha256(final.wire).hexdigest()
 
 
 def _provider_environment() -> dict[str, str]:
@@ -1596,6 +1629,7 @@ def _dispatch_api(
     output_limit: int | None = None, upstream: str | None = None,
     executable_pin: tuple[str, str] | None = None,
     allow_privacy_projection: bool = True,
+    expected_wire_sha256: str | None = None,
 ) -> dict[str, Any]:
     if executable_pin is not None:
         _refuse("stage_route_unavailable", "An approved CLI executable cannot dispatch a direct API route.")
@@ -1612,6 +1646,8 @@ def _dispatch_api(
             ),
             "allow_privacy_projection": allow_privacy_projection,
         }
+    if expected_wire_sha256 is not None:
+        privacy_options["expected_wire_sha256"] = expected_wire_sha256
     result = dispatch_stage_api(provider, model, prompt, wire_schema, timeout_seconds=timeout_seconds,
                                 max_input_bytes=max_input_bytes, output_limit=output_limit,
                                 effort=reasoning_effort, upstream=upstream, **privacy_options)
@@ -1665,6 +1701,7 @@ def _invoke_stage(
     timeout_seconds: int,
     output_schema: dict[str, Any] | None = None,
     system_instruction: str | None = None,
+    expected_wire_sha256: str | None = None,
 ) -> dict[str, Any]:
     # Enforce sanitize-mode=reject fail-closed before ANY outbound dispatch.
     if sanitization_mode == "reject":
@@ -1673,6 +1710,10 @@ def _invoke_stage(
             _refuse("sanitization_rejected", f"Outbound payload for stage {stage!r} contained sensitive data under reject mode.", exit_code=3)
 
     wire_schema = output_schema if output_schema is not None else STAGE_OUTPUT_SCHEMAS[stage]
+    if expected_wire_sha256 is not None:
+        wire = _render_context_wire(stage, resolved_route, envelope, system_instruction, wire_schema)
+        if hashlib.sha256(wire).hexdigest() != expected_wire_sha256:
+            _refuse("context_projection_mismatch", "The final API wire differs from the approved stage context.")
     if stage_executor is not None:
         refuse_opaque_outbound()
         # Internal/test seam only (never exposed via CLI). All returned fields
@@ -1733,7 +1774,11 @@ def _invoke_stage(
             extra_kwargs["max_input_bytes"] = limits["max_input_bytes"]["effective"]
     if provider in API_ROUTES:
         if privacy_enabled():
-            extra_kwargs["allow_privacy_projection"] = sanitization_mode != "reject"
+            extra_kwargs["allow_privacy_projection"] = (
+                sanitization_mode != "reject" and expected_wire_sha256 is None
+            )
+        if expected_wire_sha256 is not None:
+            extra_kwargs["expected_wire_sha256"] = expected_wire_sha256
         extra_kwargs["upstream"] = resolved_route.get("api_upstream")
         extra_kwargs["output_limit"] = resolved_route.get("budget", {}).get("max_output_tokens", {}).get("effective")
     result = dispatch(stage=stage, model=model, envelope=envelope, timeout_seconds=timeout_seconds, **extra_kwargs)
@@ -2881,6 +2926,7 @@ def _execute_advisory_stage(
     reused_stages: list[str],
     executed_stages: list[str],
     bind_context_stage: Callable[..., dict] | None = None,
+    selected_execution: SelectedExecution | None = None,
 ) -> tuple[dict[str, Any], int]:
     """Execute or reuse one read-only ``advisory/1`` specialist stage."""
     sid = stage_spec["id"]
@@ -2920,20 +2966,28 @@ def _execute_advisory_stage(
         })
         pred_digests.append(worker_proposal["digest"])
 
-    adv_envelope = build_advisory_input(
-        input_version=2, _packet_budget=_packet_budget(sid, adv_route, runtime_info),
+    advisory_input = partial(
+        build_advisory_input, input_version=2,
         specialist_id=sid,
         role=stage_spec["role"],
         before=stage_spec["before"],
         deliver_to=stage_spec["deliver_to"],
         reads=stage_spec["reads"],
-        projected_reads=projected_reads,
         prepared_task=prepared_task,
         qualified_skills=adv_route["qualified_skills"],
         upstream_artifacts=upstream_refs,
         candidate_commit=candidate_commit if "Coder" in stage_spec["depends_on"] else None,
         prompt_version=runtime_info["prompt_version"],
-        sanitizer=sanitizer,
+    )
+
+    def advisory_builder(*, source, sanitizer, _packet_budget):
+        ports = {**projected_reads, "source.snippets": source} if "source.snippets" in projected_reads else projected_reads
+        return advisory_input(projected_reads=ports, sanitizer=sanitizer, _packet_budget=_packet_budget)
+
+    adv_envelope, adv_wire_sha = _selected_stage_input(
+        selected_execution, store, sid, attempt, route=adv_route, runtime=runtime_info,
+        builder=advisory_builder, source_field="source", source_snippets=source_snippets,
+        sanitizer=sanitizer, advisory=True,
     )
     fp = _stage_input_fingerprint(
         stage_id=sid,
@@ -3054,6 +3108,7 @@ def _execute_advisory_stage(
                 timeout_seconds=timeout_seconds,
                 output_schema=ADVISORY_OUTPUT_WIRE_SCHEMA,
                 system_instruction=runtime_info["prompt_text"],
+                expected_wire_sha256=adv_wire_sha,
             )
             adv_wire = adv_res["output"]
             adv_finish = adv_res["finish_reason"]
@@ -3251,6 +3306,7 @@ def _run_staged_workflow(
     executable_pin: tuple[str, str] | None = None,
     _resolved_workflow: tuple[dict[str, Any], dict[str, dict[str, Any]]] | None = None,
     context_checkpoint: context_receipts.ContextCheckpoint | None = None,
+    selected_context: SelectedContext | None = None,
 ) -> dict[str, Any]:
     """Execute the full live staged workflow with optional overlay, stage reuse, bounded repair, and #138 reconciliation."""
     run_id = _uuid_str(run_id, "run_id")
@@ -3259,13 +3315,23 @@ def _run_staged_workflow(
         reusing=base_run_id is not None or _reconcile_ctx is not None or resume_interrupted,
         before_dispatch=before_dispatch, exact_modify_path=exact_modify_path, executable_pin=executable_pin,
     )
+    selected_execution = None
+    if selected_context is not None:
+        if type(selected_context) is not SelectedContext or context_checkpoint is not None:
+            _refuse("selected_context_invalid", "Select one explicit native context admission.")
+
+        def admit_selected(stage_input):
+            return selected_execution.admit(stage_input)
+
+        context_checkpoint = context_receipts.ContextCheckpoint(selected_context.authority, admit_selected)
     context_authority = context_receipts.authority_document(context_checkpoint)
     if context_checkpoint is not None and base_run_id is not None:
         _refuse("context_reuse_unsupported", "A context checkpoint requires its own original stage intent.")
     if base_run_id is not None:
         base_run_id = _uuid_str(base_run_id, "base_run_id")
     if privacy_enabled() and (stage_executor is not None or base_run_id is not None or executable_pin is not None
-                              or _reconcile_ctx is not None or resume_interrupted or context_checkpoint is not None
+                              or _reconcile_ctx is not None or resume_interrupted
+                              or (context_checkpoint is not None and selected_context is None)
                               or sensei_dir is not None or workspace_run_namespace is not None):
         refuse_opaque_outbound()
     bind_privacy_task("staged-run", run_id)
@@ -3313,6 +3379,8 @@ def _run_staged_workflow(
         s["id"]: runtime_map[s["id"]]["resolved_route"] for s in effective_wf["stages"]
     }
 
+    if selected_context is not None and any(route["provider"] not in API_ROUTES for route in resolved_routes.values()):
+        _refuse("selected_context_route_unsupported", "The selected route cannot enforce a complete stage-only source view.")
     if privacy_enabled() and any(route["provider"] not in API_ROUTES for route in resolved_routes.values()):
         refuse_opaque_outbound()
 
@@ -3477,22 +3545,32 @@ def _run_staged_workflow(
         if s["id"] in ("Coder", "SelfReviewer") or s.get("before") == "SelfReviewer"
     ])
     allow_read = sorted(set(reads) | set(task_input["permitted_write_scope"]))
-    source_snippets = _read_pinned_source_snippets(
-        repo_path, resolved_base, allow_read, required_reads=reads,
-        max_source_bytes=min(resolved_routes[s]["budget"]["max_source_bytes"]["effective"] for s in source_stages),
-    )
-    # No preview may advance the session used by the actual outbound calls.
-    for spec in specs:
-        stage_id = spec["id"]
-        budget = _packet_budget(stage_id, resolved_routes[stage_id], runtime_map[stage_id], lower_bound=True)
-        if stage_id in source_stages:
-            preflight_source_input(
-                stage_id, source_snippets, is_advisory=spec["kind"] == ADVISORY_KIND,
-                sanitizer=SanitizationSession(task_scope=f"staged-run:{run_id}:preview:{stage_id}"),
-                budget=budget,
-            )
-        else:
-            budget.require(stage_id, {})
+    if selected_context is None:
+        source_snippets = _read_pinned_source_snippets(
+            repo_path, resolved_base, allow_read, required_reads=reads,
+            max_source_bytes=min(resolved_routes[s]["budget"]["max_source_bytes"]["effective"] for s in source_stages),
+        )
+        # No preview may advance the session used by the actual outbound calls.
+        for spec in specs:
+            stage_id = spec["id"]
+            budget = _packet_budget(stage_id, resolved_routes[stage_id], runtime_map[stage_id], lower_bound=True)
+            if stage_id in source_stages:
+                preflight_source_input(
+                    stage_id, source_snippets, is_advisory=spec["kind"] == ADVISORY_KIND,
+                    sanitizer=SanitizationSession(task_scope=f"staged-run:{run_id}:preview:{stage_id}"),
+                    budget=budget,
+                )
+            else:
+                budget.require(stage_id, {})
+    else:
+        selected_execution = SelectedExecution(
+            selected_context, repository=repo_path, base_commit=resolved_base, base_tree=base_tree,
+            task_input=task_input, task_digest=task_digest, writable_outputs=writable_outputs,
+            write_scopes=tuple(task["permitted_write_scope"]), specifications=stage_spec_by_id,
+            runtime=runtime_map, packet_budget=_packet_budget,
+        )
+        selected_execution.verify_known(existing=existing_ckpt, run_id=run_id)
+        source_snippets = []
     inventory = source_inventory(source_snippets)
     source_coverage = {k: v for k, v in inventory.items() if k != "entries"}
     source_coverage["manifest_sha256"] = store.put_blob(canonical_bytes(inventory))["sha256"]
@@ -3537,6 +3615,8 @@ def _run_staged_workflow(
         max_repairs=max_repairs,
         context_authority=context_authority,
     )
+    if selected_execution is not None:
+        selected_execution.journal = ckpt_journal
     bind_context_stage = partial(
         _bound_context_input, store, ckpt_journal, context_checkpoint, repo_path, base_tree,
         tuple(allow_read), tuple(task_input["permitted_write_scope"]),
@@ -3675,6 +3755,7 @@ def _run_staged_workflow(
             reused_stages=reused_stages,
             executed_stages=executed_stages,
             bind_context_stage=bind_context_stage,
+            selected_execution=selected_execution,
         )
         finished_dispatch_stages.add(adv_spec["id"])
         total_calls += adv_calls
@@ -3699,13 +3780,15 @@ def _run_staged_workflow(
         if has_advisory_for_consumer["ImplementationPlanner.advice"]
         else None
     )
-    planner_envelope = build_planner_input(
-        input_version=2, _packet_budget=_packet_budget("ImplementationPlanner", planner_route, planner_runtime),
-        prepared_task=prepared_task,
-        source_snippets=source_snippets,
+    planner_input = partial(
+        build_planner_input, input_version=2, prepared_task=prepared_task,
         qualified_skills=planner_route["qualified_skills"],
         prompt_version=planner_runtime["prompt_version"],
         advice=planner_advice,
+    )
+    planner_envelope, planner_wire_sha = _selected_stage_input(
+        selected_execution, store, "ImplementationPlanner", 0, route=planner_route, runtime=planner_runtime,
+        builder=planner_input, source_field="source_snippets", source_snippets=source_snippets,
         sanitizer=sanitizer,
     )
     planner_fp = _stage_input_fingerprint(
@@ -3787,6 +3870,7 @@ def _run_staged_workflow(
             attempt_id=f"{operation_key}:plan:0",
             timeout_seconds=timeout_seconds,
             system_instruction=planner_runtime["prompt_text"],
+            expected_wire_sha256=planner_wire_sha,
         )
         planner_calls = planner_res["calls"]
         total_calls += planner_calls
@@ -3823,6 +3907,12 @@ def _run_staged_workflow(
             rel = _validate_rel_path(tp, "ImplementationPlan.steps.target_paths", reject_root=True)
             if not _path_in_scope(rel, permitted_scope):
                 _refuse("stage_scope_violation", f"Planner step {step['step_id']!r} targets path {rel!r} outside permitted_write_scope.")
+    if selected_execution is not None:
+        planned = set(plan_wire["scope_summary"]) | {
+            path for step in plan_wire["steps"] for path in step["target_paths"]
+        }
+        if not planned <= set(writable_outputs):
+            _refuse("stage_scope_violation", "The selected plan requests writes outside the original concrete outputs.")
     for sp in plan_wire["scope_summary"]:
         rel = _validate_rel_path(sp, "ImplementationPlan.scope_summary", reject_root=True)
         if not _path_in_scope(rel, permitted_scope):
@@ -3926,6 +4016,7 @@ def _run_staged_workflow(
             reused_stages=reused_stages,
             executed_stages=executed_stages,
             bind_context_stage=bind_context_stage,
+            selected_execution=selected_execution,
         )
         finished_dispatch_stages.add(adv_spec["id"])
         total_calls += adv_calls
@@ -3951,6 +4042,7 @@ def _run_staged_workflow(
     coder_method_refs = _select_stage_method_refs(coder_route, contract["admitted_methods"])
 
     prior_repair_findings: dict[str, Any] | None = None
+    repair_priority_paths: tuple[str, ...] = ()
     targeted_diagnostic: dict[str, Any] | None = None
     blocked_check_labels: set[str] = set()
     final_wt: Path | None = None
@@ -3984,12 +4076,11 @@ def _run_staged_workflow(
                 if has_advisory_for_consumer["Coder.advice"]
                 else None
             )
-            coder_envelope = build_coder_input(
-                input_version=2, _packet_budget=_packet_budget("Coder", coder_route, coder_runtime),
+            coder_input = partial(
+                build_coder_input, input_version=2,
                 prepared_task=prepared_task,
                 implementation_plan=plan_artifact,
                 selected_step_ids=selected_step_ids,
-                read_context=source_snippets,
                 writable_outputs=writable_outputs,
                 qualified_skills=coder_route["qualified_skills"],
                 attempt_id=coder_attempt_id,
@@ -4003,7 +4094,11 @@ def _run_staged_workflow(
                 method_refs=coder_method_refs,
                 prompt_version=coder_runtime["prompt_version"],
                 advice=coder_advice,
-                sanitizer=sanitizer,
+            )
+            coder_envelope, coder_wire_sha = _selected_stage_input(
+                selected_execution, store, "Coder", attempt, route=coder_route, runtime=coder_runtime,
+                builder=coder_input, source_field="read_context", source_snippets=source_snippets,
+                sanitizer=sanitizer, repair_priority_paths=repair_priority_paths,
             )
             coder_fp = _stage_input_fingerprint(
                 stage_id="Coder",
@@ -4089,6 +4184,7 @@ def _run_staged_workflow(
                     attempt_id=coder_attempt_id,
                     timeout_seconds=timeout_seconds,
                     system_instruction=coder_runtime["prompt_text"],
+                    expected_wire_sha256=coder_wire_sha,
                 )
                 coder_calls = coder_res["calls"]
                 total_calls += coder_calls
@@ -4427,6 +4523,7 @@ def _run_staged_workflow(
                     reused_stages=reused_stages,
                     executed_stages=executed_stages,
                     bind_context_stage=bind_context_stage,
+                    selected_execution=selected_execution,
                 )
                 if attempt == repair_limit:
                     finished_dispatch_stages.add(adv_spec["id"])
@@ -4450,8 +4547,8 @@ def _run_staged_workflow(
                 if has_advisory_for_consumer["SelfReviewer.advice"]
                 else None
             )
-            sr_envelope = build_self_reviewer_input(
-                input_version=2, _packet_budget=_packet_budget("SelfReviewer", reviewer_route, reviewer_runtime),
+            reviewer_input = partial(
+                build_self_reviewer_input, input_version=2,
                 prepared_task=prepared_task,
                 actual_diff=actual_diff_text,
                 candidate_commit=candidate_commit,
@@ -4460,6 +4557,10 @@ def _run_staged_workflow(
                 qualified_skills=reviewer_route["qualified_skills"],
                 prompt_version=reviewer_runtime["prompt_version"],
                 advice=sr_advice,
+            )
+            sr_envelope, reviewer_wire_sha = _selected_stage_input(
+                selected_execution, store, "SelfReviewer", attempt, route=reviewer_route, runtime=reviewer_runtime,
+                builder=reviewer_input, source_field="read_context", source_snippets=None,
                 sanitizer=sanitizer,
             )
             sr_fp = _stage_input_fingerprint(
@@ -4545,6 +4646,7 @@ def _run_staged_workflow(
                     attempt_id=sr_attempt_id,
                     timeout_seconds=timeout_seconds,
                     system_instruction=reviewer_runtime["prompt_text"],
+                    expected_wire_sha256=reviewer_wire_sha,
                 )
                 sr_calls = sr_res["calls"]
                 total_calls += sr_calls
@@ -5149,6 +5251,8 @@ def _run_staged_workflow(
                 "fallback_used": False,
             },
         }
+        if selected_execution is not None:
+            result["context_selection"] = selected_execution.metrics
         if context_authority is not None:
             result["context_checkpoints"] = {
                 "authority": context_authority, "stages": context_receipts.stage_refs(ckpt_journal),
@@ -5284,6 +5388,7 @@ def reconcile_staged_workflow(
     workspace_run_namespace: str | None = None,
     reconcile_lock_ttl_seconds: int = 3600,
     context_checkpoint: context_receipts.ContextCheckpoint | None = None,
+    selected_context: SelectedContext | None = None,
     _checkpoint_hook: Callable[[str, dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Reconcile an interrupted staged workflow from its original durable checkpoints.
@@ -5300,6 +5405,10 @@ def reconcile_staged_workflow(
     run_id = _uuid_str(run_id, "run_id")
     key_check(operation_key)
 
+    if selected_context is not None:
+        if type(selected_context) is not SelectedContext or context_checkpoint is not None:
+            _refuse("selected_context_invalid", "Select one explicit native context admission.")
+        context_checkpoint = context_receipts.ContextCheckpoint(selected_context.authority)
     context_authority = context_receipts.authority_document(context_checkpoint)
     refuse_opaque_outbound()
     if store.setting(_privacy_run_key(run_id)) is not None and store.setting(_live_run_key(run_id)) is None:
@@ -5795,7 +5904,8 @@ def reconcile_staged_workflow(
                 _checkpoint_hook=_checkpoint_hook,
                 _reconcile_ctx={"stages": stages},
                 _resolved_workflow=resolved_workflow,
-                context_checkpoint=context_checkpoint,
+                context_checkpoint=context_checkpoint if selected_context is None else None,
+                selected_context=selected_context,
             )
             after_counters = dict((store.setting(_ckpt_key(run_id)) or {}).get("counters") or {})
             res["reconciled"] = True

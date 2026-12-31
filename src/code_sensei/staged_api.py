@@ -514,7 +514,7 @@ def dispatch_stage_api(
     provider: str, model: str, prompt: str, schema: dict[str, Any], *, timeout_seconds: int, max_input_bytes: int,
     output_limit: int | None = None, effort: str | None = None, upstream: str | None = None,
     privacy_input: dict[str, Any] | None = None, render_input: Callable[[dict], str] | None = None,
-    allow_privacy_projection: bool = True,
+    allow_privacy_projection: bool = True, expected_wire_sha256: str | None = None,
 ) -> dict[str, Any]:
     validate_api_route(provider, model, {"upstream": upstream} if upstream is not None else {})
     credential = _credential(provider)
@@ -544,7 +544,10 @@ def dispatch_stage_api(
                            effort=effort, upstream=upstream)
         if _contains_credential(request, credential):
             _not_sent("sanitization_rejected", "The staged API request cannot be screened safely.")
-    if len(_encode(request)) > max_input_bytes:
+    wire = _encode(request)
+    if expected_wire_sha256 is not None and hashlib.sha256(wire).hexdigest() != expected_wire_sha256:
+        _not_sent("context_projection_mismatch", "The final API wire differs from the admitted context packet.")
+    if len(wire) > max_input_bytes:
         _not_sent("stage_input_capacity", "The complete staged API request exceeds max_input_bytes. No request was sent.")
     if privacy_enabled():
         surface = _request_surface(provider, model, request)

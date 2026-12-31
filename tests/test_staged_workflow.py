@@ -370,6 +370,31 @@ class StagedWorkflowEnvelopeTests(unittest.TestCase):
         self.store.close()
         self.tmp.cleanup()
 
+    def test_selected_self_review_keeps_base_governing_source_separate_from_candidate(self):
+        import hashlib
+
+        from code_sensei.sanitization import SanitizationSession
+
+        content = "Keep the arithmetic contract. Contact governing-fixture@example.invalid."
+        arguments = {
+            "prepared_task": self.prepared, "actual_diff": "diff --git a/src/calc.py b/src/calc.py\n+return a + b\n",
+            "candidate_commit": "4" * 40, "claimed_outcomes": [], "claimed_effects": [],
+            "qualified_skills": [],
+            "read_context": [{"path": "docs/governing.md", "content": content,
+                              "sha256": hashlib.sha256(content.encode()).hexdigest()}],
+        }
+        packet = build_self_reviewer_input(
+            **arguments, input_version=2, sanitizer=SanitizationSession(task_scope="base-review"),
+        )
+        self.assertEqual(packet["subject"]["head"], "4" * 40)
+        self.assertNotEqual(packet["subject"]["head"], packet["subject"]["base"])
+        self.assertIn("return a + b", packet["payload"]["actual_diff"])
+        self.assertIn("<<CS_EMAIL_1>>", packet["payload"]["read_context"][0]["content"])
+        self.assertNotIn("governing-fixture@example.invalid", repr(packet))
+        self.assertEqual(packet["payload"]["source_coverage"]["files"], 1)
+        with self.assertRaisesRegex(CodeSenseiError, "input version 2"):
+            build_self_reviewer_input(**arguments, input_version=1)
+
     def test_projection_keeps_v1_whole_and_pages_only_by_explicit_version(self) -> None:
         content = "π " * 100000
         request = {
