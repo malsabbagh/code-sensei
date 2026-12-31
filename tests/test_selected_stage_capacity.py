@@ -439,6 +439,66 @@ class SelectedStageCapacityTest(TestCase):
         executor.assert_called_once()
         self.assertEqual(executor.call_args.kwargs["stage"], "ImplementationPlanner")
 
+    def test_mixed_advisory_reads_exceed_capacity_when_each_port_fits(self):
+        from test_staged_runner import SelectedStageRunnerTest, _git
+
+        fixture = SelectedStageRunnerTest()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        (fixture.repo / "src/advice.md").write_text("mode safe\n" * 105, encoding="utf-8")
+        _git(fixture.repo, "add", "src/advice.md")
+        _git(fixture.repo, "commit", "-m", "Pin mandatory advisory source")
+        fixture.base = _git(fixture.repo, "rev-parse", "HEAD")
+        directory, overlay = fixture.advisory_overlay()
+        advisory = overlay["add"][0]
+        stage = advisory["id"]
+        ceiling = 2700
+        original = fixture.selection()
+
+        def select(target):
+            evidence = original.select(target)
+            if target.stage != stage:
+                return evidence
+            document = evidence.request.to_document()
+            del document["digest"]
+            document["budget"]["max_input_bytes"] = ceiling
+            has_source = "source.snippets" in advisory["reads"]
+            if not has_source:
+                document["candidates"] = []
+                document["required_reads"] = []
+            request = ContextRequest.seal(document)
+            selection = replace(evidence.selection, request_digest=request.to_document()["digest"])
+            if has_source:
+                return replace(evidence, request=request, selection=selection)
+            return replace(
+                evidence, request=request, inventory=replace(evidence.inventory, files={}), sources=(),
+                selection=replace(selection, required_paths=(), optional_paths=(), explanations=()),
+            )
+
+        source, acceptance = "source.snippets", "prepared.acceptance"
+        for ports in ([source], [acceptance], [source, acceptance]):
+            with self.subTest(ports=ports):
+                advisory["reads"] = ports
+                executor = mock.Mock(side_effect=CodeSenseiError("fixture_planner_reached", "Synthetic stop."))
+                args = fixture.args(stage_executor=executor, overlay=overlay, overlay_dir=directory,
+                                    operation_key=f"capacity-ports-{'-'.join(ports)}")
+                args["task"]["acceptance_criteria"] = [f"Fixture condition {i}." for i in range(55)]
+                with self.assertRaises(CodeSenseiError) as caught:
+                    run_staged_workflow(fixture.store, **args, selected_context=replace(original, select=select))
+                error = caught.exception
+                if len(ports) == 1:
+                    self.assertEqual(error.code, "fixture_planner_reached", error.to_dict())
+                    executor.assert_called_once()
+                    self.assertEqual(executor.call_args.kwargs["stage"], "ImplementationPlanner")
+                    continue
+                self.assertEqual((error.code, error.effect_outcome), ("stage_input_capacity", "not_sent"))
+                recovery, = error.recovery
+                self.assertEqual((recovery["stage"], recovery["allowed_bytes"], recovery["lower_bound"]),
+                                 (stage, ceiling, True))
+                self.assertGreater(recovery["required_bytes"], ceiling)
+                executor.assert_not_called()
+                self.assertIsNone(fixture.store.setting(_ckpt_key(args["run_id"])))
+
     def _empty_stage_wire_size(self, stage, route, instruction):
         provider = route["provider"]
         schema = ADVISORY_OUTPUT_WIRE_SCHEMA
