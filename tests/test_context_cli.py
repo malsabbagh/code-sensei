@@ -174,6 +174,8 @@ class ContextCliTests(unittest.TestCase):
         self.assertEqual(held["errors"][0]["code"], "context_insufficient")
         self.assertEqual(held["data"]["reasons"], ["missing"])
         self.assertEqual(held["data"]["coverage"]["missing"], 1)
+        self.assertEqual(held["data"]["next_action"], "review_required_evidence")
+        self.assertEqual(held["next_actions"], [{"action": "review_required_evidence"}])
         with patch("code_sensei.context_operations._base", side_effect=AssertionError("source access")):
             self.assertEqual(self.run_cli("explain", "--manifest", self.manifest)["data"]["status"], "hold")
         self.assertEqual(self.validate_cli("hold", code=3)["errors"][0]["code"], "context_insufficient")
@@ -293,6 +295,10 @@ class ContextCliTests(unittest.TestCase):
         self.assertEqual(held["errors"][0]["code"], "context_insufficient")
         report = held["data"]
         self.assertEqual((report["status"], report["reasons"]), ("hold", ["coverage_search_exhausted"]))
+        action = "narrow_mandatory_evidence_alternatives"
+        self.assertEqual(report["next_action"], action)
+        self.assertEqual(held["errors"][0]["recovery"], [{"action": action}])
+        self.assertEqual(held["next_actions"], [{"action": action}])
         self.assertIsNone(report["failure_bytes"])
         document = self.view().to_document()
         self.assertIsNone(document["selection"])
@@ -300,6 +306,7 @@ class ContextCliTests(unittest.TestCase):
         self.assertEqual(self.run_cli("explain", "--manifest", self.manifest)["data"], report)
         refusal = self.validate_cli(task_path.stem, *self.opt_in(), code=3)
         self.assertEqual(refusal["errors"][0]["code"], "context_insufficient")
+        self.assertEqual(refusal["next_actions"], [{"action": action}])
 
     def test_task_base_policy_and_dirty_selected_bytes_are_stale(self):
         self.plan_cli()

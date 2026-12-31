@@ -469,7 +469,10 @@ def context_result_error(report: dict) -> CodeSenseiError | None:
         return None
     if "capacity" in report["reasons"]:
         return _error("context_over_budget", "The required complete context exceeds a local stage limit.",
-                      action="review_stage_budget")
+                      action=_REMEDIATION["capacity"])
+    if "coverage_search_exhausted" in report["reasons"]:
+        return _error("context_insufficient", "The search reached its limit while testing mandatory evidence alternatives.",
+                      action=_REMEDIATION["coverage_search_exhausted"])
     return _error("context_insufficient", "The stage lacks complete and permitted required evidence.",
                   action="review_required_evidence")
 
@@ -571,6 +574,7 @@ def context_explain(manifest: ContextPlanManifest) -> ContextExplanation:
             counts[row["disposition"]] += 1
     else:
         counts["missing"] = info["required_gaps"]
+    hold = context_result_error(info)
     return {
         "status": info["status"], "stage": subject["stage"], "role": _ROLES[subject["stage"]], "mode": subject["mode"],
         "base_commit": subject["base_commit"], "base_tree": subject["base_tree"], "request_digest": subject["digest"],
@@ -584,8 +588,7 @@ def context_explain(manifest: ContextPlanManifest) -> ContextExplanation:
         "coverage": counts, "selection_reasons": info["explanations"], "reasons": info["reasons"],
         "approved_instructions": info["approved_instructions"], "approved_rules": info["approved_rules"],
         "advisory_facts": info["advisory_facts"], "sizing": info["sizing"], "failure_bytes": info["failure_bytes"],
-        "next_action": ("review_stage_budget" if "capacity" in info["reasons"] else
-                        "review_required_evidence" if info["status"] == "hold" else
+        "next_action": (hold.recovery[0]["action"] if hold is not None else
                         "supply_later_stage_inputs" if info["status"] == "provisional" else "validate_saved_plan"),
     }
 
