@@ -474,6 +474,34 @@ class ConfiguredVisibilityTests(unittest.TestCase):
         self.assertFalse(list(self.output.glob(".selected-workspace-*")))
         self.assert_no_calls()
 
+    def test_workspace_rejects_metadata_changed_during_final_git_inventory(self):
+        plan = self.prepare(self.choose())
+        workspace = self.root / "projected"
+        control = self.root / "workspace-control"
+        workspace.mkdir(mode=0o700)
+        control.mkdir(mode=0o700)
+        receipt = workspace_owner.prepare_owned_workspace(plan, workspace=workspace, control_root=control)
+        run_git = workspace_owner.run_bounded
+        changed = []
+
+        def observe(argv, **kwargs):
+            result = run_git(argv, **kwargs)
+            if "--batch-all-objects" in argv:
+                config = workspace / ".git" / "config"
+                config.chmod(0o600)
+                config.write_bytes(config.read_bytes() + b"\n# Changed after Git read the object inventory.\n")
+                config.chmod(0o400)
+                changed.append(config)
+            return result
+
+        with (
+            patch.object(workspace_owner, "run_bounded", side_effect=observe),
+            self.assertRaises(CodeSenseiError) as refused,
+        ):
+            workspace_owner.verify_owned_workspace(plan, workspace=workspace, receipt=receipt)
+        self.assertEqual(refused.exception.code, "provider_workspace_invalid")
+        self.assertEqual(changed, [workspace / ".git" / "config"])
+
     def test_context_policy_and_legacy_plan_behavior(self):
         request = self.choose()
         legacy = {key: value for key, value in request.items() if key != "context_selection"}
