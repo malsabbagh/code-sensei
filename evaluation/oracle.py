@@ -66,10 +66,13 @@ def window(files: dict[str, str]) -> dict:
     first = call(rows, "north", first_visits.append)
     missing = call(rows, "absent", missing_visits.append)
     later = call(rows, "south", later_visits.append)
+    none_visits = []
+    first_none = call([("north", None), ("north", 8)], "north", none_visits.append)
     return {
         "passed": ((first, first_visits) == (4, ["north"])
                    and (missing, missing_visits) == (None, ["north", "south", "north"])
-                   and (later, later_visits) == (5, ["north", "south"])),
+                   and (later, later_visits) == (5, ["north", "south"])
+                   and (first_none, none_visits) == (None, ["north"])),
         # Keep the v1 report's pinned observation fields unchanged.
         "visits": [len(first_visits), len(missing_visits)], "values": [first, missing],
     }

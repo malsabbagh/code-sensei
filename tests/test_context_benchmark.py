@@ -93,7 +93,7 @@ class ContextBenchmarkTests(unittest.TestCase):
         self.assertTrue(observed["value_preserved"])
         self.assertFalse(observed["passed"])
 
-    def test_window_oracle_requires_finding_and_stopping_at_a_later_match(self):
+    def test_window_oracle_requires_stopping_at_the_first_match(self):
         from evaluation.fixtures import WINDOW
         from evaluation.oracle import PROPOSALS, window
 
@@ -121,7 +121,17 @@ class ContextBenchmarkTests(unittest.TestCase):
         first = False
     return found
 """
-        for candidate in (first_row_only, scans_past_later_match):
+        scans_past_none_match = """def find(rows, key, visit):
+    matched_none = False
+    for name, value in rows:
+        visit(name)
+        if name == key:
+            if value is not None:
+                return None if matched_none else value
+            matched_none = True
+    return None
+"""
+        for candidate in (first_row_only, scans_past_later_match, scans_past_none_match):
             with self.subTest(candidate=candidate):
                 self.assertFalse(window({WINDOW: candidate})["passed"])
 
