@@ -42,18 +42,20 @@ def _digest(item):
 class FixtureImpact:
     capabilities = frozenset({IMPACT})
 
-    def __init__(self, *, changed=(), affected=(), status="available", unresolved=(), hits=3):
+    def __init__(self, *, changed=(), affected=(), status="available", unresolved=(), hits=3, snapshots=(None, None)):
         self.changed = changed
         self.affected = affected
         self.status = status
         self.unresolved = unresolved
         self.hits = hits
+        self.snapshots = snapshots
         self.calls = []
 
     def impact(self, query):
         self.calls.append(query)
         return IndexImpact(query.base, query.target, self.status, self.changed, self.affected,
-                           unresolved_paths=self.unresolved, syntax_hits=self.hits)
+                           unresolved_paths=self.unresolved, syntax_hits=self.hits,
+                           base_snapshot_digest=self.snapshots[0], target_snapshot_digest=self.snapshots[1])
 
 
 class ContextIncrementalTests(unittest.TestCase):
@@ -82,6 +84,10 @@ class ContextIncrementalTests(unittest.TestCase):
     def commit(self, message):
         self.git("add", "-A")
         self.git("commit", "-m", message)
+
+    def impact_client(self, current_grant, **options):
+        snapshots = (self.grant["snapshot_digest"], current_grant["snapshot_digest"])
+        return FixtureImpact(snapshots=snapshots, **options)
 
     def apply(self, message, changes):
         for path, content in changes.items():
@@ -206,7 +212,7 @@ class ContextIncrementalTests(unittest.TestCase):
         self.apply("Change the gateway input", {"client.py": "def send():\n    return 4\n"})
         current, raw, grant = plan(task["goal"])
         request = ContextRequest(current["request"])
-        client = FixtureImpact(changed=("client.py",), affected=("client.py", "gateway.py", "service.py"))
+        client = self.impact_client(grant, changed=("client.py",), affected=("client.py", "gateway.py", "service.py"))
         result = self.refresh(request, raw, grant, client=client)
         self.assertEqual(result.status, "recompute_required", result.redacted())
         self.assertEqual(result.reasons, ("authorized_impact",))
@@ -242,7 +248,7 @@ class ContextIncrementalTests(unittest.TestCase):
                 self.apply(name, changes)
                 request, raw, grant = self.projection()
                 chooser = Mock(side_effect=self.rows)
-                client = FixtureImpact(changed=tuple(changes), affected=affected)
+                client = self.impact_client(grant, changed=tuple(changes), affected=affected)
                 old = self.manifest.to_document()
                 result = self.refresh(request, raw, grant, select=chooser, client=client)
                 self.assertEqual(result.status, "refreshed", result.redacted())
@@ -272,7 +278,7 @@ class ContextIncrementalTests(unittest.TestCase):
         def choose(current, *, impact=None):
             return self.rows(current, preferred=impact.affected_paths if impact else ())
 
-        client = FixtureImpact(changed=(related_test,), affected=(related_test,))
+        client = self.impact_client(grant, changed=(related_test,), affected=(related_test,))
         result = self.refresh(request, raw, grant, client=client, select=choose)
         self.assertEqual(result.status, "refreshed", result.redacted())
         self.assertEqual(result.reasons, ("authorized_impact",))
@@ -303,7 +309,7 @@ class ContextIncrementalTests(unittest.TestCase):
         self.apply("Edit gateway", {"gateway.py": INITIAL["gateway.py"] + "# note\n"})
         request, raw, grant = self.projection()
         for hits in (0, 21):
-            client = FixtureImpact(changed=("gateway.py",), affected=("gateway.py",), hits=hits)
+            client = self.impact_client(grant, changed=("gateway.py",), affected=("gateway.py",), hits=hits)
             result = self.refresh(request, raw, grant, client=client, select=self.rows)
             self.assertEqual(result.syntax_hits, hits)
             self.assertEqual(result.manifest, self.cold_manifest(request, raw, grant))
@@ -328,9 +334,9 @@ class ContextIncrementalTests(unittest.TestCase):
         old = self.manifest.to_document()
         controls = (
             (FixtureImpact(status="incomplete"), "impact_incomplete"),
-            (FixtureImpact(changed=("unsupported-private.py",)), "impact_outside_grant"),
-            (FixtureImpact(), "inventory_disagrees"),
-            (FixtureImpact(changed=("gateway.py",), affected=("gateway.py",), unresolved=("gateway.py",)),
+            (self.impact_client(grant, changed=("unsupported-private.py",)), "impact_outside_grant"),
+            (self.impact_client(grant), "inventory_disagrees"),
+            (self.impact_client(grant, changed=("gateway.py",), affected=("gateway.py",), unresolved=("gateway.py",)),
              "unresolved_links"),
             (None, "index_client_unavailable"),
             (object(), "index_client_incompatible"),
@@ -394,7 +400,7 @@ class ContextIncrementalTests(unittest.TestCase):
                 self.assertEqual((result.status, result.reasons), ("cold_selected", (reason,)))
                 self.assertEqual(result.manifest, cold)
 
-    def test_same_revision_snapshot_change_requires_an_exact_prior_grant(self):
+    def test_same_revision_snapshot_change_requires_exact_grant_and_report_pins(self):
         snapshot = json.loads(self.raw)
         fact = snapshot["facts"][0]
         fact["subject"] = "renamed_fact"
@@ -419,7 +425,26 @@ class ContextIncrementalTests(unittest.TestCase):
                 chooser.assert_called_once_with(current, impact=None)
                 self.assertEqual(result.manifest, cold)
 
-        client = FixtureImpact(affected=(fact["path"],))
+        base_digest = self.grant["snapshot_digest"]
+        target_digest = grant["snapshot_digest"]
+        self.assertNotEqual(base_digest, target_digest)
+        old_manifest = self.manifest.to_document()
+        for label, snapshots in (
+            ("stale_target", (base_digest, base_digest)),
+            ("wrong_base", (target_digest, target_digest)),
+            ("missing_provenance", (None, None)),
+        ):
+            with self.subTest(label=label):
+                client = FixtureImpact(affected=(fact["path"],), snapshots=snapshots)
+                chooser = Mock(side_effect=self.rows)
+                result = self.refresh(current, raw, grant, client=client, select=chooser)
+                self.assertEqual((result.status, result.reasons), ("cold_selected", ("impact_snapshot_mismatch",)))
+                chooser.assert_called_once_with(current, impact=None)
+                self.assertEqual(result.manifest, cold)
+                self.assertEqual(result.syntax_hits, 0)
+                self.assertEqual(self.manifest.to_document(), old_manifest)
+
+        client = self.impact_client(grant, affected=(fact["path"],))
         chooser = Mock(side_effect=self.rows)
         result = self.refresh(current, raw, grant, previous_grant=self.grant, client=client, select=chooser)
         self.assertEqual((result.status, result.reasons), ("refreshed", ("authorized_impact",)))
