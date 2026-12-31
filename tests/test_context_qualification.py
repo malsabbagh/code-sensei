@@ -38,6 +38,7 @@ class ContextQualificationTests(unittest.TestCase):
         self.assertIsNone(report["full"]["simulated_spend_micro_usd"])
         self.assertIsNone(report["selected"])
         self.assertTrue(all(row["selected"] is None for row in report["cases"]))
+        self.assertTrue(all(row["full"]["fixture_selected_source_bytes"] is None for row in report["cases"]))
         limits = {row["case"]: row["limits"] for row in report["cases"]}
         self.assertEqual(limits["H07-window"]["max_attempts"], 2)
         self.assertEqual(limits["H09-capacity"]["max_input_bytes"], 64)
@@ -67,6 +68,66 @@ class ContextQualificationTests(unittest.TestCase):
         self.assertTrue(report["cases"][0]["selected"]["false_hold"])
         self.assertIn("oracle_outcome_changed", {row["reason"] for row in report["regressions"]})
         self.assertIn("context_ranking_invalid", {row["reason"] for row in report["regressions"]})
+
+    def test_fixture_report_separates_selected_bytes_from_authorized_inventory(self):
+        from evaluation import context_benchmark as benchmark
+        from evaluation.fixtures import (
+            CASES,
+            NOTES,
+            PROTOCOL,
+            build_history,
+            pinned_files,
+        )
+
+        case = CASES[0]
+        with tempfile.TemporaryDirectory() as scratch:
+            repo, commit = build_history(Path(scratch), case.repository)
+            files = pinned_files(repo, commit)
+        adapter = benchmark.Adapter("drop-notes", PROTOCOL, lambda request: benchmark.Selection(
+            tuple(entry.path for entry in request.inventory if entry.path != NOTES),
+        ))
+        chosen = benchmark.run_case(case, commit, files, adapter)
+        full = self._full()
+        selected = self._matching_selected(full)
+        selected["benchmark"]["cases"][0] = chosen
+        inventory_bytes = chosen["full_inventory"]["source_bytes"]
+        chosen_bytes = inventory_bytes - len(files[NOTES].encode("utf-8"))
+        full["fixture_selected_source_bytes"] = {case.id: inventory_bytes}
+        selected["fixture_selected_source_bytes"] = {case.id: chosen_bytes}
+
+        report = self.qualification._comparison(full, selected)
+        self.assertEqual(report["regressions"], [])
+        full_metrics, selected_metrics = (report["cases"][0][lane] for lane in ("full", "selected"))
+        for metrics in (full_metrics, selected_metrics):
+            self.assertEqual(metrics["fixture_source_bytes"], inventory_bytes)
+            self.assertEqual(metrics["fixture_inventory_source_bytes"], inventory_bytes)
+        self.assertEqual(full_metrics["fixture_selected_source_bytes"], inventory_bytes)
+        self.assertEqual(selected_metrics["fixture_selected_source_bytes"], chosen_bytes)
+
+    def test_tuning_requires_oracle_success_even_when_both_lanes_agree(self):
+        from evaluation import context_trial as trial
+        from evaluation.fixtures import CASES, TUNE
+
+        case = next(case for case in CASES if case.split == "tuning")
+        native = {"status": "ready", "regressions": []}
+        wrong_proposal = (({TUNE: "def grams(kg):\n    return kg * 2\n"}, 90),)
+        for proposals, passed, decision in (
+            (trial.benchmark.PROPOSALS[case.id], True, "verified"),
+            (wrong_proposal, False, "hold"),
+        ):
+            with (
+                self.subTest(decision=decision), tempfile.TemporaryDirectory() as scratch,
+                patch.object(trial, "_prepare", return_value={}),
+                patch.object(trial, "_index_binding", return_value={}),
+                patch.object(trial, "_index", return_value=(None, {})),
+                patch.object(trial, "_observe", return_value=(case.write, native)),
+                patch.object(trial, "_snapshot_controls", return_value={}),
+                patch.dict(trial.benchmark.PROPOSALS, {case.id: proposals}),
+            ):
+                root = Path(scratch)
+                report = trial._tuning_control(root, root / "cache", [])["tuning_native_selection"]
+            self.assertEqual(report["fixture_decision"], decision)
+            self.assertEqual(report["passed"], passed)
 
     def test_simulated_calls_and_spend_are_independent_of_outcome(self):
         full = self._full()
@@ -301,6 +362,9 @@ class ContextQualificationTests(unittest.TestCase):
                 current = result["native"][case.id]
                 rollback = result["controls"]["rollback_full"]
                 row = result["benchmark"]["cases"][0]
+                self.assertEqual(
+                    result["fixture_selected_source_bytes"], {case.id: row["full_inventory"]["source_bytes"]},
+                )
                 self.assertTrue(row["outcome"]["verified"])
                 self.assertGreater(row["usage"]["simulated_calls"], 0)
                 if number is not None:
