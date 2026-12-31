@@ -229,6 +229,10 @@ def qualify(*, code_wheel, code_sha256, wheelhouse, code_revision=None,
         standalone = _trial(root / "full", wheelhouse, code)
         selected = _trial(root / "selected", wheelhouse, code, core) if core else None
     comparison = _comparison(standalone, selected)
+    if selected is not None and (
+        standalone["environment"]["dependencies"] != selected["environment"]["dependencies"]
+    ):
+        comparison["regressions"].append({"scope": "selection", "reason": "dependency_versions_changed"})
     return {
         "schema": "sensei.code.context-qualification/1",
         "evidence": "installed_offline_subset",
