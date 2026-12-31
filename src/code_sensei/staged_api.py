@@ -353,9 +353,8 @@ def _exchange(
                 _held("The staged API request could not be settled.", code="stage_provider_failed")
     except OSError:
         if owner_outcome is None:
-            raise CodeSenseiError(
+            raise StageApiNotSent(
                 "stage_provider_staging_failed", "The staged API workspace could not be prepared.",
-                exit_code=3, effect_outcome="not_sent",
             ) from None
         raise CodeSenseiError(
             "stage_provider_cleanup_failed", "The staged API workspace could not be cleaned after invoking the process owner.",
@@ -663,11 +662,12 @@ def dispatch_stage_api(
             intent.finish("not_sent" if exc.effect_outcome == "not_sent" else "unknown")
         raise
 
+    response_seal = None
     if privacy_enabled():
         try:
             project_packet(result, channel="model-response", destination=destination,
                            allow_changes=False, outcome="unknown")
-            verify_packet(result, channel="model-response", destination=destination, outcome="unknown")
+            response_seal = verify_packet(result, channel="model-response", destination=destination, outcome="unknown")
         except CodeSenseiError:
             if intent is not None:
                 # The decoded response confirms delivery. Withhold the result
@@ -676,6 +676,12 @@ def dispatch_stage_api(
             raise
     if intent is not None:
         intent.finish("acknowledged", result["usage_cost"])
+        if response_seal is not None:
+            try:
+                response_seal.confirm(result)
+            except CodeSenseiError as exc:
+                # Withholding the response does not undo the acknowledged delivery.
+                raise CodeSenseiError(exc.code, exc.message, exit_code=exc.exit_code, effect_outcome="known") from None
     return result
 
 
