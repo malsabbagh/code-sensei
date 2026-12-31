@@ -1848,12 +1848,12 @@ def _proven_stage_not_sent(
         return False
     if integration_enabled():
         return proven_no_dispatch(store, run_id, attempt_id)
-    # The native API reports these privacy codes as not_sent only before
+    # The native API reports these failures as not_sent only before
     # dispatch or when the process owner proves the gate stayed closed.
     if privacy_enabled() and exc.code in {
         "outbound_privacy_capacity", "outbound_privacy_changed", "outbound_privacy_grant_changed",
         "outbound_privacy_rejected", "outbound_privacy_unavailable", "sanitization_rejected",
-        "stage_input_capacity",
+        "stage_input_capacity", "stage_provider_staging_failed",
     }:
         return True
     return exc.code in standalone_codes
