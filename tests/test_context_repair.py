@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import unittest
+from collections.abc import Callable
 from dataclasses import replace
+from typing import get_type_hints
 from unittest.mock import Mock
 
 from code_sensei.architecture_repair import _name
@@ -113,6 +115,32 @@ class RepairEvidenceTests(unittest.TestCase):
         diagnostic = str(plan.diagnostic())
         for withheld in ("logging.py", "print", "example.org", "instructions"):
             self.assertNotIn(withheld, diagnostic)
+
+    def test_source_link_limit_keeps_directed_import_pairs_complete(self):
+        modules = [f"z{index:03d}" for index in range(255)]
+        common = [
+            {"path": "a_caller.py", "content": "import " + ", ".join(("test_gateway", *modules[:-1]))},
+            *({"path": name + ".py", "content": ""} for name in modules),
+        ]
+        for imports, count in (("z254", 512), ("a_caller, z254", 511)):
+            with self.subTest(imports=imports):
+                sources = [*common, {"path": "test_gateway.py", "content": "import " + imports}]
+                links = source_links(sources)
+                self.assertEqual(len(links), count)
+                self.assertEqual(source_links(list(reversed(sources))), links)
+                forward = EvidenceLink("test_gateway.py", "z254.py", "test")
+                reverse = EvidenceLink("z254.py", "test_gateway.py", "caller")
+                self.assertEqual((forward in links, reverse in links), (count == 512, count == 512))
+                allowed = {row["path"]: hashlib.sha256(row["content"].encode()).hexdigest()
+                           for row in sources}
+                result = _repair(links=links, allowed=allowed, prior_paths=("test_gateway.py",))
+                self.assertEqual(result.status, "ready")
+
+    def test_selected_context_callback_annotations_resolve_at_runtime(self):
+        from code_sensei.staged_context import SelectedContext
+
+        hints = get_type_hints(SelectedContext)
+        self.assertEqual(hints["repair_observations"], Callable[[FailureSubject], tuple[PeerReference, ...]] | None)
 
     def test_changed_candidate_is_bound_and_repeated_failure_holds(self):
         original = _repair()

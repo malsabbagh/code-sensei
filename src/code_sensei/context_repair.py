@@ -397,8 +397,13 @@ def source_links(sources: Sequence[Mapping[str, str]]) -> tuple[EvidenceLink, ..
         for token in use:
             possible = modules.get(token)
             if possible and len(possible) == 1 and possible[0] != path:
-                links.add(EvidenceLink(path, possible[0], "test" if path.split("/")[-1].startswith("test_") else "caller"))
-                links.add(EvidenceLink(possible[0], path, "caller"))
-                if len(links) >= _MAX_LINKS:
+                target = possible[0]
+                kind = "test" if path.split("/")[-1].startswith("test_") else "caller"
+                additions = {EvidenceLink(path, target, kind), EvidenceLink(target, path, "caller")} - links
+                remaining = _MAX_LINKS - len(links)
+                # Reserve space for the whole pair, counting any link already present once.
+                if len(additions) <= remaining:
+                    links.update(additions)
+                if len(additions) >= remaining:
                     return tuple(sorted(links, key=lambda item: (item.source, item.target, item.kind)))
     return tuple(sorted(links, key=lambda item: (item.source, item.target, item.kind)))

@@ -909,6 +909,12 @@ def _validate_rel_path(raw: Any, field: str, *, reject_root: bool = True) -> str
     return normalized
 
 
+def _checkpoint_scopes(paths: list[str], field: str) -> tuple[str, ...]:
+    """Keep the explicit recursion marker when normalizing native grants."""
+    return tuple(_validate_rel_path(path, field) + ("/" if path.endswith("/") else "")
+                 for path in paths)
+
+
 def _path_in_scope(rel_path: str, scope: list[str]) -> bool:
     for raw_prefix in scope:
         prefix = raw_prefix.rstrip("/")
@@ -3637,6 +3643,12 @@ def _run_staged_workflow(
         if s["id"] in ("Coder", "SelfReviewer") or s.get("before") == "SelfReviewer"
     ])
     allow_read = sorted(set(reads) | set(task_input["permitted_write_scope"]))
+    checkpoint_reads = checkpoint_writes = ()
+    if context_checkpoint is not None:
+        checkpoint_writes = _checkpoint_scopes(task["permitted_write_scope"], "task.permitted_write_scope")
+        checkpoint_reads = (
+            *_checkpoint_scopes(task_input.get("read_scope", []), "task.read_scope"), *checkpoint_writes,
+        )
     if selected_context is None:
         source_snippets = _read_pinned_source_snippets(
             repo_path, resolved_base, allow_read, required_reads=reads,
@@ -3716,7 +3728,7 @@ def _run_staged_workflow(
         selected_execution.journal = ckpt_journal
     bind_context_stage = partial(
         _bound_context_input, store, ckpt_journal, context_checkpoint, repo_path, base_tree,
-        tuple(allow_read), tuple(task_input["permitted_write_scope"]),
+        checkpoint_reads, checkpoint_writes,
     )
     if legacy_intent and ckpt_journal != existing_ckpt:
         _refuse("stage_replay_conflict", "Legacy prelaunch checkpoint changed during recovery.", exit_code=4)

@@ -13,10 +13,13 @@ from hashlib import sha256
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from code_sensei.context_checkpoint import ContextAdmission, ContextAuthority, ContextCheckpoint
-from code_sensei.context_contracts import ContextRequest, PinnedFile, PinnedInventory
+from code_sensei.context_checkpoint import (
+    ContextAdmission, ContextAuthority, ContextCheckpoint, _within_native_scope,
+)
+from code_sensei.context_contracts import ContextRequest, PinnedFile, PinnedInventory, SelectionManifest
 from code_sensei.context_preflight import StagePacket, finalize_context, preflight_context
 from code_sensei.context_profiles import SelectionPlan
+from code_sensei.errors import CodeSenseiError
 from code_sensei.sanitization import SanitizationSession
 from code_sensei.staged_evidence import StageInputBudget, read_exact_pinned_sources
 from code_sensei.staged_runner import (
@@ -115,6 +118,51 @@ class ContextCheckpointTests(unittest.TestCase):
 
         with self.assertRaises(Crash):
             run_staged_workflow(self.store, _checkpoint_hook=stop, **self.args)
+
+    def admission_with_exact_wire_ceiling(self, native, difference):
+        admission = stage_admission(self.repo, native)
+        document = admission.request.to_document()
+        del document["digest"]
+        document["budget"]["max_input_bytes"] = len(native.wire) + difference
+        request = ContextRequest.seal(document)
+        evidence = admission.preview.manifest.to_document()["evidence"]
+        inventory = PinnedInventory(document["repo"], document["base_commit"], document["base_tree"], {
+            row["path"]: PinnedFile(row["sha256"], row["bytes"]) for row in evidence
+        })
+        manifest = SelectionManifest.seal(
+            [{key: value for key, value in row.items() if key != "id"} for row in evidence],
+            request=request, inventory=inventory,
+        )
+        preview = replace(admission.preview, manifest=manifest, request_digest=request.to_document()["digest"])
+        return ContextAdmission(request, preview, admission.final)
+
+    def test_native_scope_distinguishes_literal_files_from_directories(self):
+        self.assertTrue(_within_native_scope(("pkg",), ("pkg",)))
+        for scope in ("pkg/", "pkg/child.py"):
+            with self.subTest(scope=scope):
+                self.assertFalse(_within_native_scope((scope,), ("pkg",)))
+                self.assertTrue(_within_native_scope((scope,), ("pkg/",)))
+        self.assertFalse(_within_native_scope(("pkg",), ("pkg/",)))
+        self.assertFalse(_within_native_scope(("pkg-other/child.py",), ("pkg/",)))
+
+    def test_exact_context_wire_ceiling_can_bind_native_intent(self):
+        self.admit.side_effect = lambda native: self.admission_with_exact_wire_ceiling(native, 0)
+        self.crash("before_launch:ImplementationPlanner")
+        entry = self.store.setting(_ckpt_key(self.run_id))["stages"]["plan"]
+        record = loads(self.store.get_blob(entry[REF]))
+        self.assertEqual(record["request"]["budget"]["max_input_bytes"], record["input"]["wire_bytes"])
+        self.assertEqual(self.calls, [])
+
+    def test_matching_oversized_wire_refuses_before_binding_or_dispatch(self):
+        self.admit.side_effect = lambda native: self.admission_with_exact_wire_ceiling(native, -1)
+        with self.assertRaises(CodeSenseiError) as error:
+            run_staged_workflow(self.store, **self.args)
+        self.assertEqual(error.exception.code, "stage_input_capacity")
+        stage_input = self.admit.call_args.args[0]
+        self.assertEqual(error.exception.recovery[0]["required_bytes"], len(stage_input.wire))
+        self.assertEqual(error.exception.recovery[0]["allowed_bytes"], len(stage_input.wire) - 1)
+        self.assertNotIn("plan", self.store.setting(_ckpt_key(self.run_id))["stages"])
+        self.assertEqual(self.calls, [])
 
     def test_cache_eviction_fresh_process_and_receipt_only_terminal_replay(self):
         cache = self.root / "rank-index"

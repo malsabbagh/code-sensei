@@ -3700,6 +3700,53 @@ class SelectedStageRunnerTest(unittest.TestCase):
         self.assertEqual(len(self.wires), 4)
         self.assertEqual(_git(self.repo, "status", "--porcelain"), "")
 
+    def test_selected_checkpoint_preserves_explicit_directory_grants(self):
+        from dataclasses import replace
+
+        from code_sensei.context_contracts import ContextRequest
+        from code_sensei.staged_context import SelectedContext
+        from code_sensei.staged_runner import _ckpt_key
+
+        class StopAfterAdmission(Exception):
+            pass
+
+        def stop(event, _entry):
+            if event == "before_launch:Coder":
+                raise StopAfterAdmission
+
+        selected = self.selection()
+
+        def select(target):
+            evidence = selected.select(target)
+            if target.stage != "Coder":
+                return evidence
+            document = evidence.request.to_document()
+            del document["digest"]
+            request = ContextRequest.seal({**document, "write_scopes": ["src/"]})
+            return replace(evidence, request=request, selection=replace(
+                evidence.selection, request_digest=request.to_document()["digest"],
+            ))
+
+        context = SelectedContext(selected.authority, select)
+        task = _task() | {"permitted_write_scope": ["src/"], "writable_outputs": ["src/calc.py"]}
+        for narrower in ({"read_scope": ["src", "tests/"]}, {"permitted_write_scope": ["src"]}):
+            with self.subTest(narrower=narrower), self.assertRaises(CodeSenseiError) as exc:
+                run_staged_workflow(self.store, **self.args(task=task | narrower), selected_context=context)
+            self.assertEqual(exc.exception.code, "selected_context_scope_denied")
+            self.assertEqual(self.wires, {})
+
+        args = self.args(task=task)
+        with self.assertRaises(StopAfterAdmission):
+            run_staged_workflow(self.store, **args, selected_context=context, _checkpoint_hook=stop)
+        self.assertEqual(tuple(self.wires), ("ImplementationPlanner",))
+        stages = self.store.setting(_ckpt_key(args["run_id"]))["stages"]
+        self.assertEqual(stages["attempt:0"]["acknowledgment_state"], "intent_committed")
+        planner = json.loads(self.store.get_blob(stages["plan"]["context_binding_sha256"]))
+        coder = json.loads(self.store.get_blob(stages["attempt:0"]["context_binding_sha256"]))
+        self.assertEqual(planner["request"]["read_scopes"], ["src/", "tests/"])
+        self.assertEqual(coder["request"]["write_scopes"], ["src/"])
+        self.assertEqual(coder["request"]["edit_targets"], [{"path": "src/calc.py", "operation": "modify"}])
+
     def test_selected_coder_wire_overflow_never_sends_coder(self):
         self.config["stage_overrides"]["Coder"]["max_input_bytes"] = 8192
         with self.assertRaises(CodeSenseiError) as exc:

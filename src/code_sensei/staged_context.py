@@ -18,6 +18,7 @@ from .context_preflight import (
     preflight_context,
 )
 from .context_profiles import SelectionPlan, _ADVISORY_ROLES, _ROLES
+from .context_repair import FailureSubject, PeerReference
 from .errors import CodeSenseiError
 from .persona_workflow import ADVISORY_KIND
 from .sanitization import SanitizationSession
