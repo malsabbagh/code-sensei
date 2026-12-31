@@ -127,10 +127,22 @@ def _pinned_sizes(root, tree, records):
 
 
 def _verified_source(root, path, record, size):
+    """Verify both byte identities before deciding if the body is usable text."""
+    oid = record["blob"]
     with isolated_git():
-        source = staged_evidence._read_source_blob(root, path, record["blob"], size, verify_oid=True)
-    _require(source["sha256"] == record["sha256"], "stale")
-    return source
+        raw = _git(root, "cat-file", "blob", oid, failure_code="git_source_mismatch").stdout
+    _require(len(raw) == size, "stale")
+    object_hash = hashlib.new("sha1" if len(oid) == 40 else "sha256", f"blob {size}\0".encode("ascii"))
+    object_hash.update(raw)
+    sha256 = hashlib.sha256(raw).hexdigest()
+    _require(object_hash.hexdigest() == oid and sha256 == record["sha256"], "stale")
+    if b"\0" in raw:
+        return None
+    try:
+        content = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    return {"path": path, "content": content, "sha256": sha256}
 
 
 def _measure(measure_wire, sources, *, optional_probe=False):
@@ -177,7 +189,11 @@ def preview_ranking(
         count = sum(sizes[path] for path in paths)
         _require(count <= verification_limit and all(sizes[path] <= MAX_DOCUMENT_BYTES for path in paths),
                  "capacity")
-        selected = [_verified_source(root, path, records[path], sizes[path]) for path in paths]
+        selected = []
+        for path in paths:
+            source = _verified_source(root, path, records[path], sizes[path])
+            _require(source is not None, "unsupported")
+            selected.append(source)
         verified_bytes = count
         try:
             wire = _measure(measure_wire, selected)
@@ -201,8 +217,10 @@ def preview_ranking(
             if verified_bytes + size > verification_limit:
                 continue
             source = _verified_source(root, path, entry, size)
-            # Charge every verified body, including candidates rejected by wire measurement.
+            # Charge every inspected body, including unsupported text and wire rejections.
             verified_bytes += size
+            if source is None:
+                continue
             try:
                 measured = _measure(measure_wire, [*selected, source], optional_probe=True)
             except CodeSenseiError as error:
