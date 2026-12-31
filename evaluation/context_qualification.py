@@ -16,6 +16,7 @@ from tempfile import TemporaryDirectory
 
 from . import context_benchmark as benchmark
 from .context_trial import planner_identity
+from .oracle import ORACLES
 
 SOURCE = Path(__file__).resolve().parent
 INPUTS = (
@@ -31,6 +32,10 @@ _REQUIRED_CONTROLS = {
         "privacy_projection", "tuning_native_selection", "independent_snapshot_reader",
         "scope_digest_mismatch", "narrower_scope", "changed_revision", "cache_prune", "rollback_full",
     }),
+}
+_NATIVE_HOLD_REASONS = {
+    "stage_source_missing": "missing",
+    "stage_input_capacity": "capacity",
 }
 GAPS = (
     "code_context_cli_final_admission", "changed_revision_incremental_impact",
@@ -151,10 +156,20 @@ def _comparison(full, selected):
     after = {row["id"]: row for row in selected_cases}
     full_source_bytes = full.get("fixture_selected_source_bytes", {})
     selected_source_bytes = selected.get("fixture_selected_source_bytes", {}) if selected else {}
-    for scope, lane in (("full", full), ("selected", selected)):
+    for scope, lane, case_rows in (("full", full, full_cases), ("selected", selected, selected_cases)):
         if lane is None:
             continue
+        for row in case_rows:
+            calls = row["usage"]["model_calls"]
+            if type(calls) is not int or calls != 0:
+                regressions.append({"case": row["id"], "scope": scope, "reason": "unexpected_model_calls"})
         for case, value in lane["native"].items():
+            oracle = ORACLES.get(case)
+            if oracle is not None:
+                hold = _NATIVE_HOLD_REASONS.get(oracle.expected[1])
+                expected_preflight = ("ready", []) if hold is None else ("hold", [hold])
+                if (value.get("status"), value.get("reasons")) != expected_preflight:
+                    regressions.append({"case": case, "scope": scope, "reason": "native_preflight_mismatch"})
             for reason in value["regressions"]:
                 regressions.append({"case": case, "scope": scope, "reason": reason})
         controls = lane.get("controls", {})

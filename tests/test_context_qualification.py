@@ -25,10 +25,16 @@ class ContextQualificationTests(unittest.TestCase):
         cls.baseline = benchmark.benchmark()["stable"]
 
     def _full(self):
+        holds = {"H08-peer": ["missing"], "H09-capacity": ["capacity"]}
         return {
             "mode": "full", "benchmark": copy.deepcopy(self.baseline),
             "controls": {"privacy_projection": {"passed": True}},
-            "native": {row["id"]: {"regressions": [], "status": "ready"} for row in self.baseline["cases"]},
+            "native": {
+                case: {
+                    "regressions": [], "status": "hold" if case in holds else "ready", "reasons": holds.get(case, []),
+                }
+                for case in (row["id"] for row in self.baseline["cases"])
+            },
         }
 
     def test_partial_evidence_preserves_frozen_denominator_and_unknown_cost(self):
@@ -103,6 +109,44 @@ class ContextQualificationTests(unittest.TestCase):
         self.assertTrue(report["baseline_verified"])
         self.assertEqual(report["regressions"], [])
         self.assertEqual(report["selected"], full["benchmark"]["summary"])
+
+    def test_native_preflight_must_match_the_frozen_cases_in_each_lane(self):
+        for scope in ("full", "selected"):
+            for case, status, reasons in (
+                ("H08-peer", "ready", []),
+                ("H08-peer", "hold", ["capacity"]),
+                ("H09-capacity", "ready", []),
+                ("H09-capacity", "hold", ["missing"]),
+                ("H01-band", "hold", ["capacity"]),
+            ):
+                with self.subTest(scope=scope, case=case, status=status, reasons=reasons):
+                    full = self._full()
+                    selected = self._matching_selected(full) if scope == "selected" else None
+                    lane = selected if selected is not None else full
+                    lane["native"][case].update(status=status, reasons=reasons)
+                    report = self.qualification._comparison(full, selected)
+                    self.assertTrue(report["baseline_verified"])
+                    self.assertEqual(report["regressions"], [
+                        {"case": case, "scope": scope, "reason": "native_preflight_mismatch"},
+                    ])
+
+    def test_each_lane_reports_any_model_call_as_an_offline_regression(self):
+        for scope in ("full", "selected"):
+            with self.subTest(scope=scope):
+                full = self._full()
+                selected = self._matching_selected(full) if scope == "selected" else None
+                lane = selected if selected is not None else full
+                case = lane["benchmark"]["cases"][0]
+                case["usage"]["model_calls"] = 1
+                report = self.qualification._comparison(full, selected)
+                self.assertIn(
+                    {"case": case["id"], "scope": scope, "reason": "unexpected_model_calls"},
+                    report["regressions"],
+                )
+                self.assertEqual(report["cases"][0][scope]["model_calls"], 1)
+                if scope == "selected":
+                    self.assertTrue(report["baseline_verified"])
+                    self.assertEqual(report["selected"]["model_calls"], 1)
 
     def test_appended_duplicate_cannot_report_a_clean_comparison(self):
         from evaluation import context_benchmark as benchmark
