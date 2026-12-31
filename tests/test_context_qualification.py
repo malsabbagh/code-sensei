@@ -91,6 +91,19 @@ class ContextQualificationTests(unittest.TestCase):
                 regressions = self.qualification._comparison(full, None)["regressions"]
                 self.assertEqual(regressions, [{"scope": "full", "reason": reason}])
 
+    def test_selected_summary_is_recomputed_from_case_rows(self):
+        full = self._full()
+        selected = self._matching_selected(full)
+        selected["benchmark"]["summary"].update(
+            assigned=1, verified_successes=99, payload_bytes=0, simulated_spend_micro_usd=0,
+        )
+
+        report = self.qualification._comparison(full, selected)
+
+        self.assertTrue(report["baseline_verified"])
+        self.assertEqual(report["regressions"], [])
+        self.assertEqual(report["selected"], full["benchmark"]["summary"])
+
     def test_appended_duplicate_cannot_report_a_clean_comparison(self):
         from evaluation import context_benchmark as benchmark
 
@@ -169,14 +182,16 @@ class ContextQualificationTests(unittest.TestCase):
         from evaluation.fixtures import CASES, TUNE
 
         case = next(case for case in CASES if case.split == "tuning")
-        native = {"status": "ready", "regressions": []}
+        good_proposal = trial.benchmark.PROPOSALS[case.id]
         wrong_proposal = (({TUNE: "def grams(kg):\n    return kg * 2\n"}, 90),)
-        for proposals, passed, decision in (
-            (trial.benchmark.PROPOSALS[case.id], True, "verified"),
-            (wrong_proposal, False, "hold"),
+        for status, proposals, passed, decision in (
+            ("ready", good_proposal, True, "verified"),
+            ("ready", wrong_proposal, False, "hold"),
+            ("hold", good_proposal, False, "hold"),
         ):
+            native = {"status": status, "regressions": []}
             with (
-                self.subTest(decision=decision), tempfile.TemporaryDirectory() as scratch,
+                self.subTest(status=status, decision=decision), tempfile.TemporaryDirectory() as scratch,
                 patch.object(trial, "_prepare", return_value={}),
                 patch.object(trial, "_index_binding", return_value={}),
                 patch.object(trial, "_index", return_value=(None, {})),
@@ -186,8 +201,11 @@ class ContextQualificationTests(unittest.TestCase):
             ):
                 root = Path(scratch)
                 report = trial._tuning_control(root, root / "cache", [])["tuning_native_selection"]
-            self.assertEqual(report["fixture_decision"], decision)
-            self.assertEqual(report["passed"], passed)
+                self.assertEqual(report["fixture_decision"], decision)
+                self.assertEqual(report["passed"], passed)
+                if status == "hold":
+                    self.assertGreater(report["fixture_full_bytes"], 0)
+                    self.assertEqual(report["fixture_selected_bytes"], 0)
 
     def test_simulated_calls_and_spend_are_independent_of_outcome(self):
         full = self._full()
@@ -353,6 +371,15 @@ class ContextQualificationTests(unittest.TestCase):
                     else:
                         self.assertEqual(full["failure_bytes"][1], 64)
                         self.assertEqual(selected["failure_bytes"][1], 64)
+                    row = trial.benchmark.run_case(
+                        case, commit, source, trial._fixture_adapter(case, commit, selected_paths, selected),
+                    )
+                    self.assertTrue(row["outcome"]["matches_oracle"])
+                    self.assertEqual(row["usage"]["simulated_calls"], 0)
+                    self.assertEqual(row["outcome"]["attempts"], [])
+                    if case.id == "H09-capacity":
+                        self.assertEqual(row["selection"]["files"], list(case.write))
+                        self.assertEqual(row["preflight"], "stage_input_capacity")
 
     def test_ready_native_full_plan_detects_an_omitted_authorized_pinned_file(self):
         from dataclasses import replace
