@@ -692,3 +692,5 @@ include src/code_sensei/core_snapshot.py
 include tests/test_context_index.py
 include src/code_sensei/context_index.py
 include tests/test_context_cache.py
+include src/code_sensei/context_incremental.py
+include tests/test_context_incremental.py

@@ -238,13 +238,8 @@ def _required_sources(subject: dict, root: Path, tree: str, paths: set[str]) -> 
     return {path: kind for path, kind in entries.items() if path in subject["candidates"]}
 
 
-def read_context_snapshot(
-    request: ContextRequest, raw: bytes | None, *, grant: dict | None, root: str | Path,
-    selected_paths: set[str], required_fact_ids: frozenset[str] = frozenset(),
-    approved_rule_ids: frozenset[str] = frozenset(),
-) -> ContextSnapshot:
-    """Project a grant-bound subset into Code's native staged source inventory."""
-    subject = request.to_document()
+def _context_projection(subject: dict, raw: bytes | None, grant: dict | None,
+                        root: str | Path) -> tuple[dict, dict, set[str]]:
     index = subject["index"]
     _require(subject["mode"] == "selected" and index is not None, "not_requested")
     _require(raw is not None and grant is not None, "unavailable")
@@ -256,7 +251,21 @@ def read_context_snapshot(
     _require(snapshot["scope_digest"] == subject["policy"]["scope_digest"]
              and snapshot["policy_digest"] == subject["policy"]["digest"], "denied")
     candidates = set(subject["candidates"])
-    _require(selected_paths <= allowed[repo] <= candidates, "denied")
+    _require(allowed[repo] <= candidates, "denied")
+    return snapshot, pins[repo], allowed[repo]
+
+
+
+def read_context_snapshot(
+    request: ContextRequest, raw: bytes | None, *, grant: dict | None, root: str | Path,
+    selected_paths: set[str], required_fact_ids: frozenset[str] = frozenset(),
+    approved_rule_ids: frozenset[str] = frozenset(),
+) -> ContextSnapshot:
+    """Project a grant-bound subset into Code's native staged source inventory."""
+    subject = request.to_document()
+    snapshot, pin, allowed = _context_projection(subject, raw, grant, root)
+    repo, commit, tree = (pin[key] for key in ("id", "commit", "tree"))
+    _require(selected_paths <= allowed, "denied")
     _require(all(_matches(_SHA, item) for item in required_fact_ids | approved_rule_ids))
     if snapshot["coverage"] != "complete" and required_fact_ids:
         raise _required_fact_error()
@@ -275,7 +284,7 @@ def read_context_snapshot(
         raise _required_fact_error()
 
     with isolated_git():
-        checkout = _root(root, pins[repo])
+        checkout = _root(root, pin)
         try:
             entries = _required_sources(subject, checkout, tree, selected_paths)
             sources = _sources(checkout, tree, selected_paths, facts, subject["budget"]["max_source_bytes"])

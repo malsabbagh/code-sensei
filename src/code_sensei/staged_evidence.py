@@ -145,6 +145,11 @@ def _tree_rows(repo_path: Path, tree: str, paths: set[str], *, recursive: bool =
                     raise CodeSenseiError("stage_source_unsupported", "Cannot represent the pinned source inventory.") from exc
 
 
+def pinned_context_objects(repo_path: Path, tree: str, paths: set[str]) -> dict[str, tuple[bytes, ...]]:
+    """Observe mode, type and object ID at literal paths without reading source."""
+    return {name: tuple(fields) for name, fields in _tree_rows(repo_path, tree, paths) if name in paths}
+
+
 def pinned_context_entries(repo_path: Path, tree: str, *, paths: set[str], required_dirs: set[str]) -> dict[str, bytes]:
     """List occupied names and Git types without opening unselected blobs."""
     entries = {name: header[1] for name, header in _tree_rows(repo_path, tree, paths) if name in paths}
