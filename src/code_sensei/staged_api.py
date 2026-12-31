@@ -77,6 +77,13 @@ _JSON_ESCAPES = {"\\": "\\", '"': '"', "/": "/", "b": "\b", "f": "\f",
 _MAX_HTTP_PACKET_BYTES = MAX_STAGE_WIRE_BYTES
 
 
+class StageApiNotSent(CodeSenseiError):
+    """The native API boundary proved that no provider request was sent."""
+
+    def __init__(self, code: str, message: str, *, exit_code: int = 3) -> None:
+        super().__init__(code, message, exit_code=exit_code, effect_outcome="not_sent")
+
+
 def _not_sent(code: str, message: str) -> None:
     raise CodeSenseiError(code, message, exit_code=3, effect_outcome="not_sent")
 
@@ -328,8 +335,11 @@ def _exchange(
                     owner_outcome = "not_sent"
                     if intent is not None:
                         _not_sent(exc.code, "The integrated API request did not pass the owned process gate.")
-                    if privacy_seal is not None and exc.code.startswith("outbound_privacy_"):
-                        _not_sent(exc.code, "Outbound privacy verification refused the operation.")
+                    if privacy_seal is not None:
+                        message = ("Outbound privacy verification refused the operation."
+                                   if exc.code.startswith("outbound_privacy_") else
+                                   "The staged API request did not pass the owned process gate.")
+                        raise StageApiNotSent(exc.code, message) from None
                 _held("The staged API request could not be settled.", code="stage_provider_failed")
             except OSError:
                 _held("The staged API request could not be settled.", code="stage_provider_failed")
@@ -596,7 +606,10 @@ def dispatch_stage_api(
         if controls != _encode(_request(provider, model, "", schema, output_limit=output_limit, effort=effort,
                                         upstream=upstream)):
             _not_sent("outbound_privacy_changed", "The staged API control fields changed during screening.")
-        screen_sensitive_text(projected_prompt)
+        try:
+            screen_sensitive_text(projected_prompt)
+        except CodeSenseiError as exc:
+            raise StageApiNotSent(exc.code, exc.message, exit_code=exc.exit_code) from None
         request = _request(provider, model, projected_prompt, schema, output_limit=output_limit,
                            effort=effort, upstream=upstream)
         if credential is not None and _contains_credential(request, credential):
