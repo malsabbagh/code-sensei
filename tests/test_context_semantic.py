@@ -13,6 +13,7 @@ import test_context_components as component_tests
 from code_sensei import staged_evidence
 from code_sensei.context_contracts import ContextRequest
 from code_sensei.context_semantic import preview_ranking
+from code_sensei.errors import CodeSenseiError
 
 ENTRY, LIBRARY, PATHS, SOURCES = (
     component_tests.ENTRY, component_tests.LIBRARY, component_tests.PATHS, component_tests.SOURCES,
@@ -127,8 +128,11 @@ class SemanticControls(unittest.TestCase):
         raw, pin = self.evaluation.receipt(record)
         initial_reads = sum(len(sources[path].encode()) for path in PATHS)
 
-        def measure(rows):
+        def measure(rows, *, raises_capacity):
             if rows[-1]["path"] == LIBRARY:
+                if raises_capacity:
+                    rows[0]["content"] = "Synthetic renderer scratch text"
+                    raise staged_evidence.capacity_error("max_input_bytes", 4097, 4096, stage="Coder")
                 return 4097
             return sum(len(row["content"].encode()) for row in rows)
 
@@ -136,18 +140,41 @@ class SemanticControls(unittest.TestCase):
             (0, (ENTRY,), (ENTRY, LIBRARY)),
             (len(sources[note].encode()), (ENTRY, note), (ENTRY, LIBRARY, note)),
         ):
-            with self.subTest(remaining=remaining):
-                with (
-                    patch("code_sensei.context_components._MAX_VERIFY_BYTES", initial_reads + remaining),
-                    patch.object(staged_evidence, "_read_source_blob", wraps=staged_evidence._read_source_blob) as read,
-                ):
-                    result = preview_ranking(
-                        request, repository=repo, native=native, raw=raw, pin=pin, measure_wire=measure,
-                    )
-                self.assertEqual((result.status, result.reason, result.paths), ("selected", "verified_preview", selected))
-                self.assertEqual(tuple(call.args[1] for call in read.call_args_list), bodies)
-                size = sum(len(sources[path].encode()) for path in selected)
-                self.assertEqual((result.source_bytes, result.wire_bytes), (size, size))
+            for raises_capacity in (False, True):
+                with self.subTest(remaining=remaining, raises_capacity=raises_capacity):
+                    with (
+                        patch("code_sensei.context_components._MAX_VERIFY_BYTES", initial_reads + remaining),
+                        patch.object(staged_evidence, "_read_source_blob", wraps=staged_evidence._read_source_blob) as read,
+                    ):
+                        result = preview_ranking(
+                            request, repository=repo, native=native, raw=raw, pin=pin,
+                            measure_wire=lambda rows: measure(rows, raises_capacity=raises_capacity),
+                        )
+                    self.assertEqual((result.status, result.reason, result.paths),
+                                     ("selected", "verified_preview", selected))
+                    self.assertEqual(tuple(call.args[1] for call in read.call_args_list), bodies)
+                    size = sum(len(sources[path].encode()) for path in selected)
+                    self.assertEqual((result.source_bytes, result.wire_bytes), (size, size))
+
+    def test_wire_refusals_hold_for_mandatory_capacity_and_unexpected_optional_errors(self):
+        def over_budget(_rows):
+            raise staged_evidence.capacity_error("max_input_bytes", 4097, 4096, stage="Coder")
+
+        result = self.preview(measure_wire=over_budget)
+        self.assertEqual((result.status, result.reason, result.paths), ("hold", "capacity", ()))
+        self.assertEqual((result.required_count, result.source_bytes, result.wire_bytes),
+                         (1, len(SOURCES[ENTRY].encode()), None))
+
+        for code in ("sensitive_input", "context_projection_mismatch"):
+            def measure(rows, *, refusal=code):
+                if rows[-1]["path"] == LIBRARY:
+                    raise CodeSenseiError(refusal, "Synthetic wire refusal")
+                return len(SOURCES[ENTRY].encode())
+
+            with self.subTest(code=code):
+                result = self.preview(measure_wire=measure)
+                self.assertEqual((result.status, result.reason, result.paths, result.wire_bytes),
+                                 ("hold", "measurement_unavailable", (), None))
 
     def test_scope_hidden_candidate_and_stale_revision_hold_without_reads(self):
         hidden = {**self.record, "candidates": [
