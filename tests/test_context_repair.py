@@ -8,7 +8,7 @@ import unittest
 from collections.abc import Callable
 from dataclasses import replace
 from typing import get_type_hints
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from code_sensei.architecture_repair import _name
 from code_sensei.context_repair import (
@@ -232,7 +232,8 @@ class RepairEvidenceTests(unittest.TestCase):
 
 
 class SelectedRepairRunnerTests(unittest.TestCase):
-    def _scenario(self, *, repeated=False, repair_limit=2, restart=False, peer=None, alternative_obligation=False):
+    def _scenario(self, *, repeated=False, repair_limit=2, restart=False, peer=None, alternative_obligation=False,
+                  saturate_links=False):
         import hashlib
         import sys
 
@@ -266,6 +267,14 @@ class SelectedRepairRunnerTests(unittest.TestCase):
         if alternatives:
             (fixture.repo / alternatives[0]).write_text("Pinned rule.\n")
             (fixture.repo / alternatives[1]).write_text("Alternate pinned rule " + "x" * 120 + "\n")
+        modules = tuple(f"src.graph_{index:02}" for index in range(24)) if saturate_links else ()
+        graph_paths = tuple(module.replace(".", "/") + ".py" for module in modules)
+        for index, path in enumerate(graph_paths):
+            dependencies = modules[index + 1:]
+            (fixture.repo / path).write_text(
+                "import " + ", ".join(dependencies) + "\n" if dependencies else "# End of fixture graph.\n",
+                encoding="utf-8",
+            )
         _git(fixture.repo, "add", ".")
         _git(fixture.repo, "commit", "-m", "Bounded repair fixture")
         fixture.base = _git(fixture.repo, "rev-parse", "HEAD")
@@ -282,9 +291,10 @@ class SelectedRepairRunnerTests(unittest.TestCase):
                 return initial
             raw = initial.request.to_document()
             del raw["digest"]
-            candidates = (*code_paths, *optional_paths, *alternatives)
-            request = ContextRequest.seal({**raw, "candidates": list(candidates),
-                                           "budget": {**raw["budget"], "max_source_bytes": budget}})
+            candidates = (*code_paths, *optional_paths, *alternatives, *graph_paths)
+            limits = {**raw["budget"], "max_source_bytes": budget,
+                      "max_evidence_items": max(raw["budget"]["max_evidence_items"], len(candidates))}
+            request = ContextRequest.seal({**raw, "candidates": list(candidates), "budget": limits})
             sources = []
             for path in candidates:
                 text = (fixture.repo / path).read_text(encoding="utf-8")
@@ -294,7 +304,8 @@ class SelectedRepairRunnerTests(unittest.TestCase):
             })
             plan = replace(initial.selection, request_digest=request.to_document()["digest"],
                            optional_paths=optional_paths)
-            obligations = (Obligation(repair_outcome_evidence_id("ac-add-sum"), ("src/calc.py", "src/contract.md")),)
+            contract = ("src/contract.md",) if saturate_links else ("src/calc.py", "src/contract.md")
+            obligations = (Obligation(repair_outcome_evidence_id("ac-add-sum"), contract),)
             if alternatives and target.attempt == 1:
                 obligations += (Obligation(repair_outcome_evidence_id("ac-pinned-rule"), alternatives),)
             return StageEvidence(request, inventory, plan, tuple(sources), obligations)
@@ -400,6 +411,32 @@ sys.exit(value != 5)
         self.assertNotIn("fixture@example.org", diagnostic)
         self.assertEqual(result["context_selection"]["attempt:1"]["repair_delta"],
                          {"added": 2, "removed": 1, "retained": 2})
+
+    def test_saturated_import_graph_leaves_room_for_verified_contract(self):
+        with (
+            patch("code_sensei.staged_context_repair.source_links", wraps=source_links) as discover,
+            patch("code_sensei.staged_context_repair.plan_repair", wraps=plan_repair) as plan,
+        ):
+            result, coders, stages = self._scenario(repair_limit=1, saturate_links=True)
+        discover.assert_called_once()
+        imports = set(source_links(discover.call_args.args[0]))
+        self.assertEqual(len(imports), 512)
+        plan.assert_called_once()
+        links = set(plan.call_args.kwargs["links"])
+        contract = EvidenceLink("tests/test_calc.py", "src/contract.md", "contract")
+        self.assertIn(contract, links)
+        retained_imports = links - {contract}
+        self.assertLessEqual(len(links), 512)
+        self.assertLess(len(retained_imports), len(imports))
+        self.assertLessEqual(retained_imports, imports)
+        retained_pairs = {frozenset((link.source, link.target)) for link in retained_imports}
+        omitted_pairs = {frozenset((link.source, link.target)) for link in imports - retained_imports}
+        self.assertTrue(retained_pairs.isdisjoint(omitted_pairs))
+        self.assertTrue(result["verified_pass"], result.get("repair_blocked_reason"))
+        self.assertEqual(stages, ["ImplementationPlanner", "Coder", "SelfReviewer", "Coder", "SelfReviewer"])
+        for coder in coders:
+            paths = {row["path"] for row in coder["payload"]["read_context"]}
+            self.assertLessEqual({"src/calc.py", "tests/test_calc.py", "src/contract.md"}, paths)
 
     def test_verified_peer_failure_changes_next_packet_after_passing_local_checks(self):
         result, coders, stages = self._scenario(repair_limit=1, peer="verified")
