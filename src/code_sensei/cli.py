@@ -56,13 +56,17 @@ def _architecture_commands(parser):
         p.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
         p.add_argument("--key", required=action != "preview")
         if action in ("preview", "run"):
-            for field in ("request", "report", "finding", "baseline", "approved-baseline", "report-digest"):
+            for field in ("request", "report", "baseline", "approved-baseline", "report-digest"):
                 p.add_argument("--" + field, required=True)
+            p.add_argument("--finding")
+            p.add_argument("--retry-mode", choices=("full", "partial"))
+            p.add_argument("--retry-evidence", metavar="JSON")
             p.add_argument("--repo", action="append", required=True, metavar="ID=DIR")
             p.add_argument("--manager")
             p.add_argument("--plan", required=action == "run")
             if action == "run":
-                p.add_argument("--approve", required=True, metavar="PREVIEW_SHA256")
+                p.add_argument("--approve", metavar="PREVIEW_SHA256")
+                p.add_argument("--approve-partial", metavar="PARTIAL_INTENT_SHA256")
         if action == "read":
             p.add_argument("--observation")
         if action == "reconcile":

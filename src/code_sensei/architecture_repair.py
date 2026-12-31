@@ -12,6 +12,7 @@ from pathlib import Path
 from .outbound_privacy import refuse_opaque_outbound
 from . import requirement_handoff as requirements, story_routing as routing
 from .architecture_evidence import _alias, closed, document, h, instant, label, manifest, preview, require
+from .architecture_retry import retry_stage_goal, validate_selected_evidence
 from .errors import CodeSenseiError
 from .llm_routing import CodeRouteOverrides
 from .paths import safe_relative
@@ -163,14 +164,95 @@ def require_repair_coverage(view):
             )
 
 
+def _retry_selection(args):
+    """The file is an explicit product-local adapter for immutable authorized facts."""
+    mode = getattr(args, "retry_mode", None)
+    path = getattr(args, "retry_evidence", None)
+    if mode is None and path is None:
+        require(getattr(args, "approve_partial", None) is None, "architecture_partial_approval_unexpected")
+        return None
+    require(mode in ("full", "partial") and path, "architecture_retry_evidence_required")
+    if mode == "full":
+        require(getattr(args, "approve_partial", None) is None, "architecture_partial_approval_unexpected")
+    try:
+        evidence, raw = document(path)
+    except OSError:
+        require(False, "architecture_retry_evidence_required")
+    validate_selected_evidence(evidence)
+    return mode, evidence, raw
+
+
+_CLARIFY = frozenset({
+    "architecture_coverage_mismatch", "architecture_incomplete", "architecture_missing_endpoint",
+    "architecture_retry_bound_unknown", "architecture_retry_entry_required", "architecture_retry_incomplete_path",
+    "architecture_retry_path_evidence_required", "architecture_vector_mismatch",
+})
+
+
 def prepare(args):
-    view = preview(args)
+    selection = _retry_selection(args)
+    try:
+        view = preview(args, retry_selection=selection) if selection else preview(args)
+    except CodeSenseiError as exc:
+        if selection is None or exc.code not in _CLARIFY:
+            raise
+        mode, _, evidence_sha = selection
+        return dict(
+            schema="sensei.code.architecture-preview/1.0", state="held", reason=exc.code, proposed_scope=[],
+            retry_feasibility=dict(mode=mode, decision="clarification_required", evidence_complete=False,
+                                   evidence_sha256=evidence_sha),
+            delivery_authorized=False, independently_accepted=False, publication=None, new_model_calls=0,
+        )
+    if view.get("state") == "no_change":
+        return view
     require_repair_coverage(view)
+    selected = view.get("retry_feasibility")
+    if selected is not None and selected["decision"] not in ("feasible", "partial"):
+        reasons = dict(
+            infeasible="architecture_retry_infeasible",
+            clarification_required="architecture_retry_evidence_required",
+            partial_not_needed="architecture_partial_not_needed",
+        )
+        view.update(state="held", reason=reasons[selected["decision"]], new_model_calls=0)
+        return view
     if args.plan:
         key_check(args.key)
         view["authorization_subject"] = _plan(args, view)
         view["approval_sha256"] = h(view)
+        if selected is not None and selected["decision"] == "partial":
+            view["partial_intent_sha256"] = h({
+                "purpose": "partial-retry-repair",
+                "approval_sha256": view["approval_sha256"],
+                "scope": view["proposed_scope"],
+                "remaining_violations": selected["remaining_violations"],
+            })
     return view
+
+
+def _retry_preview(view):
+    """Share the admitted facts and file grant without the raw audit inputs."""
+    result = {key: view[key] for key in (
+        "schema", "state", "reason", "retry_feasibility", "proposed_scope", "approval_sha256",
+        "partial_intent_sha256", "delivery_authorized", "independently_accepted", "publication", "new_model_calls",
+    ) if key in view}
+    if "authorization_subject" in view:
+        auth = view["authorization_subject"]
+        result["authorization_subject"] = {k: auth[k] for k in (
+            "plan", "resolved_routes", "executable_sha256", "python_sha256", "manager_sha256",
+            "max_attempts", "max_repairs", "max_stage_calls", "timeout_seconds",
+        )}
+    return result
+
+
+def _require_selected_approval(view, args):
+    selected = view.get("retry_feasibility")
+    if selected is None:
+        return
+    require(selected["decision"] in ("feasible", "partial"), "architecture_retry_infeasible")
+    if selected["decision"] == "partial":
+        require(view.get("partial_intent_sha256") is not None
+                and view["partial_intent_sha256"] == getattr(args, "approve_partial", None),
+                "architecture_partial_approval_required")
 
 
 def _blob(store, value):
@@ -206,7 +288,12 @@ def read(store, key):
     name = _name(key)
     reserved = _load(store, name)
     require(reserved, "architecture_not_found")
-    store.get_blob(reserved["preview_sha256"])
+    preview_bytes = store.get_blob(reserved["preview_sha256"])
+    if "retry_feasibility" in reserved:
+        bound = loads(preview_bytes)
+        require(bound["retry_feasibility"] == reserved["retry_feasibility"]
+                and bound.get("partial_intent_sha256") == reserved.get("partial_intent_sha256"),
+                "architecture_claim_conflict")
     store.get_blob(reserved["retained_report_sha256"])
     result = _load(store, name + ":result")
     if result and result.get("staged_sha256"):
@@ -249,14 +336,21 @@ def _admit(store, view, run):
     require(not attempt["replayed"], "architecture_attempt_consumed")
     goal = f"Repair {finding['rule_id']} in {target_path}. {finding['expected']}"
     non_goals = ["Do not change checks, baseline or other files. No publication."]
+    stage_criteria = common["criteria"]
     repair = view.get("retry_repair")
     if repair is not None:
-        goal += (f" Remove only the redundant retry loop in {target_path}; preserve owner retries in "
-                 f"{repair['owner_path']}, backoff, jitter, and final error propagation.")
+        selected = view.get("retry_feasibility")
+        if selected is None:
+            goal += (f" Remove only the redundant retry loop in {target_path}; preserve owner retries in "
+                     f"{repair['owner_path']}, backoff, jitter, and final error propagation.")
+        else:
+            goal = retry_stage_goal(selected, target_path)
+            stage_criteria = ["Reduce the redundant service attempts to one and preserve the frozen checks. "
+                              "Retain any unresolved policy obligations in the proposal."]
         non_goals.append("Do not modify retry owner, gateway, client, baseline, policy, or max_total_attempts.")
     task = dict(repository=repo, story_id=finding["finding_id"], story_revision=1,
                 goal=goal,
-                acceptance_criteria=common["criteria"], permitted_write_scope=paths, read_scope=paths,
+                acceptance_criteria=stage_criteria, permitted_write_scope=paths, read_scope=paths,
                 permitted_effects=["modify"], checks=checks,
                 non_goals=non_goals)
     return model, attempt["attempt_id"], task
@@ -350,11 +444,17 @@ def _freeze(store, view, run, attempt, model, staged, proposal):
 def _input_digest(args):
     """Bind the run command only. Preview has no grant and never calls this."""
     grant = getattr(args, "approve", None)
-    require(grant, "architecture_unapproved")
-    return h(dict(inputs=[document(path)[1] if path else None for path in
-                          (args.request, args.report, args.baseline, args.manager, args.plan)],
-                  finding=args.finding, repos=sorted(args.repo), baseline=args.approved_baseline,
-                  report=args.report_digest, approval=grant))
+    selection = _retry_selection(args)
+    require(grant or selection is not None, "architecture_unapproved")
+    identity = dict(inputs=[document(path)[1] if path else None for path in
+                            (args.request, args.report, args.baseline, args.manager, args.plan)],
+                    finding=args.finding, repos=sorted(args.repo), baseline=args.approved_baseline,
+                    report=args.report_digest, approval=grant)
+    if selection is not None:
+        mode, _, raw = selection
+        identity["retry"] = dict(mode=mode, evidence_sha256=raw,
+                                 partial_approval=getattr(args, "approve_partial", None))
+    return h(identity)
 
 
 def execute(store, args):
@@ -367,10 +467,18 @@ def execute(store, args):
         if prior:
             if prior["input_digest"] != input_digest:
                 raise CodeSenseiError("operation_key_conflict", "The approved repair inputs changed.", exit_code=4)
+            if getattr(args, "retry_mode", None) is not None:
+                current = prepare(args)
+                require(h(current) == prior["preview_sha256"], "architecture_reapproval_required")
+                _require_selected_approval(current, args)
             return read(store, args.key)
         view = prepare(args)
-        require(view["approval_sha256"] == getattr(args, "approve", None)
+        if view.get("state") in ("held", "no_change"):
+            return _retry_preview(view)
+        require(view.get("approval_sha256") is not None
+                and view["approval_sha256"] == getattr(args, "approve", None)
                 and _input_digest(args) == input_digest, "architecture_unapproved")
+        _require_selected_approval(view, args)
         if args.manager:
             require(document(args.manager)[0]["approval"] is not None, "architecture_manager_unapproved")
         req = view["request"]
@@ -393,10 +501,15 @@ def execute(store, args):
                         "architecture_reapproval_required")
 
             guard()
+            _require_selected_approval(view, args)
             record = dict(run_id=run, input_digest=input_digest, approval_sha256=view["approval_sha256"],
                           evidence_mode=auth["plan"]["evidence_mode"], pending=pending, key=args.key,
                           preview_sha256=_blob(store, view), original_report_sha256=report_sha,
                           retained_report_sha256=_blob(store, report))
+            if view.get("retry_feasibility") is not None:
+                record["retry_feasibility"] = view["retry_feasibility"]
+                if view.get("partial_intent_sha256"):
+                    record["partial_intent_sha256"] = view["partial_intent_sha256"]
             model, attempt, task = _admit(store, view, run)
             task["check_timeout_seconds"] = auth["timeout_seconds"]
             record["attempt_id"] = attempt
@@ -505,7 +618,8 @@ def command(args):
     from .store import Store
     with isolated_git():
         if args.action == "preview":
-            return prepare(args)
+            view = prepare(args)
+            return _retry_preview(view) if "retry_feasibility" in view else view
         require(args.state_dir and Path(args.state_dir).is_absolute(), "state_dir_required")
         if args.action == "observe":
             for file, pin in ((args.original_index, args.original_sha256), (args.candidate_index, args.candidate_sha256)):

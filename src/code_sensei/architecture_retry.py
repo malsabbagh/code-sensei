@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import math
+import re
+from datetime import datetime, timezone
 from itertools import groupby
 
-from .architecture_evidence import h, require
+from .architecture_evidence import closed, h, instant, label, require
 from .errors import CodeSenseiError
 from .paths import safe_relative
 
@@ -281,4 +283,99 @@ def select_retry_repair(finding: dict, rule: dict, assessment: dict, entries: di
         requires_separate_approval=bool(remaining) or not complete,
         remaining_violations=remaining,
         excluded_paths=excluded,
+    )
+
+
+RETRY_EVIDENCE_SCHEMA = "sensei.code.retry-evidence/1.0"
+_MAX_SELECTED_LAYERS = 16
+_RETRY_LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:/-]{0,95}")
+
+
+def validate_selected_evidence(evidence: dict) -> None:
+    """Validate the small, closed in-process adapter or immutable JSON record."""
+    closed(evidence, "schema rule_id policy_sha256 report_digest snapshot_sha256 expires_at ordered_attempts")
+    require(evidence["schema"] == RETRY_EVIDENCE_SCHEMA and label(evidence["rule_id"]),
+            "architecture_retry_evidence_invalid")
+    for field in ("policy_sha256", "report_digest", "snapshot_sha256"):
+        require(type(evidence[field]) is str and re.fullmatch(r"[a-f0-9]{64}", evidence[field]),
+                "architecture_retry_evidence_invalid")
+    require(instant(evidence["expires_at"]) > datetime.now(timezone.utc), "architecture_retry_evidence_expired")
+    attempts = evidence["ordered_attempts"]
+    require(type(attempts) is list and len(attempts) <= _MAX_SELECTED_LAYERS,
+            "architecture_retry_evidence_invalid")
+    for row in attempts:
+        closed(row, "layer normalized_attempts")
+        require(type(row["layer"]) is str and _RETRY_LABEL.fullmatch(row["layer"])
+                and (row["normalized_attempts"] is None
+                     or type(row["normalized_attempts"]) is int and row["normalized_attempts"] >= 1),
+                "architecture_retry_evidence_invalid")
+
+
+def verify_selected_evidence(evidence: dict, request: dict, report: dict, rule: dict, assessment: dict) -> None:
+    """Native audit establishes report provenance. The adapter grants no authority."""
+    require(request["mode"] == "full" and evidence["rule_id"] == rule["rule_id"]
+            and evidence["policy_sha256"] == h(rule["retry_policy"])
+            and evidence["report_digest"] == report["report_digest"]
+            and evidence["snapshot_sha256"] == h(request["snapshot"]),
+            "architecture_retry_evidence_mismatch")
+    factors = [
+        dict(layer=f["layer"], normalized_attempts=f["normalized_attempts"])
+        for f in assessment["ordered_factors"]
+    ]
+    supplied = evidence["ordered_attempts"]
+    require(len(supplied) >= len(factors) and all(row["normalized_attempts"] is not None for row in supplied),
+            "architecture_retry_path_evidence_required")
+    require(supplied == factors, "architecture_retry_evidence_mismatch")
+    operation = assessment["operation"]
+    require(label(operation) and len(operation) <= 120 and _RETRY_LABEL.fullmatch(assessment["retry_owner"]),
+            "architecture_retry_evidence_invalid")
+
+
+def retry_feasibility(*, mode: str, request: dict, report: dict, assessment: dict, policy: dict,
+                      evidence_sha256: str, finding: dict | None = None, repair: dict | None = None) -> dict:
+    """For operator output and replay. This deliberately omits peer paths and text."""
+    native_pass = {"pass", "not_applicable"}
+    obligations = repair["projected_obligations"] if repair is not None else assessment["obligations"]
+    if repair is None:
+        decision = "no_change"
+    elif any(value == "fail" for value in obligations.values()):
+        decision = "infeasible" if mode == "full" else "partial"
+    elif set(obligations.values()) <= native_pass:
+        decision = "feasible" if mode == "full" else "partial_not_needed"
+    else:
+        decision = "clarification_required"
+    remaining = [] if repair is None else [
+        dict(layer=row["layer"], reason=row["reason"], normalized_attempts=row["normalized_attempts"])
+        for row in repair["remaining_violations"]
+    ]
+    return dict(
+        mode=mode, decision=decision, evidence_complete=True, operation=assessment["operation"],
+        owner=assessment["retry_owner"], unit="attempts_per_request",
+        ordered_attempts=[dict(layer=f["layer"], normalized_attempts=f["normalized_attempts"])
+                          for f in assessment["ordered_factors"]],
+        limit=assessment["limit"], before_bound=assessment["proven_bound"],
+        after_bound=repair["expected_bound_after_repair"] if repair else assessment["proven_bound"],
+        target_repo_id=repair["repo_id"] if repair else None,
+        projected_obligations=obligations, remaining_violations=remaining,
+        separate_authorization_required=bool(remaining),
+        provenance=dict(rule_id=assessment["rule_id"], finding_id=finding["finding_id"] if finding else None,
+                        finding_sha256=h(finding) if finding else None, policy_sha256=h(policy),
+                        baseline_sha256=request["baseline_digest"], report_digest=report["report_digest"],
+                        snapshot=request["snapshot"], evidence_sha256=evidence_sha256),
+    )
+
+
+def retry_stage_goal(feasibility: dict, target: str) -> str:
+    """Apply the same approved minimum fact projection to the three native roles."""
+    counts = ", ".join(f"{f['layer']}={f['normalized_attempts']}" for f in feasibility["ordered_attempts"])
+    reason = ""
+    if feasibility["decision"] == "partial":
+        residual = ", ".join(dict.fromkeys(row["layer"] for row in feasibility["remaining_violations"]))
+        reason = f" Partial progress only. Retain the unresolved retry obligations at {residual}."
+    return (
+        f"Repair redundant service retries in {target} for {feasibility['operation']}. "
+        f"Policy owner is {feasibility['owner']}. Attempts including the initial call: {counts}. "
+        f"Projected bound {feasibility['before_bound']} to {feasibility['after_bound']} under "
+        f"policy limit {feasibility['limit']}. Preserve owner retries, backoff, jitter, "
+        f"successful calls and final error identity.{reason}"
     )

@@ -506,9 +506,14 @@ def _observe(args, result, view, original, pending):
         qa = _qa(pending, args, result["qa"], work, dict(before=result["original_report_sha256"],
                                                      after=review.get("report_sha256")),
                  expected_bounds=expected_bounds)
-    complete = review["status"] == qa["status"] == "passed"
-    return dict(schema="sensei.code.architecture-observation/1.0", run_id=result["run_id"],
+    selected = view.get("retry_feasibility")
+    partial = selected is not None and selected["decision"] == "partial"
+    complete = not partial and review["status"] == qa["status"] == "passed"
+    result = dict(schema="sensei.code.architecture-observation/1.0", run_id=result["run_id"],
                   evidence_mode=result["evidence_mode"], state="observed" if complete else "incomplete", review=review, qa=qa,
                   approval_sha256=result["approval_sha256"], subject=result["subject"],
                   cross_repository=len(result["review"]["before"]) > 1, delivery_authorized=False,
                   publication=None, independently_accepted=False, resolved=False, new_model_calls=0)
+    if selected is not None:
+        result["retry_feasibility"] = selected
+    return result
