@@ -158,6 +158,12 @@ class _HTTP:
 class FinalPrivacyTests(unittest.TestCase):
     def setUp(self):
         self.enterContext(mock.patch.dict(os.environ, HTTP_CREDENTIALS))
+        # Only _HTTP.run may replace the guard with its in-memory connection.
+        for target in ("http.client.HTTPSConnection", "socket.create_connection"):
+            guard = self.enterContext(mock.patch(
+                target, side_effect=AssertionError("unexpected transport outside the HTTP fixture"),
+            ))
+            self.addCleanup(guard.assert_not_called)
 
     def dispatch(self, provider="openai", *, prompt="fixture prompt", **kwargs):
         return staged_api.dispatch_stage_api(

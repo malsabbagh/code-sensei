@@ -20,6 +20,8 @@ class ContextQualificationDependencyTests(unittest.TestCase):
         from evaluation.context_trial import _audit
 
         _audit("subprocess.Popen", ("git", ["git", "--version"], None, None))
+        with self.assertRaisesRegex(RuntimeError, "trial_foreign_process_refused"):
+            _audit("subprocess.Popen", ("other", ["other", "--version"], None, None))
         for event in ("os.posix_spawn", "os.fork", "os.forkpty"):
             with self.subTest(event=event), self.assertRaisesRegex(RuntimeError, "trial_external_effect_refused"):
                 _audit(event, ())

@@ -103,12 +103,17 @@ class ContextCliTests(unittest.TestCase):
         scratch.mkdir()
         git_dir = self.local / "foreign-git"
         index = self.local / "foreign-index"
+        config = self.local / "config"
+        (config / "git").mkdir(parents=True)
+        (config / "git" / "ignore").write_text("*.py\n", encoding="ascii")
         with patch.dict(os.environ, {
             "GIT_DIR": str(git_dir),
             "GIT_WORK_TREE": str(self.local),
             "GIT_INDEX_FILE": str(index),
+            "XDG_CONFIG_HOME": str(config),
         }):
             repo, base = make_fixture(scratch)
+        self.assertEqual(base, self.base)
         self.assertTrue((repo / ".git").is_dir())
         self.assertEqual((scratch / "base").read_text().strip(), base)
         self.assertFalse(git_dir.exists())

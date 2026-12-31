@@ -39,7 +39,7 @@ def make_fixture(root):
         return subprocess.run(
             ["git", "-C", str(repo), "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
              "-c", "commit.gpgsign=false", "-c", f"core.hooksPath={os.devnull}",
-             "-c", f"core.attributesFile={os.devnull}", *args],
+             "-c", f"core.attributesFile={os.devnull}", "-c", f"core.excludesFile={os.devnull}", *args],
             check=True, capture_output=True, text=True, timeout=15, env=env,
         ).stdout.strip()
 
