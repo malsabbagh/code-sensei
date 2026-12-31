@@ -7,6 +7,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from hashlib import sha256
+from time import time
 from typing import Protocol
 
 from .context_contracts import ContextRequest, PinnedFile, PinnedInventory, SelectionManifest, _closed
@@ -117,7 +118,7 @@ def check_projected_prompt(plan: dict, prompt: bytes) -> None:
 
 
 class FixtureExchange(Protocol):
-    """Trusted offline test double. The packet contains no path to a workspace or credentials."""
+    """Trusted synchronous test double. Bound local waits to ``fixture_deadline_ms()``."""
 
     def __call__(self, prompt: bytes, *, max_response_bytes: int) -> bytes: ...
 
@@ -130,6 +131,12 @@ class _Fixture:
 
 
 _fixture: ContextVar[_Fixture | None] = ContextVar("configured_selection_fixture", default=None)
+_fixture_deadline: ContextVar[int | None] = ContextVar("configured_selection_fixture_deadline", default=None)
+
+
+def fixture_deadline_ms() -> int | None:
+    """Return the reserved Unix-ms cutoff during an exchange, or None outside it."""
+    return _fixture_deadline.get()
 
 
 @contextmanager
@@ -164,7 +171,6 @@ def content_sha(raw: bytes) -> str:
 
 def run_fixture(store, config, plan, prompt, *, request, output, run_id, deadline_ms, admit, mode, exchange):
     """Exercise the configured owner without launching a native client or tools."""
-    import time
     from tempfile import TemporaryDirectory
 
     from . import local_provider_runtime as owner
@@ -176,7 +182,7 @@ def run_fixture(store, config, plan, prompt, *, request, output, run_id, deadlin
     from .validation import screen_sensitive
 
     def remaining():
-        seconds = (deadline_ms - time.time() * 1000) / 1000
+        seconds = (deadline_ms - time() * 1000) / 1000
         if seconds <= 0:
             refuse("provider_deadline_expired", "The selected fixture deadline expired.")
         return seconds
@@ -235,10 +241,14 @@ def run_fixture(store, config, plan, prompt, *, request, output, run_id, deadlin
                                   workspace_visibility=visibility)
             limit = min(config["limits"][key] for key in ("max_output_bytes", "max_record_bytes", "max_proposal_bytes"))
             remaining()
+            deadline_token = _fixture_deadline.set(deadline_ms)
             try:
                 response_bytes = exchange(prompt, max_response_bytes=limit)
             except Exception:
+                remaining()
                 refuse("provider_selection_fixture_failed", "The offline fixture exchange stopped.")
+            finally:
+                _fixture_deadline.reset(deadline_token)
             remaining()
             if type(response_bytes) is not bytes or not 0 < len(response_bytes) <= limit:
                 refuse("provider_capacity_insufficient", "The offline fixture response exceeds the configured allowance.")

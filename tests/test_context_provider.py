@@ -5,6 +5,7 @@ from __future__ import annotations
 from functools import partial
 from hashlib import sha256
 from pathlib import Path
+from time import time
 import contextlib
 import io
 import json
@@ -14,12 +15,12 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from code_sensei import configured_selection
 from code_sensei import local_provider_runtime as owner
 from code_sensei import local_provider_workspace as workspace_owner
 from code_sensei import workspace_checkpoint
 from code_sensei.api import RunService
 from code_sensei.cli import main
-from code_sensei.configured_selection import selection_fixture
 from code_sensei.context_contracts import ContextRequest, PinnedFile, PinnedInventory, SelectionManifest
 from code_sensei.errors import CodeSenseiError
 from code_sensei.local_provider_tasks import validate_plan
@@ -141,8 +142,8 @@ class ConfiguredVisibilityTests(unittest.TestCase):
             expected_configuration_digest=configuration_digest or self.profile["configuration_digest"])
 
     def fixture(self, plan, answer):
-        return selection_fixture(answer, plan_digest=plan["digest"],
-                                 configuration_digest=self.profile["configuration_digest"])
+        return configured_selection.selection_fixture(answer, plan_digest=plan["digest"],
+            configuration_digest=self.profile["configuration_digest"])
 
     def assert_no_calls(self):
         self.assertEqual(self.calls, [])
@@ -225,6 +226,46 @@ class ConfiguredVisibilityTests(unittest.TestCase):
             self.execute(edited, changed_plan, key="different")
         self.assertEqual(replay.exception.code, "provider_already_submitted")
         self.assertEqual(len(self.calls), 1)
+
+    def test_cooperative_fixture_timeout_retires_workspace_and_keeps_claim(self):
+        request = self.choose()
+        plan = self.prepare(request)
+        observed = {}
+
+        def stalled(prompt, *, max_response_bytes):
+            self.calls.append(prompt)
+            deadline = configured_selection.fixture_deadline_ms()
+            observed["deadline"] = deadline
+            observed["active"] = self.execute(request, plan)
+            clock.side_effect = None
+            clock.return_value = deadline / 1000 + 0.001
+            raise TimeoutError("synthetic wait reached the fixture deadline")
+
+        with (patch.object(configured_selection, "time", side_effect=time) as clock,
+              self.fixture(plan, stalled), patch.object(owner, "_process") as native):
+            with self.assertRaises(CodeSenseiError) as expired:
+                self.execute(request, plan)
+            self.assertEqual(expired.exception.code, "provider_deadline_expired")
+            self.assertIsNone(configured_selection.fixture_deadline_ms())
+            failed = self.execute(request, plan)
+            with self.assertRaises(CodeSenseiError) as retry:
+                self.execute(request, plan, key="second-key")
+        native.assert_not_called()
+        self.assertEqual(observed["active"]["native_state"], "starting")
+        self.assertFalse(observed["active"]["automatic_retry_allowed"])
+        self.assertEqual(retry.exception.code, "provider_already_submitted")
+        operation, _ = owner._operation_identity("codex", request, str(self.output), "selected")
+        reservation = self.service._store.setting(operation)
+        self.assertEqual(observed["deadline"], reservation["deadline_ms"])
+        claim = self.service._store.setting("configured-provider-claim:" + plan["intent_digest"])
+        self.assertEqual(failed["run_id"], claim["run_id"])
+        self.assertEqual(failed["state"], "failed")
+        self.assertEqual(failed["error"], "provider_deadline_expired")
+        self.assertEqual(failed["remote_usage"], "not_sent")
+        self.assertEqual(claim["reserved_controller_submissions"], 1)
+        self.assertEqual(len(self.calls), 1)
+        self.assertFalse(list(self.output.glob(".selected-workspace-*")))
+        self.assertFalse((self.output / "proposed.patch").exists())
 
     def test_unified_diff_and_sanitized_workspace_remain_manual(self):
         request = self.choose(artifact_format="unified-diff/1", private=True)

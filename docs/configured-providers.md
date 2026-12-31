@@ -472,6 +472,15 @@ original digests allow inspection without another exchange. Fixture evidence
 does not qualify any installed provider or prove confinement of an arbitrary
 process under the operator account.
 
+The exchange runs synchronously in the caller's process. Fixture authors must
+bound any local waits to the absolute Unix-millisecond cutoff returned by
+`configured_selection.fixture_deadline_ms()` during the callback. The owner
+checks that cutoff before and after the exchange and discards any late response.
+After a return or ordinary exception, Code Sensei removes the disposable
+repository and records the outcome. If the callback never returns, the caller
+and disposable repository stay active. The retained one-use claim prevents
+another exchange for that logical task, including under a new operation key.
+
 For new jobs, omit `context_selection` to use the native task preparation
 and dispatch rules. Existing plans /1 and /2 keep their format, identity,
 defaults and rejection rules. An admitted selected job retains its original
