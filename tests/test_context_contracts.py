@@ -90,6 +90,31 @@ class ContextContractTests(unittest.TestCase):
                 document = self.manifest_doc | {"evidence": [row | {"path": path}]}
                 self.assertEqual(evidence.is_valid(document), expected)
 
+    def test_native_request_requires_one_edit_operation_per_path(self):
+        targets = self.request_doc["edit_targets"]
+        new_file = next(row for row in targets if row["operation"] == "create")
+        for operation in ("create", "modify", "delete"):
+            with self.subTest(operation=operation):
+                repeated = new_file | {"operation": operation}
+                body = self.request_body(edit_targets=[*targets, repeated])
+                with self.assertRaises(CodeSenseiError) as seal_error:
+                    ContextRequest.seal(body)
+                self.assertEqual(seal_error.exception.code, "context_duplicate")
+                with self.assertRaises(CodeSenseiError) as load_error:
+                    ContextRequest(body | {"digest": digest(body)})
+                self.assertEqual(load_error.exception.code, "context_duplicate")
+
+    def test_packaged_selection_schema_rejects_remediation_for_ready_outcome(self):
+        resource = files("code_sensei.resources").joinpath("schemas", "context-v1", "selection-manifest.schema.json")
+        validator = Draft202012Validator(loads(resource.read_bytes()))
+        validator.validate(self.manifest_doc)
+        contradictory = self.manifest_doc | {"remediation": ["supply_required_source"]}
+        contradictory["digest"] = digest(contradictory)
+        self.assertFalse(validator.is_valid(contradictory))
+        with self.assertRaises(CodeSenseiError) as refused:
+            SelectionManifest(contradictory, request=self.request, inventory=self.inventory())
+        self.assertEqual(refused.exception.code, "context_schema_invalid")
+
     def test_packaged_schema_requires_complete_selected_evidence_with_digest(self):
         resource = files("code_sensei.resources").joinpath("schemas", "context-v1", "selection-manifest.schema.json")
         validator = Draft202012Validator(loads(resource.read_bytes()))

@@ -24,6 +24,11 @@ set. The host provides a separate, complete native inventory of the relevant
 tree entries. A candidate can point to an unread file, but complete evidence
 requires a verified byte count and SHA-256 from the pinned Git blob.
 
+Each edit path can appear only once, including across different operations.
+Consumers must run native request validation with `ContextRequest(document)`
+or `ContextRequest.seal(fields)` before using edit targets. This validation
+enforces uniqueness by path in addition to the published JSON Schema checks.
+
 The optional index reference pins the W1 interface, producer, extractor and
 snapshot digest. The request also pins repository, commit, tree, task,
 acceptance criteria, stage, attempt, effective policy and scope digests,
@@ -54,7 +59,8 @@ verified. A non-observed rationale references its own provenance digest. These
 labels carry no additional trust. The product corroborates actual source
 identity independently regardless of the rationale.
 
-`ready` permits the caller to begin its ordinary admission checks.
+`ready` requires an empty remediation list and permits the caller to begin
+its ordinary admission checks.
 `needs_evidence` requests missing mandatory or candidate evidence.
 `blocked` calls for revising source or item limits. `partial` requires explicit
 opt-in, a verified subset and full mandatory coverage. It remains a local
