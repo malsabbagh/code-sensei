@@ -65,7 +65,9 @@ from .persona_workflow import (
 from .process import ProcessBoundaryError, minimal_environment, run_bounded
 from .sanitization import SANITIZATION_MODES, SanitizationSession
 from .context_preflight import StagePacket
+from .context_repair import FailureSubject, PeerReference
 from .staged_context import SelectedContext, SelectedExecution
+from .staged_context_repair import prepare_selected_repair, repair_diagnostic, validate_repair_selection
 from .staged_api import API_ROUTES, dispatch_stage_api, preflight_api_route
 from .staged_api import _encode as _encode_api_request
 from .staged_api import _request as _build_api_request
@@ -4043,6 +4045,9 @@ def _run_staged_workflow(
 
     prior_repair_findings: dict[str, Any] | None = None
     repair_priority_paths: tuple[str, ...] = ()
+    repair_decision = None
+    repair_subject = None
+    repair_signature = None
     targeted_diagnostic: dict[str, Any] | None = None
     blocked_check_labels: set[str] = set()
     final_wt: Path | None = None
@@ -4100,6 +4105,9 @@ def _run_staged_workflow(
                 builder=coder_input, source_field="read_context", source_snippets=source_snippets,
                 sanitizer=sanitizer, repair_priority_paths=repair_priority_paths,
             )
+            if repair_decision is not None:
+                delta = validate_repair_selection(store, selected_execution, repair_subject, attempt, repair_decision)
+                selected_execution.metrics[f"attempt:{attempt}"]["repair_delta"] = delta
             coder_fp = _stage_input_fingerprint(
                 stage_id="Coder",
                 prompt_sha256=coder_runtime["prompt_sha256"],
@@ -4768,14 +4776,35 @@ def _run_staged_workflow(
                 repair_blocked_reason = "nonrepairable_check_failure"
                 break
 
-            if sr_repair_needed or repairable_mandatory_failures:
+            peer_references = ()
+            if selected_execution is not None:
+                repair_subject = FailureSubject(run_id, repo_label, candidate_commit, candidate_tree)
+                lookup = selected_context.repair_observations
+                if lookup is not None:
+                    try:
+                        peer_references = lookup(repair_subject)
+                    except (KeyError, OSError, CodeSenseiError):
+                        peer_references = None
+                    if (type(peer_references) is not tuple or len(peer_references) > 32
+                            or any(type(reference) is not PeerReference for reference in peer_references)):
+                        repair_needed = True
+                        repair_blocked_reason = "repair_peer_unavailable"
+                        break
+
+            if sr_repair_needed or repairable_mandatory_failures or peer_references:
                 repair_blocked_reason = "stage_call_capacity" if attempt >= repair_limit and repair_limit < max_repairs else None
                 if sr_repair_needed and repairable_mandatory_failures:
                     last_repair_trigger = "self_review_and_check_failure"
                 elif repairable_mandatory_failures:
                     last_repair_trigger = "independent_check_failure"
+                elif peer_references:
+                    last_repair_trigger = "verified_peer_failure"
                 else:
                     last_repair_trigger = "self_review_findings"
+                if selected_execution is not None and attempt >= repair_limit:
+                    repair_needed = True
+                    repair_blocked_reason = "repair_budget_exhausted"
+                    break
                 # If SelfReviewer is clean and no repair attempts remain, fall through
                 # to deterministic #138 reconciliation so the rejected integrity receipt
                 # records mandatory_check_failed / missing_required_outcome discrepancies.
@@ -4790,6 +4819,26 @@ def _run_staged_workflow(
 
             if attempt < repair_limit:
                 prior_repair_findings = self_review_artifact
+                if selected_execution is not None:
+                    effect = ckpt_journal["stages"][f"self-review:{attempt}"]["effect_certainty"]
+                    repair_decision = prepare_selected_repair(
+                        store, selected_execution, repair_subject, attempt=attempt,
+                        observations=repairable_mandatory_failures, check_meta=candidate_check_meta,
+                        checks=checks, remaining=repair_limit - attempt, effect_certainty=effect,
+                        previous_signature=repair_signature, peer_references=peer_references,
+                    )
+                    if repair_decision.status != "ready":
+                        repair_needed = True
+                        repair_blocked_reason = repair_decision.reason
+                        break
+                    repair_signature = repair_decision.signature
+                    repair_priority_paths = repair_decision.priority_paths
+                    native_diagnostic = _repair_diagnostic(
+                        store, attempt, repairable_mandatory_failures, candidate_check_meta,
+                        blocked_labels=blocked_check_labels,
+                    ) if repairable_mandatory_failures else None
+                    targeted_diagnostic = repair_diagnostic(repair_decision, native_diagnostic, candidate_check_meta)
+                    continue
                 if repairable_mandatory_failures:
                     targeted_diagnostic = _repair_diagnostic(
                         store, attempt, repairable_mandatory_failures, candidate_check_meta,

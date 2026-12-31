@@ -19,6 +19,11 @@ from .errors import CodeSenseiError
 from .validation import canonical_bytes, loads
 
 
+def repair_outcome_evidence_id(outcome_id: str) -> str:
+    """Address a host-verified repair obligation for a frozen task outcome."""
+    return sha256(canonical_bytes({"schema": "sensei.code.repair-outcome/1", "outcome_id": outcome_id})).hexdigest()
+
+
 def _manifest_entry(store, selected, attempt):
     """Read the original frozen selection for this attempt from native storage."""
     from .context_checkpoint import _load
@@ -58,14 +63,18 @@ def _check_path(check, allowed):
 
 
 
-def _binding(selected, subject, attempt, observations, references, previous):
+def _binding(selected, subject, attempt, observations, check_meta, references, previous):
+    from .context_checkpoint import stage_refs
+
     return {
         "schema": "sensei.code.selected-repair/1",
         "subject": asdict(subject), "attempt": attempt,
         "base_tree": selected.base_tree, "task_digest": selected.task_digest,
         "authority": selected.context.authority.document(), "previous": previous,
-        "checks": sorted(check["evidence_digest"] for check in observations),
-        "peers": sorted(reference.observation_digest for reference in references),
+        "prior_context": stage_refs(selected.journal)[f"attempt:{attempt}"],
+        "checks": sorted([check["check_id"], check["evidence_digest"],
+                          check_meta[check["check_id"]]["diagnostic_sha256"]] for check in observations),
+        "peers": sorted([ref.producer, ref.identifier, ref.observation_digest] for ref in references),
     }
 
 
@@ -88,11 +97,12 @@ def _restore(store, key, binding):
         return RepairDecision("hold", "repair_frozen_input_changed")
 
 
-def _freeze(store, key, binding, decision, prior_paths):
+def _freeze(store, key, binding, decision, prior_paths, required_paths):
     record = asdict(decision)
     record["priority_paths"] = list(decision.priority_paths)
     record["anchor_paths"] = list(decision.anchor_paths)
-    raw = canonical_bytes({"binding": binding, "decision": record, "prior_paths": list(prior_paths)})
+    raw = canonical_bytes({"binding": binding, "decision": record, "prior_paths": list(prior_paths),
+                           "required_paths": sorted(required_paths)})
     address = store.put_blob(raw, media_type="application/json")["sha256"]
     reference = canonical_bytes({"sha256": address}).decode()
     with store.transaction() as db:
@@ -107,12 +117,21 @@ def validate_repair_selection(store, selected, subject, attempt, decision):
     """Require an exact packed anchor before dispatch and report the actual delta."""
     _request, manifest, _required = _manifest_entry(store, selected, attempt)
     present = {row["path"] for row in manifest["evidence"] if row["disposition"] == "selected"}
-    if not set(decision.anchor_paths) <= present:
+    key = f"selected-repair-v1:{subject.run_id}:{attempt - 1}"
+    try:
+        address = store.setting(key)["sha256"]
+        raw = store.get_blob(address)
+        record = loads(raw)
+        if sha256(raw).hexdigest() != address or record["decision"]["evidence_identity"] != decision.evidence_identity:
+            raise ValueError
+        required = set(record["required_paths"]) | set(decision.anchor_paths)
+        prior = set(record["prior_paths"])
+    except (KeyError, ValueError, TypeError, CodeSenseiError):
+        raise CodeSenseiError("repair_frozen_input_changed", "The repair admission could not be verified.",
+                              effect_outcome="not_sent") from None
+    if not required <= present:
         raise CodeSenseiError("repair_required_evidence_unavailable", "The repair packet omitted verified failure evidence.",
                               effect_outcome="not_sent")
-    key = f"selected-repair-v1:{subject.run_id}:{attempt - 1}"
-    address = store.setting(key)["sha256"]
-    prior = set(loads(store.get_blob(address))["prior_paths"])
     return {"added": len(present - prior), "removed": len(prior - present), "retained": len(prior & present)}
 
 
@@ -128,7 +147,7 @@ def prepare_selected_repair(
     if not observations and not peer_references:
         return RepairDecision("hold", "repair_failure_unverified")
     try:
-        binding = _binding(selected, subject, attempt, observations, peer_references, previous_signature)
+        binding = _binding(selected, subject, attempt, observations, check_meta, peer_references, previous_signature)
         key = f"selected-repair-v1:{subject.run_id}:{attempt}"
         saved = _restore(store, key, binding)
         if saved is not None:
@@ -158,7 +177,7 @@ def prepare_selected_repair(
         for observation, failure in zip(observations, failures):
             for outcome in observation["outcome_ids"]:
                 if failure.path is not None:
-                    paths_by_outcome.setdefault(outcome, set()).add(failure.path)
+                    paths_by_outcome.setdefault(repair_outcome_evidence_id(outcome), set()).add(failure.path)
         declarations = tuple(
             EvidenceLink(source, target, "contract")
             for obligation in proposed.obligations if obligation.quality == "verified"
@@ -174,7 +193,7 @@ def prepare_selected_repair(
             repairs_remaining=remaining, calls_remaining=remaining, effect_certainty=effect_certainty,
             previous_signature=previous_signature,
         )
-        return _freeze(store, key, binding, decision, prior_paths) if decision.status == "ready" else decision
+        return _freeze(store, key, binding, decision, prior_paths, required) if decision.status == "ready" else decision
     except KeyError:
         return RepairDecision("hold", "repair_receipt_missing")
     except CodeSenseiError as failure:
