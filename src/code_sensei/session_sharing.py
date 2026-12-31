@@ -275,6 +275,8 @@ class SharingLedger:
         reason: str | None = None,
         retraction_note: str | None = None,
         _refresh_first: bool = True,
+        _export_expires_at: datetime | None = None,
+        _now_utc: datetime | None = None,
     ) -> LedgerEntry:
         with self._locked():
             if _refresh_first:
@@ -307,6 +309,10 @@ class SharingLedger:
                 retraction_note=retraction_note,
                 entry_digest=digest(body),
             )
+            if event == "exported" and _export_expires_at is not None:
+                current = datetime.now(timezone.utc) if _now_utc is None else _now_utc
+                if current >= _export_expires_at:
+                    refuse("execution_sharing_unauthorized", "Session sharing grant has expired.")
             self._entries.append(entry)
             self._persist()
             return entry
@@ -585,49 +591,48 @@ def export_selected(
                 "size_bytes": len(raw),
                 "content": sanitized,
             })
+
+        result = {
+            "kind": "authorized_session_export",
+            "grant_id": grant.grant_id,
+            "mode": grant.mode,
+            "source_identity": asdict(grant.source_identity),
+            "target_cli": {"cli_name": target_cli_name, "cli_version": target_cli_version},
+            "destination": grant.destination,
+            "owner": grant.owner,
+            "retention_policy": grant.retention_policy,
+            "expires_at": grant.expires_at,
+            "consumer_starts_fresh_session": grant.mode == "sanitized-handoff",
+            "ownership_release_required": grant.mode == "native-continuation",
+            "content_sensitive": grant.mode == "native-continuation",
+            "ledger_durable": ledger.durable,
+            "credential_sharing": False,
+            "tool_approval": False,
+            "publication_authority": False,
+            "retraction_disclosure": RETRACTION_DISCLOSURE,
+            "items": exported_items,
+            **base_disclosure(),
+        }
+        if active_sanitizer is not None:
+            result["sanitization"] = active_sanitizer.report()
+        if privacy_enabled():
+            _screen_export(result, secrets=secrets, allow_changes=sanitize_and_continue)
+
+        entry = ledger.record(
+            event="exported",
+            grant_id=grant.grant_id,
+            source_session_id=grant.source_identity.session_id,
+            destination=grant.destination,
+            owner=grant.owner,
+            content_digests=[item.sha256 for item in grant.selected_content],
+            timestamp=now_iso,
+            _export_expires_at=expires,
+            _now_utc=now_utc,
+        )
     except BaseException:
         if grant.mode == "native-continuation" and not already_owned_by_caller:
             ownership.release(grant.source_identity.session_id, worker_id)
         raise
-
-    result = {
-        "kind": "authorized_session_export",
-        "grant_id": grant.grant_id,
-        "mode": grant.mode,
-        "source_identity": asdict(grant.source_identity),
-        "target_cli": {"cli_name": target_cli_name, "cli_version": target_cli_version},
-        "destination": grant.destination,
-        "owner": grant.owner,
-        "retention_policy": grant.retention_policy,
-        "expires_at": grant.expires_at,
-        "consumer_starts_fresh_session": grant.mode == "sanitized-handoff",
-        "ownership_release_required": grant.mode == "native-continuation",
-        "content_sensitive": grant.mode == "native-continuation",
-        "ledger_durable": ledger.durable,
-        "credential_sharing": False,
-        "tool_approval": False,
-        "publication_authority": False,
-        "retraction_disclosure": RETRACTION_DISCLOSURE,
-        "items": exported_items,
-        **base_disclosure(),
-    }
-    if active_sanitizer is not None:
-        result["sanitization"] = active_sanitizer.report()
-    if privacy_enabled():
-        _screen_export(result, secrets=secrets, allow_changes=sanitize_and_continue)
-        # The ledger also rechecks revocation under its write lock.
-        if (datetime.now(timezone.utc) if now_utc is None else now_utc) >= expires:
-            refuse("execution_sharing_unauthorized", "Session sharing grant has expired.")
-
-    entry = ledger.record(
-        event="exported",
-        grant_id=grant.grant_id,
-        source_session_id=grant.source_identity.session_id,
-        destination=grant.destination,
-        owner=grant.owner,
-        content_digests=[item.sha256 for item in grant.selected_content],
-        timestamp=now_iso,
-    )
 
     return {**result, "ledger_entry_id": entry.entry_id, "ledger_entry_digest": entry.entry_digest}
 

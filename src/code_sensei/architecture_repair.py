@@ -461,8 +461,6 @@ def _input_digest(args):
 
 def execute(store, args):
     """Never re-enter the runner after a reservation, even after abrupt process death."""
-    refuse_unintegrated_provider()
-    refuse_opaque_outbound()
     name = _name(args.key)
     input_digest = _input_digest(args)
     with store.guard(str(uuid.uuid5(uuid.NAMESPACE_URL, name)), "dispatch"):
@@ -473,6 +471,8 @@ def execute(store, args):
             # The reserved digest binds the original inputs and approvals.
             # Historical replay verifies the retained blobs, without preparing a new dispatch.
             return read(store, args.key)
+        refuse_unintegrated_provider()
+        refuse_opaque_outbound()
         view = prepare(args)
         if view.get("state") in ("held", "no_change"):
             return _retry_preview(view)
