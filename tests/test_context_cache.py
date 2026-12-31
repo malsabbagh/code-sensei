@@ -84,6 +84,7 @@ class IndexStatusTests(unittest.TestCase):
         return subprocess.check_output(["git", "-C", str(self.repo), "-c", "user.name=Fixture",
                                         "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false",
                                         "-c", "core.hooksPath=/dev/null", "-c", f"core.attributesFile={os.devnull}",
+                                        "-c", f"core.excludesFile={os.devnull}",
                                         *args], env=env, text=True, stderr=subprocess.PIPE, timeout=10).strip()
 
     def test_fixture_git_ignores_ambient_git_paths_and_user_attributes(self):
@@ -91,6 +92,8 @@ class IndexStatusTests(unittest.TestCase):
         attrs = config / "git" / "attributes"
         attrs.parent.mkdir(parents=True)
         attrs.write_text("source.py working-tree-encoding=UTF-16LE\n", encoding="utf-8")
+        attrs.with_name("ignore").write_text("*.py\n", encoding="utf-8")
+        (self.repo / "additional.py").write_bytes(b"value = 4\n")
         with patch.dict(os.environ, {
             "GIT_DIR": str(self.base / "foreign-git"),
             "GIT_WORK_TREE": str(self.state),
@@ -99,8 +102,11 @@ class IndexStatusTests(unittest.TestCase):
         }):
             commit = self.git("rev-parse", "HEAD")
             encoding = self.git("check-attr", "working-tree-encoding", "--", "source.py")
+            self.git("add", "additional.py")
+            staged = self.git("show", ":additional.py")
         self.assertEqual(commit, self.grant["repositories"][0]["commit"])
         self.assertEqual(encoding, "source.py: working-tree-encoding: unspecified")
+        self.assertEqual(staged, "value = 4")
         self.assertFalse((self.base / "foreign-index").exists())
 
     def test_standalone_and_supplied_snapshot_with_read_only_root(self):

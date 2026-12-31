@@ -86,11 +86,24 @@ class ConfiguredVisibilityTests(unittest.TestCase):
 
     def git(self, directory, *args, required=True, raw=False):
         cmd = ["git", "-c", "core.hooksPath=" + os.devnull, "-c", "commit.gpgSign=false",
-               "-c", "core.attributesFile=" + os.devnull, "-C", str(directory), *args]
+               "-c", "core.attributesFile=" + os.devnull, "-c", "core.excludesFile=" + os.devnull,
+               "-C", str(directory), *args]
         result = subprocess.run(cmd, capture_output=True, check=required, timeout=12)
         if raw:
             return result.stdout
         return result.stdout.decode("utf-8").strip() if required else result
+
+    def test_fixture_git_stages_source_despite_user_ignore(self):
+        config = self.root / "xdg"
+        ignore = config / "git" / "ignore"
+        ignore.parent.mkdir(parents=True)
+        ignore.write_text("*.py\n", encoding="utf-8")
+        source = CREATED.encode("utf-8")
+        (self.repo / "additional.py").write_bytes(source)
+        with patch.dict(os.environ, {"XDG_CONFIG_HOME": str(config)}):
+            self.git(self.repo, "add", ".")
+            self.assertEqual(self.git(self.repo, "diff", "--cached", "--name-only"), "additional.py")
+            self.assertEqual(self.git(self.repo, "show", ":additional.py", raw=True), source)
 
     def configure(self, *, policy="native-only", provider="codex"):
         config = configuration(provider)
