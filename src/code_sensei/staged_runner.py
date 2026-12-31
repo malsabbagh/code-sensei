@@ -1717,13 +1717,41 @@ def _stage_api_privacy_input(stage, envelope, instruction, max_input_bytes):
         "source_snippets" if stage == "ImplementationPlanner" else "read_context"
     )
     rows = reads.get(port, [])
-    source = [row["content"] for row in rows]
+    coverage = payload.get("source_coverage")
+    source_rows = rows
+    if coverage is not None:
+        # A receiver can concatenate pages. Give privacy the same complete
+        # files, while keeping the source identities from the stage envelope.
+        source_rows = []
+        cursor = 0
+        paths = set()
+        try:
+            for entry in coverage["entries"]:
+                stop = entry["stop"]
+                if entry["start"] != cursor or type(stop) is not int or not cursor < stop <= len(rows):
+                    raise ValueError
+                pages = rows[cursor:stop]
+                path = pages[0]["path"]
+                if path in paths or any(page["path"] != path for page in pages):
+                    raise ValueError
+                source_rows.append({
+                    "path": path, "sha256": entry["source_sha256"],
+                    "content": "".join(page["content"] for page in pages),
+                })
+                cursor = stop
+                paths.add(path)
+            if cursor != len(rows):
+                raise ValueError
+        except (KeyError, TypeError, ValueError):
+            raise StageApiNotSent(
+                "context_projection_mismatch", "The staged API source coverage cannot assemble complete files.",
+            ) from None
+    source = [row["content"] for row in source_rows]
 
     def render(parts):
         for (parent, key), value in zip(slots, parts["text"], strict=True):
             parent[key] = value
         if parts["source"] != source:
-            coverage = payload.get("source_coverage")
             if coverage is None:
                 reads[port] = [
                     {**row, "content": content, "sha256": _sha256_text(content)}
@@ -1733,10 +1761,8 @@ def _stage_api_privacy_input(stage, envelope, instruction, max_input_bytes):
                 # Repack from the pinned inventory. Paths and original source
                 # hashes are provenance. Page hashes and coverage describe the wire.
                 projected_rows = [
-                    {"path": rows[entry["start"]]["path"],
-                     "sha256": entry["source_sha256"],
-                     "content": "".join(parts["source"][entry["start"]:entry["stop"]])}
-                    for entry in coverage["entries"]
+                    {**row, "content": content}
+                    for row, content in zip(source_rows, parts["source"], strict=True)
                 ]
                 reads[port], payload["source_coverage"] = project_source_batches(
                     projected_rows, stage=stage, max_input_bytes=max_input_bytes,
