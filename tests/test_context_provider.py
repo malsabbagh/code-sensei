@@ -177,7 +177,8 @@ class ConfiguredVisibilityTests(unittest.TestCase):
     def assert_no_calls(self):
         self.assertEqual(self.calls, [])
         rows = self.service._store.db.execute(
-            "SELECT count(*) FROM settings WHERE name LIKE 'configured-provider-claim:%'"
+            "SELECT count(*) FROM settings WHERE name LIKE ? OR name LIKE ?",
+            ("configured-provider-claim:%", "configured-provider-mode-claim:%"),
         ).fetchone()
         self.assertEqual(rows[0], 0)
 

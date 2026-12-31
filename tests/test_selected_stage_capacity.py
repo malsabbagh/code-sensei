@@ -31,7 +31,6 @@ class SelectedStageCapacityTest(TestCase):
         fixture = SelectedStageRunnerTest()
         self.addCleanup(fixture.doCleanups)
         fixture.setUp()
-        fixture.config["stage_overrides"]["Coder"]["max_calls"] = 1
 
         def execute(**kwargs):
             output = fixture.fake(**kwargs)
@@ -39,18 +38,31 @@ class SelectedStageCapacityTest(TestCase):
                 output["changes"][0]["content"] = "def add(a, b):\n    return a - b + 0\n"
             return output
 
-        for max_repairs, reason in ((1, "stage_call_capacity"), (0, "repair_budget_exhausted")):
-            with self.subTest(max_repairs=max_repairs):
+        cases = (
+            ("Coder", 1, "stage_call_capacity"),
+            ("SelfReviewer", 1, "stage_call_capacity"),
+            ("Coder", 0, "repair_budget_exhausted"),
+        )
+        for limiting_stage, max_repairs, reason in cases:
+            with self.subTest(limiting_stage=limiting_stage, max_repairs=max_repairs):
+                limits = {stage: 1 if stage == limiting_stage else 2 for stage in ("Coder", "SelfReviewer")}
+                for stage, limit in limits.items():
+                    fixture.config["stage_overrides"][stage]["max_calls"] = limit
                 fixture.wires.clear()
                 executor = mock.Mock(side_effect=execute)
                 args = fixture.args(stage_executor=executor, max_repairs=max_repairs,
-                                    operation_key=f"selected-repair-capacity-{max_repairs}")
+                                    operation_key=f"selected-repair-capacity-{limiting_stage}-{max_repairs}")
                 result = run_staged_workflow(fixture.store, **args, selected_context=fixture.selection())
                 self.assertEqual(result["status"], "rejected")
                 self.assertEqual((result["effective_max_repairs"], result["repairs_performed"]), (0, 0))
                 self.assertEqual(result["repair_blocked_reason"], reason)
+                self.assertEqual(result["new_model_calls"], 3)
                 self.assertEqual([call.kwargs["stage"] for call in executor.call_args_list],
                                  ["ImplementationPlanner", "Coder", "SelfReviewer"])
+                self.assertEqual({
+                    call.kwargs["stage"]: call.kwargs["route"]["budget"]["max_calls"]["effective"]
+                    for call in executor.call_args_list if call.kwargs["stage"] in limits
+                }, {stage: min(limit, 1 + max_repairs) for stage, limit in limits.items()})
 
     def test_later_stage_without_sources_holds_before_planner(self):
         from test_staged_runner import SelectedStageRunnerTest
