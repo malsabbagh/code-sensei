@@ -2714,6 +2714,36 @@ runpy.run_module("code_sensei.staged_api", run_name="__main__")
         self.assertEqual(replayed2["new_model_calls"], 0)
         self.assertEqual(replayed2["handoff"]["digest"], result["handoff"]["digest"])
 
+        from code_sensei.outbound_privacy import (
+            bind_privacy_task,
+            outbound_privacy,
+            staged_run_requires_privacy,
+        )
+
+        self.assertFalse(staged_run_requires_privacy(self.store, run_id))
+        projection = mock.Mock(spec=["sanitize"])
+        verified = mock.Mock(return_value=None)
+        authorize = mock.Mock(return_value=True)
+        with outbound_privacy(nullcontext(projection), require_clean=verified, authorize=authorize):
+            screened = replay_staged_workflow(self.store, run_id=run_id)
+        self.assertEqual(screened, replayed2)
+        verified.assert_called_once_with(screened, policy=None, native_action="continue")
+        self.assertEqual(authorize.call_args_list, [mock.call("report", "local-review")] * 3)
+        projection.sanitize.assert_not_called()
+
+        with (outbound_privacy(nullcontext(projection), require_clean=verified, authorize=lambda *_: False),
+              self.assertRaises(CodeSenseiError) as denied):
+            replay_staged_workflow(self.store, run_id=run_id)
+        self.assertEqual((denied.exception.code, denied.exception.effect_outcome),
+                         ("outbound_privacy_grant_changed", "known"))
+        with outbound_privacy(nullcontext(projection), require_clean=verified, authorize=authorize):
+            bind_privacy_task("staged-run", str(uuid.uuid4()))
+            with self.assertRaises(CodeSenseiError) as mismatched:
+                replay_staged_workflow(self.store, run_id=run_id)
+        self.assertEqual(mismatched.exception.code, "outbound_privacy_task_changed")
+        verified.assert_called_once()
+        self.assertEqual(len(calls), 0)
+
         # Changed subject refuses fail-closed with stage_subject_mismatch.
         with self.assertRaises(CodeSenseiError) as ctx_subj:
             run_staged_workflow(
@@ -3075,7 +3105,7 @@ runpy.run_module("code_sensei.staged_api", run_name="__main__")
         untrusted = mock.Mock(side_effect=CodeSenseiError("sanitization_rejected", "Synthetic executor refusal."))
         for mode, stage_executor, effect, expected in (
             ("reject", None, "not_sent", ("not_sent", "not_started", "not_sent", "hold", False)),
-            ("reject", executor, "not_sent", ("dispatched_unacknowledged", "running", "unknown", "reconcile", True)),
+            ("reject", executor, "not_sent", ("not_sent", "not_started", "not_sent", "hold", False)),
             ("sanitize-and-continue", untrusted, "unknown",
              ("dispatched_unacknowledged", "running", "unknown", "reconcile", True)),
         ):
@@ -3104,7 +3134,7 @@ runpy.run_module("code_sensei.staged_api", run_name="__main__")
                      stage["next_safe_action"], stage["dispatched"]),
                     expected,
                 )
-                if stage_executor is None:
+                if mode == "reject":
                     self.assertEqual(stage["reason"], "sanitization_rejected")
         executor.assert_not_called()
         untrusted.assert_called_once()
