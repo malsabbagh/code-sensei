@@ -160,7 +160,7 @@
       "type": "array",
       "maxItems": 4096,
       "items": {
-        "$ref": "#/$defs/path"
+        "$ref": "#/$defs/scope_path"
       },
       "uniqueItems": true
     },
@@ -168,7 +168,7 @@
       "type": "array",
       "maxItems": 4096,
       "items": {
-        "$ref": "#/$defs/path"
+        "$ref": "#/$defs/scope_path"
       },
       "uniqueItems": true
     },
@@ -176,7 +176,7 @@
       "type": "array",
       "maxItems": 4096,
       "items": {
-        "$ref": "#/$defs/path"
+        "$ref": "#/$defs/scope_path"
       },
       "uniqueItems": true
     },
@@ -254,9 +254,24 @@
       "pattern": "^[a-f0-9]{64}(?![\\s\\S])"
     },
     "path": {
+      "$ref": "#/$defs/scope_path",
+      "pattern": "[^/](?![\\s\\S])"
+    },
+    "scope_path": {
+      "$comment": "Native validation also checks Unicode printability and the UTF-8 byte limit.",
       "type": "string",
       "minLength": 1,
-      "maxLength": 4096
+      "maxLength": 4096,
+      "pattern": "^(?![-~/])[^\\\\:*?\\[\\]\\u0000-\\u001f\\u007f-\\u009f]+(?![\\s\\S])",
+      "not": {
+        "anyOf": [
+          {"pattern": "//|[^\\S ]"},
+          {"pattern": "(?:^|/)\\.{1,2}(?:/|(?![\\s\\S]))"},
+          {"pattern": "(?:^|/)\\.[eE][nN][vV](?:[./]|(?![\\s\\S]))"},
+          {"pattern": "(?:^|/)\\.(?:[gG][iI][tT]|[cC][oO][dD][eE]-[sS][eE][nN][sS][eE][iI]|[aA][gG][eE][nN][tT][sS]|[cC][oO][dD][eE][xX]|[cC][lL][aA][uU][dD][eE]|[pP][rR][oO][jJ][eE][cC][tT]-[aA][iI]|[aA][wW][sS]|[sS][sS][hH])(?:/|(?![\\s\\S]))"},
+          {"pattern": "(?:^|/)(?:[aA][gG][eE][nN][tT][sS]|[cC][lL][aA][uU][dD][eE]|[gG][eE][mM][iI][nN][iI])\\.[mM][dD](?:/|(?![\\s\\S]))"}
+        ]
+      }
     }
   }
 }

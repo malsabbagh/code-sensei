@@ -10,7 +10,7 @@ from pathlib import Path
 
 from jsonschema import Draft202012Validator
 
-from code_sensei.context_contracts import ContextRequest, PinnedFile, PinnedInventory, SelectionManifest
+from code_sensei.context_contracts import ContextRequest, PinnedFile, PinnedInventory, SelectionManifest, _path
 from code_sensei.errors import CodeSenseiError
 from code_sensei.validation import digest, loads
 
@@ -51,6 +51,34 @@ class ContextContractTests(unittest.TestCase):
             schema = loads(directory.joinpath(name + ".schema.json").read_bytes())
             Draft202012Validator.check_schema(schema)
             Draft202012Validator(schema).validate(example)
+
+    def test_packaged_request_path_rules_match_native_literal_paths(self):
+        resource = files("code_sensei.resources").joinpath("schemas", "context-v1", "context-request.schema.json")
+        validator = Draft202012Validator(loads(resource.read_bytes()))
+        rejected = (
+            "", ".", "..", "../private", "src/../private", "./src", "src/./module.py",
+            "/src", "src//module.py", "src//", "src\\module.py", "C:/src", "src/file:name",
+            "~/src", "-src", "src/*", "src/a?.py", "src/[ab].py", "src/a\nb.py",
+            "src/a\tb.py", "src/a\x00b.py", "src/a\u2028b.py",
+            "src/.GiT/config", ".ENV.local", ".ssh", "src/AGENTS.MD", "src/Gemini.md",
+        )
+        accepted = (
+            "src", "src/naïve work.py", "src/🧪.py", "src/-nested/~name",
+            "src/.env-example", "src/AGENTS.md.example", "src/.../module.py",
+        )
+        cases = [(path, False) for path in rejected] + [(path, True) for path in accepted]
+        scope_fields = ("read_scopes", "required_reads", "write_scopes")
+        for field in (*scope_fields, "candidates", "include_hints", "edit_targets"):
+            directory = field in scope_fields
+            for path, expected in [*cases, ("src/nested/", directory)]:
+                with self.subTest(field=field, path=path):
+                    if expected:
+                        self.assertEqual(_path(path, directory=directory), path)
+                    else:
+                        with self.assertRaises(CodeSenseiError):
+                            _path(path, directory=directory)
+                    value = [{"path": path, "operation": "modify"}] if field == "edit_targets" else [path]
+                    self.assertEqual(validator.is_valid(self.request_doc | {field: value}), expected)
 
     def test_packaged_schema_requires_complete_selected_evidence_with_digest(self):
         resource = files("code_sensei.resources").joinpath("schemas", "context-v1", "selection-manifest.schema.json")
