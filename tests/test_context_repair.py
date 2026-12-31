@@ -147,6 +147,26 @@ class RepairEvidenceTests(unittest.TestCase):
                 result = _repair(links=links, allowed=allowed, prior_paths=("test_gateway.py",))
                 self.assertEqual(result.status, "ready")
 
+    def test_seen_links_leave_capacity_for_an_unseen_contract(self):
+        anchor = "test_gateway.py"
+        peers = tuple(f"peer{index}" for index in range(6))
+        seeds = (anchor, *(name + ".py" for name in peers))
+        sources = [
+            {"path": anchor, "content": "import " + ", ".join(peers)},
+            *({"path": path, "content": "import test_gateway"} for path in seeds[1:]),
+        ]
+        imports = source_links(sources)
+        self.assertEqual(sum(link.source == anchor and link.target in seeds for link in imports), 12)
+        obs, sha, read = _native()
+        failure = native_failure(SUBJECT, obs, diagnostic_sha256=sha, diagnostic_kind="assertion_report",
+                                 read_blob=read)
+        plan = _repair(
+            failures=tuple(replace(failure, path=path) for path in seeds), prior_paths=seeds, required_paths=(),
+            allowed={path: "1" * 64 for path in (*seeds, "contract.md")},
+            links=(*imports, EvidenceLink(anchor, "contract.md", "contract")),
+        )
+        self.assertEqual(plan.priority_paths, (*sorted(seeds), "contract.md"))
+
     def test_selected_context_callback_annotations_resolve_at_runtime(self):
         from code_sensei.staged_context import SelectedContext
 
@@ -233,6 +253,71 @@ class RepairEvidenceTests(unittest.TestCase):
         with self.assertRaises(CodeSenseiError) as problem:
             native_failure(SUBJECT, obs, diagnostic_sha256=sha, diagnostic_kind="assertion_report", read_blob=read)
         self.assertEqual(problem.exception.code, "repair_failure_invalid")
+
+    def test_native_and_qa_compare_only_asserted_location_fields(self):
+        site = {"path": "test_gateway.py"}
+
+        def failure(producer, expected, observed):
+            if producer == "qa":
+                store, reference = _peer_record(producer="qa", qa_values=(expected, observed))
+                return peer_failure(store, SUBJECT, reference)
+            obs, sha, read = _native(expected=expected, observed=observed)
+            return native_failure(SUBJECT, obs, diagnostic_sha256=sha, diagnostic_kind="assertion_report",
+                                  read_blob=read)
+
+        for producer in ("native", "qa"):
+            with self.subTest(producer=producer):
+                expectation = {"count": 1, "location": site}
+                observed = {"count": 1, "location": {**site, "line": 4, "symbol": "test_fetch"}}
+                with self.assertRaises(CodeSenseiError) as refused:
+                    failure(producer, expectation, observed)
+                reason = "repair_failure_invalid" if producer == "native" else "repair_finding_unavailable"
+                self.assertEqual(refused.exception.code, reason)
+
+                first = failure(producer, expectation, {**observed, "count": 2})
+                moved = {"count": 2, "location": {**site, "line": 8, "symbol": "test_fetch"}}
+                repeated = failure(producer, expectation, moved)
+                self.assertEqual((first.line, repeated.line), (4, 8))
+                self.assertEqual(repeated.observed_digest, digest(moved))
+                self.assertNotEqual(first.observed_digest, repeated.observed_digest)
+                original = _repair(failures=(first,))
+                same = _repair(failures=(repeated,), previous_signature=original.signature)
+                self.assertEqual((same.status, same.reason), ("hold", "repair_evidence_unchanged"))
+
+                expects_line = {**expectation, "location": {**site, "line": 1}}
+                first = _repair(failures=(failure(producer, expects_line, observed),))
+                changed = _repair(
+                    failures=(failure(producer, expects_line, {**moved, "count": 1}),),
+                    previous_signature=first.signature,
+                )
+                self.assertEqual(changed.status, "ready")
+                self.assertNotEqual(changed.signature, first.signature)
+                wrong_type = {**observed, "location": {**site, "line": True}}
+                self.assertEqual(_repair(failures=(failure(producer, expects_line, wrong_type),)).status, "ready")
+
+    def test_qa_fallback_repair_path_anchors_without_changing_the_comparison(self):
+        def failure(expected, observed):
+            store, reference = _peer_record(producer="qa", qa_values=(expected, observed))
+            return peer_failure(store, SUBJECT, reference)
+
+        path = "gateway.py"
+        expected = {"count": 1}
+        with self.assertRaises(CodeSenseiError) as refused:
+            failure(expected, {**expected, "repair_path": path})
+        self.assertEqual(refused.exception.code, "repair_finding_unavailable")
+
+        payload = {"count": 2, "repair_path": path}
+        fallback = failure(expected, payload)
+        explicit = failure(expected, {"count": 2, "location": {"path": path}})
+        self.assertEqual((fallback.path, explicit.path), (path, path))
+        self.assertEqual(fallback.observed_digest, digest(payload))
+        self.assertNotEqual(fallback.observed_digest, explicit.observed_digest)
+        original = _repair(failures=(fallback,))
+        repeated = _repair(failures=(explicit,), previous_signature=original.signature)
+        self.assertEqual((repeated.status, repeated.reason), ("hold", "repair_evidence_unchanged"))
+
+        asserted = failure({**expected, "repair_path": "test_gateway.py"}, {**expected, "repair_path": path})
+        self.assertEqual(_repair(failures=(asserted,)).status, "ready")
 
     def test_nested_json_booleans_and_numbers_are_distinct_assertion_values(self):
         expected = {"settings": [{"enabled": True}]}
