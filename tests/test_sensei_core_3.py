@@ -1,0 +1,397 @@
+"""Offline conformance at the owned HTTP process and sharing sinks."""
+
+import copy
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
+from email.message import Message
+import io
+import json
+import os
+from pathlib import Path
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest import mock
+import uuid
+
+from code_sensei import autofix, local_provider_runtime, staged_api, staged_cli, staged_runner
+from code_sensei.errors import CodeSenseiError
+from code_sensei.outbound_privacy import outbound_privacy
+from code_sensei.session_sharing import SessionOwnershipRegistry, SharingLedger, SharingPolicy, export_selected
+from code_sensei.staged_runner import _live_cache_key, reconcile_staged_workflow, run_staged_workflow
+from code_sensei.staged_workflow import STAGE_CONFIG_SCHEMA_V2
+from code_sensei.store import Store
+from test_session_sharing import _grant, _NOW
+from test_staged_runner import _init_repo, _task
+
+EMAIL = "canary.person@example.test"
+PHONE = "+1 202-555-0109"
+IDENTIFIER = "synthetic-customer-417"
+CREDENTIAL = "fixture-only-credential-0123"
+PRIVATE_KEY = "-----BEGIN PRIVATE KEY-----\nfixture-canary-only\n-----END PRIVATE KEY-----"
+SPLIT = {"email_local": "synthetic-split", "email_domain": "example.test"}
+CANARIES = (EMAIL, PHONE, IDENTIFIER, CREDENTIAL, PRIVATE_KEY, SPLIT["email_local"])
+SCHEMA = {"type": "object", "properties": {"summary": {"type": "string"}}}
+MODELS = {"openai": "fixture-model", "openrouter": "deepseek/fixture", "gemini": "fixture-model",
+          "cloud-ollama": "fixture-model"}
+
+
+class _Screen:
+    """Synthetic recognizers and task-local labels independent of product patterns."""
+
+    def __init__(self):
+        self.namespace = uuid.uuid4().hex
+        self.aliases = {}
+        self.output = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.aliases.clear()
+
+    def _alias(self, value):
+        return self.aliases.setdefault(value, f"[fixture-{self.namespace}-{len(self.aliases)}]")
+
+    def _project(self, value):
+        if isinstance(value, str):
+            for canary in CANARIES:
+                if canary in value:
+                    value = value.replace(canary, self._alias(canary))
+            return value
+        if isinstance(value, list):
+            return [self._project(child) for child in value]
+        if isinstance(value, dict):
+            children = {key: self._project(child) for key, child in value.items()}
+            if all(value.get(key) == child for key, child in SPLIT.items()):
+                children.update(email_local=self._alias(EMAIL), email_domain="[masked]")
+            return children
+        return value
+
+    def sanitize(self, packet, *, native_action):
+        assert native_action == "continue"
+        self.output = self._project(packet)
+        return self.output
+
+    @staticmethod
+    def clean(packet, *, policy, native_action):
+        assert native_action == "continue"
+        encoded = json.dumps(packet, ensure_ascii=False)
+        if any(canary in encoded for canary in (*CANARIES, "fixture-canary-only")):
+            raise ValueError("synthetic sensitive input detected")
+
+
+def _reply(provider, model, output):
+    encoded = json.dumps(output)
+    message = {"role": "assistant", "content": encoded}
+    if provider == "openai":
+        return {
+            "object": "response", "status": "completed", "model": model,
+            "output": [{"type": "message", "role": "assistant", "status": "completed",
+                        "content": [{"type": "output_text", "text": encoded}]}],
+        }
+    if provider == "gemini":
+        return {"modelVersion": model, "candidates": [{"finishReason": "STOP", "content": {
+            "role": "model", "parts": [{"text": encoded}],
+        }}]}
+    if provider == "openrouter":
+        return {"model": model, "provider": "DeepSeek", "choices": [{"finish_reason": "stop", "message": message}]}
+    return {"model": model, "done": True, "done_reason": "stop", "message": message}
+
+
+class _HTTP:
+    """Drive the real HTTP worker without opening a socket or starting a child."""
+
+    def __init__(self, output=lambda _body: {"summary": "clean"}):
+        self.output = output
+        self.launches = []
+        self.requests = []
+
+    def run(self, argv, *, stdin, on_spawn, _capture_private_output, **_kwargs):
+        self.launches.append((argv, stdin))
+        on_spawn(None)
+        packet = json.loads(stdin)
+        incoming, outgoing = io.BytesIO(stdin), io.BytesIO()
+        connection = mock.Mock()
+        response = mock.MagicMock(status=200, chunked=False)
+        response.__enter__.return_value = response
+        connection.getresponse.return_value = response
+
+        def post(method, target, data, headers):
+            body = json.loads(data)
+            self.requests.append((method, target, data, headers))
+            answer = json.dumps(_reply(packet["provider"], packet["model"], self.output(body))).encode()
+            response.length = len(answer)
+            response.headers = Message()
+            response.headers["Content-Length"] = str(len(answer))
+            response.read.return_value = answer
+
+        connection.request.side_effect = post
+        with mock.patch.object(staged_api.http.client, "HTTPSConnection", return_value=connection), \
+                mock.patch.object(staged_api.sys, "stdin", SimpleNamespace(buffer=incoming)), \
+                mock.patch.object(staged_api.sys, "stdout", SimpleNamespace(buffer=outgoing)):
+            exit_code = staged_api._http_worker()
+        stdout = outgoing.getvalue()
+        _capture_private_output(stdout, b"")
+        return SimpleNamespace(exit_code=exit_code, stdout=stdout, stderr=b"", timed_out=False, cancelled=False,
+                               output_limited=False, termination_confirmed=True, group_termination_confirmed=True)
+
+
+class FinalPrivacyTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(mock.patch.dict(os.environ, {
+            adapter.credential: "local-fake-authentication" for adapter in staged_api.API_ROUTES.values()
+        }))
+
+    def dispatch(self, provider="openai", *, prompt="fixture prompt", **kwargs):
+        return staged_api.dispatch_stage_api(
+            provider, MODELS[provider], prompt, kwargs.pop("schema", SCHEMA), timeout_seconds=5,
+            max_input_bytes=kwargs.pop("max_input_bytes", 8192),
+            upstream="deepseek" if provider == "openrouter" else None, **kwargs,
+        )
+
+    def test_final_http_and_process_bytes_are_projected_with_task_local_labels(self):
+        peer = _HTTP()
+        payload = {"summary": EMAIL, "code": "def add(x, y): return x + y",
+                   "notes": [PHONE, IDENTIFIER, CREDENTIAL, PRIVATE_KEY, SPLIT]}
+        original = copy.deepcopy(payload)
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with mock.patch.object(staged_api, "run_bounded", side_effect=peer.run), \
+                redirect_stdout(stdout), redirect_stderr(stderr):
+            for _ in range(2):
+                screen = _Screen()
+                with outbound_privacy(screen, require_clean=screen.clean) as counters:
+                    for provider in MODELS:
+                        self.dispatch(provider, privacy_input=payload, render_input=json.dumps)
+                self.assertEqual((counters.projected, counters.changed, counters.verified), (8, 4, 12))
+        self.assertEqual(payload, original)
+        self.assertEqual(len(peer.requests), 8)
+        self.assertEqual(len(peer.launches), 8)
+        for (_, target, data, headers), (argv, process_input) in zip(peer.requests, peer.launches):
+            for canary in CANARIES:
+                self.assertNotIn(canary.encode(), data)
+                self.assertNotIn(canary.encode(), process_input)
+            self.assertNotIn(b"fixture-canary-only", data)
+            self.assertIn(b"def add(x, y): return x + y", data)
+            self.assertNotIn("local-fake-authentication", " ".join(argv) + target)
+            self.assertNotIn(b"local-fake-authentication", data)
+            self.assertTrue(any("local-fake-authentication" in value for value in headers.values()))
+        self.assertIn(b"[masked]", peer.requests[0][2])
+        first = json.loads(json.loads(peer.requests[0][2])["input"])["summary"]
+        fourth = json.loads(json.loads(peer.requests[4][2])["input"])["summary"]
+        self.assertNotEqual(first, fourth)
+        for _, _, data, _ in peer.requests[0:4]:
+            self.assertIn(first.encode(), data)
+            self.assertNotIn(fourth.encode(), data)
+        self.assertEqual(stdout.getvalue() + stderr.getvalue(), "")
+
+    def test_filter_errors_capacity_strict_native_and_mutation_never_launch(self):
+        def broken(_packet, *, native_action):
+            raise ValueError(EMAIL)
+
+        def oversized(_packet, *, native_action):
+            return {"prompt": "x" * 32768}
+
+        def mutate(packet, *, policy, native_action):
+            if "body" in packet:
+                packet["body"]["input"] = EMAIL
+
+        for name, sanitize, require_clean, kwargs, expected in (
+            ("recognizer", broken, _Screen.clean, {}, "outbound_privacy_unavailable"),
+            ("size", oversized, _Screen.clean, {}, "stage_input_capacity"),
+            ("strict", _Screen().sanitize, _Screen.clean, {"allow_privacy_projection": False},
+             "outbound_privacy_rejected"),
+            ("final mutation", _Screen().sanitize, mutate, {}, "outbound_privacy_changed"),
+            ("invalid output", lambda *_a, **_kw: {"prompt": [EMAIL]}, _Screen.clean, {},
+             "outbound_privacy_rejected"),
+        ):
+            with self.subTest(name=name), mock.patch.object(staged_api, "run_bounded") as owner, \
+                    outbound_privacy(nullcontext(SimpleNamespace(sanitize=sanitize)), require_clean=require_clean):
+                with self.assertRaises(CodeSenseiError) as caught:
+                    self.dispatch(prompt=EMAIL, **kwargs)
+                self.assertEqual(caught.exception.code, expected)
+                self.assertEqual(caught.exception.effect_outcome, "not_sent")
+                self.assertNotIn(EMAIL, str(caught.exception))
+                self.assertIsNone(caught.exception.__cause__)
+                owner.assert_not_called()
+
+    def test_recheck_grant_at_process_gate_holds_before_http(self):
+        screen, peer = _Screen(), _HTTP()
+        allowed = True
+
+        def run(*args, **kwargs):
+            nonlocal allowed
+            allowed = False
+            return peer.run(*args, **kwargs)
+
+        with mock.patch.object(staged_api, "run_bounded", side_effect=run), \
+                outbound_privacy(screen, require_clean=screen.clean, authorize=lambda _c, _d: allowed):
+            with self.assertRaises(CodeSenseiError) as caught:
+                self.dispatch()
+        self.assertEqual(caught.exception.code, "outbound_privacy_grant_changed")
+        self.assertEqual(len(peer.launches), 1)
+        self.assertEqual(peer.requests, [])
+
+    def test_response_refusal_is_post_send_and_does_not_retry(self):
+        screen, peer = _Screen(), _HTTP(lambda _body: {"summary": EMAIL})
+        with mock.patch.object(staged_api, "run_bounded", side_effect=peer.run), \
+                outbound_privacy(screen, require_clean=screen.clean):
+            with self.assertRaises(CodeSenseiError) as caught:
+                self.dispatch()
+        self.assertEqual(caught.exception.code, "outbound_privacy_rejected")
+        self.assertEqual(caught.exception.effect_outcome, "unknown")
+        self.assertNotIn(EMAIL, str(caught.exception))
+        self.assertEqual(len(peer.requests), 1)
+
+    def test_full_staged_run_covers_planner_coder_review_and_repair(self):
+        seen = []
+
+        def answer(body):
+            packet = json.loads(body["input"].split("STAGE_INPUT_ENVELOPE_JSON:\n", 1)[1])
+            stage = packet["stage"]
+            seen.append(stage)
+            if stage == "ImplementationPlanner":
+                return {"summary": "Fix addition", "scope_summary": ["src/calc.py"], "risks": [],
+                        "steps": [{"step_id": "fix-add", "description": "Add the operands", "order": 1,
+                                   "target_paths": ["src/calc.py"], "verification_checks": ["unit-calc"]}]}
+            if stage == "Coder":
+                first = seen.count("Coder") == 1
+                self.assertEqual(packet["payload"]["targeted_diagnostic"] is None, first)
+                operator = "-" if first else "+"
+                source = f"def add(a: int, b: int) -> int:\n    return a {operator} b + 0\n"
+                return {"summary": "Fix addition", "changes": [{"path": "src/calc.py", "content": source}],
+                        "claimed_steps": ["fix-add"], "claimed_outcomes": ["ac-add-sum"],
+                        "claimed_effects": ["modify"], "claimed_checks": [], "unresolved_work": []}
+            return {"summary": "No blocking findings", "clean": True, "findings": []}
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="cs-final-privacy-")))
+        repo, base = _init_repo(root, with_secret=True)
+        original = (repo / "src/calc.py").read_bytes()
+        store = self.enterContext(Store(root / "state"))
+        task = _task()
+        task["goal"] += f" Reference {IDENTIFIER}."
+        route = {"provider": "openai", "model": MODELS["openai"], "profile_id": staged_api.API_ROUTES["openai"].profile,
+                 "qualified": True, "route_mode": "live_provider", "capabilities": ["plan", "edit", "review"]}
+        config = {"schema": STAGE_CONFIG_SCHEMA_V2, "default_route": route}
+        run_id = str(uuid.uuid4())
+        peer, screen = _HTTP(answer), _Screen()
+        with mock.patch.object(staged_api, "run_bounded", side_effect=peer.run), \
+                outbound_privacy(screen, require_clean=screen.clean):
+            result = run_staged_workflow(store, repository=repo, base_commit=base, config=config,
+                                         task=task, run_id=run_id, operation_key="protected-run")
+        self.assertEqual(seen, ["ImplementationPlanner", "Coder", "SelfReviewer", "Coder", "SelfReviewer"])
+        self.assertTrue(result["verified_pass"])
+        self.assertFalse(result["handoff"]["delivery_authorized"])
+        self.assertIsNone(store.setting(_live_cache_key(run_id)))
+        with mock.patch.object(staged_api, "run_bounded") as owner:
+            replay = run_staged_workflow(store, repository=repo, base_commit=base, config=config,
+                                         task=task, run_id=run_id, operation_key="protected-run")
+            owner.assert_not_called()
+        self.assertTrue(replay["replayed"])
+        self.assertEqual((repo / "src/calc.py").read_bytes(), original)
+        for _, _, body, _ in peer.requests:
+            self.assertNotIn(IDENTIFIER.encode(), body)
+            self.assertNotIn(b"owner@example.org", body)
+
+    def test_opaque_subprocess_routes_hold_before_side_effects(self):
+        screen = _Screen()
+        with outbound_privacy(screen, require_clean=screen.clean), \
+                mock.patch.object(staged_cli, "run_bounded") as process_owner:
+            for unavailable in (
+                lambda: staged_cli.dispatch_stage_cli("gemini-cli", "fixture", "", SCHEMA, timeout_seconds=5,
+                                                       max_input_bytes=4096, effort=None),
+                lambda: staged_cli.dispatch_stage_cli("muse", "fixture", "", SCHEMA, timeout_seconds=5,
+                                                       max_input_bytes=4096, effort=None),
+                lambda: staged_runner._dispatch_codex(stage="Coder", model="fixture", envelope={}, timeout_seconds=5),
+                lambda: staged_runner._dispatch_claude_code(stage="Coder", model="fixture", envelope={}, timeout_seconds=5),
+                lambda: local_provider_runtime.run(None, "codex", request={}),
+                lambda: autofix.propose(None, {}, repository="."),
+            ):
+                with self.assertRaises(CodeSenseiError) as caught:
+                    unavailable()
+                self.assertEqual(caught.exception.code, "outbound_privacy_unsupported")
+            process_owner.assert_not_called()
+
+    def test_downgrade_of_interrupted_stage_is_refused(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="cs-privacy-downgrade-")))
+        repo, base = _init_repo(root)
+        store = self.enterContext(Store(root / "state"))
+        route = {"provider": "openai", "model": MODELS["openai"], "profile_id": staged_api.API_ROUTES["openai"].profile,
+                 "qualified": True, "route_mode": "live_provider", "capabilities": ["plan", "edit", "review"]}
+        args = dict(repository=repo, base_commit=base, config={"schema": STAGE_CONFIG_SCHEMA_V2, "default_route": route},
+                    task=_task(), run_id=str(uuid.uuid4()), operation_key="protected-interrupted")
+        screen = _Screen()
+        screen.sanitize = mock.Mock(side_effect=ValueError(EMAIL))
+        with mock.patch.object(staged_api, "run_bounded") as owner:
+            with outbound_privacy(screen, require_clean=screen.clean), self.assertRaises(CodeSenseiError):
+                run_staged_workflow(store, **args)
+            for operation in (run_staged_workflow, reconcile_staged_workflow):
+                with self.assertRaises(CodeSenseiError) as caught:
+                    operation(store, **args)
+                self.assertEqual(caught.exception.code, "outbound_privacy_recovery_required")
+            owner.assert_not_called()
+
+
+class FinalHandoffTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="cs-privacy-handoff-")))
+        self.ledger = SharingLedger(ledger_path=self.root / "ledger.json")
+
+    def export(self, grant, payloads, *, allow_changes=True):
+        return export_selected(
+            policy=SharingPolicy(enabled=True, approved_destinations=frozenset({"dest-alpha"})),
+            grant=grant, payloads=payloads, target_cli_name="claude-code", target_cli_version="2.0.0",
+            requested_destination="dest-alpha", requested_owner="owner-alice", worker_id="worker-1",
+            ownership=SessionOwnershipRegistry(), ledger=self.ledger, now_utc=_NOW, sanitize_and_continue=allow_changes,
+        )
+
+    def test_nested_splits_and_export_wire_are_screened(self):
+        data = json.dumps({"notes": [IDENTIFIER, {"contact": SPLIT}], "code": "return x + y"}).encode()
+        original = {"art-1": data}
+        grant, screen = _grant(data), _Screen()
+        with outbound_privacy(screen, require_clean=screen.clean):
+            result = self.export(grant, original)
+        self.assertEqual(original["art-1"], data)
+        self.assertEqual(result["items"][0]["sha256"], grant.selected_content[0].sha256)
+        self.assertFalse(result["tool_approval"])
+        content = result["items"][0]["content"]
+        self.assertIn("return x + y", content)
+        self.assertNotIn(IDENTIFIER, content)
+        self.assertNotIn(SPLIT["email_local"], content)
+        self.assertNotIn(IDENTIFIER, (self.root / "ledger.json").read_text())
+
+    def test_unavailable_attachment_and_native_strict_mode_refuse_without_export(self):
+        screen = _Screen()
+        with outbound_privacy(screen, require_clean=screen.clean):
+            for grant, supplied, allow, expected in (
+                (_grant(b"some text"), {}, True, "execution_sharing_unauthorized"),
+                (_grant(b"\xff"), {"art-1": b"\xff"}, True, "outbound_privacy_unavailable"),
+                (_grant(IDENTIFIER.encode()), {"art-1": IDENTIFIER.encode()}, False, "outbound_privacy_rejected"),
+                (_grant(b"native", mode="native-continuation", kind="native_session"), {"art-1": b"native"},
+                 True, "outbound_privacy_unsupported"),
+            ):
+                with self.subTest(code=expected), self.assertRaises(CodeSenseiError) as caught:
+                    self.export(grant, supplied, allow_changes=allow)
+                self.assertEqual(caught.exception.code, expected)
+        self.assertEqual(self.ledger.entries(), ())
+
+    def test_scope_cannot_be_reused_for_a_different_export_grant(self):
+        data, screen = b"clean data", _Screen()
+        with outbound_privacy(screen, require_clean=screen.clean):
+            self.export(_grant(data), {"art-1": data})
+            with self.assertRaises(CodeSenseiError) as caught:
+                self.export(_grant(data, grant_id="share-other"), {"art-1": data})
+        self.assertEqual(caught.exception.code, "outbound_privacy_task_changed")
+        self.assertEqual(len(self.ledger.entries()), 1)
+
+    def test_revocation_during_final_verification_prevents_export(self):
+        data = b"clean text"
+        grant, screen = _grant(data), _Screen()
+
+        def verify(packet, *, policy, native_action):
+            if packet.get("kind") == "authorized_session_export":
+                self.ledger.revoke(grant, revoked_by="fixture", reason="grant changed", at="2026-12-21T07:50:00Z")
+
+        with outbound_privacy(screen, require_clean=verify), self.assertRaises(CodeSenseiError) as caught:
+            self.export(grant, {"art-1": data})
+        self.assertEqual(caught.exception.code, "execution_sharing_unauthorized")
+        self.assertEqual([entry.event for entry in self.ledger.entries()], ["revoked"])

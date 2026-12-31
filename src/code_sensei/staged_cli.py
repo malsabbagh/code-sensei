@@ -11,6 +11,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+from .outbound_privacy import refuse_opaque_outbound
 from .errors import CodeSenseiError
 from .muse_wire import native_argv_v1, new_session_id_v1, session_records_v1
 from .process import ProcessBoundaryError, fingerprint, minimal_environment, run_bounded
@@ -161,6 +162,7 @@ def dispatch_stage_cli(
     provider: str, model: str, prompt: str, schema: dict[str, Any], *, timeout_seconds: int,
     max_input_bytes: int, effort: str | None,
 ) -> dict[str, Any]:
+    refuse_opaque_outbound()
     validate_cli_contract(provider, model, effort)
     pin = native_cli_binding(provider)
     _check_pin(pin)

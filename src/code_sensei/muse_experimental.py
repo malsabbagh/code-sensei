@@ -15,6 +15,7 @@ import re
 import sys
 import subprocess
 
+from .outbound_privacy import refuse_opaque_outbound
 from . import supervised_pilot as pilot
 from . import muse_response_schema as schema
 from .artifact_io import read_regular, _file_state, _parent, _regular, _unchanged_directories
@@ -812,6 +813,7 @@ def _claim(store, bundle_root, manifest, record):
 
 
 def run(store, *, bundle=None, request=None, output=None, _successor=None):
+    refuse_opaque_outbound()
     config = _configuration(store)
     if sys.platform != "darwin":
         _fail("provider_platform_unsupported", "The current native Muse owner supports macOS.")
