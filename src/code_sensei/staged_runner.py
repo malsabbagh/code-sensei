@@ -5127,7 +5127,7 @@ def _run_staged_workflow(
                 else:
                     last_repair_trigger = None
                 if selected_execution is not None and attempt >= repair_limit:
-                    repair_blocked_reason = "repair_budget_exhausted"
+                    repair_blocked_reason = repair_blocked_reason or "repair_budget_exhausted"
                     if sr_repair_needed or not repairable_mandatory_failures:
                         repair_needed = True
                         break
