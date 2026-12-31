@@ -1,0 +1,176 @@
+"""Golden and adversarial vectors for the standalone context records."""
+from __future__ import annotations
+
+import copy
+import json
+import unittest
+from importlib.resources import files
+from pathlib import Path
+
+from jsonschema import Draft202012Validator
+
+from code_sensei.context_contracts import ContextRequest, PinnedFile, PinnedInventory, SelectionManifest
+from code_sensei.errors import CodeSenseiError
+from code_sensei.validation import digest, loads
+
+FIXTURES = Path(__file__).parent / "fixtures" / "context-v1"
+
+
+class ContextContractTests(unittest.TestCase):
+    def setUp(self):
+        self.request_doc = loads((FIXTURES / "request.json").read_bytes())
+        self.manifest_doc = loads((FIXTURES / "manifest.json").read_bytes())
+        self.request = ContextRequest(self.request_doc)
+        self.files = {"src/service.py": PinnedFile("a" * 64, 24), "src/client.py": None,
+                      "tests/test_service.py": PinnedFile("b" * 64, 32)}
+
+    def inventory(self):
+        return PinnedInventory("app", "1" * 40, "2" * 40, self.files)
+
+    def request_body(self, **changes):
+        return {**{k: copy.deepcopy(v) for k, v in self.request_doc.items() if k != "digest"}, **changes}
+
+    def rows(self):
+        return [{k: v for k, v in row.items() if k != "id"} for row in self.manifest_doc["evidence"]]
+
+    def seal(self, evidence=None, request=None):
+        return SelectionManifest.seal(self.rows() if evidence is None else evidence,
+                                      request=request or self.request, inventory=self.inventory())
+
+    def test_golden_round_trip_and_package_resources(self):
+        self.assertEqual(self.request.to_document(), self.request_doc)
+        self.assertEqual(self.request_doc["digest"], "f00f1cc8a86db7755c5c4840fb6057e22725617eb4770d700e377216f1c19b36")
+        result = SelectionManifest(self.manifest_doc, request=self.request, inventory=self.inventory())
+        self.assertEqual(result, self.seal())
+        self.assertEqual(result.to_document(), self.manifest_doc)
+        self.assertEqual(self.manifest_doc["digest"], "066836bc2f37cd1685ebf4593fed99b07f42338baa03aa00a7cca5abe50db5bd")
+        result.require_ready()
+        directory = files("code_sensei.resources").joinpath("schemas", "context-v1")
+        for name, example in (("context-request", self.request_doc), ("selection-manifest", self.manifest_doc)):
+            schema = loads(directory.joinpath(name + ".schema.json").read_bytes())
+            Draft202012Validator.check_schema(schema)
+            Draft202012Validator(schema).validate(example)
+
+    def test_canonical_order_and_identity_boundaries(self):
+        reordered = {key: list(reversed(value)) if isinstance(value, list) else value
+                     for key, value in reversed(list(self.request_doc.items()))}
+        self.assertEqual(ContextRequest(reordered), self.request)
+        reordered = {**self.manifest_doc, "evidence": list(reversed(self.manifest_doc["evidence"]))}
+        result = SelectionManifest(reordered, request=self.request, inventory=self.inventory())
+        for _runtime in ({"cache_hit": True, "elapsed_ms": 1, "wire_digest": "1" * 64},
+                         {"cache_hit": False, "elapsed_ms": 8, "wire_digest": "f" * 64}):
+            self.assertEqual(result.to_document(), self.manifest_doc)
+
+        for changes in ({"task_digest": "e" * 64}, {"acceptance_digest": "e" * 64}, {"attempt": 2},
+                        {"stage": "ImplementationPlanner"},
+                        {"policy": {"digest": "e" * 64, "scope_digest": "6" * 64}},
+                        {"input_refs": [{"port": "plan", "digest": "e" * 64}]}):
+            with self.subTest(changes=changes):
+                altered = ContextRequest.seal(self.request_body(**changes))
+                self.assertNotEqual(altered, self.request)
+                self.assertNotEqual(self.seal(request=altered), result)
+
+        changed = self.rows()
+        test = next(row for row in changed if row["path"] == "tests/test_service.py")
+        test.update(sha256="e" * 64)
+        self.files[test["path"]] = PinnedFile("e" * 64, 32)
+        self.assertNotEqual(self.seal(changed), result)
+        test.update(disposition="excluded", sha256=None, bytes=0, reason="not_selected", coverage="omitted")
+        self.assertNotEqual(self.seal(changed), result)
+
+    def test_rejects_unknown_types_ambiguous_or_unauthorized_scope(self):
+        for changes in (
+            {"debug": "private"}, {"budget": {**self.request_doc["budget"], "debug": "private"}}, {"attempt": True},
+            {"candidates": ["src/service.py", "src/service.py"]}, {"read_scopes": ["src", "src/"]},
+            {"candidates": ["src/service.py", "other/private.py"]}, {"required_reads": ["other/private.py"]},
+            {"candidates": ["src/service.py", "../private.py"]}, {"candidates": ["/private/file", "src/service.py"]},
+            {"candidates": ["C:/private/file", "src/service.py"]}, {"include_hints": ["src/other.py"]},
+            {"edit_targets": [{"path": "src/", "operation": "modify"}]}, {"write_scopes": ["src/", "other/"]},
+            {"read_scopes": ["src/a/../", "tests/"]}, {"mode": "full"},
+            {"index": {**self.request_doc["index"], "interface": "sensei.knowledge/0"}},
+        ):
+            with self.subTest(changes=changes), self.assertRaises(CodeSenseiError) as error:
+                ContextRequest.seal(self.request_body(**changes))
+            self.assertNotIn("private", str(error.exception.to_dict()))
+        with self.assertRaises(CodeSenseiError):
+            loads(b'{"mode":"full","mode":"selected"}')
+
+    def test_rejects_forged_request_row_manifest_and_pins(self):
+        with self.assertRaisesRegex(CodeSenseiError, "canonical record"):
+            ContextRequest({**self.request_doc, "policy": {"digest": "0" * 64, "scope_digest": "6" * 64}})
+        with self.assertRaisesRegex(CodeSenseiError, "canonical record"):
+            SelectionManifest({**self.manifest_doc, "digest": "0" * 64}, request=self.request, inventory=self.inventory())
+        altered = copy.deepcopy(self.manifest_doc)
+        altered["evidence"][0]["id"] = "0" * 64
+        altered["digest"] = digest(altered)
+        with self.assertRaisesRegex(CodeSenseiError, "canonical row"):
+            SelectionManifest(altered, request=self.request, inventory=self.inventory())
+        with self.assertRaisesRegex(CodeSenseiError, "pinned request subject"):
+            SelectionManifest(self.manifest_doc, request=self.request,
+                              inventory=PinnedInventory("app", "1" * 40, "9" * 40, self.files))
+        self.files["src/service.py"] = PinnedFile("0" * 64, 24)
+        with self.assertRaisesRegex(CodeSenseiError, "complete pinned source"):
+            self.seal()
+
+    def test_required_and_edit_coverage_is_independently_checked(self):
+        for occupied in ("src/report.py", "src/report.py/existing", "src"):
+            with self.subTest(occupied=occupied), self.assertRaisesRegex(CodeSenseiError, "new-file target"):
+                self.files[occupied] = None
+                try:
+                    self.seal()
+                finally:
+                    del self.files[occupied]
+        request = ContextRequest.seal(self.request_body(required_reads=["src/"]))
+        self.files["src/ignored.py"] = None
+        with self.assertRaisesRegex(CodeSenseiError, "candidate set omits"):
+            self.seal(request=request)
+        rows = self.rows()
+        service = next(row for row in rows if row["path"] == "src/service.py")
+        service.update(disposition="excluded", sha256=None, bytes=0, reason="not_selected", coverage="omitted")
+        with self.assertRaisesRegex(CodeSenseiError, "cannot be excluded"):
+            self.seal(rows)
+        service.update(disposition="missing", reason="source_unavailable", coverage="unavailable")
+        result = self.seal(rows)
+        self.assertEqual(result.redacted()["outcome"], "needs_evidence")
+        with self.assertRaises(CodeSenseiError) as error:
+            result.require_ready()
+        self.assertEqual(error.exception.recovery, [{"action": "supply_required_source"}])
+        forged = {**result.to_document(), "outcome": "ready", "remediation": []}
+        forged["digest"] = digest(forged)
+        with self.assertRaisesRegex(CodeSenseiError, "reported outcome"):
+            SelectionManifest(forged, request=self.request, inventory=self.inventory())
+
+    def test_partial_and_budget_block_are_non_admissible_and_redacted(self):
+        rows = self.rows()
+        client = next(row for row in rows if row["path"] == "src/client.py")
+        client.update(disposition="missing", reason="source_unavailable", coverage="unavailable")
+        partial = self.seal(rows)
+        self.assertEqual(partial.redacted(), {"outcome": "partial", "remediation": ["supply_candidate_source"],
+                                             "counts": {"selected": 2, "excluded": 0, "missing": 1}})
+        with self.assertRaises(CodeSenseiError):
+            partial.require_ready()
+        unapproved = ContextRequest.seal(self.request_body(allow_partial=False))
+        self.assertEqual(self.seal(rows, unapproved).redacted()["outcome"], "needs_evidence")
+        small = ContextRequest.seal(self.request_body(budget={**self.request_doc["budget"], "max_source_bytes": 23}))
+        blocked = self.seal(rows, small)
+        self.assertEqual(blocked.redacted()["outcome"], "blocked")
+        self.assertNotIn("src/", json.dumps(blocked.redacted()))
+
+    def test_default_full_accounts_for_every_file_and_preserves_write_baselines(self):
+        body = self.request_body(index=None, candidates=[], include_hints=[], allow_partial=False)
+        del body["mode"]
+        request = ContextRequest.seal(body)
+        self.assertEqual(request.to_document()["mode"], "full")
+        self.files["src/client.py"] = PinnedFile("d" * 64, 8)
+        rows = self.rows()
+        with self.assertRaisesRegex(CodeSenseiError, "cannot be excluded"):
+            self.seal(rows, request)
+        for row in rows:
+            if row["path"] == "src/client.py":
+                row.update(disposition="selected", sha256="d" * 64, bytes=8, coverage="complete")
+            if row["path"] != "src/service.py":
+                row["reason"] = "full_inventory"
+        self.seal(rows, request).require_ready()
+        self.files["src/more.py"] = PinnedFile("c" * 64, 2)
+        with self.assertRaisesRegex(CodeSenseiError, "every permitted candidate"):
+            self.seal(rows, request)

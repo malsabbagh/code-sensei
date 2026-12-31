@@ -680,3 +680,10 @@ include tests/test_openai_proposal_owner.py
 include src/code_sensei/resources/llm/capabilities.json
 include src/code_sensei/resources/llm/staged-adapters-v1.json
 include tests/fixtures/llm-routing/provider-capability-v1/vectors.json
+include docs/adr/0036-context-selection.md
+include src/code_sensei/context_contracts.py
+include src/code_sensei/resources/schemas/context-v1/context-request.schema.json
+include src/code_sensei/resources/schemas/context-v1/selection-manifest.schema.json
+include tests/fixtures/context-v1/manifest.json
+include tests/fixtures/context-v1/request.json
+include tests/test_context_contracts.py
