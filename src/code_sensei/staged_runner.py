@@ -1848,6 +1848,10 @@ def _stage_dispatcher(provider: str) -> Callable[..., dict[str, Any]]:
     raise AssertionError("unreachable")
 
 
+class _StageSanitizationRejected(CodeSenseiError):
+    """The runner stopped the stage before entering a dispatcher."""
+
+
 def _invoke_stage(
     *,
     executable_pin: tuple[str, str] | None = None,
@@ -1867,7 +1871,11 @@ def _invoke_stage(
     if sanitization_mode == "reject":
         report = sanitizer.report()
         if report["redaction_count"] > 0 or report["whole_field_replacements"] > 0:
-            _refuse("sanitization_rejected", f"Outbound payload for stage {stage!r} contained sensitive data under reject mode.", exit_code=3)
+            raise _StageSanitizationRejected(
+                "sanitization_rejected",
+                f"Outbound payload for stage {stage!r} contained sensitive data under reject mode.",
+                exit_code=3,
+            )
 
     wire_schema = output_schema if output_schema is not None else STAGE_OUTPUT_SCHEMAS[stage]
     if expected_wire_sha256 is not None:
@@ -1959,7 +1967,7 @@ def _proven_stage_not_sent(
         return False
     if integration_enabled():
         return proven_no_dispatch(store, run_id, attempt_id)
-    if isinstance(exc, StageApiNotSent):
+    if isinstance(exc, (StageApiNotSent, _StageSanitizationRejected)):
         return True
     # The native API reports these failures as not_sent only before
     # dispatch or when the process owner proves the gate stayed closed.
@@ -6078,7 +6086,7 @@ def _reconcile_staged_workflow(
                         acknowledgment_state="not_sent",
                         execution_state="not_started",
                         effect_certainty="not_sent",
-                        next_safe_action="hold" if protected_reconciliation else "resume",
+                        next_safe_action="hold" if settlement_only else "resume",
                         native_operation_id=entry.get("native_operation_id"),
                         dispatched=False,
                         drop_keys=("wire_blob_sha", "finish_reason", "completion_digest", "observed_route", "usage_cost", "calls", "reason"),

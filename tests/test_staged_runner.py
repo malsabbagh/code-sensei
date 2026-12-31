@@ -3068,28 +3068,105 @@ runpy.run_module("code_sensei.staged_api", run_name="__main__")
         self.assertEqual(res["repairs_performed"], 1)
 
     def test_sanitization_reject_mode_blocks_before_model(self) -> None:
+        from code_sensei.staged_runner import _ckpt_key
+
         repo, base = _init_repo(self.root, with_secret=True)
-        invoked = False
+        executor = mock.Mock(side_effect=AssertionError("Reject mode must stop before model execution."))
+        untrusted = mock.Mock(side_effect=CodeSenseiError("sanitization_rejected", "Synthetic executor refusal."))
+        for mode, stage_executor, expected in (
+            ("reject", None, ("not_sent", "not_started", "not_sent", "hold", False)),
+            ("reject", executor, ("dispatched_unacknowledged", "running", "unknown", "reconcile", True)),
+            ("sanitize-and-continue", untrusted,
+             ("dispatched_unacknowledged", "running", "unknown", "reconcile", True)),
+        ):
+            with self.subTest(mode=mode, native=stage_executor is None):
+                run_id = str(uuid.uuid4())
+                with (mock.patch("code_sensei.staged_runner._dispatch_claude_code") as native,
+                      self.assertRaises(CodeSenseiError) as caught):
+                    run_staged_workflow(
+                        self.store,
+                        repository=repo,
+                        base_commit=base,
+                        config=_config(),
+                        task=_task(),
+                        run_id=run_id,
+                        operation_key=f"op-neg-sanitize-{run_id}",
+                        sanitization_mode=mode,
+                        stage_executor=stage_executor,
+                    )
+                self.assertEqual((caught.exception.code, caught.exception.effect_outcome),
+                                 ("sanitization_rejected", "not_sent"))
+                native.assert_not_called()
+                with Store(self.root / "state") as reopened:
+                    stage = reopened.setting(_ckpt_key(run_id))["stages"]["plan"]
+                self.assertEqual(
+                    (stage["acknowledgment_state"], stage["execution_state"], stage["effect_certainty"],
+                     stage["next_safe_action"], stage["dispatched"]),
+                    expected,
+                )
+                if stage_executor is None:
+                    self.assertEqual(stage["reason"], "sanitization_rejected")
+        executor.assert_not_called()
+        untrusted.assert_called_once()
 
-        def executor(**kwargs):
-            nonlocal invoked
-            invoked = True
-            raise AssertionError("Model must not be called under reject mode when PII is present.")
+    def test_integrated_not_sent_reconciliation_preserves_hold_in_checkpoint(self):
+        from code_sensei import staged_api
+        from code_sensei.process import ProcessBoundaryError
+        from code_sensei.provider_contracts import (
+            DispatchLimits,
+            inspect_provider_usage,
+            provider_session,
+        )
+        from code_sensei.staged_runner import _ckpt_key
 
-        with self.assertRaises(CodeSenseiError) as ctx:
-            run_staged_workflow(
-                self.store,
-                repository=repo,
-                base_commit=base,
-                config=_config(),
-                task=_task(),
-                run_id=str(uuid.uuid4()),
-                operation_key="op-neg-sanitize-reject",
-                sanitization_mode="reject",
-                stage_executor=executor,
+        repo, base = _init_repo(self.root)
+        run_id = str(uuid.uuid4())
+        route = {
+            "provider": "openai", "model": "fixture-model", "profile_id": staged_api.API_ROUTES["openai"].profile,
+            "qualified": True, "route_mode": "live_provider", "capabilities": ["plan", "edit", "review"],
+            "max_output_tokens": 128,
+        }
+        args = {"repository": repo, "base_commit": base, "task": _task(), "run_id": run_id,
+                "operation_key": "integrated-not-sent",
+                "config": {"schema": STAGE_CONFIG_SCHEMA_V2, "default_route": route}}
+        adapter = mock.Mock()
+        adapter.resolve.side_effect = lambda request: request
+        adapter.require_clean.return_value = None
+        limits = DispatchLimits(max_calls=3, max_input_bytes=65536, max_response_bytes=65536, timeout_seconds=180)
+
+        def lose_outcome(*_args, on_spawn, **_kwargs):
+            on_spawn(_proc_result("").receipt)
+            raise ProcessBoundaryError("Synthetic response was lost.", effect_outcome="uncertain")
+
+        with (provider_session(self.store, run_id=run_id, adapter=adapter, limits=limits),
+              mock.patch.dict(os.environ, {"OPENAI_API_KEY": "synthetic-fixture-credential"}),
+              mock.patch.object(staged_api, "run_bounded", side_effect=lose_outcome) as owner,
+              self.assertRaises(CodeSenseiError) as caught):
+            run_staged_workflow(self.store, **args)
+        self.assertEqual(caught.exception.effect_outcome, "unknown")
+        owner.assert_called_once()
+        checkpoint = _ckpt_key(run_id)
+        original = self.store.setting(checkpoint)["stages"]["plan"]
+        self.assertEqual(original["acknowledgment_state"], "dispatched_unacknowledged")
+        self.assertEqual(inspect_provider_usage(self.store, run_id)["held"], 1)
+
+        probe = mock.Mock(return_value={"status": "not_sent", "native_operation_id": original["native_operation_id"]})
+        with (Store(self.root / "state") as reopened,
+              mock.patch.object(staged_api, "run_bounded") as dispatch):
+            for _ in range(2):
+                held = reconcile_staged_workflow(reopened, **args, original_status_probe=probe)
+                self.assertEqual((held["status"], held["reason"], held["next_safe_action"], held["new_model_calls"]),
+                                 ("held", "provider_contract_reconcile_original", "hold", 0))
+            probe.assert_called_once_with("plan", original)
+            dispatch.assert_not_called()
+            settled = reopened.setting(checkpoint)["stages"]["plan"]
+            self.assertEqual(
+                (settled["acknowledgment_state"], settled["effect_certainty"], settled["next_safe_action"],
+                 settled["dispatched"], settled["native_operation_id"]),
+                ("not_sent", "not_sent", "hold", False, original["native_operation_id"]),
             )
-        self.assertEqual(ctx.exception.code, "sanitization_rejected")
-        self.assertFalse(invoked)
+            report = inspect_provider_usage(reopened, run_id)
+            self.assertEqual((report["held"], report["not_sent"], report["acknowledged"]), (0, 1, 0))
 
     def test_claude_rejects_invalid_utf8_inside_a_successful_terminal(self):
         from dataclasses import replace
