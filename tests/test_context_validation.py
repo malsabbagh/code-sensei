@@ -191,6 +191,27 @@ class ContextValidationTests(unittest.TestCase):
                 for error in (preview_error.exception, final_error.exception):
                     self.assertEqual((error.code, error.effect_outcome), ("context_packet_invalid", "not_sent"))
 
+    def test_finalization_pins_the_provider_even_for_identical_plain_wire(self):
+        packet = self.packet(route="custom-stage-route", wire_provider="offline")
+        changed = replace(packet, wire_provider="codex")
+        plan = self.mandatory_only()
+        ready = self.preflight(plan=plan, packet=packet)
+        other = self.preflight(plan=plan, packet=changed)
+        self.assertEqual((ready.status, other.status, ready.wire_digest), ("ready", "ready", other.wire_digest))
+        options = {"sources": self.sources, "sanitizer": self.sanitizer}
+        final = finalize_context(self.subject, self.inventory, ready, packet=packet, **options)
+        self.assertEqual(final.wire, finalize_context(self.subject, self.inventory, other, packet=changed, **options).wire)
+        with self.assertRaises(CodeSenseiError) as refused:
+            finalize_context(self.subject, self.inventory, ready, packet=changed, **options)
+        self.assertEqual((refused.exception.code, refused.exception.effect_outcome),
+                         ("context_preview_not_final", "not_sent"))
+
+        inferred = self.packet()
+        inferred_preview = self.preflight(plan=plan, packet=inferred)
+        explicit = finalize_context(self.subject, self.inventory, inferred_preview,
+                                    packet=replace(inferred, wire_provider="offline"), **options)
+        self.assertEqual(explicit.wire, final.wire)
+
     def test_api_render_counts_schema_multibyte_escaping_and_redaction_expansion(self):
         self.inventory, self.sources = native(CONTENT | {CALLER: SPECIAL})
         cli_packet = self.packet()
@@ -435,6 +456,25 @@ class ContextValidationTests(unittest.TestCase):
         plan = self.plan(approved_rules=(rule,), signals=TaskSignals(
             "architecture", "Preserve caller authority.", (), required_rule_ids=(RULE,)))
         self.assertIn(POLICY, self.preflight(plan=plan, sources=self.sources).selected)
+
+    def test_adding_a_smaller_optional_alternative_keeps_the_mandatory_evidence_id(self):
+        self.assertLess(self.inventory.files[TARGET].bytes, self.inventory.files[CALLER].bytes)
+        packet = self.packet()
+        plan = self.mandatory_only()
+        obligations = (Obligation(RULE, (CALLER, TARGET)),)
+        mandatory = self.preflight(plan=plan, packet=packet, obligations=obligations)
+        self.assertEqual((mandatory.status, mandatory.selected), ("ready", (CALLER,)))
+        evidence_id = digest({"path": CALLER, "sha256": self.inventory.files[CALLER].sha256})
+        self.assertEqual(mandatory.coverage[0].evidence_id, evidence_id)
+
+        ready = self.preflight(plan=replace(plan, optional_paths=(TARGET,)), packet=packet, obligations=obligations)
+        self.assertEqual((ready.status, ready.selected), ("ready", (CALLER, TARGET)))
+        self.assertEqual(ready.coverage, mandatory.coverage)
+        final = finalize_context(self.subject, self.inventory, ready, packet=packet, sources=self.sources,
+                                 sanitizer=self.sanitizer)
+        pieces = final.envelope["payload"]["source_snippets"]
+        self.assertEqual({row["path"] for row in pieces}, {CALLER, TARGET})
+        self.assertEqual(ready.coverage[0].evidence_id, evidence_id)
 
     def test_shared_obligation_evidence_can_fit_when_individual_files_do_not(self):
         self.inventory, self.sources = native(CONTENT | {

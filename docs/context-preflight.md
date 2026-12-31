@@ -36,17 +36,21 @@ for a custom ID. Preflight and finalization hold if the renderer returns
 the wrong wire format. The host still owns route authorization.
 
 The required packet must fit before Code tries optional files. It tries
-ranked options within the original permissions in a bounded pass. Files that
-exceed the raw or wire limit are recorded as omissions. The redacted result
-reports numeric limits and remediation codes. Detailed path and evidence
-identities remain local.
+ranked options within the original permissions in a bounded pass. Code
+records which files satisfy each obligation from the mandatory cover before
+adding optional files and retains those evidence IDs through finalization.
+Files that exceed the raw or wire limit are recorded as omissions. The
+redacted result reports numeric limits and remediation codes. Detailed path
+and evidence identities remain local.
 
 If a later plan or repair diagnostic is unavailable, mark the preview
 provisional and preview again with the final inputs. For a ready result call
 `finalize_context(request, inventory, preview, packet=packet,
 sources=sources, sanitizer=session)` immediately before ordinary admission
-and dispatch. Finalization rechecks the selection manifest and actual wire
-against the preview using the task session. A changed route or packet holds.
+and dispatch. Finalization rechecks the selection manifest, resolved wire
+provider and actual wire against the preview using the task session. A changed
+route, provider or packet holds, even when a provider change leaves the wire
+bytes identical.
 The caller owns the launch and passes forward the checked packet. The
 opt-in preview currently supports the built-in task sanitizer without custom
 restriction hooks. A custom sanitizer requires an explicit isolated-preview
