@@ -3942,6 +3942,21 @@ runpy.run_module("code_sensei.staged_api", run_name="__main__")
 
 
 class SelectedStageRunnerTest(unittest.TestCase):
+    def test_custom_route_keeps_resolved_wire_provider(self):
+        from code_sensei.staged_runner import _selected_stage_input
+
+        selection = mock.Mock()
+        selection.project.return_value.wire = b"test"
+        route = {"route_id": "private/plan", "provider": "openai",
+                 "budget": {"max_input_bytes": {"effective": 8192}}}
+        _selected_stage_input(
+            selection, self.store, "ImplementationPlanner", 1, route=route,
+            runtime={"prompt_text": "test"}, builder=mock.Mock(), source_field="source_snippets",
+            source_snippets=[], sanitizer=None,
+        )
+        packet = selection.project.call_args.kwargs["packet"]
+        self.assertEqual((packet.route, packet.wire_provider), ("private/plan", "openai"))
+
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="code-role-fixture-"))).resolve()
         self.repo, _ = _init_repo(self.root, with_secret=True)

@@ -1288,7 +1288,8 @@ def _selected_stage_input(
             ADVISORY_OUTPUT_WIRE_SCHEMA if advisory else None,
         )
 
-    packet = StagePacket(route["route_id"], budget, project, render, advisory=advisory)
+    packet = StagePacket(route["route_id"], budget, project, render, advisory=advisory,
+                         wire_provider=route["provider"])
     final = selection.project(
         store, stage, attempt, packet=packet, sanitizer=sanitizer,
         repair_priority_paths=repair_priority_paths,
