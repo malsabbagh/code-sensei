@@ -708,3 +708,7 @@ include src/code_sensei/context_index.py
 include src/code_sensei/context_preflight.py
 include tests/test_context_cache.py
 include tests/test_context_validation.py
+include docs/context-qualification.md
+include evaluation/context_qualification.py
+include evaluation/context_trial.py
+include tests/test_context_qualification.py
