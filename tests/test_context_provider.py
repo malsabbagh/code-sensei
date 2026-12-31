@@ -53,6 +53,9 @@ class ConfiguredVisibilityTests(unittest.TestCase):
             | {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}, clear=True)
         environment.start()
         self.addCleanup(environment.stop)
+        # A clock-dependent commit ID can contain a card-like run of digits.
+        # Keep these visibility fixtures reproducible under the real sanitizer.
+        os.environ["GIT_AUTHOR_DATE"] = os.environ["GIT_COMMITTER_DATE"] = "2000-01-01T00:00:00+0000"
         self.git(self.repo, "init", "--template=", "-b", "main")
         self.git(self.repo, "config", "user.name", "Synthetic Tester")
         self.git(self.repo, "config", "user.email", "synthetic@example.invalid")
