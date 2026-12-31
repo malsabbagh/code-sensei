@@ -520,8 +520,8 @@ elif which == "after_subject":
     autofix._Binding.reserve = reserve
 elif which == "claim":
     original = owner._claim
-    def claim(*args):
-        original(*args)
+    def claim(*args, **kwargs):
+        original(*args, **kwargs)
         interrupt()
     owner._claim = claim
 elif which == "bytes":
