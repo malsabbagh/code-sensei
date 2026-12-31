@@ -58,6 +58,8 @@ class PlannerWireFixtures:
                 wire = self._planner_wire(row, paths=sorted(set(settings["read_scope"]) | set(settings["write_scope"])))
                 capacity_wire = wire.hex()
                 native[case]["failure_bytes"] = [len(wire), 64]
+            if case in holds:
+                native[case].update(wire_bytes=None, wire_sha256=None)
         return {
             "mode": "full", "benchmark": copy.deepcopy(self.baseline),
             "controls": {"privacy_projection": {"passed": True}},
@@ -110,6 +112,11 @@ class ContextQualificationTests(PlannerWireFixtures, unittest.TestCase):
         self.assertEqual(report["regressions"], [])
         self.assertTrue(all(row["selected"] is None for row in report["cases"]))
         self.assertTrue(all(type(row["full"]["fixture_selected_source_bytes"]) is int for row in report["cases"]))
+        for row in report["cases"]:
+            planner = row["full"]["native_planner"]
+            if planner["status"] == "hold":
+                self.assertNotIn("wire_bytes", planner)
+                self.assertNotIn("wire_sha256", planner)
         limits = {row["case"]: row["limits"] for row in report["cases"]}
         self.assertEqual(limits["H07-window"]["max_attempts"], 2)
         self.assertEqual(limits["H09-capacity"]["max_input_bytes"], 64)
@@ -215,6 +222,7 @@ class ContextQualificationTests(PlannerWireFixtures, unittest.TestCase):
                 self.assertEqual(report["regressions"], [
                     {"scope": scope, "reason": "unexpected_native_observation", "count": 1},
                     {"case": missing, "scope": scope, "reason": "missing_native_observation"},
+                    {"scope": scope, "reason": "unexpected_finalized_wire_evidence"},
                 ])
                 self.assertIsNone(report["cases"][0][scope]["native_planner"])
 
@@ -274,9 +282,10 @@ class ContextQualificationTests(PlannerWireFixtures, unittest.TestCase):
                     lane["native"][case].update(status=status, reasons=reasons)
                     report = self.qualification._comparison(full, selected)
                     self.assertTrue(report["baseline_verified"])
-                    self.assertEqual(report["regressions"], [
-                        {"case": case, "scope": scope, "reason": "native_preflight_mismatch"},
-                    ])
+                    expected = [{"case": case, "scope": scope, "reason": "native_preflight_mismatch"}]
+                    if case == "H01-band":
+                        expected.insert(0, {"case": case, "scope": scope, "reason": "unexpected_finalized_wire_evidence"})
+                    self.assertEqual(report["regressions"], expected)
 
     def test_each_lane_reports_any_model_call_as_an_offline_regression(self):
         for scope in ("full", "selected"):
@@ -331,6 +340,40 @@ class ContextQualificationTests(PlannerWireFixtures, unittest.TestCase):
                     self.assertIsNone(planner["wire_bytes"])
                     self.assertIsNone(planner["wire_sha256"])
                     self.assertNotIn(encoded, json.dumps(report))
+
+    def test_each_lane_refuses_finalized_wires_for_held_or_unknown_cases(self):
+        for scope in ("full", "selected"):
+            for case_id, evidence in (
+                ("H08-peer", "packet"), ("H08-peer", "metrics"), ("H08-peer", "both"),
+                ("H09-capacity", "both"), ("unknown", "packet"),
+            ):
+                with self.subTest(scope=scope, case=case_id, evidence=evidence):
+                    full = self._full()
+                    selected = self._matching_selected(full) if scope == "selected" else None
+                    lane = selected if selected is not None else full
+                    encoded = lane["capacity_wire_hex"] if case_id == "H09-capacity" else (
+                        lane["finalized_wire_hex"]["H01-band"]
+                    )
+                    wire = bytes.fromhex(encoded)
+                    if evidence in ("packet", "both"):
+                        lane["finalized_wire_hex"][case_id] = encoded
+                    if evidence in ("metrics", "both"):
+                        lane["native"][case_id].update(wire_bytes=len(wire), wire_sha256=hashlib.sha256(wire).hexdigest())
+
+                    report = self.qualification._comparison(full, selected)
+                    expected = {"scope": scope, "reason": "unexpected_finalized_wire_evidence"}
+                    if case_id != "unknown":
+                        expected["case"] = case_id
+                    self.assertEqual(report["regressions"], [expected])
+                    self.assertNotIn(encoded, json.dumps(report))
+                    if case_id != "unknown":
+                        row = next(row for row in report["cases"] if row["case"] == case_id)
+                        planner = row[scope]["native_planner"]
+                        self.assertEqual(planner["status"], "hold")
+                        self.assertNotIn("wire_bytes", planner)
+                        self.assertNotIn("wire_sha256", planner)
+                        if case_id == "H09-capacity":
+                            self.assertEqual(planner["failure_bytes"], [len(wire), 64])
 
     def test_rehashed_finalized_wire_requires_pinned_paths_and_source_bytes(self):
         from evaluation.fixtures import ALIAS, revisions

@@ -354,7 +354,10 @@ def _comparison(full, selected):
         fixture_paths = {}
         finalized_wire = lane.get("finalized_wire_hex", {})
         if type(finalized_wire) is not dict:
+            regressions.append({"scope": scope, "reason": "invalid_finalized_wire_evidence"})
             finalized_wire = {}
+        if finalized_wire.keys() - native.keys():
+            regressions.append({"scope": scope, "reason": "unexpected_finalized_wire_evidence"})
         for row in case_rows:
             case_id = row["id"]
             fixture_paths[case_id] = row["selection"]["files"]
@@ -372,6 +375,10 @@ def _comparison(full, selected):
             if oracle is not None:
                 hold = _NATIVE_HOLD_REASONS.get(oracle.expected[1])
                 expected_preflight = ("ready", []) if hold is None else ("hold", [hold])
+                if (hold is not None or value.get("status") != "ready") and (
+                    case in finalized_wire or value.get("wire_bytes") is not None or value.get("wire_sha256") is not None
+                ):
+                    regressions.append({"case": case, "scope": scope, "reason": "unexpected_finalized_wire_evidence"})
                 if (value.get("status"), value.get("reasons")) != expected_preflight:
                     regressions.append({"case": case, "scope": scope, "reason": "native_preflight_mismatch"})
                 elif hold is None:
@@ -469,7 +476,10 @@ def _case_metrics(row, native, selected_source_bytes, *, wire_verified):
     native_planner = None
     if native is not None:
         native_planner = {key: value for key, value in native.items() if key != "regressions"}
-        if native.get("status") == "ready" and not wire_verified:
+        if native.get("status") != "ready":
+            native_planner.pop("wire_bytes", None)
+            native_planner.pop("wire_sha256", None)
+        elif not wire_verified:
             native_planner.update(wire_bytes=None, wire_sha256=None)
     return {
         "decision": outcome["decision"], "reason": outcome["reason"],

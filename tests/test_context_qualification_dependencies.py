@@ -17,6 +17,66 @@ def load_tests(_loader, tests, _pattern):
 
 
 class ContextTrialControlTests(unittest.TestCase):
+    def test_tuning_replay_requires_frozen_source_even_when_native_digests_agree(self):
+        from test_context_qualification import PlannerWireFixtures
+        from test_context_selection import FixtureRanker
+
+        from code_sensei.context_preflight import preflight_context
+        from evaluation import context_trial as trial
+        from evaluation.fixtures import CASES, TUNE
+
+        class CountingRanker(FixtureRanker):
+            @property
+            def calls(self):
+                return len(self.seen)
+
+        case = next(case for case in CASES if case.split == "tuning")
+        altered = {}
+
+        def accept_altered(subject, *args, **kwargs):
+            preview = preflight_context(subject, *args, **kwargs)
+            self.assertEqual(preview.status, "ready")
+            self.assertIn(TUNE, preview.selected)
+            wire = PlannerWireFixtures._planner_wire(
+                {"id": case.id, "repository": case.repository, "commit": subject.to_document()["base_commit"]},
+                paths=preview.selected, replacements={TUNE: "def grams(kg):\n    return kg * 2\n"},
+            )
+            altered["wire"] = wire
+            return replace(preview, sizing=replace(preview.sizing, input_bytes=len(wire)),
+                           wire_digest=sha256(wire).hexdigest())
+
+        with (
+            TemporaryDirectory() as scratch,
+            patch.object(trial, "_index_binding", return_value={}),
+            patch.object(trial, "_index", return_value=(SimpleNamespace(identity="7" * 64), {})),
+            patch.object(trial, "_ranker", side_effect=lambda _graph: CountingRanker()),
+            patch.object(trial, "_snapshot_controls", return_value={}),
+        ):
+            root = Path(scratch).resolve()
+            clean = root / "clean"
+            clean.mkdir()
+            report = trial._tuning_control(clean, root / "cache", [])["tuning_native_selection"]
+            self.assertTrue(report["passed"])
+            self.assertEqual(report["fixture_decision"], "verified")
+
+            with (
+                patch("code_sensei.context_preflight.preflight_context", side_effect=accept_altered),
+                patch("code_sensei.context_preflight.finalize_context",
+                      side_effect=lambda *_args, **_kwargs: SimpleNamespace(wire=altered["wire"])) as finalize,
+            ):
+                changed = root / "changed"
+                changed.mkdir()
+                report = trial._tuning_control(changed, root / "cache", [])["tuning_native_selection"]
+                finalize.assert_called_once()
+
+        self.assertFalse(report["passed"])
+        self.assertEqual(report["native"]["regressions"], ["invalid_native_wire_source_pages"])
+        self.assertIsNone(report["native"]["wire_bytes"])
+        self.assertIsNone(report["native"]["wire_sha256"])
+        self.assertEqual(report["fixture_decision"], "hold")
+        self.assertGreater(report["fixture_full_bytes"], 0)
+        self.assertEqual(report["fixture_selected_bytes"], 0)
+
     def test_shared_planner_projection_cannot_drop_required_caption_source(self):
         from test_context_qualification import PlannerWireFixtures
         from test_context_selection import FixtureRanker
