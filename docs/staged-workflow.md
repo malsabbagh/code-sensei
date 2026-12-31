@@ -36,6 +36,9 @@ All JSON payloads are strict (no Python floats, NaN, or Infinity), content-addre
 and screened for recognizable credentials. Persistence reuses `Store.put_blob` and
 `settings` without altering SQLite `user_version=13`.
 
+For explicit offline snapshot inspection, see the
+[optional W1 reader](context-snapshots.md).
+
 ## Common Outbound Stage Envelope
 
 Every stage projection (`build_planner_input`, `build_coder_input`,
