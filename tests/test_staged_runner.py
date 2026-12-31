@@ -1358,6 +1358,7 @@ if stage == "Coder" and (Path(__file__).parent / "exit-nonzero").exists():
     def test_standalone_privacy_api_staging_and_cleanup_have_distinct_checkpoints(self):
         from code_sensei import staged_api
         from code_sensei.outbound_privacy import outbound_privacy
+        from code_sensei.process import ProcessBoundaryError
         from code_sensei.staged_runner import _ckpt_key
 
         repo, base = _init_repo(self.root)
@@ -1374,28 +1375,45 @@ if stage == "Coder" and (Path(__file__).parent / "exit-nonzero").exists():
             _capture_private_output(outcome.stdout, outcome.stderr)
             return outcome
 
+        def refuse_release(*_args, on_spawn, **_options):
+            nonlocal grant_current
+            grant_current = False
+            with self.assertRaises(CodeSenseiError) as refused:
+                on_spawn(_proc_result("").receipt)
+            self.assertEqual((refused.exception.code, refused.exception.effect_outcome),
+                             ("outbound_privacy_grant_changed", "not_sent"))
+            raise ProcessBoundaryError(
+                "Synthetic owner kept the release gate closed.",
+                code=refused.exception.code, effect_outcome="not_sent",
+            )
+
         for cleanup, code, disposition, expected in (
-            (False, "stage_provider_staging_failed", "not_sent",
+            ("before_owner", "stage_provider_staging_failed", "not_sent",
              ("not_sent", "not_started", "not_sent", "hold", False)),
-            (True, "stage_provider_cleanup_failed", "unknown",
+            ("closed_gate", "stage_provider_cleanup_failed", "not_sent",
+             ("not_sent", "not_started", "not_sent", "hold", False)),
+            ("after_release", "stage_provider_cleanup_failed", "unknown",
              ("dispatched_unacknowledged", "running", "unknown", "reconcile", True)),
         ):
             with self.subTest(cleanup=cleanup):
+                grant_current = True
                 backend = mock.Mock()
                 backend.sanitize.side_effect = lambda packet, *, native_action: packet
                 temporary_directory = mock.MagicMock()
-                if cleanup:
+                if cleanup == "before_owner":
+                    temporary_directory.side_effect = OSError("synthetic staging failure")
+                else:
                     temporary_directory.return_value.__enter__.return_value = str(self.root)
                     temporary_directory.return_value.__exit__.side_effect = OSError("synthetic cleanup failure")
-                else:
-                    temporary_directory.side_effect = OSError("synthetic staging failure")
+                run = refuse_release if cleanup == "closed_gate" else complete_owner
                 run_id = str(uuid.uuid4())
 
                 with (
                     mock.patch.dict(os.environ, {"OPENAI_API_KEY": "synthetic-fixture-credential"}),
                     mock.patch.object(staged_api, "tempfile", mock.Mock(TemporaryDirectory=temporary_directory)),
-                    mock.patch.object(staged_api, "run_bounded", side_effect=complete_owner) as owner,
-                    outbound_privacy(nullcontext(backend), require_clean=mock.Mock(return_value=None)),
+                    mock.patch.object(staged_api, "run_bounded", side_effect=run) as owner,
+                    outbound_privacy(nullcontext(backend), require_clean=mock.Mock(return_value=None),
+                                     authorize=lambda _channel, _destination: grant_current),
                     self.assertRaises(CodeSenseiError) as caught,
                 ):
                     run_staged_workflow(
@@ -1403,7 +1421,7 @@ if stage == "Coder" and (Path(__file__).parent / "exit-nonzero").exists():
                         task=_task(), run_id=run_id, operation_key=f"api-staging-{run_id}",
                     )
                 self.assertEqual((caught.exception.code, caught.exception.effect_outcome), (code, disposition))
-                self.assertEqual(owner.call_count, int(cleanup))
+                self.assertEqual(owner.call_count, int(cleanup != "before_owner"))
                 with Store(self.root / "state") as persisted:
                     stage = persisted.setting(_ckpt_key(run_id))["stages"]["plan"]
                 self.assertEqual(
@@ -1411,7 +1429,7 @@ if stage == "Coder" and (Path(__file__).parent / "exit-nonzero").exists():
                      stage["next_safe_action"], stage["dispatched"]),
                     expected,
                 )
-                if not cleanup:
+                if disposition == "not_sent":
                     self.assertEqual(stage["reason"], code)
 
     def test_native_cli_cleanup_failure_does_not_mask_proven_closed_gate(self):

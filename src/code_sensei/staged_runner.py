@@ -1854,6 +1854,7 @@ def _proven_stage_not_sent(
         "outbound_privacy_capacity", "outbound_privacy_changed", "outbound_privacy_grant_changed",
         "outbound_privacy_rejected", "outbound_privacy_unavailable", "sanitization_rejected",
         "stage_input_capacity", "stage_provider_staging_failed",
+        "stage_provider_cleanup_failed",
     }:
         return True
     return exc.code in standalone_codes
