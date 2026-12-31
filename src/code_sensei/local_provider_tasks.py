@@ -13,7 +13,7 @@ import re
 
 from .outbound_privacy import refuse_opaque_outbound
 from .artifact_io import read_regular, require_absent
-from .configured_selection import PLAN_FORMAT, check_projected_prompt, observe_selection, validate_selection_binding
+from .configured_selection import PLAN_FORMAT, check_projected_prompt, observe_selection, prompt_request, validate_selection_binding
 from .errors import CodeSenseiError
 from .local_sanitizer import LocalSanitizer, current_sanitizer
 from .paths import contained_path
@@ -230,17 +230,32 @@ def _snapshot(root, relative, mode, oid, size, data, limits):
     return {"content": text, "sha256": sha, "bytes": size, "git_blob": oid, "git_mode": mode}
 
 
+_CLAIM_SUBJECT_FIELDS = ("repository_identity", "base_commit", "provider", "backend", "model",
+                         "reasoning_effort", "context_policy")
+
+
+def _selected_intent(plan, task_digest):
+    # Keep the historical selected claim key available even from a legacy plan.
+    return digest({key: plan[key] for key in _CLAIM_SUBJECT_FIELDS} | {
+        "format": PLAN_FORMAT, "task_digest": task_digest, "writable_outputs": plan["writable_outputs"],
+    })
+
+
+def cross_mode_intent(plan, task_digest):
+    # The pinned base and output paths identify the write grant independent of projection.
+    return digest({key: plan[key] for key in _CLAIM_SUBJECT_FIELDS} | {
+        "task_digest": task_digest, "writable_paths": sorted(plan["writable_outputs"]),
+    })
+
+
 def _intent(plan):
     # Transport format and budget changes cannot manufacture a new task identity.
-    subject = {key: plan[key] for key in ("repository_identity", "base_commit", "task", "provider",
-        "backend", "model", "reasoning_effort", "context_policy", "read_context", "writable_outputs")}
     if plan["format"] == PLAN_FORMAT:
         # A different selection or excluded candidate set cannot enable another attempt.
-        subject.pop("read_context")
-        subject.pop("task")
-        subject["task_digest"] = plan["selection"]["task_digest"]
-        subject["format"] = PLAN_FORMAT
-    return digest(subject)
+        return _selected_intent(plan, plan["selection"]["task_digest"])
+    return digest({key: plan[key] for key in _CLAIM_SUBJECT_FIELDS + (
+        "task", "read_context", "writable_outputs",
+    )})
 
 
 def _observe_raw_plan(repository, *, base_commit, task, provider, model, reasoning_effort,
@@ -424,11 +439,11 @@ def validate_plan(plan):
     # The sealed document includes the digest field that digest(plan)
     # omits. Bound the entire plan before validating its component fields.
     canonical_bytes(plan)
-    if plan["format"] == PLAN_FORMAT:
-        validate_selection_binding(plan["selection"])
     for key in ("read_context", "writable_outputs"):
         if type(plan[key]) is not dict:
             _fail("provider_task_plan_invalid", "Snapshot roles must be explicit maps.")
+    if plan["format"] == PLAN_FORMAT:
+        validate_selection_binding(plan["selection"], plan["writable_outputs"])
     limits = task_limits_for(plan)
     _scope(list(plan["read_context"]), list(plan["writable_outputs"]), limits)
     for key in ("repository_identity", "intent_digest", "digest"):
@@ -534,8 +549,9 @@ def render_prompt(plan, *, sanitization_session=None):
     rule = ("Return one JSON object with bundle_digest and changes (declared writable paths mapped to complete LF text or null)."
             if plan["artifact_format"] == "file-replacements/1" else
             "Return one JSON object with bundle_digest and patch (a bounded unified diff for declared writable paths only).")
-    public = {k: plan[k] for k in ("base_commit", "base_tree", "task", "provider", "backend", "model",
-        "reasoning_effort", "context_policy", "artifact_format", "read_context", "writable_outputs")}
+    public = prompt_request(plan)
+    if "edit_operations" in public:
+        rule += " Use only the approved edit_operations for each changed file."
     if sanitization_session is not None:
         public = sanitization_session.sanitize_structure(public, path_label="prompt")
     else:

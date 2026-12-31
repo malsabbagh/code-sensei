@@ -6,6 +6,7 @@ descendant cessation, independent acceptance or permission to retry.
 """
 from __future__ import annotations
 
+from contextlib import closing
 import hashlib
 import json
 import os
@@ -24,8 +25,9 @@ from .outbound_privacy import refuse_opaque_outbound
 from .provider_contracts import refuse_unintegrated_provider
 from .local_provider_capture import PrivateCapture
 from .local_provider_contract import ProviderLimits
-from .local_provider_tasks import (MAX_WRITABLE_PATHS, TASK_DEFAULTS, codex_git_entry_floor,
-                                   prepare_task, render_prompt, task_limits_for, verify_task)
+from .local_provider_tasks import (MAX_WRITABLE_PATHS, TASK_DEFAULTS, _selected_intent, codex_git_entry_floor,
+                                   cross_mode_intent, prepare_task, render_prompt, task_limits_for,
+                                   validate_plan, verify_task)
 from .process import ProcessBoundaryError, fingerprint, minimal_environment, run_bounded
 from .sanitization import SANITIZATION_MODES, SanitizationSession
 from .store import identifier, key_check, now
@@ -455,11 +457,60 @@ def _event(store, record, root, state, **values):
     return value
 
 
-def _claim(store, record, plan):
+def _require_available_claim(store, plan, *, task):
     key = "configured-provider-claim:" + plan["intent_digest"]
+    mode = "selected" if plan["format"] == configured_selection.PLAN_FORMAT else "legacy"
+    task_digest = digest({"task": task})
+    mode_key = "configured-provider-mode-claim:" + cross_mode_intent(plan, task_digest)
+    prior = store.setting(mode_key)
+    if (store.setting(key) is not None
+            or prior is not None and (type(prior) is not dict or prior.get("mode") != mode
+                                     or prior.get("format") != "configured-provider-mode-claim/1")
+            or mode == "legacy" and store.setting(
+                "configured-provider-claim:" + _selected_intent(plan, task_digest)) is not None):
+        _fail("provider_already_submitted", "This logical task has a consumed or uncertain claim; inspect it without redispatch.")
+    return key, mode_key, mode, prior
+
+
+def _check_retained_legacy_claims(store, plan, *, deadline_ms):
+    """Match older claims from their checked plan without reading excluded Git inputs."""
+    task_digests = {plan["selection"]["task_digest"], digest({"task": plan["task"]})}
+    intents = {cross_mode_intent(plan, task_digest) for task_digest in task_digests}
+    rows = store.db.execute(
+        "SELECT document FROM settings WHERE name >= 'configured-provider-claim:' "
+        "AND name < 'configured-provider-claim;'"
+    )
+    with closing(rows):
+        for (document,) in rows:
+            if time.time() * 1000 >= deadline_ms:
+                _fail("provider_deadline_expired", "The reserved deadline expired while checking retained claims.")
+            claim = loads(document)
+            if claim["remote_usage"] != "unknown":
+                continue
+            record = store.setting("provider-run:" + claim["run_id"])
+            if type(record) is not dict or record.get("run_id") != claim["run_id"] or record.get("digest") != digest(record):
+                _fail("provider_history_conflict", "A retained native claim has no owner record.")
+            if (record.get("provider"), record.get("backend")) != (plan["provider"], plan["backend"]):
+                continue
+            if (claim["plan_digest"], claim["intent_digest"]) != (record.get("request_digest"), record.get("intent_digest")):
+                _fail("provider_history_conflict", "The retained native owner and claim disagree.")
+            raw = read_regular(record["control_root"], "plan.json", max_bytes=MAX_DOCUMENT_BYTES,
+                               private=True, expected_mode=0o400)
+            historical = validate_plan(loads(raw))
+            if canonical_bytes(historical) != raw or (historical["digest"], historical["intent_digest"]) != (
+                claim["plan_digest"], claim["intent_digest"]
+            ):
+                _fail("provider_history_conflict", "The retained native plan and claim disagree.")
+            observed = cross_mode_intent(historical, digest({"task": historical["task"]}))
+            if observed in intents:
+                _fail("provider_already_submitted", "This logical task already has a retained native claim.")
+    if time.time() * 1000 >= deadline_ms:
+        _fail("provider_deadline_expired", "The reserved deadline expired while checking retained claims.")
+
+
+def _claim(store, record, plan, *, task):
     with store.transaction() as db:
-        if store.setting(key) is not None:
-            _fail("provider_already_submitted", "This logical task has a consumed or uncertain claim; inspect it without redispatch.")
+        key, mode_key, mode, prior = _require_available_claim(store, plan, task=task)
         db.execute("INSERT INTO settings VALUES (?,?)", (key, canonical_bytes({
             "format": "configured-provider-claim/1", "run_id": record["run_id"],
             "plan_digest": plan["digest"], "intent_digest": plan["intent_digest"],
@@ -467,6 +518,11 @@ def _claim(store, record, plan):
             "reserved_controller_submissions": 1,
             "remote_usage": "not_sent" if record.get("fixture_only") is True else "unknown",
             "automatic_retry_allowed": False}).decode()))
+        if prior is None:
+            db.execute("INSERT INTO settings VALUES (?,?)", (mode_key, canonical_bytes({
+                "format": "configured-provider-mode-claim/1", "mode": mode,
+                "intent_digest": plan["intent_digest"],
+            }).decode()))
 
 
 def _cancelled(store, record, control):
@@ -593,8 +649,7 @@ def run(store, provider, *, request, output=None, _run_id=None, _admit=None, _de
     limits = ProviderLimits.from_dict(config["limits"])
     _check_executables(config)
     # Budget or artifact-format changes do not create fresh dispatch authority.
-    if store.setting("configured-provider-claim:" + plan["intent_digest"]) is not None:
-        _fail("provider_already_submitted", "This logical task already has a claim; inspect the prior run.")
+    _require_available_claim(store, plan, task=request["task"])
     if output is None:
         parent = store.root / "provider-output"
         parent.mkdir(mode=0o700, exist_ok=True)
@@ -675,7 +730,7 @@ def run(store, provider, *, request, output=None, _run_id=None, _admit=None, _de
             _fail("provider_deadline_expired", "The local deadline expired during preparation; no provider submission was claimed.")
         if _admit is not None:
             _admit(config, plan)
-        _claim(store, record, plan)
+        _claim(store, record, plan, task=request["task"])
         claimed = True
         record = _event(store, record, root, "starting", controller_submissions=1, remote_usage="unknown",
                         sanitization=sanitization_session.report(), **workspace_observation)
@@ -980,21 +1035,25 @@ def run_once(store, provider, *, request, output, key,
         _prompt_out=rendered,
     )
     exchange = None
+    fixture_deadline = None
     if plan["format"] == configured_selection.PLAN_FORMAT:
         exchange = configured_selection.require_fixture(config, plan, independent=_autofix is None and handoff_digest is None)
         if any(item is None for item in expected):
             _fail("provider_approval_mismatch", "A selected fixture requires both prepared and configured digests.")
+        _check_approval(expected, plan["digest"], config["digest"], reserved=False)
+        _require_available_claim(store, plan, task=request["task"])
+        fixture_deadline = int(time.time() * 1000) + 1000 * config["limits"]["attempt_seconds"]
+        _check_retained_legacy_claims(store, plan, deadline_ms=fixture_deadline)
 
     with store.transaction() as db:
         previous = store.setting(name)
         if previous is None:
             _check_handoff(handoff_digest, expected, None)
             _check_approval(expected, plan["digest"], config["digest"], reserved=False)
-            if exchange is not None and store.setting("configured-provider-claim:" + plan["intent_digest"]) is not None:
-                _fail("provider_already_submitted", "Inspect the original logical task without redispatch.")
+            _require_available_claim(store, plan, task=request["task"])
             reservation = {"operation_key": key, "payload_digest": payload, "run_id": identifier(),
                            "configuration_digest": config["digest"], "plan_digest": plan["digest"],
-                           "deadline_ms": int(time.time() * 1000) + 1000 * config["limits"]["attempt_seconds"]}
+                           "deadline_ms": fixture_deadline or int(time.time() * 1000) + 1000 * config["limits"]["attempt_seconds"]}
             if handoff_digest is not None:
                 reservation["handoff_digest"] = handoff_digest
             if _autofix is not None:
