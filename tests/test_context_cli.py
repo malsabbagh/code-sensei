@@ -380,10 +380,10 @@ class ContextCliTests(unittest.TestCase):
         # Discovery sees the extra advisory fact, but validation reopens only
         # the saved selection, which excludes its source.
         with isolated_git():
-            blob = git(self.repo, "rev-parse", f"HEAD:{DISTRACTOR}")
+            distractor_blob = git(self.repo, "rev-parse", f"HEAD:{DISTRACTOR}")
         source = (self.repo / DISTRACTOR).read_bytes()
         snapshot["facts"].append(signed({
-            "repo": "workshop", "path": DISTRACTOR, "blob": blob, "start": 1, "end": 1,
+            "repo": "workshop", "path": DISTRACTOR, "blob": distractor_blob, "start": 1, "end": 1,
             "kind": "hint", "subject": "example_hint", "target": "", "origin": "generated",
             "confidence": "advisory", "evidence_digest": sha256(source).hexdigest(),
         }))
@@ -393,6 +393,7 @@ class ContextCliTests(unittest.TestCase):
         grant["snapshot_digest"] = snapshot["digest"]
         selected = self.task("selected").to_document()
         selected["index"]["snapshot_digest"] = snapshot["digest"]
+        policy_blob = next(fact["blob"] for fact in snapshot["facts"] if fact["path"] == POLICY)
 
         for task, options, expected_counts in (
             (self.task("full"), {}, (0, 0)),
@@ -411,9 +412,15 @@ class ContextCliTests(unittest.TestCase):
                 resealed = ContextPlanManifest(document | {"digest": digest(document)})
                 for label, manifest in (("original", result.manifest), ("resealed", resealed)):
                     with self.subTest(manifest=label):
-                        validated = context_validate(manifest, task, repo=self.repo, base=self.base, **options)
+                        with patch("code_sensei.staged_evidence.git", wraps=git) as observed:
+                            validated = context_validate(manifest, task, repo=self.repo, base=self.base, **options)
                         self.assertTrue(validated["validated"])
                         self.assertEqual((validated["approved_rules"], validated["advisory_facts"]), expected_counts)
+                        if options:
+                            reopened = {call.args[3] for call in observed.call_args_list
+                                        if call.args[1:3] == ("cat-file", "blob")}
+                            self.assertIn(policy_blob, reopened)
+                            self.assertNotIn(distractor_blob, reopened)
 
     def test_explicit_api_projection_is_credential_free(self):
         task = ContextTask(self.task("full").to_document() | {"route": {"provider": "openai", "model": "fixture-model"}})
@@ -433,12 +440,25 @@ class ContextCliTests(unittest.TestCase):
     def test_no_cache_bypasses_explicit_optional_client(self):
         artifact = (self.scratch / "snapshot.json").read_bytes()
         grant = json.loads((self.scratch / "grant.json").read_bytes())
-        with patch("code_sensei.context_operations.lookup_context_index_artifact",
-                   side_effect=AssertionError("cache lookup during no-cache")):
-            result = context_plan(self.task("selected"), repo=self.repo, base=self.base, stage=STAGE,
-                                  artifact=artifact, grant=grant, ranker=FixtureRanker(),
-                                  index_client=object(), no_cache=True)
-        self.assertEqual(result.redacted()["status"], "ready")
+        local_cache = self.local / "index-cache"
+        local_cache.mkdir(mode=0o700)
+        cache = IndexCache(local_cache, "tenant")
+        client = Mock(capabilities=frozenset({LOOKUP}))
+        client.lookup.return_value = IndexArtifact(artifact)
+
+        def plan(**options):
+            return context_plan(self.task("selected"), repo=self.repo, base=self.base, stage=STAGE,
+                                grant=grant, ranker=FixtureRanker(), index_client=client, cache=cache, **options)
+
+        self.assertEqual(plan().redacted()["status"], "ready")
+        client.lookup.assert_called_once()
+        client.lookup.reset_mock()
+
+        with self.assertRaises(CodeSenseiError) as caught:
+            plan(no_cache=True)
+        self.assertEqual((caught.exception.code, caught.exception.exit_code), ("context_index_unavailable", 3))
+        self.assertEqual(plan(artifact=artifact, no_cache=True).redacted()["status"], "ready")
+        client.lookup.assert_not_called()
 
     def test_lookup_requires_grant_bound_to_exact_task_and_revision(self):
         raw = (self.scratch / "snapshot.json").read_bytes()
