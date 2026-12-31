@@ -791,6 +791,7 @@ class RunService:
         authority_digest=None,
         sensei_dir=None,
         workspace_run_namespace=None,
+        selected_context=None,
     ):
         """Execute the staged ImplementationPlanner -> Coder -> SelfReviewer workflow."""
         from .staged_runner import run_staged_workflow as _run
@@ -816,6 +817,7 @@ class RunService:
             authority_digest=authority_digest,
             sensei_dir=sensei_dir,
             workspace_run_namespace=workspace_run_namespace,
+            selected_context=selected_context,
         )
 
     def replay_staged_workflow(self, *, run_id):
@@ -846,6 +848,7 @@ class RunService:
         authority_digest=None,
         sensei_dir=None,
         workspace_run_namespace=None,
+        selected_context=None,
     ):
         """Reconcile an interrupted staged workflow without blind redispatch."""
         from .staged_runner import reconcile_staged_workflow as _reconcile
@@ -871,6 +874,7 @@ class RunService:
             authority_digest=authority_digest,
             sensei_dir=sensei_dir,
             workspace_run_namespace=workspace_run_namespace,
+            selected_context=selected_context,
         )
 
     def workspace_capabilities(self):

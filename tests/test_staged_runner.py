@@ -3523,5 +3523,240 @@ runpy.run_module("code_sensei.staged_api", run_name="__main__")
         svc.close()
 
 
+class SelectedStageRunnerTest(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="code-role-fixture-"))).resolve()
+        self.repo, _ = _init_repo(self.root, with_secret=True)
+        (self.repo / "src/architecture.md").write_text("planner-architecture-seal\n", encoding="utf-8")
+        (self.repo / "src/contract.md").write_text("review-governing-seal\n", encoding="utf-8")
+        (self.repo / "src/advice.md").write_text("advisory-interface-seal\n", encoding="utf-8")
+        test_file = self.repo / "tests/test_calc.py"
+        with test_file.open("a", encoding="utf-8") as handle:
+            handle.write("\n# coder-tests-seal\n" + "# fixture padding\n" * 1000)
+        _git(self.repo, "add", ".")
+        _git(self.repo, "commit", "-m", "Role-separated fixture")
+        self.base = _git(self.repo, "rev-parse", "HEAD")
+        self.config = _config()
+        for route in self.config["stage_overrides"].values():
+            route.update(provider="openai", model="gpt-6.2-sol", profile_id="openai.responses.text.v1",
+                         route_mode="live_provider")
+        self.config["schema"] = STAGE_CONFIG_SCHEMA_V2
+        self.config["stage_overrides"]["ImplementationPlanner"]["max_input_bytes"] = 8192
+        self.store = self.enterContext(Store(self.root / "state"))
+        self.wires = {}
+        self.targets = []
+
+    def selection(self, *, bad_stage=None, unavailable=False):
+        from code_sensei.context_checkpoint import ContextAuthority
+        from code_sensei.context_contracts import ContextRequest, PinnedFile, PinnedInventory
+        from code_sensei.context_profiles import TaskSignals, select_context
+        from code_sensei.staged_context import SelectedContext, StageEvidence
+        from test_context_selection import FixtureRanker
+
+        authority = ContextAuthority("5" * 64, "6" * 64)
+        paths_by_stage = {
+            "ImplementationPlanner": ("src/architecture.md",),
+            "Coder": ("src/calc.py", "tests/test_calc.py"),
+            "SelfReviewer": ("src/contract.md",),
+            "interface-audit": ("src/advice.md",),
+        }
+
+        def prepare(target):
+            self.targets.append(target.stage)
+            if unavailable and target.stage == bad_stage:
+                return None
+            paths = paths_by_stage[target.stage]
+            edits = [{"path": "src/calc.py", "operation": "modify"}] if target.stage == "Coder" else []
+            required = list(paths)
+            reads = ["src/", "tests/"]
+            if target.stage == bad_stage:
+                reads.append("outside/")
+            request = ContextRequest.seal({
+                "mode": "selected", "repo": target.repo, "base_commit": target.base_commit,
+                "base_tree": target.base_tree, "task_digest": target.task_digest,
+                "acceptance_digest": target.acceptance_digest, "stage": target.stage, "attempt": target.attempt,
+                "policy": {"digest": authority.policy_digest, "scope_digest": authority.scope_digest},
+                "budget": {"max_source_bytes": target.max_source_bytes, "max_input_bytes": target.max_input_bytes,
+                           "max_evidence_items": 8},
+                "algorithms": {"selection": "k4.v1", "coverage": "code-coverage.v1"},
+                "index": {"interface": "sensei.knowledge/1", "producer": "fixture-extractor",
+                          "extractor": "python-ast.v1", "snapshot_digest": "7" * 64},
+                "read_scopes": reads, "required_reads": required,
+                "write_scopes": ["src/calc.py"] if edits else [], "candidates": list(paths),
+                "edit_targets": edits, "include_hints": [], "input_refs": [], "allow_partial": False,
+            })
+            contents = [(path, (self.repo / path).read_text(encoding="utf-8")) for path in paths]
+            sources = tuple({"path": path, "content": text, "sha256": hashlib.sha256(text.encode()).hexdigest()}
+                            for path, text in contents)
+            inventory = PinnedInventory(target.repo, target.base_commit, target.base_tree, {
+                row["path"]: PinnedFile(row["sha256"], len(row["content"].encode())) for row in sources
+            })
+            selection = select_context(
+                request, inventory, sources=sources, graph_identity="7" * 64, ranker=FixtureRanker(),
+                signals=TaskSignals(
+                    "feature", "Fix addition", ("Add two numbers correctly.",),
+                    advisory_role="review" if target.stage == "interface-audit" else None,
+                ),
+            )
+            return StageEvidence(request, inventory, selection, sources)
+
+        return SelectedContext(authority, prepare)
+
+    def fake(self, *, stage, route, envelope, attempt_id, output_schema):
+        self.assertNotIn(stage, self.wires)
+        self.wires[stage] = envelope
+        if stage == "ImplementationPlanner":
+            return {"summary": "Add numbers.", "steps": [
+                {"step_id": "s1", "order": 1, "description": "Fix the addition implementation.",
+                 "target_paths": ["src/calc.py"], "verification_checks": ["unit-calc"]},
+            ], "scope_summary": ["src/calc.py"], "risks": []}
+        if stage == "Coder":
+            return {"summary": "Fix addition.", "changes": [
+                {"path": "src/calc.py", "content": "def add(a: int, b: int) -> int:\n    return a + b\n"},
+            ], "claimed_steps": ["s1"], "claimed_outcomes": ["ac-add-sum"], "claimed_effects": ["modify"],
+                "claimed_checks": [], "unresolved_work": []}
+        if stage == "interface-audit":
+            return {"summary": "Interface remains stable.", "notes": [], "risks": [],
+                    "constraints": [], "questions": [], "limitations": []}
+        self.assertEqual(stage, "SelfReviewer")
+        return {"clean": True, "summary": "No blocking defects.", "findings": []}
+
+    def args(self, **changes):
+        return {
+            "repository": self.repo, "base_commit": self.base, "config": self.config,
+            "task": _task(), "run_id": str(uuid.uuid4()), "operation_key": "selected-fixture",
+            "max_repairs": 0, "stage_executor": self.fake,
+        } | changes
+
+    def advisory_overlay(self):
+        from code_sensei.persona_workflow import ADVISORY_KIND, DEFAULT_RECIPE_ID, OVERLAY_SCHEMA
+
+        directory = self.root / "overlay"
+        directory.mkdir()
+        (directory / "interface.md").write_text("Review only the declared interface evidence.", encoding="utf-8")
+        self.config["named_routes"] = {"interface": {
+            "provider": "openai", "model": "gpt-6.2-sol", "profile_id": "openai.responses.text.v1",
+            "route_mode": "live_provider", "qualified": True, "capabilities": ["structured_output"],
+        }}
+        return directory, {
+            "schema": OVERLAY_SCHEMA, "recipe": DEFAULT_RECIPE_ID, "overrides": {},
+            "add": [{
+                "id": "interface-audit", "kind": ADVISORY_KIND, "before": "Coder",
+                "reads": ["prepared.acceptance", "source.snippets"], "deliver_to": "Coder.advice",
+                "prompt": "interface.md", "prompt_version": "1.0", "route": "interface", "optional": False,
+            }],
+        }
+
+    def test_selected_roles_keep_complete_source_private_and_replay(self):
+        from code_sensei.staged_api import _encode
+
+        directory, overlay = self.advisory_overlay()
+        actual = {}
+
+        def post(provider, model, request, **_options):
+            self.assertEqual(provider, "openai")
+            envelope = json.loads(request["input"].split("STAGE_INPUT_ENVELOPE_JSON:\n", 1)[1])
+            stage = envelope["stage"]
+            actual[stage] = _encode(request)
+            output = self.fake(stage=stage, route=None, envelope=envelope, attempt_id=None, output_schema=None)
+            return json.dumps({
+                "object": "response", "status": "completed", "model": model,
+                "output": [{"type": "message", "role": "assistant", "status": "completed",
+                            "content": [{"type": "output_text", "text": json.dumps(output)}]}],
+            }).encode()
+
+        args = self.args(stage_executor=None, overlay=overlay, overlay_dir=directory)
+        with (mock.patch.dict(os.environ, {"OPENAI_API_KEY": "synthetic-local-api-key"}),
+              mock.patch("code_sensei.staged_api._exchange", side_effect=post)):
+            result = run_staged_workflow(self.store, **args, selected_context=self.selection())
+        self.assertEqual(set(self.wires), {"ImplementationPlanner", "Coder", "SelfReviewer", "interface-audit"})
+        planner = json.dumps(self.wires["ImplementationPlanner"])
+        coder = json.dumps(self.wires["Coder"])
+        reviewer = json.dumps(self.wires["SelfReviewer"])
+        advisory = json.dumps(self.wires["interface-audit"])
+        self.assertIn("planner-architecture-seal", planner)
+        self.assertNotIn("coder-tests-seal", planner)
+        self.assertIn("coder-tests-seal", coder)
+        self.assertIn("<<CS_EMAIL_1>>", coder)
+        self.assertNotIn("owner@example.org", coder)
+        self.assertNotIn("planner-architecture-seal", coder)
+        self.assertIn("review-governing-seal", reviewer)
+        self.assertIn("return a + b", reviewer)
+        self.assertNotIn("coder-tests-seal", reviewer)
+        self.assertIn("advisory-interface-seal", advisory)
+        self.assertNotIn("review-governing-seal", advisory)
+        self.assertEqual(set(self.wires["interface-audit"]["payload"]["projected_reads"]),
+                         {"prepared.acceptance", "source.snippets"})
+        observed = {hashlib.sha256(wire).hexdigest() for wire in actual.values()}
+        self.assertEqual({row["wire_sha256"] for row in result["context_selection"].values()}, observed)
+        self.assertEqual(len(observed), 4)
+        self.assertLess(result["context_selection"]["plan"]["wire_bytes"], 8192)
+        self.assertGreater(result["context_selection"]["attempt:0"]["wire_bytes"], 8192)
+        self.assertTrue(result["handoff"])
+        replay = replay_staged_workflow(self.store, run_id=args["run_id"])
+        self.assertEqual(replay["context_checkpoints"], result["context_checkpoints"])
+        self.assertEqual(len(self.wires), 4)
+        self.assertEqual(_git(self.repo, "status", "--porcelain"), "")
+
+    def test_selected_coder_wire_overflow_never_sends_coder(self):
+        self.config["stage_overrides"]["Coder"]["max_input_bytes"] = 8192
+        with self.assertRaises(CodeSenseiError) as exc:
+            run_staged_workflow(self.store, **self.args(), selected_context=self.selection())
+        self.assertEqual(exc.exception.code, "stage_input_capacity")
+        self.assertEqual(exc.exception.effect_outcome, "not_sent")
+        self.assertEqual(tuple(self.wires), ("ImplementationPlanner",))
+
+    def test_selected_unknown_dispatch_holds_without_new_selection(self):
+        from code_sensei.staged_context import SelectedContext
+
+        picked = self.selection()
+        transport = mock.Mock(side_effect=CodeSenseiError("stage_provider_failed", "Synthetic unknown delivery",
+                                                         effect_outcome="unknown"))
+        args = self.args(stage_executor=transport)
+        with self.assertRaises(CodeSenseiError):
+            run_staged_workflow(self.store, **args, selected_context=picked)
+        transport.assert_called_once()
+        forbidden = mock.Mock(side_effect=AssertionError("must not rerank a frozen request"))
+        result = reconcile_staged_workflow(
+            self.store, **args, selected_context=SelectedContext(picked.authority, forbidden),
+        )
+        self.assertEqual(result["status"], "held")
+        self.assertEqual(result["reason"], "original_provider_status_unknown")
+        forbidden.assert_not_called()
+        transport.assert_called_once()
+
+    def test_all_known_mandatory_inputs_and_native_visibility_hold_before_launch(self):
+        with self.assertRaises(CodeSenseiError) as exc:
+            run_staged_workflow(
+                self.store, **self.args(),
+                selected_context=self.selection(bad_stage="SelfReviewer", unavailable=True),
+            )
+        self.assertEqual(exc.exception.code, "selected_context_unavailable")
+        self.assertEqual(self.wires, {})
+        with self.assertRaises(CodeSenseiError) as exc:
+            run_staged_workflow(
+                self.store, **self.args(config=_config()), selected_context=self.selection(),
+            )
+        self.assertEqual(exc.exception.code, "selected_context_route_unsupported")
+        self.assertEqual(self.wires, {})
+
+    def test_selected_plan_cannot_expand_concrete_write_targets(self):
+        task = _task() | {"permitted_write_scope": ["src/"], "writable_outputs": ["src/calc.py"]}
+
+        def dishonest(**kwargs):
+            result = self.fake(**kwargs)
+            if kwargs["stage"] == "ImplementationPlanner":
+                result["steps"][0]["target_paths"] = ["src/contract.md"]
+            return result
+
+        with self.assertRaises(CodeSenseiError) as exc:
+            run_staged_workflow(
+                self.store, **self.args(task=task, stage_executor=dishonest),
+                selected_context=self.selection(),
+            )
+        self.assertEqual(exc.exception.code, "stage_scope_violation")
+        self.assertEqual(tuple(self.wires), ("ImplementationPlanner",))
+
+
 if __name__ == "__main__":
     unittest.main()
