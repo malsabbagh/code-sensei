@@ -308,23 +308,38 @@ def _exchange(
     if privacy_seal is not None or intent is not None:
         launch_options["on_spawn"] = release
 
-    with tempfile.TemporaryDirectory(prefix="cs-staged-api-") as directory:
-        try:
-            outcome = run_bounded(
-                [sys.executable, "-I", "-B", "-m", "code_sensei.staged_api"], cwd=directory, stdin=packet,
-                env=minimal_environment(), timeout_seconds=timeout_seconds, max_stdin_bytes=_MAX_HTTP_PACKET_BYTES,
-                max_output_bytes=maximum + 4, secrets=(credential,),
-                _capture_private_output=capture_output_integrity, **launch_options,
-            )
-        except ProcessBoundaryError as exc:
-            if intent is not None and exc.effect_outcome == "not_sent":
-                _not_sent(exc.code, "The integrated API request did not pass the owned process gate.")
-            if (privacy_seal is not None and exc.effect_outcome == "not_sent"
-                    and exc.code.startswith("outbound_privacy_")):
-                _not_sent(exc.code, "Outbound privacy verification refused the operation.")
-            _held("The staged API request could not be settled.", code="stage_provider_failed")
-        except OSError:
-            _held("The staged API request could not be settled.", code="stage_provider_failed")
+    owner_outcome = None
+    try:
+        with tempfile.TemporaryDirectory(prefix="cs-staged-api-") as directory:
+            env = minimal_environment()
+            owner_outcome = "unknown"
+            try:
+                outcome = run_bounded(
+                    [sys.executable, "-I", "-B", "-m", "code_sensei.staged_api"], cwd=directory, stdin=packet,
+                    env=env, timeout_seconds=timeout_seconds, max_stdin_bytes=_MAX_HTTP_PACKET_BYTES,
+                    max_output_bytes=maximum + 4, secrets=(credential,),
+                    _capture_private_output=capture_output_integrity, **launch_options,
+                )
+            except ProcessBoundaryError as exc:
+                if exc.effect_outcome == "not_sent":
+                    owner_outcome = "not_sent"
+                    if intent is not None:
+                        _not_sent(exc.code, "The integrated API request did not pass the owned process gate.")
+                    if privacy_seal is not None and exc.code.startswith("outbound_privacy_"):
+                        _not_sent(exc.code, "Outbound privacy verification refused the operation.")
+                _held("The staged API request could not be settled.", code="stage_provider_failed")
+            except OSError:
+                _held("The staged API request could not be settled.", code="stage_provider_failed")
+    except OSError:
+        if owner_outcome is None:
+            raise CodeSenseiError(
+                "stage_provider_staging_failed", "The staged API workspace could not be prepared.",
+                exit_code=3, effect_outcome="not_sent",
+            ) from None
+        raise CodeSenseiError(
+            "stage_provider_cleanup_failed", "The staged API workspace could not be cleaned after invoking the process owner.",
+            exit_code=3, effect_outcome=owner_outcome,
+        ) from None
     if (outcome.timed_out or outcome.cancelled or outcome.output_limited
             or not outcome.termination_confirmed or not outcome.group_termination_confirmed):
         _held("The staged API request did not return a bounded complete response.", code="stage_provider_failed")

@@ -16,7 +16,7 @@ from code_sensei.errors import CodeSenseiError
 from code_sensei.persona_workflow import resolve_effective_workflow_runtime
 from code_sensei.process import ProcessBoundaryError, fingerprint
 from code_sensei.provider_contracts import (
-    DispatchLimits, inspect_provider_usage, ledger_key, preflight_workflow, provider_session,
+    DispatchLimits, Intent, inspect_provider_usage, ledger_key, preflight_workflow, provider_session,
     reconcile_original, stage_attempt,
 )
 from code_sensei.staged_runner import _provider_resolution, reconcile_staged_workflow, run_staged_workflow
@@ -201,6 +201,47 @@ class CoreProviderTests(unittest.TestCase):
         reconcile_original(self.store, self.run, "after-send", not_sent=True)
         self.assertEqual(inspect_provider_usage(self.store, self.run), corrected)
         self.assertEqual(peer.requests, [])
+
+    def test_api_directory_errors_settle_the_original_intent_once(self):
+        cases = (
+            ("staging", "stage_provider_staging_failed", "not_sent"),
+            ("closed-gate", "stage_provider_cleanup_failed", "not_sent"),
+            ("after-send", "stage_provider_cleanup_failed", "unknown"),
+        )
+        for scenario, code, effect in cases:
+            with self.subTest(scenario=scenario):
+                self.run = str(uuid.uuid4())
+                peer = _HTTP()
+                with self._scope():
+                    route = self._native_descriptor()
+                    with (
+                        mock.patch.object(staged_api.tempfile, "TemporaryDirectory") as directory,
+                        mock.patch.object(staged_api, "run_bounded", side_effect=_owner(peer)) as transport,
+                        mock.patch.object(Intent, "finish", autospec=True, side_effect=Intent.finish) as finish,
+                    ):
+                        if scenario == "staging":
+                            directory.side_effect = OSError("Synthetic staging detail")
+                        else:
+                            directory.return_value.__enter__.return_value = str(self.root)
+                            directory.return_value.__exit__.side_effect = OSError("Synthetic cleanup detail")
+                        if scenario == "closed-gate":
+                            transport.side_effect = ProcessBoundaryError(
+                                "Synthetic closed gate", effect_outcome="not_sent",
+                            )
+                        with stage_attempt("ImplementationPlanner", scenario), self.assertRaises(CodeSenseiError) as caught:
+                            self._api(route)
+                        self.assertEqual((caught.exception.code, caught.exception.effect_outcome), (code, effect))
+                        finish.assert_called_once_with(mock.ANY, effect)
+                        self.assertEqual(transport.call_count, int(scenario != "staging"))
+
+                self.assertEqual(len(peer.requests), int(scenario == "after-send"))
+                ledger = self.store.setting(ledger_key(self.run))
+                self.assertEqual([row["state"] for row in ledger["attempts"]], [effect])
+                usage = inspect_provider_usage(self.store, self.run)
+                self.assertEqual((usage["not_sent"], usage["held"], usage["acknowledged"]),
+                                 (int(effect == "not_sent"), int(effect == "unknown"), 0))
+                self.assertEqual([receipt["outcome"] for receipt in usage["receipts"]],
+                                 ["unknown"] if effect == "unknown" else [])
 
     def test_revocation_at_release_does_not_reach_http(self):
         peer = _HTTP()
