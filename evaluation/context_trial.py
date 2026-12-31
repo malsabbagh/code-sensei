@@ -144,7 +144,7 @@ def _ranker(graph):
 
 
 def _observe(case, commit, tree, files, prepared, *, selected, graph=None, on_final_wire=None,
-             on_capacity_wire=None):
+             on_capacity_wire=None, verify_frozen_wire=True):
     from code_sensei.context_preflight import StagePacket, finalize_context, preflight_context
     from code_sensei.context_profiles import TaskSignals, select_context
     from code_sensei.errors import CodeSenseiError
@@ -238,7 +238,7 @@ def _observe(case, commit, tree, files, prepared, *, selected, graph=None, on_fi
                     regressions.append("final_packet_over_budget")
                 elif final_size != preview.sizing.input_bytes or _digest(final.wire) != wire_digest:
                     regressions.append("final_packet_changed")
-                elif selected and case.split == "held-out" and not _matches_source_pages(
+                elif selected and verify_frozen_wire and not _matches_source_pages(
                     final.wire, case, commit, preview.selected,
                 ):
                     regressions.append("invalid_native_wire_source_pages")
@@ -256,7 +256,8 @@ def _observe(case, commit, tree, files, prepared, *, selected, graph=None, on_fi
         "status": preview.status, "reasons": list(preview.reasons),
         "selected_sha256": benchmark.digest(preview.selected),
         "selected_files": len(preview.selected), "source_bytes": preview.sizing.source_bytes,
-        "wire_bytes": finalized, "wire_sha256": wire_digest, "failure_bytes": preview.failure_bytes,
+        "wire_bytes": finalized, "wire_sha256": wire_digest if finalized is not None else None,
+        "failure_bytes": preview.failure_bytes,
         "rank_calls": ranker.calls if ranker else 0,
         "elapsed_ns": perf_counter_ns() - start, "regressions": regressions,
     }
@@ -420,7 +421,10 @@ def _privacy_control(base, *, selected):
         observed.update(canary_removed=_PRIVACY_CANARY.encode() not in wire,
                         marker_retained=_PRIVACY_MARKER.encode() in wire, count=redaction_count)
 
-    paths, plan = _observe(case, commit, tree, files, prepared, selected=selected, graph=graph, on_final_wire=inspect)
+    paths, plan = _observe(
+        case, commit, tree, files, prepared, selected=selected, graph=graph, on_final_wire=inspect,
+        verify_frozen_wire=False,
+    )
     passed = (plan["status"] == "ready" and not plan["regressions"] and path in paths
               and (not selected or _cache_bypassed(stats))
               and observed["canary_removed"] and observed["marker_retained"] and observed["count"] > 0)
