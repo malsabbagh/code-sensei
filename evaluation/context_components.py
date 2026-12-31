@@ -11,12 +11,12 @@ from code_sensei.context_components import SCHEMA, ComponentPin, preview_compone
 from code_sensei.context_contracts import ContextRequest
 from code_sensei.context_profiles import SelectionPlan
 
+from . import context_benchmark as benchmark
 from .context_benchmark import (
     Adapter,
     Selection,
     digest,
     measure,
-    run_case,
     summarize,
     wire,
 )
@@ -59,8 +59,7 @@ def observed_file(path, text, *, spans=(), coverage="covered"):
     }
 
 
-def _compare_case(case, root, commit, tree, files):
-    baseline = run_case(case, commit, files, None)
+def _compare_case(case, root, commit, tree, files, baseline):
     expected_preview = {
         "admitted": ("agreement", "verified_preview"),
         "stage_input_capacity": ("hold", "capacity"),
@@ -103,21 +102,25 @@ def _compare_case(case, root, commit, tree, files):
             return Selection(paths)
         return Selection(hold=True)
 
-    replayed = run_case(case, commit, files, Adapter("component-fixture", PROTOCOL, select))
-    return baseline, replayed, preview_reports
+    replayed = benchmark.run_case(case, commit, files, Adapter("component-fixture", PROTOCOL, select))
+    return replayed, preview_reports
 
 
 def replay():
+    full = benchmark.benchmark(split="held-out")
+    expected = json.loads(Path(__file__).with_name("expected.json").read_bytes())["held-out"]
+    baseline_verified = digest(full["stable"]) == expected
+    cases = (case for case in CASES if case.split == "held-out")
     summaries, rows = [], []
     with TemporaryDirectory(prefix="code-context-components-") as temporary:
         histories = {}
-        for case in (case for case in CASES if case.split == "held-out"):
+        for case, baseline in zip(cases, full["stable"]["cases"], strict=True):
             if case.repository not in histories:
                 root, commit = build_history(Path(temporary).resolve(), case.repository)
                 tree = git(root, "rev-parse", f"{commit}^{{tree}}").decode().strip()
                 histories[case.repository] = root, commit, tree, pinned_files(root, commit)
             root, commit, tree, files = histories[case.repository]
-            baseline, replayed, preview_reports = _compare_case(case, root, commit, tree, files)
+            replayed, preview_reports = _compare_case(case, root, commit, tree, files, baseline)
             rows.append(replayed)
             summaries.append({
                 "id": case.id, "equal": replayed == baseline,
@@ -129,7 +132,8 @@ def replay():
             })
     return {
         "qualification": "fixture_only", "cases": summaries, "summary": summarize(rows),
-        "adoption": MATRIX, "agrees": all(case["equal"] for case in summaries),
+        "baseline_verified": baseline_verified, "oracle_mismatches": full["oracle_mismatches"],
+        "adoption": MATRIX, "agrees": baseline_verified and full["ok"] and all(case["equal"] for case in summaries),
     }
 
 
