@@ -756,7 +756,11 @@ class StagedContextWireTests(unittest.TestCase):
                 self.assertEqual(final.envelope, project(rows, (), session, budget))
 
                 def substitute(envelope):
-                    modified = project([{**rows[0], "content": source.replace("café", "bafé")}], (), session, budget)
+                    replaced = source.replace("café", "bafé")
+                    modified = project(
+                        [{**rows[0], "content": replaced, "sha256": sha256(replaced.encode()).hexdigest()}],
+                        (), session, budget,
+                    )
                     rendered = wire_for(modified, provider)
                     self.assertEqual(len(rendered), len(render(envelope)))
                     return rendered

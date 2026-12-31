@@ -288,8 +288,32 @@ def prepare_selected_repair(
             *(retained.get(row.id, row) for row in proposed.obligations),
             *(retained[key] for key in sorted(retained.keys() - {row.id for row in proposed.obligations})),
         ))
+        def fit_anchors(decision):
+            anchors = set(decision.anchor_paths)
+            if any(path not in allowed for path in anchors):
+                return None
+            if sum(proposed.inventory.files[path].bytes for path in mandatory_paths | required | anchors) > requested["budget"]["max_source_bytes"]:
+                return None
+            extra = anchors - mandatory_paths - forced
+            if not extra:
+                return pinned_proposal, mandatory
+            return (
+                replace(
+                    pinned_proposal,
+                    selection=replace(
+                        selection,
+                        required_paths=tuple(sorted(set(selection.required_paths) | extra)),
+                        optional_paths=tuple(path for path in selection.optional_paths if path not in extra),
+                    ),
+                ),
+                sorted([*mandatory, *(sources[path] for path in extra)], key=lambda row: row["path"]),
+            )
+
         if saved is not None:
-            selected.evidence[("Coder", attempt + 1)] = (pinned_proposal, mandatory)
+            fitted = fit_anchors(saved)
+            if fitted is None:
+                return RepairDecision("hold", "repair_original_evidence_unavailable")
+            selected.evidence[("Coder", attempt + 1)] = fitted
             return saved
         check_specs = {check["check_id"]: check for check in checks}
         failures = tuple(native_failure(
@@ -329,9 +353,12 @@ def prepare_selected_repair(
             previous_signature=previous_signature,
         )
         if decision.status == "ready":
+            fitted = fit_anchors(decision)
+            if fitted is None:
+                return RepairDecision("hold", "repair_original_evidence_unavailable")
             decision = _freeze(store, key, binding, decision, prior_paths, required)
             if decision.status == "ready":
-                selected.evidence[("Coder", attempt + 1)] = (pinned_proposal, mandatory)
+                selected.evidence[("Coder", attempt + 1)] = fitted
         return decision
     except KeyError:
         return RepairDecision("hold", "repair_receipt_missing")

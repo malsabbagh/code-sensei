@@ -844,3 +844,127 @@ sys.exit(value != 5)
         self.assertEqual(stages, ["ImplementationPlanner", "Coder", "SelfReviewer"])
         self.assertEqual(result["new_model_calls"], 3)
         self.assertEqual(result["repair_blocked_reason"], "repair_budget_exhausted")
+
+    def test_prepare_selected_repair_includes_anchor_paths_in_mandatory_fit_for_fresh_and_saved(self):
+        import hashlib
+        import tempfile
+        from pathlib import Path
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from code_sensei.context_contracts import ContextRequest, PinnedFile, PinnedInventory
+        from code_sensei.context_profiles import SelectionPlan
+        from code_sensei.context_repair import FailureSubject, RepairDecision
+        from code_sensei.staged_context import StageEvidence
+        from code_sensei.staged_context_repair import prepare_selected_repair
+        from code_sensei.store import Store
+
+        with tempfile.TemporaryDirectory() as directory:
+            store = Store(Path(directory) / "state")
+            self.addCleanup(store.close)
+            anchor = "src/anchor.py"
+            edit = "src/calc.py"
+            anchor_text = "def helper(): return 1\n"
+            edit_text = "def calc(): return 2\n"
+            anchor_sha = hashlib.sha256(anchor_text.encode()).hexdigest()
+            edit_sha = hashlib.sha256(edit_text.encode()).hexdigest()
+            base_tree = "a" * 40
+            budget = {"max_source_bytes": 4096, "max_input_bytes": 8192, "max_evidence_items": 8}
+
+            def make_request(limit=4096):
+                return ContextRequest.seal({
+                    "mode": "selected", "repo": "demo", "base_commit": "b" * 40, "base_tree": base_tree,
+                    "task_digest": "1" * 64, "acceptance_digest": "2" * 64, "stage": "Coder", "attempt": 2,
+                    "policy": {"digest": "3" * 64, "scope_digest": "4" * 64},
+                    "budget": {**budget, "max_source_bytes": limit},
+                    "algorithms": {"selection": "native.v1", "coverage": "code-coverage.v1"},
+                    "read_scopes": [edit, anchor], "required_reads": [edit], "write_scopes": [edit],
+                    "candidates": [edit, anchor], "edit_targets": [{"path": edit, "operation": "modify"}],
+                    "include_hints": [], "input_refs": [], "allow_partial": False,
+                })
+
+            prior_manifest = {
+                "evidence": [
+                    {"path": edit, "disposition": "selected", "sha256": edit_sha, "bytes": len(edit_text.encode())},
+                    {"path": anchor, "disposition": "excluded"},
+                ],
+            }
+            sources = (
+                {"path": edit, "content": edit_text, "sha256": edit_sha},
+                {"path": anchor, "content": anchor_text, "sha256": anchor_sha},
+            )
+            inventory = PinnedInventory("demo", "b" * 40, base_tree, {
+                edit: PinnedFile(edit_sha, len(edit_text.encode())),
+                anchor: PinnedFile(anchor_sha, len(anchor_text.encode())),
+            })
+            decision = RepairDecision(
+                "ready", "verified_failure", priority_paths=(anchor,), anchor_paths=(anchor,),
+                signature="d" * 64, evidence_identity="c" * 64,
+            )
+            subject = FailureSubject("run-anchor", "demo", "b" * 40, "c" * 40)
+
+            def make_selected(limit=4096):
+                req = make_request(limit)
+                plan = SelectionPlan(req.to_document()["digest"], "selected", "bug", "implementation",
+                                     None, (edit,), (anchor,), (), (), ())
+                proposal = StageEvidence(req, inventory, plan, sources, ())
+                return SimpleNamespace(
+                    base_tree=base_tree, task_digest="1" * 64,
+                    context=SimpleNamespace(authority=SimpleNamespace(document=lambda: {"v": 1})),
+                    journal={"stages": {}, "context_stage_refs": {"attempt:0": "e" * 64}},
+                    evidence={}, _evidence=lambda _s, _a: (proposal, [sources[0]]),
+                )
+
+            obs = [{"check_id": "unit", "evidence_digest": "5" * 64, "outcome_ids": []}]
+            meta = {"unit": {"diagnostic_sha256": "6" * 64, "reason": "assertion_report"}}
+            checks = [{"check_id": "unit", "command": ["python", edit]}]
+            stub_failure = SimpleNamespace(path=anchor, line=1)
+
+            with (
+                patch("code_sensei.staged_context_repair._manifest_entry",
+                      return_value=(make_request().to_document(), prior_manifest, {edit}, {})),
+                patch("code_sensei.context_checkpoint.stage_refs", return_value={"attempt:0": "e" * 64}),
+                patch("code_sensei.staged_context_repair.native_failure", return_value=stub_failure),
+                patch("code_sensei.staged_context_repair.plan_repair", return_value=decision),
+            ):
+                # 1. Over-budget anchor holds before freezing.
+                tight = make_selected(limit=len(edit_text.encode()))
+                held = prepare_selected_repair(
+                    store, tight, subject, attempt=0, observations=obs, check_meta=meta, checks=checks,
+                    remaining=1, effect_certainty="confirmed", previous_signature=None,
+                )
+                self.assertEqual((held.status, held.reason), ("hold", "repair_original_evidence_unavailable"))
+                self.assertNotIn(("Coder", 1), tight.evidence)
+
+                # 2. Fresh ready decision promotes anchor into required_paths & mandatory, deduplicating optional_paths.
+                fresh = make_selected()
+                ready = prepare_selected_repair(
+                    store, fresh, subject, attempt=0, observations=obs, check_meta=meta, checks=checks,
+                    remaining=1, effect_certainty="confirmed", previous_signature=None,
+                )
+                self.assertEqual(ready.status, "ready")
+                pinned, mandatory = fresh.evidence[("Coder", 1)]
+                self.assertEqual(pinned.selection.required_paths, (anchor, edit))
+                self.assertEqual(pinned.selection.optional_paths, ())
+                self.assertEqual([row["path"] for row in mandatory], [anchor, edit])
+
+                # 3. Restored saved decision also promotes anchor into required_paths & mandatory.
+                restored_selected = make_selected()
+                restored = prepare_selected_repair(
+                    store, restored_selected, subject, attempt=0, observations=obs, check_meta=meta, checks=checks,
+                    remaining=1, effect_certainty="confirmed", previous_signature=None,
+                )
+                self.assertEqual(restored.status, "ready")
+                pinned_saved, mandatory_saved = restored_selected.evidence[("Coder", 1)]
+                self.assertEqual(pinned_saved.selection.required_paths, (anchor, edit))
+                self.assertEqual(pinned_saved.selection.optional_paths, ())
+                self.assertEqual([row["path"] for row in mandatory_saved], [anchor, edit])
+
+                # 4. Restored saved decision holds if anchor no longer fits.
+                tight_saved = make_selected(limit=len(edit_text.encode()))
+                held_saved = prepare_selected_repair(
+                    store, tight_saved, subject, attempt=0, observations=obs, check_meta=meta, checks=checks,
+                    remaining=1, effect_certainty="confirmed", previous_signature=None,
+                )
+                self.assertEqual((held_saved.status, held_saved.reason), ("hold", "repair_original_evidence_unavailable"))
+                self.assertNotIn(("Coder", 1), tight_saved.evidence)

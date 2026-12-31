@@ -90,6 +90,52 @@ class SnapshotPlanningRegressions(unittest.TestCase):
             read_context_snapshot(request, raw, grant=grant, root=self.repo, selected_paths=set(data["candidates"]))
         self.assertEqual(error.exception.code, "stage_input_capacity")
 
+    def test_pinned_native_entries_separates_ancestor_bound_and_counts_items_plus_creates(self):
+        from code_sensei.context_operations import _pinned_native_entries
+
+        full = self.task_document("full")
+        grant = json.loads((self.root / "grant.json").read_bytes())
+        tree = grant["repositories"][0]["tree"]
+        # Ancestor depth (3 dirs) exceeds max_evidence_items (2), yet retained (1) + create (1) fits.
+        subject = {
+            "base_tree": tree,
+            "edit_targets": [{"path": "new/nested/deep/file.py", "operation": "create"}],
+            "budget": {"max_evidence_items": 2},
+        }
+        with workspace.isolated_git():
+            entries = _pinned_native_entries(
+                self.repo, subject, paths={CALLER}, required_dirs=set(),
+            )
+        self.assertEqual(entries, {CALLER: b"blob"})
+
+        # Retained (2) + create (1) exceeds max_evidence_items (2) and fails closed.
+        over = {
+            "base_tree": tree,
+            "edit_targets": [{"path": "new/nested/file.py", "operation": "create"}],
+            "budget": {"max_evidence_items": 2},
+        }
+        with workspace.isolated_git():
+            with self.assertRaises(CodeSenseiError) as error:
+                _pinned_native_entries(
+                    self.repo, over, paths={CALLER, POLICY}, required_dirs=set(),
+                )
+        self.assertEqual(error.exception.code, "stage_input_capacity")
+        self.assertEqual(error.exception.effect_outcome, "not_sent")
+
+        # Existing file ancestor still reports context_false_new_file even under tight budget.
+        conflict = {
+            "base_tree": tree,
+            "edit_targets": [{"path": f"{CALLER}/child.py", "operation": "create"}],
+            "budget": {"max_evidence_items": 1},
+        }
+        with workspace.isolated_git():
+            with self.assertRaises(CodeSenseiError) as error:
+                _pinned_native_entries(
+                    self.repo, conflict, paths=set(), required_dirs=set(),
+                )
+        self.assertEqual(error.exception.code, "context_false_new_file")
+        self.assertTrue(full)
+
 
 class RequiredDirectoryStreamingTests(unittest.TestCase):
     def test_required_directory_stops_on_first_forbidden_or_over_limit_entry(self):

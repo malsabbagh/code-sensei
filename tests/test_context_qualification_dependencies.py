@@ -383,3 +383,130 @@ class ContextQualificationDependencyTests(unittest.TestCase):
                 self.assertTrue(report["comparison"]["baseline_verified"])
                 self.assertEqual(report["comparison"]["regressions"], regressions)
                 self.assertEqual(report["decision"], "hold")
+
+    def test_qualify_stages_independent_readonly_wheel_copies_per_trial(self):
+        import os
+        import stat
+        from test_context_qualification import PlannerWireFixtures
+
+        from evaluation import context_benchmark as benchmark
+        from evaluation import context_qualification as q
+
+        fixtures = PlannerWireFixtures()
+        fixtures.baseline = benchmark.benchmark()["stable"]
+        full = fixtures._full()
+        full["environment"] = {"dependencies": {}}
+        selected = fixtures._matching_selected(full)
+        selected["environment"] = {"dependencies": {}}
+        seen = []
+
+        def fake_trial(root, wheelhouse, code, core=None):
+            seen.append((wheelhouse, code, core))
+            for wheel in (code, core, *wheelhouse.glob("*.whl")):
+                if wheel is not None:
+                    self.assertEqual(stat.S_IMODE(os.stat(wheel).st_mode), 0o444)
+            return full if core is None else selected
+
+        with TemporaryDirectory() as scratch:
+            root = Path(scratch).resolve()
+            declared = root / "declared"
+            declared.mkdir()
+            code_whl = self._wheel(root, "code_sensei")
+            core_whl = self._wheel(root, "sensei_core")
+            self._wheel(declared, "dependency")
+            with patch.object(q, "_trial", side_effect=fake_trial):
+                report = q.qualify(
+                    code_wheel=code_whl, code_sha256=sha256(code_whl.read_bytes()).hexdigest(),
+                    core_wheel=core_whl, core_sha256=sha256(core_whl.read_bytes()).hexdigest(),
+                    wheelhouse=declared,
+                )
+        self.assertEqual(report["comparison_status"], "compared")
+        self.assertEqual(len(seen), 2)
+        (full_deps, full_code, _), (sel_deps, sel_code, sel_core) = seen
+        self.assertNotEqual(full_code, sel_code)
+        self.assertNotEqual(full_deps, sel_deps)
+        self.assertIsNotNone(sel_core)
+
+    def test_validate_wheel_requirements_streams_bounded_metadata_ignoring_header_size(self):
+        from evaluation import context_qualification as q
+
+        with TemporaryDirectory() as scratch:
+            root = Path(scratch).resolve()
+            wheel = self._wheel(root, "code_sensei")
+            with ZipFile(wheel) as zf:
+                info = next(i for i in zf.infolist() if i.filename.endswith("/METADATA"))
+            info.file_size = 1  # Lie about uncompressed size in zip metadata header.
+
+            class OversizedStream:
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *_args):
+                    return False
+
+                def read(self, size):
+                    self.requested = size
+                    return b"X" * (q.METADATA_LIMIT + 1)
+
+            stream = OversizedStream()
+            with (
+                patch.object(ZipFile, "infolist", return_value=[info]),
+                patch.object(ZipFile, "open", return_value=stream),
+                self.assertRaisesRegex(q.QualificationError, "invalid_wheel_metadata"),
+            ):
+                q._validate_wheel_requirements(wheel)
+            self.assertEqual(stream.requested, q.METADATA_LIMIT + 1)
+
+    def test_locked_wheels_normalizes_relative_paths_and_rejects_symlinks_outside(self):
+        from evaluation import context_qualification as q
+
+        with TemporaryDirectory() as scratch:
+            root = Path(scratch).resolve()
+            wheelhouse = root / "wheels"
+            wheelhouse.mkdir()
+            operator = root / "operator"
+            operator.mkdir()
+            product = self._wheel(root, "code_sensei")
+            dep = self._wheel(wheelhouse, "dependency")
+            outside = self._wheel(root, "outside")
+            alias = wheelhouse / "alias-1.0-py3-none-any.whl"
+            alias.symlink_to(outside)
+
+            lock = operator / "pylock.toml"
+            lock.write_text(
+                'lock-version = "1.0"\n'
+                '[[packages]]\narchive = { path = "../code_sensei-1.0-py3-none-any.whl" }\n'
+                '[[packages]]\nwheels = [{ path = "../wheels/dependency-1.0-py3-none-any.whl" }]\n',
+                encoding="utf-8",
+            )
+            q._locked_wheels(lock, (product,), wheelhouse)
+            self.assertTrue(dep.exists())
+
+            lock.write_text(
+                'lock-version = "1.0"\n'
+                '[[packages]]\narchive = { path = "../code_sensei-1.0-py3-none-any.whl" }\n'
+                '[[packages]]\nwheels = [{ path = "../wheels/alias-1.0-py3-none-any.whl" }]\n',
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(q.QualificationError, "invalid_dependency_resolution"):
+                q._locked_wheels(lock, (product,), wheelhouse)
+
+    def test_comparison_rejects_non_list_native_regressions_without_iterating_string(self):
+        from test_context_qualification import PlannerWireFixtures
+
+        from evaluation import context_benchmark as benchmark
+        from evaluation import context_qualification as q
+
+        fixtures = PlannerWireFixtures()
+        fixtures.baseline = benchmark.benchmark()["stable"]
+        full = fixtures._full()
+        full["native"]["H01-band"]["regressions"] = "bad"
+        report = q._comparison(full, None)
+        self.assertIn(
+            {"case": "H01-band", "scope": "full", "reason": "invalid_native_observation"},
+            report["regressions"],
+        )
+        self.assertNotIn(
+            {"case": "H01-band", "scope": "full", "reason": "b"},
+            report["regressions"],
+        )

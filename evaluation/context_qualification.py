@@ -91,6 +91,7 @@ def _stage_wheel(path, expected, distribution, destination):
     _require(hashlib.sha256(raw).hexdigest() == expected, "wheel_digest_mismatch")
     output = destination / path.name
     output.write_bytes(raw)
+    os.chmod(output, 0o444)
     return output
 
 
@@ -99,7 +100,10 @@ def _validate_wheel_requirements(path):
         with ZipFile(path) as wheel:
             entries = [entry for entry in wheel.infolist() if re.fullmatch(r"[^/]+\.dist-info/METADATA", entry.filename)]
             _require(len(entries) == 1 and entries[0].file_size <= METADATA_LIMIT, "invalid_wheel_metadata")
-            metadata = BytesParser().parsebytes(wheel.read(entries[0]), headersonly=True)
+            with wheel.open(entries[0]) as stream:
+                raw_metadata = stream.read(METADATA_LIMIT + 1)
+            _require(len(raw_metadata) <= METADATA_LIMIT, "invalid_wheel_metadata")
+            metadata = BytesParser().parsebytes(raw_metadata, headersonly=True)
     except QualificationError:
         raise
     except (BadZipFile, EOFError, NotImplementedError, OSError, RuntimeError, ValueError, zlib.error):
@@ -117,12 +121,17 @@ def _stage_dependency_wheels(wheelhouse, destination):
         staged = destination / candidate.name
         staged.write_bytes(_read_wheel(candidate))
         _validate_wheel_requirements(staged)
+        os.chmod(staged, 0o444)
     return destination
 
 
 def _locked_wheels(lock, products, wheelhouse):
     """Accept only explicit product paths and validated wheelhouse artifacts."""
-    allowed = set(products) | set(wheelhouse.glob("*.whl"))
+    allowed_products = {path.resolve(strict=True) for path in products}
+    allowed = allowed_products | {
+        path.resolve(strict=True) for path in wheelhouse.glob("*.whl")
+        if not path.is_symlink() and path.is_file()
+    }
     locked = set()
     failure = "invalid_dependency_resolution"
     try:
@@ -136,18 +145,18 @@ def _locked_wheels(lock, products, wheelhouse):
             for artifact in artifacts:
                 if "path" in artifact:
                     _require("url" not in artifact, failure)
-                    path = lock.parent / artifact["path"]
+                    path = (lock.parent / artifact["path"]).resolve(strict=True)
                 else:
                     url = urlsplit(artifact["url"])
                     _require(url.scheme == "file" and not (url.netloc or url.query or url.fragment), failure)
-                    path = Path(unquote(url.path))
+                    path = Path(unquote(url.path)).resolve(strict=True)
                 _require(path in allowed, failure)
                 locked.add(path)
     except QualificationError:
         raise
     except (AttributeError, KeyError, OSError, TypeError, ValueError):
         raise QualificationError(failure) from None
-    _require(set(products) <= locked, failure)
+    _require(allowed_products <= locked, failure)
 
 
 def _install_trial_wheels(python, wheelhouse, products, *, cwd, env):
@@ -479,6 +488,10 @@ def _comparison(full, selected):
             for reason in fixture_regressions:
                 regressions.append({"case": case_id, "scope": scope, "reason": reason})
         for case, value in native.items():
+            reported_regressions = value.get("regressions")
+            if type(reported_regressions) is not list:
+                regressions.append({"case": case, "scope": scope, "reason": "invalid_native_observation"})
+                reported_regressions = []
             oracle = ORACLES.get(case)
             if oracle is not None:
                 hold = _NATIVE_HOLD_REASONS.get(oracle.expected[1])
@@ -506,9 +519,9 @@ def _comparison(full, selected):
                 elif (hold == "capacity" and not _matches_capacity_witness(
                         value, lane.get("capacity_wire_hex"), _FROZEN_CASES[case], before.get(case),
                         selected=scope == "selected",
-                ) and "invalid_native_capacity_proof" not in value["regressions"]):
+                ) and "invalid_native_capacity_proof" not in reported_regressions):
                     regressions.append({"case": case, "scope": scope, "reason": "invalid_native_capacity_proof"})
-            for reason in value["regressions"]:
+            for reason in reported_regressions:
                 regressions.append({"case": case, "scope": scope, "reason": reason})
         controls = lane.get("controls", {})
         if type(controls) is not dict:
@@ -623,11 +636,24 @@ def qualify(*, code_wheel, code_sha256, wheelhouse, code_revision=None,
     _require(wheelhouse.is_dir(), "local_dependency_wheelhouse_missing")
     with TemporaryDirectory(prefix="code-context-qualification-") as name:
         root = Path(name).resolve()
-        code = _stage_wheel(code_wheel, code_sha256, "code_sensei", root)
-        core = _stage_wheel(core_wheel, core_sha256, "sensei_core", root) if core_wheel is not None else None
-        dependencies = _stage_dependency_wheels(wheelhouse, root / "wheels")
-        standalone = _trial(root / "full", dependencies, code)
-        selected = _trial(root / "selected", dependencies, code, core) if core else None
+        full_stage = root / "full-stage"
+        full_stage.mkdir(mode=0o700)
+        full_code = _stage_wheel(code_wheel, code_sha256, "code_sensei", full_stage)
+        selected_stage_inputs = None
+        if core_wheel is not None:
+            selected_stage = root / "selected-stage"
+            selected_stage.mkdir(mode=0o700)
+            selected_code = _stage_wheel(code_wheel, code_sha256, "code_sensei", selected_stage)
+            selected_core = _stage_wheel(core_wheel, core_sha256, "sensei_core", selected_stage)
+        full_dependencies = _stage_dependency_wheels(wheelhouse, full_stage / "wheels")
+        if core_wheel is not None:
+            selected_dependencies = _stage_dependency_wheels(wheelhouse, selected_stage / "wheels")
+            selected_stage_inputs = (selected_dependencies, selected_code, selected_core)
+        standalone = _trial(root / "full", full_dependencies, full_code)
+        selected = (
+            _trial(root / "selected", *selected_stage_inputs)
+            if selected_stage_inputs is not None else None
+        )
     try:
         comparison = _comparison(standalone, selected)
     except QualificationError:

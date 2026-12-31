@@ -255,12 +255,15 @@ def _pair_results(jobs, first):
     if first is None:
         if not failures:
             return values
-        first = next(iter(failures))
+        first = next((name for name, error in failures.items() if not isinstance(error, _NotStarted)),
+                     next(iter(failures)))
     # A peer can finish cleanup before the phase that stopped admission.
     primary = failures.pop(first, None)
     if primary is None:
         primary = RuntimeError('installed phase stopped without an exception')
     for name, error in failures.items():
+        if isinstance(error, _NotStarted):
+            continue
         if isinstance(error, PhaseFailure):
             if not error.receipt['receipt_persisted']:
                 primary.unpersisted_peer = error.receipt
@@ -277,8 +280,13 @@ def _run_pool(names, execute, *, max_workers=2):
     jobs = {}
 
     def observe(name):
+        with coordinator.gate:
+            if coordinator.stopped.is_set():
+                raise _NotStarted
         try:
             return execute(name, coordinator)
+        except _NotStarted:
+            raise
         except BaseException:
             coordinator.stop(name)
             raise

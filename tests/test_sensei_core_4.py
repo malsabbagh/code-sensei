@@ -1032,3 +1032,45 @@ class CoreProviderTests(unittest.TestCase):
                 self.assertEqual(inspect_provider_usage(reopened, self.run), usage)
                 self.assertIsNone(reopened.setting(_live_run_key(self.run)))
             transport.assert_not_called()
+
+    def test_not_sent_probe_conflicting_with_acknowledged_ledger_preserves_evidence(self):
+        def lose_reply(*args, on_spawn, **kwargs):
+            on_spawn(None)
+            raise ProcessBoundaryError("fixture closed after release", effect_outcome="uncertain")
+
+        with self._scope(), mock.patch.object(staged_api, "run_bounded", side_effect=lose_reply), \
+                self.assertRaises(CodeSenseiError):
+            run_staged_workflow(self.store, **self._run_args())
+
+        checkpoint = _ckpt_key(self.run)
+        journal = self.store.setting(checkpoint)
+        plan_entry = journal["stages"]["plan"]
+        operation = plan_entry["native_operation_id"]
+        wire_sha = self.store.put_blob(b'{"summary":"saved"}', media_type="application/json")["sha256"]
+        plan_entry.update(
+            wire_blob_sha=wire_sha,
+            completion_digest="a" * 64,
+            finish_reason="stop",
+            observed_route="openai",
+            usage_cost={"provider": "openai", "total_cost_usd": "0.125", "usage": {"input_tokens": 12}},
+            calls=1,
+        )
+        self.store.set_setting(checkpoint, journal)
+        reconcile_original(
+            self.store, self.run, operation, not_sent=False,
+            usage={"provider": "openai", "total_cost_usd": "0.125", "usage": {"input_tokens": 12}},
+        )
+        saved_journal = self.store.setting(checkpoint)
+        saved_ledger = self.store.setting(ledger_key(self.run))
+        probe = mock.Mock(return_value={"status": "not_sent", "native_operation_id": operation})
+
+        with mock.patch.object(staged_api, "run_bounded") as transport:
+            held = reconcile_staged_workflow(self.store, **self._run_args(), original_status_probe=probe)
+            transport.assert_not_called()
+
+        probe.assert_called_once()
+        self.assertEqual((held["status"], held["reason"], held["reconciled"], held["new_model_calls"]),
+                         ("held", "provider_contract_ledger_conflict", False, 0))
+        self.assertEqual(self.store.setting(checkpoint), saved_journal)
+        self.assertEqual(self.store.setting(ledger_key(self.run)), saved_ledger)
+        self.assertEqual(self.store.setting(checkpoint)["stages"]["plan"]["wire_blob_sha"], wire_sha)

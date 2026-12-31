@@ -719,6 +719,48 @@ class QualificationFormat5Tests(unittest.TestCase):
         self.assertIn('tests-10', seen)
         self.assertNotIn('tests-19', seen)
 
+    def test_pool_late_worker_sees_stop_under_gate_without_calling_execute(self):
+        # Force tests-0 to fail after tests-1 has been submitted but before tests-1 executes.
+        tests0_failed = threading.Event()
+        real_executor = qualifier.ThreadPoolExecutor
+        called = []
+        lock = threading.Lock()
+
+        class DelayedSecondSubmit:
+            def __init__(self, *args, **kwargs):
+                self._pool = real_executor(*args, **kwargs)
+
+            def __enter__(self):
+                self._pool.__enter__()
+                return self
+
+            def __exit__(self, *args):
+                return self._pool.__exit__(*args)
+
+            def submit(self, fn, name):
+                def wrapped(phase):
+                    if phase == 'tests-1':
+                        assert tests0_failed.wait(5), 'tests-0 never failed before delayed worker start'
+                    return fn(phase)
+                return self._pool.submit(wrapped, name)
+
+        def execute(phase, pair):
+            with lock:
+                called.append(phase)
+            if phase == 'tests-0':
+                try:
+                    raise RuntimeError('primary pool failure')
+                finally:
+                    pair.stop(phase)
+                    tests0_failed.set()
+            return phase
+
+        with unittest.mock.patch.object(qualifier, 'ThreadPoolExecutor', DelayedSecondSubmit):
+            with self.assertRaisesRegex(RuntimeError, 'primary pool failure') as caught:
+                qualifier._run_pool(['tests-0', 'tests-1', 'tests-2'], execute, max_workers=2)
+        self.assertEqual(called, ['tests-0'])
+        self.assertFalse(hasattr(caught.exception, 'qualification_secondary_errors'))
+
     def test_format5_seal_and_aggregate_require_all_twenty_phases(self):
         fixtures = QualificationShardTests()
         fixtures.setUpClass()

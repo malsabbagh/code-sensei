@@ -296,15 +296,36 @@ def _pinned_native_entries(
     approved_paths: set[str] | None = None,
 ) -> dict[str, bytes]:
     """Verify create-target absence while collecting pinned source metadata."""
+    limit = subject["budget"]["max_evidence_items"]
     new = {edit["path"] for edit in subject["edit_targets"] if edit["operation"] == "create"}
     ancestors = {parent.as_posix() for target in new for parent in Path(target).parents} - {"."}
+    if len(ancestors) > 4096:
+        raise CodeSenseiError(
+            "stage_input_capacity", "Create target ancestors exceed the directory check limit.",
+            effect_outcome="not_sent",
+            recovery=[{"action": "review_evidence_budget", "allowed_items": 4096,
+                       "required_items": len(ancestors)}],
+        )
+    if ancestors:
+        ancestor_entries = pinned_context_entries(
+            root, subject["base_tree"], paths=ancestors, required_dirs=set(), max_entries=len(ancestors),
+        )
+        if any(ancestor_entries.get(path, b"tree") != b"tree" for path in ancestors):
+            raise _error("context_false_new_file", "A create target conflicts with the pinned inventory.")
     entries = pinned_context_entries(
-        root, subject["base_tree"], paths=paths | new | ancestors, required_dirs=required_dirs,
-        approved_paths=approved_paths, max_entries=subject["budget"]["max_evidence_items"],
+        root, subject["base_tree"], paths=paths | new, required_dirs=required_dirs,
+        approved_paths=approved_paths, max_entries=limit,
     )
-    if new.intersection(entries) or any(entries.get(path, b"tree") != b"tree" for path in ancestors):
+    if new.intersection(entries):
         raise _error("context_false_new_file", "A create target conflicts with the pinned inventory.")
-    return {path: kind for path, kind in entries.items() if path not in ancestors}
+    if len(entries) + len(new) > limit:
+        raise CodeSenseiError(
+            "stage_input_capacity", "The pinned native inventory exceeds the evidence item limit.",
+            effect_outcome="not_sent",
+            recovery=[{"action": "review_evidence_budget", "allowed_items": limit,
+                       "required_items": len(entries) + len(new)}],
+        )
+    return entries
 
 
 def _native_sources(root: Path, request: ContextRequest, paths: set[str] | None = None):
