@@ -690,3 +690,5 @@ include tests/test_context_contracts.py
 include docs/context-snapshots.md
 include src/code_sensei/core_snapshot.py
 include tests/test_context_index.py
+include src/code_sensei/context_index.py
+include tests/test_context_cache.py

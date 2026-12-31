@@ -77,8 +77,29 @@ def _pins(rows: Any) -> dict[str, dict]:
     return result
 
 
-def _parse(raw: bytes, grant: dict, roots: dict) -> tuple[dict, dict, dict]:
+def _checked_grant(grant: dict, roots: dict) -> tuple[dict, dict]:
     _closed(grant, _GRANT)
+    _require(all(_matches(_ID, grant[key]) for key in ("producer", "extractor")))
+    _require(all(_matches(_SHA, grant[key]) for key in ("scope_digest", "policy_digest", "snapshot_digest")))
+    expected = _pins(grant["repositories"])
+    _require(type(roots) is dict and roots.keys() == expected.keys(), "denied")
+    _require(type(grant["paths"]) is dict and grant["paths"].keys() == expected.keys(), "denied")
+    allowed = {}
+    for repo, paths in grant["paths"].items():
+        _require(type(paths) is list and len(paths) <= 4096 and all(map(_wire_path, paths)))
+        _require(len(set(paths)) == len(paths))
+        allowed[repo] = set(paths)
+    for paths in allowed.values():
+        for path in paths:
+            try:
+                safe_relative(path)
+            except CodeSenseiError:
+                raise _Refusal("denied") from None
+    return expected, allowed
+
+
+def _parse(raw: bytes, grant: dict, roots: dict) -> tuple[dict, dict, dict]:
+    expected, allowed = _checked_grant(grant, roots)
     _require(type(raw) is bytes)
     try:
         snapshot = loads(raw)
@@ -87,11 +108,9 @@ def _parse(raw: bytes, grant: dict, roots: dict) -> tuple[dict, dict, dict]:
     if snapshot.get("schema") != _SCHEMA:
         raise _Refusal("incompatible" if type(snapshot.get("schema")) is str else "invalid")
     _closed(snapshot, _SNAPSHOT)
-    for record in (snapshot, grant):
-        _require(all(_matches(_ID, record[key]) for key in ("producer", "extractor")))
-        _require(all(_matches(_SHA, record[key]) for key in ("scope_digest", "policy_digest")))
+    _require(all(_matches(_ID, snapshot[key]) for key in ("producer", "extractor")))
+    _require(all(_matches(_SHA, snapshot[key]) for key in ("scope_digest", "policy_digest")))
     pins = _pins(snapshot["repositories"])
-    expected = _pins(grant["repositories"])
     _require(_matches(_SHA, snapshot["digest"]) and _matches(_SHA, grant["snapshot_digest"]))
     _require(snapshot["digest"] == _wire_hash(snapshot, "digest"))
     _require(snapshot["digest"] == grant["snapshot_digest"], "stale")
@@ -100,13 +119,6 @@ def _parse(raw: bytes, grant: dict, roots: dict) -> tuple[dict, dict, dict]:
     _require(all(snapshot[key] == grant[key] for key in ("scope_digest", "policy_digest")), "denied")
     _require(pins.keys() == expected.keys(), "denied")
     _require(pins == expected, "stale")
-    _require(type(roots) is dict and roots.keys() == expected.keys(), "denied")
-    _require(type(grant["paths"]) is dict and grant["paths"].keys() == expected.keys(), "denied")
-    allowed = {}
-    for repo, paths in grant["paths"].items():
-        _require(type(paths) is list and len(paths) <= 4096 and all(map(_wire_path, paths)))
-        _require(len(set(paths)) == len(paths))
-        allowed[repo] = set(paths)
     facts, omissions = snapshot["facts"], snapshot["omissions"]
     _require(type(facts) is list and len(facts) <= 2048 and type(omissions) is int and 0 <= omissions <= 1_000_000)
     _require(snapshot["redaction"] == "passed", "denied")
@@ -126,10 +138,6 @@ def _parse(raw: bytes, grant: dict, roots: dict) -> tuple[dict, dict, dict]:
         _require(_matches(_SHA, fact["evidence_digest"]) and _matches(_SHA, identifier)
                  and identifier > previous and identifier == _wire_hash(fact, "id"))
         _require(path in allowed[repo], "denied")
-        try:
-            safe_relative(path)
-        except CodeSenseiError:
-            raise _Refusal("denied") from None
         previous = identifier
     return snapshot, pins, allowed
 
