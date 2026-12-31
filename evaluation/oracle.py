@@ -62,12 +62,17 @@ def caption(files: dict[str, str]) -> dict:
 def window(files: dict[str, str]) -> dict:
     call = load(files, WINDOW).find
     rows = [("north", 4), ("south", 5), ("north", 8)]
-    first_visits, missing_visits = [], []
+    first_visits, missing_visits, later_visits = [], [], []
     first = call(rows, "north", first_visits.append)
     missing = call(rows, "absent", missing_visits.append)
-    return {"passed": (first, missing, first_visits, missing_visits) == (4, None, ["north"],
-                                                                       ["north", "south", "north"]),
-            "visits": [len(first_visits), len(missing_visits)], "values": [first, missing]}
+    later = call(rows, "south", later_visits.append)
+    return {
+        "passed": ((first, first_visits) == (4, ["north"])
+                   and (missing, missing_visits) == (None, ["north", "south", "north"])
+                   and (later, later_visits) == (5, ["north", "south"])),
+        # Keep the v1 report's pinned observation fields unchanged.
+        "visits": [len(first_visits), len(missing_visits)], "values": [first, missing],
+    }
 
 
 def grams(files: dict[str, str]) -> dict:

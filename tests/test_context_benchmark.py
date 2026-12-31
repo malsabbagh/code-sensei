@@ -93,6 +93,38 @@ class ContextBenchmarkTests(unittest.TestCase):
         self.assertTrue(observed["value_preserved"])
         self.assertFalse(observed["passed"])
 
+    def test_window_oracle_requires_finding_and_stopping_at_a_later_match(self):
+        from evaluation.fixtures import WINDOW
+        from evaluation.oracle import PROPOSALS, window
+
+        candidate, _fee = PROPOSALS["H07-window"][-1]
+        self.assertTrue(window(candidate)["passed"])
+        first_row_only = """def find(rows, key, visit):
+    first = True
+    for name, value in rows:
+        visit(name)
+        if first and name == key:
+            return value
+        first = False
+    return None
+"""
+        scans_past_later_match = """def find(rows, key, visit):
+    first = True
+    found = None
+    for name, value in rows:
+        visit(name)
+        if name == key:
+            if first:
+                return value
+            if found is None:
+                found = value
+        first = False
+    return found
+"""
+        for candidate in (first_row_only, scans_past_later_match):
+            with self.subTest(candidate=candidate):
+                self.assertFalse(window({WINDOW: candidate})["passed"])
+
     def test_missing_dependency_and_capacity_are_native_preflight_holds(self):
         missing, over = self.rows["H08-peer"], self.rows["H09-capacity"]
         self.assertEqual(missing["preflight"], "stage_source_missing")
