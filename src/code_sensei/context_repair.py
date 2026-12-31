@@ -86,6 +86,7 @@ class Failure:
     observed_digest: str
     evidence_digest: str
     trust: str
+    assertion_fingerprint: str | None = None
 
 
 @dataclass(frozen=True)
@@ -149,11 +150,38 @@ def _location(value: object) -> tuple[str | None, int | None, str | None]:
     )
 
 
-def _failure(subject, producer, identifier, location, expected, observed, evidence, trust):
+def _failure(subject, producer, identifier, location, expected, observed, evidence, trust, *,
+             assertion_fingerprint=None):
     if not _match(_ID, identifier) or not _match(_SHA, evidence):
         _refuse("repair_failure_invalid")
     path, line, symbol = _location(location)
-    return Failure(subject, producer, identifier, path, line, symbol, _digest(expected), _digest(observed), evidence, trust)
+    return Failure(subject, producer, identifier, path, line, symbol, _digest(expected), _digest(observed),
+                   evidence, trust, assertion_fingerprint)
+
+
+def _assertion_fingerprint(outcomes, location, expected, observed):
+    """Identify the comparison independently of the full, retained assertion report."""
+    compared = observed
+    if type(observed) is dict:
+        expected_fields = expected if type(expected) is dict else {}
+        compared = observed.copy()
+        # Drivers can attach context in diagnostics and source coordinates in location.
+        # Keep either field when the expectation explicitly compares it.
+        if "diagnostics" not in expected_fields:
+            compared.pop("diagnostics", None)
+        if "location" not in expected_fields and type(observed.get("location")) is dict:
+            compared.pop("location")
+
+    if compared == expected:
+        _refuse("repair_failure_invalid")
+    assertion_id = location.get("assertion_id")
+    if _match(_ID, assertion_id):
+        site = ["assertion_id", assertion_id]
+    else:
+        # Legacy reports identify the site through the check, outcomes, and
+        # available path and symbol. Multiple assertions there need distinct IDs.
+        site = ["symbol", _location(location)[2]]
+    return _digest([outcomes, site, compared])
 
 
 def native_failure(
@@ -176,6 +204,7 @@ def native_failure(
     raw = _read(read_blob, diagnostic_sha256)
     location = {"path": fallback_path}
     expected, observed = "pass", "assertion_failure"
+    assertion_fingerprint = None
     if diagnostic_kind == "assertion_report":
         try:
             report = loads_stage_wire(raw, max_bytes=MAX_DOCUMENT_BYTES)
@@ -192,10 +221,11 @@ def native_failure(
         anchor = observed.get("location") if type(observed) is dict else None
         if type(anchor) is dict:
             location = anchor
+        assertion_fingerprint = _assertion_fingerprint(check["outcome_ids"], location, expected, observed)
     elif diagnostic_kind != "unittest_assertion_failure":
         _refuse("repair_failure_unsupported")
     return _failure(subject, "native", check["check_id"], location, expected, observed,
-                    check["evidence_digest"], "local_verifier")
+                    check["evidence_digest"], "local_verifier", assertion_fingerprint=assertion_fingerprint)
 
 
 def _find(rows, key, value):
@@ -331,8 +361,12 @@ def plan_repair(
     if not seeds or len(seeds) > _MAX_REPAIR_PATHS:
         return RepairDecision("hold", "repair_source_location_required")
     priority = _walk_paths(seeds, links, allowed)
-    equivalent = sorted((f.producer, f.identifier, f.path or "", f.line or 0, f.symbol or "",
-                         f.expected_digest, f.observed_digest) for f in failures)
+    equivalent = sorted((
+        f.producer, f.identifier, f.path or "",
+        0 if f.assertion_fingerprint else (f.line or 0),
+        "" if f.assertion_fingerprint else (f.symbol or ""),
+        f.expected_digest, f.assertion_fingerprint or f.observed_digest,
+    ) for f in failures)
     # Candidate/receipt IDs change even when a new attempt repeats the very same
     # failure. Equivalence binds what failed and which approved evidence can help.
     evidence = sorted((path, allowed[path]) for path in required | set(priority))

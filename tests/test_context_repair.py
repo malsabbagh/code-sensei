@@ -173,18 +173,49 @@ class RepairEvidenceTests(unittest.TestCase):
         self.assertEqual([decision.status for decision in decisions], ["ready", "ready"])
         self.assertNotEqual(decisions[0].signature, decisions[1].signature)
 
+    def test_moved_assertion_with_changed_diagnostics_is_the_same_mismatch(self):
+        for assertion_id in (None, "gateway.retry-count"):
+            with self.subTest(assertion_id=assertion_id):
+                failures = []
+                for line, detail in ((4, "cache hit"), (8, "cache miss")):
+                    location = {"path": "test_gateway.py", "line": line, "symbol": "test_fetch"}
+                    if assertion_id is not None:
+                        location["assertion_id"] = assertion_id
+                    obs, sha, read = _native(observed={
+                        "count": 2, "location": location, "diagnostics": {"log": detail},
+                    })
+                    failures.append(native_failure(SUBJECT, obs, diagnostic_sha256=sha,
+                                                   diagnostic_kind="assertion_report", read_blob=read))
+                first, second = failures
+                original = _repair(failures=(first,))
+                repeat = _repair(failures=(second,), previous_signature=original.signature)
+                self.assertEqual((first.line, second.line), (4, 8))
+                self.assertNotEqual(first.observed_digest, second.observed_digest)
+                self.assertEqual(repeat.signature, original.signature)
+                self.assertEqual((repeat.status, repeat.reason), ("hold", "repair_evidence_unchanged"))
+
     def test_same_values_at_distinct_assertion_sites_are_not_grouped(self):
-        failures = []
-        for line in (4, 8):
-            observed = {"count": 2, "location": {"path": "test_gateway.py", "line": line, "symbol": "test_fetch"}}
-            obs, sha, read = _native(observed=observed)
-            failures.append(native_failure(SUBJECT, obs, diagnostic_sha256=sha,
-                                           diagnostic_kind="assertion_report", read_blob=read))
-        first, second = failures
-        original = _repair(failures=(first,))
-        distinct = _repair(failures=(second,), previous_signature=original.signature)
-        self.assertEqual(distinct.status, "ready")
-        self.assertNotEqual(distinct.signature, original.signature)
+        decisions = []
+        for assertion_id, outcome in (("gateway.retry-count", "ac-1"), ("gateway.error-count", "ac-1"),
+                                      ("gateway.retry-count", "ac-2")):
+            observed = {"count": 2, "location": {
+                "path": "test_gateway.py", "line": 4, "symbol": "test_fetch", "assertion_id": assertion_id,
+            }}
+            obs, sha, read = _native(outcome_ids=[outcome], observed=observed)
+            failure = native_failure(SUBJECT, obs | {"outcome_ids": [outcome]}, diagnostic_sha256=sha,
+                                     diagnostic_kind="assertion_report", read_blob=read)
+            decisions.append(_repair(failures=(failure,),
+                                     previous_signature=decisions[0].signature if decisions else None))
+        self.assertEqual([decision.status for decision in decisions], ["ready", "ready", "ready"])
+        self.assertEqual(len({decision.signature for decision in decisions}), 3)
+
+    def test_diagnostic_metadata_alone_cannot_verify_an_assertion_mismatch(self):
+        obs, sha, read = _native(observed={
+            "count": 1, "location": {"path": "test_gateway.py"}, "diagnostics": "cache hit",
+        })
+        with self.assertRaises(CodeSenseiError) as problem:
+            native_failure(SUBJECT, obs, diagnostic_sha256=sha, diagnostic_kind="assertion_report", read_blob=read)
+        self.assertEqual(problem.exception.code, "repair_failure_invalid")
 
     def test_no_action_for_budget_unknown_scope_or_lost_original_evidence(self):
         variations = (
@@ -319,7 +350,12 @@ if value != 5:
     print(f'unrelated console log {diagnostic_attempt} fixture@example.org', file=sys.stderr)
     print(json.dumps({'schema': 'sensei.code.assertion-failure/1.0', 'check_id': 'unit-calc',
                       'outcome_ids': ['ac-add-sum'], 'expected': {'value': 5},
-                      'observed': {'value': value, 'location': {'path':'tests/test_calc.py', 'line': 7}}}))
+                      'observed': {
+                          'value': value,
+                          'location': {'path': 'tests/test_calc.py', 'line': 6 + diagnostic_attempt,
+                                       'assertion_id': 'calc.sum'},
+                          'diagnostics': {'sample': diagnostic_attempt},
+                      }}))
 sys.exit(value != 5)
 """]
         checks[0]["repair_evidence"] = "sensei.code.assertion-failure/1.0"
@@ -386,8 +422,14 @@ sys.exit(value != 5)
                 self.assertIn("stderr_sha256=" + hashlib.sha256(stderr).hexdigest(), check["detail"])
             self.assertNotEqual(first["candidate_checks"][0]["evidence_digest"],
                                 second["candidate_checks"][0]["evidence_digest"])
-            self.assertEqual(first["candidate_check_meta"]["unit-calc"]["diagnostic_sha256"],
-                             second["candidate_check_meta"]["unit-calc"]["diagnostic_sha256"])
+            diagnostic_ids = [doc["candidate_check_meta"]["unit-calc"]["diagnostic_sha256"]
+                              for doc in (first, second)]
+            self.assertNotEqual(*diagnostic_ids)
+            for attempt, address in enumerate(diagnostic_ids, start=1):
+                observed = json.loads(fixture.store.get_blob(address))["observed"]
+                self.assertEqual(observed["value"], -1)
+                self.assertEqual(observed["location"]["line"], 6 + attempt)
+                self.assertEqual(observed["diagnostics"], {"sample": attempt})
         if result["verified_pass"]:
             replay = replay_staged_workflow(fixture.store, run_id=args["run_id"])
             self.assertEqual(replay["new_model_calls"], 0)
@@ -480,7 +522,7 @@ sys.exit(value != 5)
             self.assertIn("src/original_rule.md", paths)
             self.assertNotIn("src/alternate_rule.md", paths)
 
-    def test_repeated_assertion_with_changed_stderr_holds_before_third_attempt(self):
+    def test_repeated_assertion_with_changed_location_and_diagnostics_holds_before_third_attempt(self):
         result, coders, stages = self._scenario(repeated=True)
         self.assertEqual(len(coders), 2)
         self.assertEqual(len(stages), 5)
