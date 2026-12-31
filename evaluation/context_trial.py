@@ -185,7 +185,7 @@ def _observe(case, commit, tree, files, prepared, *, selected, graph=None, on_fi
         return _format_stage_prompt(STAGE, envelope, system_instruction="Offline comparison fixture").encode()
 
     packet = StagePacket("offline-planner-wire", StageInputBudget(case.wire_limit, len(render({})) - 2, compact_coverage=True),
-                         project, render)
+                         project, render, wire_provider="offline")
     sanitizer = SanitizationSession(task_scope="offline-qualification")
     preview = preflight_context(subject, inventory, plan, sources=sources, packet=packet, sanitizer=sanitizer)
     wire_digest = preview.wire_digest
