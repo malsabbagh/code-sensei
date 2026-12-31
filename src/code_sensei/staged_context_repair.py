@@ -19,29 +19,75 @@ from .errors import CodeSenseiError
 from .validation import canonical_bytes, loads
 
 
+_REQUIRED_PATHS_REF = "repair_required_paths_sha256"
+_REQUIRED_PATHS_SCHEMA = "sensei.code.repair-required-paths/1"
+
+
 def repair_outcome_evidence_id(outcome_id: str) -> str:
     """Address a host-verified repair obligation for a frozen task outcome."""
     return sha256(canonical_bytes({"schema": "sensei.code.repair-outcome/1", "outcome_id": outcome_id})).hexdigest()
+
+
+def _selected_paths(manifest):
+    return {row["path"] for row in manifest["evidence"] if row["disposition"] == "selected"}
+
+
+def _frozen_required_paths(store, entry, manifest):
+    present = _selected_paths(manifest)
+    if _REQUIRED_PATHS_REF not in entry:
+        # Earlier checkpoints cannot distinguish host obligations from selected options.
+        return present
+
+    try:
+        address = entry[_REQUIRED_PATHS_REF]
+        raw = store.get_blob(address)
+        record = loads(raw)
+        paths = record["paths"]
+        if (
+            sha256(raw).hexdigest() != address
+            or canonical_bytes(record) != raw
+            or record.keys() != {"schema", "context_sha256", "paths"}
+            or record["schema"] != _REQUIRED_PATHS_SCHEMA
+            or record["context_sha256"] != entry["context_binding_sha256"]
+            or type(paths) is not list or any(type(path) is not str for path in paths)
+            or paths != sorted(set(paths)) or not set(paths) <= present
+        ):
+            raise ValueError
+        return set(paths)
+    except (KeyError, ValueError, TypeError, CodeSenseiError):
+        raise CodeSenseiError("repair_frozen_input_changed", "The original repair evidence could not be verified.",
+                              effect_outcome="not_sent") from None
 
 
 def _manifest_entry(store, selected, attempt):
     """Read the original frozen selection for this attempt from native storage."""
     from .context_checkpoint import _load
 
+    stage_key = f"attempt:{attempt}"
+    entry = selected.journal["stages"].get(stage_key)
+    if entry:
+        record = _load(store, selected.journal, stage_key, entry, base_tree=selected.base_tree)
+        manifest = record["manifest"]
+        return record["request"], manifest, _frozen_required_paths(store, entry, manifest)
     current = selected.admissions.get(("Coder", attempt))
     if current is not None:
         evidence, mandatory = selected.evidence[("Coder", attempt)]
         return evidence.request.to_document(), current.preview.manifest.to_document(), {
             row["path"] for row in mandatory
         }
-    stage_key = f"attempt:{attempt}"
-    entry = selected.journal["stages"].get(stage_key)
-    if entry:
-        record = _load(store, selected.journal, stage_key, entry, base_tree=selected.base_tree)
-        # If the original host obligations are unavailable, preserve all retained files.
-        required = {row["path"] for row in record["manifest"]["evidence"] if row["disposition"] == "selected"}
-        return record["request"], record["manifest"], required
     raise CodeSenseiError("repair_original_evidence_unavailable", "The failed attempt has no retained selection.")
+
+
+def freeze_repair_required_paths(store, selected, attempt, context_sha256):
+    """Prepare a private reference for the same native intent as the Coder context."""
+    _, manifest, required = _manifest_entry(store, selected, attempt)
+    if not required <= _selected_paths(manifest):
+        raise CodeSenseiError("repair_required_evidence_unavailable", "The Coder packet omitted mandatory evidence.",
+                              effect_outcome="not_sent")
+    raw = canonical_bytes({
+        "schema": _REQUIRED_PATHS_SCHEMA, "context_sha256": context_sha256, "paths": sorted(required),
+    })
+    return {_REQUIRED_PATHS_REF: store.put_blob(raw, media_type="application/json")["sha256"]}
 
 
 def _check_path(check, allowed):
@@ -116,7 +162,7 @@ def _freeze(store, key, binding, decision, prior_paths, required_paths):
 def validate_repair_selection(store, selected, subject, attempt, decision):
     """Require an exact packed anchor before dispatch and report the actual delta."""
     _request, manifest, _required = _manifest_entry(store, selected, attempt)
-    present = {row["path"] for row in manifest["evidence"] if row["disposition"] == "selected"}
+    present = _selected_paths(manifest)
     key = f"selected-repair-v1:{subject.run_id}:{attempt - 1}"
     try:
         address = store.setting(key)["sha256"]

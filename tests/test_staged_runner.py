@@ -3747,6 +3747,84 @@ class SelectedStageRunnerTest(unittest.TestCase):
         self.assertEqual(coder["request"]["write_scopes"], ["src/"])
         self.assertEqual(coder["request"]["edit_targets"], [{"path": "src/calc.py", "operation": "modify"}])
 
+    def test_standalone_keeps_explicit_projection_hashes(self):
+        from code_sensei.staged_runner import _ckpt_key
+
+        args = self.args(config=_config())
+        run_staged_workflow(self.store, **args)
+        coverage = self.wires["ImplementationPlanner"]["payload"]["source_coverage"]
+        self.assertNotIn("encoding", coverage)
+        self.assertTrue(coverage["entries"])
+        self.assertTrue(all("projected_sha256" in entry for entry in coverage["entries"]))
+        self.assertTrue(any(entry["projected_sha256"] == entry["source_sha256"]
+                            for entry in coverage["entries"]))
+        journal = self.store.setting(_ckpt_key(args["run_id"]))
+        self.assertNotIn("source_coverage_encoding", journal)
+
+    def test_known_later_stage_uses_approved_context_ceiling_before_first_send(self):
+        from dataclasses import replace
+
+        from code_sensei.context_contracts import ContextRequest
+        from code_sensei.staged_context import SelectedContext
+        from code_sensei.staged_runner import _ckpt_key
+
+        selected = self.selection()
+
+        def select(target):
+            evidence = selected.select(target)
+            if target.stage != "Coder":
+                return evidence
+            self.assertGreater(target.max_input_bytes, 512)
+            document = evidence.request.to_document()
+            del document["digest"]
+            document["budget"]["max_input_bytes"] = 512
+            request = ContextRequest.seal(document)
+            return replace(evidence, request=request, selection=replace(
+                evidence.selection, request_digest=request.to_document()["digest"],
+            ))
+
+        args = self.args()
+        with self.assertRaises(CodeSenseiError) as exc:
+            run_staged_workflow(self.store, **args,
+                                selected_context=SelectedContext(selected.authority, select))
+        self.assertEqual((exc.exception.code, exc.exception.effect_outcome),
+                         ("stage_input_capacity", "not_sent"))
+        recovery, = exc.exception.recovery
+        self.assertEqual((recovery["stage"], recovery["allowed_bytes"], recovery["lower_bound"]),
+                         ("Coder", 512, True))
+        self.assertEqual(self.wires, {})
+        self.assertIsNone(self.store.setting(_ckpt_key(args["run_id"])))
+
+    def test_known_compact_sources_do_not_charge_preview_only_projection_hashes(self):
+        from types import SimpleNamespace
+
+        from code_sensei.sanitization import SanitizationSession
+        from code_sensei.staged_context import SelectedExecution
+        from code_sensei.staged_evidence import StageInputBudget
+        from code_sensei.staged_workflow import _build_envelope
+        from code_sensei.validation import stage_wire_bytes
+
+        content = "An unchanged short local line.\n"
+        source_sha = hashlib.sha256(content.encode()).hexdigest()
+        rows = [{"path": f"example_{index}.py", "content": content, "sha256": source_sha} for index in range(4)]
+        budget = StageInputBudget(10_000, lower_bound=True, compact_coverage=True)
+        actual = _build_envelope(
+            stage="Coder", subject={}, upstream=[], input_version=2, _packet_budget=budget,
+            payload={"chat_history_included": False, "read_context": rows},
+            sanitizer=SanitizationSession(task_scope="unchanged-source-fixture"),
+        )
+        approved = len(stage_wire_bytes(actual))
+        execution = SelectedExecution(
+            mock.Mock(), repository=self.repo, base_commit=self.base, base_tree="", task_input={},
+            task_digest="", writable_outputs=[], write_scopes=(), specifications={"Coder": {"kind": "framework"}},
+            runtime={"Coder": {"resolved_route": {}}}, packet_budget=mock.Mock(return_value=budget),
+        )
+        evidence = SimpleNamespace(request=mock.Mock(
+            **{"to_document.return_value": {"budget": {"max_input_bytes": approved}}},
+        ))
+        with mock.patch.object(execution, "_evidence", return_value=(evidence, rows)):
+            execution.verify_known(existing=None, run_id="unchanged-source-fixture")
+
     def test_selected_coder_wire_overflow_never_sends_coder(self):
         self.config["stage_overrides"]["Coder"]["max_input_bytes"] = 8192
         with self.assertRaises(CodeSenseiError) as exc:

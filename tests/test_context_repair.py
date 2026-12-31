@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import unittest
 from collections.abc import Callable
 from dataclasses import replace
@@ -200,7 +201,7 @@ class RepairEvidenceTests(unittest.TestCase):
 
 
 class SelectedRepairRunnerTests(unittest.TestCase):
-    def _scenario(self, *, repeated=False, repair_limit=2):
+    def _scenario(self, *, repeated=False, repair_limit=2, restart=False):
         import hashlib
         import sys
 
@@ -215,9 +216,13 @@ class SelectedRepairRunnerTests(unittest.TestCase):
         from code_sensei.staged_context import SelectedContext, StageEvidence
         from code_sensei.staged_context_repair import repair_outcome_evidence_id
         from code_sensei.staged_runner import (
+            _ckpt_key,
+            reconcile_staged_workflow,
             replay_staged_workflow,
             run_staged_workflow,
         )
+
+        from code_sensei.store import Store
 
         fixture = SelectedStageRunnerTest()
         self.addCleanup(fixture.doCleanups)
@@ -287,16 +292,34 @@ sys.exit(value != 5)
                                 attempt_id=attempt_id, output_schema=output_schema)
 
         args = fixture.args(task=task, stage_executor=execute, max_repairs=repair_limit)
-        result = run_staged_workflow(fixture.store, **args, selected_context=SelectedContext(original.authority, select))
-        if repair_limit and not repeated:
+        context = SelectedContext(original.authority, select)
+        if restart:
+            class Interrupted(Exception):
+                pass
+
+            def stop(event, _entry):
+                if event == "after_result_before_receipt:SelfReviewer":
+                    raise Interrupted
+
+            with self.assertRaises(Interrupted):
+                run_staged_workflow(fixture.store, **args, selected_context=context, _checkpoint_hook=stop)
+            self.assertEqual(stages, ["ImplementationPlanner", "Coder", "SelfReviewer"])
+            self.assertIsNone(fixture.store.setting(f"selected-repair-v1:{args['run_id']}:0"))
+            entry = fixture.store.setting(_ckpt_key(args["run_id"]))["stages"]["attempt:0"]
+            saved_required = json.loads(fixture.store.get_blob(entry["repair_required_paths_sha256"]))
+            self.assertEqual(saved_required["context_sha256"], entry["context_binding_sha256"])
+            self.assertEqual(saved_required["paths"], sorted(code_paths))
+            with Store(fixture.store.root) as reopened:
+                result = reconcile_staged_workflow(reopened, **args, selected_context=context)
+        else:
+            result = run_staged_workflow(fixture.store, **args, selected_context=context)
+        if result["verified_pass"]:
             replay = replay_staged_workflow(fixture.store, run_id=args["run_id"])
             self.assertEqual(replay["new_model_calls"], 0)
             self.assertTrue(replay["replayed"])
         return result, coders, stages
 
     def test_selected_retry_changes_evidence_and_preserves_initial_task(self):
-        import json
-
         result, coders, stages = self._scenario(repair_limit=1)
         self.assertEqual(stages, ["ImplementationPlanner", "Coder", "SelfReviewer", "Coder", "SelfReviewer"])
         self.assertEqual(result["new_model_calls"], 5)
@@ -311,6 +334,15 @@ sys.exit(value != 5)
         self.assertIn("candidate-bound failure evidence", diagnostic)
         self.assertNotIn("unrelated console log", diagnostic)
         self.assertNotIn("fixture@example.org", diagnostic)
+        self.assertEqual(result["context_selection"]["attempt:1"]["repair_delta"],
+                         {"added": 2, "removed": 1, "retained": 2})
+
+    def test_repair_after_restart_preserves_the_original_mandatory_set(self):
+        result, coders, stages = self._scenario(repair_limit=1, restart=True)
+        self.assertTrue(result["verified_pass"], result.get("repair_blocked_reason"))
+        self.assertEqual(result["new_model_calls"], 2)
+        self.assertEqual(stages, ["ImplementationPlanner", "Coder", "SelfReviewer", "Coder", "SelfReviewer"])
+        self.assertEqual(len(coders), 2)
         self.assertEqual(result["context_selection"]["attempt:1"]["repair_delta"],
                          {"added": 2, "removed": 1, "retained": 2})
 
