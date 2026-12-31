@@ -487,7 +487,7 @@ class ContextQualificationTests(unittest.TestCase):
 
         from test_context_selection import FixtureRanker
 
-        from code_sensei.context_preflight import finalize_context
+        from code_sensei.context_preflight import finalize_context, preflight_context
         from code_sensei.errors import CodeSenseiError
         from evaluation import context_trial as trial
         from evaluation.fixtures import CASES, build_history, git, pinned_files
@@ -505,15 +505,30 @@ class ContextQualificationTests(unittest.TestCase):
             raise CodeSenseiError("context_projection_mismatch", "private-finalization-error")
 
         case = CASES[0]
+        oversized_wire = b"X" * (case.wire_limit + 1)
+
+        def oversized_preview(*args, **kwargs):
+            result = preflight_context(*args, **kwargs)
+            return replace(result, sizing=replace(result.sizing, input_bytes=len(oversized_wire)),
+                           wire_digest=hashlib.sha256(oversized_wire).hexdigest())
+
+        def oversized_final(*args, **kwargs):
+            return SimpleNamespace(wire=oversized_wire)
+
         with tempfile.TemporaryDirectory() as scratch:
             root = Path(scratch).resolve()
             repo, commit = build_history(root, case.repository)
             tree = git(repo, "rev-parse", commit + "^{tree}").decode().strip()
             files = pinned_files(repo, commit)
             args = (case, commit, tree, files, trial._prepare(case, commit, root / "state"))
-            for finalizer, reason in ((changed, "final_packet_changed"), (refused, "final_packet_refused")):
+            for preflight, finalizer, reason in (
+                (preflight_context, changed, "final_packet_changed"),
+                (preflight_context, refused, "final_packet_refused"),
+                (oversized_preview, oversized_final, "final_packet_over_budget"),
+            ):
                 with (self.subTest(reason=reason),
                       patch.object(trial, "_ranker", return_value=CountingRanker()),
+                      patch("code_sensei.context_preflight.preflight_context", side_effect=preflight),
                       patch("code_sensei.context_preflight.finalize_context", side_effect=finalizer)):
                     chosen, native = trial._observe(*args, selected=True, graph=SimpleNamespace(identity="7" * 64),
                                                     on_final_wire=lambda *_: self.fail("unchecked wire was observed"))
@@ -535,7 +550,7 @@ class ContextQualificationTests(unittest.TestCase):
                     self.assertIn({"case": case.id, "scope": "selected", "reason": reason}, report["regressions"])
                     self.assertEqual(selected["benchmark"]["cases"][0]["outcome"]["attempts"], [])
 
-    def test_prune_control_requires_pinned_cache_to_become_absent(self):
+    def test_prune_control_requires_pinned_cache_absence_and_no_remaining_entries(self):
         from unittest.mock import Mock, call
 
         from evaluation import context_trial as trial
@@ -545,16 +560,25 @@ class ContextQualificationTests(unittest.TestCase):
         hit = {"status": "hit", "reason": "tree_hit"}
         absent = {"status": "miss", "reason": "cache_absent"}
         busy = {"status": "miss", "reason": "cache_busy"}
-        for before, after, passed in ((hit, absent, True), (hit, hit, False),
-                                      (hit, busy, False), (absent, absent, False)):
-            with self.subTest(before=before, after=after):
+        empty = {"status": "preview", "entries": 0, "bytes": 0}
+        remaining = {"status": "preview", "entries": 1, "bytes": 256}
+        busy_preview = {"status": "cache_busy", "entries": 0, "bytes": 0}
+        for before, after, preview, passed in (
+            (hit, absent, empty, True), (hit, hit, empty, False),
+            (hit, busy, empty, False), (absent, absent, empty, False),
+            (hit, absent, remaining, False), (hit, absent, busy_preview, False),
+        ):
+            with self.subTest(before=before, after=after, preview=preview):
                 inspect = Mock(side_effect=[before, after])
-                prune = Mock(return_value={"status": "pruned", "entries": 7, "bytes": 1024})
+                prune = Mock(side_effect=[{"status": "pruned", "entries": 7, "bytes": 1024}, preview])
                 result = trial._prune_index(repo, binding, inspect=inspect, prune=prune)
                 self.assertEqual(result["passed"], passed)
                 self.assertEqual(result["removed_entries"], 7)
                 self.assertEqual(inspect.call_args_list, [call(repo, **binding), call(repo, **binding)])
-                prune.assert_called_once_with(cache_parent=binding["cache_parent"], apply=True, remove_all=True)
+                self.assertEqual(prune.call_args_list, [
+                    call(cache_parent=binding["cache_parent"], apply=True, remove_all=True),
+                    call(cache_parent=binding["cache_parent"], apply=False, remove_all=True),
+                ])
 
     def test_incompatible_native_ranker_maps_to_hold_with_zero_fallback(self):
         from code_sensei.errors import CodeSenseiError

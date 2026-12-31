@@ -20,7 +20,7 @@ from .fixtures import CASES, DISTRACTOR, NOTES, PROTOCOL, ROUTE, build_history, 
 
 STAGE = "ImplementationPlanner"
 _EXPECTED_NATIVE_HOLDS = {"H08-peer": "missing", "H09-capacity": "capacity"}
-_FINAL_PACKET_FAILURES = frozenset({"final_packet_changed", "final_packet_refused"})
+_FINAL_PACKET_FAILURES = frozenset({"final_packet_changed", "final_packet_refused", "final_packet_over_budget"})
 _PRIVACY_CANARY = "synthetic-context-canary"
 _PRIVACY_MARKER = "fixture-visible-qualification-marker"
 
@@ -204,10 +204,13 @@ def _observe(case, commit, tree, files, prepared, *, selected, graph=None, on_fi
             except CodeSenseiError:
                 regressions.append("final_packet_refused")
             else:
-                if len(final.wire) != preview.sizing.input_bytes or _digest(final.wire) != wire_digest:
+                final_size = len(final.wire)
+                if final_size > case.wire_limit:
+                    regressions.append("final_packet_over_budget")
+                elif final_size != preview.sizing.input_bytes or _digest(final.wire) != wire_digest:
                     regressions.append("final_packet_changed")
                 else:
-                    finalized = len(final.wire)
+                    finalized = final_size
                     if on_final_wire is not None:
                         on_final_wire(final.wire, sanitizer.report()["redaction_count"])
     if preview.status not in ("ready", "hold"):
@@ -283,11 +286,15 @@ def _prune_index(repo, binding, *, inspect, prune):
     before = inspect(repo, **binding)["status"]
     pruned = prune(cache_parent=binding["cache_parent"], apply=True, remove_all=True)
     after = inspect(repo, **binding)
+    remaining = prune(cache_parent=binding["cache_parent"], apply=False, remove_all=True)
     return {
         "passed": (before == "hit" and pruned["status"] == "pruned" and pruned["entries"] > 0
-                   and (after["status"], after["reason"]) == ("miss", "cache_absent")),
+                   and (after["status"], after["reason"]) == ("miss", "cache_absent")
+                   and remaining["status"] in {"preview", "cache_absent"}
+                   and remaining["entries"] == remaining["bytes"] == 0),
         "cache_before": before, "cache_after": after["status"], "cache_after_reason": after["reason"],
         "removed_entries": pruned["entries"], "removed_bytes": pruned["bytes"],
+        "remaining_entries": remaining["entries"], "remaining_status": remaining["status"],
     }
 
 
