@@ -25,18 +25,20 @@ from .persona_workflow import ADVISORY_KIND, ADVISORY_OUTPUT_WIRE_SCHEMA
 from .sanitization import SanitizationSession
 from .staged_api import API_ROUTES
 from .staged_evidence import (
+    MAX_RETAINED_SOURCE_BYTES,
     StageInputBudget,
     capacity_error,
     pinned_context_entries,
     project_source_batches,
     read_exact_pinned_sources,
 )
-from .staged_workflow import preflight_source_input
+from .staged_workflow import _build_envelope, preflight_source_input
 from .validation import (
     MAX_DOCUMENT_BYTES,
     digest,
     screen_sensitive_text,
     stage_projection_digest,
+    stage_wire_size,
 )
 
 
@@ -284,17 +286,17 @@ class _CompactSourcePreview(SanitizationSession):
     def sanitize_text(self, text, *, path_label, field_name=None):
         projected = super().sanitize_text(text, path_label=path_label, field_name=field_name)
         if field_name == "content":
-            if projected != text:
-                self.stable_bytes += _surviving_source_floor(text, projected)
-                return ""
-            try:
-                screen_sensitive_text(projected)
-            except CodeSenseiError as exc:
-                if exc.code != "sensitive_input":
-                    raise
-                # A later stage may already know a substitution for this text.
-                # Its real packet still has to pass the native screen.
-                return ""
+            if projected == text:
+                try:
+                    screen_sensitive_text(projected)
+                except CodeSenseiError as exc:
+                    if exc.code != "sensitive_input":
+                        raise
+                    # A later stage may already know a substitution for this
+                    # text. The real packet still has to pass the native screen.
+                    return ""
+            self.stable_bytes += _surviving_source_floor(text, projected)
+            return ""
         return projected
 
 
@@ -326,6 +328,39 @@ class _CompactSourceLowerBound(StageInputBudget):
         stable_bytes = coverage["source_bytes"] + self.preview.stable_bytes
         budget = StageInputBudget(self.max_input_bytes, self.framing_bytes + stable_bytes, lower_bound=True)
         budget.require(stage, {**envelope, "payload": minimum_payload})
+
+
+def _alternative_input_floor(evidence, subject, mandatory, *, compact, task_scope):
+    """Bound one additional file per uncovered obligation without choosing a cover."""
+    obligations = getattr(evidence, "obligations", ())
+    if not obligations:
+        return 0
+    required = {row["path"] for row in mandatory}
+    pins = evidence.inventory.files
+    remaining = subject["budget"]["max_source_bytes"] - sum(pins[path].bytes for path in required)
+    rows, _ = _native_rows(evidence.inventory, evidence.sources, set(subject["candidates"]), MAX_DOCUMENT_BYTES)
+    groups = [
+        {path for path in obligation.paths if path in rows and pins[path].bytes <= remaining}
+        for obligation in obligations if required.isdisjoint(obligation.paths)
+    ]
+    empty_sha = sha256(b"").hexdigest()
+    preview = _CompactSourcePreview(task_scope=task_scope)
+    floors = {}
+    # Bound content analysis across all alternatives at the native read cap. An
+    # unexamined file still has a known metadata cost.
+    read_remaining = MAX_RETAINED_SOURCE_BYTES
+    for path in sorted(set().union(*groups)):
+        parts, coverage = project_source_batches([
+            {"path": path, "content": "", "sha256": empty_sha},
+        ], compact_coverage=compact)
+        floors[path] = stage_wire_size(parts[0]) + stage_wire_size(coverage["entries"][0])
+        if pins[path].bytes <= read_remaining:
+            read_remaining -= pins[path].bytes
+            preview.stable_bytes = 0
+            preview.sanitize_text(rows[path]["content"], path_label=path, field_name="content")
+            floors[path] += preview.stable_bytes
+    # Groups may share a file, so summing their costs could reject a valid cover.
+    return max((min(floors[path] for path in group) for group in groups if group), default=0)
 
 
 class SelectedExecution:
@@ -399,7 +434,8 @@ class SelectedExecution:
             runtime = self.runtime[stage]
             route = runtime["resolved_route"]
             budget = self.packet_budget(stage, route, runtime, lower_bound=True)
-            approved = evidence.request.to_document()["budget"]["max_input_bytes"]
+            subject = evidence.request.to_document()
+            approved = subject["budget"]["max_input_bytes"]
             ceiling = min(approved, budget.max_input_bytes)
             is_advisory = spec["kind"] == ADVISORY_KIND
             if route.get("provider") in API_ROUTES:
@@ -411,10 +447,17 @@ class SelectedExecution:
                 # JSON byte length. Quoting inside the API prompt can add bytes.
                 budget = replace(budget, framing_bytes=len(empty_wire) - len(b"{}"))
             budget = replace(budget, max_input_bytes=ceiling)
-            if not mandatory:
-                budget.require(stage, {})
+            if is_advisory and "source.snippets" not in spec.get("reads", ()):
+                _build_envelope(
+                    stage=stage, subject={}, upstream=[], input_version=2, is_advisory=True,
+                    payload={"chat_history_included": False, "projected_reads": {}},
+                    sanitizer=None, _packet_budget=budget,
+                )
                 continue
             task_scope = f"staged-run:{run_id}:preview:{stage}"
+            extra = _alternative_input_floor(evidence, subject, mandatory, compact=budget.compact_coverage,
+                                             task_scope=task_scope)
+            budget = replace(budget, framing_bytes=budget.framing_bytes + extra)
             if budget.compact_coverage:
                 preview_session = _CompactSourcePreview(task_scope=task_scope)
                 budget = _CompactSourceLowerBound(ceiling, budget.framing_bytes,
