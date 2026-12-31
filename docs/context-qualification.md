@@ -77,3 +77,29 @@ only through the authorized maintenance boundary. Re-run the standalone lane
 on the same wheel and verify baseline parity after rollback. The comparison
 produces W3 partial observations. Final W3 installed proof requires the
 product's actual route, recovery and platform observations.
+
+
+## Native packet budget repair
+
+The original installed comparison recorded H04–H06 full-mode capacity
+holds at 4,401, 4,400 and 4,370 bytes against 4,096. The legacy encoder
+repeats the identical projected SHA-256 for unchanged files.
+The new encoder preserves all complete source pieces and derives that
+redundant hash from the pinned source hash. Every changed projection
+retains its explicit hash.
+
+A source-based replay using the frozen fixtures and a local Core checkout
+measured the following complete native planner packets. Full mode retained
+all seven files in these cases, and selected mode retained five. The route
+framing and byte limits stayed the same.
+
+| Case | Original full bytes | Compact full bytes | Compact selected bytes |
+| --- | ---: | ---: | ---: |
+| H04 stacked retry | 4,401 | 3,841 | 3,241 |
+| H05 client ownership | 4,400 | 3,840 | 3,240 |
+| H06 already aligned | 4,370 | 3,810 | 3,210 |
+
+H08 still held on missing required evidence and H09 still held at 64 bytes
+in both modes. Native packet fit grants no edit authority. Repeat the
+installed comparison from the corrected artifacts before considering any
+change to the opt-in default.

@@ -93,6 +93,23 @@ class ContextCliTests(unittest.TestCase):
         self.assertNotIn("def caption", self.manifest.read_text())
         self.assertNotIn(str(self.repo), self.manifest.read_text())
 
+    def test_preexisting_explicit_coverage_plan_still_validates(self):
+        from code_sensei import context_operations
+
+        packet = context_operations._packet
+        with patch.object(context_operations, "_packet",
+                          side_effect=lambda request, task: packet(request, task, compact_coverage=False)):
+            old = context_plan(self.task("full"), repo=self.repo, base=self.base, stage=STAGE)
+        saved = old.manifest.to_document()
+        del saved["operator"]["source_coverage_encoding"]
+        saved["digest"] = digest(saved)
+        legacy = ContextPlanManifest(saved)
+        verified = context_validate(legacy, self.task("full"), repo=self.repo, base=self.base)
+        current = context_plan(self.task("full"), repo=self.repo, base=self.base, stage=STAGE)
+        self.assertTrue(verified["validated"])
+        self.assertEqual(old.redacted()["coverage"], current.redacted()["coverage"])
+        self.assertLess(current.redacted()["sizing"]["input_bytes"], verified["sizing"]["input_bytes"])
+
     def test_selected_plan_uses_snapshot_and_only_approved_rules(self):
         result = self.plan_cli("selected", STAGE, *self.opt_in(), "--ranking", self.scratch / "ranking.json")["data"]
         self.assertEqual((result["mode"], result["status"]), ("selected", "ready"))

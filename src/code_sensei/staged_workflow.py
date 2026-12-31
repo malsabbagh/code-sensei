@@ -1263,6 +1263,7 @@ def _build_envelope(
                     _refuse("stage_projection_invalid", "Projection changed an ordered source identity.", exit_code=2)
             parts, coverage = project_source_batches(
                 projected, stage=stage, max_input_bytes=_packet_budget.max_input_bytes,
+                compact_coverage=_packet_budget.compact_coverage,
             )
             ports[source_port] = parts
             sanitized_payload["source_coverage"] = coverage

@@ -104,6 +104,64 @@ class ContextQualificationTests(unittest.TestCase):
         self.assertEqual(commands[2][0][-1], "full")
         self.assertIn("-B", commands[2][0])
 
+    def test_compact_native_wire_keeps_frozen_retry_cases_and_negative_controls(self):
+        from types import SimpleNamespace
+
+        from code_sensei.staged_evidence import StageInputBudget
+        from evaluation import context_trial as trial
+        from evaluation.fixtures import CASES, build_history, git, pinned_files
+        from test_context_selection import FixtureRanker
+
+        def reserve_mandatory(row):
+            row["exclusions"].extend({"id": item["id"], "reason": "no_relevance"} for item in row["optional"])
+            row["optional"] = []
+            row["ordered_ids"] = [item["id"] for item in row["required"]]
+            return row
+
+        class LocalRanker(FixtureRanker):
+            @property
+            def calls(self):
+                return len(self.seen)
+
+        original_limits = {"H04-stacked": 4401, "H05-client": 4400, "H06-complete": 4370}
+
+        def legacy(*args, **kwargs):
+            return StageInputBudget(*args, **(kwargs | {"compact_coverage": False}))
+
+        for case in CASES:
+            if case.id not in original_limits and case.id not in {"H08-peer", "H09-capacity"}:
+                continue
+            with self.subTest(case=case.id), tempfile.TemporaryDirectory() as scratch:
+                root = Path(scratch).resolve()
+                repo, commit = build_history(root, case.repository)
+                tree = git(repo, "rev-parse", commit + "^{tree}").decode().strip()
+                source = pinned_files(repo, commit)
+                arguments = (case, commit, tree, source, trial._prepare(case, commit, root / "state"))
+                with patch("code_sensei.staged_evidence.StageInputBudget", legacy):
+                    before_paths, before = trial._observe(*arguments, selected=False)
+                full_paths, full = trial._observe(*arguments, selected=False)
+                with patch.object(trial, "_ranker", side_effect=lambda _graph: LocalRanker(reserve_mandatory)):
+                    selected_paths, selected = trial._observe(
+                        *arguments, selected=True, graph=SimpleNamespace(identity="7" * 64),
+                    )
+                if case.id in original_limits:
+                    self.assertEqual(before["failure_bytes"], (original_limits[case.id], 4096))
+                    self.assertEqual((full["status"], selected["status"]), ("ready", "ready"))
+                    self.assertEqual(full_paths, before_paths)
+                    self.assertEqual(full["source_bytes"], before["source_bytes"])
+                    self.assertEqual((len(full_paths), len(selected_paths)), (7, 5))
+                    self.assertLessEqual(full["wire_bytes"], 4096)
+                    self.assertLessEqual(selected["wire_bytes"], 4096)
+                else:
+                    self.assertEqual((full["status"], selected["status"]), ("hold", "hold"))
+                    self.assertIsNone(full["wire_bytes"])
+                    self.assertIsNone(selected["wire_bytes"])
+                    if case.id == "H08-peer":
+                        self.assertEqual(selected["rank_calls"], 0)
+                    else:
+                        self.assertEqual(full["failure_bytes"][1], 64)
+                        self.assertEqual(selected["failure_bytes"][1], 64)
+
     def test_incompatible_native_ranker_maps_to_hold_with_zero_fallback(self):
         from evaluation import context_trial as trial
         from evaluation.fixtures import CASES

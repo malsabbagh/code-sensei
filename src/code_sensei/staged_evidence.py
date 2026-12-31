@@ -21,6 +21,7 @@ DEFAULT_SOURCE_BYTES = 256 * 1024
 MAX_RETAINED_SOURCE_BYTES = 64 * MAX_DOCUMENT_BYTES
 DEFAULT_STAGE_TIMEOUT = 300
 DEFAULT_CLAUDE_TURNS = 3
+COMPACT_SOURCE_COVERAGE = "projection-inherits-source/1"
 
 
 def stage_budget(selected: SelectedRoute, *, launches: int) -> dict[str, dict[str, Any]]:
@@ -93,6 +94,7 @@ class StageInputBudget:
     max_input_bytes: int | None = None
     framing_bytes: int = 0
     lower_bound: bool = False
+    compact_coverage: bool = False
 
     def require(self, stage: str, envelope: dict[str, Any]) -> None:
         wire_size = stage_wire_size(envelope)
@@ -291,6 +293,7 @@ def project_source_batches(
     *,
     stage: str | None = None,
     max_input_bytes: int | None = None,
+    compact_coverage: bool = False,
 ) -> tuple[list[dict[str, str]], dict[str, Any]]:
     """Pack complete files first. Split oversized sanitized text at UTF-8 boundaries.
 
@@ -327,12 +330,17 @@ def project_source_batches(
                 flush()
             pieces.append({"path": row["path"], "content": chunk.decode(), "sha256": _sha(chunk)})
             used += len(chunk)
-        entries.append({"start": first, "stop": len(pieces), "bytes": len(raw),
-                        "source_sha256": row["sha256"], "projected_sha256": _sha(raw)})
+        projected = _sha(raw)
+        entry = {"start": first, "stop": len(pieces), "bytes": len(raw), "source_sha256": row["sha256"]}
+        if not compact_coverage or projected != row["sha256"]:
+            entry["projected_sha256"] = projected
+        entries.append(entry)
     flush()
     manifest = {
         "complete": True, "files": len(entries), "source_bytes": total,
         "assembly": "For each file concatenate snippet contents in [start, stop) order. Read all batches.",
         "entries": entries, "batches": batches,
     }
+    if compact_coverage and any("projected_sha256" not in entry for entry in entries):
+        manifest["encoding"] = COMPACT_SOURCE_COVERAGE
     return pieces, {**manifest, "digest": _sha(canonical_bytes(manifest))}

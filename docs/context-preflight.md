@@ -55,3 +55,11 @@ inference calls and exercise the offline API boundary. The staged runner's
 existing full-input default and admission path remain available for rollback
 on new tasks. No installed Core or live route qualification follows from
 these results.
+
+
+New plans can use the lossless `projection-inherits-source/1` coverage
+encoding. It carries an explicit projected hash whenever sanitization
+changes a file and inherits the source hash only when they match. Code
+checks each complete file and measures the encoded request, including
+coverage metadata and route framing. Previously saved plans still validate
+against the coverage format used when their exact wire digest was recorded.

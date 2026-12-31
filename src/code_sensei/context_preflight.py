@@ -4,13 +4,13 @@ from __future__ import annotations
 import hashlib
 import re
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 
 from .context_contracts import ContextRequest, PinnedInventory, SelectionManifest, path_in_scope
 from .context_profiles import SelectionPlan
 from .errors import CodeSenseiError
 from .sanitization import SanitizationSession
-from .staged_evidence import StageInputBudget, capacity_error
+from .staged_evidence import COMPACT_SOURCE_COVERAGE, StageInputBudget, capacity_error
 from .validation import MAX_DOCUMENT_BYTES, digest, stage_projection_digest, stage_wire_bytes
 
 _SHA = re.compile(r"[a-f0-9]{64}")
@@ -159,6 +159,9 @@ def _verify_pages(envelope: dict, snippets: list[dict[str, str]], subject: dict,
             return
         coverage = payload["source_coverage"]
         entries = coverage["entries"]
+        compact = coverage.get("encoding") == COMPACT_SOURCE_COVERAGE
+        if "encoding" in coverage and not compact:
+            raise ValueError
         if (coverage["complete"] is not True or coverage["files"] != len(snippets) or len(entries) != len(snippets)
                 or digest(coverage) != coverage["digest"]):
             raise ValueError
@@ -174,7 +177,12 @@ def _verify_pages(envelope: dict, snippets: list[dict[str, str]], subject: dict,
                 if piece["path"] != row["path"] or _hash(content) != piece["sha256"]:
                     raise ValueError
                 raw.extend(content)
-            if entry["projected_sha256"] != _hash(raw) or entry["bytes"] != len(raw):
+            # The marked encoding inherits the source hash only when the explicit
+            # projected hash is absent. The actual concatenated bytes must match.
+            projected = (entry["source_sha256"] if compact and "projected_sha256" not in entry
+                         else entry["projected_sha256"])
+            if (projected != _hash(raw) or entry["bytes"] != len(raw)
+                    or (compact and "projected_sha256" in entry and projected == entry["source_sha256"])):
                 raise ValueError
             cursor = stop
             projected_bytes += len(raw)
@@ -188,7 +196,7 @@ def _project(
     subject: dict, packet: StagePacket, session: SanitizationSession, rows: list[dict[str, str]],
     new_targets: tuple[str, ...], limit: int,
 ) -> tuple[FinalPacket, int]:
-    budget = StageInputBudget(limit, packet.budget.framing_bytes)
+    budget = replace(packet.budget, max_input_bytes=limit)
     envelope = packet.project([dict(row) for row in rows], new_targets, session, budget)
     _verify_pages(envelope, rows, subject, packet.advisory)
     budget.require(subject["stage"], envelope)

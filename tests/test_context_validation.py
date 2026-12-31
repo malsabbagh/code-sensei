@@ -164,6 +164,61 @@ class ContextValidationTests(unittest.TestCase):
         self.assertEqual(final.envelope["payload"]["source_coverage"]["entries"][0]["source_sha256"],
                          self.inventory.files[CALLER].sha256)
 
+    def test_compact_coverage_is_lossless_for_masked_and_paged_source(self):
+        from code_sensei.context_preflight import _verify_pages
+        from code_sensei.staged_evidence import COMPACT_SOURCE_COVERAGE
+
+        content = CONTENT | {CALLER: SPECIAL, TARGET: "safe caption café\\n" * 15_000}
+        self.inventory, self.sources = native(content)
+        self.subject = request(stage=PLANNER, budget={
+            "max_source_bytes": 550_000, "max_input_bytes": 600_000, "max_evidence_items": 6,
+        })
+        plan = replace(self.plan(), optional_paths=(TARGET,))
+        packet = self.packet(route_limit=600_000)
+        compact = replace(packet, budget=replace(packet.budget, compact_coverage=True))
+        finals = []
+        for candidate in (packet, compact):
+            session = self.sanitizer.preview_copy()
+            ready = self.preflight(packet=candidate, plan=plan)
+            self.assertEqual(ready.status, "ready")
+            final = finalize_context(self.subject, self.inventory, ready, packet=candidate,
+                                     sources=self.sources, sanitizer=session)
+            self.assertEqual(len(final.wire), ready.sizing.input_bytes)
+            finals.append(final)
+        original, smaller = [final.envelope["payload"] for final in finals]
+        self.assertEqual(original["source_snippets"], smaller["source_snippets"])
+        self.assertGreater(len(smaller["source_snippets"]), 2)
+        self.assertLess(len(finals[1].wire), len(finals[0].wire))
+        original_coverage, compressed = original["source_coverage"], smaller["source_coverage"]
+        self.assertEqual(compressed["encoding"], COMPACT_SOURCE_COVERAGE)
+        self.assertEqual(compressed["entries"][0], original_coverage["entries"][0])
+        inherited = compressed["entries"][1]
+        self.assertNotIn("projected_sha256", inherited)
+        self.assertEqual(inherited | {"projected_sha256": inherited["source_sha256"]},
+                         original_coverage["entries"][1])
+        self.assertEqual(compressed["batches"], original_coverage["batches"])
+
+        from copy import deepcopy
+        from code_sensei.validation import digest
+
+        rows = sorted((row for row in self.sources if row["path"] in (CALLER, TARGET)), key=lambda row: row["path"])
+        for mutation in ("drop_changed_hash", "drop_marker", "unknown_marker"):
+            with self.subTest(mutation=mutation):
+                forged = deepcopy(finals[1].envelope)
+                coverage = forged["payload"]["source_coverage"]
+                if mutation == "drop_changed_hash":
+                    del coverage["entries"][0]["projected_sha256"]
+                elif mutation == "drop_marker":
+                    del coverage["encoding"]
+                else:
+                    coverage["encoding"] = "unknown/1"
+                coverage["digest"] = digest(coverage)
+                forged["request_digest"] = stage_projection_digest({
+                    key: value for key, value in forged.items() if key != "request_digest"
+                })
+                with self.assertRaisesRegex(CodeSenseiError, "whole-file coverage"):
+                    _verify_pages(forged, rows, self.subject.to_document(), advisory=False)
+
     def test_inaccessible_missing_ambiguous_and_contradictory_have_distinct_actions(self):
         project = Mock(side_effect=AssertionError("projection should have held"))
         packet = self.packet(project=project)

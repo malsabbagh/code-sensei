@@ -14,7 +14,9 @@ from .context_profiles import SelectionPlan, TaskSignals, select_context, select
 from .core_snapshot import read_context_snapshot
 from .context_index import ContextIndexClient, IndexCache, lookup_context_index_artifact
 from .errors import CodeSenseiError
-from .staged_evidence import DEFAULT_SOURCE_BYTES, StageInputBudget, pinned_context_entries, read_exact_pinned_sources
+from .staged_evidence import (
+    COMPACT_SOURCE_COVERAGE, DEFAULT_SOURCE_BYTES, StageInputBudget, pinned_context_entries, read_exact_pinned_sources,
+)
 from .staged_workflow import PREPARED_TASK_SCHEMA, STAGES, build_advisory_input, build_planner_input
 from .validation import MAX_DOCUMENT_BYTES, canonical_bytes, digest, loads
 from .workspace import git, isolated_git
@@ -160,10 +162,12 @@ def _check_manifest(document: dict) -> ContextRequest:
     if subject["stage"] not in STAGES:
         raise _invalid()
     info = document["operator"]
-    if type(info) is not dict or set(info) != {
+    if type(info) is not dict or set(info) - {"source_coverage_encoding"} != {
         "status", "provider", "model_digest", "reasons", "sizing", "failure_bytes", "explanations",
         "approved_instructions", "approved_rules", "advisory_facts", "required_gaps",
     }:
+        raise _invalid()
+    if "source_coverage_encoding" in info and info["source_coverage_encoding"] != COMPACT_SOURCE_COVERAGE:
         raise _invalid()
     if (info["status"] not in ("ready", "provisional", "hold") or type(info["provider"]) is not str
             or info["provider"] not in _PROVIDERS
@@ -323,7 +327,7 @@ def _observed_snapshot(
     )
 
 
-def _packet(request: ContextRequest, task: dict) -> StagePacket:
+def _packet(request: ContextRequest, task: dict, *, compact_coverage: bool = True) -> StagePacket:
     from .staged_api import _encode, _request as api_request, validate_api_route
     from .staged_runner import STAGE_OUTPUT_SCHEMAS, _format_stage_prompt
 
@@ -369,7 +373,7 @@ def _packet(request: ContextRequest, task: dict) -> StagePacket:
         return _encode(api_request(provider, route["model"], prompt, STAGE_OUTPUT_SCHEMAS[stage],
                                    output_limit=None, effort=None, upstream=route.get("upstream")))
 
-    return StagePacket(provider, StageInputBudget(stage_limit), project, render,
+    return StagePacket(provider, StageInputBudget(stage_limit, compact_coverage=compact_coverage), project, render,
                        advisory=not plan_stage, provisional=not plan_stage)
 
 
@@ -410,6 +414,7 @@ def _build_manifest(request: ContextRequest, task: dict, *, preview=None, plan=N
                     explanation[item] = explanation.get(item, 0) + 1
     operator = {
         "status": "hold", "provider": task["route"]["provider"],
+        "source_coverage_encoding": COMPACT_SOURCE_COVERAGE,
         "model_digest": digest(task["route"]["model"]) if "model" in task["route"] else None,
         "reasons": [reason] if reason else [], "sizing": sizing, "failure_bytes": list(failure_bytes) if failure_bytes else None,
         "explanations": explanation, "approved_instructions": len(task["approved_instructions"]),
@@ -605,7 +610,10 @@ def context_validate(
         targets = tuple(edit["path"] for edit in subject["edit_targets"] if edit["operation"] == "create")
         fixed = SelectionPlan(subject["digest"], data["mode"], None, None, None, tuple(sorted(paths)), (), targets, (), ())
         checked = preflight_context(
-            request, inventory, fixed, sources=sources, packet=_packet(request, data),
+            request, inventory, fixed, sources=sources,
+            packet=_packet(request, data, compact_coverage=(
+                doc["operator"].get("source_coverage_encoding") == COMPACT_SOURCE_COVERAGE
+            )),
             sanitizer=SanitizationSession(task_scope=subject["digest"]), obligations=_approvals(data, snapshot),
         )
     except CodeSenseiError as error:

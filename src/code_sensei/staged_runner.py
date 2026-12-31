@@ -78,7 +78,7 @@ from .staged_api import _request as _build_api_request
 from .staged_cli import dispatch_stage_cli, preflight_cli_route
 from .staged_cli_contract import CLI_PROFILES
 from .staged_evidence import (
-    DEFAULT_CLAUDE_TURNS, DEFAULT_STAGE_TIMEOUT, StageInputBudget, capacity_error, projected_utf8_pages,
+    COMPACT_SOURCE_COVERAGE, DEFAULT_CLAUDE_TURNS, DEFAULT_STAGE_TIMEOUT, StageInputBudget, capacity_error, projected_utf8_pages,
     read_pinned_sources as _read_pinned_source_snippets, source_inventory, wire_digest,
 )
 from .staged_workflow import (
@@ -464,7 +464,9 @@ def _ckpt_init(
     authority_digest: str | None,
     max_repairs: int,
     context_authority: dict | None = None,
+    compact_coverage: bool = False,
 ) -> dict[str, Any]:
+    coverage_encoding = COMPACT_SOURCE_COVERAGE if compact_coverage else None
     existing = store.setting(_ckpt_key(run_id))
     if isinstance(existing, dict):
         context_receipts.require_authority(existing, context_authority)
@@ -478,6 +480,7 @@ def _ckpt_init(
             or existing.get("overlay_sha256") != overlay_sha256
             or existing.get("authority_digest") != authority_digest
             or existing.get("max_repairs") != max_repairs
+            or existing.get("source_coverage_encoding") != coverage_encoding
         ):
             _refuse(
                 "stage_replay_conflict",
@@ -509,6 +512,8 @@ def _ckpt_init(
             "handoffs": 0,
         },
     }
+    if coverage_encoding is not None:
+        journal["source_coverage_encoding"] = coverage_encoding
     if context_authority is not None:
         journal["context_authority"] = context_authority
     store.set_setting(_ckpt_key(run_id), journal)
@@ -1247,19 +1252,20 @@ def _bound_context_input(
 
 def _packet_budget(
     stage: str, route: dict[str, Any], runtime: dict[str, Any], *, lower_bound: bool = False,
+    compact_coverage: bool = False,
 ) -> StageInputBudget:
     """Count native instructions and separators using the actual launch renderer."""
     empty = _format_stage_prompt(stage, {}, system_instruction=runtime["prompt_text"])
     return StageInputBudget(route["budget"]["max_input_bytes"]["effective"],
-                            len(empty.encode("utf-8")) - len(b"{}"), lower_bound)
+                            len(empty.encode("utf-8")) - len(b"{}"), lower_bound, compact_coverage)
 
 
 def _selected_stage_input(
     selection, store, stage, attempt, *, route, runtime, builder, source_field, source_snippets,
-    sanitizer, advisory=False, repair_priority_paths=(),
+    sanitizer, advisory=False, repair_priority_paths=(), compact_coverage=False,
 ):
     """Build the same native envelope for the default path or the admitted stage view."""
-    budget = _packet_budget(stage, route, runtime)
+    budget = _packet_budget(stage, route, runtime, compact_coverage=compact_coverage)
     if selection is None:
         return builder(**{source_field: source_snippets}, sanitizer=sanitizer, _packet_budget=budget), None
 
@@ -3040,6 +3046,7 @@ def _execute_advisory_stage(
         selected_execution, store, sid, attempt, route=adv_route, runtime=runtime_info,
         builder=advisory_builder, source_field="source", source_snippets=source_snippets,
         sanitizer=sanitizer, advisory=True,
+        compact_coverage=journal.get("source_coverage_encoding") == COMPACT_SOURCE_COVERAGE,
     )
     fp = _stage_input_fingerprint(
         stage_id=sid,
@@ -3581,6 +3588,17 @@ def _run_staged_workflow(
 
     # Validate any existing checkpoint journal pins BEFORE mutating _live_op_key or journal.
     existing_ckpt = store.setting(_ckpt_key(run_id))
+    # An interrupted run keeps its original wire format. A fresh run that
+    # requests stage reuse also keeps the source run's format for exact reuse.
+    format_journal = existing_ckpt
+    if format_journal is None and base_run_id is not None:
+        format_journal = store.setting(_ckpt_key(base_run_id)) or {}
+    compact_coverage = (
+        format_journal.get("source_coverage_encoding") == COMPACT_SOURCE_COVERAGE
+        if isinstance(format_journal, dict) else
+        context_checkpoint is None or selected_context is not None
+    )
+    packet_budget = partial(_packet_budget, compact_coverage=compact_coverage)
     checkpoint_digest = effective_workflow_digest
     legacy_intent = _reconcile_ctx is not None and isinstance(existing_ckpt, dict) and _legacy_prelaunch(
         existing_ckpt, run_id, effective_wf, base_checks=bool(run_base_checks and checks),
@@ -3627,7 +3645,7 @@ def _run_staged_workflow(
         # No preview may advance the session used by the actual outbound calls.
         for spec in specs:
             stage_id = spec["id"]
-            budget = _packet_budget(stage_id, resolved_routes[stage_id], runtime_map[stage_id], lower_bound=True)
+            budget = packet_budget(stage_id, resolved_routes[stage_id], runtime_map[stage_id], lower_bound=True)
             if stage_id in source_stages:
                 preflight_source_input(
                     stage_id, source_snippets, is_advisory=spec["kind"] == ADVISORY_KIND,
@@ -3641,7 +3659,7 @@ def _run_staged_workflow(
             selected_context, repository=repo_path, base_commit=resolved_base, base_tree=base_tree,
             task_input=task_input, task_digest=task_digest, writable_outputs=writable_outputs,
             write_scopes=tuple(task["permitted_write_scope"]), specifications=stage_spec_by_id,
-            runtime=runtime_map, packet_budget=_packet_budget,
+            runtime=runtime_map, packet_budget=packet_budget,
         )
         selected_execution.verify_known(existing=existing_ckpt, run_id=run_id)
         source_snippets = []
@@ -3692,6 +3710,7 @@ def _run_staged_workflow(
         authority_digest=authority_digest,
         max_repairs=max_repairs,
         context_authority=context_authority,
+        compact_coverage=compact_coverage,
     )
     if selected_execution is not None:
         selected_execution.journal = ckpt_journal
@@ -3867,7 +3886,7 @@ def _run_staged_workflow(
     planner_envelope, planner_wire_sha = _selected_stage_input(
         selected_execution, store, "ImplementationPlanner", 0, route=planner_route, runtime=planner_runtime,
         builder=planner_input, source_field="source_snippets", source_snippets=source_snippets,
-        sanitizer=sanitizer,
+        sanitizer=sanitizer, compact_coverage=compact_coverage,
     )
     planner_fp = _stage_input_fingerprint(
         stage_id="ImplementationPlanner",
@@ -4180,6 +4199,7 @@ def _run_staged_workflow(
                 selected_execution, store, "Coder", attempt, route=coder_route, runtime=coder_runtime,
                 builder=coder_input, source_field="read_context", source_snippets=source_snippets,
                 sanitizer=sanitizer, repair_priority_paths=repair_priority_paths,
+                compact_coverage=compact_coverage,
             )
             if repair_decision is not None:
                 delta = validate_repair_selection(store, selected_execution, repair_subject, attempt, repair_decision)
@@ -4645,7 +4665,7 @@ def _run_staged_workflow(
             sr_envelope, reviewer_wire_sha = _selected_stage_input(
                 selected_execution, store, "SelfReviewer", attempt, route=reviewer_route, runtime=reviewer_runtime,
                 builder=reviewer_input, source_field="read_context", source_snippets=None,
-                sanitizer=sanitizer,
+                sanitizer=sanitizer, compact_coverage=compact_coverage,
             )
             sr_fp = _stage_input_fingerprint(
                 stage_id="SelfReviewer",

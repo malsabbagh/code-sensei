@@ -213,7 +213,12 @@ separately configured live stages inside isolated detached Git worktrees:
   preserve every UTF-8 character and newline. `source_coverage.entries` and
   `batches` refer to half-open `[start, stop)` ranges in the stage's ordered
   snippet list. Join each file's pieces in order. Every page travels in the
-  same request. A capacity error identifies the required and allowed bytes
+  same request. New native runs can mark coverage with
+  `projection-inherits-source/1`. In that encoding an omitted
+  `projected_sha256` inherits `source_sha256`. Changed projections still
+  carry both hashes. Validation checks the concatenated bytes, individual
+  pages and original pins. Runs that already have a checkpoint retain
+  their original encoding. A capacity error identifies the required and allowed bytes
   so the operator can choose an explicit budget or a narrower task.
   For v2 advisory `source.snippets`, supply the path and complete content
   for each file. As with Planner and Coder, the projector computes a missing

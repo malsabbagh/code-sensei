@@ -3675,6 +3675,8 @@ class SelectedStageRunnerTest(unittest.TestCase):
         reviewer = json.dumps(self.wires["SelfReviewer"])
         advisory = json.dumps(self.wires["interface-audit"])
         self.assertIn("planner-architecture-seal", planner)
+        self.assertEqual(self.wires["ImplementationPlanner"]["payload"]["source_coverage"]["encoding"],
+                         "projection-inherits-source/1")
         self.assertNotIn("coder-tests-seal", planner)
         self.assertIn("coder-tests-seal", coder)
         self.assertIn("<<CS_EMAIL_1>>", coder)
