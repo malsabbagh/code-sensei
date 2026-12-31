@@ -712,3 +712,7 @@ include src/code_sensei/context_preflight.py
 include tests/test_context_validation.py
 include src/code_sensei/provider_contracts.py
 include tests/test_sensei_core_4.py
+include docs/context-components.md
+include evaluation/context_components.py
+include src/code_sensei/context_components.py
+include tests/test_context_components.py
