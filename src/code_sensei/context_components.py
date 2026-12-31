@@ -9,10 +9,11 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .context_contracts import ContextRequest, path_in_scope
+from .context_operations import _pinned_native_entries
 from .context_profiles import SelectionPlan
 from .core_snapshot import _root
 from .errors import CodeSenseiError
-from .staged_evidence import MAX_RETAINED_SOURCE_BYTES, pinned_context_entries, read_exact_pinned_sources
+from .staged_evidence import MAX_RETAINED_SOURCE_BYTES, read_exact_pinned_sources
 from .validation import loads
 from .workspace import isolated_git
 
@@ -175,19 +176,17 @@ def _sources(repository, subject, files, required_paths):
     try:
         with isolated_git():
             root = _root(repository, pin)
-            if directories:
-                entries = pinned_context_entries(
-                    root, pin["tree"], paths=set(), required_dirs=directories,
-                    approved_paths=set(required_paths), max_entries=subject["budget"]["max_evidence_items"],
-                )
-                _require(all(any(path_in_scope(path, scope) for path in entries) for scope in directories),
-                         "native_plan_hold")
+            entries = _pinned_native_entries(
+                root, subject, paths=set(), required_dirs=directories, approved_paths=set(required_paths),
+            )
+            _require(all(any(path_in_scope(path, scope) for path in entries) for scope in directories),
+                     "native_plan_hold")
             sources = read_exact_pinned_sources(
                 root, pin["tree"], set(files), max_source_bytes=min(MAX_RETAINED_SOURCE_BYTES, _MAX_VERIFY_BYTES),
                 expected_blobs={path: row["blob"] for path, row in files.items()},
             )
     except CodeSenseiError as error:
-        if error.code == "stage_required_source_missing":
+        if error.code in {"context_false_new_file", "stage_required_source_missing"}:
             raise _Hold("native_plan_hold") from None
         raise _Hold("capacity" if error.code == "stage_input_capacity" else "stale") from None
     for source in sources:

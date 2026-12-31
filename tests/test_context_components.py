@@ -234,6 +234,43 @@ class OptionalComponentTests(ComponentFixture, unittest.TestCase):
                 result = self.preview(payload, request=request, native=native)
                 self.assertEqual((result.status, result.reason), expected)
 
+    def test_component_checks_create_target_absence_before_reading_sources(self):
+        available = "src/new/nested.ts"
+        # A dirty file at the create path is irrelevant to the pinned preview.
+        dirty = self.repo / available
+        dirty.parent.mkdir()
+        dirty.write_text("worktree-only fixture", encoding="utf-8")
+        for target, expected in (
+            (available, ("agreement", "verified_preview")),
+            (LIBRARY, ("hold", "native_plan_hold")),
+            (f"{LIBRARY}/nested/generated.ts", ("hold", "native_plan_hold")),
+        ):
+            with self.subTest(target=target):
+                request = ContextRequest.seal({
+                    **self.subject, "candidates": [ENTRY], "write_scopes": [ENTRY, target],
+                    "edit_targets": [*self.subject["edit_targets"], {"path": target, "operation": "create"}],
+                })
+                native = replace(
+                    self.native, request_digest=request.to_document()["digest"], optional_paths=(),
+                    new_targets=(target,),
+                )
+                payload = {**self.payload, "request": native.request_digest, "files": self.payload["files"][:1],
+                           "order": [ENTRY], "links": []}
+                measure = Mock(return_value=42)
+                with patch("code_sensei.context_components.read_exact_pinned_sources",
+                           wraps=read_exact_pinned_sources) as read:
+                    result = self.preview(payload, request=request, native=native, measure_wire=measure)
+                self.assertEqual((result.status, result.reason), expected)
+                if target == available:
+                    read.assert_called_once()
+                    measure.assert_called_once()
+                    self.assertEqual(result.selected, 1)
+                else:
+                    read.assert_not_called()
+                    measure.assert_not_called()
+                    self.assertEqual(result.redacted()["effect_outcome"], "not_sent")
+                    self.assertNotIn(target, repr(result.redacted()))
+
 
 class FrozenReplayTests(unittest.TestCase):
     def test_component_capacity_hold_disagrees_with_feasible_native_preflight(self):
