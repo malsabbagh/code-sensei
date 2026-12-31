@@ -7,11 +7,11 @@ from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
 
-from .context_contracts import ContextRequest, PinnedFile, PinnedInventory, SelectionManifest
+from .context_contracts import ContextRequest, PinnedFile, PinnedInventory, SelectionManifest, path_in_scope
 from .context_enrichment import OVERLAY_PORT
 from .context_preflight import FinalPacket, Preflight, _verify_pages
 from .errors import CodeSenseiError
-from .staged_evidence import pinned_context_entries, read_exact_pinned_sources
+from .staged_evidence import capacity_error, pinned_context_entries, read_exact_pinned_sources
 from .validation import canonical_bytes, digest, loads, screen_sensitive, stage_projection_digest
 
 _SCHEMA = "sensei.code.context-checkpoint/1"
@@ -140,9 +140,7 @@ def _require_overlay(checkpoint, address):
 
 
 def _within_native_scope(requested, permitted):
-    return all(any(scope.rstrip("/") == grant.rstrip("/")
-                   or scope.startswith(grant.rstrip("/") + "/") for grant in permitted)
-               for scope in requested)
+    return all(any(path_in_scope(scope, grant) for grant in permitted) for scope in requested)
 
 
 def _inventory(root, subject, manifest):
@@ -214,6 +212,8 @@ def _load(store, journal, stage_key, entry, *, checkout=None, base_tree=None):
             _refuse()
         request = ContextRequest(record["request"])
         subject = request.to_document()
+        if inputs["wire_bytes"] > subject["budget"]["max_input_bytes"]:
+            _refuse()
         _check_subject(subject, journal, stage_key, base_tree or subject["base_tree"])
         manifest = record["manifest"]
         if (type(manifest) is not dict or manifest.get("request_digest") != subject["digest"]
@@ -317,6 +317,9 @@ def bind_stage(store, journal, checkpoint, *, checkout, stage_key, operation_id,
         or stage_projection_digest(stage_input.envelope) != inputs["envelope_digest"]
     ):
         _refuse("context_input_changed")
+    context_limit = subject["budget"]["max_input_bytes"]
+    if inputs["wire_bytes"] > context_limit:
+        raise capacity_error("max_input_bytes", inputs["wire_bytes"], context_limit, stage=stage_input.stage)
     manifest = preview.manifest.to_document()
     selected = sorted((row for row in manifest["evidence"] if row["disposition"] == "selected"),
                       key=lambda row: row["path"])
