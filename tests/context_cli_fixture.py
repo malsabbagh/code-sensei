@@ -34,14 +34,16 @@ def make_fixture(root):
 
     def git(*args):
         env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
-        env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+        env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", GIT_ATTR_NOSYSTEM="1",
+                   GIT_AUTHOR_DATE="2000-01-01T00:00:00+00:00", GIT_COMMITTER_DATE="2000-01-01T00:00:00+00:00")
         return subprocess.run(
             ["git", "-C", str(repo), "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
-             "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", *args],
+             "-c", "commit.gpgsign=false", "-c", f"core.hooksPath={os.devnull}",
+             "-c", f"core.attributesFile={os.devnull}", *args],
             check=True, capture_output=True, text=True, timeout=15, env=env,
         ).stdout.strip()
 
-    git("init", "--quiet", "--initial-branch=main")
+    git("init", "--quiet", "--template=", "--initial-branch=main", "--object-format=sha1")
     for path, content in CONTENT.items():
         file = repo / path
         file.parent.mkdir(parents=True, exist_ok=True)

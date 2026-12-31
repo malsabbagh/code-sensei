@@ -61,6 +61,21 @@ class ContextContractTests(unittest.TestCase):
                 document = {**self.manifest_doc, "evidence": [selected | changes]}
                 self.assertFalse(validator.is_valid(document))
 
+    def test_packaged_schema_requires_unavailable_missing_evidence(self):
+        resource = files("code_sensei.resources").joinpath("schemas", "context-v1", "selection-manifest.schema.json")
+        validator = Draft202012Validator(loads(resource.read_bytes()))
+        rows = self.rows()
+        required = next(row for row in rows if row["path"] == "src/service.py")
+        required.update(disposition="missing", reason="source_unavailable",
+                        coverage="unavailable", sha256=None, bytes=0)
+        manifest = self.seal(rows).to_document()
+        validator.validate(manifest)
+        missing = next(row for row in manifest["evidence"] if row["disposition"] == "missing")
+        for changes in ({"coverage": "complete"}, {"sha256": "a" * 64}, {"bytes": 1}):
+            with self.subTest(changes=changes):
+                evidence = [row | changes if row == missing else row for row in manifest["evidence"]]
+                self.assertFalse(validator.is_valid(manifest | {"evidence": evidence}))
+
     def test_canonical_order_and_identity_boundaries(self):
         reordered = {key: list(reversed(value)) if isinstance(value, list) else value
                      for key, value in reversed(list(self.request_doc.items()))}

@@ -791,10 +791,11 @@ See [ADR0019](adr/0019-mac-model-free-connection-probe.md).
 
 ## Supervised patch proposal development
 
-This separate POSIX workflow prepares and stages local text proposals. It does not
-call a provider, inspect a real repository, apply a patch, run tests or grant live
-admission. Source snapshots and the supplied base commit are operator claims.
-Provider/model fields are intent for future adapters, not observed account context.
+### Offline preparation and staging
+
+Prepare and stage local text proposals on POSIX without calling a provider.
+Source snapshots and the supplied base commit are operator claims. The provider
+and model fields declare your intended route.
 
 Create a strict JSON request, for example:
 
@@ -821,14 +822,10 @@ A change value is complete new file text, or `null` for deletion. Then stage it:
 
 ```text
 code-sensei --json supervised-pilot-stage --bundle /private/new-bundle --response /private/response.json --output /private/new-review
-code-sensei --json supervised-pilot-run --bundle /private/new-bundle
 ```
 
 Staging emits `proposed.patch`, the unverified `response.json`, and a final
-`review.json`. The run command uses the normally configured local Muse provider. There is no
-separate production activation gate for this experimental route. Provider context
-selection, local limits, retained one-use claims and manual review apply. Existing
-production-qualification contracts remain separate.
+`review.json`.
 
 Review the exact patch and its snapshot binding. Independently verify the actual
 repository/base and run patch checks and tests in a disposable checkout before
@@ -842,6 +839,18 @@ file and 256 KiB total snapshot/replacement text. Protected, traversal, case-ali
 and ancestor-conflicting paths refuse. Binary/non-LF data, symlinks, renames, mode
 changes and empty-file creation/deletion are unsupported. These artifacts are not
 production execution, test, independent acceptance or remote-usage settlement receipts.
+
+### Live provider run
+
+Use a prepared bundle that has not been staged or submitted. On macOS, this
+command can send the bundle prompt, including the declared source text, to the
+configured Muse provider. It reserves the bundle's one-use submission before launching Muse.
+Check the snapshot and provider context selection before proceeding. Configured
+limits and manual review apply on this experimental route.
+
+```text
+code-sensei --json supervised-pilot-run --bundle /private/live-bundle
+```
 
 
 ## Supervised Muse runner component development
