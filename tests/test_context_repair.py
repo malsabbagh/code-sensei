@@ -51,7 +51,7 @@ def _native(subject=SUBJECT, **changes):
 
 
 def _peer_record(subject=SUBJECT, *, producer="review", stale_report=False, path="gateway.py", store=None,
-                 qa_values=None):
+                 qa_values=None, qa_verified_observed=None, review_finding=None):
     pins = [{"repo_id": subject.repository, "commit": subject.candidate_commit,
              "tree": "d" * 40 if stale_report else subject.candidate_tree}]
     if producer == "review":
@@ -59,7 +59,8 @@ def _peer_record(subject=SUBJECT, *, producer="review", stale_report=False, path
                   "findings": [{"finding_id": FINDING, "disposition": "confirmed_drift",
                                 "expected": "Keep retry policy local.", "scope": path,
                                 "repo_id": subject.repository,
-                                "evidence": [{"repo_id": subject.repository, "path": path, "line": 8}]}]}
+                                "evidence": [{"repo_id": subject.repository, "path": path, "line": 8}],
+                                **(review_finding or {})}]}
         sha, raw = _seal(report)
         review = {"status": "failed", "verifier_sha256": "8" * 64, "report_digest": "d" * 64,
                   "retained_sha256": sha, "blocking_finding_ids": [FINDING]}
@@ -73,10 +74,11 @@ def _peer_record(subject=SUBJECT, *, producer="review", stale_report=False, path
                   "rules": [{"obligation_id": "ac-1", "evidence": {"checks": [check]}}]}
         sha, raw = _seal(report)
         review = {"status": "missing"}
+        verified = check if qa_verified_observed is None else {**check, "observed": qa_verified_observed}
         qa = {"status": "failed", "after": {"status": "failed", "verifier_sha256": "8" * 64,
               "retained_sha256": sha, "contract": {"check_ids": [CHECK], "obligation_id": "ac-1",
                                                     "frozen_sha256": "9" * 64},
-              "evidence": {"checks": [check]}}}
+              "evidence": {"checks": [verified]}}}
     receipt = {"schema": "sensei.code.architecture-observation/1.0", "run_id": subject.run_id,
                "subject": {"repo": subject.repository, "candidate_commit": subject.candidate_commit,
                            "candidate_tree": subject.candidate_tree},
@@ -232,6 +234,33 @@ class RepairEvidenceTests(unittest.TestCase):
             native_failure(SUBJECT, obs, diagnostic_sha256=sha, diagnostic_kind="assertion_report", read_blob=read)
         self.assertEqual(problem.exception.code, "repair_failure_invalid")
 
+    def test_nested_json_booleans_and_numbers_are_distinct_assertion_values(self):
+        expected = {"settings": [{"enabled": True}]}
+        observed = {"settings": [{"enabled": 1}]}
+        for payload in (observed, {**observed, "location": {"path": "test_gateway.py", "line": 4}}):
+            with self.subTest(native=payload):
+                obs, sha, read = _native(expected=expected, observed=payload)
+                failure = native_failure(SUBJECT, obs, diagnostic_sha256=sha, diagnostic_kind="assertion_report",
+                                         read_blob=read, fallback_path="test_gateway.py")
+                self.assertNotEqual(failure.expected_digest, failure.observed_digest)
+                self.assertEqual(_repair(failures=(failure,)).status, "ready")
+
+        expected = {**expected, "repair_path": "gateway.py"}
+        observed = {**observed, "repair_path": "gateway.py"}
+        store, reference = _peer_record(producer="qa", qa_values=(expected, observed))
+        failure = peer_failure(store, SUBJECT, reference)
+        self.assertNotEqual(failure.expected_digest, failure.observed_digest)
+        self.assertEqual(_repair(failures=(failure,)).status, "ready")
+
+    def test_peer_qa_rejects_boolean_number_substitution_in_the_verified_check(self):
+        expected = {"settings": [{"enabled": False}], "repair_path": "gateway.py"}
+        observed = {"settings": [{"enabled": True}], "repair_path": "gateway.py"}
+        changed = {"settings": [{"enabled": 1}], "repair_path": "gateway.py"}
+        store, reference = _peer_record(producer="qa", qa_values=(expected, observed), qa_verified_observed=changed)
+        with self.assertRaises(CodeSenseiError) as refused:
+            peer_failure(store, SUBJECT, reference)
+        self.assertEqual(refused.exception.code, "repair_finding_unavailable")
+
     def test_no_action_for_budget_unknown_scope_or_lost_original_evidence(self):
         variations = (
             ({"repairs_remaining": 0}, "repair_budget_exhausted"),
@@ -299,6 +328,41 @@ class RepairEvidenceTests(unittest.TestCase):
                                   previous_signature=compared.signature)
                 self.assertEqual(changed.status, "ready")
                 self.assertNotEqual(changed.signature, compared.signature)
+
+    def test_peer_review_repeat_ignores_coordinates_but_keeps_changed_finding_evidence(self):
+        newer = replace(SUBJECT, candidate_commit="c" * 40, candidate_tree="d" * 40)
+
+        def failure(subject, line, *, blob="e" * 40, attempts=3):
+            store, reference = _peer_record(subject, review_finding={
+                "rule_id": "retry-bound", "obligation": "budget", "limit": 2, "proven_bound": attempts,
+                "evidence": [{"repo_id": subject.repository, "path": "gateway.py", "blob": blob,
+                              "line": line, "end_line": line + 1}],
+                "ordered_factors": [{"repo": subject.repository, "file": "gateway.py", "line": line,
+                                     "normalized_attempts": attempts}],
+                "comparison": {"prior_proven_bound": 4 if line == 8 else 3},
+            })
+            item = peer_failure(store, subject, reference)
+            self.assertEqual(item.evidence_digest, reference.observation_digest)
+            return item
+
+        first = failure(SUBJECT, 8)
+        original = _repair(failures=(first,))
+        self.assertEqual(original.status, "ready")
+        relocated = failure(newer, 14)
+        self.assertEqual(first.identifier, relocated.identifier)
+        self.assertEqual((first.line, relocated.line), (8, 14))
+        self.assertNotEqual(first.observed_digest, relocated.observed_digest)
+        self.assertNotEqual(first.evidence_digest, relocated.evidence_digest)
+        repeated = _repair(newer, failures=(relocated,), previous_signature=original.signature)
+        self.assertEqual((repeated.status, repeated.reason, repeated.signature),
+                         ("hold", "repair_evidence_unchanged", original.signature))
+        for fields in ({"blob": "f" * 40}, {"attempts": 4}):
+            with self.subTest(fields=fields):
+                revised = failure(newer, 14, **fields)
+                revised_plan = _repair(newer, failures=(revised,), previous_signature=original.signature)
+                self.assertEqual(first.identifier, revised.identifier)
+                self.assertEqual(revised_plan.status, "ready")
+                self.assertNotEqual(revised_plan.signature, original.signature)
 
     def test_assertion_location_uses_check_path_only_when_report_path_is_omitted(self):
         for fields, expected_path, reason in (

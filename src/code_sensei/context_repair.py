@@ -42,6 +42,10 @@ def _digest(value: Any) -> str:
     return _hash(stage_wire_bytes(value))
 
 
+def _same_json(left: Any, right: Any) -> bool:
+    return stage_wire_bytes(left) == stage_wire_bytes(right)
+
+
 def _match(pattern: re.Pattern, value: object) -> bool:
     return type(value) is str and pattern.fullmatch(value) is not None
 
@@ -87,6 +91,7 @@ class Failure:
     evidence_digest: str
     trust: str
     assertion_fingerprint: str | None = None
+    finding_fingerprint: str | None = None
 
 
 @dataclass(frozen=True)
@@ -151,12 +156,12 @@ def _location(value: object) -> tuple[str | None, int | None, str | None]:
 
 
 def _failure(subject, producer, identifier, location, expected, observed, evidence, trust, *,
-             assertion_fingerprint=None):
+             assertion_fingerprint=None, finding_fingerprint=None):
     if not _match(_ID, identifier) or not _match(_SHA, evidence):
         _refuse("repair_failure_invalid")
     path, line, symbol = _location(location)
     return Failure(subject, producer, identifier, path, line, symbol, _digest(expected), _digest(observed),
-                   evidence, trust, assertion_fingerprint)
+                   evidence, trust, assertion_fingerprint, finding_fingerprint)
 
 
 def _assertion_fingerprint(outcomes, location, expected, observed):
@@ -173,7 +178,7 @@ def _assertion_fingerprint(outcomes, location, expected, observed):
         if "location" not in expected_fields and type(observed.get("location")) is dict:
             compared.pop("location")
 
-    if compared == expected:
+    if _same_json(compared, expected):
         _refuse("repair_failure_invalid")
     assertion_id = location.get("assertion_id")
     if _match(_ID, assertion_id):
@@ -216,7 +221,7 @@ def native_failure(
                 or type(report["outcome_ids"]) is not list
                 or not all(type(item) is str for item in report["outcome_ids"])
                 or sorted(set(report["outcome_ids"])) != check["outcome_ids"]
-                or report["expected"] == report["observed"]):
+                or _same_json(report["expected"], report["observed"])):
             _refuse("repair_failure_invalid")
         expected, observed = report["expected"], report["observed"]
         anchor = observed.get("location") if type(observed) is dict else None
@@ -277,6 +282,21 @@ def peer_failure(store: Any, subject: FailureSubject, reference: PeerReference) 
         _refuse("repair_receipt_invalid")
 
 
+def _review_fingerprint(row):
+    """Compare the current finding without diagnostic coordinates or prior-snapshot context."""
+    compared = {key: value for key, value in row.items() if key != "comparison"}
+    compared["evidence"] = [
+        {key: value for key, value in item.items() if key not in {"line", "end_line"}}
+        for item in row["evidence"]
+    ]
+    if "ordered_factors" in row:
+        compared["ordered_factors"] = [
+            {key: value for key, value in factor.items() if key != "line"}
+            for factor in row["ordered_factors"]
+        ]
+    return _digest(compared)
+
+
 def _review_failure(subject, reference, observed, report):
     if report["schema"] != "architecture-report/v1":
         _refuse("repair_peer_unsupported")
@@ -289,8 +309,9 @@ def _review_failure(subject, reference, observed, report):
                    and item["path"] == row["scope"]), None)
     if anchor is None:
         _refuse("repair_finding_unavailable")
-    return _failure(subject, "review", reference.identifier, anchor, row["expected"], row["disposition"],
-                    reference.observation_digest, "native_peer_verifier")
+    return _failure(subject, "review", reference.identifier, anchor, row["expected"], row,
+                    reference.observation_digest, "native_peer_verifier",
+                    finding_fingerprint=_review_fingerprint(row))
 
 
 def _qa_failure(subject, reference, observed, report):
@@ -302,8 +323,8 @@ def _qa_failure(subject, reference, observed, report):
     row = _find(report["rules"], "obligation_id", contract["obligation_id"])
     trusted_check = _find(observed["evidence"]["checks"], "check_id", reference.identifier)
     check = _find(row["evidence"]["checks"], "check_id", reference.identifier)
-    if (check != trusted_check or check["status"] != "failed" or check["reason"] != "expected_mismatch"
-            or check["expected"] == check["observed"]):
+    if (not _same_json(check, trusted_check) or check["status"] != "failed" or check["reason"] != "expected_mismatch"
+            or _same_json(check["expected"], check["observed"])):
         _refuse("repair_finding_unavailable")
     payload = check["observed"]
     location = payload.get("location", {"path": payload.get("repair_path")}) if type(payload) is dict else {}
@@ -373,16 +394,19 @@ def plan_repair(
     if not seeds or len(seeds) > _MAX_REPAIR_PATHS:
         return RepairDecision("hold", "repair_source_location_required")
     priority = _walk_paths(seeds, links, allowed)
-    equivalent = sorted((
-        f.producer, f.identifier, f.path or "",
-        0 if f.assertion_fingerprint else (f.line or 0),
-        "" if f.assertion_fingerprint else (f.symbol or ""),
-        f.expected_digest, f.assertion_fingerprint or f.observed_digest,
-    ) for f in failures)
+    equivalent = []
+    for failure in failures:
+        fingerprint = failure.assertion_fingerprint or failure.finding_fingerprint
+        equivalent.append((
+            failure.producer, failure.identifier, failure.path or "",
+            0 if fingerprint else (failure.line or 0),
+            "" if fingerprint else (failure.symbol or ""),
+            failure.expected_digest, fingerprint or failure.observed_digest,
+        ))
     # Candidate/receipt IDs change even when a new attempt repeats the very same
     # failure. Equivalence binds what failed and which approved evidence can help.
     evidence = sorted((path, allowed[path]) for path in required | set(priority))
-    signature = _digest([base_tree, [list(row) for row in equivalent], [list(row) for row in evidence]])
+    signature = _digest([base_tree, [list(row) for row in sorted(equivalent)], [list(row) for row in evidence]])
     if signature == previous_signature:
         return RepairDecision("hold", "repair_evidence_unchanged", signature=signature)
     identity = _digest([asdict(subject), sorted(f.evidence_digest for f in failures), signature])
