@@ -89,16 +89,25 @@ def _compare_case(case, root, commit, tree, files, baseline):
         )
         evidence = [observed_file(entry.path, entry.content) for entry in bench_request.inventory]
         raw, pin = receipt(fixture_payload("python-ast", approved, evidence, paths))
+        measurements = []
+
+        def measure_selection(rows):
+            selected = [benchmark.Evidence(row["path"], row["content"]) for row in rows]
+            size = max(measure(role, case.max_attempts, bench_request, selected)
+                       for role in bench_request.roles)
+            measurements.append((tuple(selected), size))
+            return size
+
         preview = preview_component(
             approved, repository=root, native=native, pin=pin, raw=raw,
-            measure_wire=lambda _: max(measure(
-                role, case.max_attempts, bench_request, list(bench_request.inventory),
-            ) for role in bench_request.roles),
+            measure_wire=measure_selection,
         )
         preview_reports.append(preview.redacted())
         # Only replay the paths for a matched preview. A corroborated capacity
         # hold then preserves the native gate's complete byte measurements.
-        if (preview.status, preview.reason) == expected_preview:
+        if ((preview.status, preview.reason) == expected_preview
+                and preview.selected == len(paths)
+                and measurements == [(bench_request.inventory, preview.wire_bytes)]):
             return Selection(paths)
         return Selection(hold=True)
 

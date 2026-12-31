@@ -205,6 +205,23 @@ class OptionalComponentTests(unittest.TestCase):
 
 
 class FrozenReplayTests(unittest.TestCase):
+    def test_agreement_cannot_restore_rows_missing_from_measured_packet(self):
+        from evaluation import context_components
+
+        preview = context_components.preview_component
+
+        def drop_one(*args, measure_wire, **kwargs):
+            return preview(*args, measure_wire=lambda rows: measure_wire(rows[:-1]), **kwargs)
+
+        with patch.object(context_components, "preview_component", side_effect=drop_one):
+            result = context_components.replay()
+        row = next(case for case in result["cases"] if case["id"] == "H01-band")
+        self.assertEqual(row["preview"]["status"], "agreement")
+        self.assertFalse(result["agrees"])
+        self.assertFalse(row["equal"])
+        self.assertEqual(row["outcome"], "hold")
+        self.assertEqual(result["summary"]["simulated_calls"], 0)
+
     def test_equal_component_rows_fail_when_the_full_scope_baseline_drifts(self):
         from evaluation import context_benchmark, context_components
 
