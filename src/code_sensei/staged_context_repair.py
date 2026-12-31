@@ -8,6 +8,7 @@ from pathlib import PurePosixPath
 
 from .context_preflight import Obligation
 from .context_repair import (
+    _MAX_LINKS,
     EvidenceLink,
     FailureSubject,
     PeerReference,
@@ -136,6 +137,25 @@ def _check_path(check, allowed):
              and any(path.startswith(scope + "/") for scope in search)}
     return next(iter(tests)) if len(tests) == 1 else None
 
+
+def _fit_source_links(links, remaining, focus):
+    """Prefer complete import relationships near failure and contract paths."""
+    if len(links) <= remaining:
+        return links
+
+    # Keep every direction of a source relationship together when trimming.
+    pairs = {}
+    for link in links:
+        pair = tuple(sorted((link.source, link.target)))
+        pairs.setdefault(pair, []).append(link)
+
+    retained = []
+    for pair in sorted(pairs, key=lambda pair: (focus.isdisjoint(pair), pair)):
+        group = pairs[pair]
+        if len(group) <= remaining:
+            retained.extend(group)
+            remaining -= len(group)
+    return tuple(retained)
 
 
 def _binding(selected, subject, attempt, observations, check_meta, references, previous):
@@ -271,18 +291,28 @@ def prepare_selected_repair(
             for outcome in observation["outcome_ids"]:
                 if failure.path is not None:
                     paths_by_outcome.setdefault(repair_outcome_evidence_id(outcome), set()).add(failure.path)
-        declarations = tuple(
+        declarations = (
             EvidenceLink(source, target, "contract")
             for obligation in proposed.obligations if obligation.quality == "verified"
             for source in sorted(paths_by_outcome.get(obligation.id, ()))
             for target in obligation.paths
             if source != target and target in allowed
         )
-        pinned_links = source_links(tuple(sources[path] for path in sorted(allowed)))
+        contracts = set()
+        for link in declarations:
+            contracts.add(link)
+            if len(contracts) > _MAX_LINKS:
+                return RepairDecision("hold", "repair_evidence_unavailable")
+        links = tuple(sorted(contracts, key=lambda link: (link.source, link.target)))
+        source_slots = _MAX_LINKS - len(links)
+        if source_slots:
+            focus = {failure.path for failure in failures} | {link.target for link in contracts}
+            pinned_links = source_links(tuple(sources[path] for path in sorted(allowed)))
+            links += _fit_source_links(pinned_links, source_slots, focus)
         prior_paths = tuple(row["path"] for row in prior_manifest["evidence"] if row["disposition"] == "selected")
         decision = plan_repair(
             subject, failures=failures, base_tree=selected.base_tree, allowed=allowed,
-            required_paths=tuple(sorted(required)), prior_paths=prior_paths, links=(*pinned_links, *declarations),
+            required_paths=tuple(sorted(required)), prior_paths=prior_paths, links=links,
             repairs_remaining=remaining, calls_remaining=remaining, effect_certainty=effect_certainty,
             previous_signature=previous_signature,
         )
