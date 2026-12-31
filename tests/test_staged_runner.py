@@ -4107,9 +4107,13 @@ class SelectedStageRunnerTest(unittest.TestCase):
         self.assertNotIn("review-governing-seal", advisory)
         self.assertEqual(set(self.wires["interface-audit"]["payload"]["projected_reads"]),
                          {"prepared.acceptance", "source.snippets"})
-        observed = {hashlib.sha256(wire).hexdigest() for wire in actual.values()}
-        self.assertEqual({row["wire_sha256"] for row in result["context_selection"].values()}, observed)
-        self.assertEqual(len(observed), 4)
+        stage_by_receipt = {
+            "plan": "ImplementationPlanner", "attempt:0": "Coder",
+            "self-review:0": "SelfReviewer", "advisory:interface-audit:0": "interface-audit",
+        }
+        observed = {key: hashlib.sha256(actual[stage]).hexdigest() for key, stage in stage_by_receipt.items()}
+        self.assertEqual({key: row["wire_sha256"] for key, row in result["context_selection"].items()}, observed)
+        self.assertEqual(len(set(observed.values())), 4)
         self.assertLess(result["context_selection"]["plan"]["wire_bytes"], 8192)
         self.assertGreater(result["context_selection"]["attempt:0"]["wire_bytes"], 8192)
         self.assertTrue(result["handoff"])
@@ -4117,6 +4121,60 @@ class SelectedStageRunnerTest(unittest.TestCase):
         self.assertEqual(replay["context_checkpoints"], result["context_checkpoints"])
         self.assertEqual(len(self.wires), 4)
         self.assertEqual(_git(self.repo, "status", "--porcelain"), "")
+
+    def test_selected_api_settles_only_proven_native_no_send(self):
+        from code_sensei import staged_api
+        from code_sensei.process import ProcessBoundaryError
+        from code_sensei.staged_runner import _ckpt_key
+
+        for phase, code, effect in (
+            ("staging", "stage_provider_staging_failed", "not_sent"),
+            ("closed_gate_cleanup", "stage_provider_cleanup_failed", "not_sent"),
+            ("released_cleanup", "stage_provider_cleanup_failed", "unknown"),
+            ("opaque_executor", "stage_provider_staging_failed", "unknown"),
+        ):
+            with self.subTest(phase=phase):
+                directory = mock.MagicMock()
+                if phase == "staging":
+                    directory.side_effect = OSError("synthetic staging failure")
+                else:
+                    directory.return_value.__enter__.return_value = str(self.root)
+                    directory.return_value.__exit__.side_effect = OSError("synthetic cleanup failure")
+                process = mock.Mock(return_value=_proc_result("200\n{}"))
+                if phase == "closed_gate_cleanup":
+                    process.side_effect = ProcessBoundaryError("synthetic closed gate", effect_outcome="not_sent")
+                executor = None
+                if phase == "opaque_executor":
+                    executor = mock.Mock(side_effect=staged_api.StageApiNotSent(code, "synthetic opaque claim"))
+                args = self.args(stage_executor=executor, operation_key=f"selected-{phase}")
+
+                with (
+                    mock.patch.dict(os.environ, {"OPENAI_API_KEY": "synthetic-local-api-key"}),
+                    mock.patch.object(staged_api, "tempfile", mock.Mock(TemporaryDirectory=directory)),
+                    mock.patch.object(staged_api, "run_bounded", process),
+                    self.assertRaises(CodeSenseiError) as caught,
+                ):
+                    run_staged_workflow(self.store, **args, selected_context=self.selection())
+
+                self.assertEqual(caught.exception.code, code)
+                if executor is None:
+                    self.assertEqual(caught.exception.effect_outcome, effect)
+                else:
+                    executor.assert_called_once()
+                self.assertEqual(process.call_count, int(phase in {"closed_gate_cleanup", "released_cleanup"}))
+                with Store(self.root / "state") as persisted:
+                    stage = persisted.setting(_ckpt_key(args["run_id"]))["stages"]["plan"]
+                if effect == "not_sent":
+                    expected = ("not_sent", "not_started", "not_sent", "hold", False)
+                else:
+                    expected = ("dispatched_unacknowledged", "running", "unknown", "reconcile", True)
+                self.assertEqual(
+                    (stage["acknowledgment_state"], stage["execution_state"], stage["effect_certainty"],
+                     stage["next_safe_action"], stage["dispatched"]),
+                    expected,
+                )
+                if effect == "not_sent":
+                    self.assertEqual(stage["reason"], code)
 
     def test_selected_checkpoint_preserves_explicit_directory_grants(self):
         from dataclasses import replace
