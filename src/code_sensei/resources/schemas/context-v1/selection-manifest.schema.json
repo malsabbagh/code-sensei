@@ -207,6 +207,27 @@
       }
     }
   },
+  "else": {
+    "if": {
+      "properties": {
+        "outcome": {
+          "const": "needs_evidence"
+        }
+      }
+    },
+    "then": {
+      "properties": {
+        "remediation": {
+          "contains": {
+            "enum": [
+              "supply_required_source",
+              "supply_candidate_source"
+            ]
+          }
+        }
+      }
+    }
+  },
   "$defs": {
     "path": {
       "$ref": "#/$defs/scope_path",
