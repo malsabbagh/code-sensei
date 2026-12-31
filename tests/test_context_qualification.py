@@ -15,14 +15,8 @@ def load_tests(_loader, tests, _pattern):
     return unittest.TestSuite() if Path(__file__).parent.name == "installed-tests" else tests
 
 
-class ContextQualificationTests(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        from evaluation import context_benchmark as benchmark
-        from evaluation import context_qualification as qualification
-
-        cls.qualification = qualification
-        cls.baseline = benchmark.benchmark()["stable"]
+class PlannerWireFixtures:
+    """Matching synthetic planner evidence shared by the qualification tests."""
 
     @staticmethod
     def _planner_wire(row, *, paths=None, replacements=None):
@@ -70,20 +64,6 @@ class ContextQualificationTests(unittest.TestCase):
             "finalized_wire_hex": finalized, "capacity_wire_hex": capacity_wire, "native": native,
         }
 
-    def test_partial_evidence_preserves_frozen_denominator_and_unknown_cost(self):
-        report = self.qualification._comparison(self._full(), None)
-        self.assertTrue(report["baseline_verified"])
-        self.assertEqual(report["full"]["assigned"], 9)
-        self.assertEqual(report["full"]["verified_successes"], 5)
-        self.assertIsNone(report["full"]["simulated_spend_micro_usd"])
-        self.assertIsNone(report["selected"])
-        self.assertEqual(report["regressions"], [])
-        self.assertTrue(all(row["selected"] is None for row in report["cases"]))
-        self.assertTrue(all(type(row["full"]["fixture_selected_source_bytes"]) is int for row in report["cases"]))
-        limits = {row["case"]: row["limits"] for row in report["cases"]}
-        self.assertEqual(limits["H07-window"]["max_attempts"], 2)
-        self.assertEqual(limits["H09-capacity"]["max_input_bytes"], 64)
-
     def _matching_selected(self, full):
         from evaluation import context_benchmark as benchmark
         from evaluation.context_trial import planner_identity
@@ -109,6 +89,30 @@ class ContextQualificationTests(unittest.TestCase):
                                     for case, native in full["native"].items()},
         }
         return selected
+
+
+class ContextQualificationTests(PlannerWireFixtures, unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        from evaluation import context_benchmark as benchmark
+        from evaluation import context_qualification as qualification
+
+        cls.qualification = qualification
+        cls.baseline = benchmark.benchmark()["stable"]
+
+    def test_partial_evidence_preserves_frozen_denominator_and_unknown_cost(self):
+        report = self.qualification._comparison(self._full(), None)
+        self.assertTrue(report["baseline_verified"])
+        self.assertEqual(report["full"]["assigned"], 9)
+        self.assertEqual(report["full"]["verified_successes"], 5)
+        self.assertIsNone(report["full"]["simulated_spend_micro_usd"])
+        self.assertIsNone(report["selected"])
+        self.assertEqual(report["regressions"], [])
+        self.assertTrue(all(row["selected"] is None for row in report["cases"]))
+        self.assertTrue(all(type(row["full"]["fixture_selected_source_bytes"]) is int for row in report["cases"]))
+        limits = {row["case"]: row["limits"] for row in report["cases"]}
+        self.assertEqual(limits["H07-window"]["max_attempts"], 2)
+        self.assertEqual(limits["H09-capacity"]["max_input_bytes"], 64)
 
     def test_wrong_reported_route_or_lane_cannot_pass(self):
         for key, value, reason in (

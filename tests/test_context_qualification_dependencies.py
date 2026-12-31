@@ -1,7 +1,6 @@
 """Source regressions for installed context trial boundaries."""
 
 from contextlib import redirect_stdout
-from copy import deepcopy
 from hashlib import sha256
 from io import StringIO
 import json
@@ -126,41 +125,17 @@ class ContextQualificationDependencyTests(unittest.TestCase):
             trial.assert_not_called()
 
     def test_dependency_drift_prevents_a_clean_comparison(self):
+        from test_context_qualification import PlannerWireFixtures
+
         from evaluation import context_benchmark as benchmark
         from evaluation import context_qualification as qualification
-        from evaluation.context_trial import planner_identity
 
-        stable = benchmark.benchmark()["stable"]
-        holds = {"H08-peer": ["missing"], "H09-capacity": ["capacity"]}
-        wire = b"synthetic finalized wire"
-        proof = {"wire_bytes": len(wire), "wire_sha256": sha256(wire).hexdigest()}
-        full = {
-            "mode": "full",
-            "benchmark": stable,
-            "controls": {control: {"passed": True} for control in qualification._REQUIRED_CONTROLS["full"]},
-            "finalized_wire_hex": {row["id"]: wire.hex() for row in stable["cases"] if row["id"] not in holds},
-            "native": {
-                case: {
-                    "regressions": [], "status": "hold" if case in holds else "ready", "reasons": holds.get(case, []),
-                    **(proof if case not in holds else {}),
-                    "selected_sha256": benchmark.digest(paths),
-                    **({"failure_bytes": [65, 64]} if case == "H09-capacity" else {}),
-                }
-                for case, paths in ((row["id"], row["selection"]["files"]) for row in stable["cases"])
-            },
-            "environment": {"dependencies": {"jsonschema": "4.26.0"}, "sensei_core": None},
-        }
-        selected = deepcopy(full)
-        selected["mode"] = "selected"
-        selected["benchmark"]["mode"] = "selected"
+        fixtures = PlannerWireFixtures()
+        fixtures.baseline = benchmark.benchmark()["stable"]
+        full = fixtures._full()
+        full["environment"] = {"dependencies": {"jsonschema": "4.26.0"}, "sensei_core": None}
+        selected = fixtures._matching_selected(full)
         selected["environment"]["sensei_core"] = "0.1.0"
-        selected["controls"] = {control: {"passed": True} for control in qualification._REQUIRED_CONTROLS["selected"]}
-        selected["controls"]["rollback_full"] = {
-            "passed": True,
-            "stable_sha256": benchmark.digest(stable),
-            "native_fingerprints": {case: benchmark.digest(planner_identity(native))
-                                    for case, native in full["native"].items()},
-        }
         for version, status, code, regressions in (
             ("4.26.0", "compared", 0, []),
             ("4.27.0", "regression", 1, [{"scope": "selection", "reason": "dependency_versions_changed"}]),
