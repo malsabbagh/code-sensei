@@ -11,6 +11,7 @@ import json
 from pathlib import Path
 import uuid
 
+from .outbound_privacy import refuse_opaque_outbound
 from . import muse_experimental as muse
 from . import supervised_pilot as pilot
 from .artifact_io import read_regular
@@ -572,6 +573,7 @@ def inspect_reserved(store, run_id):
 
 
 def execute(store, *, predecessor, key, plan_digest, output, reason="timeout"):
+    refuse_opaque_outbound()
     _id(predecessor);key_check(key);screen_sensitive(key)
     if type(reason) is not str or reason not in {"timeout","capture","interrupted","interrupted-high","malformed-response","proposal-limit"}:_fail("provider_successor_invalid")
     if type(plan_digest) is not str or len(plan_digest)!=64 or any(c not in "0123456789abcdef" for c in plan_digest):

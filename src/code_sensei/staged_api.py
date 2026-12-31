@@ -15,11 +15,12 @@ import sys
 import tempfile
 from dataclasses import dataclass
 from decimal import Decimal
-from typing import Any
+from typing import Any, Callable
 
 from .errors import CodeSenseiError
+from .outbound_privacy import VerifiedPacket, privacy_enabled, project_packet, verify_packet
 from .process import ProcessBoundaryError, minimal_environment, run_bounded
-from .validation import MAX_STAGE_WIRE_BYTES, canonical_bytes, loads_stage_wire
+from .validation import MAX_STAGE_WIRE_BYTES, canonical_bytes, loads_stage_wire, screen_sensitive_text
 
 
 @dataclass(frozen=True)
@@ -258,8 +259,15 @@ def _http_worker() -> int:
     return 0
 
 
+def _request_surface(provider: str, model: str, request: dict[str, Any]) -> dict[str, Any]:
+    adapter = API_ROUTES[provider]
+    return {"url": "https://" + adapter.host + adapter.path.format(model=model), "method": "POST",
+            "headers": {"Content-Type": "application/json", "Accept": "application/json"}, "body": request}
+
+
 def _exchange(
     provider: str, model: str, request: dict[str, Any], *, credential: str, timeout_seconds: int,
+    privacy_seal: VerifiedPacket | None = None,
 ) -> bytes:
     packet = _encode(dict(provider=provider, model=model, request=request,
                           credential=credential, timeout_seconds=timeout_seconds))
@@ -273,15 +281,25 @@ def _exchange(
         nonlocal original_stdout_digest
         original_stdout_digest = hashlib.sha256(stdout).digest()
 
+    launch_options = {}
+    if privacy_seal is not None:
+        privacy_seal.confirm(_request_surface(provider, model, request))
+        launch_options["on_spawn"] = lambda _receipt: privacy_seal.confirm(_request_surface(provider, model, request))
+
     with tempfile.TemporaryDirectory(prefix="cs-staged-api-") as directory:
         try:
             outcome = run_bounded(
                 [sys.executable, "-I", "-B", "-m", "code_sensei.staged_api"], cwd=directory, stdin=packet,
                 env=minimal_environment(), timeout_seconds=timeout_seconds, max_stdin_bytes=_MAX_HTTP_PACKET_BYTES,
                 max_output_bytes=MAX_STAGE_WIRE_BYTES + 4, secrets=(credential,),
-                _capture_private_output=capture_output_integrity,
+                _capture_private_output=capture_output_integrity, **launch_options,
             )
-        except (ProcessBoundaryError, OSError):
+        except ProcessBoundaryError as exc:
+            if (privacy_seal is not None and exc.effect_outcome == "not_sent"
+                    and exc.code.startswith("outbound_privacy_")):
+                _not_sent(exc.code, "Outbound privacy verification refused the operation.")
+            _held("The staged API request could not be settled.", code="stage_provider_failed")
+        except OSError:
             _held("The staged API request could not be settled.", code="stage_provider_failed")
     if (outcome.timed_out or outcome.cancelled or outcome.output_limited
             or not outcome.termination_confirmed or not outcome.group_termination_confirmed):
@@ -495,6 +513,8 @@ def _decode(
 def dispatch_stage_api(
     provider: str, model: str, prompt: str, schema: dict[str, Any], *, timeout_seconds: int, max_input_bytes: int,
     output_limit: int | None = None, effort: str | None = None, upstream: str | None = None,
+    privacy_input: dict[str, Any] | None = None, render_input: Callable[[dict], str] | None = None,
+    allow_privacy_projection: bool = True,
 ) -> dict[str, Any]:
     validate_api_route(provider, model, {"upstream": upstream} if upstream is not None else {})
     credential = _credential(provider)
@@ -502,10 +522,42 @@ def dispatch_stage_api(
     target = API_ROUTES[provider].path.format(model=model)
     if _contains_credential(request, credential) or _contains_credential(target, credential):
         _not_sent("sanitization_rejected", "The staged API request cannot be screened safely.")
+    launch_options = {}
+    if privacy_enabled():
+        if (privacy_input is None) != (render_input is None):
+            _not_sent("outbound_privacy_unavailable", "The staged API requires a complete structured input and renderer.")
+        surface = _request_surface(provider, model, request)
+        destination = surface["url"]
+        controls = _encode(_request(provider, model, "", schema, output_limit=output_limit, effort=effort,
+                                    upstream=upstream))
+        projected = project_packet(
+            {"prompt": prompt} if privacy_input is None else privacy_input,
+            channel="model-request", destination=destination, allow_changes=allow_privacy_projection,
+        )
+        verify_packet(projected, channel="model-request", destination=destination)
+        projected_prompt = projected["prompt"] if render_input is None else render_input(projected)
+        if controls != _encode(_request(provider, model, "", schema, output_limit=output_limit, effort=effort,
+                                        upstream=upstream)):
+            _not_sent("outbound_privacy_changed", "The staged API control fields changed during screening.")
+        screen_sensitive_text(projected_prompt)
+        request = _request(provider, model, projected_prompt, schema, output_limit=output_limit,
+                           effort=effort, upstream=upstream)
+        if _contains_credential(request, credential):
+            _not_sent("sanitization_rejected", "The staged API request cannot be screened safely.")
     if len(_encode(request)) > max_input_bytes:
         _not_sent("stage_input_capacity", "The complete staged API request exceeds max_input_bytes. No request was sent.")
-    response = _exchange(provider, model, request, credential=credential, timeout_seconds=timeout_seconds)
-    return _decode(provider, response, model=model, credential=credential, upstream=upstream)
+    if privacy_enabled():
+        surface = _request_surface(provider, model, request)
+        if surface["url"] != destination:
+            _not_sent("outbound_privacy_changed", "The staged API destination changed during screening.")
+        launch_options["privacy_seal"] = verify_packet(surface, channel="model-request", destination=destination)
+    response = _exchange(provider, model, request, credential=credential, timeout_seconds=timeout_seconds, **launch_options)
+    result = _decode(provider, response, model=model, credential=credential, upstream=upstream)
+    if privacy_enabled():
+        project_packet(result, channel="model-response", destination=destination,
+                       allow_changes=False, outcome="unknown")
+        verify_packet(result, channel="model-response", destination=destination, outcome="unknown")
+    return result
 
 
 if __name__ == "__main__":

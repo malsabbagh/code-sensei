@@ -7,6 +7,7 @@ import sqlite3
 import subprocess
 import time
 
+from .outbound_privacy import refuse_opaque_outbound
 from .artifact_io import read_regular
 from .autofix_publish_contract import (
     INTENT_DOMAIN, RECEIPT, RECEIPT_DOMAIN, authenticated, delegated, exact, identity, require, seal, subject,
@@ -157,6 +158,8 @@ def _reconcile(selected, owner, journal):
 def publish(owner, *, authorization, proposal, apply=False, push=False):
     """The caller supplies a trusted controller, never a transport in an input file."""
     require(type(apply) is bool and type(push) is bool and apply == push, "autofix_explicit_push_required")
+    if apply:
+        refuse_opaque_outbound()
     selected = subject(authorization, proposal, owner.keys,
                        delegation_key=owner.delegation_key() if delegated(authorization) else None)
     auth = selected.auth

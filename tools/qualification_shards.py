@@ -82,7 +82,7 @@ def inventory_receipt(binding, producer, ids):
 
 
 def discover_inventory(root: Path):
-    """Independent producer discovery; distribution and standalone-skill tests are not installed."""
+    """Discover tests with corresponding installed harness cases."""
     def flatten(suite):
         for item in suite:
             if isinstance(item, unittest.TestSuite):
@@ -96,7 +96,7 @@ def discover_inventory(root: Path):
     ids = [
         identifier
         for identifier in flatten(suite)
-        if not identifier.startswith(('test_distribution.', 'test_skills.'))
+        if not identifier.startswith(('test_distribution.', 'test_skills.', 'test_context_benchmark.'))
     ]
     make_schedule(ids)
     return sorted(ids)
