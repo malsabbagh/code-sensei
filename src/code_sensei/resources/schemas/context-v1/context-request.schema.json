@@ -100,6 +100,7 @@
           "maximum": 8388608
         },
         "max_evidence_items": {
+          "description": "Maximum combined number of source evidence rows and create targets.",
           "type": "integer",
           "minimum": 1,
           "maximum": 4096
@@ -192,6 +193,7 @@
       "description": "Each path may appear only once across all edit operations. Validate with the native ContextRequest reader to enforce uniqueness by path.",
       "type": "array",
       "maxItems": 4096,
+      "uniqueItems": true,
       "items": {
         "type": "object",
         "additionalProperties": false,

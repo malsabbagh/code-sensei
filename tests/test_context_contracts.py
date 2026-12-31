@@ -91,18 +91,41 @@ class ContextContractTests(unittest.TestCase):
                 self.assertEqual(evidence.is_valid(document), expected)
 
     def test_native_request_requires_one_edit_operation_per_path(self):
+        resource = files("code_sensei.resources").joinpath("schemas", "context-v1", "context-request.schema.json")
+        validator = Draft202012Validator(loads(resource.read_bytes()))
         targets = self.request_doc["edit_targets"]
         new_file = next(row for row in targets if row["operation"] == "create")
         for operation in ("create", "modify", "delete"):
             with self.subTest(operation=operation):
                 repeated = new_file | {"operation": operation}
                 body = self.request_body(edit_targets=[*targets, repeated])
+                document = body | {"digest": digest(body)}
+                same_row = operation == "create"
+                self.assertEqual(validator.is_valid(document), not same_row)
+                expected = "context_schema_invalid" if same_row else "context_duplicate"
                 with self.assertRaises(CodeSenseiError) as seal_error:
                     ContextRequest.seal(body)
-                self.assertEqual(seal_error.exception.code, "context_duplicate")
+                self.assertEqual(seal_error.exception.code, expected)
                 with self.assertRaises(CodeSenseiError) as load_error:
-                    ContextRequest(body | {"digest": digest(body)})
-                self.assertEqual(load_error.exception.code, "context_duplicate")
+                    ContextRequest(document)
+                self.assertEqual(load_error.exception.code, expected)
+
+    def test_manifest_evidence_rejects_repeated_rows_paths_and_identities(self):
+        resource = files("code_sensei.resources").joinpath("schemas", "context-v1", "selection-manifest.schema.json")
+        validator = Draft202012Validator(loads(resource.read_bytes()))
+        rows = self.manifest_doc["evidence"]
+        for evidence, expected in (
+            ([*rows, rows[0]], "context_schema_invalid"),
+            ([*rows, rows[0] | {"id": "0" * 64}], "context_duplicate"),
+            ([rows[0], rows[1] | {"id": rows[0]["id"]}, *rows[2:]], "context_digest_mismatch"),
+        ):
+            with self.subTest(expected=expected):
+                document = self.manifest_doc | {"evidence": evidence}
+                document["digest"] = digest(document)
+                self.assertEqual(validator.is_valid(document), expected != "context_schema_invalid")
+                with self.assertRaises(CodeSenseiError) as refused:
+                    SelectionManifest(document, request=self.request, inventory=self.inventory())
+                self.assertEqual(refused.exception.code, expected)
 
     def test_packaged_selection_schema_rejects_remediation_for_ready_outcome(self):
         resource = files("code_sensei.resources").joinpath("schemas", "context-v1", "selection-manifest.schema.json")
@@ -269,6 +292,31 @@ class ContextContractTests(unittest.TestCase):
         blocked = self.seal(rows, small)
         self.assertEqual(blocked.redacted()["outcome"], "blocked")
         self.assertNotIn("src/", json.dumps(blocked.redacted()))
+
+    def test_evidence_budget_counts_create_targets_with_source_rows(self):
+        only_creates = {
+            "read_scopes": [], "required_reads": [], "candidates": [], "include_hints": [],
+            "edit_targets": [{"path": path, "operation": "create"} for path in ("src/new.py", "src/other.py")],
+        }
+        for rows, changes, items in (([], only_creates, 2), (self.rows(), {}, 4)):
+            for limit, expected in ((items - 1, "blocked"), (items, "ready")):
+                with self.subTest(source_rows=len(rows), limit=limit):
+                    budget = self.request_doc["budget"] | {"max_evidence_items": limit}
+                    request = ContextRequest.seal(self.request_body(budget=budget, **changes))
+                    document = self.seal(rows, request).to_document()
+                    self.assertEqual(len(document["evidence"]), len(rows))
+                    self.assertEqual(document["outcome"], expected)
+                    manifest = SelectionManifest(document, request=request, inventory=self.inventory())
+                    if expected == "blocked":
+                        with self.assertRaises(CodeSenseiError) as refused:
+                            manifest.require_ready()
+                        self.assertEqual(refused.exception.recovery, [{"action": "review_evidence_budget"}])
+                        forged = document | {"outcome": "ready", "remediation": []}
+                        forged["digest"] = digest(forged)
+                        with self.assertRaisesRegex(CodeSenseiError, "reported outcome"):
+                            SelectionManifest(forged, request=request, inventory=self.inventory())
+                    else:
+                        manifest.require_ready()
 
     def test_default_full_accounts_for_every_file_and_preserves_write_baselines(self):
         body = self.request_body(index=None, candidates=[], include_hints=[], allow_partial=False)

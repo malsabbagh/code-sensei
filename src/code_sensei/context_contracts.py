@@ -237,7 +237,7 @@ def _selection_rows(
     budget = request["budget"]
     if total > budget["max_source_bytes"]:
         actions.append("review_source_budget")
-    if len(rows) > budget["max_evidence_items"]:
+    if len(rows) + len(new_files) > budget["max_evidence_items"]:
         actions.append("review_evidence_budget")
     blocked = bool(actions)
     missing_required = missing_scope or bool(required - selected)
