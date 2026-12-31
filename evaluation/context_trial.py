@@ -274,7 +274,6 @@ def _cache_bypassed(stats):
 def _snapshot_scope_controls(raw, grant, roots, repository, path):
     from code_sensei.core_snapshot import verify_snapshot
 
-    mismatched_digest = grant | {"scope_digest": benchmark.digest([])}
     allowed = grant["paths"][repository]
     remaining = sorted(item for item in allowed if item != path)
     narrowed = grant | {"scope_digest": benchmark.digest(remaining),
@@ -285,20 +284,21 @@ def _snapshot_scope_controls(raw, grant, roots, repository, path):
     kept = [fact for fact in facts if (fact["repo"], fact["path"]) != (repository, path)]
     encoder = json.JSONEncoder(ensure_ascii=True, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
-    def verify(rows):
-        # Rebind both snapshots without invoking producer admission on the intentionally denied input.
-        body = snapshot | {"scope_digest": narrowed["scope_digest"], "facts": rows}
+    def verify(body, expected):
+        # Keep the snapshot and pin in sync so only the intended authority check can refuse.
         pin = _digest(encoder.encode(body).encode("ascii"))
         wire = encoder.encode(body | {"digest": pin}).encode("ascii")
-        return verify_snapshot(wire, grant=narrowed | {"snapshot_digest": pin}, roots=roots)["status"]
+        return verify_snapshot(wire, grant=expected | {"snapshot_digest": pin}, roots=roots)["status"]
 
-    digest_status = verify_snapshot(raw, grant=mismatched_digest, roots=roots)["status"]
-    path_status = verify(facts)
+    digest_status = verify(snapshot | {"scope_digest": benchmark.digest([])}, grant)
+    narrowed_snapshot = snapshot | {"scope_digest": narrowed["scope_digest"]}
+    path_status = verify(narrowed_snapshot, narrowed)
     return {
         "scope_digest_mismatch": {"passed": digest_status == "denied", "status": digest_status},
         "narrower_scope": {
             "passed": (path_status == "denied" and bool(remaining) and len(remaining) == len(allowed) - 1
-                       and 0 < len(kept) < len(facts) and verify(kept) == "verified"),
+                       and 0 < len(kept) < len(facts)
+                       and verify(narrowed_snapshot | {"facts": kept}, narrowed) == "verified"),
             "status": path_status, "remaining_paths": len(remaining),
         },
     }

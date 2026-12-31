@@ -1,4 +1,4 @@
-"""Source regression for dependency parity between installed context trials."""
+"""Source regressions for installed context trial boundaries."""
 
 from contextlib import redirect_stdout
 from copy import deepcopy
@@ -7,12 +7,96 @@ from io import StringIO
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 
 def load_tests(_loader, tests, _pattern):
     return unittest.TestSuite() if Path(__file__).parent.name == "installed-tests" else tests
+
+
+class ContextTrialControlTests(unittest.TestCase):
+    def test_shared_planner_projection_cannot_drop_required_caption_source(self):
+        from test_context_selection import FixtureRanker
+
+        from code_sensei.staged_workflow import build_planner_input
+        from evaluation import context_trial as trial
+        from evaluation.fixtures import ALIAS, CASES, build_history, git, pinned_files
+
+        class CountingRanker(FixtureRanker):
+            @property
+            def calls(self):
+                return len(self.seen)
+
+        def omit_caption(*, source_snippets, **kwargs):
+            self.assertIn(ALIAS, {row["path"] for row in source_snippets})
+            return build_planner_input(
+                source_snippets=[row for row in source_snippets if row["path"] != ALIAS], **kwargs,
+            )
+
+        case = next(case for case in CASES if case.id == "H03-caption")
+        with TemporaryDirectory() as scratch:
+            root = Path(scratch).resolve()
+            repo, commit = build_history(root, case.repository)
+            tree = git(repo, "rev-parse", "HEAD^{tree}").decode().strip()
+            files = pinned_files(repo, commit)
+            args = (case, commit, tree, files, trial._prepare(case, commit, root / "state"))
+            options = {"selected": True, "graph": SimpleNamespace(identity="7" * 64)}
+            observed = []
+
+            def check_final_wire(wire, _redactions):
+                envelope = json.loads(wire.rsplit(b"\n\nSTAGE_INPUT_ENVELOPE_JSON:\n", 1)[1])
+                pieces = envelope["payload"]["source_snippets"]
+                observed.append("".join(row["content"] for row in pieces if row["path"] == ALIAS))
+
+            with patch.object(trial, "_ranker", side_effect=lambda _graph: CountingRanker()):
+                paths, ready = trial._observe(*args, **options, on_final_wire=check_final_wire)
+                self.assertIn(ALIAS, paths)
+                self.assertEqual((ready["status"], ready["regressions"]), ("ready", []))
+                self.assertEqual(observed, [files[ALIAS]])
+                with patch("code_sensei.staged_workflow.build_planner_input", side_effect=omit_caption) as project:
+                    paths, held = trial._observe(
+                        *args, **options, on_final_wire=lambda *_: self.fail("incomplete wire reached replay"),
+                    )
+                    project.assert_called_once()
+
+            self.assertIn(ALIAS, paths)
+            self.assertEqual((held["status"], held["reasons"], held["wire_bytes"]), ("hold", ["projection"], None))
+            replay = trial.benchmark.run_case(case, commit, files, trial._adapter(commit, paths, held))
+            self.assertEqual((replay["preflight"], replay["usage"]["simulated_calls"]), ("selector_hold", 0))
+
+    def test_scope_digest_control_detects_a_reader_that_only_checks_its_grant(self):
+        from evaluation import context_trial as trial
+
+        repository, path = "workshop", "src/caption.py"
+        paths = [path, "src/label.py"]
+        scope_digest = trial.benchmark.digest(paths)
+        facts = [{"repo": repository, "path": item} for item in paths]
+        snapshot = {"scope_digest": scope_digest, "facts": facts}
+        pin = trial.benchmark.digest(snapshot)
+        grant = {"scope_digest": scope_digest, "paths": {repository: paths}, "snapshot_digest": pin}
+        raw = trial.benchmark.wire(snapshot | {"digest": pin})
+
+        def reader(candidate, *, grant, roots):
+            body = json.loads(candidate)
+            self.assertEqual(body.pop("digest"), grant["snapshot_digest"])
+            self.assertEqual(trial.benchmark.digest(body), grant["snapshot_digest"])
+            allowed = grant["paths"][repository]
+            valid = grant["scope_digest"] == trial.benchmark.digest(allowed) and all(
+                fact["path"] in allowed for fact in body["facts"]
+            )
+            return {"status": "verified" if valid else "denied"}
+
+        with patch("code_sensei.core_snapshot.verify_snapshot", side_effect=reader) as verify:
+            controls = trial._snapshot_scope_controls(raw, grant, {}, repository, path)
+        self.assertEqual(controls["scope_digest_mismatch"], {"passed": False, "status": "verified"})
+        self.assertTrue(controls["narrower_scope"]["passed"])
+        mismatch = verify.call_args_list[0]
+        checked = json.loads(mismatch.args[0])
+        self.assertEqual(mismatch.kwargs["grant"], grant | {"snapshot_digest": checked.pop("digest")})
+        self.assertNotEqual(checked.pop("scope_digest"), scope_digest)
+        self.assertEqual(checked, {"facts": facts})
 
 
 class ContextQualificationDependencyTests(unittest.TestCase):
