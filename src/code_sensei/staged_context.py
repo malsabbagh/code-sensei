@@ -259,16 +259,17 @@ class _CompactSourcePreview(SanitizationSession):
         projected = super().sanitize_text(text, path_label=path_label, field_name=field_name)
         if field_name == "content":
             if projected != text:
-                # Use complete lines that survived the whole-file pass. The
-                # initial staged inputs use the built-in allocator. A learned
-                # single-line value can still change these lines, but even the
-                # shortest placeholder cannot shrink a short line. Discount
-                # line endings, whitespace edges and ambiguous spans.
+                # A learned single-line value can shrink even an unchanged line,
+                # but its replacement is at least as long as the shortest label.
+                # Skip ambiguous alignment after multiline redactions, and omit
+                # lines that could participate in dense blocks or numeric spans.
                 shortest_label = len("<<CS_SSN_1>>")
-                for before, after in zip(text.split("\n"), projected.split("\n")):
-                    if (before == after and len(before.encode("utf-8")) <= shortest_label
-                            and not re.search(r'[\d"\\\x00-\x09\x0b-\x1f]', before)):
-                        self.stable_bytes += len(before.strip().encode("utf-8"))
+                if text.count("\n") == projected.count("\n"):
+                    for before, after in zip(text.split("\n"), projected.split("\n")):
+                        if before == after and not re.search(
+                            r'[\d"\\\x00-\x09\x0b-\x1f]|[A-Za-z0-9+/=_-]{40}', before,
+                        ):
+                            self.stable_bytes += min(len(before.strip().encode("utf-8")), shortest_label)
                 return ""
             try:
                 screen_sensitive_text(projected)
