@@ -1,10 +1,12 @@
 """Bind selected-stage repair to local observations and immutable source grants."""
 from __future__ import annotations
 
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from hashlib import sha256
+import re
 from pathlib import PurePosixPath
 
+from .context_preflight import Obligation
 from .context_repair import (
     EvidenceLink,
     FailureSubject,
@@ -16,11 +18,12 @@ from .context_repair import (
     source_links,
 )
 from .errors import CodeSenseiError
-from .validation import canonical_bytes, loads
+from .validation import canonical_bytes, digest, loads
 
 
 _REQUIRED_PATHS_REF = "repair_required_paths_sha256"
 _REQUIRED_PATHS_SCHEMA = "sensei.code.repair-required-paths/1"
+_REQUIRED_PATHS_SCHEMA_V2 = "sensei.code.repair-required-paths/2"
 
 
 def repair_outcome_evidence_id(outcome_id: str) -> str:
@@ -32,28 +35,47 @@ def _selected_paths(manifest):
     return {row["path"] for row in manifest["evidence"] if row["disposition"] == "selected"}
 
 
+def _obligation_paths(bindings, manifest):
+    selected = {digest({"path": row["path"], "sha256": row["sha256"]}): row["path"]
+                for row in manifest["evidence"] if row["disposition"] == "selected"}
+    if type(bindings) is not dict or any(
+        type(key) is not str or re.fullmatch("[0-9a-f]{64}", key) is None
+        or type(address) is not str or address not in selected
+        for key, address in bindings.items()
+    ):
+        raise CodeSenseiError("repair_frozen_input_changed", "The original obligation evidence could not be verified.",
+                              effect_outcome="not_sent")
+    return {key: selected[address] for key, address in bindings.items()}
+
+
 def _frozen_required_paths(store, entry, manifest):
     present = _selected_paths(manifest)
     if _REQUIRED_PATHS_REF not in entry:
         # Earlier checkpoints cannot distinguish host obligations from selected options.
-        return present
+        return present, {}
 
     try:
         address = entry[_REQUIRED_PATHS_REF]
         raw = store.get_blob(address)
         record = loads(raw)
         paths = record["paths"]
+        schema = record["schema"]
+        fields = {"schema", "context_sha256", "paths"}
+        if schema == _REQUIRED_PATHS_SCHEMA_V2:
+            fields.add("obligations")
         if (
             sha256(raw).hexdigest() != address
             or canonical_bytes(record) != raw
-            or record.keys() != {"schema", "context_sha256", "paths"}
-            or record["schema"] != _REQUIRED_PATHS_SCHEMA
+            or record.keys() != fields
+            or schema not in (_REQUIRED_PATHS_SCHEMA, _REQUIRED_PATHS_SCHEMA_V2)
             or record["context_sha256"] != entry["context_binding_sha256"]
             or type(paths) is not list or any(type(path) is not str for path in paths)
             or paths != sorted(set(paths)) or not set(paths) <= present
         ):
             raise ValueError
-        return set(paths)
+        obligations = record.get("obligations", {})
+        _obligation_paths(obligations, manifest)
+        return set(paths), obligations
     except (KeyError, ValueError, TypeError, CodeSenseiError):
         raise CodeSenseiError("repair_frozen_input_changed", "The original repair evidence could not be verified.",
                               effect_outcome="not_sent") from None
@@ -68,24 +90,31 @@ def _manifest_entry(store, selected, attempt):
     if entry:
         record = _load(store, selected.journal, stage_key, entry, base_tree=selected.base_tree)
         manifest = record["manifest"]
-        return record["request"], manifest, _frozen_required_paths(store, entry, manifest)
+        required, obligations = _frozen_required_paths(store, entry, manifest)
+        return record["request"], manifest, required, obligations
     current = selected.admissions.get(("Coder", attempt))
     if current is not None:
         evidence, mandatory = selected.evidence[("Coder", attempt)]
-        return evidence.request.to_document(), current.preview.manifest.to_document(), {
-            row["path"] for row in mandatory
-        }
+        manifest = current.preview.manifest.to_document()
+        coverage = current.preview.coverage
+        obligations = {row.id: row.evidence_id for row in coverage if row.quality == "verified"}
+        if len(obligations) != len(coverage):
+            raise CodeSenseiError("repair_required_evidence_unavailable", "The Coder packet lacks verified obligation evidence.",
+                                  effect_outcome="not_sent")
+        _obligation_paths(obligations, manifest)
+        return evidence.request.to_document(), manifest, {row["path"] for row in mandatory}, obligations
     raise CodeSenseiError("repair_original_evidence_unavailable", "The failed attempt has no retained selection.")
 
 
 def freeze_repair_required_paths(store, selected, attempt, context_sha256):
     """Prepare a private reference for the same native intent as the Coder context."""
-    _, manifest, required = _manifest_entry(store, selected, attempt)
+    _, manifest, required, obligations = _manifest_entry(store, selected, attempt)
     if not required <= _selected_paths(manifest):
         raise CodeSenseiError("repair_required_evidence_unavailable", "The Coder packet omitted mandatory evidence.",
                               effect_outcome="not_sent")
     raw = canonical_bytes({
-        "schema": _REQUIRED_PATHS_SCHEMA, "context_sha256": context_sha256, "paths": sorted(required),
+        "schema": _REQUIRED_PATHS_SCHEMA_V2, "context_sha256": context_sha256,
+        "paths": sorted(required), "obligations": obligations,
     })
     return {_REQUIRED_PATHS_REF: store.put_blob(raw, media_type="application/json")["sha256"]}
 
@@ -161,7 +190,8 @@ def _freeze(store, key, binding, decision, prior_paths, required_paths):
 
 def validate_repair_selection(store, selected, subject, attempt, decision):
     """Require an exact packed anchor before dispatch and report the actual delta."""
-    _request, manifest, _required = _manifest_entry(store, selected, attempt)
+    _request, manifest, _required, obligations = _manifest_entry(store, selected, attempt)
+    _, _, _, original_obligations = _manifest_entry(store, selected, attempt - 1)
     present = _selected_paths(manifest)
     key = f"selected-repair-v1:{subject.run_id}:{attempt - 1}"
     try:
@@ -175,7 +205,7 @@ def validate_repair_selection(store, selected, subject, attempt, decision):
     except (KeyError, ValueError, TypeError, CodeSenseiError):
         raise CodeSenseiError("repair_frozen_input_changed", "The repair admission could not be verified.",
                               effect_outcome="not_sent") from None
-    if not required <= present:
+    if not required <= present or any(obligations.get(key) != address for key, address in original_obligations.items()):
         raise CodeSenseiError("repair_required_evidence_unavailable", "The repair packet omitted verified failure evidence.",
                               effect_outcome="not_sent")
     return {"added": len(present - prior), "removed": len(prior - present), "retained": len(prior & present)}
@@ -196,11 +226,11 @@ def prepare_selected_repair(
         binding = _binding(selected, subject, attempt, observations, check_meta, peer_references, previous_signature)
         key = f"selected-repair-v1:{subject.run_id}:{attempt}"
         saved = _restore(store, key, binding)
-        if saved is not None:
+        if saved is not None and saved.status != "ready":
             return saved
         if selected.journal["stages"].get(f"attempt:{attempt + 1}") is not None:
-            return RepairDecision("hold", "repair_frozen_input_changed")
-        prior_request, prior_manifest, required = _manifest_entry(store, selected, attempt)
+            return saved or RepairDecision("hold", "repair_frozen_input_changed")
+        prior_request, prior_manifest, required, obligations = _manifest_entry(store, selected, attempt)
         proposed, mandatory = selected._evidence("Coder", attempt + 1)
         requested = proposed.request.to_document()
         if not required <= {row["path"] for row in mandatory}:
@@ -212,6 +242,23 @@ def prepare_selected_repair(
             if (pinned := proposed.inventory.files.get(path)) is not None
             and pinned.sha256 == row["sha256"] == sha256(row["content"].encode()).hexdigest()
         }
+        resolved = _obligation_paths(obligations, prior_manifest)
+        if any(path not in allowed or digest({"path": path, "sha256": allowed[path]}) != obligations[key]
+               for key, path in resolved.items()):
+            return RepairDecision("hold", "repair_original_evidence_unavailable")
+        retained = {key: Obligation(key, (path,)) for key, path in resolved.items()}
+        if any(row.id in retained and retained[row.id].paths[0] not in row.paths for row in proposed.obligations):
+            return RepairDecision("hold", "repair_original_evidence_unavailable")
+        # The next native pack must satisfy the original host-verified bindings,
+        # even if the selector ceases to request them or prefers another file.
+        pinned_proposal = replace(proposed, obligations=(
+            *(retained.get(row.id, row) for row in proposed.obligations),
+            *(retained[key] for key in sorted(retained.keys() - {row.id for row in proposed.obligations})),
+        ))
+        required.update(resolved.values())
+        if saved is not None:
+            selected.evidence[("Coder", attempt + 1)] = (pinned_proposal, mandatory)
+            return saved
         check_specs = {check["check_id"]: check for check in checks}
         failures = tuple(native_failure(
             subject, check, diagnostic_sha256=check_meta[check["check_id"]]["diagnostic_sha256"],
@@ -239,7 +286,11 @@ def prepare_selected_repair(
             repairs_remaining=remaining, calls_remaining=remaining, effect_certainty=effect_certainty,
             previous_signature=previous_signature,
         )
-        return _freeze(store, key, binding, decision, prior_paths, required) if decision.status == "ready" else decision
+        if decision.status == "ready":
+            decision = _freeze(store, key, binding, decision, prior_paths, required)
+            if decision.status == "ready":
+                selected.evidence[("Coder", attempt + 1)] = (pinned_proposal, mandatory)
+        return decision
     except KeyError:
         return RepairDecision("hold", "repair_receipt_missing")
     except CodeSenseiError as failure:

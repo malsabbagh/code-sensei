@@ -21,7 +21,7 @@ from code_sensei.context_repair import (
     source_links,
 )
 from code_sensei.errors import CodeSenseiError
-from code_sensei.validation import canonical_bytes
+from code_sensei.validation import canonical_bytes, digest
 
 SUBJECT = FailureSubject("fixture-run", "fixture-repo", "a" * 40, "b" * 40)
 FINDING = "f" * 64
@@ -232,7 +232,7 @@ class RepairEvidenceTests(unittest.TestCase):
 
 
 class SelectedRepairRunnerTests(unittest.TestCase):
-    def _scenario(self, *, repeated=False, repair_limit=2, restart=False, peer=None):
+    def _scenario(self, *, repeated=False, repair_limit=2, restart=False, peer=None, alternative_obligation=False):
         import hashlib
         import sys
 
@@ -262,6 +262,10 @@ class SelectedRepairRunnerTests(unittest.TestCase):
         test_path.write_text(test_path.read_text().split("# fixture padding")[0], encoding="utf-8")
         (fixture.repo / "src/caller.py").write_text("from src.calc import add\ndef total(): return add(2, 3)\n")
         (fixture.repo / "src/logging_notes.md").write_text("irrelevant-log-seal " + "x" * 260 + "\n")
+        alternatives = ("src/original_rule.md", "src/alternate_rule.md") if alternative_obligation else ()
+        if alternatives:
+            (fixture.repo / alternatives[0]).write_text("Pinned rule.\n")
+            (fixture.repo / alternatives[1]).write_text("Alternate pinned rule " + "x" * 120 + "\n")
         _git(fixture.repo, "add", ".")
         _git(fixture.repo, "commit", "-m", "Bounded repair fixture")
         fixture.base = _git(fixture.repo, "rev-parse", "HEAD")
@@ -278,10 +282,11 @@ class SelectedRepairRunnerTests(unittest.TestCase):
                 return initial
             raw = initial.request.to_document()
             del raw["digest"]
-            request = ContextRequest.seal({**raw, "candidates": [*code_paths, *optional_paths],
+            candidates = (*code_paths, *optional_paths, *alternatives)
+            request = ContextRequest.seal({**raw, "candidates": list(candidates),
                                            "budget": {**raw["budget"], "max_source_bytes": budget}})
             sources = []
-            for path in (*code_paths, *optional_paths):
+            for path in candidates:
                 text = (fixture.repo / path).read_text(encoding="utf-8")
                 sources.append({"path": path, "content": text, "sha256": hashlib.sha256(text.encode()).hexdigest()})
             inventory = PinnedInventory(target.repo, target.base_commit, target.base_tree, {
@@ -289,8 +294,10 @@ class SelectedRepairRunnerTests(unittest.TestCase):
             })
             plan = replace(initial.selection, request_digest=request.to_document()["digest"],
                            optional_paths=optional_paths)
-            return StageEvidence(request, inventory, plan, tuple(sources),
-                                 (Obligation(repair_outcome_evidence_id("ac-add-sum"), ("src/calc.py", "src/contract.md")),))
+            obligations = (Obligation(repair_outcome_evidence_id("ac-add-sum"), ("src/calc.py", "src/contract.md")),)
+            if alternatives and target.attempt == 1:
+                obligations += (Obligation(repair_outcome_evidence_id("ac-pinned-rule"), alternatives),)
+            return StageEvidence(request, inventory, plan, tuple(sources), obligations)
 
         checks = _task()["checks"]
         checks[0]["command"] = [sys.executable, "-B", "-c", """
@@ -350,6 +357,10 @@ sys.exit(value != 5)
             saved_required = json.loads(fixture.store.get_blob(entry["repair_required_paths_sha256"]))
             self.assertEqual(saved_required["context_sha256"], entry["context_binding_sha256"])
             self.assertEqual(saved_required["paths"], sorted(code_paths))
+            if alternatives:
+                chosen = alternatives[0]
+                self.assertEqual(saved_required["obligations"][repair_outcome_evidence_id("ac-pinned-rule")],
+                                 digest({"path": chosen, "sha256": hashlib.sha256((fixture.repo / chosen).read_bytes()).hexdigest()}))
             with Store(fixture.store.root) as reopened:
                 result = reconcile_staged_workflow(reopened, **args, selected_context=context)
         else:
@@ -422,6 +433,15 @@ sys.exit(value != 5)
         self.assertEqual(len(coders), 2)
         self.assertEqual(result["context_selection"]["attempt:1"]["repair_delta"],
                          {"added": 2, "removed": 1, "retained": 2})
+
+    def test_repair_retains_the_original_resolved_obligation_after_restart(self):
+        result, coders, stages = self._scenario(repair_limit=1, restart=True, alternative_obligation=True)
+        self.assertTrue(result["verified_pass"], result.get("repair_blocked_reason"))
+        self.assertEqual(stages, ["ImplementationPlanner", "Coder", "SelfReviewer", "Coder", "SelfReviewer"])
+        for coder in coders:
+            paths = {row["path"] for row in coder["payload"]["read_context"]}
+            self.assertIn("src/original_rule.md", paths)
+            self.assertNotIn("src/alternate_rule.md", paths)
 
     def test_repeated_assertion_with_changed_stderr_holds_before_third_attempt(self):
         result, coders, stages = self._scenario(repeated=True)
