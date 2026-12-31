@@ -1,11 +1,11 @@
 """Explicit, product-owned context admission for the live staged runner."""
 from __future__ import annotations
 
+import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from hashlib import sha256
 from pathlib import Path
-import re
 
 from .context_contracts import ContextRequest, PinnedInventory, path_in_scope
 from .context_preflight import (
@@ -17,11 +17,12 @@ from .context_preflight import (
     finalize_context,
     preflight_context,
 )
-from .context_profiles import SelectionPlan, _ADVISORY_ROLES, _ROLES
+from .context_profiles import _ADVISORY_ROLES, _ROLES, SelectionPlan
 from .context_repair import FailureSubject, PeerReference
 from .errors import CodeSenseiError
-from .persona_workflow import ADVISORY_KIND
+from .persona_workflow import ADVISORY_KIND, ADVISORY_OUTPUT_WIRE_SCHEMA
 from .sanitization import SanitizationSession
+from .staged_api import API_ROUTES
 from .staged_evidence import (
     StageInputBudget,
     capacity_error,
@@ -30,7 +31,12 @@ from .staged_evidence import (
     read_exact_pinned_sources,
 )
 from .staged_workflow import preflight_source_input
-from .validation import MAX_DOCUMENT_BYTES, digest, screen_sensitive_text, stage_projection_digest
+from .validation import (
+    MAX_DOCUMENT_BYTES,
+    digest,
+    screen_sensitive_text,
+    stage_projection_digest,
+)
 
 
 @dataclass(frozen=True)
@@ -78,6 +84,48 @@ def _within(path, scopes):
     # A trailing slash declares a directory. Exact file permissions cannot
     # be extended to descendants with a similarly named directory.
     return any(path == scope or path_in_scope(path, scope) for scope in scopes)
+
+
+def _known_mandatory_sources(required, alternatives, sizes, ceiling, stage):
+    """Prove a source floor without choosing among feasible whole-file covers."""
+    required_bytes = sum(sizes[path] for path in required)
+    if required_bytes > ceiling:
+        raise capacity_error("max_source_bytes", required_bytes, ceiling, files=len(required), stage=stage)
+    remaining = ceiling - required_bytes
+    groups = set()
+    filtered = False
+    impossible = 0
+    for paths in alternatives:
+        if not paths.isdisjoint(required):
+            continue
+        affordable = frozenset(path for path in paths if sizes[path] <= remaining)
+        if not affordable:
+            impossible = max(impossible, min(sizes[path] for path in paths))
+            continue
+        groups.add(affordable)
+        filtered |= affordable != paths
+    if impossible:
+        raise capacity_error("max_source_bytes", required_bytes + impossible, ceiling,
+                             stage=stage, lower_bound=True)
+
+    mandatory = required | {next(iter(group)) for group in groups if len(group) == 1}
+    needed = sum(sizes[path] for path in mandatory)
+    # Disjoint groups cannot share a file. Overlapping groups add no proven cost.
+    seen = mandatory.copy()
+    floors = sorted(
+        ((min(sizes[path] for path in group), tuple(sorted(group))) for group in groups),
+        key=lambda item: (-item[0], item[1]),
+    )
+    for size, paths in floors:
+        if seen.isdisjoint(paths):
+            seen.update(paths)
+            needed += size
+    if needed > ceiling:
+        # Filtering proves infeasibility at this ceiling. A discarded shared
+        # alternative may make a larger ceiling feasible before the filtered sum.
+        raise capacity_error("max_source_bytes", ceiling + 1 if filtered else needed,
+                             ceiling, stage=stage, lower_bound=True)
+    return mandatory
 
 
 def verify_stage_evidence(
@@ -149,19 +197,20 @@ def verify_stage_evidence(
         _hold("selected_context_coverage_hold", "A mandatory evidence obligation has no supported verification.")
     available, _ = _native_rows(value.inventory, value.sources, candidates, MAX_DOCUMENT_BYTES)
     required, reasons = _native_requirements(subject, value.inventory, value.selection)
+    alternatives = set()
+    pinned = {path for path in available if occupied.get(path) == b"blob"}
     for link in value.obligations:
-        choices = set(link.paths) & available.keys()
+        choices = frozenset(link.paths) & pinned
         if link.quality != "verified" or not choices:
             _hold("selected_context_coverage_hold", "A mandatory evidence obligation is unavailable.")
-        required.add(min(choices, key=lambda path: (path not in required, value.inventory.files[path].bytes, path)))
+        alternatives.add(choices)
     if (reasons or not required <= candidates or not required <= available.keys()
             or not set(value.selection.optional_paths) <= candidates
             or any(path not in occupied for path in required)):
         _hold("selected_context_coverage_hold", "Mandatory whole-source context is unavailable or outside the stage grant.")
     ceiling = subject["budget"]["max_source_bytes"]
-    needed = sum(value.inventory.files[path].bytes for path in required)
-    if needed > ceiling:
-        raise capacity_error("max_source_bytes", needed, ceiling, files=len(required), stage=target.stage)
+    sizes = {path: pin.bytes for path, pin in value.inventory.files.items() if path in available and pin is not None}
+    required = _known_mandatory_sources(required, alternatives, sizes, ceiling, target.stage)
     if len(candidates) + len(new) > subject["budget"]["max_evidence_items"]:
         _hold("selected_context_coverage_hold", "The complete context inventory exceeds the stage item ceiling.")
     local = read_exact_pinned_sources(repository, target.base_tree, required, max_source_bytes=ceiling,
@@ -306,28 +355,41 @@ class SelectedExecution:
 
     def verify_known(self, *, existing, run_id):
         """Hold before the first call if any already-known mandatory input is unavailable."""
+        from .staged_runner import _render_context_wire
+
         for stage, spec in self.specifications.items():
             stage_key = self._stage_key(stage, 0)
             if stage_key in (existing or {}).get("stages", {}):
                 continue
             evidence, mandatory = self._evidence(stage, 0)
-            if mandatory:
-                runtime = self.runtime[stage]
-                budget = self.packet_budget(stage, runtime["resolved_route"], runtime, lower_bound=True)
-                approved = evidence.request.to_document()["budget"]["max_input_bytes"]
-                ceiling = min(approved, budget.max_input_bytes)
-                preview_session = SanitizationSession
-                if budget.compact_coverage:
-                    budget = _CompactSourceLowerBound(ceiling, budget.framing_bytes,
-                                                     lower_bound=True, compact_coverage=True)
-                    preview_session = _CompactSourcePreview
-                else:
-                    budget = replace(budget, max_input_bytes=ceiling)
-                preflight_source_input(
-                    stage, mandatory, is_advisory=spec["kind"] == ADVISORY_KIND,
-                    sanitizer=preview_session(task_scope=f"staged-run:{run_id}:preview:{stage}"),
-                    budget=budget,
+            runtime = self.runtime[stage]
+            route = runtime["resolved_route"]
+            budget = self.packet_budget(stage, route, runtime, lower_bound=True)
+            approved = evidence.request.to_document()["budget"]["max_input_bytes"]
+            ceiling = min(approved, budget.max_input_bytes)
+            is_advisory = spec["kind"] == ADVISORY_KIND
+            if route.get("provider") in API_ROUTES:
+                empty_wire = _render_context_wire(
+                    stage, route, {}, runtime["prompt_text"],
+                    ADVISORY_OUTPUT_WIRE_SCHEMA if is_advisory else None,
                 )
+                # Replacing {} with the stage envelope adds at least its raw
+                # JSON byte length. Quoting inside the API prompt can add bytes.
+                budget = replace(budget, framing_bytes=len(empty_wire) - len(b"{}"))
+            budget = replace(budget, max_input_bytes=ceiling)
+            if not mandatory:
+                budget.require(stage, {})
+                continue
+            preview_session = SanitizationSession
+            if budget.compact_coverage:
+                budget = _CompactSourceLowerBound(ceiling, budget.framing_bytes,
+                                                  lower_bound=True, compact_coverage=True)
+                preview_session = _CompactSourcePreview
+            preflight_source_input(
+                stage, mandatory, is_advisory=is_advisory,
+                sanitizer=preview_session(task_scope=f"staged-run:{run_id}:preview:{stage}"),
+                budget=budget,
+            )
 
     def admit(self, stage_input):
         admission = self.admissions.get((stage_input.stage, stage_input.attempt - 1))
