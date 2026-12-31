@@ -96,6 +96,46 @@ All exported records preserve `#135` semantics (`claims_are_evidence: false`,
 `independent_review_substituted: false`, `independent_qa_substituted: false`,
 `delivery_authorized: false`, `publication: null`).
 
+## Optional private context bindings
+
+A trusted in-process host can pass `context_checkpoint=ContextCheckpoint(
+authority, admit)` to the native staged workflow. The authority identifies
+the current scope, policy and optional advisory overlay. The local admission
+callback supplies a `ContextAdmission` containing the pinned request,
+ready preflight and the final packet rendered with the live task session.
+The native runner checks the selection against its actual whole-file input
+and current read and write scopes before it records a stage intent. The
+current binding covers Codex and Claude prompt input and configured API
+request bodies. An unsupported renderer holds.
+
+Each provider attempt gets a content-addressed private receipt with the
+canonical selection, selected file hashes, snapshot and selector identities,
+and sanitized envelope, schema and wire digests. The receipt also binds the
+task, checkout pins, stage, attempt, operation and native input fingerprint.
+A blob without a journal reference grants no authority. Neither the source
+bodies nor the wire are saved by this binding. Shared workspace v1 exports
+use the existing redacted projection.
+
+- Before intent commit, an interrupted attempt can obtain a fresh selection.
+  Any unreferenced blob remains in the private store under the existing
+  retention rules.
+- After intent commit and before send, recovery reopens the bound receipt and
+  verifies the pinned files and current authority. It checks that the native
+  envelope and rendered input are identical before sending. The admission
+  callback runs only for stages with no original intent.
+- After a possible send, native effect reconciliation decides whether the
+  original operation completed or was confirmed unsent. An unknown operation
+  stays held. A staged receipt is reused without repeating that call.
+- After terminal freeze, `replay_staged_workflow` verifies the stored
+  references and uses the completed receipts. It starts no provider
+  operations, checks, builds or candidate commits.
+
+A disposable index can be cleared without touching these receipts. Preserve
+the authoritative store, its blobs and the pinned Git objects while
+recovering. Use the same `ContextAuthority` when reconciling an interrupted
+context-bound task. To roll back for new tasks, omit the optional binding.
+Existing context-bound attempts keep their original requirements.
+
 ## Capability Matrix (`sensei.workspace.capabilities/1.0`)
 
 | Stage | Inspect | Reconcile | Resume | Replay | Hold | Read-Only Copy Resumable |

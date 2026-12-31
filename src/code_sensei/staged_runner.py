@@ -38,6 +38,7 @@ from typing import Any, Callable, Mapping
 
 from jsonschema import Draft202012Validator
 
+from . import context_checkpoint as context_receipts
 from .build_receipt import record_build_receipt, validate_build_receipt, verify_build_receipt
 from .delivery_integrity import (
     ADMITTED_METHODS,
@@ -68,6 +69,8 @@ from .provider_contracts import (
 )
 from .sanitization import SANITIZATION_MODES, SanitizationSession
 from .staged_api import API_ROUTES, dispatch_stage_api, preflight_api_route
+from .staged_api import _encode as _encode_api_request
+from .staged_api import _request as _build_api_request
 from .staged_cli import dispatch_stage_cli, preflight_cli_route
 from .staged_cli_contract import CLI_PROFILES
 from .staged_evidence import (
@@ -456,9 +459,11 @@ def _ckpt_init(
     overlay_sha256: str | None,
     authority_digest: str | None,
     max_repairs: int,
+    context_authority: dict | None = None,
 ) -> dict[str, Any]:
     existing = store.setting(_ckpt_key(run_id))
     if isinstance(existing, dict):
+        context_receipts.require_authority(existing, context_authority)
         if (
             existing.get("operation_key") != operation_key
             or existing.get("repo") != repo
@@ -500,6 +505,8 @@ def _ckpt_init(
             "handoffs": 0,
         },
     }
+    if context_authority is not None:
+        journal["context_authority"] = context_authority
     store.set_setting(_ckpt_key(run_id), journal)
     return journal
 
@@ -522,6 +529,8 @@ def _ckpt_record(
     counter_inc: dict[str, int] | None = None,
     drop_keys: tuple[str, ...] = (),
 ) -> dict[str, Any]:
+    if acknowledgment_state == "dispatched_unacknowledged":
+        context_receipts.require_dispatch_intent(store, journal, stage_key)
     journal["sequence"] = int(journal.get("sequence", 0)) + 1
     if counter_inc:
         counters = journal.setdefault("counters", {})
@@ -544,6 +553,7 @@ def _ckpt_record(
     }
     if extra:
         entry.update(extra)
+    context_receipts.record_stage_ref(journal, stage_key, entry)
     journal.setdefault("stages", {})[stage_key] = entry
     store.set_setting(_ckpt_key(journal["run_id"]), journal)
     if hook is not None and hook_event is not None:
@@ -1194,6 +1204,35 @@ def _format_stage_prompt(stage: str, envelope: dict[str, Any], *, system_instruc
     return (
         f"{instruction}\n\n"
         f"STAGE_INPUT_ENVELOPE_JSON:\n{envelope_json}\n"
+    )
+
+
+def _bound_context_input(
+    store, journal, checkpoint, repo_path, base_tree, read_scopes, write_scopes, *, stage_key, operation_id,
+    stage, attempt, route, envelope, fingerprint, instruction, output_schema=None,
+):
+    if checkpoint is None:
+        return {}
+    prompt = _format_stage_prompt(stage, envelope, system_instruction=instruction)
+    provider = route["provider"]
+    schema = output_schema if output_schema is not None else STAGE_OUTPUT_SCHEMAS[stage]
+    if provider in API_ROUTES:
+        wire = _encode_api_request(_build_api_request(
+            provider, route["model"], prompt, schema,
+            output_limit=route["budget"].get("max_output_tokens", {}).get("effective"),
+            effort=route.get("native_reasoning_effort"), upstream=route.get("api_upstream"),
+        ))
+    elif provider in {"codex", "claude-code"}:
+        wire = prompt.encode("utf-8")
+    else:
+        _refuse("context_wire_unsupported", "The selected route has no checkpoint wire renderer.")
+    inputs = context_receipts.StageContextInput(
+        stage, attempt + 1, journal["task_digest"], base_tree, route["route_id"],
+        digest(schema, exclude_digest=False), read_scopes, write_scopes, copy.deepcopy(envelope), wire,
+    )
+    return context_receipts.bind_stage(
+        store, journal, checkpoint, checkout=repo_path, stage_key=stage_key,
+        operation_id=operation_id, fingerprint=fingerprint, stage_input=inputs,
     )
 
 
@@ -2742,6 +2781,8 @@ def _load_frozen_run_blob(store: Any, record: Any, run_id: str) -> dict[str, Any
             if _completion(fp, sha, entry["finish_reason"])["completion_digest"] != entry["completion_digest"]:
                 _refuse("staged_workflow_corrupt", "Frozen completion binding is inconsistent.", exit_code=70)
             store.get_blob(sha)
+    journal = store.setting(_ckpt_key(run_id)) or {}
+    context_receipts.verify_frozen(store, journal, frozen)
     return frozen
 
 
@@ -2768,6 +2809,7 @@ def _check_replay(
     overlay_sha256: str | None = None,
     effective_workflow_digest: str | None = None,
     authority_digest: str | None = None,
+    context_authority: dict | None = None,
 ) -> dict[str, Any] | None:
     # Enforce operation_key uniqueness across run_ids.
     existing_op = store.setting(_live_op_key(operation_key))
@@ -2779,7 +2821,11 @@ def _check_replay(
                 exit_code=4,
             )
 
+        context_receipts.require_authority(existing_op, context_authority)
+
     journal = store.setting(_ckpt_key(run_id))
+    if isinstance(journal, dict):
+        context_receipts.require_authority(journal, context_authority)
     if isinstance(journal, dict) and journal.get("authority_digest") != authority_digest:
         _refuse(
             "stage_replay_conflict",
@@ -2884,6 +2930,7 @@ def _execute_advisory_stage(
     cache_stages: dict[str, dict[str, Any]],
     reused_stages: list[str],
     executed_stages: list[str],
+    bind_context_stage: Callable[..., dict] | None = None,
 ) -> tuple[dict[str, Any], int]:
     """Execute or reuse one read-only ``advisory/1`` specialist stage."""
     sid = stage_spec["id"]
@@ -2957,6 +3004,11 @@ def _execute_advisory_stage(
         "request_digest": adv_envelope["request_digest"],
         "predecessor_digests": pred_digests,
     }
+    context_extra = {} if bind_context_stage is None else bind_context_stage(
+        stage_key=stage_key, operation_id=attempt_id, stage=sid, attempt=attempt,
+        route=adv_route, envelope=adv_envelope, fingerprint=fp,
+        instruction=runtime_info["prompt_text"], output_schema=ADVISORY_OUTPUT_WIRE_SCHEMA,
+    )
     prior = journal["stages"].get(stage_key)
     if prior is not None and (
         prior.get("advisory_binding") != binding
@@ -2978,7 +3030,7 @@ def _execute_advisory_stage(
             next_safe_action=action,
             native_operation_id=attempt_id,
             dispatched=dispatched,
-            extra={"advisory_binding": binding, "input_fingerprint": fp, **(extra or {})},
+            extra={"advisory_binding": binding, "input_fingerprint": fp, **context_extra, **(extra or {})},
             counter_inc={"model_calls": new_calls} if new_calls else None,
             hook=checkpoint_hook,
             hook_event=f"{event}:{sid}" if event else None,
@@ -3250,6 +3302,7 @@ def _run_staged_workflow(
     exact_modify_path: str | None = None,
     executable_pin: tuple[str, str] | None = None,
     _resolved_workflow: tuple[dict[str, Any], dict[str, dict[str, Any]]] | None = None,
+    context_checkpoint: context_receipts.ContextCheckpoint | None = None,
 ) -> dict[str, Any]:
     """Execute the full live staged workflow with optional overlay, stage reuse, bounded repair, and #138 reconciliation."""
     run_id = _uuid_str(run_id, "run_id")
@@ -3258,10 +3311,13 @@ def _run_staged_workflow(
         reusing=base_run_id is not None or _reconcile_ctx is not None or resume_interrupted,
         before_dispatch=before_dispatch, exact_modify_path=exact_modify_path, executable_pin=executable_pin,
     )
+    context_authority = context_receipts.authority_document(context_checkpoint)
+    if context_checkpoint is not None and base_run_id is not None:
+        _refuse("context_reuse_unsupported", "A context checkpoint requires its own original stage intent.")
     if base_run_id is not None:
         base_run_id = _uuid_str(base_run_id, "base_run_id")
     if privacy_enabled() and (stage_executor is not None or base_run_id is not None or executable_pin is not None
-                              or _reconcile_ctx is not None or resume_interrupted
+                              or _reconcile_ctx is not None or resume_interrupted or context_checkpoint is not None
                               or sensei_dir is not None or workspace_run_namespace is not None):
         refuse_opaque_outbound()
     bind_privacy_task("staged-run", run_id)
@@ -3349,6 +3405,7 @@ def _run_staged_workflow(
             overlay_sha256=overlay_sha256,
             effective_workflow_digest=effective_workflow_digest,
             authority_digest=authority_digest,
+            context_authority=context_authority,
         )
         if replayed is not None:
             return replayed
@@ -3367,6 +3424,7 @@ def _run_staged_workflow(
                 overlay_sha256=overlay_sha256,
                 effective_workflow_digest=effective_workflow_digest,
                 authority_digest=authority_digest,
+                context_authority=context_authority,
             )
             if replayed is not None:
                 return replayed
@@ -3414,6 +3472,9 @@ def _run_staged_workflow(
     if base_run_id is not None:
         if store.setting(_privacy_run_key(base_run_id)) is not None:
             _refuse("outbound_privacy_unsupported", "Protected runs cannot seed reusable stage caches.")
+        base_journal = store.setting(_ckpt_key(base_run_id)) or {}
+        if "context_authority" in base_journal:
+            _refuse("context_reuse_unsupported", "A frozen context cannot seed an unrelated stage cache.")
         base_record = store.setting(_live_run_key(base_run_id))
         cache_record = store.setting(_live_cache_key(base_run_id))
         if base_record is None and cache_record is None:
@@ -3510,6 +3571,7 @@ def _run_staged_workflow(
         prior_op = db.execute("SELECT document FROM settings WHERE name=?", (_live_op_key(operation_key),)).fetchone()
         if prior_op is not None:
             prior_op_doc = loads(prior_op[0])
+            context_receipts.require_authority(prior_op_doc, context_authority)
             if prior_op_doc.get("run_id") != run_id:
                 _refuse(
                     "stage_replay_conflict",
@@ -3519,7 +3581,10 @@ def _run_staged_workflow(
         else:
             db.execute(
                 "INSERT INTO settings VALUES (?,?)",
-                (_live_op_key(operation_key), canonical_bytes({"run_id": run_id, "operation_key": operation_key}).decode("utf-8")),
+                (_live_op_key(operation_key), canonical_bytes({
+                    "run_id": run_id, "operation_key": operation_key,
+                    **({"context_authority": context_authority} if context_authority is not None else {}),
+                }).decode("utf-8")),
             )
 
         if privacy_enabled():
@@ -3543,6 +3608,11 @@ def _run_staged_workflow(
         overlay_sha256=overlay_sha256,
         authority_digest=authority_digest,
         max_repairs=max_repairs,
+        context_authority=context_authority,
+    )
+    bind_context_stage = partial(
+        _bound_context_input, store, ckpt_journal, context_checkpoint, repo_path, base_tree,
+        tuple(allow_read), tuple(task_input["permitted_write_scope"]),
     )
     if legacy_intent and ckpt_journal != existing_ckpt:
         _refuse("stage_replay_conflict", "Legacy prelaunch checkpoint changed during recovery.", exit_code=4)
@@ -3677,6 +3747,7 @@ def _run_staged_workflow(
             cache_stages=cache_stages,
             reused_stages=reused_stages,
             executed_stages=executed_stages,
+            bind_context_stage=bind_context_stage,
         )
         finished_dispatch_stages.add(adv_spec["id"])
         total_calls += adv_calls
@@ -3718,6 +3789,11 @@ def _run_staged_workflow(
         qualified_skills=planner_route["qualified_skills"],
         envelope=planner_envelope,
     )
+    planner_context = bind_context_stage(
+        stage_key="plan", operation_id=f"{operation_key}:plan:0", stage="ImplementationPlanner",
+        attempt=0, route=planner_route, envelope=planner_envelope, fingerprint=planner_fp,
+        instruction=planner_runtime["prompt_text"],
+    )
     planner_can_reuse = (
         "ImplementationPlanner" in base_cache
         and not any(dep in upstream_invalidated for dep in planner_spec["depends_on"])
@@ -3753,6 +3829,7 @@ def _run_staged_workflow(
             dispatched=False,
             hook=_checkpoint_hook,
             hook_event="before_launch:ImplementationPlanner",
+            extra=planner_context,
         )
         check_mandatory_dispatchers()
         if before_dispatch is not None:
@@ -3921,6 +3998,7 @@ def _run_staged_workflow(
             cache_stages=cache_stages,
             reused_stages=reused_stages,
             executed_stages=executed_stages,
+            bind_context_stage=bind_context_stage,
         )
         finished_dispatch_stages.add(adv_spec["id"])
         total_calls += adv_calls
@@ -4008,6 +4086,11 @@ def _run_staged_workflow(
                 qualified_skills=coder_route["qualified_skills"],
                 envelope=coder_envelope,
             )
+            coder_context = bind_context_stage(
+                stage_key=f"attempt:{attempt}", operation_id=coder_attempt_id, stage="Coder",
+                attempt=attempt, route=coder_route, envelope=coder_envelope, fingerprint=coder_fp,
+                instruction=coder_runtime["prompt_text"],
+            )
             coder_can_reuse = (
                 attempt == 0
                 and base_verified_pass
@@ -4048,6 +4131,7 @@ def _run_staged_workflow(
                     dispatched=False,
                     hook=_checkpoint_hook,
                     hook_event="before_launch:Coder",
+                    extra=coder_context,
                 )
                 check_mandatory_dispatchers()
                 if before_dispatch is not None:
@@ -4415,6 +4499,7 @@ def _run_staged_workflow(
                     cache_stages=cache_stages,
                     reused_stages=reused_stages,
                     executed_stages=executed_stages,
+                    bind_context_stage=bind_context_stage,
                 )
                 if attempt == repair_limit:
                     finished_dispatch_stages.add(adv_spec["id"])
@@ -4458,6 +4543,11 @@ def _run_staged_workflow(
                 qualified_skills=reviewer_route["qualified_skills"],
                 envelope=sr_envelope,
             )
+            reviewer_context = bind_context_stage(
+                stage_key=f"self-review:{attempt}", operation_id=sr_attempt_id, stage="SelfReviewer",
+                attempt=attempt, route=reviewer_route, envelope=sr_envelope, fingerprint=sr_fp,
+                instruction=reviewer_runtime["prompt_text"],
+            )
             sr_can_reuse = (
                 attempt == 0
                 and base_verified_pass
@@ -4497,6 +4587,7 @@ def _run_staged_workflow(
                     dispatched=False,
                     hook=_checkpoint_hook,
                     hook_event="before_launch:SelfReviewer",
+                    extra=reviewer_context,
                 )
                 check_mandatory_dispatchers()
                 if before_dispatch is not None:
@@ -5131,6 +5222,10 @@ def _run_staged_workflow(
                 "fallback_used": False,
             },
         }
+        if context_authority is not None:
+            result["context_checkpoints"] = {
+                "authority": context_authority, "stages": context_receipts.stage_refs(ckpt_journal),
+            }
         screen_sensitive(result)
         verify_packet(result, channel="report", destination="local-review", outcome="unknown")
 
@@ -5261,6 +5356,7 @@ def reconcile_staged_workflow(
     sensei_dir: str | Path | None = None,
     workspace_run_namespace: str | None = None,
     reconcile_lock_ttl_seconds: int = 3600,
+    context_checkpoint: context_receipts.ContextCheckpoint | None = None,
     _checkpoint_hook: Callable[[str, dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Reconcile an interrupted staged workflow from its original durable checkpoints.
@@ -5277,6 +5373,7 @@ def reconcile_staged_workflow(
     run_id = _uuid_str(run_id, "run_id")
     key_check(operation_key)
 
+    context_authority = context_receipts.authority_document(context_checkpoint)
     refuse_opaque_outbound()
     refuse_unintegrated_provider()
     if store.setting(_privacy_run_key(run_id)) is not None and store.setting(_live_run_key(run_id)) is None:
@@ -5326,6 +5423,7 @@ def reconcile_staged_workflow(
             overlay_sha256=overlay_sha256,
             effective_workflow_digest=effective_workflow_digest,
             authority_digest=authority_digest,
+            context_authority=context_authority,
         )
         if replayed is not None:
             replayed["reconciled"] = True
@@ -5429,6 +5527,7 @@ def reconcile_staged_workflow(
                     overlay_sha256=overlay_sha256,
                     effective_workflow_digest=effective_workflow_digest,
                     authority_digest=authority_digest,
+                    context_authority=context_authority,
                 )
                 if replayed is not None:
                     replayed["reconciled"] = True
@@ -5464,6 +5563,17 @@ def reconcile_staged_workflow(
                 or (journal.get("authority_digest") is None and authority_digest is not None)
             ):
                 return held_checkpoint("subject_or_authority_changed")
+
+            try:
+                context_receipts.require_authority(journal, context_authority)
+                context_receipts.require_authority(store.setting(_live_op_key(operation_key)) or {}, context_authority)
+                if context_authority is not None:
+                    root, _, tree = _reobserve_git_repo(repository, base_commit)
+                    context_receipts.verify_history(store, journal, checkout=root, base_tree=tree)
+                else:
+                    context_receipts.verify_history(store, journal)
+            except CodeSenseiError as exc:
+                return held_checkpoint(exc.code)
 
             # Pre-budget workflow digests also differ. Identify an unbound
             # receipt before reporting that generic mismatch. Never replay it.
@@ -5783,6 +5893,7 @@ def reconcile_staged_workflow(
                 _checkpoint_hook=_checkpoint_hook,
                 _reconcile_ctx={"stages": stages},
                 _resolved_workflow=resolved_workflow,
+                context_checkpoint=context_checkpoint,
             )
             after_counters = dict((store.setting(_ckpt_key(run_id)) or {}).get("counters") or {})
             res["reconciled"] = True

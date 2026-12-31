@@ -721,3 +721,5 @@ include evaluation/context_rankings.json
 include evaluation/context_semantic.py
 include src/code_sensei/context_semantic.py
 include tests/test_context_semantic.py
+include src/code_sensei/context_checkpoint.py
+include tests/test_context_checkpoint.py
