@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .outbound_privacy import refuse_opaque_outbound
+from .provider_contracts import refuse_unintegrated_provider
 from . import requirement_handoff as requirements, story_routing as routing
 from .architecture_evidence import _alias, closed, document, h, instant, label, manifest, preview, require
 from .errors import CodeSenseiError
@@ -359,6 +360,7 @@ def _input_digest(args):
 
 def execute(store, args):
     """Never re-enter the runner after a reservation, even after abrupt process death."""
+    refuse_unintegrated_provider()
     refuse_opaque_outbound()
     name = _name(args.key)
     input_digest = _input_digest(args)

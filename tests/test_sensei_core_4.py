@@ -1,0 +1,352 @@
+"""Offline provider resolution, one-use native effects, and usage accounting."""
+
+import copy
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest import mock
+import uuid
+
+from code_sensei import local_provider_runtime, staged_api, staged_cli
+from code_sensei.errors import CodeSenseiError
+from code_sensei.persona_workflow import resolve_effective_workflow_runtime
+from code_sensei.process import ProcessBoundaryError, fingerprint
+from code_sensei.provider_contracts import (
+    DispatchLimits, inspect_provider_usage, ledger_key, preflight_workflow, provider_session, stage_attempt,
+)
+from code_sensei.staged_runner import _provider_resolution, reconcile_staged_workflow, run_staged_workflow
+from code_sensei.staged_workflow import STAGE_CONFIG_SCHEMA_V2
+from code_sensei.store import Store
+from code_sensei.validation import canonical_bytes
+from test_sensei_core_3 import _HTTP, _reply, _Screen
+from test_staged_runner import _init_repo, _task
+
+MODEL = "fixture-model"
+SCHEMA = {"type": "object", "properties": {"summary": {"type": "string"}}}
+LIMITS = DispatchLimits(max_calls=5, max_input_bytes=65536, max_response_bytes=65536, timeout_seconds=180)
+
+
+class _Adapter:
+    def __init__(self):
+        self.calls = []
+        self.packets = []
+        self.approve = True
+
+    def resolve(self, request):
+        self.calls.append(copy.deepcopy(request))
+        if not self.approve:
+            request["target"] += "/different"
+        return request
+
+    def require_clean(self, packet, *, policy=None, native_action="continue"):
+        _Screen.clean(packet, policy=policy, native_action=native_action)
+        self.packets.append(copy.deepcopy(packet))
+
+
+def _config(provider="openai"):
+    profile = "fixture-native" if provider == "gemini-cli" else staged_api.API_ROUTES[provider].profile
+    route = {"provider": provider, "model": MODEL, "profile_id": profile, "qualified": True,
+             "route_mode": "live_provider", "capabilities": ["plan", "edit", "review"]}
+    if provider != "gemini-cli":
+        route["max_output_tokens"] = 128
+    return {"schema": STAGE_CONFIG_SCHEMA_V2, "default_route": route}
+
+
+def _owner(peer):
+    def native(*args, **kwargs):
+        kwargs.setdefault("on_spawn", lambda _receipt: None)
+        return peer.run(*args, **kwargs)
+    return native
+
+
+class CoreProviderTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="cs-provider-contract-")))
+        self.repo, self.base = _init_repo(self.root)
+        self.store = self.enterContext(Store(self.root / "state"))
+        self.run = str(uuid.uuid4())
+        self.adapter = _Adapter()
+        self.enterContext(mock.patch.dict(os.environ, {"OPENAI_API_KEY": "synthetic-auth-local-only"}))
+
+    def _scope(self, *, limits=LIMITS, rates=None):
+        return provider_session(self.store, run_id=self.run, adapter=self.adapter, limits=limits, rates=rates)
+
+    def _native_descriptor(self, provider="openai"):
+        _, runtime = resolve_effective_workflow_runtime(_config(provider))
+        request = _provider_resolution(runtime["ImplementationPlanner"]["resolved_route"])
+        ledger = preflight_workflow(self.store, self.run, [request])
+        with self.store.transaction() as db:
+            db.execute("INSERT INTO settings VALUES (?,?)", (ledger_key(self.run), canonical_bytes(ledger).decode()))
+        return request
+
+    def _api(self, contract=None):
+        return staged_api.dispatch_stage_api("openai", MODEL, "synthetic task", SCHEMA, timeout_seconds=6,
+                                            max_input_bytes=8192, output_limit=128, provider_contract=contract)
+
+    def _run_args(self, config=None):
+        return {"repository": self.repo, "base_commit": self.base, "config": config or _config(), "task": _task(),
+                "run_id": self.run, "operation_key": "provider-contract-fixture", "max_repairs": 0}
+
+    def test_api_fixture_parity_replay_and_distinct_attempts(self):
+        peer = _HTTP()
+        with mock.patch.object(staged_api, "run_bounded", side_effect=_owner(peer)):
+            standalone = self._api()
+            with self._scope():
+                route = self._native_descriptor()
+                for operation in ("first-paid-attempt", "second-paid-attempt"):
+                    with stage_attempt("ImplementationPlanner", operation):
+                        self.assertEqual(self._api(route), standalone)
+                    before = inspect_provider_usage(self.store, self.run)
+                    with stage_attempt("ImplementationPlanner", operation), self.assertRaises(CodeSenseiError) as caught:
+                        self._api(route)
+                    self.assertEqual(caught.exception.code, "provider_contract_already_claimed")
+                    self.assertEqual(inspect_provider_usage(self.store, self.run), before)
+        report = inspect_provider_usage(self.store, self.run)
+        self.assertEqual(report["acknowledged"], 2)
+        self.assertEqual(report["unknown_cost"], 2)
+        self.assertEqual(len(set(receipt["request"] for receipt in report["receipts"])), 2)
+        self.assertEqual([row["attempt"] for row in report["receipts"]], [1, 2])
+        self.assertEqual(len(peer.requests), 3)
+        self.assertEqual(len({req[2] for req in peer.requests}), 1)
+        self.assertNotIn("synthetic-auth-local-only", json.dumps(self.adapter.packets))
+
+    def test_refusal_precedes_credential_and_process(self):
+        with mock.patch.object(staged_api, "_credential") as credentials, \
+                mock.patch.object(staged_api, "run_bounded") as transport:
+            with self._scope(limits=DispatchLimits(0, 8192, 8192, 30)), self.assertRaises(CodeSenseiError) as caught:
+                run_staged_workflow(self.store, **self._run_args())
+            self.assertEqual(caught.exception.code, "provider_contract_budget")
+            self.adapter.approve = False
+            with self._scope(), self.assertRaises(CodeSenseiError) as caught:
+                run_staged_workflow(self.store, **self._run_args())
+            self.assertEqual(caught.exception.code, "provider_contract_route_refused")
+            self.adapter.approve = True
+
+            def unsupported_capability(request):
+                if request["stage"] == "SelfReviewer" and request["capabilities"]["schemas"]:
+                    raise ValueError("fixture does not qualify structured self-review")
+                return request
+
+            with mock.patch.object(self.adapter, "resolve", side_effect=unsupported_capability), \
+                    self._scope(), self.assertRaises(CodeSenseiError) as caught:
+                run_staged_workflow(self.store, **self._run_args())
+            self.assertEqual(caught.exception.code, "provider_contract_route_refused")
+            config = _config()
+            del config["default_route"]["max_output_tokens"]
+            with self._scope(), self.assertRaises(CodeSenseiError) as caught:
+                run_staged_workflow(self.store, **self._run_args(config))
+            self.assertEqual(caught.exception.code, "provider_contract_unenforceable_budget")
+            self.assertIsNone(self.store.setting(ledger_key(self.run)))
+            credentials.assert_not_called()
+            transport.assert_not_called()
+
+    def test_route_drift_or_unsupported_native_context_never_dispatches(self):
+        with self._scope():
+            route = self._native_descriptor()
+            api = staged_api.API_ROUTES["openai"]
+            shifted = staged_api.ApiRoute(api.profile, "other.example.test", api.path, api.credential)
+            with mock.patch.dict(staged_api.API_ROUTES, {"openai": shifted}), \
+                    mock.patch.object(staged_api, "_credential") as credentials, \
+                    mock.patch.object(staged_api, "run_bounded") as transport, \
+                    stage_attempt("ImplementationPlanner", "changed-origin"), self.assertRaises(CodeSenseiError) as caught:
+                self._api(route)
+            self.assertEqual(caught.exception.code, "provider_contract_route_changed")
+            credentials.assert_not_called()
+            transport.assert_not_called()
+            with self.assertRaises(CodeSenseiError) as refused:
+                local_provider_runtime.run(None, "codex", request={})
+            self.assertEqual(refused.exception.code, "provider_contract_transport_unsupported")
+
+    def test_before_send_releases_but_after_send_holds_the_original_intent(self):
+        peer = _HTTP()
+
+        def fail_after(*args, on_spawn, **kwargs):
+            on_spawn(None)
+            raise ProcessBoundaryError("fixture lost its response", effect_outcome="uncertain")
+
+        with self._scope():
+            route = self._native_descriptor()
+            with mock.patch.object(staged_api, "_credential", side_effect=CodeSenseiError("fixture_auth", "missing")), \
+                    mock.patch.object(staged_api, "run_bounded") as transport, \
+                    stage_attempt("ImplementationPlanner", "before-send"), self.assertRaises(CodeSenseiError):
+                self._api(route)
+            transport.assert_not_called()
+            self.assertEqual(inspect_provider_usage(self.store, self.run)["not_sent"], 1)
+
+            with mock.patch.object(staged_api, "run_bounded", side_effect=fail_after) as transport, \
+                    stage_attempt("ImplementationPlanner", "after-send"), self.assertRaises(CodeSenseiError) as caught:
+                self._api(route)
+            self.assertEqual(caught.exception.effect_outcome, "unknown")
+            transport.assert_called_once()
+
+            with mock.patch.object(staged_api, "run_bounded", side_effect=_owner(peer)) as transport, \
+                    stage_attempt("ImplementationPlanner", "unapproved-replacement"), self.assertRaises(CodeSenseiError) as caught:
+                self._api(route)
+            self.assertEqual(caught.exception.code, "provider_contract_original_unsettled")
+            transport.assert_not_called()
+        report = inspect_provider_usage(self.store, self.run)
+        self.assertEqual((report["not_sent"], report["held"], report["unknown_cost"]), (1, 1, 1))
+
+    def test_revocation_at_release_does_not_reach_http(self):
+        peer = _HTTP()
+
+        def revoked(*args, **kwargs):
+            self.adapter.approve = False
+            return peer.run(*args, **kwargs)
+
+        with self._scope():
+            route = self._native_descriptor()
+            with mock.patch.object(staged_api, "run_bounded", side_effect=revoked), \
+                    stage_attempt("ImplementationPlanner", "revoked"), self.assertRaises(CodeSenseiError) as caught:
+                self._api(route)
+            self.assertEqual(caught.exception.code, "provider_contract_route_refused")
+        self.assertEqual(peer.requests, [])
+        self.assertEqual(inspect_provider_usage(self.store, self.run)["not_sent"], 1)
+
+    def test_inclusive_units_preserve_estimates_and_rate_version(self):
+        def reply(provider, model, output):
+            value = _reply(provider, model, output)
+            value["usage"] = {"input_tokens": 10, "output_tokens": 6, "total_tokens": 16,
+                              "input_tokens_details": {"cached_tokens": 3},
+                              "output_tokens_details": {"reasoning_tokens": 2}}
+            return value
+
+        rates = {"version": 1, "rates": [{"provider": "openai", "model": MODEL, "currency": "USD",
+                                         "rate_version": "synthetic-rate-v1",
+                                         "per_token": {"input": "0.02", "cached_input": "0.01",
+                                                       "output": "0.05", "reasoning": "0.03"}}]}
+        import test_sensei_core_3
+        peer = _HTTP()
+        with self._scope(rates=rates):
+            route = self._native_descriptor()
+            with stage_attempt("ImplementationPlanner", "paid"), mock.patch.object(test_sensei_core_3, "_reply", side_effect=reply), \
+                    mock.patch.object(staged_api, "run_bounded", side_effect=_owner(peer)):
+                self._api(route)
+        report = inspect_provider_usage(self.store, self.run)
+        self.assertEqual(report["measured_usd"], "0")
+        self.assertEqual(report["estimated_usd"], "0.43")
+        self.assertEqual(report["estimates"][0]["rate_version"], "synthetic-rate-v1")
+        measured = report["receipts"][0]
+        self.assertEqual(measured["source"], "provider")
+        self.assertEqual(measured["units"], {"input": 10, "cached_input": 3, "output": 6, "reasoning": 2,
+                                             "cached_in_input": True, "reasoning_in_output": True})
+
+    def test_native_cli_fixture_parity_and_live_gate(self):
+        wire = json.dumps({"response": json.dumps({"summary": "synthetic reply"}),
+                           "stats": {"models": {MODEL: {"api": {"totalRequests": 1, "totalErrors": 0},
+                                                        "tokens": {"prompt": 5, "cached": 2, "total": 8,
+                                                                   "candidates": 2, "thoughts": 1}}},
+                                     "tools": {"totalCalls": 0, "byName": {}},
+                                     "files": {"totalLinesAdded": 0, "totalLinesRemoved": 0}}}).encode()
+
+        def owner(argv, *, stdin, on_spawn, _capture_private_output, **_kwargs):
+            seen.append((argv[1:], stdin))
+            on_spawn(None)
+            _capture_private_output(wire, b"")
+            return SimpleNamespace(exit_code=0, stdout=wire, stderr=b"", timed_out=False, cancelled=False,
+                                   output_limited=False, termination_confirmed=True, group_termination_confirmed=True)
+
+        def dispatch(contract=None):
+            return staged_cli.dispatch_stage_cli("gemini-cli", MODEL, "synthetic task", SCHEMA, timeout_seconds=6,
+                                                 max_input_bytes=8192, effort=None, provider_contract=contract)
+
+        with self._scope(), mock.patch.object(staged_cli, "run_bounded") as transport, \
+                self.assertRaises(CodeSenseiError) as caught:
+            run_staged_workflow(self.store, **self._run_args(_config("gemini-cli")))
+        self.assertEqual(caught.exception.code, "stage_route_unavailable")
+        transport.assert_not_called()
+        seen = []
+        pin = (sys.executable, fingerprint(sys.executable))
+        with mock.patch.object(staged_cli, "native_cli_binding", return_value=pin), \
+                mock.patch.object(staged_cli, "run_bounded", side_effect=owner):
+            standalone = dispatch()
+            with self._scope():
+                route = self._native_descriptor("gemini-cli")
+                with stage_attempt("ImplementationPlanner", "fixture-native"):
+                    self.assertEqual(dispatch(route), standalone)
+        self.assertEqual(seen[0], seen[1])
+        usage = inspect_provider_usage(self.store, self.run)
+        self.assertEqual(usage["receipts"][0]["units"]["cached_in_input"], True)
+        self.assertEqual(usage["receipts"][0]["units"]["reasoning_in_output"], False)
+
+    def test_staged_integration_composes_with_privacy_and_native_acceptance(self):
+        from code_sensei.outbound_privacy import outbound_privacy
+
+        def answer(body):
+            packet = json.loads(body["input"].split("STAGE_INPUT_ENVELOPE_JSON:\n", 1)[1])
+            stage = packet["stage"]
+            if stage == "ImplementationPlanner":
+                return {"summary": "Fix addition", "scope_summary": ["src/calc.py"], "risks": [],
+                        "steps": [{"step_id": "fix", "description": "Add the operands", "order": 1,
+                                   "target_paths": ["src/calc.py"], "verification_checks": ["unit-calc"]}]}
+            if stage == "Coder":
+                return {"summary": "Fix addition", "changes": [{"path": "src/calc.py",
+                         "content": "def add(a: int, b: int) -> int:\n    return a + b\n"}],
+                        "claimed_steps": ["fix"], "claimed_outcomes": ["ac-add-sum"],
+                        "claimed_effects": ["modify"], "claimed_checks": [], "unresolved_work": []}
+            return {"summary": "No blocking findings", "clean": True, "findings": []}
+
+        peer, privacy = _HTTP(answer), _Screen()
+        with self._scope(), outbound_privacy(privacy, require_clean=privacy.clean), \
+                mock.patch.object(staged_api, "run_bounded", side_effect=_owner(peer)):
+            result = run_staged_workflow(self.store, **self._run_args())
+        self.assertTrue(result["verified_pass"])
+        self.assertFalse(result["handoff"]["delivery_authorized"])
+        self.assertFalse(result["handoff"]["qa_passed"])
+        self.assertFalse(result["handoff"]["native_review_approved"])
+        self.assertEqual(len(peer.requests), 3)
+        before = inspect_provider_usage(self.store, self.run)
+        with mock.patch.object(staged_api, "run_bounded") as transport:
+            replayed = run_staged_workflow(self.store, **self._run_args())
+        self.assertTrue(replayed["replayed"])
+        self.assertEqual(inspect_provider_usage(self.store, self.run), before)
+        transport.assert_not_called()
+
+    def test_native_checkpoint_retains_proven_not_sent(self):
+        from code_sensei.staged_runner import _ckpt_key
+
+        with self._scope(), mock.patch.object(staged_api, "_credential", side_effect=CodeSenseiError("fixture_auth", "missing")), \
+                mock.patch.object(staged_api, "run_bounded") as transport, self.assertRaises(CodeSenseiError) as caught:
+            run_staged_workflow(self.store, **self._run_args())
+        self.assertEqual(caught.exception.effect_outcome, "not_sent")
+        transport.assert_not_called()
+        stage = self.store.setting(_ckpt_key(self.run))["stages"]["plan"]
+        self.assertEqual((stage["effect_certainty"], stage["next_safe_action"], stage["dispatched"]),
+                         ("not_sent", "hold", False))
+        with mock.patch.object(staged_api, "_credential") as credential, self.assertRaises(CodeSenseiError) as caught:
+            run_staged_workflow(self.store, **self._run_args())
+        self.assertEqual(caught.exception.code, "provider_contract_reconcile_original")
+        credential.assert_not_called()
+
+    def test_native_reconciliation_updates_original_without_redispatch(self):
+        def lose_reply(*args, on_spawn, **kwargs):
+            on_spawn(None)
+            raise ProcessBoundaryError("fixture closed after release", effect_outcome="uncertain")
+
+        with self._scope(), mock.patch.object(staged_api, "run_bounded", side_effect=lose_reply), \
+                self.assertRaises(CodeSenseiError):
+            run_staged_workflow(self.store, **self._run_args())
+        self.assertEqual(inspect_provider_usage(self.store, self.run)["held"], 1)
+
+        def original_status(stage, record):
+            self.assertEqual(stage, "plan")
+            return {"status": "completed", "native_operation_id": record["native_operation_id"], "calls": 1,
+                    "output": {"summary": "Fix", "scope_summary": ["src/calc.py"], "risks": [],
+                                "steps": [{"step_id": "fix", "description": "Add the operands", "order": 1,
+                                           "target_paths": ["src/calc.py"], "verification_checks": ["unit-calc"]}]},
+                    "usage_cost": {"provider": "openai", "total_cost_usd": "0.125", "usage": {"input_tokens": 12}}}
+
+        with mock.patch.object(staged_api, "run_bounded") as transport:
+            held = reconcile_staged_workflow(self.store, **self._run_args(), original_status_probe=original_status)
+            transport.assert_not_called()
+        self.assertEqual(held["new_model_calls"], 0)
+        report = inspect_provider_usage(self.store, self.run)
+        self.assertEqual(report["held"], 0)
+        self.assertEqual(report["measured_usd"], "0.125")
+        self.assertEqual([row["outcome"] for row in report["receipts"]], ["unknown", "confirmed"])
+        self.assertEqual(report["receipts"][1]["corrects"], report["receipts"][0]["event"])
+        self.assertEqual(report["receipts"][1]["request"], report["receipts"][0]["request"])
