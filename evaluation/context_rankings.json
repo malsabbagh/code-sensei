@@ -1,0 +1,42 @@
+{
+  "schema": "code.context-rank-fixtures/1",
+  "qualification": "hand-authored-public-fixtures",
+  "cases": {
+    "H01-band": {
+      "lexical": {"docs/handbook.md": 4, "examples/caption.py": 1},
+      "semantic": {"docs/handbook.md": 7, "examples/caption.py": 1}
+    },
+    "H02-label": {
+      "lexical": {"docs/handbook.md": 1, "examples/caption.py": 7},
+      "semantic": {"docs/handbook.md": 5, "examples/caption.py": 2}
+    },
+    "H03-caption": {
+      "lexical": {"docs/captions.md": 4, "docs/handbook.md": 1, "examples/caption.py": 8, "src/label.py": 2},
+      "semantic": {"docs/captions.md": 8, "docs/handbook.md": 1, "examples/caption.py": 3, "src/label.py": 9}
+    },
+    "H04-stacked": {
+      "lexical": {"docs/handbook.md": 2, "examples/caption.py": 1},
+      "semantic": {"docs/handbook.md": 5, "examples/caption.py": 1}
+    },
+    "H05-client": {
+      "lexical": {"docs/handbook.md": 4, "examples/caption.py": 1},
+      "semantic": {"docs/handbook.md": 8, "examples/caption.py": 1}
+    },
+    "H06-complete": {
+      "lexical": {"docs/handbook.md": 3, "examples/caption.py": 1},
+      "semantic": {"docs/handbook.md": 5, "examples/caption.py": 1}
+    },
+    "H07-window": {
+      "lexical": {"docs/handbook.md": 2, "examples/caption.py": 1},
+      "semantic": {"docs/handbook.md": 5, "examples/caption.py": 1}
+    },
+    "H08-peer": {
+      "lexical": {"docs/handbook.md": 3, "examples/caption.py": 1},
+      "semantic": {"docs/handbook.md": 6, "examples/caption.py": 1}
+    },
+    "H09-capacity": {
+      "lexical": {"docs/handbook.md": 4, "examples/caption.py": 1},
+      "semantic": {"docs/handbook.md": 5, "examples/caption.py": 1}
+    }
+  }
+}
