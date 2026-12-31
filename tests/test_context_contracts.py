@@ -90,6 +90,21 @@ class ContextContractTests(unittest.TestCase):
                 document = self.manifest_doc | {"evidence": [row | {"path": path}]}
                 self.assertEqual(evidence.is_valid(document), expected)
 
+    def test_packaged_request_requires_matching_git_object_widths(self):
+        resource = files("code_sensei.resources").joinpath("schemas", "context-v1", "context-request.schema.json")
+        validator = Draft202012Validator(loads(resource.read_bytes()))
+        for commit_width, tree_width in ((40, 40), (64, 64), (40, 64), (64, 40)):
+            with self.subTest(commit_width=commit_width, tree_width=tree_width):
+                body = self.request_body(base_commit="1" * commit_width, base_tree="2" * tree_width)
+                document = body | {"digest": digest(body)}
+                if commit_width == tree_width:
+                    self.assertEqual(ContextRequest(document), ContextRequest.seal(body))
+                    validator.validate(document)
+                else:
+                    with self.assertRaises(CodeSenseiError):
+                        ContextRequest(document)
+                    self.assertFalse(validator.is_valid(document))
+
     def test_native_request_requires_one_edit_operation_per_path(self):
         resource = files("code_sensei.resources").joinpath("schemas", "context-v1", "context-request.schema.json")
         validator = Draft202012Validator(loads(resource.read_bytes()))
@@ -137,6 +152,29 @@ class ContextContractTests(unittest.TestCase):
         with self.assertRaises(CodeSenseiError) as refused:
             SelectionManifest(contradictory, request=self.request, inventory=self.inventory())
         self.assertEqual(refused.exception.code, "context_schema_invalid")
+
+    def test_packaged_selection_schema_requires_source_action_for_needs_evidence(self):
+        resource = files("code_sensei.resources").joinpath("schemas", "context-v1", "selection-manifest.schema.json")
+        validator = Draft202012Validator(loads(resource.read_bytes()))
+        request = ContextRequest.seal(self.request_body(allow_partial=False))
+        for path, action in (("src/service.py", "supply_required_source"), ("src/client.py", "supply_candidate_source")):
+            with self.subTest(path=path):
+                rows = self.rows()
+                missing = next(row for row in rows if row["path"] == path)
+                missing.update(disposition="missing", reason="source_unavailable", coverage="unavailable",
+                               sha256=None, bytes=0)
+                manifest = self.seal(rows, request).to_document()
+                self.assertEqual((manifest["outcome"], manifest["remediation"]), ("needs_evidence", [action]))
+                validator.validate(manifest)
+                SelectionManifest(manifest, request=request, inventory=self.inventory())
+
+                for actions in ([], ["review_source_budget"], ["review_evidence_budget"]):
+                    with self.subTest(actions=actions):
+                        contradictory = manifest | {"remediation": actions}
+                        contradictory["digest"] = digest(contradictory)
+                        with self.assertRaises(CodeSenseiError):
+                            SelectionManifest(contradictory, request=request, inventory=self.inventory())
+                        self.assertFalse(validator.is_valid(contradictory))
 
     def test_packaged_schema_requires_complete_selected_evidence_with_digest(self):
         resource = files("code_sensei.resources").joinpath("schemas", "context-v1", "selection-manifest.schema.json")
@@ -278,12 +316,15 @@ class ContextContractTests(unittest.TestCase):
             SelectionManifest(forged, request=self.request, inventory=self.inventory())
 
     def test_partial_and_budget_block_are_non_admissible_and_redacted(self):
+        resource = files("code_sensei.resources").joinpath("schemas", "context-v1", "selection-manifest.schema.json")
+        validator = Draft202012Validator(loads(resource.read_bytes()))
         rows = self.rows()
         client = next(row for row in rows if row["path"] == "src/client.py")
         client.update(disposition="missing", reason="source_unavailable", coverage="unavailable")
         partial = self.seal(rows)
         self.assertEqual(partial.redacted(), {"outcome": "partial", "remediation": ["supply_candidate_source"],
                                              "counts": {"selected": 2, "excluded": 0, "missing": 1}})
+        validator.validate(partial.to_document())
         with self.assertRaises(CodeSenseiError):
             partial.require_ready()
         unapproved = ContextRequest.seal(self.request_body(allow_partial=False))
@@ -291,6 +332,8 @@ class ContextContractTests(unittest.TestCase):
         small = ContextRequest.seal(self.request_body(budget={**self.request_doc["budget"], "max_source_bytes": 23}))
         blocked = self.seal(rows, small)
         self.assertEqual(blocked.redacted()["outcome"], "blocked")
+        self.assertEqual(blocked.redacted()["remediation"], ["review_source_budget", "supply_candidate_source"])
+        validator.validate(blocked.to_document())
         self.assertNotIn("src/", json.dumps(blocked.redacted()))
 
     def test_evidence_budget_counts_create_targets_with_source_rows(self):

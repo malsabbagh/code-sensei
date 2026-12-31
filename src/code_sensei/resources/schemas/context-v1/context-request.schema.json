@@ -251,6 +251,27 @@
       "$ref": "#/$defs/sha"
     }
   },
+  "if": {
+    "properties": {
+      "base_commit": {
+        "maxLength": 40
+      }
+    }
+  },
+  "then": {
+    "properties": {
+      "base_tree": {
+        "maxLength": 40
+      }
+    }
+  },
+  "else": {
+    "properties": {
+      "base_tree": {
+        "minLength": 64
+      }
+    }
+  },
   "$defs": {
     "sha": {
       "type": "string",
