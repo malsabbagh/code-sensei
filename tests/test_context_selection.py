@@ -201,6 +201,20 @@ class ContextSelectionTests(unittest.TestCase):
             self.assertEqual(error.exception.code, "context_ranking_invalid")
             self.assertNotIn(FORBIDDEN, repr(error.exception.to_dict()))
 
+    def test_rank_groups_reject_a_duplicate_id_with_a_different_score(self):
+        def repeated_first(reply, group):
+            row = reply[group][0]
+            component = next(key for key, value in row["scores"].items() if value)
+            higher = row["scores"] | {component: row["scores"][component] + 20}
+            reply[group].insert(0, row | {"scores": higher})
+            reply["ordered_ids"] = [item["id"] for item in reply["required"] + reply["optional"]]
+
+        for group in ("required", "optional"):
+            with self.subTest(group=group):
+                with self.assertRaises(CodeSenseiError) as error:
+                    self.select(ranker=FixtureRanker(lambda reply, group=group: repeated_first(reply, group)))
+                self.assertEqual(error.exception.code, "context_ranking_invalid")
+
     def test_legacy_keeps_full_scope_and_ranker_requires_explicit_compatibility(self):
         full = self.select(subject=request(selected=False))
         self.assertEqual(set(full.required_paths), CONTENT.keys() - {FORBIDDEN})

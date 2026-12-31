@@ -159,6 +159,15 @@ class IndexStatusTests(unittest.TestCase):
         self.assertEqual(before, snapshot())
         self.assertEqual((client.lookups, client.builds), ([], []))
 
+    def test_prune_preview_rejects_cache_ancestor_of_supplied_checkout(self):
+        # The parent itself has no Git marker. The checkout root is beneath it.
+        cache = IndexCache(self.repo.parent, "tenant")
+        self.assertFalse((self.repo.parent / ".git").exists())
+        with self.assertRaises(CodeSenseiError) as error:
+            context_index_maintenance("prune", dry_run=True, cache=cache, roots=self.roots)
+        self.assertEqual(error.exception.code, "context_index_unsafe_root")
+        self.assertTrue((self.repo / ".git").exists())
+
     def test_no_cache_build_does_not_touch_cache_option(self):
         nonexistent_cache = self.base / "missing"
         client = Client(self.artifact)

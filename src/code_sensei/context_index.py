@@ -192,7 +192,9 @@ def context_index_maintenance(
         if no_cache:
             raise _error("invalid", "Prune applies only to a configured derived cache.", command=command)
         if cache is not None:
-            _checked_cache(cache, {}, protected_roots=protected_roots)
+            if roots is not None and not isinstance(roots, dict):
+                raise _error("invalid_grant", "Supply an explicit repository root map.")
+            _checked_cache(cache, roots or {}, protected_roots=protected_roots)
         return {"status": "dry_run", "action": action, "scope": "derived_cache",
                 "effects": ["remove_eligible_index_entries"], "core_command": command}
     if not dry_run:
