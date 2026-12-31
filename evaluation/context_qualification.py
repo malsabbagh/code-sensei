@@ -16,7 +16,7 @@ from tempfile import TemporaryDirectory
 
 from . import context_benchmark as benchmark
 from .context_trial import _native_capacity_exceeded, planner_identity
-from .fixtures import CASES, COMMON, PROTOCOL, ROLES, ROUTE, revisions
+from .fixtures import CASES, COMMON, PROTOCOL, revisions
 from .oracle import ORACLES
 
 SOURCE = Path(__file__).resolve().parent
@@ -144,38 +144,37 @@ def _trial(root, wheelhouse, code, core=None):
     return result
 
 
-def _valid_simulated_stage_bytes(row):
-    sent = row["payload"]["simulated_stage_bytes"]
-    if type(sent) is not dict or sent.keys() != set(ROLES):
-        return False
+def _fixture_regressions(row, native, baseline, *, selected):
+    """Replay the claimed paths using only the frozen sources and scripted oracle."""
     case = _FROZEN_CASES.get(row["id"])
-    if case is None:
-        return False
+    if case is None or baseline is None:
+        return ("invalid_fixture_selection",)
     initial, change = revisions(case.repository)
     files = COMMON | initial | change
     allowed = (set(case.read) | set(case.write)) & files.keys()
     paths = row["selection"]["files"]
     if (type(paths) is not list or any(type(path) is not str or path not in allowed for path in paths)
             or paths != sorted(set(paths))):
-        return False
-    request = benchmark.SelectionRequest(
-        PROTOCOL, row["commit"], case.task, ROLES, ROUTE, case.read, case.write,
-        case.wire_limit, case.max_attempts,
-        tuple(benchmark.Evidence(path, files[path]) for path in sorted(allowed)),
+        return ("invalid_fixture_selection",)
+    adapter = None
+    if selected:
+        # A blocked native trial has no finalized wire and can explicitly
+        # return an empty selection. Missing pinned inputs still take priority.
+        selection = benchmark.Selection(tuple(paths), hold=not paths and native.get("wire_bytes") is None)
+        adapter = benchmark.Adapter("fixture-selection-replay", PROTOCOL, lambda _: selection)
+    replay = benchmark.run_case(case, baseline["commit"], files, adapter)
+    oracle_fields = ("selection", "preflight", "outcome")
+    checks = (
+        ("fixture_oracle_mismatch",
+         [row[key] for key in oracle_fields], [replay[key] for key in oracle_fields]),
+        ("preview_bytes_mismatch", row["payload"]["preview_bytes"], replay["payload"]["preview_bytes"]),
+        ("simulated_stage_bytes_mismatch",
+         [row["payload"]["simulated_stage_bytes"], row["usage"]["simulated_calls"]],
+         [replay["payload"]["simulated_stage_bytes"], replay["usage"]["simulated_calls"]]),
     )
-    evidence = [benchmark.Evidence(path, files[path]) for path in paths]
-    outcome = row["outcome"]
-    baseline = outcome["baseline_check"]
-    # A failed baseline starts the planner once. Each proposal runs coder and self-review.
-    planner = (1,) if baseline is not None and baseline["passed"] is False else ()
-    attempts = range(1, len(outcome["attempts"]) + 1)
-    ordinals = (planner, attempts, attempts)
-    reported = row["usage"]["simulated_calls"]
-    return type(reported) is int and reported == sum(map(len, ordinals)) and all(
-        type(sizes := sent[role]) is list and all(type(size) is int for size in sizes)
-        and sizes == [benchmark.measure(role, ordinal, request, evidence) for ordinal in calls]
-        for role, calls in zip(ROLES, ordinals, strict=True)
-    )
+    # The child crosses JSON, which normalizes fixture tuples to lists.
+    return tuple(reason for reason, reported, observed in checks
+                 if benchmark.wire(reported) != benchmark.wire(observed))
 
 
 def _comparison(full, selected):
@@ -200,12 +199,17 @@ def _comparison(full, selected):
         expected_mode = "full-scope" if scope == "full" else "selected"
         if lane.get("mode") != scope or lane["benchmark"].get("mode") != expected_mode:
             regressions.append({"scope": scope, "reason": "trial_lane_mismatch"})
+        fixture_paths = {}
         for row in case_rows:
+            case_id = row["id"]
+            fixture_paths[case_id] = row["selection"]["files"]
             calls = row["usage"]["model_calls"]
             if type(calls) is not int or calls != 0:
-                regressions.append({"case": row["id"], "scope": scope, "reason": "unexpected_model_calls"})
-            if not _valid_simulated_stage_bytes(row):
-                regressions.append({"case": row["id"], "scope": scope, "reason": "simulated_stage_bytes_mismatch"})
+                regressions.append({"case": case_id, "scope": scope, "reason": "unexpected_model_calls"})
+            for reason in _fixture_regressions(
+                row, lane["native"].get(case_id, {}), before.get(case_id), selected=scope == "selected",
+            ):
+                regressions.append({"case": case_id, "scope": scope, "reason": reason})
         for case, value in lane["native"].items():
             oracle = ORACLES.get(case)
             if oracle is not None:
@@ -218,6 +222,9 @@ def _comparison(full, selected):
                     if (type(size) is not int or not 0 < size <= _FROZEN_CASES[case].wire_limit
                             or type(wire_digest) is not str or not HEX.fullmatch(wire_digest)):
                         regressions.append({"case": case, "scope": scope, "reason": "invalid_native_wire_proof"})
+                    elif (case not in fixture_paths
+                          or value.get("selected_sha256") != benchmark.digest(fixture_paths[case])):
+                        regressions.append({"case": case, "scope": scope, "reason": "native_fixture_selection_mismatch"})
                 elif (hold == "capacity" and not _native_capacity_exceeded(value, _FROZEN_CASES[case].wire_limit)
                       and "invalid_native_capacity_proof" not in value["regressions"]):
                     regressions.append({"case": case, "scope": scope, "reason": "invalid_native_capacity_proof"})

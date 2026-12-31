@@ -56,9 +56,10 @@ class ContextQualificationDependencyTests(unittest.TestCase):
                 case: {
                     "regressions": [], "status": "hold" if case in holds else "ready", "reasons": holds.get(case, []),
                     **(proof if case not in holds else {}),
+                    "selected_sha256": benchmark.digest(paths),
                     **({"failure_bytes": [65, 64]} if case == "H09-capacity" else {}),
                 }
-                for case in (row["id"] for row in stable["cases"])
+                for case, paths in ((row["id"], row["selection"]["files"]) for row in stable["cases"])
             },
             "environment": {"dependencies": {"jsonschema": "4.26.0"}, "sensei_core": None},
         }
