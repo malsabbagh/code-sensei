@@ -5,6 +5,7 @@ import hashlib
 import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
+from fractions import Fraction
 
 from .context_contracts import ContextRequest, PinnedInventory, SelectionManifest, path_in_scope
 from .context_profiles import SelectionPlan
@@ -272,6 +273,42 @@ def _manifest(subject: dict, request: ContextRequest, inventory: PinnedInventory
     return SelectionManifest.seal(evidence, request=request, inventory=inventory)
 
 
+def _fit_shared_coverage(
+    required: set[str], alternatives: Mapping[str, set[str]], inventory: PinnedInventory, limit: int,
+) -> tuple[set[str], int] | None:
+    """Try a cover by lowest source bytes per newly covered obligation."""
+    picked = required.copy()
+    size = sum(inventory.files[path].bytes for path in picked)
+    if size > limit:
+        return None
+
+    coverage_by_path: dict[str, set[str]] = {}
+    for identifier, paths in alternatives.items():
+        if paths.isdisjoint(required):
+            for path in paths:
+                coverage_by_path.setdefault(path, set()).add(identifier)
+
+    # Each pass consumes a path from the accounted native inventory. Updating
+    # its neighbors visits each covered obligation's alternatives only once.
+    while coverage_by_path:
+        affordable = (path for path in coverage_by_path if inventory.files[path].bytes <= limit - size)
+        path = min(affordable, key=lambda item: (
+            Fraction(inventory.files[item].bytes, len(coverage_by_path[item])),
+            inventory.files[item].bytes, item,
+        ), default=None)
+        if path is None:
+            return None
+        size += inventory.files[path].bytes
+        picked.add(path)
+        for identifier in coverage_by_path.pop(path):
+            for other in alternatives[identifier] & coverage_by_path.keys():
+                remaining = coverage_by_path[other]
+                remaining.remove(identifier)
+                if not remaining:
+                    del coverage_by_path[other]
+    return picked, size
+
+
 def preflight_context(
     request: ContextRequest, inventory: PinnedInventory, plan: SelectionPlan, *, sources: Sequence[Mapping],
     packet: StagePacket, sanitizer: SanitizationSession, obligations: Sequence[Obligation] = (),
@@ -299,6 +336,8 @@ def preflight_context(
     if not required <= authorized or not set(plan.optional_paths) <= authorized or (mode == "full" and plan.optional_paths):
         reasons.add("scope_denied")
     rows, absent = _native_rows(inventory, sources, authorized, packet.max_file_bytes)
+    native_required = required.copy()
+    alternatives: dict[str, set[str]] = {}
     coverage = []
     identifiers = set()
     for obligation in obligations:
@@ -312,6 +351,7 @@ def preflight_context(
         quality, evidence_id = obligation.quality, None
         if quality == "verified":
             if available:
+                alternatives[obligation.id] = available
                 path = min(available, key=lambda item: (item not in required, inventory.files[item].bytes, item))
                 required.add(path)
                 evidence_id = digest({"path": path, "sha256": rows[path]["sha256"]})
@@ -336,10 +376,18 @@ def preflight_context(
     source_size = sum(inventory.files[path].bytes for path in picked)
     # CE01 bounds the entire accounted candidate inventory. Create markers also
     # reserve capacity even though they carry no source bytes.
-    if len(authorized) + len(targets) > max_items or source_size > max_source:
+    if len(authorized) + len(targets) > max_items:
         reasons.add("capacity")
-        if source_size > max_source:
-            failure = (source_size, max_source)
+    if source_size > max_source and not reasons:
+        shared = _fit_shared_coverage(native_required, alternatives, inventory, max_source)
+        if shared is not None:
+            picked, source_size = shared
+            for index, row in enumerate(coverage):
+                path = min(alternatives[row.id] & picked, key=lambda item: (inventory.files[item].bytes, item))
+                coverage[index] = replace(row, evidence_id=digest({"path": path, "sha256": rows[path]["sha256"]}))
+    if source_size > max_source:
+        reasons.add("capacity")
+        failure = (source_size, max_source)
 
     final, envelope_size, estimated, manifest = None, None, None, None
     status = "hold"

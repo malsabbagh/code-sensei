@@ -19,7 +19,7 @@ from code_sensei.staged_workflow import (
     build_coder_input, build_planner_input, prepare_code_task, record_implementation_plan,
 )
 from code_sensei.store import Store
-from code_sensei.validation import stage_projection_digest
+from code_sensei.validation import digest, stage_projection_digest
 from test_context_selection import (
     CALLER, CONTENT, DISTRACTOR, FORBIDDEN, GRAPH, POLICY, RULE, TARGET, TEST, FixtureRanker, native, request,
 )
@@ -249,6 +249,36 @@ class ContextValidationTests(unittest.TestCase):
         plan = self.plan(approved_rules=(rule,), signals=TaskSignals(
             "architecture", "Preserve caller authority.", (), required_rule_ids=(RULE,)))
         self.assertIn(POLICY, self.preflight(plan=plan, sources=self.sources).selected)
+
+    def test_shared_obligation_evidence_can_fit_when_individual_files_do_not(self):
+        self.inventory, self.sources = native(CONTENT | {
+            CALLER: "\n", TARGET: "first\n", TEST: "other\n", POLICY: "shared\n",
+        })
+        obligations = (Obligation(RULE, (TARGET, POLICY)), Obligation("b" * 64, (TEST, POLICY)))
+        self.subject = request(stage=PLANNER, budget={
+            "max_source_bytes": 11, "max_input_bytes": 4096, "max_evidence_items": 6,
+        })
+        packet = self.packet()
+        plan = self.mandatory_only()
+        ready = self.preflight(plan=plan, packet=packet, obligations=obligations)
+        self.assertEqual((ready.status, ready.selected, ready.sizing.source_bytes),
+                         ("ready", (POLICY, CALLER), 8))
+        evidence_id = digest({"path": POLICY, "sha256": self.inventory.files[POLICY].sha256})
+        self.assertEqual([(row.id, row.quality, row.evidence_id) for row in ready.coverage],
+                         [(obligation.id, "verified", evidence_id) for obligation in obligations])
+        self.assertEqual(ready, self.preflight(plan=plan, packet=packet, obligations=obligations[::-1]))
+        final = finalize_context(self.subject, self.inventory, ready, packet=packet, sources=self.sources,
+                                 sanitizer=self.sanitizer)
+        self.assertEqual(len(final.wire), ready.sizing.input_bytes)
+
+        self.subject = request(stage=PLANNER, budget={
+            "max_source_bytes": 7, "max_input_bytes": 4096, "max_evidence_items": 6,
+        })
+        project = Mock(side_effect=AssertionError("projection should have held"))
+        held = self.preflight(plan=self.mandatory_only(), packet=self.packet(project=project),
+                              obligations=obligations)
+        self.assertEqual((held.status, held.reasons), ("hold", ("capacity",)))
+        project.assert_not_called()
 
     def test_provisional_or_mismatching_final_wire_never_becomes_dispatchable(self):
         provisional = self.packet(provisional=True)
