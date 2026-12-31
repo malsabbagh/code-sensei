@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 import test_context_components as component_tests
 
+from code_sensei import context_semantic as semantic
 from code_sensei import staged_evidence
 from code_sensei.context_contracts import ContextRequest
 from code_sensei.context_semantic import preview_ranking
@@ -86,7 +87,7 @@ class SemanticControls(unittest.TestCase):
                 raw, pin = self.evaluation.receipt(record)
                 with (
                     patch("code_sensei.context_components._MAX_VERIFY_BYTES", required_bytes),
-                    patch.object(staged_evidence, "_read_source_blob", wraps=staged_evidence._read_source_blob) as read,
+                    patch.object(semantic, "_verified_source", wraps=semantic._verified_source) as read,
                 ):
                     preview = preview_ranking(
                         subject, repository=self.fixture.repo, native=native, raw=raw, pin=pin,
@@ -99,7 +100,6 @@ class SemanticControls(unittest.TestCase):
                 self.assertEqual((preview.status, preview.paths, preview.omitted_count),
                                  ("selected", (ENTRY,), 1))
                 self.assertEqual([call.args[1] for call in read.call_args_list], [ENTRY])
-                self.assertTrue(read.call_args.kwargs["verify_oid"])
 
     def test_ranking_still_requires_every_tree_oid_and_verified_selected_hashes(self):
         for path, field, optional_score in (
@@ -114,6 +114,85 @@ class SemanticControls(unittest.TestCase):
                     rows.append(modified)
                 record = {**self.record, "candidates": sorted(rows, key=lambda row: (-row["score"], row["path"]))}
                 result = self.preview(record)
+                self.assertEqual((result.status, result.reason, result.paths), ("hold", "stale", ()))
+
+    def test_body_must_match_git_oid_even_if_its_ranking_digest_matches(self):
+        record = {**self.record, "candidates": [dict(row) for row in self.record["candidates"]]}
+        candidate = next(row for row in record["candidates"] if row["path"] == LIBRARY)
+        body = SOURCES[LIBRARY].replace("trim", "copy").encode()
+        candidate["sha256"] = hashlib.sha256(body).hexdigest()
+        git = semantic._git
+
+        def changed_body(repo, *args, **kwargs):
+            result = git(repo, *args, **kwargs)
+            if args == ("cat-file", "blob", candidate["blob"]):
+                self.assertEqual(len(result.stdout), len(body))
+                result.stdout = body
+            return result
+
+        with patch.object(semantic, "_git", side_effect=changed_body) as observed:
+            result = self.preview(record)
+        self.assertIn(("cat-file", "blob", candidate["blob"]), [call.args[1:] for call in observed.call_args_list])
+        self.assertEqual((result.status, result.reason, result.paths), ("hold", "stale", ()))
+
+    def test_unsupported_ranked_bodies_are_charged_or_hold_when_required(self):
+        from evaluation.fixtures import git
+
+        binary, invalid = "src/payload.bin", "src/invalid.ts"
+        unsupported = {binary: b"binary\x00body", invalid: b"invalid\xffbody"}
+        repo = self.fixture.repo
+        for path, content in unsupported.items():
+            (repo / path).write_bytes(content)
+        git(repo, "add", "--", *unsupported)
+        git(repo, "commit", "--quiet", "-m", "Add unsupported synthetic sources")
+        commit, tree = git(repo, "rev-parse", "HEAD", "HEAD^{tree}").decode().splitlines()
+        subject = {
+            **self.fixture.subject, "base_commit": commit, "base_tree": tree,
+            "candidates": sorted([*PATHS, *unsupported]),
+            "budget": {**self.fixture.subject["budget"], "max_evidence_items": len(PATHS) + len(unsupported)},
+        }
+        rows = self.record["candidates"] + [
+            {"path": path, "blob": git(repo, "rev-parse", f"{commit}:{path}").decode().strip(),
+             "sha256": hashlib.sha256(content).hexdigest(), "score": score}
+            for score, (path, content) in zip((11, 10), unsupported.items(), strict=True)
+        ]
+
+        def preview(*, required_paths=(ENTRY,), candidates=rows):
+            request = ContextRequest.seal({**subject, "required_reads": list(required_paths)})
+            native = replace(self.fixture.native, request_digest=request.to_document()["digest"],
+                             required_paths=required_paths)
+            ranked = [{**row, "score": 0} if row["path"] in required_paths else row for row in candidates]
+            raw, pin = self.evaluation.receipt({
+                **self.record, "request": native.request_digest,
+                "candidates": sorted(ranked, key=lambda row: (-row["score"], row["path"])),
+            })
+            return preview_ranking(
+                request, repository=repo, native=native, raw=raw, pin=pin,
+                measure_wire=lambda sources: sum(len(row["content"].encode()) for row in sources),
+            )
+
+        inspected = len(SOURCES[ENTRY].encode()) + sum(map(len, unsupported.values()))
+        library_bytes = len(SOURCES[LIBRARY].encode())
+        for spare, paths in ((library_bytes - 1, (ENTRY,)), (library_bytes, PATHS)):
+            with (
+                self.subTest(spare=spare),
+                patch("code_sensei.context_components._MAX_VERIFY_BYTES", inspected + spare),
+                patch.object(semantic, "_verified_source", wraps=semantic._verified_source) as read,
+            ):
+                result = preview()
+                self.assertEqual((result.status, result.reason, result.paths), ("selected", "verified_preview", paths))
+                expected = (ENTRY, binary, invalid, *paths[1:])
+                self.assertEqual(tuple(call.args[1] for call in read.call_args_list), expected)
+                size = sum(len(SOURCES[path].encode()) for path in paths)
+                self.assertEqual((result.source_bytes, result.wire_bytes, result.omitted_count),
+                                 (size, size, len(rows) - len(paths)))
+        for path in unsupported:
+            with self.subTest(required=path):
+                result = preview(required_paths=(ENTRY, path))
+                self.assertEqual((result.status, result.reason, result.paths), ("hold", "unsupported", ()))
+            with self.subTest(stale=path):
+                stale = [{**row, "sha256": "0" * 64} if row["path"] == path else row for row in rows]
+                result = preview(candidates=stale)
                 self.assertEqual((result.status, result.reason, result.paths), ("hold", "stale", ()))
 
     def test_wire_rejected_body_consumes_allowance_without_discarding_selection(self):
@@ -158,7 +237,7 @@ class SemanticControls(unittest.TestCase):
                 with self.subTest(remaining=remaining, refusal=refusal):
                     with (
                         patch("code_sensei.context_components._MAX_VERIFY_BYTES", initial_reads + remaining),
-                        patch.object(staged_evidence, "_read_source_blob", wraps=staged_evidence._read_source_blob) as read,
+                        patch.object(semantic, "_verified_source", wraps=semantic._verified_source) as read,
                     ):
                         result = preview_ranking(
                             request, repository=repo, native=native, raw=raw, pin=pin,
