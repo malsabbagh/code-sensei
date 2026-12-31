@@ -176,7 +176,6 @@ class SelectedRepairRunnerTests(unittest.TestCase):
         import hashlib
         import sys
 
-        from code_sensei.staged_context import SelectedContext, StageEvidence
         from test_staged_runner import SelectedStageRunnerTest, _git, _task
 
         from code_sensei.context_contracts import (
@@ -185,6 +184,8 @@ class SelectedRepairRunnerTests(unittest.TestCase):
             PinnedInventory,
         )
         from code_sensei.context_preflight import Obligation
+        from code_sensei.staged_context import SelectedContext, StageEvidence
+        from code_sensei.staged_context_repair import repair_outcome_evidence_id
         from code_sensei.staged_runner import (
             replay_staged_workflow,
             run_staged_workflow,
@@ -212,6 +213,7 @@ class SelectedRepairRunnerTests(unittest.TestCase):
             if target.stage != "Coder":
                 return initial
             raw = initial.request.to_document()
+            del raw["digest"]
             request = ContextRequest.seal({**raw, "candidates": [*code_paths, *optional_paths],
                                            "budget": {**raw["budget"], "max_source_bytes": budget}})
             sources = []
@@ -224,7 +226,7 @@ class SelectedRepairRunnerTests(unittest.TestCase):
             plan = replace(initial.selection, request_digest=request.to_document()["digest"],
                            optional_paths=optional_paths)
             return StageEvidence(request, inventory, plan, tuple(sources),
-                                 (Obligation("ac-add-sum", ("src/calc.py", "src/contract.md")),))
+                                 (Obligation(repair_outcome_evidence_id("ac-add-sum"), ("src/calc.py", "src/contract.md")),))
 
         checks = _task()["checks"]
         checks[0]["command"] = [sys.executable, "-B", "-c", """
@@ -290,3 +292,10 @@ sys.exit(value != 5)
         self.assertEqual(len(stages), 5)
         self.assertFalse(result["verified_pass"])
         self.assertEqual(result["repair_blocked_reason"], "repair_evidence_unchanged")
+
+    def test_zero_repair_budget_stops_after_original_candidate(self):
+        result, coders, stages = self._scenario(repair_limit=0)
+        self.assertEqual(len(coders), 1)
+        self.assertEqual(stages, ["ImplementationPlanner", "Coder", "SelfReviewer"])
+        self.assertEqual(result["new_model_calls"], 3)
+        self.assertEqual(result["repair_blocked_reason"], "repair_budget_exhausted")

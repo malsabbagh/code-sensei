@@ -787,12 +787,15 @@ failed source, its pinned test and caller relationships, and verified contract
 alternatives for the next Coder attempt. The next attempt edits the original
 base. The failed candidate commit and tree identify the observation. Original
 acceptance criteria, mandatory whole files, writable outputs and route ceilings
-still govern packing and dispatch. Raw console excerpts are omitted from the
+still govern packing and dispatch. A host can associate a verified `Obligation`
+with an existing outcome using `repair_outcome_evidence_id(outcome_id)`.
+Raw console excerpts are omitted from the
 selected repair packet. Structured assertion data passes through existing local
 sanitization and the exact-wire privacy boundary.
 
 The local Python runner can also accept an explicitly supplied lookup of
-`PeerReference` values for the exact `FailureSubject`. Each reference addresses
+`PeerReference` values for the exact `FailureSubject` using the optional
+`SelectedContext.repair_observations` callback. Each reference addresses
 an already verified Code architecture observation and retained producer record.
 The runner executes no peer CLI from this lookup. Missing, stale, unsupported or
 outside-grant evidence yields a hold. Final Review and QA decisions remain with

@@ -59,6 +59,7 @@ class SelectedContext:
 
     authority: object
     select: Callable[[StageTarget], StageEvidence]
+    repair_observations: Callable[[FailureSubject], tuple[PeerReference, ...]] | None = None
 
 
 def _hold(code, message):
