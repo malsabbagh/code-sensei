@@ -5,6 +5,7 @@ import tempfile
 import unittest
 import uuid
 from dataclasses import replace
+from hashlib import sha256
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -14,13 +15,13 @@ from code_sensei.context_profiles import NativeReference, TaskSignals, select_co
 from code_sensei.errors import CodeSenseiError
 from code_sensei.sanitization import SanitizationSession
 from code_sensei.staged_api import _encode, _request
-from code_sensei.staged_evidence import StageInputBudget
+from code_sensei.staged_evidence import StageInputBudget, project_source_batches
 from code_sensei.staged_runner import _format_stage_prompt
 from code_sensei.staged_workflow import (
     build_coder_input, build_planner_input, prepare_code_task, record_implementation_plan,
 )
 from code_sensei.store import Store
-from code_sensei.validation import digest, stage_projection_digest
+from code_sensei.validation import digest, stage_projection_digest, stage_wire_bytes
 from test_context_components import ENTRY, LIBRARY, SOURCES, ComponentFixture
 from test_context_selection import (
     CALLER, CONTENT, DISTRACTOR, FORBIDDEN, GRAPH, POLICY, RULE, TARGET, TEST, FixtureRanker, native, request,
@@ -180,6 +181,48 @@ class ContextValidationTests(unittest.TestCase):
         self.assertEqual("".join(piece["content"] for piece in pieces), content)
         self.assertEqual(final.envelope["payload"]["source_coverage"]["entries"][0]["source_sha256"],
                          self.inventory.files[CALLER].sha256)
+
+    def test_whole_file_projection_rejects_a_resealed_truncated_tail(self):
+        content = SPECIAL + "safe caption café\n" * 15_000
+        self.inventory, self.sources = native(CONTENT | {CALLER: content})
+        self.subject = request(stage=PLANNER, budget={
+            "max_source_bytes": 550_000, "max_input_bytes": 600_000, "max_evidence_items": 6,
+        })
+        packet = self.packet(route_limit=600_000)
+        plan = self.mandatory_only()
+        ready = self.preflight(packet=packet, plan=plan)
+        self.assertEqual(ready.status, "ready")
+
+        def drop_tail(rows, targets, session, budget):
+            envelope = self.native_project(rows, targets, session, budget)
+            payload = envelope["payload"]
+            parts = payload["source_snippets"]
+            self.assertGreater(len(parts), 1)
+            shortened = "".join(page["content"] for page in parts[:-1])
+            self.assertIn("<<CS_SECRET_1>>", shortened)
+            payload["source_snippets"], payload["source_coverage"] = project_source_batches([
+                {**rows[0], "content": shortened},
+            ], stage=PLANNER, max_input_bytes=budget.max_input_bytes, compact_coverage=budget.compact_coverage)
+            envelope["request_digest"] = stage_projection_digest({
+                key: value for key, value in envelope.items() if key != "request_digest"
+            })
+            return envelope
+
+        truncated = replace(packet, project=drop_tail)
+        held = self.preflight(packet=truncated, plan=plan)
+        self.assertEqual((held.status, held.reasons, held.wire_digest), ("hold", ("projection",), None))
+
+        # A retained preview with the same shortened wire also fails revalidation.
+        rows = [row for row in self.sources if row["path"] == CALLER]
+        envelope = drop_tail(rows, (), self.sanitizer.preview_copy(), packet.budget)
+        wire = packet.render(envelope)
+        stale = replace(ready, wire_digest=sha256(wire).hexdigest(), sizing=replace(
+            ready.sizing, input_bytes=len(wire), envelope_bytes=len(stage_wire_bytes(envelope)),
+        ))
+        with self.assertRaisesRegex(CodeSenseiError, "whole-file coverage"):
+            finalize_context(self.subject, self.inventory, stale, packet=truncated, sources=self.sources,
+                             sanitizer=self.sanitizer)
+        self.assertEqual(self.sanitizer.report()["redaction_count"], 0)
 
     def test_optional_privacy_rejection_keeps_verified_sources_and_continues(self):
         blocked = "https://user:fixture@'"

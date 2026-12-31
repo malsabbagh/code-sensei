@@ -149,7 +149,10 @@ def _check_packet(subject: dict, packet: StagePacket) -> int:
     return min(limit, cap) if cap is not None else limit
 
 
-def _verify_pages(envelope: dict, snippets: list[dict[str, str]], subject: dict, advisory: bool) -> None:
+def _verify_pages(
+    envelope: dict, snippets: list[dict[str, str]], subject: dict, advisory: bool,
+    *, sanitizer: SanitizationSession | None = None,
+) -> None:
     stage = subject["stage"]
     try:
         if (envelope["stage"] != stage or envelope["subject"]["repo"] != subject["repo"]
@@ -162,10 +165,11 @@ def _verify_pages(envelope: dict, snippets: list[dict[str, str]], subject: dict,
             if set(payload["writable_outputs"]) != {row["path"] for row in subject["edit_targets"]}:
                 raise ValueError
         if advisory:
+            source_field = "projected_reads.source.snippets"
             parts = payload["projected_reads"].get("source.snippets", [])
         else:
-            port = "source_snippets" if stage == "ImplementationPlanner" else "read_context"
-            parts = payload.get(port, [])
+            source_field = "source_snippets" if stage == "ImplementationPlanner" else "read_context"
+            parts = payload.get(source_field, [])
         if not snippets and not parts and "source_coverage" not in payload:
             return
         coverage = payload["source_coverage"]
@@ -177,7 +181,7 @@ def _verify_pages(envelope: dict, snippets: list[dict[str, str]], subject: dict,
                 or digest(coverage) != coverage["digest"]):
             raise ValueError
         cursor, projected_bytes = 0, 0
-        for row, entry in zip(snippets, entries, strict=True):
+        for index, (row, entry) in enumerate(zip(snippets, entries, strict=True)):
             stop = entry["stop"]
             if (entry["start"] != cursor or type(stop) is not int or not cursor < stop <= len(parts)
                     or entry["source_sha256"] != row["sha256"]):
@@ -195,6 +199,11 @@ def _verify_pages(envelope: dict, snippets: list[dict[str, str]], subject: dict,
             if (projected != _hash(raw) or entry["bytes"] != len(raw)
                     or (compact and "projected_sha256" in entry and projected == entry["source_sha256"])):
                 raise ValueError
+            if sanitizer is not None:
+                expected = sanitizer.sanitize_text(row["content"], field_name="content",
+                                                   path_label=f"stage:{stage}.{source_field}[{index}].content")
+                if raw != expected.encode("utf-8"):
+                    raise ValueError
             cursor = stop
             projected_bytes += len(raw)
         if cursor != len(parts) or projected_bytes != coverage["source_bytes"]:
@@ -209,7 +218,9 @@ def _project(
 ) -> tuple[FinalPacket, int]:
     budget = replace(packet.budget, max_input_bytes=limit)
     envelope = packet.project([dict(row) for row in rows], new_targets, session, budget)
-    _verify_pages(envelope, rows, subject, packet.advisory)
+    # Reuse the native stage's sanitizer field cache and alias order without
+    # recording any verification-only allocations in the stage session.
+    _verify_pages(envelope, rows, subject, packet.advisory, sanitizer=session.preview_copy() if rows else None)
     budget.require(subject["stage"], envelope)
     envelope_size = len(stage_wire_bytes(envelope))
     wire = packet.render(envelope)
