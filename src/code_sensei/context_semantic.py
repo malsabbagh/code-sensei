@@ -133,12 +133,14 @@ def _verified_source(root, path, record, size):
     return source
 
 
-def _measure(measure_wire, sources):
+def _measure(measure_wire, sources, *, optional_probe=False):
     _require(measure_wire is not None, "measurement_unavailable")
     try:
         result = measure_wire(tuple(dict(row) for row in sources))
     except (CodeSenseiError, TypeError, ValueError) as error:
-        if isinstance(error, CodeSenseiError) and error.code == "stage_input_capacity":
+        if isinstance(error, CodeSenseiError) and (
+            error.code == "stage_input_capacity" or (optional_probe and error.code == "sensitive_input")
+        ):
             raise
         raise _Hold("measurement_unavailable") from None
     _require(type(result) is int and result >= 0, "invalid_measurement")
@@ -202,9 +204,17 @@ def preview_ranking(
             # Charge every verified body, including candidates rejected by wire measurement.
             verified_bytes += size
             try:
-                measured = _measure(measure_wire, [*selected, source])
+                measured = _measure(measure_wire, [*selected, source], optional_probe=True)
             except CodeSenseiError as error:
                 if error.code == "stage_input_capacity":
+                    continue
+                if error.code == "sensitive_input":
+                    # The refusal does not identify a source. Confirm the last
+                    # accepted packet before treating it as optional-only.
+                    try:
+                        _require(_measure(measure_wire, selected) == wire, "measurement_unavailable")
+                    except CodeSenseiError:
+                        raise _Hold("measurement_unavailable") from None
                     continue
                 raise
             if measured <= budget["max_input_bytes"]:

@@ -14,6 +14,7 @@ from code_sensei import staged_evidence
 from code_sensei.context_contracts import ContextRequest
 from code_sensei.context_semantic import preview_ranking
 from code_sensei.errors import CodeSenseiError
+from code_sensei.validation import screen_sensitive_text
 
 ENTRY, LIBRARY, PATHS, SOURCES = (
     component_tests.ENTRY, component_tests.LIBRARY, component_tests.PATHS, component_tests.SOURCES,
@@ -120,10 +121,11 @@ class SemanticControls(unittest.TestCase):
 
         peer, note = "src/peer.ts", "src/note.ts"
         extra = {peer: "export const peer = 42;\n", note: "// note\n"}
+        changed = {LIBRARY: "https://user:fixture@'", **extra}
         repo = self.fixture.repo
-        for path, content in extra.items():
+        for path, content in changed.items():
             (repo / path).write_text(content, encoding="utf-8")
-        git(repo, "add", "--", *extra)
+        git(repo, "add", "--", *changed)
         git(repo, "commit", "--quiet", "-m", "Add synthetic optional candidates")
         commit, tree = git(repo, "rev-parse", "HEAD", "HEAD^{tree}").decode().splitlines()
         request = ContextRequest.seal({
@@ -131,17 +133,20 @@ class SemanticControls(unittest.TestCase):
             "budget": {**self.fixture.subject["budget"], "max_evidence_items": len(PATHS) + len(extra)},
         })
         native = replace(self.fixture.native, request_digest=request.to_document()["digest"])
-        sources = {**SOURCES, **extra}
+        sources = {**SOURCES, **changed}
         evidence = tuple(self.benchmark.Evidence(path, text) for path, text in sources.items())
         record = self.evaluation.pin_ranking("semantic", request, evidence, {ENTRY}, {LIBRARY: 9, peer: 8, note: 7})
         raw, pin = self.evaluation.receipt(record)
         initial_reads = sum(len(sources[path].encode()) for path in PATHS)
 
-        def measure(rows, *, raises_capacity):
+        def measure(rows, *, refusal):
             if rows[-1]["path"] == LIBRARY:
-                if raises_capacity:
+                if refusal == "capacity":
                     rows[0]["content"] = "Synthetic renderer scratch text"
                     raise staged_evidence.capacity_error("max_input_bytes", 4097, 4096, stage="Coder")
+                if refusal == "screening":
+                    screen_sensitive_text(rows[-1]["content"])
+                    self.fail("the optional source should trigger the native screen")
                 return 4097
             return sum(len(row["content"].encode()) for row in rows)
 
@@ -149,15 +154,15 @@ class SemanticControls(unittest.TestCase):
             (0, (ENTRY,), (ENTRY, LIBRARY)),
             (len(sources[note].encode()), (ENTRY, note), (ENTRY, LIBRARY, note)),
         ):
-            for raises_capacity in (False, True):
-                with self.subTest(remaining=remaining, raises_capacity=raises_capacity):
+            for refusal in ("oversize", "capacity", "screening"):
+                with self.subTest(remaining=remaining, refusal=refusal):
                     with (
                         patch("code_sensei.context_components._MAX_VERIFY_BYTES", initial_reads + remaining),
                         patch.object(staged_evidence, "_read_source_blob", wraps=staged_evidence._read_source_blob) as read,
                     ):
                         result = preview_ranking(
                             request, repository=repo, native=native, raw=raw, pin=pin,
-                            measure_wire=lambda rows: measure(rows, raises_capacity=raises_capacity),
+                            measure_wire=lambda rows: measure(rows, refusal=refusal),
                         )
                     self.assertEqual((result.status, result.reason, result.paths),
                                      ("selected", "verified_preview", selected))
@@ -174,7 +179,13 @@ class SemanticControls(unittest.TestCase):
         self.assertEqual((result.required_count, result.source_bytes, result.wire_bytes),
                          (1, len(SOURCES[ENTRY].encode()), None))
 
-        for code in ("sensitive_input", "context_projection_mismatch"):
+        def mandatory_sensitive(_rows):
+            raise CodeSenseiError("sensitive_input", "Synthetic screening refusal")
+
+        result = self.preview(measure_wire=mandatory_sensitive)
+        self.assertEqual((result.status, result.reason, result.paths), ("hold", "measurement_unavailable", ()))
+
+        for code in ("sanitization_unavailable", "sanitization_restricted", "context_projection_mismatch"):
             def measure(rows, *, refusal=code):
                 if rows[-1]["path"] == LIBRARY:
                     raise CodeSenseiError(refusal, "Synthetic wire refusal")
@@ -182,6 +193,22 @@ class SemanticControls(unittest.TestCase):
 
             with self.subTest(code=code):
                 result = self.preview(measure_wire=measure)
+                self.assertEqual((result.status, result.reason, result.paths, result.wire_bytes),
+                                 ("hold", "measurement_unavailable", (), None))
+
+    def test_optional_screening_refusal_holds_when_previous_measurement_cannot_be_confirmed(self):
+        for recheck in ("screening_refusal", "different_size"):
+            with self.subTest(recheck=recheck):
+                calls = []
+
+                def measure(rows, *, outcome=recheck):
+                    calls.append(tuple(row["path"] for row in rows))
+                    if len(calls) == 2 or (len(calls) > 2 and outcome == "screening_refusal"):
+                        raise CodeSenseiError("sensitive_input", "Synthetic screening refusal")
+                    return 25 if len(calls) == 1 else 26
+
+                result = self.preview(measure_wire=measure)
+                self.assertEqual(calls, [(ENTRY,), (ENTRY, LIBRARY), (ENTRY,)])
                 self.assertEqual((result.status, result.reason, result.paths, result.wire_bytes),
                                  ("hold", "measurement_unavailable", (), None))
 
