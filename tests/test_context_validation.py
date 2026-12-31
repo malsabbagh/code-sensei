@@ -22,7 +22,7 @@ from code_sensei.staged_workflow import (
 )
 from code_sensei.store import Store
 from code_sensei.validation import digest, stage_projection_digest, stage_wire_bytes
-from test_context_components import ENTRY, LIBRARY, SOURCES, ComponentFixture
+from test_context_components import ENTRY, LIBRARY, SOURCES, ComponentFixture, component_receipt
 from test_context_selection import (
     CALLER, CONTENT, DISTRACTOR, FORBIDDEN, GRAPH, POLICY, RULE, TARGET, TEST, FixtureRanker, native, request,
 )
@@ -512,6 +512,19 @@ class ContextValidationTests(unittest.TestCase):
             self.assertEqual({row["path"]: row["content"] for row in rows}, SOURCES)
             return 4096
 
+        raw = b'["src/fixture-only.ts"]'
+        _, pin = component_receipt(fixture.payload)
+        matching_pin = replace(pin, payload_sha256=sha256(raw).hexdigest())
+        unused_measure = Mock()
+        with patch("code_sensei.context_components._sources") as read:
+            invalid = fixture.preview(raw=raw, pin=matching_pin, required=True, measure_wire=unused_measure)
+        self.assertEqual(invalid.redacted(), {
+            "status": "hold", "reason": "invalid", "files": 0, "omissions": 0, "selected": 0,
+            "source_bytes": 0, "wire_bytes": None, "effect_outcome": "not_sent",
+        })
+        read.assert_not_called()
+        unused_measure.assert_not_called()
+
         for limit in (2, 3):
             request = ContextRequest.seal({
                 **fixture.subject,
@@ -528,6 +541,11 @@ class ContextValidationTests(unittest.TestCase):
                 self.assertEqual((result.status, result.reason), expected)
                 if limit == 3:
                     self.assertEqual((result.files, result.selected, result.omissions), (2, 2, 0))
+                    self.assertEqual(result.wire_bytes, 4096)
+                    oversized = fixture.preview(payload, request=request, native=native,
+                                              measure_wire=lambda rows: measure(rows) + 1)
+                    self.assertEqual((oversized.status, oversized.reason, oversized.wire_bytes),
+                                     ("hold", "capacity", 4097))
                 with patch("code_sensei.context_components.read_exact_pinned_sources") as read:
                     for targets in ((), (LIBRARY,), (created, created)):
                         wrong = fixture.preview(payload, request=request, native=replace(native, new_targets=targets))
