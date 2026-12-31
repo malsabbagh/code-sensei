@@ -8,7 +8,7 @@ from pathlib import Path
 import re
 from typing import TypedDict
 
-from .artifact_io import read_regular, stage_regular
+from .artifact_io import read_regular, require_absent, stage_regular
 from .context_contracts import ContextRequest, PinnedFile, PinnedInventory, SelectionManifest
 from .context_preflight import _REMEDIATION, Obligation, StagePacket, preflight_context
 from .context_profiles import SelectionPlan, TaskSignals, select_context, select_snapshot_context
@@ -414,23 +414,25 @@ def _approvals(task: dict, snapshot) -> tuple[Obligation, ...]:
         return ()
     approved = {fact["id"]: fact["path"] for fact in snapshot.approved_rules}
     observed = {fact["id"]: fact["path"] for fact in snapshot.observed}
-    obligations = {
-        identifier: approved.get(identifier) for identifier in task["approved_rule_ids"]
-    }
-    obligations.update((identifier, (observed | approved).get(identifier))
-                       for identifier in task["required_fact_ids"])
+    available = observed | approved
+    obligations = {identifier: available.get(identifier) for identifier in task["required_fact_ids"]}
+    # An overlapping fact still has to satisfy the approved-rule requirement.
+    obligations.update((identifier, approved.get(identifier)) for identifier in task["approved_rule_ids"])
     return tuple(Obligation(identifier, (path,)) if path else Obligation(identifier, (), "missing")
                  for identifier, path in sorted(obligations.items()))
 
 
-def _verify_checkout(root: Path, manifest: SelectionManifest) -> None:
+def _verify_checkout(root: Path, request: ContextRequest, manifest: SelectionManifest) -> None:
     selected = (row for row in manifest.to_document()["evidence"] if row["disposition"] == "selected")
-    for row in selected:
-        try:
+    try:
+        for row in selected:
             read_regular(root, row["path"], max_bytes=row["bytes"], expected_bytes=row["bytes"],
                          expected_sha256=row["sha256"])
-        except CodeSenseiError:
-            raise _stale() from None
+        for edit in request.to_document()["edit_targets"]:
+            if edit["operation"] == "create":
+                require_absent(root, edit["path"])
+    except CodeSenseiError:
+        raise _stale() from None
 
 
 def _build_manifest(request: ContextRequest, task: dict, *, preview=None, plan=None, snapshot=None,
@@ -537,7 +539,7 @@ def context_plan(
         obligations=_approvals(data, snapshot),
     )
     if preview.manifest is not None:
-        _verify_checkout(root, preview.manifest)
+        _verify_checkout(root, request, preview.manifest)
     return ContextPlanResult(_build_manifest(request, data, preview=preview, plan=plan, snapshot=snapshot))
 
 
@@ -642,7 +644,7 @@ def context_validate(
             inventory, sources = _native_sources(root, request, paths)
         pinned = SelectionManifest(doc["selection"], request=request, inventory=inventory)
         pinned.require_ready()
-        _verify_checkout(root, pinned)
+        _verify_checkout(root, request, pinned)
         targets = tuple(edit["path"] for edit in subject["edit_targets"] if edit["operation"] == "create")
         fixed = SelectionPlan(subject["digest"], data["mode"], None, None, None, tuple(sorted(paths)), (), targets, (), ())
         checked = preflight_context(
