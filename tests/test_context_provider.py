@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from functools import partial
 from hashlib import sha256
 from pathlib import Path
+from threading import Barrier
 from time import time
 import contextlib
 import io
@@ -283,6 +285,63 @@ class ConfiguredVisibilityTests(unittest.TestCase):
         self.assertEqual(claim["run_id"], first["run_id"])
         self.assertIsNone(self.service._store.setting("configured-provider-claim:" + legacy_plan["intent_digest"]))
 
+    def reply_to_legacy_process(self, config, prepared, invocation, *, output_chunk, cancelled, spawned):
+        receipt = ProcessReceipt("synthetic-invocation", 100, 100, 101, 1234567,
+                                 sha256(self.exe.read_bytes()).hexdigest())
+        spawned(receipt)
+        output = wire({"type": "thread.started", "thread_id": "synthetic-session"},
+                      {"type": "turn.completed", "usage": {"input_tokens": 3}})
+        output_chunk("stdout", output)
+        result = Path(prepared["result_file"])
+        result.write_bytes(canonical_bytes({"bundle_digest": prepared["bundle_digest"],
+                                            "changes": {"existing.py": "value = 2\n"}}))
+        result.chmod(0o600)
+        return {"receipt": receipt.to_dict(), "root_exit_code": 0, "root_exit_observed": True,
+                "group_termination_confirmed": True, "descendant_cessation": "unknown",
+                "timed_out": False, "cancelled": False, "output_limited": False,
+                "observed_output_bytes": len(output), "termination_confirmed": False}
+
+    def test_concurrent_legacy_and_selected_runs_share_one_claim(self):
+        selected = self.choose()
+        legacy = {key: value for key, value in selected.items() if key != "context_selection"}
+        selected_plan, legacy_plan = self.prepare(selected), self.prepare(legacy)
+        self.assertNotEqual(selected_plan["intent_digest"], legacy_plan["intent_digest"])
+        at_claim = Barrier(2)
+        claim = owner._claim
+
+        def claim_together(store, record, plan, *, task):
+            at_claim.wait(timeout=10)
+            return claim(store, record, plan, task=task)
+
+        def execute(mode, request, plan, output):
+            fixture = self.fixture(plan, self.inspect_and_reply) if mode == "selected" else contextlib.nullcontext()
+            with RunService(self.root / "state") as service, fixture:
+                try:
+                    result = service.run_provider(
+                        "codex", request=request, output=str(output), operation_key=f"concurrent-{mode}",
+                        expected_plan_digest=plan["digest"],
+                        expected_configuration_digest=self.profile["configuration_digest"],
+                    )
+                except CodeSenseiError as error:
+                    return error.code
+                return result["state"]
+
+        with (patch.object(owner, "_claim", side_effect=claim_together) as claims,
+              patch.object(owner, "_process", side_effect=self.reply_to_legacy_process) as native,
+              ThreadPoolExecutor(max_workers=2) as pool):
+            selected_run = pool.submit(execute, "selected", selected, selected_plan, self.output)
+            legacy_run = pool.submit(execute, "legacy", legacy, legacy_plan, self.root / "legacy-concurrent")
+            outcomes = selected_run.result(timeout=30), legacy_run.result(timeout=30)
+
+        self.assertEqual(claims.call_count, 2)
+        self.assertIn(outcomes, (("fixture_proposal_ready", "provider_already_submitted"),
+                                 ("provider_already_submitted", "proposal_ready")))
+        self.assertEqual((len(self.calls), native.call_count),
+                         (int(outcomes[0] == "fixture_proposal_ready"), int(outcomes[1] == "proposal_ready")))
+        winner, loser = (selected_plan, legacy_plan) if self.calls else (legacy_plan, selected_plan)
+        self.assertIsNotNone(self.service._store.setting("configured-provider-claim:" + winner["intent_digest"]))
+        self.assertIsNone(self.service._store.setting("configured-provider-claim:" + loser["intent_digest"]))
+
     def test_legacy_claim_blocks_selected_retry_and_keeps_its_historical_identity(self):
         selected = self.choose()
         selected_plan = self.prepare(selected)
@@ -293,23 +352,7 @@ class ConfiguredVisibilityTests(unittest.TestCase):
             "context_policy", "read_context", "writable_outputs",
         )}))
 
-        def launch_mock(config, prepared, invocation, *, output_chunk, cancelled, spawned):
-            receipt = ProcessReceipt("synthetic-invocation", 100, 100, 101, 1234567,
-                                     sha256(self.exe.read_bytes()).hexdigest())
-            spawned(receipt)
-            output = wire({"type": "thread.started", "thread_id": "synthetic-session"},
-                          {"type": "turn.completed", "usage": {"input_tokens": 3}})
-            output_chunk("stdout", output)
-            result = Path(prepared["result_file"])
-            result.write_bytes(canonical_bytes({"bundle_digest": prepared["bundle_digest"],
-                                                "changes": {"existing.py": "value = 2\n"}}))
-            result.chmod(0o600)
-            return {"receipt": receipt.to_dict(), "root_exit_code": 0, "root_exit_observed": True,
-                    "group_termination_confirmed": True, "descendant_cessation": "unknown",
-                    "timed_out": False, "cancelled": False, "output_limited": False,
-                    "observed_output_bytes": len(output), "termination_confirmed": False}
-
-        with patch.object(owner, "_process", side_effect=launch_mock) as native:
+        with patch.object(owner, "_process", side_effect=self.reply_to_legacy_process) as native:
             first = self.execute(legacy, legacy_plan, key="legacy-original")
         native.assert_called_once()
         self.assertEqual(first["state"], "proposal_ready")
