@@ -1,14 +1,17 @@
 """Offline conformance at the owned HTTP process and sharing sinks."""
 
 import copy
-from contextlib import nullcontext, redirect_stderr, redirect_stdout
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, nullcontext, redirect_stderr, redirect_stdout
 from email.message import Message
 import io
 import json
 import os
 from pathlib import Path
+import sqlite3
 import sys
 import tempfile
+from threading import Event
 from types import SimpleNamespace
 import unittest
 from unittest import mock
@@ -19,6 +22,7 @@ from code_sensei.autofix_contract import load_request
 from code_sensei.errors import CodeSenseiError
 from code_sensei.outbound_privacy import outbound_privacy
 from code_sensei.persona_workflow import ADVISORY_KIND, DEFAULT_RECIPE_ID, OVERLAY_SCHEMA
+from code_sensei.provider_contracts import DispatchLimits, inspect_provider_usage, provider_session
 from code_sensei.session_sharing import SessionOwnershipRegistry, SharingLedger, SharingPolicy, export_selected
 from code_sensei.staged_runner import _live_cache_key, reconcile_staged_workflow, run_staged_workflow
 from code_sensei.staged_workflow import STAGE_CONFIG_SCHEMA_V2
@@ -231,8 +235,64 @@ class FinalPrivacyTests(unittest.TestCase):
             with self.assertRaises(CodeSenseiError) as caught:
                 self.dispatch()
         self.assertEqual(caught.exception.code, "outbound_privacy_grant_changed")
+        self.assertEqual(caught.exception.effect_outcome, "not_sent")
         self.assertEqual(len(peer.launches), 1)
         self.assertEqual(peer.requests, [])
+
+    def test_integrated_privacy_revocation_waiting_for_claim_keeps_gate_closed(self):
+        store, args = self.interrupted_workflow()
+        args["config"]["default_route"]["max_output_tokens"] = 128
+        args["max_repairs"] = 0
+        adapter = SimpleNamespace(resolve=lambda request: request, require_clean=_Screen.clean)
+        limits = DispatchLimits(max_calls=3, max_input_bytes=65536, max_response_bytes=65536, timeout_seconds=180)
+        marker = store.root.parent / "worker-released"
+        lock_held, claim_started, revoked = Event(), Event(), Event()
+        run_bounded = staged_api.run_bounded
+
+        def compete_for_lock():
+            with closing(sqlite3.connect(store.db_path)) as blocker:
+                blocker.execute("BEGIN IMMEDIATE")
+                lock_held.set()
+                try:
+                    self.assertTrue(claim_started.wait(timeout=4))
+                    revoked.set()
+                finally:
+                    blocker.rollback()
+
+        def observe_claim(sql):
+            if sql == "BEGIN IMMEDIATE":
+                claim_started.set()
+
+        def run(_argv, **kwargs):
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                blocker = pool.submit(compete_for_lock)
+                self.assertTrue(lock_held.wait(timeout=4))
+                store.db.set_trace_callback(observe_claim)
+                try:
+                    return run_bounded([
+                        sys.executable, "-I", "-B", "-c",
+                        "from pathlib import Path; import sys; Path(sys.argv[1]).touch()", str(marker),
+                    ], **kwargs)
+                finally:
+                    store.db.set_trace_callback(None)
+                    blocker.result(timeout=5)
+
+        with (
+            provider_session(store, run_id=args["run_id"], adapter=adapter, limits=limits),
+            outbound_privacy(_Screen(), require_clean=_Screen.clean, authorize=lambda _c, _d: not revoked.is_set()),
+            mock.patch.object(staged_api, "run_bounded", side_effect=run) as owner,
+            self.assertRaises(CodeSenseiError) as caught,
+        ):
+            run_staged_workflow(store, **args)
+
+        owner.assert_called_once()
+        self.assertTrue(revoked.is_set())
+        self.assertFalse(marker.exists())
+        self.assertEqual((caught.exception.code, caught.exception.effect_outcome),
+                         ("outbound_privacy_grant_changed", "not_sent"))
+        usage = inspect_provider_usage(store, args["run_id"])
+        self.assertEqual((usage["not_sent"], usage["held"], usage["acknowledged"]), (1, 0, 0))
+        self.assert_stage_dispatch(store, args, "plan", ("not_sent", "not_started", "not_sent", "hold", False))
 
     def test_response_refusal_is_post_send_and_does_not_retry(self):
         screen, peer = _Screen(), _HTTP(lambda _body: {"summary": EMAIL})
@@ -358,6 +418,29 @@ class FinalPrivacyTests(unittest.TestCase):
         stage = store.setting(staged_runner._ckpt_key(args["run_id"]))["stages"][key]
         self.assertEqual((stage["acknowledgment_state"], stage["execution_state"], stage["effect_certainty"],
                           stage["next_safe_action"], stage["dispatched"]), expected)
+
+    def test_standalone_privacy_projected_overflow_records_native_no_send(self):
+        store, args = self.interrupted_workflow()
+        args["config"]["default_route"]["max_input_bytes"] = 32768
+        screen = _Screen()
+        project = screen.sanitize
+
+        def expand(packet, *, native_action):
+            projected = project(packet, native_action=native_action)
+            projected["instruction"] += " synthetic padding" * 4096
+            return projected
+
+        screen.sanitize = expand
+        with mock.patch.object(staged_api, "run_bounded") as owner, outbound_privacy(screen, require_clean=screen.clean):
+            with self.assertRaises(CodeSenseiError) as caught:
+                run_staged_workflow(store, **args)
+            self.assertEqual((caught.exception.code, caught.exception.effect_outcome),
+                             ("stage_input_capacity", "not_sent"))
+            self.assertFalse(staged_runner._proven_stage_not_sent(
+                store, args["run_id"], f'{args["operation_key"]}:plan:0', caught.exception, native_dispatch=False,
+            ))
+            owner.assert_not_called()
+        self.assert_stage_dispatch(store, args, "plan", ("not_sent", "not_started", "not_sent", "hold", False))
 
     def test_advisory_privacy_revocation_at_owned_process_gate_records_not_sent(self):
         store, args = self.interrupted_workflow()

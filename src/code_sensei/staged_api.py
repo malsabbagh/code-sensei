@@ -304,6 +304,9 @@ def _exchange(
             privacy_seal.confirm(_request_surface(provider, model, request))
         if intent is not None:
             intent.begin(_api_launch(provider, model, request, timeout_seconds, maximum))
+            if privacy_seal is not None:
+                # The ledger claim can wait for a writer. Recheck before release.
+                privacy_seal.confirm(_request_surface(provider, model, request))
 
     if privacy_seal is not None or intent is not None:
         launch_options["on_spawn"] = release

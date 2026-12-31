@@ -1853,6 +1853,7 @@ def _proven_stage_not_sent(
     if privacy_enabled() and exc.code in {
         "outbound_privacy_capacity", "outbound_privacy_changed", "outbound_privacy_grant_changed",
         "outbound_privacy_rejected", "outbound_privacy_unavailable", "sanitization_rejected",
+        "stage_input_capacity",
     }:
         return True
     return exc.code in standalone_codes
