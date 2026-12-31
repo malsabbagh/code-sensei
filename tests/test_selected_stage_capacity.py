@@ -1,10 +1,13 @@
 """Pre-send capacity checks for the minimum selected stage packet."""
 
+from contextlib import nullcontext
 from dataclasses import replace
 from hashlib import sha256
+from io import BytesIO
 from types import SimpleNamespace
 from unittest import TestCase, mock
 
+from code_sensei import staged_api, staged_runner
 from code_sensei.context_contracts import ContextRequest, PinnedFile
 from code_sensei.context_preflight import Obligation
 from code_sensei.errors import CodeSenseiError
@@ -14,7 +17,6 @@ from code_sensei.staged_runner import (
     _ckpt_key,
     _format_stage_prompt,
     _packet_budget,
-    _render_context_wire,
     run_staged_workflow,
 )
 
@@ -127,6 +129,56 @@ class SelectedStageCapacityTest(TestCase):
         executor.assert_called_once()
         self.assertEqual(executor.call_args.kwargs["stage"], "ImplementationPlanner")
 
+    def test_compact_mandatory_source_counts_short_unchanged_lines_alongside_redactions(self):
+        from test_staged_runner import SelectedStageRunnerTest, _git
+
+        fixture = SelectedStageRunnerTest()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        path = "tests/test_calc.py"
+        approved = 3000
+        original = fixture.selection()
+
+        def select(target):
+            evidence = original.select(target)
+            if target.stage != "Coder":
+                return evidence
+            document = evidence.request.to_document()
+            del document["digest"]
+            document["budget"]["max_input_bytes"] = approved
+            request = ContextRequest.seal(document)
+            return replace(evidence, request=request, selection=replace(
+                evidence.selection, request_digest=request.to_document()["digest"],
+            ))
+
+        selected = replace(original, select=select)
+        for too_large, content in (
+            (True, "# café\n" * 500 + "Fixture contact: case@fixture.invalid\n"),
+            (False, 'password = "' + "synthetic private fixture text " * 500 + '"\n# small\n'),
+        ):
+            with self.subTest(too_large=too_large):
+                (fixture.repo / path).write_text(content, encoding="utf-8")
+                _git(fixture.repo, "add", path)
+                _git(fixture.repo, "commit", "-m", "Pin mixed mandatory source")
+                fixture.base = _git(fixture.repo, "rev-parse", "HEAD")
+                executor = mock.Mock(side_effect=CodeSenseiError("fixture_planner_reached", "Synthetic stop."))
+                args = fixture.args(stage_executor=executor, operation_key=f"mixed-source-{too_large}")
+                with self.assertRaises(CodeSenseiError) as caught:
+                    run_staged_workflow(fixture.store, **args, selected_context=selected)
+                if too_large:
+                    error = caught.exception
+                    self.assertEqual((error.code, error.effect_outcome), ("stage_input_capacity", "not_sent"))
+                    recovery, = error.recovery
+                    self.assertEqual((recovery["stage"], recovery["allowed_bytes"], recovery["lower_bound"]),
+                                     ("Coder", approved, True))
+                    self.assertGreater(recovery["required_bytes"], approved)
+                    executor.assert_not_called()
+                    self.assertIsNone(fixture.store.setting(_ckpt_key(args["run_id"])))
+                else:
+                    self.assertEqual(caught.exception.code, "fixture_planner_reached")
+                    executor.assert_called_once()
+                    self.assertEqual(executor.call_args.kwargs["stage"], "ImplementationPlanner")
+
     def test_known_empty_advisory_floor_uses_native_wire_for_each_transport(self):
         stage = "capacity-advisor"
         instruction = 'Advisory on "quoted" evidence.\n'
@@ -145,11 +197,9 @@ class SelectedStageCapacityTest(TestCase):
                     "budget": {"max_input_bytes": {"effective": 65_536},
                                "max_output_tokens": {"effective": 1024}},
                     "native_reasoning_effort": "medium" if provider == "openai" else None,
-                    "api_upstream": "Example" if provider == "openrouter" else None,
+                    "api_upstream": "example" if provider == "openrouter" else None,
                 }
-                wire_bytes = len(_render_context_wire(
-                    stage, route, {}, instruction, ADVISORY_OUTPUT_WIRE_SCHEMA,
-                ))
+                wire_bytes = self._empty_stage_wire_size(stage, route, instruction)
                 document = {"budget": {"max_input_bytes": wire_bytes}}
                 evidence = SimpleNamespace(request=mock.Mock())
                 evidence.request.to_document.return_value = document
@@ -168,3 +218,40 @@ class SelectedStageCapacityTest(TestCase):
                 self.assertEqual(caught.exception.code, "stage_input_capacity")
                 recovery, = caught.exception.recovery
                 self.assertEqual(recovery["required_bytes"], wire_bytes)
+
+    def _empty_stage_wire_size(self, stage, route, instruction):
+        provider = route["provider"]
+        schema = ADVISORY_OUTPUT_WIRE_SCHEMA
+        ceiling = route["budget"]["max_input_bytes"]["effective"]
+        if provider in staged_api.API_ROUTES:
+            connection = mock.Mock()
+            connection.getresponse.return_value = nullcontext(SimpleNamespace(status=429))
+
+            def observe_worker(*args, stdin, **kwargs):
+                streams = SimpleNamespace(stdin=SimpleNamespace(buffer=BytesIO(stdin)),
+                                          stdout=SimpleNamespace(buffer=BytesIO()))
+                with (mock.patch.object(staged_api, "sys", streams),
+                      mock.patch.object(staged_api.http.client, "HTTPSConnection", return_value=connection)):
+                    self.assertEqual(staged_api._http_worker(), 0)
+                raise RuntimeError("captured transport input")
+
+            prompt = f"{instruction}\n\nSTAGE_INPUT_ENVELOPE_JSON:\n{{}}\n"
+            with (mock.patch.object(staged_api, "run_bounded", side_effect=observe_worker),
+                  mock.patch.object(staged_api, "_credential", return_value="fixture-credential"),
+                  self.assertRaisesRegex(RuntimeError, "captured transport input")):
+                staged_api.dispatch_stage_api(
+                    provider, route["model"], prompt, schema, timeout_seconds=10, max_input_bytes=ceiling,
+                    output_limit=route["budget"]["max_output_tokens"]["effective"],
+                    effort=route["native_reasoning_effort"], upstream=route["api_upstream"],
+                )
+            connection.request.assert_called_once()
+            return len(connection.request.call_args.args[2])
+
+        dispatcher = staged_runner._dispatch_codex if provider == "codex" else staged_runner._dispatch_claude_code
+        with (mock.patch.object(staged_runner.shutil, "which", return_value="/fixture/cli"),
+              mock.patch.object(staged_runner, "run_bounded", side_effect=RuntimeError("captured transport input"))
+              as launched, self.assertRaisesRegex(RuntimeError, "captured transport input")):
+            dispatcher(stage=stage, model=route["model"], envelope={}, timeout_seconds=10,
+                       output_schema=schema, system_instruction=instruction, max_input_bytes=ceiling)
+        launched.assert_called_once()
+        return len(launched.call_args.kwargs["stdin"])
