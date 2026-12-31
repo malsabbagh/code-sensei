@@ -17,6 +17,7 @@ from .validation import canonical_bytes, loads, loads_stage_wire, stage_wire_byt
 
 _ALIAS = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,95}")
 _MONEY = re.compile(r"\d{1,18}(?:\.\d{1,24})?")
+_EMPTY_RATES = b'{"rates":[],"version":1}'
 _COUNTERS = {"input_tokens": "input", "cached_input_tokens": "cached_input",
              "output_tokens": "output", "reasoning_tokens": "reasoning"}
 
@@ -118,7 +119,7 @@ def provider_session(
             or type(limits) is not DispatchLimits or not callable(getattr(adapter, "resolve", None))
             or not callable(getattr(adapter, "require_clean", None)) or (policy is not None and type(policy) is not dict)):
         _refuse("provider_contract_invalid")
-    frozen_rates = canonical_bytes({"version": 1, "rates": []} if rates is None else rates)
+    frozen_rates = _EMPTY_RATES if rates is None else canonical_bytes(rates)
     _rates(loads(frozen_rates))
     token = _active.set(_Scope(adapter, store, run_id, limits, None if policy is None else canonical_bytes(policy),
                                frozen_rates))
@@ -162,8 +163,11 @@ def preflight_workflow(store: Any, run_id: str, routes: list[dict]) -> dict:
         wire = canonical_bytes(route)
         scope.approve(wire)
         routes_by_stage[route["stage"]] = _digest(wire)
-    return {"version": 1, "limits": scope.limits.to_dict(), "route_digests": routes_by_stage,
-            "policy_sha256": _digest(scope.policy or b"null"), "rates_sha256": _digest(scope.rates), "attempts": []}
+    ledger = {"version": 1, "limits": scope.limits.to_dict(), "route_digests": routes_by_stage,
+              "policy_sha256": _digest(scope.policy or b"null"), "rates_sha256": _digest(scope.rates), "attempts": []}
+    if scope.rates != _EMPTY_RATES:
+        ledger["rates_blob_sha256"] = store.put_blob(scope.rates)["sha256"]
+    return ledger
 
 
 @contextmanager
@@ -385,6 +389,21 @@ def proven_no_dispatch(store: Any, run_id: str, native_operation_id: str) -> boo
     return row is None or row["state"] == "not_sent"
 
 
+def _original_rates(store: Any, ledger: dict) -> bytes:
+    if "rates_blob_sha256" not in ledger:
+        # Older ledgers retained only a digest. Their prices cannot be recovered.
+        return _EMPTY_RATES
+    reference = ledger["rates_blob_sha256"]
+    if type(reference) is not str or reference != ledger.get("rates_sha256"):
+        _refuse("provider_contract_rate_evidence_unavailable", outcome="unknown")
+    try:
+        rates = store.get_blob(reference)
+        _rates(loads(rates))
+    except CodeSenseiError:
+        _refuse("provider_contract_rate_evidence_unavailable", outcome="unknown")
+    return rates
+
+
 def reconcile_original(store: Any, run_id: str, native_operation_id: str, *, not_sent: bool,
                        usage: dict | str = "unknown") -> None:
     """Record only an outcome already validated by the native reconciliation path."""
@@ -400,30 +419,31 @@ def reconcile_original(store: Any, run_id: str, native_operation_id: str, *, not
             _refuse("provider_contract_ledger_conflict", outcome="unknown")
         if not_sent and row.get("receipt") is not None:
             row["prior_receipt"] = row.pop("receipt")
-        _record(row, run_id, "not_sent" if not_sent else "acknowledged", usage,
-                b'{"version":1,"rates":[]}', correction=True)
+        rates = _EMPTY_RATES if not_sent else _original_rates(store, ledger)
+        _record(row, run_id, "not_sent" if not_sent else "acknowledged", usage, rates, correction=True)
         _store_document(db, run_id, ledger)
 
 
 def inspect_provider_usage(store: Any, run_id: str) -> dict:
-    """Read only current effective observations and separate measured from estimates."""
+    """Read receipt history and total only effective observations."""
     ledger = store.setting(ledger_key(run_id))
     if ledger is None:
         _refuse("provider_contract_not_found")
     rows = ledger["attempts"]
-    effective = [row["receipt"] for row in rows if row.get("receipt")]
-    estimated = [row["estimate"] for row in rows if row.get("estimate")]
+    current = [row for row in rows if row["state"] != "not_sent"]
+    effective = [row["receipt"] for row in current if row.get("receipt")]
+    estimated = [row["estimate"] for row in current if row.get("estimate")]
     with localcontext(Context(prec=80)):
         measured = sum((Decimal(row["amount"]) for row in effective if "amount" in row), Decimal(0))
         estimate = sum((Decimal(row["amount"]) for row in estimated), Decimal(0))
-    history = [event for row in rows if row["state"] != "not_sent"
+    history = [event for row in rows
                for event in (row.get("prior_receipt"), row.get("receipt")) if event is not None]
     observed_units = {key: sum(row["units"][key] for row in effective if key in row["units"])
                       for key in _COUNTERS.values() if any(key in row["units"] for row in effective)}
     return {"version": 1, "receipts": history, "effective_receipts": effective, "estimates": estimated,
             "observed_units": observed_units, "measured_usd": format(measured, "f"), "estimated_usd": format(estimate, "f"),
             "unknown_cost": sum("amount" not in row.get("receipt", {}) and "estimate" not in row
-                                for row in rows if row["state"] != "not_sent"),
+                                for row in current),
             "acknowledged": sum(row["state"] == "acknowledged" for row in rows),
             "held": sum(row["state"] in {"reserved", "in_flight", "unknown"} for row in rows),
             "not_sent": sum(row["state"] == "not_sent" for row in rows)}
