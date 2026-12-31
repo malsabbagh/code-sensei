@@ -292,6 +292,58 @@ class ContextIndexTests(unittest.TestCase):
                                        required_reads=["gateway.py", path]), selected_paths=None)
             self.assertEqual(error.exception.code, reason)
 
+    def test_discovery_only_charges_retained_text_to_source_budget(self):
+        invalid_utf8 = "invalid_utf8.py"
+        (self.root / invalid_utf8).write_bytes(b"\xff" * 64)
+        self.git("add", invalid_utf8)
+        self.git("commit", "-m", "Add optional invalid UTF-8 fixture")
+        self.commit = self.git("rev-parse", "HEAD")
+        self.tree = self.git("rev-parse", "HEAD^{tree}")
+        repo = {"id": "app", "commit": self.commit, "tree": self.tree}
+        unsupported = {"binary.py", invalid_utf8}
+        candidates = sorted(set(TEXT) | unsupported)
+        self.raw, self.grant = self.projection({**self.document, "repositories": [repo]}, paths=candidates)
+        request = self.request(read_scopes=candidates, candidates=candidates)
+        retained_bytes = sum(len(text.encode("utf-8")) for text in TEXT.values())
+
+        with patch("code_sensei.core_snapshot.MAX_RETAINED_SOURCE_BYTES", retained_bytes):
+            projected = self.read(request, selected_paths=None)
+        self.assertEqual({row["path"]: row["content"] for row in projected.sources}, TEXT)
+        self.assertTrue(all(projected.inventory.files[path] is None for path in unsupported))
+
+        with (
+            patch("code_sensei.core_snapshot.MAX_RETAINED_SOURCE_BYTES", retained_bytes - 1),
+            self.assertRaises(CodeSenseiError) as error,
+        ):
+            self.read(request, selected_paths=None)
+        self.assertEqual(error.exception.code, "stage_input_capacity")
+        recovery = error.exception.recovery[0]
+        self.assertEqual(recovery["field"], "max_source_bytes")
+        self.assertEqual(recovery["required_bytes"], retained_bytes)
+        self.assertEqual(recovery["allowed_bytes"], retained_bytes - 1)
+        self.assertTrue(recovery["lower_bound"])
+
+    def test_discovery_bounds_optional_inspection_before_reading_bodies(self):
+        with patch("code_sensei.core_snapshot._read_source_blob") as read_body:
+            with (
+                patch("code_sensei.core_snapshot._MAX_DISCOVERY_SCAN_BYTES", 1),
+                self.assertRaises(CodeSenseiError) as error,
+            ):
+                self.read(selected_paths=None)
+            self.assertEqual(error.exception.code, "stage_input_capacity")
+            recovery = error.exception.recovery[0]
+            self.assertEqual(recovery["field"], "source_scan_bytes")
+            self.assertGreater(recovery["required_bytes"], recovery["allowed_bytes"])
+            read_body.assert_not_called()
+
+            with (
+                patch("code_sensei.core_snapshot.monotonic", side_effect=(0, 31)),
+                self.assertRaises(CodeSenseiError) as error,
+            ):
+                self.read(selected_paths=None)
+            self.assertEqual(error.exception.code, "git_unavailable")
+            read_body.assert_not_called()
+
     def test_recursive_required_reads_and_nested_create(self):
         (self.root / "pkg").mkdir()
         for name in ("engine.py", "client.py"):
