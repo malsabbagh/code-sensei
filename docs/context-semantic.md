@@ -25,7 +25,10 @@ print(preview.redacted())
 The receipt must come from trusted operator input. A changed request, scope,
 graph, encoder, preprocessing identity or record requires a current approved
 receipt. Code checks every candidate blob and orders equal scores by authorized
-relative path. A hold returns no selected paths and carries only fixed
+relative path. The manifest budget counts all candidates, including excluded
+files, plus create targets. Set `max_optional_files` to limit how many optional
+files a ranking can add. The limit leaves mandatory evidence and all native
+budgets in force. A hold returns no selected paths and carries only fixed
 diagnostics. For new tasks, omit the ranking and keep the normal full-scope
 route. An explicitly required ranking holds when unavailable.
 

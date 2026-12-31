@@ -63,7 +63,7 @@ def _request(case, commit, tree, paths, mandatory):
         "task_digest": digest(case.task), "acceptance_digest": digest("fixture"),
         "stage": "Coder", "attempt": 1, "policy": {"digest": "5" * 64, "scope_digest": digest(paths)},
         "budget": {"max_source_bytes": 4096, "max_input_bytes": case.wire_limit,
-                   "max_evidence_items": len(mandatory) + 1},
+                   "max_evidence_items": len(paths)},
         "algorithms": {"selection": "optional-rank.v1", "coverage": "code-coverage.v1"},
         "read_scopes": list(case.read), "required_reads": sorted(set(mandatory) & set(case.read)),
         "write_scopes": list(case.write),
@@ -98,6 +98,7 @@ def _trial(case, root, commit, tree, files, method, scores):
 
         decision = preview_ranking(
             approved, repository=root, native=native, pin=pin, raw=raw,
+            max_optional_files=1,
             measure_wire=lambda sources: wire_bytes(
                 [Evidence(source["path"], source["content"]) for source in sources],
             ),

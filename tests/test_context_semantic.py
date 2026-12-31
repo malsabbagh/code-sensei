@@ -55,6 +55,10 @@ class SemanticControls(unittest.TestCase):
         self.assertNotIn(ENTRY, repr(result.redacted()))
         self.assertEqual(self.preview(measure_wire=lambda rows: 4000 + len(rows) * 60).paths, (ENTRY,))
         self.assertEqual(self.preview(measure_wire=lambda _: 4097).reason, "capacity")
+        self.assertEqual(self.preview(max_optional_files=0).paths, (ENTRY,))
+        self.assertEqual(self.preview(max_optional_files=1).paths, PATHS)
+        for invalid in (-1, False, 0.5):
+            self.assertEqual(self.preview(max_optional_files=invalid).status, "hold")
         self.assertEqual(self.preview(raw=None).status, "skipped")
         self.assertEqual(self.preview(raw=None, required=True).status, "hold")
         outdated = {**self.record, "schema": "code.context-rank-replay/0"}
@@ -87,6 +91,10 @@ class SemanticControls(unittest.TestCase):
                         subject, repository=self.fixture.repo, native=native, raw=raw, pin=pin,
                         measure_wire=lambda rows: sum(len(row["content"].encode()) for row in rows),
                     )
+                if condition == "item_budget":
+                    self.assertEqual((preview.status, preview.reason, preview.paths), ("hold", "capacity", ()))
+                    read.assert_not_called()
+                    continue
                 self.assertEqual((preview.status, preview.paths, preview.omitted_count),
                                  ("selected", (ENTRY,), 1))
                 self.assertEqual([call.args[1] for call in read.call_args_list], [ENTRY])
@@ -120,6 +128,7 @@ class SemanticControls(unittest.TestCase):
         commit, tree = git(repo, "rev-parse", "HEAD", "HEAD^{tree}").decode().splitlines()
         request = ContextRequest.seal({
             **self.fixture.subject, "base_commit": commit, "base_tree": tree, "candidates": sorted([*PATHS, *extra]),
+            "budget": {**self.fixture.subject["budget"], "max_evidence_items": len(PATHS) + len(extra)},
         })
         native = replace(self.fixture.native, request_digest=request.to_document()["digest"])
         sources = {**SOURCES, **extra}

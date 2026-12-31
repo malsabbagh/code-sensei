@@ -149,6 +149,7 @@ def preview_ranking(
     request: ContextRequest, *, repository: str | Path, native: SelectionPlan | None = None,
     raw: bytes | None = None, pin: FrozenRankPin | None = None, required: bool = False,
     measure_wire: Callable[[tuple[dict[str, str], ...]], int] | None = None,
+    max_optional_files: int | None = None,
 ) -> RankingPreview:
     """Apply complete-file budgets to a pinned ranking. The preview grants no effects."""
     subject = request.to_document()
@@ -157,6 +158,8 @@ def preview_ranking(
     if raw is None:
         return RankingPreview("hold" if required else "skipped", "unavailable")
     try:
+        _require(max_optional_files is None or (type(max_optional_files) is int and max_optional_files >= 0),
+                 "capacity")
         rows = _record(raw, pin, subject)
         _require(type(native) is SelectionPlan, "native_plan_unavailable")
         _selection(subject, native, [*native.required_paths, *native.optional_paths])
@@ -185,6 +188,8 @@ def preview_ranking(
             return RankingPreview("hold", "capacity", required_count=len(mandatory),
                                   omitted_count=len(records), source_bytes=count, wire_bytes=wire)
         capacity = budget["max_evidence_items"] - len(native.new_targets)
+        if max_optional_files is not None:
+            capacity = min(capacity, len(mandatory) + max_optional_files)
         for path, entry in records.items():
             if path in mandatory or not entry["score"] or len(paths) >= capacity:
                 continue
