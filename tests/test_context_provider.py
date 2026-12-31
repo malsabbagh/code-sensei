@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from functools import partial
 from hashlib import sha256
 from pathlib import Path
@@ -22,11 +23,15 @@ from code_sensei import workspace_checkpoint
 from code_sensei.api import RunService
 from code_sensei.cli import main
 from code_sensei.context_contracts import ContextRequest, PinnedFile, PinnedInventory, SelectionManifest
+from code_sensei.context_preflight import StagePacket, _project
 from code_sensei.errors import CodeSenseiError
 from code_sensei.local_provider_tasks import validate_plan
 from code_sensei.process import ProcessReceipt
+from code_sensei.sanitization import SanitizationSession
+from code_sensei.staged_api import _request
+from code_sensei.staged_evidence import StageInputBudget, project_source_batches
 from code_sensei.store import Store
-from code_sensei.validation import canonical_bytes, digest
+from code_sensei.validation import canonical_bytes, digest, stage_projection_digest
 from test_local_provider_adapters import configuration, wire
 
 OMITTED = "privacy-canary-synthetic-only"
@@ -186,6 +191,8 @@ class ConfiguredVisibilityTests(unittest.TestCase):
             expected = snapshot["content"].encode("utf-8")
             self.assertEqual((workspace / path).read_bytes(), expected)
             self.assertEqual(self.git(workspace, "show", f"HEAD:{path}", raw=True), expected)
+        self.assertEqual((workspace / "existing.py").read_bytes(), ORIGINAL.encode("utf-8"))
+        self.assertEqual(self.git(workspace, "show", "HEAD:existing.py", raw=True), ORIGINAL.encode("utf-8"))
         self.assertNotIn(OMITTED.encode(), prompt)
         self.assertNotIn(REFERENCE_MAIL.encode(), prompt)
         self.assertNotIn(PAST.encode(), prompt)
@@ -556,6 +563,56 @@ class ConfiguredVisibilityTests(unittest.TestCase):
 
 
 @unittest.skipUnless(os.name == "posix", "Workspace owner requires POSIX")
+class StagedContextWireTests(unittest.TestCase):
+    def test_native_render_rejects_same_sized_source_substitution(self):
+        from code_sensei.staged_runner import _format_stage_prompt
+
+        stage = "ImplementationPlanner"
+        subject = {"stage": stage, "repo": "fixture", "base_commit": "a" * 40}
+        source = 'caption = "café"\n'
+        rows = [{"path": "sample.py", "content": source, "sha256": sha256(source.encode()).hexdigest()}]
+        limit = 8192
+        budget = StageInputBudget(limit)
+
+        def project(snippets, _targets, _session, _budget):
+            pages, coverage = project_source_batches(snippets)
+            envelope = {
+                "stage": stage,
+                "subject": {"repo": subject["repo"], "base": subject["base_commit"]},
+                "payload": {"source_snippets": pages, "source_coverage": coverage},
+            }
+            return {**envelope, "request_digest": stage_projection_digest(envelope)}
+
+        def wire_for(envelope, provider):
+            prompt = _format_stage_prompt(stage, envelope, system_instruction="Review the sample.")
+            if provider == "codex":
+                return prompt.encode("utf-8")
+            body = _request(provider, "fixture-model", prompt, {}, output_limit=None,
+                            effort=None, upstream="fixture" if provider == "openrouter" else None)
+            return json.dumps(body, ensure_ascii=True, indent=2).encode("utf-8")
+
+        for provider in ("codex", "openai", "gemini", "openrouter", "cloud-ollama"):
+            with self.subTest(provider=provider):
+                def render(envelope):
+                    return wire_for(envelope, provider)
+
+                packet = StagePacket(provider, budget, project, render)
+                session = SanitizationSession(task_scope="fixture")
+                final, _ = _project(subject, packet, session, rows, (), limit)
+                self.assertEqual(final.envelope, project(rows, (), session, budget))
+
+                def substitute(envelope):
+                    modified = project([{**rows[0], "content": source.replace("café", "bafé")}], (), session, budget)
+                    rendered = wire_for(modified, provider)
+                    self.assertEqual(len(rendered), len(render(envelope)))
+                    return rendered
+
+                with self.assertRaises(CodeSenseiError) as refused:
+                    _project(subject, replace(packet, render=substitute), session, rows, (), limit)
+                self.assertEqual((refused.exception.code, refused.exception.effect_outcome),
+                                 ("context_projection_mismatch", "not_sent"))
+
+
 class WorkspacePrivacyMarkerTests(unittest.TestCase):
     def test_existing_marker_blocks_export_without_loading_staged_runner(self):
         with tempfile.TemporaryDirectory() as directory:
