@@ -18,7 +18,7 @@ import unittest
 from unittest import mock
 import uuid
 
-from code_sensei import autofix, local_provider_runtime, staged_api, staged_cli, staged_runner
+from code_sensei import autofix, local_provider_runtime, staged_api, staged_cli, staged_evidence, staged_runner
 from code_sensei.autofix_contract import load_request
 from code_sensei.errors import CodeSenseiError
 from code_sensei.outbound_privacy import (
@@ -194,6 +194,69 @@ class FinalPrivacyTests(unittest.TestCase):
             self.assertIn(first.encode(), data)
             self.assertNotIn(fourth.encode(), data)
         self.assertEqual(stdout.getvalue() + stderr.getvalue(), "")
+
+    def test_staged_privacy_projects_a_value_split_across_source_pages(self):
+        stage = "ImplementationPlanner"
+        source = "x" * (64 - len(IDENTIFIER) // 2) + IDENTIFIER + "\n"
+        other = "keep unchanged α\n"
+        source_hash = staged_runner._sha256_text(source)
+        other_hash = staged_runner._sha256_text(other)
+        with mock.patch.object(staged_evidence, "DEFAULT_SOURCE_BYTES", 64):
+            for compact in (False, True):
+                with self.subTest(compact=compact):
+                    pages, coverage = staged_evidence.project_source_batches([
+                        {"path": "src/main.py", "content": source, "sha256": source_hash},
+                        {"path": "src/other.py", "content": other, "sha256": other_hash},
+                    ], compact_coverage=compact)
+                    self.assertEqual(coverage["entries"][0]["stop"], 2)
+                    self.assertTrue(all(IDENTIFIER not in row["content"] for row in pages))
+                    envelope = {"stage": stage, "payload": {
+                        "source_snippets": pages, "source_coverage": coverage,
+                    }}
+                    envelope["request_digest"] = staged_runner.stage_projection_digest(envelope)
+                    original = copy.deepcopy(envelope)
+                    peer, screen = _HTTP(), _Screen()
+
+                    def dispatch(candidate=envelope, **options):
+                        return staged_runner._dispatch_api(
+                            provider="openai", stage=stage, model=MODELS["openai"], envelope=candidate,
+                            timeout_seconds=5, output_schema=SCHEMA, **options,
+                        )
+
+                    with (outbound_privacy(screen, require_clean=screen.clean),
+                          mock.patch.object(staged_api, "run_bounded", side_effect=peer.run)):
+                        malformed = copy.deepcopy(envelope)
+                        malformed["payload"]["source_coverage"]["entries"][0]["stop"] = 1
+                        with self.assertRaises(CodeSenseiError) as missing_page:
+                            dispatch(malformed)
+                        self.assertEqual((missing_page.exception.code, missing_page.exception.effect_outcome),
+                                         ("context_projection_mismatch", "not_sent"))
+                        with self.assertRaises(CodeSenseiError) as refused:
+                            dispatch(allow_privacy_projection=False)
+                        self.assertEqual((refused.exception.code, refused.exception.effect_outcome),
+                                         ("outbound_privacy_rejected", "not_sent"))
+                        self.assertEqual(peer.launches, [])
+                        dispatch()
+                        alias = screen.aliases[IDENTIFIER]
+
+                    self.assertEqual(envelope, original)
+                    (_, _, wire, _), = peer.requests
+                    outbound = json.loads(json.loads(wire)["input"].split("STAGE_INPUT_ENVELOPE_JSON:\n", 1)[1])
+                    digest = outbound.pop("request_digest")
+                    self.assertEqual(digest, staged_runner.stage_projection_digest(outbound))
+                    self.assertNotEqual(digest, original["request_digest"])
+                    projected = outbound["payload"]
+                    entries = projected["source_coverage"]["entries"]
+                    self.assertEqual([entry["source_sha256"] for entry in entries], [source_hash, other_hash])
+                    expected_sources = [source.replace(IDENTIFIER, alias), other]
+                    for entry, expected in zip(entries, expected_sources, strict=True):
+                        rows = projected["source_snippets"][entry["start"]:entry["stop"]]
+                        self.assertEqual("".join(row["content"] for row in rows), expected)
+                        self.assertEqual(entry["bytes"], len(expected.encode()))
+                        self.assertEqual(entry.get("projected_sha256", entry["source_sha256"]),
+                                         staged_runner._sha256_text(expected))
+                        for row in rows:
+                            self.assertEqual(row["sha256"], staged_runner._sha256_text(row["content"]))
 
     def test_copied_context_refuses_during_and_after_privacy_teardown(self):
         screen = _Screen()
