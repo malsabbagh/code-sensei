@@ -77,8 +77,29 @@ def _pins(rows: Any) -> dict[str, dict]:
     return result
 
 
-def _parse(raw: bytes, grant: dict, roots: dict) -> tuple[dict, dict, dict]:
+def _checked_grant(grant: dict, roots: dict) -> tuple[dict, dict]:
     _closed(grant, _GRANT)
+    _require(all(_matches(_ID, grant[key]) for key in ("producer", "extractor")))
+    _require(all(_matches(_SHA, grant[key]) for key in ("scope_digest", "policy_digest", "snapshot_digest")))
+    expected = _pins(grant["repositories"])
+    _require(type(roots) is dict and roots.keys() == expected.keys(), "denied")
+    _require(type(grant["paths"]) is dict and grant["paths"].keys() == expected.keys(), "denied")
+    allowed = {}
+    for repo, paths in grant["paths"].items():
+        _require(type(paths) is list and len(paths) <= 4096 and all(map(_wire_path, paths)))
+        _require(len(set(paths)) == len(paths))
+        allowed[repo] = set(paths)
+    for paths in allowed.values():
+        for path in paths:
+            try:
+                safe_relative(path)
+            except CodeSenseiError:
+                raise _Refusal("denied") from None
+    return expected, allowed
+
+
+def _parse(raw: bytes, grant: dict, roots: dict) -> tuple[dict, dict, dict]:
+    expected, allowed = _checked_grant(grant, roots)
     _require(type(raw) is bytes)
     try:
         snapshot = loads(raw)
@@ -87,11 +108,9 @@ def _parse(raw: bytes, grant: dict, roots: dict) -> tuple[dict, dict, dict]:
     if snapshot.get("schema") != _SCHEMA:
         raise _Refusal("incompatible" if type(snapshot.get("schema")) is str else "invalid")
     _closed(snapshot, _SNAPSHOT)
-    for record in (snapshot, grant):
-        _require(all(_matches(_ID, record[key]) for key in ("producer", "extractor")))
-        _require(all(_matches(_SHA, record[key]) for key in ("scope_digest", "policy_digest")))
+    _require(all(_matches(_ID, snapshot[key]) for key in ("producer", "extractor")))
+    _require(all(_matches(_SHA, snapshot[key]) for key in ("scope_digest", "policy_digest")))
     pins = _pins(snapshot["repositories"])
-    expected = _pins(grant["repositories"])
     _require(_matches(_SHA, snapshot["digest"]) and _matches(_SHA, grant["snapshot_digest"]))
     _require(snapshot["digest"] == _wire_hash(snapshot, "digest"))
     _require(snapshot["digest"] == grant["snapshot_digest"], "stale")
@@ -100,13 +119,6 @@ def _parse(raw: bytes, grant: dict, roots: dict) -> tuple[dict, dict, dict]:
     _require(all(snapshot[key] == grant[key] for key in ("scope_digest", "policy_digest")), "denied")
     _require(pins.keys() == expected.keys(), "denied")
     _require(pins == expected, "stale")
-    _require(type(roots) is dict and roots.keys() == expected.keys(), "denied")
-    _require(type(grant["paths"]) is dict and grant["paths"].keys() == expected.keys(), "denied")
-    allowed = {}
-    for repo, paths in grant["paths"].items():
-        _require(type(paths) is list and len(paths) <= 4096 and all(map(_wire_path, paths)))
-        _require(len(set(paths)) == len(paths))
-        allowed[repo] = set(paths)
     facts, omissions = snapshot["facts"], snapshot["omissions"]
     _require(type(facts) is list and len(facts) <= 2048 and type(omissions) is int and 0 <= omissions <= 1_000_000)
     _require(snapshot["redaction"] == "passed", "denied")
@@ -126,10 +138,6 @@ def _parse(raw: bytes, grant: dict, roots: dict) -> tuple[dict, dict, dict]:
         _require(_matches(_SHA, fact["evidence_digest"]) and _matches(_SHA, identifier)
                  and identifier > previous and identifier == _wire_hash(fact, "id"))
         _require(path in allowed[repo], "denied")
-        try:
-            safe_relative(path)
-        except CodeSenseiError:
-            raise _Refusal("denied") from None
         previous = identifier
     return snapshot, pins, allowed
 
@@ -230,13 +238,8 @@ def _required_sources(subject: dict, root: Path, tree: str, paths: set[str]) -> 
     return {path: kind for path, kind in entries.items() if path in subject["candidates"]}
 
 
-def read_context_snapshot(
-    request: ContextRequest, raw: bytes | None, *, grant: dict | None, root: str | Path,
-    selected_paths: set[str], required_fact_ids: frozenset[str] = frozenset(),
-    approved_rule_ids: frozenset[str] = frozenset(),
-) -> ContextSnapshot:
-    """Project a grant-bound subset into Code's native staged source inventory."""
-    subject = request.to_document()
+def _context_projection(subject: dict, raw: bytes | None, grant: dict | None,
+                        root: str | Path) -> tuple[dict, dict, set[str]]:
     index = subject["index"]
     _require(subject["mode"] == "selected" and index is not None, "not_requested")
     _require(raw is not None and grant is not None, "unavailable")
@@ -248,7 +251,21 @@ def read_context_snapshot(
     _require(snapshot["scope_digest"] == subject["policy"]["scope_digest"]
              and snapshot["policy_digest"] == subject["policy"]["digest"], "denied")
     candidates = set(subject["candidates"])
-    _require(selected_paths <= allowed[repo] <= candidates, "denied")
+    _require(allowed[repo] <= candidates, "denied")
+    return snapshot, pins[repo], allowed[repo]
+
+
+
+def read_context_snapshot(
+    request: ContextRequest, raw: bytes | None, *, grant: dict | None, root: str | Path,
+    selected_paths: set[str], required_fact_ids: frozenset[str] = frozenset(),
+    approved_rule_ids: frozenset[str] = frozenset(),
+) -> ContextSnapshot:
+    """Project a grant-bound subset into Code's native staged source inventory."""
+    subject = request.to_document()
+    snapshot, pin, allowed = _context_projection(subject, raw, grant, root)
+    repo, commit, tree = (pin[key] for key in ("id", "commit", "tree"))
+    _require(selected_paths <= allowed, "denied")
     _require(all(_matches(_SHA, item) for item in required_fact_ids | approved_rule_ids))
     if snapshot["coverage"] != "complete" and required_fact_ids:
         raise _required_fact_error()
@@ -267,7 +284,7 @@ def read_context_snapshot(
         raise _required_fact_error()
 
     with isolated_git():
-        checkout = _root(root, pins[repo])
+        checkout = _root(root, pin)
         try:
             entries = _required_sources(subject, checkout, tree, selected_paths)
             sources = _sources(checkout, tree, selected_paths, facts, subject["budget"]["max_source_bytes"])
