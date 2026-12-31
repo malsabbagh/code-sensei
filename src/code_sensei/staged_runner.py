@@ -1995,11 +1995,12 @@ def _proven_stage_not_sent(
     store: Any, run_id: str, attempt_id: str, exc: CodeSenseiError, *,
     native_dispatch: bool, standalone_codes: tuple[str, ...] = (),
 ) -> bool:
-    if not native_dispatch or exc.effect_outcome != "not_sent":
+    runner_rejected = isinstance(exc, _StageSanitizationRejected)
+    if exc.effect_outcome != "not_sent" or (not native_dispatch and not runner_rejected):
         return False
     if integration_enabled():
         return proven_no_dispatch(store, run_id, attempt_id)
-    if isinstance(exc, (StageApiNotSent, _StageSanitizationRejected)):
+    if runner_rejected or isinstance(exc, StageApiNotSent):
         return True
     # The native API reports these failures as not_sent only before
     # dispatch or when the process owner proves the gate stayed closed.
@@ -3126,10 +3127,11 @@ def _confirm_staged_report(seal, report: dict[str, Any]) -> None:
 
 
 def _release_staged_replay(store: Any, run_id: str, report: dict[str, Any]) -> dict[str, Any]:
-    if staged_run_requires_privacy(store, run_id):
-        if not privacy_enabled():
-            _refuse("outbound_privacy_recovery_required", "Protected replay requires current report authorization.",
-                    effect_outcome="known")
+    scoped = privacy_enabled()
+    if staged_run_requires_privacy(store, run_id) and not scoped:
+        _refuse("outbound_privacy_recovery_required", "Protected replay requires current report authorization.",
+                effect_outcome="known")
+    if scoped:
         bind_privacy_task("staged-run", run_id)
         seal = verify_packet(report, channel="report", destination="local-review", outcome="known")
         _confirm_staged_report(seal, report)
