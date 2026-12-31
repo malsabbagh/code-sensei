@@ -306,9 +306,19 @@ def _qa_failure(subject, reference, observed, report):
             or check["expected"] == check["observed"]):
         _refuse("repair_finding_unavailable")
     payload = check["observed"]
-    location = payload.get("location", {"path": payload.get("repair_path")}) if type(payload) is dict else None
-    return _failure(subject, "qa", reference.identifier, location, check["expected"], payload,
-                    reference.observation_digest, "native_peer_verifier")
+    location = payload.get("location", {"path": payload.get("repair_path")}) if type(payload) is dict else {}
+    expected = check["expected"]
+    compared = payload
+    expected_location = expected.get("location") if type(expected) is dict else None
+    if (type(location) is dict and "line" in location
+            and type(expected_location) is dict and "line" not in expected_location):
+        # A reported source coordinate is diagnostic unless the check expects it.
+        compared = {**payload, "location": {key: value for key, value in location.items() if key != "line"}}
+    fingerprint = _assertion_fingerprint(
+        [contract["obligation_id"]], location if type(location) is dict else {}, expected, compared,
+    )
+    return _failure(subject, "qa", reference.identifier, location, expected, payload,
+                    reference.observation_digest, "native_peer_verifier", assertion_fingerprint=fingerprint)
 
 
 def _walk_paths(seeds, links, allowed):
