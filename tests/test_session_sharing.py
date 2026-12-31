@@ -2,15 +2,16 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 import hashlib
 import os
 from threading import Event
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from code_sensei.errors import CodeSenseiError
+from code_sensei.outbound_privacy import outbound_privacy
 from code_sensei.session_sharing import (
     RETRACTION_DISCLOSURE,
     SelectedContent,
@@ -253,6 +254,44 @@ class SessionSharingTests(unittest.TestCase):
         self.assertIn("expired", str(refused.exception))
         self.assertEqual(ledger.entries(), ())
         self.assertIsNone(ownership.owner_of(grant.source_identity.session_id))
+
+    @unittest.skipUnless(os.name == "posix", "Requires POSIX file locking")
+    def test_privacy_grant_withdrawn_while_waiting_for_ledger_lock_refuses_export(self):
+        data = b"clean handoff text"
+        ledger = self._durable_ledger()
+        writer_waiting = Event()
+        withdrawn = Event()
+        real_lock = ledger._locked
+        backend = Mock()
+        backend.sanitize.side_effect = lambda packet, *, native_action: packet
+
+        @contextmanager
+        def observed_lock():
+            writer_waiting.set()
+            with real_lock():
+                yield
+
+        def export():
+            with outbound_privacy(nullcontext(backend), require_clean=Mock(return_value=None),
+                                  authorize=lambda _channel, _destination: not withdrawn.is_set()):
+                return export_selected(
+                    policy=SharingPolicy(enabled=True, approved_destinations=frozenset({"dest-alpha"})),
+                    grant=_grant(data), payloads={"art-1": data}, target_cli_name="claude-code",
+                    target_cli_version="2.0.0", requested_destination="dest-alpha", requested_owner="owner-alice",
+                    worker_id="worker-1", ownership=SessionOwnershipRegistry(), ledger=ledger, now_utc=_NOW,
+                )
+
+        with ThreadPoolExecutor(max_workers=1) as pool, patch.object(ledger, "_locked", observed_lock):
+            with real_lock():
+                future = pool.submit(export)
+                self.assertTrue(writer_waiting.wait(timeout=5))
+                self.assertFalse(future.done())
+                withdrawn.set()
+            with self.assertRaises(CodeSenseiError) as refused:
+                future.result(timeout=5)
+        self.assertEqual(refused.exception.code, "outbound_privacy_grant_changed")
+        self.assertEqual(refused.exception.effect_outcome, "not_sent")
+        self.assertEqual(ledger.entries(), ())
 
     def test_expiry_revocation_destination_and_digest_mismatch(self):
         data = b"artifact body"

@@ -21,12 +21,13 @@ from __future__ import annotations
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
+from functools import partial
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
-from typing import Any, Iterator, Literal, Mapping, Sequence
+from typing import Any, Callable, Iterator, Literal, Mapping, Sequence
 import uuid
 
 try:
@@ -37,7 +38,14 @@ except ImportError:  # pragma: no cover - Windows fallback
 from .execution_modes import base_disclosure, redact_secrets, refuse
 from .paths import safe_relative
 from .errors import CodeSenseiError
-from .outbound_privacy import bind_privacy_task, privacy_enabled, project_packet, refuse_opaque_outbound, verify_packet
+from .outbound_privacy import (
+    VerifiedPacket,
+    bind_privacy_task,
+    privacy_enabled,
+    project_packet,
+    refuse_opaque_outbound,
+    verify_packet,
+)
 from .sanitization import SanitizationSession, sanitize_outbound_call
 from .validation import MAX_DOCUMENT_BYTES, canonical_bytes, digest, loads_stage_wire, screen_sensitive
 
@@ -277,6 +285,7 @@ class SharingLedger:
         _refresh_first: bool = True,
         _export_expires_at: datetime | None = None,
         _now_utc: datetime | None = None,
+        _confirm_export: Callable[[], None] | None = None,
     ) -> LedgerEntry:
         with self._locked():
             if _refresh_first:
@@ -309,10 +318,13 @@ class SharingLedger:
                 retraction_note=retraction_note,
                 entry_digest=digest(body),
             )
-            if event == "exported" and _export_expires_at is not None:
-                current = datetime.now(timezone.utc) if _now_utc is None else _now_utc
-                if current >= _export_expires_at:
-                    refuse("execution_sharing_unauthorized", "Session sharing grant has expired.")
+            if event == "exported":
+                if _confirm_export is not None:
+                    _confirm_export()
+                if _export_expires_at is not None:
+                    current = datetime.now(timezone.utc) if _now_utc is None else _now_utc
+                    if current >= _export_expires_at:
+                        refuse("execution_sharing_unauthorized", "Session sharing grant has expired.")
             self._entries.append(entry)
             self._persist()
             return entry
@@ -615,8 +627,10 @@ def export_selected(
         }
         if active_sanitizer is not None:
             result["sanitization"] = active_sanitizer.report()
+        confirm_export = None
         if privacy_enabled():
-            _screen_export(result, secrets=secrets, allow_changes=sanitize_and_continue)
+            sealed = _screen_export(result, secrets=secrets, allow_changes=sanitize_and_continue)
+            confirm_export = partial(sealed.confirm, result)
 
         entry = ledger.record(
             event="exported",
@@ -628,6 +642,7 @@ def export_selected(
             timestamp=now_iso,
             _export_expires_at=expires,
             _now_utc=now_utc,
+            _confirm_export=confirm_export,
         )
     except BaseException:
         if grant.mode == "native-continuation" and not already_owned_by_caller:
@@ -638,7 +653,7 @@ def export_selected(
 
 
 
-def _screen_export(result: dict, *, secrets: Sequence[str | bytes], allow_changes: bool) -> None:
+def _screen_export(result: dict, *, secrets: Sequence[str | bytes], allow_changes: bool) -> VerifiedPacket:
     destination = result["destination"]
     items = result["items"]
     contents = []
@@ -661,4 +676,4 @@ def _screen_export(result: dict, *, secrets: Sequence[str | bytes], allow_change
     screen_sensitive(result)
     sealed = verify_packet(result, channel="session-handoff", destination=destination, max_bytes=MAX_DOCUMENT_BYTES)
     assert sealed is not None
-    sealed.confirm(result)
+    return sealed
