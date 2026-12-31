@@ -267,10 +267,11 @@ class SessionSharingTests(unittest.TestCase):
         backend.sanitize.side_effect = lambda packet, *, native_action: packet
 
         @contextmanager
-        def observed_lock():
-            writer_waiting.set()
-            with real_lock():
-                yield
+        def observed_lock(*, blocking=True):
+            if blocking:
+                writer_waiting.set()
+            with real_lock(blocking=blocking) as acquired:
+                yield acquired
 
         def export():
             with outbound_privacy(nullcontext(backend), require_clean=Mock(return_value=None),
@@ -295,6 +296,61 @@ class SessionSharingTests(unittest.TestCase):
         self.assertEqual(ledger.entries(), ())
 
     @unittest.skipUnless(os.name == "posix", "Requires POSIX file locking")
+    def test_final_privacy_authorization_can_revoke_the_ledger_grant(self):
+        data = b"clean handoff text"
+        grant = _grant(data)
+        ledger = self._durable_ledger()
+        backend = Mock()
+        backend.sanitize.side_effect = lambda packet, *, native_action: packet
+        real_lock = ledger._locked
+        writer_held = False
+        receipt_verified = False
+        receipt_checks = 0
+
+        @contextmanager
+        def observed_lock(**options):
+            nonlocal writer_held
+            # Make a regression fail instead of blocking forever on its own lock.
+            self.assertFalse(writer_held, "Authorization tried to reacquire the ledger writer lock")
+            with real_lock(**options) as acquired:
+                writer_held = True
+                try:
+                    yield acquired
+                finally:
+                    writer_held = False
+
+        def require_clean(packet, *, policy, native_action):
+            nonlocal receipt_verified
+            if packet.get("kind") == "authorized_session_export":
+                receipt_verified = True
+
+        def authorize(_channel, _destination):
+            nonlocal receipt_checks
+            if receipt_verified:
+                receipt_checks += 1
+                if receipt_checks == 2:
+                    ledger.revoke(grant, revoked_by="owner-alice", reason="withdrawn", at=_CREATED)
+            return True
+
+        with (
+            patch.object(ledger, "_locked", observed_lock),
+            outbound_privacy(nullcontext(backend), require_clean=require_clean, authorize=authorize),
+            self.assertRaises(CodeSenseiError) as refused,
+        ):
+            export_selected(
+                policy=SharingPolicy(enabled=True, approved_destinations=frozenset({"dest-alpha"})),
+                grant=grant, payloads={"art-1": data}, target_cli_name="claude-code", target_cli_version="2.0.0",
+                requested_destination="dest-alpha", requested_owner="owner-alice", worker_id="worker-1",
+                ownership=SessionOwnershipRegistry(), ledger=ledger, now_utc=_NOW,
+            )
+
+        self.assertEqual(receipt_checks, 2)
+        self.assertEqual(refused.exception.code, "execution_sharing_unauthorized")
+        self.assertEqual(refused.exception.effect_outcome, "not_sent")
+        self.assertTrue(ledger.is_revoked(grant.grant_id))
+        self.assertEqual([entry.event for entry in ledger.entries()], ["revoked"])
+
+    @unittest.skipUnless(os.name == "posix", "Requires POSIX file locking")
     def test_contended_export_returns_the_verified_packet_and_its_ledger_receipt(self):
         data = b"clean handoff text"
         ledger = self._durable_ledger()
@@ -309,10 +365,11 @@ class SessionSharingTests(unittest.TestCase):
                 verified.append(stage_wire_bytes(packet))
 
         @contextmanager
-        def observed_lock():
-            writer_waiting.set()
-            with real_lock():
-                yield
+        def observed_lock(*, blocking=True):
+            if blocking:
+                writer_waiting.set()
+            with real_lock(blocking=blocking) as acquired:
+                yield acquired
 
         def export():
             with outbound_privacy(nullcontext(backend), require_clean=require_clean):
