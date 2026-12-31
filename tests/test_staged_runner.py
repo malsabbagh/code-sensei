@@ -1475,6 +1475,43 @@ if stage == "Coder" and (Path(__file__).parent / "exit-nonzero").exists():
                                  ("outbound_privacy_unavailable", "not_sent"))
                 transport.assert_not_called()
 
+    def test_plain_api_records_prelaunch_staging_failure_as_not_sent(self):
+        from code_sensei import staged_api
+        from code_sensei.staged_runner import _ckpt_key
+
+        repo, base = _init_repo(self.root)
+        route = {
+            "provider": "openai", "model": "gpt-6.2-sol",
+            "profile_id": staged_api.API_ROUTES["openai"].profile,
+            "qualified": True, "route_mode": "live_provider", "capabilities": ["plan", "edit", "review"],
+        }
+        config = {"schema": STAGE_CONFIG_SCHEMA_V2, "default_route": route}
+        run_id = str(uuid.uuid4())
+        directory = mock.Mock(side_effect=OSError("synthetic staging failure"))
+        with (
+            mock.patch.dict(os.environ, {"OPENAI_API_KEY": "synthetic-fixture-credential"}),
+            mock.patch.object(staged_api, "tempfile", mock.Mock(TemporaryDirectory=directory)),
+            mock.patch.object(staged_api, "run_bounded") as owner,
+            self.assertRaises(CodeSenseiError) as caught,
+        ):
+            run_staged_workflow(self.store, repository=repo, base_commit=base, config=config, task=_task(),
+                                run_id=run_id, operation_key="plain-api-staging")
+
+        directory.assert_called_once()
+        owner.assert_not_called()
+        self.assertEqual((caught.exception.code, caught.exception.effect_outcome),
+                         ("stage_provider_staging_failed", "not_sent"))
+        with Store(self.root / "state") as reopened:
+            journal = reopened.setting(_ckpt_key(run_id))
+        stage = journal["stages"]["plan"]
+        self.assertEqual(
+            (stage["acknowledgment_state"], stage["execution_state"], stage["effect_certainty"],
+             stage["next_safe_action"], stage["dispatched"]),
+            ("not_sent", "not_started", "not_sent", "hold", False),
+        )
+        self.assertEqual(stage["reason"], "stage_provider_staging_failed")
+        self.assertEqual(journal["counters"]["model_calls"], 0)
+
     def test_standalone_privacy_api_staging_and_cleanup_have_distinct_checkpoints(self):
         from code_sensei import staged_api
         from code_sensei.outbound_privacy import outbound_privacy

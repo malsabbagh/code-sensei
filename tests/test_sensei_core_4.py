@@ -772,6 +772,54 @@ class CoreProviderTests(unittest.TestCase):
                 self.assertNotIn(EMAIL, json.dumps(ledger))
                 self.assertNotIn("fixture-canary-only", json.dumps(ledger))
 
+    def test_integrated_api_rechecks_response_grant_after_acknowledgment(self):
+        from code_sensei.outbound_privacy import outbound_privacy
+
+        withheld = "synthetic withheld response"
+        peer = _HTTP(lambda body: {**_staged_answer(body), "summary": withheld})
+        privacy = _Screen()
+        finish = Intent.finish
+        revoked = False
+
+        def reply_with_usage(provider, model, output):
+            return {**_reply(provider, model, output),
+                    "usage": {"input_tokens": 31, "output_tokens": 7, "total_tokens": 38}}
+
+        def settle_then_revoke(intent, state, usage="unknown"):
+            nonlocal revoked
+            finish(intent, state, usage)
+            if state == "acknowledged":
+                revoked = True
+
+        with (
+            self._scope(),
+            outbound_privacy(privacy, require_clean=privacy.clean,
+                             authorize=lambda channel, _destination: channel != "model-response" or not revoked),
+            mock.patch("test_sensei_core_3._reply", side_effect=reply_with_usage),
+            mock.patch.object(Intent, "finish", settle_then_revoke),
+            mock.patch.object(staged_api, "run_bounded", side_effect=_owner(peer)),
+        ):
+            with self.assertRaises(CodeSenseiError) as caught:
+                run_staged_workflow(self.store, **self._run_args())
+            self.assertEqual(len(peer.requests), 1)
+            self.assertEqual((caught.exception.code, caught.exception.effect_outcome),
+                             ("outbound_privacy_grant_changed", "known"))
+            with self.assertRaises(CodeSenseiError) as repeated:
+                run_staged_workflow(self.store, **self._run_args())
+            self.assertEqual(repeated.exception.code, "outbound_privacy_recovery_required")
+
+        self.assertTrue(revoked)
+        self.assertEqual(len(peer.requests), 1)
+        with Store(self.store.root) as reopened:
+            report = inspect_provider_usage(reopened, self.run)
+            ledger = reopened.setting(ledger_key(self.run))
+            journal = reopened.setting(_ckpt_key(self.run))
+            self.assertIsNone(reopened.setting(_live_run_key(self.run)))
+        self.assertEqual((report["acknowledged"], report["held"], report["not_sent"]), (1, 0, 0))
+        self.assertEqual(report["observed_units"], {"input": 31, "output": 7})
+        self.assertNotIn("wire_blob_sha", journal["stages"]["plan"])
+        self.assertNotIn(withheld, json.dumps([caught.exception.to_dict(), ledger, journal]))
+
     def test_native_checkpoint_retains_proven_not_sent(self):
         with self._scope(), mock.patch.object(staged_api, "_credential", side_effect=CodeSenseiError("fixture_auth", "missing")), \
                 mock.patch.object(staged_api, "run_bounded") as transport, self.assertRaises(CodeSenseiError) as caught:
