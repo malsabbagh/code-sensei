@@ -93,6 +93,21 @@ class ContextBenchmarkTests(unittest.TestCase):
         self.assertTrue(observed["value_preserved"])
         self.assertFalse(observed["passed"])
 
+    def test_retry_oracle_requires_immediate_propagation_of_non_timeout_failure(self):
+        from evaluation.fixtures import LOOP, RETRY_LOOP, revisions
+        from evaluation.oracle import retry
+
+        initial, latest = revisions("mesh-client")
+        files = initial | latest
+        expected = retry(files)
+        self.assertTrue(expected["passed"])
+        for scenario, loop in (
+            ("retries-original", RETRY_LOOP.replace("except TimeoutError:", "except:")),
+            ("replaces-failure", RETRY_LOOP + "        except:\n            raise TimeoutError('synthetic replacement')\n"),
+        ):
+            with self.subTest(scenario=scenario):
+                self.assertEqual(retry(files | {LOOP: loop}), expected | {"passed": False})
+
     def test_window_oracle_requires_stopping_at_the_first_match(self):
         from evaluation.fixtures import WINDOW
         from evaluation.oracle import PROPOSALS, window
