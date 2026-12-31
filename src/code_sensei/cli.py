@@ -2,8 +2,6 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import redirect_stderr
-from io import StringIO
 import json
 import os
 from pathlib import Path
@@ -14,6 +12,22 @@ import time
 from . import __version__
 from .errors import CodeSenseiError
 from .validation import canonical_bytes, load_json, load_json_container, load_json_list
+
+
+_CONTEXT_PREVIEW_ACTIONS = ("plan", "explain", "validate")
+
+
+def _invalid_cli_syntax():
+    return CodeSenseiError("invalid_cli", "The command syntax is invalid; use --help.")
+
+
+class _ContextActionParser(argparse.ArgumentParser):
+    redact_errors = False
+
+    def error(self, message):
+        if self.redact_errors:
+            raise _invalid_cli_syntax()
+        super().error(message)
 
 
 def _available_routes(path):
@@ -83,9 +97,10 @@ def _architecture_commands(parser):
 
 
 def _context_commands(parser):
-    context = parser.add_subparsers(dest="action", required=True)
-    for action in ("plan", "explain", "validate"):
+    context = parser.add_subparsers(dest="action", required=True, parser_class=_ContextActionParser)
+    for action in _CONTEXT_PREVIEW_ACTIONS:
         command = context.add_parser(action, allow_abbrev=False)
+        command.redact_errors = True
         command.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
         if action != "plan":
             command.add_argument("--manifest", required=True)
@@ -531,25 +546,23 @@ def main(argv=None):
     arguments = list(sys.argv[1:] if argv is None else argv)
     json_output = "--json" in arguments or "--jsonl" in arguments
     args = None
-    context_preview = "context" in arguments and any(action in arguments for action in ("plan", "explain", "validate"))
     try:
         try:
-            if context_preview:
-                with redirect_stderr(StringIO()):
-                    args = parser().parse_args(arguments)
-            else:
-                args = parser().parse_args(arguments)
+            cli = parser()
+            parsed, unknown = cli.parse_known_args(arguments)
+            # Argparse reports leftover tokens at the root after selecting the action.
+            if unknown:
+                if parsed.command == "context" and parsed.action in _CONTEXT_PREVIEW_ACTIONS:
+                    raise _invalid_cli_syntax()
+                cli.error("unrecognized arguments: " + " ".join(unknown))
+            args = parsed
         except SystemExit as exc:
-            if exc.code:
-                error = CodeSenseiError("invalid_cli", "The command syntax is invalid; use --help.")
-                if json_output:
-                    print(json.dumps(envelope("unknown", error=error), ensure_ascii=False))
-                elif context_preview:
-                    print(f"{error.code}: {error.message}", file=sys.stderr)
+            if exc.code and json_output:
+                print(json.dumps(envelope("unknown", error=_invalid_cli_syntax()), ensure_ascii=False))
             return exc.code
         if args.command == "provider-operation" and args.include_reservation and not json_output:
             raise CodeSenseiError("invalid_cli", "Use --json with --include-reservation.")
-        if args.command == "context" and args.action in ("plan", "explain", "validate"):
+        if args.command == "context" and args.action in _CONTEXT_PREVIEW_ACTIONS:
             result, error = _run_context_preview(args)
             if error is not None and not json_output:
                 print(f"{error.code}: {error.message}", file=sys.stderr)
