@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from hashlib import sha256
 from pathlib import Path
 
@@ -249,12 +249,26 @@ def acceptance_identity(task_input):
 
 
 class _CompactSourcePreview(SanitizationSession):
-    """Discard variable source text before the preview's size and sensitivity screens."""
+    """Preserve a byte floor for variable source without retaining preview labels."""
+
+    def __init__(self, *, task_scope):
+        super().__init__(task_scope=task_scope)
+        self.stable_bytes = 0
 
     def sanitize_text(self, text, *, path_label, field_name=None):
         projected = super().sanitize_text(text, path_label=path_label, field_name=field_name)
         if field_name == "content":
             if projected != text:
+                # Use complete lines that survived the whole-file pass. The
+                # initial staged inputs use the built-in allocator. A learned
+                # single-line value can still change these lines, but even the
+                # shortest placeholder cannot shrink a short line. Discount
+                # line endings, whitespace edges and ambiguous spans.
+                shortest_label = len("<<CS_SSN_1>>")
+                for before, after in zip(text.split("\n"), projected.split("\n")):
+                    if (before == after and len(before.encode("utf-8")) <= shortest_label
+                            and not re.search(r'[\d"\\\x00-\x09\x0b-\x1f]', before)):
+                        self.stable_bytes += len(before.strip().encode("utf-8"))
                 return ""
             try:
                 screen_sensitive_text(projected)
@@ -267,8 +281,11 @@ class _CompactSourcePreview(SanitizationSession):
         return projected
 
 
+@dataclass(frozen=True)
 class _CompactSourceLowerBound(StageInputBudget):
     """Charge the native preview's stable source bytes and minimum compact metadata."""
+
+    preview: _CompactSourcePreview = field(kw_only=True)
 
     def require(self, stage, envelope):
         payload = envelope["payload"]
@@ -289,8 +306,8 @@ class _CompactSourceLowerBound(StageInputBudget):
         else:
             minimum_payload[port] = empty_pieces
         # JSON can expand the nonempty text, so count only its raw byte floor.
-        budget = StageInputBudget(self.max_input_bytes, self.framing_bytes + coverage["source_bytes"],
-                                  lower_bound=True)
+        stable_bytes = coverage["source_bytes"] + self.preview.stable_bytes
+        budget = StageInputBudget(self.max_input_bytes, self.framing_bytes + stable_bytes, lower_bound=True)
         budget.require(stage, {**envelope, "payload": minimum_payload})
 
 
@@ -380,15 +397,16 @@ class SelectedExecution:
             if not mandatory:
                 budget.require(stage, {})
                 continue
-            preview_session = SanitizationSession
+            task_scope = f"staged-run:{run_id}:preview:{stage}"
             if budget.compact_coverage:
+                preview_session = _CompactSourcePreview(task_scope=task_scope)
                 budget = _CompactSourceLowerBound(ceiling, budget.framing_bytes,
-                                                  lower_bound=True, compact_coverage=True)
-                preview_session = _CompactSourcePreview
+                                                  lower_bound=True, compact_coverage=True,
+                                                  preview=preview_session)
+            else:
+                preview_session = SanitizationSession(task_scope=task_scope)
             preflight_source_input(
-                stage, mandatory, is_advisory=is_advisory,
-                sanitizer=preview_session(task_scope=f"staged-run:{run_id}:preview:{stage}"),
-                budget=budget,
+                stage, mandatory, is_advisory=is_advisory, sanitizer=preview_session, budget=budget,
             )
 
     def admit(self, stage_input):
