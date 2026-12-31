@@ -461,6 +461,80 @@ class CoreProviderTests(unittest.TestCase):
                 self.assertEqual((usage["not_sent"], usage["held"], usage["acknowledged"]), (1, 0, 0))
                 self.assertEqual(usage["receipts"], [])
 
+    def test_privacy_callback_after_claim_cannot_revoke_provider_admission_and_release(self):
+        from code_sensei.outbound_privacy import outbound_privacy
+
+        for revocation, diagnostic in (
+            ("provider", "provider_contract_grant_changed"),
+            ("stage", "provider_contract_grant_changed"),
+            ("route", "provider_contract_route_refused"),
+            ("privacy", "outbound_privacy_unavailable"),
+        ):
+            with self.subTest(revocation=revocation):
+                self.run = str(uuid.uuid4())
+                self.adapter.approve = True
+                route, copied, expire = self._copied_attempt("revoked-after-claim", stage_only=revocation == "stage")
+                peer = _HTTP()
+                late_checks = []
+                late_provider_checks = []
+
+                def claim_committed():
+                    rows = self.store.setting(ledger_key(self.run))["attempts"]
+                    return any(row["state"] == "in_flight" for row in rows)
+
+                def authorize(channel, _destination):
+                    if channel == "model-request" and claim_committed():
+                        late_checks.append(channel)
+                        if revocation == "route":
+                            self.adapter.approve = False
+                        elif revocation in {"stage", "provider"}:
+                            expire()
+                    return True
+
+                def gated_worker(*args, on_spawn, **kwargs):
+                    def confirm(receipt):
+                        try:
+                            on_spawn(receipt)
+                        except CodeSenseiError as exc:
+                            raise ProcessBoundaryError(
+                                "fixture kept its process gate closed", code=exc.code, effect_outcome="not_sent",
+                            ) from exc
+
+                    return peer.run(*args, on_spawn=confirm, **kwargs)
+
+                def dispatch():
+                    with ExitStack() as privacy_scope:
+                        privacy_scope.enter_context(
+                            outbound_privacy(_Screen(), require_clean=_Screen.clean, authorize=authorize),
+                        )
+                        resolve = self.adapter.resolve
+
+                        def resolve_at_release(request):
+                            if claim_committed():
+                                late_provider_checks.append(request)
+                                if revocation == "privacy":
+                                    privacy_scope.close()
+                            return resolve(request)
+
+                        with mock.patch.object(self.adapter, "resolve", side_effect=resolve_at_release):
+                            self._api(route)
+
+                with (
+                    mock.patch.object(staged_api, "run_bounded", side_effect=gated_worker) as worker,
+                    mock.patch.object(Intent, "finish", autospec=True, side_effect=Intent.finish) as finish,
+                    self.assertRaises(CodeSenseiError) as refused,
+                ):
+                    copied.run(dispatch)
+
+                worker.assert_called_once()
+                finish.assert_called_once_with(mock.ANY, "not_sent")
+                self.assertEqual(late_checks, ["model-request"])
+                self.assertEqual(len(late_provider_checks), int(revocation in {"route", "privacy"}))
+                self.assertEqual(peer.requests, [])
+                self.assertEqual((refused.exception.code, refused.exception.effect_outcome), (diagnostic, "not_sent"))
+                usage = inspect_provider_usage(self.store, self.run)
+                self.assertEqual((usage["not_sent"], usage["held"], usage["receipts"]), (1, 0, []))
+
     def test_inclusive_units_preserve_estimates_and_rate_version(self):
         def reply(provider, model, output):
             value = _reply(provider, model, output)

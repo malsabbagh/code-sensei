@@ -268,6 +268,14 @@ digest and route again. For Gemini CLI the same accounting path can be exercised
 by an offline executable fixture. The native live gate remains held. Configured
 provider workspaces and other opaque native routes require separate qualification.
 
+When both optional integrations are active, the HTTP release gate rechecks
+privacy after the ledger claim and then rechecks the provider route, packet and
+scope lifetimes. The two host callbacks run synchronously and do not share an
+atomic authorization decision. Keep the privacy grant current while the
+provider resolver runs, then keep both grants current until process release.
+Closing a privacy, provider or stage scope before its final lifetime check
+stops release.
+
 Limits bound controller calls, request and response bytes, and the deadline of
 each exchange. A requested hard total token or dollar cap holds because these
 routes cannot guarantee that ceiling. A proven no-send releases capacity but

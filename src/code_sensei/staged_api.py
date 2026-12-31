@@ -303,17 +303,24 @@ def _exchange(
         original_stdout_digest = hashlib.sha256(stdout).digest()
 
     launch_options = {}
-    if privacy_seal is not None:
-        privacy_seal.confirm(_request_surface(provider, model, request))
 
-    def release(_receipt):
+    def confirm_privacy() -> None:
         if privacy_seal is not None:
             privacy_seal.confirm(_request_surface(provider, model, request))
+
+    confirm_privacy()
+
+    def release(_receipt):
+        confirm_privacy()
         if intent is not None:
-            intent.begin(_api_launch(provider, model, request, timeout_seconds, maximum))
+            intent.begin(
+                _api_launch(provider, model, request, timeout_seconds, maximum),
+                after_claim=confirm_privacy if privacy_seal is not None else None,
+            )
             if privacy_seal is not None:
-                # The ledger claim can wait for a writer. Recheck before release.
-                privacy_seal.confirm(_request_surface(provider, model, request))
+                # The provider resolver can close the privacy scope. Check its
+                # lifetime without invoking another host callback.
+                privacy_seal._privacy.require_open()
 
     if privacy_seal is not None or intent is not None:
         launch_options["on_spawn"] = release

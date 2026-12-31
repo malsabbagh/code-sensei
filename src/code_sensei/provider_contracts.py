@@ -215,7 +215,7 @@ class Intent:
     route: bytes
     launch_sha256: str
 
-    def begin(self, packet: dict) -> None:
+    def begin(self, packet: dict, *, after_claim: Callable[[], None] | None = None) -> None:
         """Consume the original intent at the native process release gate."""
         self.attempt.require_open(self.scope)
         wire = stage_wire_bytes(packet)
@@ -229,8 +229,13 @@ class Intent:
             row["state"] = "in_flight"
             _store_document(db, self.scope.run_id, ledger)
             self.attempt.require_open(self.scope)
-        # A competing writer can delay the claim. Ask the adapter to confirm
-        # the pinned route after commit, while the native release gate is closed.
+        # Run the API's post-wait privacy authorization before checking the
+        # provider again, since the host can revoke provider authority there.
+        if after_claim is not None:
+            after_claim()
+        self.attempt.require_open(self.scope)
+        # The route must still be current after the ledger wait and the
+        # privacy callback, while the native release gate is closed.
         self.scope.approve(self.route)
         if stage_wire_bytes(packet) != wire:
             _refuse("provider_contract_request_changed")
