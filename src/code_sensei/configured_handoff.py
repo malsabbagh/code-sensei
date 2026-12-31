@@ -4,6 +4,7 @@ from pathlib import Path
 import re
 import time
 
+from .outbound_privacy import refuse_opaque_outbound
 from . import handoff_admission, local_provider_runtime as owner
 from .provider_evidence import refuse, retained_proposal
 from .store import identifier, key_check, now
@@ -192,6 +193,7 @@ def _require_reserved_evidence(reserved, observed):
 
 
 def execute(store, *, phase, key, artifact_sha256=None, **options):
+    refuse_opaque_outbound()
     key_check(key)
     required = {"manifest", "trust_policy", "producer_context", "consumer_context", "source", "dist",
                 "producer", "consumer", "destinations", "campaign_sha256"}

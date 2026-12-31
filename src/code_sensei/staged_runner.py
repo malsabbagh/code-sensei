@@ -51,6 +51,7 @@ from .delivery_integrity import (
 )
 from .errors import CodeSenseiError
 from .llm_routing import CodeRouteOverrides
+from .outbound_privacy import bind_privacy_task, privacy_enabled, refuse_opaque_outbound, verify_packet
 from .persona_workflow import (
     ADVISORY_KIND,
     ADVISORY_OUTPUT_WIRE_SCHEMA,
@@ -323,6 +324,10 @@ def _live_run_key(run_id: str) -> str:
 
 def _live_op_key(operation_key: str) -> str:
     return f"{_LIVE_OP_SETTING_PREFIX}{operation_key}"
+
+
+def _privacy_run_key(run_id: str) -> str:
+    return f"staged-outbound-privacy:{run_id}"
 
 
 def _live_cache_key(run_id: str) -> str:
@@ -723,6 +728,8 @@ def _save_stage_cache(
     base_commit: str,
     base_verified_pass: bool = False,
 ) -> None:
+    if privacy_enabled():
+        return
     doc = {
         "run_id": run_id,
         "recipe": DEFAULT_RECIPE_ID,
@@ -1229,6 +1236,7 @@ def _dispatch_claude_code(
     max_input_bytes: int = MAX_DOCUMENT_BYTES,
     max_turns: int = DEFAULT_CLAUDE_TURNS,
 ) -> dict[str, Any]:
+    refuse_opaque_outbound()
     claude_bin = executable_pin[0] if executable_pin is not None else shutil.which("claude")
     if not claude_bin:
         _refuse("stage_route_unavailable", f"claude CLI not found on PATH for stage {stage!r} (no hidden fallback).")
@@ -1410,6 +1418,7 @@ def _dispatch_codex(
     reasoning_effort: str | None = None,
     max_input_bytes: int = MAX_DOCUMENT_BYTES,
 ) -> dict[str, Any]:
+    refuse_opaque_outbound()
     codex_bin = executable_pin[0] if executable_pin is not None else shutil.which("codex")
     if not codex_bin:
         _refuse("stage_route_unavailable", f"codex CLI not found on PATH for stage {stage!r} (no hidden fallback).")
@@ -1547,14 +1556,26 @@ def _dispatch_api(
     reasoning_effort: str | None = None, max_input_bytes: int = MAX_DOCUMENT_BYTES,
     output_limit: int | None = None, upstream: str | None = None,
     executable_pin: tuple[str, str] | None = None,
+    allow_privacy_projection: bool = True,
 ) -> dict[str, Any]:
     if executable_pin is not None:
         _refuse("stage_route_unavailable", "An approved CLI executable cannot dispatch a direct API route.")
     wire_schema = output_schema if output_schema is not None else STAGE_OUTPUT_SCHEMAS[stage]
     prompt = _format_stage_prompt(stage, envelope, system_instruction=system_instruction)
+    privacy_options = {}
+    if privacy_enabled():
+        instruction = system_instruction if system_instruction is not None else _STAGE_SYSTEM_INSTRUCTIONS[stage]
+        controls = copy.deepcopy({key: value for key, value in envelope.items() if key != "payload"})
+        privacy_options = {
+            "privacy_input": {"instruction": instruction, "payload": envelope["payload"]},
+            "render_input": lambda parts: _format_stage_prompt(
+                stage, {**controls, "payload": parts["payload"]}, system_instruction=parts["instruction"],
+            ),
+            "allow_privacy_projection": allow_privacy_projection,
+        }
     result = dispatch_stage_api(provider, model, prompt, wire_schema, timeout_seconds=timeout_seconds,
                                 max_input_bytes=max_input_bytes, output_limit=output_limit,
-                                effort=reasoning_effort, upstream=upstream)
+                                effort=reasoning_effort, upstream=upstream, **privacy_options)
     result["output"] = _validate_output_schema(stage, result["output"], output_schema=wire_schema)
     result["observed_route"] = _validate_observed_route(result["observed_route"], stage)
     result["usage_cost"] = _validate_usage_cost(result["usage_cost"], stage)
@@ -1614,6 +1635,7 @@ def _invoke_stage(
 
     wire_schema = output_schema if output_schema is not None else STAGE_OUTPUT_SCHEMAS[stage]
     if stage_executor is not None:
+        refuse_opaque_outbound()
         # Internal/test seam only (never exposed via CLI). All returned fields
         # are strictly validated and screened before entering receipts or disk.
         raw_result = stage_executor(
@@ -1671,6 +1693,8 @@ def _invoke_stage(
         if limits["max_input_bytes"]["effective"] != MAX_DOCUMENT_BYTES:
             extra_kwargs["max_input_bytes"] = limits["max_input_bytes"]["effective"]
     if provider in API_ROUTES:
+        if privacy_enabled():
+            extra_kwargs["allow_privacy_projection"] = sanitization_mode != "reject"
         extra_kwargs["upstream"] = resolved_route.get("api_upstream")
         extra_kwargs["output_limit"] = resolved_route.get("budget", {}).get("max_output_tokens", {}).get("effective")
     result = dispatch(stage=stage, model=model, envelope=envelope, timeout_seconds=timeout_seconds, **extra_kwargs)
@@ -3184,6 +3208,11 @@ def _run_staged_workflow(
     )
     if base_run_id is not None:
         base_run_id = _uuid_str(base_run_id, "base_run_id")
+    if privacy_enabled() and (stage_executor is not None or base_run_id is not None or executable_pin is not None
+                              or _reconcile_ctx is not None or resume_interrupted
+                              or sensei_dir is not None or workspace_run_namespace is not None):
+        refuse_opaque_outbound()
+    bind_privacy_task("staged-run", run_id)
     if before_dispatch is not None:
         before_dispatch()
     if type(max_repairs) is not int or isinstance(max_repairs, bool) or max_repairs < 0:
@@ -3192,6 +3221,15 @@ def _run_staged_workflow(
         _refuse("stage_projection_invalid", f"Unsupported sanitization_mode {sanitization_mode!r}.", exit_code=2)
     invocation = _invocation_limits(invocation, timeout_seconds)
     timeout_seconds = invocation.get("timeout_seconds", DEFAULT_STAGE_TIMEOUT)
+
+    protected = _privacy_run_key(run_id)
+    protected_run = store.setting(protected) is not None
+    if protected_run and store.setting(_live_run_key(run_id)) is None:
+        _refuse("outbound_privacy_recovery_required", "Protected run cannot redispatch without its original privacy session.")
+    if privacy_enabled() and not protected_run and (
+        store.setting(_ckpt_key(run_id)) is not None or store.setting(_live_op_key(operation_key)) is not None
+    ):
+        _refuse("outbound_privacy_recovery_required", "An admitted run cannot change its outbound privacy mode.")
 
     norm_config = validate_stage_config(config)
     config_digest = _stage_config_digest(norm_config)
@@ -3218,6 +3256,9 @@ def _run_staged_workflow(
     resolved_routes: dict[str, dict[str, Any]] = {
         s["id"]: runtime_map[s["id"]]["resolved_route"] for s in effective_wf["stages"]
     }
+
+    if privacy_enabled() and any(route["provider"] not in API_ROUTES for route in resolved_routes.values()):
+        refuse_opaque_outbound()
 
     repo_str = str(repository)
     task_input, contract, checks, task_digest_payload, writable_outputs, run_base_checks, build_spec = _normalize_task(
@@ -3302,6 +3343,8 @@ def _run_staged_workflow(
     base_cache: dict[str, dict[str, Any]] = {}
     base_verified_pass = False
     if base_run_id is not None:
+        if store.setting(_privacy_run_key(base_run_id)) is not None:
+            _refuse("outbound_privacy_unsupported", "Protected runs cannot seed reusable stage caches.")
         base_record = store.setting(_live_run_key(base_run_id))
         cache_record = store.setting(_live_cache_key(base_run_id))
         if base_record is None and cache_record is None:
@@ -3409,6 +3452,10 @@ def _run_staged_workflow(
                 "INSERT INTO settings VALUES (?,?)",
                 (_live_op_key(operation_key), canonical_bytes({"run_id": run_id, "operation_key": operation_key}).decode("utf-8")),
             )
+
+        if privacy_enabled():
+            db.execute("INSERT OR IGNORE INTO settings VALUES (?,?)",
+                       (protected, canonical_bytes({"mode": "required"}).decode()))
 
     # Claim durable checkpoint journal before any dispatch.
     ckpt_journal = _ckpt_init(
@@ -4876,6 +4923,12 @@ def _run_staged_workflow(
                     exit_code=70,
                 )
         else:
+            if privacy_enabled():
+                verify_packet(
+                    {"candidate": candidate_spec, "checks": all_checks, "claims": claims,
+                     "build": reconcile_build_receipt, "contract": contract},
+                    channel="report", destination="local-review", outcome="unknown",
+                )
             integrity_receipt = reconcile_delivery_integrity(
                 store,
                 contract=contract,
@@ -5006,6 +5059,7 @@ def _run_staged_workflow(
             },
         }
         screen_sensitive(result)
+        verify_packet(result, channel="report", destination="local-review", outcome="unknown")
 
         # RS-088B48: Remove temporary worktrees BEFORE committing the durable
         # replay index so a cleanup failure can never leave a verified_pass
@@ -5150,6 +5204,10 @@ def reconcile_staged_workflow(
     run_id = _uuid_str(run_id, "run_id")
     key_check(operation_key)
 
+    refuse_opaque_outbound()
+    if store.setting(_privacy_run_key(run_id)) is not None and store.setting(_live_run_key(run_id)) is None:
+        _refuse("outbound_privacy_recovery_required", "Protected run cannot redispatch without its original privacy session.")
+
     norm_config = validate_stage_config(config)
     config_digest = _stage_config_digest(norm_config)
     invocation = _invocation_limits(invocation, timeout_seconds)
@@ -5232,6 +5290,9 @@ def reconcile_staged_workflow(
                             "reconciled": False,
                         }
                     raise
+
+        if store.setting(_privacy_run_key(run_id)) is not None and store.setting(_live_run_key(run_id)) is None:
+            _refuse("outbound_privacy_recovery_required", "Protected run cannot redispatch without its original privacy session.")
 
         now_epoch = int(time.time())
         stage_timeout = max(s["route"]["budget"]["timeout_seconds"]["effective"] for s in effective_wf["stages"])

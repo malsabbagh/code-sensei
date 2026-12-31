@@ -17,6 +17,7 @@ from .autofix_contract import RESULT, request_digest, require_fresh, validate_re
 from .autofix_source import check_plan, repository_path, source, task
 from .errors import CodeSenseiError
 from .local_provider_tasks import render_prompt, verify_task
+from .outbound_privacy import refuse_opaque_outbound
 from .provider_evidence import lifetime_observation, validated_proposal
 from .sanitization import SanitizationSession, sanitize_outbound_call
 from .validation import canonical_bytes, digest, screen_sensitive
@@ -251,6 +252,7 @@ def _result(request, state, reason, *, reservation=None, record=None, config=Non
 
 
 def _export(store, repository, request, record, plan, output):
+    refuse_opaque_outbound()
     target = Path(output)
     if not target.is_absolute() or ".." in target.parts or not target.name:
         _fail("autofix_export_unsafe")
@@ -323,6 +325,7 @@ def sanitize_repair_context(context, *, task_scope, session=None, backend=None, 
 
 def propose(store, request, *, repository):
     """Reserve the original plan once. All duplicate or uncertain paths only read."""
+    refuse_opaque_outbound()
     validate_request(request)
     key = request["operation_key"]
     repository = repository_path(repository)

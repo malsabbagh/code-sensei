@@ -36,8 +36,10 @@ except ImportError:  # pragma: no cover - Windows fallback
 
 from .execution_modes import base_disclosure, redact_secrets, refuse
 from .paths import safe_relative
+from .errors import CodeSenseiError
+from .outbound_privacy import bind_privacy_task, privacy_enabled, project_packet, refuse_opaque_outbound, verify_packet
 from .sanitization import SanitizationSession, sanitize_outbound_call
-from .validation import digest, screen_sensitive
+from .validation import MAX_DOCUMENT_BYTES, canonical_bytes, digest, loads_stage_wire, screen_sensitive
 
 ShareMode = Literal["native-continuation", "sanitized-handoff"]
 ContentKind = Literal["artifact", "summary", "sanitized_context", "native_session"]
@@ -277,6 +279,8 @@ class SharingLedger:
         with self._locked():
             if _refresh_first:
                 self._refresh()
+            if event == "exported" and grant_id in self._revoked:
+                refuse("execution_sharing_unauthorized", "Session sharing grant has been revoked.")
             entry_id = str(uuid.uuid4())
             body = {
                 "entry_id": entry_id,
@@ -501,6 +505,7 @@ def export_selected(
 
     # Strict separation: same-CLI native continuation vs sanitized cross-CLI handoff.
     if grant.mode == "native-continuation":
+        refuse_opaque_outbound()
         if sanitize_and_continue:
             refuse(
                 "execution_native_continuation_unsupported",
@@ -518,6 +523,7 @@ def export_selected(
                 "Sanitized cross-CLI handoff forbids native_session payloads; select sanitized artifacts/context only.",
             )
 
+    bind_privacy_task("session-handoff", grant.grant_id)
     active_sanitizer: SanitizationSession | None = None
     if sanitize_and_continue:
         active_sanitizer = sanitization_session or SanitizationSession(
@@ -552,7 +558,12 @@ def export_selected(
             actual_sha = hashlib.sha256(raw).hexdigest()
             if actual_sha != item.sha256:
                 refuse("execution_sharing_unauthorized", "Selected artifact SHA-256 digest does not match the grant.")
-            text = raw.decode("utf-8", "strict")
+            try:
+                text = raw.decode("utf-8", "strict")
+            except UnicodeDecodeError:
+                if not privacy_enabled():
+                    raise
+                refuse("outbound_privacy_unavailable", "Selected attachment is not UTF-8 text.")
             if active_sanitizer is not None:
                 sanitized = active_sanitizer.sanitize_text(
                     text,
@@ -579,16 +590,6 @@ def export_selected(
             ownership.release(grant.source_identity.session_id, worker_id)
         raise
 
-    entry = ledger.record(
-        event="exported",
-        grant_id=grant.grant_id,
-        source_session_id=grant.source_identity.session_id,
-        destination=grant.destination,
-        owner=grant.owner,
-        content_digests=[item.sha256 for item in grant.selected_content],
-        timestamp=now_iso,
-    )
-
     result = {
         "kind": "authorized_session_export",
         "grant_id": grant.grant_id,
@@ -606,12 +607,53 @@ def export_selected(
         "credential_sharing": False,
         "tool_approval": False,
         "publication_authority": False,
-        "ledger_entry_id": entry.entry_id,
-        "ledger_entry_digest": entry.entry_digest,
         "retraction_disclosure": RETRACTION_DISCLOSURE,
         "items": exported_items,
         **base_disclosure(),
     }
     if active_sanitizer is not None:
         result["sanitization"] = active_sanitizer.report()
-    return result
+    if privacy_enabled():
+        _screen_export(result, secrets=secrets, allow_changes=sanitize_and_continue)
+        # The ledger also rechecks revocation under its write lock.
+        if (datetime.now(timezone.utc) if now_utc is None else now_utc) >= expires:
+            refuse("execution_sharing_unauthorized", "Session sharing grant has expired.")
+
+    entry = ledger.record(
+        event="exported",
+        grant_id=grant.grant_id,
+        source_session_id=grant.source_identity.session_id,
+        destination=grant.destination,
+        owner=grant.owner,
+        content_digests=[item.sha256 for item in grant.selected_content],
+        timestamp=now_iso,
+    )
+
+    return {**result, "ledger_entry_id": entry.entry_id, "ledger_entry_digest": entry.entry_digest}
+
+
+
+def _screen_export(result: dict, *, secrets: Sequence[str | bytes], allow_changes: bool) -> None:
+    destination = result["destination"]
+    items = result["items"]
+    contents = []
+    for item in items:
+        content = item["content"]
+        if item["kind"] == "sanitized_context" and content.lstrip().startswith(("{", "[")):
+            try:
+                content = loads_stage_wire(b'{"content":' + content.encode("utf-8") + b"}")["content"]
+            except CodeSenseiError:
+                refuse("outbound_privacy_unavailable", "Selected attachment is not a bounded JSON document.")
+        contents.append(content)
+    projected = project_packet({"contents": contents}, channel="session-handoff", destination=destination,
+                               allow_changes=allow_changes, max_bytes=MAX_DOCUMENT_BYTES)
+    verify_packet(projected, channel="session-handoff", destination=destination, max_bytes=MAX_DOCUMENT_BYTES)
+    for item, before, after in zip(items, contents, projected["contents"]):
+        if before != after:
+            item["content"] = after if type(after) is str else canonical_bytes(after).decode("utf-8")
+        if secrets and redact_secrets(item["content"], secrets=secrets) != item["content"]:
+            refuse("outbound_privacy_rejected", "The projected attachment still contains restricted text.")
+    screen_sensitive(result)
+    sealed = verify_packet(result, channel="session-handoff", destination=destination, max_bytes=MAX_DOCUMENT_BYTES)
+    assert sealed is not None
+    sealed.confirm(result)

@@ -177,6 +177,62 @@ version; use the exact hashed qualification lock when replaying evidence.
 See [contracts](contracts.md), [provenance](provenance.json) and
 [qualification](qualification.md) for exact boundaries and evidence.
 
+## Optional outbound privacy for in-process hosts
+
+The installed CLI uses standalone privacy and admission rules. A Python host can
+explicitly require an additional local projection and verifier for one task:
+
+```python
+from code_sensei.outbound_privacy import outbound_privacy
+
+with outbound_privacy(session, require_clean=verify, policy=policy,
+                      authorize=grant_is_current):
+    service.run_staged_workflow(**admitted_run)
+```
+
+Supply a fresh context-managed session implementing
+`sanitize(packet, *, native_action="continue")`. The separate verifier implements
+`verify(packet, *, policy=None, native_action="continue")`, returning `None` on
+success and raising on refusal. Supply the same policy to the session and
+verifier. The optional `authorize(channel, destination)` callback must return
+`True` for a current grant. The host rechecks it at the sink. The privacy
+session closes at scope exit. The context yields counts of projected, changed
+and verified packets without retaining their content. No package discovery, install, credential lookup
+by the privacy adapter, or background service is required.
+
+Staged OpenAI, Gemini, OpenRouter and Ollama Cloud HTTP routes screen the
+assembled instruction and model payload, then verify the final request including
+the exact URL, fixed headers and schema. The transport adds authentication
+through its existing credential binding. Input limits apply to the final
+request and process packet. Native reject mode requires unchanged content.
+Model responses must pass an unchanged-content check before they enter staged
+receipts or become candidate changes. The planner, coder, self-review,
+advisory API stages and repair calls use the same boundary. The staged APIs
+accept text and JSON and have no tool callbacks or opaque attachment channel.
+
+A grant-bound `sanitized-handoff` screens selected attachment content and verifies
+the returned metadata and content before recording an export. The selected
+attachment identities still refer to the original evidence. A missing,
+inaccessible or unsupported attachment holds the export. A same-CLI native
+session is opaque to this mode.
+
+Native staged Codex, Claude Code, Gemini CLI and Muse hold in this mode. The
+configured-provider workspaces, native tool loops and their repair, Autofix
+and configured handoff callers also hold. Code Sensei cannot verify all
+implicitly loaded files, runtime context and provider-internal requests on
+those routes. Exact Git workspace exports and Autofix patch publication require
+their existing separate workflows. Protected staged runs retain local evidence
+and skip reusable stage caches. Shared workspace export and interrupted
+redispatch are unavailable for a protected run. A completed, screened result
+can still be replayed locally.
+
+Leave the scope to disable the extra integration for new jobs. An admitted
+protected run retains its requirement even if the caller leaves the scope.
+If the selected implementation cannot verify a projection, including its
+emitted pseudonyms, the affected send or export holds. Standalone privacy and
+independent Review, QA and manual acceptance still apply. Offline doubles
+exercise this boundary without qualifying any installed adapter or live route.
+
 ## Archive work from before the direct cutover
 
 The last TaskAlong source before the rename was

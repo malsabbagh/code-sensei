@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import re
 
+from .outbound_privacy import refuse_opaque_outbound
 from .artifact_io import read_regular, require_absent
 from .errors import CodeSenseiError
 from .local_sanitizer import LocalSanitizer, current_sanitizer
@@ -482,6 +483,7 @@ def render_prompt(plan, *, sanitization_session=None):
     ``request`` carries the locally projected model-bound view. Projected prompt
     bytes must not be treated as canonical local bundle identity.
     """
+    refuse_opaque_outbound()
     validate_plan(plan)
     rule = ("Return one JSON object with bundle_digest and changes (declared writable paths mapped to complete LF text or null)."
             if plan["artifact_format"] == "file-replacements/1" else

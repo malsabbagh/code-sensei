@@ -11,6 +11,7 @@ import subprocess
 import sys
 import time
 
+from .outbound_privacy import refuse_opaque_outbound
 from .errors import CodeSenseiError
 from .integrations.review_install import RELEASE, installed_review, require_current_review
 from .executors.registry import capture_for_version
@@ -557,6 +558,7 @@ class Workflow:
 
     def start(self, run_id, *, operation_key, expected_revision, authority_id=None, mode="start",
               expected_step_id=None, predecessor_digest=None, expected_artifact_sha256=None):
+        refuse_opaque_outbound()
         self._refuse_trial_run(run_id)
         with self.store.guard(run_id, "dispatch"):
             return self._start(run_id, operation_key=operation_key, expected_revision=expected_revision,
@@ -1521,6 +1523,7 @@ class Workflow:
         return build_publish_intent(run, spec, acceptance)
 
     def publish(self, run_id, *, intent_digest, operation_key, expected_revision):
+        refuse_opaque_outbound()
         self._refuse_trial_run(run_id)
         if self.store.spec(self.store.run(run_id))["schema_version"] in {"2.7", "2.10"}:
             raise CodeSenseiError("ordered_publication_unsupported", "M10 cannot publish a branch or pull request.", exit_code=3)
