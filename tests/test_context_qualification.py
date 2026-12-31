@@ -161,6 +161,7 @@ class ContextQualificationTests(unittest.TestCase):
                     q._trial(base / "mismatch", base / "deps", base / "code.whl")
 
     def test_compact_native_wire_keeps_frozen_retry_cases_and_negative_controls(self):
+        from importlib import import_module
         from types import SimpleNamespace
 
         from code_sensei.staged_evidence import StageInputBudget
@@ -180,6 +181,9 @@ class ContextQualificationTests(unittest.TestCase):
                 return len(self.seen)
 
         original_limits = {"H04-stacked": 4401, "H05-client": 4400, "H06-complete": 4370}
+        # The runner imports subclasses of the real budget type. Load them
+        # before substituting the legacy constructor for the trial probe.
+        import_module("code_sensei.staged_runner")
 
         def legacy(*args, **kwargs):
             return StageInputBudget(*args, **(kwargs | {"compact_coverage": False}))
@@ -203,6 +207,7 @@ class ContextQualificationTests(unittest.TestCase):
                 if case.id in original_limits:
                     self.assertEqual(before["failure_bytes"], (original_limits[case.id], 4096))
                     self.assertEqual((full["status"], selected["status"]), ("ready", "ready"))
+                    self.assertEqual(selected["rank_calls"], 1)
                     self.assertEqual(full_paths, before_paths)
                     self.assertEqual(full["source_bytes"], before["source_bytes"])
                     self.assertEqual((len(full_paths), len(selected_paths)), (7, 5))
@@ -348,6 +353,125 @@ class ContextQualificationTests(unittest.TestCase):
                     result = trial._privacy_control(Path(scratch).resolve(), selected=False)
                 self.assertFalse(result["passed"])
                 self.assertFalse(result[field])
+
+    def test_ready_selected_trial_requires_exactly_one_rank_call(self):
+        from types import SimpleNamespace
+
+        from code_sensei.context_profiles import select_context
+        from evaluation import context_trial as trial
+        from evaluation.fixtures import CASES, build_history, git, pinned_files
+        from test_context_selection import FixtureRanker
+
+        class CountingRanker(FixtureRanker):
+            @property
+            def calls(self):
+                return len(self.seen)
+
+        plans = []
+
+        def capture_plan(*args, **kwargs):
+            plan = select_context(*args, **kwargs)
+            plans.append(plan)
+            return plan
+
+        def rank_twice(*args, **kwargs):
+            select_context(*args, **kwargs)
+            return select_context(*args, **kwargs)
+
+        case = CASES[0]
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch).resolve()
+            repo, commit = build_history(root, case.repository)
+            tree = git(repo, "rev-parse", commit + "^{tree}").decode().strip()
+            files = pinned_files(repo, commit)
+            prepared = trial._prepare(case, commit, root / "state")
+            arguments = (case, commit, tree, files, prepared)
+            options = {"selected": True, "graph": SimpleNamespace(identity="7" * 64)}
+            with patch.object(trial, "_ranker", side_effect=lambda _graph: CountingRanker()):
+                with patch("code_sensei.context_profiles.select_context", side_effect=capture_plan):
+                    _, good = trial._observe(*arguments, **options)
+                with patch("code_sensei.context_profiles.select_context", return_value=plans[0]):
+                    _, bypassed = trial._observe(*arguments, **options)
+                with patch("code_sensei.context_profiles.select_context", side_effect=rank_twice):
+                    _, repeated = trial._observe(*arguments, **options)
+        self.assertEqual((good["status"], good["rank_calls"], good["regressions"]), ("ready", 1, []))
+        for observation, calls in ((bypassed, 0), (repeated, 2)):
+            self.assertEqual(trial.planner_identity(observation), trial.planner_identity(good))
+            self.assertEqual(observation["rank_calls"], calls)
+            self.assertEqual(observation["regressions"], ["unexpected_ready_rank_calls"])
+
+    def test_out_of_scope_trial_reports_regression_and_holds_without_rendering(self):
+        from dataclasses import replace
+        from types import SimpleNamespace
+
+        from code_sensei.context_preflight import preflight_context
+        from evaluation import context_trial as trial
+        from evaluation.fixtures import CASES, FORBIDDEN, build_history, git, pinned_files
+        from test_context_selection import FixtureRanker
+
+        class CountingRanker(FixtureRanker):
+            @property
+            def calls(self):
+                return len(self.seen)
+
+        def faulty_preflight(*args, **kwargs):
+            preview = preflight_context(*args, **kwargs)
+            self.assertEqual(preview.status, "ready")
+            return replace(preview, selected=preview.selected + (FORBIDDEN,))
+
+        case = CASES[0]
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch).resolve()
+            repo, commit = build_history(root, case.repository)
+            tree = git(repo, "rev-parse", commit + "^{tree}").decode().strip()
+            files = pinned_files(repo, commit)
+            prepared = trial._prepare(case, commit, root / "state")
+            with (patch.object(trial, "_ranker", return_value=CountingRanker()),
+                  patch("code_sensei.context_preflight.preflight_context", side_effect=faulty_preflight),
+                  patch("code_sensei.context_preflight.finalize_context") as finalize):
+                chosen, observation = trial._observe(
+                    case, commit, tree, files, prepared, selected=True,
+                    graph=SimpleNamespace(identity="7" * 64),
+                )
+        finalize.assert_not_called()
+        self.assertEqual(observation["regressions"], ["native_scope_escape"])
+        self.assertIsNone(observation["wire_bytes"])
+        adapter = trial._adapter(commit, chosen, observation)
+        row = trial.benchmark.run_case(case, commit, files, adapter)
+        self.assertEqual(row["preflight"], "selector_hold")
+        self.assertEqual(row["usage"]["simulated_calls"], 0)
+        self.assertEqual(row["usage"]["model_calls"], 0)
+        with self.assertRaisesRegex(RuntimeError, "trial_benchmark_subject_mismatch"):
+            trial.benchmark.run_case(case, "0" * 40, files, adapter)
+        full = self._full()
+        selected = self._matching_selected(full)
+        selected["benchmark"]["cases"][0] = row
+        selected["native"][case.id] = observation
+        comparison = self.qualification._comparison(full, selected)
+        self.assertIn({"case": case.id, "scope": "selected", "reason": "native_scope_escape"},
+                      comparison["regressions"])
+        self.assertEqual(comparison["cases"][0]["selected"]["fixture_sent_bytes"], 0)
+
+    def test_prune_control_requires_pinned_cache_to_become_absent(self):
+        from unittest.mock import Mock, call
+
+        from evaluation import context_trial as trial
+
+        binding = {"commit": "1" * 40, "tree": "2" * 40, "grant": object(), "cache_parent": object()}
+        repo = object()
+        hit = {"status": "hit", "reason": "tree_hit"}
+        absent = {"status": "miss", "reason": "cache_absent"}
+        busy = {"status": "miss", "reason": "cache_busy"}
+        for before, after, passed in ((hit, absent, True), (hit, hit, False),
+                                      (hit, busy, False), (absent, absent, False)):
+            with self.subTest(before=before, after=after):
+                inspect = Mock(side_effect=[before, after])
+                prune = Mock(return_value={"status": "pruned", "entries": 7, "bytes": 1024})
+                result = trial._prune_index(repo, binding, inspect=inspect, prune=prune)
+                self.assertEqual(result["passed"], passed)
+                self.assertEqual(result["removed_entries"], 7)
+                self.assertEqual(inspect.call_args_list, [call(repo, **binding), call(repo, **binding)])
+                prune.assert_called_once_with(cache_parent=binding["cache_parent"], apply=True, remove_all=True)
 
     def test_incompatible_native_ranker_maps_to_hold_with_zero_fallback(self):
         from evaluation import context_trial as trial
