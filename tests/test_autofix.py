@@ -12,7 +12,9 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
+from code_sensei import autofix
 from code_sensei.autofix_contract import load_request, operation_key, request_digest, validate_request
 from code_sensei.autofix_source import DIFF_ARGS, task
 from code_sensei.errors import CodeSenseiError
@@ -247,6 +249,30 @@ with RunService(sys.argv[1], _inspect_only=True, _existing_only=True) as service
         self.assertEqual((result["state"], result["reason"]), ("held", "autofix_configuration_mismatch"))
         self.assertFalse(target.exists())
         self.assertEqual(self.cli(*self.args("propose")), result)
+        self.assertEqual(self.count(), 1)
+
+    def test_proposal_replay_checks_history_before_current_dispatch_guards(self):
+        result = self.cli(*self.args("propose"))
+        self.assertEqual(result["state"], "proposal_ready")
+        changed = self.request | {"expires_at": self.request["expires_at"] + 1}
+        fresh = seal(self.request | {"behavior": "Keep every sale within stock."})
+        self.assertNotEqual(fresh["operation_key"], self.request["operation_key"])
+        with Store(self.state, _existing_only=True) as store:
+            for guard, code in (
+                ("refuse_unintegrated_provider", "provider_contract_transport_unsupported"),
+                ("refuse_opaque_outbound", "outbound_privacy_unsupported"),
+            ):
+                with (self.subTest(guard=guard), patch.object(
+                    autofix, guard, side_effect=CodeSenseiError(code, "Fixture refuses new dispatch."),
+                ) as refusal):
+                    self.assertEqual(autofix.propose(store, self.request, repository=self.repo), result)
+                    conflict = autofix.propose(store, changed, repository=self.repo)
+                    self.assertEqual((conflict["state"], conflict["reason"]), ("held", "autofix_history_conflict"))
+                    refusal.assert_not_called()
+                    with self.assertRaises(CodeSenseiError) as blocked:
+                        autofix.propose(store, fresh, repository=self.repo)
+                    self.assertEqual(blocked.exception.code, code)
+                    refusal.assert_called_once_with()
         self.assertEqual(self.count(), 1)
 
     def test_installed_replay_and_private_export_use_original_profile_and_receipt(self):

@@ -454,6 +454,43 @@ class PublisherTests(unittest.TestCase):
         self.assertEqual(result, self.send())
         self.assertEqual(len(self.api.mutations), 1)
 
+    def test_lost_ack_reconciles_when_new_publication_is_refused(self):
+        code = "outbound_privacy_unsupported"
+        with patch("code_sensei.autofix_publish.refuse_opaque_outbound",
+                   side_effect=CodeSenseiError(code, "Fixture refuses new publication.")):
+            with self.assertRaises(CodeSenseiError) as blocked:
+                self.send()
+            self.assertEqual(blocked.exception.code, code)
+        self.assertEqual(self.api.reads, [])
+        self.assertEqual(self.api.mutations, [])
+
+        def lost():
+            self.api.head = None
+            raise TimeoutError()
+
+        self.api.after = lost
+        pending = self.send()
+        self.assertEqual((pending["status"], pending["reason"]), ("held", "autofix_write_unresolved"))
+        self.assertIsNone(pending["receipt"])
+        self.assertEqual(len(self.api.mutations), 1)
+        self.api.head = NEW
+        self.api.permission = False
+        self.grant["source_unchanged"] = False
+        self.install()
+        self.api.reads.clear()
+
+        with patch("code_sensei.autofix_publish.refuse_opaque_outbound",
+                   side_effect=CodeSenseiError(code, "Fixture refuses new publication.")) as refusal:
+            result = self.send()
+            self.assertEqual(result["status"], "confirmed")
+            receipt = result["receipt"]["body"]
+            self.assertEqual(receipt["commit_sha"], NEW)
+            self.assertEqual(receipt["authorization_sha256"], digest(self.authorization))
+            self.assertEqual(self.send(), result)
+            refusal.assert_not_called()
+        self.assertEqual(self.api.reads.count("history"), 1)
+        self.assertEqual(len(self.api.mutations), 1)
+
     def test_no_acknowledgement_before_write_never_retries(self):
         def lost():
             raise TimeoutError()
