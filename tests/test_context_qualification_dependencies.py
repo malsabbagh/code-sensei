@@ -65,7 +65,7 @@ class ContextTrialControlTests(unittest.TestCase):
 
                 # Simulate both installed stages agreeing on an incomplete wire.
                 wire = PlannerWireFixtures._planner_wire(
-                    {"repository": case.repository, "commit": commit},
+                    {"id": case.id, "repository": case.repository, "commit": commit},
                     paths=[path for path in selected_paths if path != ALIAS],
                 )
 
