@@ -37,11 +37,17 @@ class ContextQualificationDependencyTests(unittest.TestCase):
         from evaluation.context_trial import planner_identity
 
         stable = benchmark.benchmark()["stable"]
+        holds = {"H08-peer": ["missing"], "H09-capacity": ["capacity"]}
         full = {
             "mode": "full",
             "benchmark": stable,
             "controls": {control: {"passed": True} for control in qualification._REQUIRED_CONTROLS["full"]},
-            "native": {row["id"]: {"regressions": [], "status": "ready"} for row in stable["cases"]},
+            "native": {
+                case: {
+                    "regressions": [], "status": "hold" if case in holds else "ready", "reasons": holds.get(case, []),
+                }
+                for case in (row["id"] for row in stable["cases"])
+            },
             "environment": {"dependencies": {"jsonschema": "4.26.0"}, "sensei_core": None},
         }
         selected = deepcopy(full)
