@@ -253,8 +253,6 @@ def prepare_selected_repair(
         prior_request, prior_manifest, required, obligations = _manifest_entry(store, selected, attempt)
         proposed, mandatory = selected._evidence("Coder", attempt + 1)
         requested = proposed.request.to_document()
-        if not required <= {row["path"] for row in mandatory}:
-            return RepairDecision("hold", "repair_original_evidence_unavailable")
         eligible = set(prior_request["candidates"]) & set(requested["candidates"])
         sources = {row["path"]: row for row in proposed.sources if row["path"] in eligible}
         allowed = {
@@ -269,13 +267,27 @@ def prepare_selected_repair(
         retained = {key: Obligation(key, (path,)) for key, path in resolved.items()}
         if any(row.id in retained and retained[row.id].paths[0] not in row.paths for row in proposed.obligations):
             return RepairDecision("hold", "repair_original_evidence_unavailable")
+        required.update(resolved.values())
+        original_sources = {row["path"]: (row["sha256"], row["bytes"]) for row in prior_manifest["evidence"]
+                            if row["disposition"] == "selected"}
+        if any(path not in allowed or (allowed[path], proposed.inventory.files[path].bytes) != original_sources.get(path)
+               for path in required):
+            return RepairDecision("hold", "repair_original_evidence_unavailable")
+        mandatory_paths = {row["path"] for row in mandatory}
+        forced = required - mandatory_paths
+        mandatory_bytes = sum(proposed.inventory.files[path].bytes for path in mandatory_paths | required)
+        if mandatory_bytes > requested["budget"]["max_source_bytes"]:
+            return RepairDecision("hold", "repair_original_evidence_unavailable")
+        selection = proposed.selection
+        if forced:
+            selection = replace(selection, required_paths=tuple(sorted(set(selection.required_paths) | forced)))
+            mandatory = sorted([*mandatory, *(sources[path] for path in forced)], key=lambda row: row["path"])
         # The next native pack must satisfy the original host-verified bindings,
         # even if the selector ceases to request them or prefers another file.
-        pinned_proposal = replace(proposed, obligations=(
+        pinned_proposal = replace(proposed, selection=selection, obligations=(
             *(retained.get(row.id, row) for row in proposed.obligations),
             *(retained[key] for key in sorted(retained.keys() - {row.id for row in proposed.obligations})),
         ))
-        required.update(resolved.values())
         if saved is not None:
             selected.evidence[("Coder", attempt + 1)] = (pinned_proposal, mandatory)
             return saved

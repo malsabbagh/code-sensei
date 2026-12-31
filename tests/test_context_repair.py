@@ -165,13 +165,26 @@ class RepairEvidenceTests(unittest.TestCase):
         decisions = []
         for log in ("cache hit", "cache miss"):
             observed = {"count": 2, "log": log, "location": {"path": "test_gateway.py"}}
-            obs, sha, read = _native(expected={"count": 1}, observed=observed)
+            obs, sha, read = _native(expected={"count": 2, "log": "cache bypassed"}, observed=observed)
             failure = native_failure(SUBJECT, obs, diagnostic_sha256=sha, diagnostic_kind="assertion_report",
                                      read_blob=read)
             decisions.append(_repair(failures=(failure,),
                                      previous_signature=decisions[0].signature if decisions else None))
         self.assertEqual([decision.status for decision in decisions], ["ready", "ready"])
         self.assertNotEqual(decisions[0].signature, decisions[1].signature)
+
+    def test_changed_legacy_diagnostic_log_does_not_reopen_repair(self):
+        failures = []
+        for log in ("cache hit", "cache miss"):
+            obs, sha, read = _native(observed={"count": 2, "log": log, "location": {"path": "test_gateway.py"}})
+            failures.append(native_failure(SUBJECT, obs, diagnostic_sha256=sha, diagnostic_kind="assertion_report",
+                                           read_blob=read))
+        first, second = failures
+        original = _repair(failures=(first,))
+        repeat = _repair(failures=(second,), previous_signature=original.signature)
+        self.assertNotEqual(first.observed_digest, second.observed_digest)
+        self.assertEqual(repeat.signature, original.signature)
+        self.assertEqual((repeat.status, repeat.reason), ("hold", "repair_evidence_unchanged"))
 
     def test_moved_assertion_with_changed_diagnostics_is_the_same_mismatch(self):
         for assertion_id in (None, "gateway.retry-count"):
@@ -264,7 +277,7 @@ class RepairEvidenceTests(unittest.TestCase):
 
 class SelectedRepairRunnerTests(unittest.TestCase):
     def _scenario(self, *, repeated=False, repair_limit=2, restart=False, peer=None, alternative_obligation=False,
-                  saturate_links=False):
+                  saturate_links=False, expand_repair_budget=False):
         import hashlib
         import sys
 
@@ -297,7 +310,8 @@ class SelectedRepairRunnerTests(unittest.TestCase):
         alternatives = ("src/original_rule.md", "src/alternate_rule.md") if alternative_obligation else ()
         if alternatives:
             (fixture.repo / alternatives[0]).write_text("Pinned rule.\n")
-            (fixture.repo / alternatives[1]).write_text("Alternate pinned rule " + "x" * 120 + "\n")
+            padding = 350 if expand_repair_budget else 120
+            (fixture.repo / alternatives[1]).write_text("Alternate pinned rule " + "x" * padding + "\n")
         modules = tuple(f"src.graph_{index:02}" for index in range(24)) if saturate_links else ()
         graph_paths = tuple(module.replace(".", "/") + ".py" for module in modules)
         for index, path in enumerate(graph_paths):
@@ -323,7 +337,8 @@ class SelectedRepairRunnerTests(unittest.TestCase):
             raw = initial.request.to_document()
             del raw["digest"]
             candidates = (*code_paths, *optional_paths, *alternatives, *graph_paths)
-            limits = {**raw["budget"], "max_source_bytes": budget,
+            source_limit = budget + (256 if expand_repair_budget and target.attempt > 1 else 0)
+            limits = {**raw["budget"], "max_source_bytes": source_limit,
                       "max_evidence_items": max(raw["budget"]["max_evidence_items"], len(candidates))}
             request = ContextRequest.seal({**raw, "candidates": list(candidates), "budget": limits})
             sources = []
@@ -337,7 +352,7 @@ class SelectedRepairRunnerTests(unittest.TestCase):
                            optional_paths=optional_paths)
             contract = ("src/contract.md",) if saturate_links else ("src/calc.py", "src/contract.md")
             obligations = (Obligation(repair_outcome_evidence_id("ac-add-sum"), contract),)
-            if alternatives and target.attempt == 1:
+            if alternatives and (target.attempt == 1 or expand_repair_budget):
                 obligations += (Obligation(repair_outcome_evidence_id("ac-pinned-rule"), alternatives),)
             return StageEvidence(request, inventory, plan, tuple(sources), obligations)
 
@@ -403,7 +418,8 @@ sys.exit(value != 5)
             entry = fixture.store.setting(_ckpt_key(args["run_id"]))["stages"]["attempt:0"]
             saved_required = json.loads(fixture.store.get_blob(entry["repair_required_paths_sha256"]))
             self.assertEqual(saved_required["context_sha256"], entry["context_binding_sha256"])
-            self.assertEqual(saved_required["paths"], sorted(code_paths))
+            expected_required = code_paths + (alternatives[:1] if expand_repair_budget else ())
+            self.assertEqual(saved_required["paths"], sorted(expected_required))
             if alternatives:
                 chosen = alternatives[0]
                 self.assertEqual(saved_required["obligations"][repair_outcome_evidence_id("ac-pinned-rule")],
@@ -515,6 +531,16 @@ sys.exit(value != 5)
 
     def test_repair_retains_the_original_resolved_obligation_after_restart(self):
         result, coders, stages = self._scenario(repair_limit=1, restart=True, alternative_obligation=True)
+        self.assertTrue(result["verified_pass"], result.get("repair_blocked_reason"))
+        self.assertEqual(stages, ["ImplementationPlanner", "Coder", "SelfReviewer", "Coder", "SelfReviewer"])
+        for coder in coders:
+            paths = {row["path"] for row in coder["payload"]["read_context"]}
+            self.assertIn("src/original_rule.md", paths)
+            self.assertNotIn("src/alternate_rule.md", paths)
+
+    def test_repair_keeps_the_budget_mandatory_original_when_alternatives_become_affordable(self):
+        result, coders, stages = self._scenario(repair_limit=1, restart=True, alternative_obligation=True,
+                                                expand_repair_budget=True)
         self.assertTrue(result["verified_pass"], result.get("repair_blocked_reason"))
         self.assertEqual(stages, ["ImplementationPlanner", "Coder", "SelfReviewer", "Coder", "SelfReviewer"])
         for coder in coders:
