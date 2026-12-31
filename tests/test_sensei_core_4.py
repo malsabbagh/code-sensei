@@ -1,11 +1,15 @@
 """Offline provider resolution, one-use native effects, and usage accounting."""
 
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 import copy
 import json
 import os
 from pathlib import Path
+import sqlite3
 import sys
 import tempfile
+from threading import Event
 from types import SimpleNamespace
 import unittest
 from unittest import mock
@@ -275,6 +279,72 @@ class CoreProviderTests(unittest.TestCase):
             self.assertEqual(caught.exception.code, "provider_contract_route_refused")
         self.assertEqual(peer.requests, [])
         self.assertEqual(inspect_provider_usage(self.store, self.run)["not_sent"], 1)
+
+    def test_route_revoked_while_claim_waits_never_releases_native_worker(self):
+        for provider, native, expected_code in (
+            ("openai", staged_api, "provider_contract_route_refused"),
+            ("gemini-cli", staged_cli, "stage_provider_failed"),
+        ):
+            with self.subTest(provider=provider):
+                self.run = str(uuid.uuid4())
+                self.adapter.approve = True
+                marker = self.root / f"{provider}-worker-released"
+                lock_held, claim_started = Event(), Event()
+                run_bounded = native.run_bounded
+
+                def hold_writer_lock():
+                    with closing(sqlite3.connect(self.store.db_path)) as writer:
+                        writer.execute("BEGIN IMMEDIATE")
+                        lock_held.set()
+                        try:
+                            self.assertTrue(claim_started.wait(timeout=4))
+                            self.adapter.approve = False
+                        finally:
+                            writer.rollback()
+
+                def observe_claim(sql):
+                    if sql == "BEGIN IMMEDIATE":
+                        claim_started.set()
+
+                def run_with_writer(_argv, **kwargs):
+                    with ThreadPoolExecutor(max_workers=1) as workers:
+                        writer = workers.submit(hold_writer_lock)
+                        self.assertTrue(lock_held.wait(timeout=4))
+                        self.store.db.set_trace_callback(observe_claim)
+                        try:
+                            return run_bounded([
+                                sys.executable, "-I", "-B", "-c",
+                                "from pathlib import Path; import sys; Path(sys.argv[1]).touch()", str(marker),
+                            ], **kwargs)
+                        finally:
+                            self.store.db.set_trace_callback(None)
+                            writer.result(timeout=5)
+
+                with self._scope():
+                    route = self._native_descriptor(provider)
+                    with (
+                        mock.patch.object(native, "run_bounded", side_effect=run_with_writer) as owner,
+                        mock.patch.object(staged_cli, "native_cli_binding",
+                                          return_value=(sys.executable, fingerprint(sys.executable))),
+                        mock.patch.object(Intent, "finish", autospec=True, side_effect=Intent.finish) as finish,
+                        stage_attempt("ImplementationPlanner", "revoked-during-claim"),
+                        self.assertRaises(CodeSenseiError) as caught,
+                    ):
+                        if provider == "openai":
+                            self._api(route)
+                        else:
+                            staged_cli.dispatch_stage_cli(
+                                provider, MODEL, "synthetic task", SCHEMA, timeout_seconds=6,
+                                max_input_bytes=8192, effort=None, provider_contract=route,
+                            )
+                owner.assert_called_once()
+                self.assertFalse(self.adapter.approve)
+                self.assertFalse(marker.exists())
+                self.assertEqual((caught.exception.code, caught.exception.effect_outcome), (expected_code, "not_sent"))
+                finish.assert_called_once_with(mock.ANY, "not_sent")
+                usage = inspect_provider_usage(self.store, self.run)
+                self.assertEqual((usage["not_sent"], usage["held"], usage["acknowledged"]), (1, 0, 0))
+                self.assertEqual(usage["receipts"], [])
 
     def test_inclusive_units_preserve_estimates_and_rate_version(self):
         def reply(provider, model, output):
