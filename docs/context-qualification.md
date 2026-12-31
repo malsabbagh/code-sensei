@@ -11,8 +11,12 @@ checkout and uses only explicit local wheel inputs.
 The **Installed Core qualification (Linux)** job builds each Code pull request
 head with the public Core commit pinned in
 `.github/workflows/installed-core-linux.yml`. It checks both revisions,
-stages hash-locked build dependencies and runs Core’s paired-wheel script
-without network access on Ubuntu 24.04 and Python 3.14.10. The job summary
+stages hash-locked build dependencies and runs Core's paired-wheel script
+without network access on Ubuntu 24.04 and Python 3.14.10. The job rebuilds
+the Code lock from exact numeric package pins and SHA-256 hashes before
+downloading wheels. Only the existing Windows platform marker is supported.
+This validation also applies to changes in the lock. Network isolation starts
+before the installed version probe and both Python trial processes. The job summary
 records both revisions and wheel hashes. Update the Core pin when changing
 the reference integration. The reciprocal Core job can retain its own fixed
 Code reference while the two pull requests advance independently.
