@@ -701,3 +701,7 @@ include tests/test_context_index.py
 include docs/context-profiles.md
 include src/code_sensei/context_profiles.py
 include tests/test_context_selection.py
+include docs/context-components.md
+include evaluation/context_components.py
+include src/code_sensei/context_components.py
+include tests/test_context_components.py

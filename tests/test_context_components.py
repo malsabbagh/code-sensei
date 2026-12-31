@@ -1,0 +1,148 @@
+"""Public Python and TypeScript controls for the no-inference component preview."""
+
+from __future__ import annotations
+
+import unittest
+from copy import deepcopy
+from dataclasses import replace
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+from evaluation.context_components import SNAPSHOT, fixture_payload, observed_file, receipt, replay
+from evaluation.fixtures import git
+
+from code_sensei.context_components import preview_component
+from code_sensei.context_contracts import ContextRequest
+from code_sensei.context_profiles import SelectionPlan
+
+ENTRY, LIBRARY = "src/entry.ts", "src/format.ts"
+PATHS = (ENTRY, LIBRARY)
+SOURCES = {
+    ENTRY: "import { normalize as display } from './format';\nexport function entry(s: string) { return display(s); }\n",
+    LIBRARY: "export function normalize(s: string): string { return s.trim(); }\n",
+}
+
+
+class OptionalComponentTests(unittest.TestCase):
+    def setUp(self):
+        temp = self.enterContext(TemporaryDirectory(prefix="code-context-component-test-"))
+        self.repo = Path(temp).resolve()
+        git(self.repo, "init", "--quiet", "--template=", "--object-format=sha1")
+        for path, content in SOURCES.items():
+            target = self.repo / path
+            target.parent.mkdir(exist_ok=True)
+            target.write_text(content, encoding="utf-8")
+        git(self.repo, "add", "--all")
+        git(self.repo, "commit", "--quiet", "-m", "Synthetic TypeScript")
+        commit, tree = git(self.repo, "rev-parse", "HEAD", "HEAD^{tree}").decode().splitlines()
+        self.subject = {
+            "repo": "workshop", "base_commit": commit, "base_tree": tree, "task_digest": "1" * 64,
+            "acceptance_digest": "2" * 64, "stage": "Coder", "attempt": 1,
+            "policy": {"digest": "3" * 64, "scope_digest": "4" * 64},
+            "budget": {"max_source_bytes": 1024, "max_input_bytes": 4096, "max_evidence_items": 2},
+            "algorithms": {"selection": "native.v1", "coverage": "code-coverage.v1"},
+            "read_scopes": ["src/"], "required_reads": [ENTRY], "write_scopes": [ENTRY],
+            "edit_targets": [{"path": ENTRY, "operation": "modify"}],
+            "mode": "selected", "candidates": list(PATHS), "include_hints": [], "allow_partial": False,
+            "input_refs": [{"port": "ranking.graph", "digest": SNAPSHOT}],
+        }
+        self.request = ContextRequest.seal(self.subject)
+        self.native = SelectionPlan(
+            self.request.to_document()["digest"], "selected", "bug", "implementation",
+            None, (ENTRY,), (LIBRARY,), (), (), (),
+        )
+        self.payload = fixture_payload("tree-sitter", self.request, [
+            observed_file(ENTRY, SOURCES[ENTRY], spans=[{"start": 2, "end": 2, "symbol": "entry"}]),
+            observed_file(LIBRARY, SOURCES[LIBRARY], spans=[{"start": 1, "end": 1, "symbol": "normalize"}]),
+        ], PATHS, links=[{"source": ENTRY, "target": LIBRARY, "kind": "import"}])
+
+    def preview(self, value=None, **overrides):
+        raw, pin = receipt(self.payload if value is None else value)
+        return preview_component(self.request, **{
+            "repository": self.repo, "native": self.native, "raw": raw, "pin": pin,
+            "native_links": frozenset({(ENTRY, LIBRARY, "import")}),
+            "measure_wire": lambda rows: sum(len(row["content"].encode()) for row in rows) + 100,
+            **overrides,
+        })
+
+    def test_authorized_typescript_uses_complete_pinned_originals(self):
+        (self.repo / ENTRY).write_text("dirty working tree canary")
+        result = self.preview(required_languages=frozenset({"typescript"}))
+        self.assertEqual((result.status, result.files, result.selected, result.omissions),
+                         ("agreement", 2, 2, 0))
+        self.assertEqual(result.source_bytes, sum(len(text.encode()) for text in SOURCES.values()))
+        self.assertEqual(result.wire_bytes, result.source_bytes + 100)
+        self.assertNotIn(ENTRY, repr(result.redacted()))
+        self.assertEqual(result.redacted()["effect_outcome"], "not_sent")
+
+    def test_missing_optional_and_incompatible_capability(self):
+        self.assertEqual(self.preview(raw=None).status, "skipped")
+        self.assertEqual(self.preview(raw=None, required=True).status, "hold")
+        self.assertEqual(
+            self.preview(raw=None, required_languages=frozenset({"typescript"})).reason, "unavailable",
+        )
+        outdated = {**self.payload, "schema": "code.context-component/0"}
+        unknown = {**self.payload, "capability": "external-unknown"}
+        for payload in (outdated, unknown):
+            self.assertEqual(self.preview(payload).reason, "incompatible")
+        _, pin = receipt(self.payload)
+        self.assertEqual(self.preview(pin=replace(pin, producer="another")).reason, "untrusted")
+
+    def test_legacy_full_mode_ignores_even_malformed_projection(self):
+        full = ContextRequest.seal({
+            **self.subject, "mode": "full", "candidates": [], "input_refs": [],
+        })
+        with patch("code_sensei.context_components._sources") as read:
+            result = preview_component(full, repository=self.repo, raw=b"bad", required=True)
+        self.assertEqual((result.status, result.reason), ("skipped", "full_scope"))
+        read.assert_not_called()
+
+    def test_required_missing_partial_and_ambiguous_hold(self):
+        for coverage, reason in (("partial", "required_coverage"), ("ambiguous", "ambiguous_coverage")):
+            payload = deepcopy(self.payload)
+            payload["files"][0]["coverage"] = coverage
+            self.assertEqual(self.preview(payload).reason, reason)
+            self.assertEqual(
+                self.preview(payload, required_languages=frozenset({"typescript"})).reason,
+                "language_coverage",
+            )
+        self.assertEqual(self.preview({**self.payload, "files": self.payload["files"][1:],
+                                      "links": []}).reason, "missing_evidence")
+
+    def test_wrong_locations_links_order_scope_and_wire_capacity(self):
+        cases = []
+        stale = deepcopy(self.payload)
+        stale["capability"] = "scip"
+        stale["files"][0]["spans"][0]["end"] = 3
+        cases.append((stale, "stale_location"))
+        wrong_blob = deepcopy(self.payload)
+        wrong_blob["files"][0]["blob"] = "a" * 40
+        cases.append((wrong_blob, "stale"))
+        invented = deepcopy(self.payload)
+        invented["links"][0]["kind"] = "call"
+        cases.append((invented, "unverified_dependency"))
+        hidden = deepcopy(self.payload)
+        hidden["files"][1]["path"] = "outside/hidden.ts"
+        cases.append((hidden, "scope_denied"))
+        order = {**self.payload, "order": list(reversed(PATHS))}
+        cases.append((order, "selection_disagreement"))
+        for payload, reason in cases:
+            with self.subTest(reason=reason):
+                result = self.preview(payload)
+                self.assertEqual((result.status, result.reason), ("hold", reason))
+                self.assertNotIn("outside/hidden.ts", repr(result.redacted()))
+        with patch("code_sensei.context_components.read_exact_pinned_sources") as read:
+            self.assertEqual(self.preview(hidden).reason, "scope_denied")
+        read.assert_not_called()
+        self.assertEqual(self.preview(measure_wire=lambda _: 4096).status, "agreement")
+        over = self.preview(measure_wire=lambda _: 4097)
+        self.assertEqual((over.status, over.reason, over.wire_bytes), ("hold", "capacity", 4097))
+
+    def test_frozen_full_scope_selection_and_outcomes_agree(self):
+        result = replay()
+        self.assertTrue(result["agrees"])
+        self.assertEqual(len(result["cases"]), 9)
+        self.assertEqual(sum(row["preview"]["reason"] == "verified_preview" for row in result["cases"]), 7)
+        self.assertEqual(result["summary"]["model_calls"], 0)
+        self.assertEqual(result["summary"]["forbidden_selection_cases"], 0)
