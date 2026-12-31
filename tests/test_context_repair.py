@@ -50,7 +50,8 @@ def _native(subject=SUBJECT, **changes):
     return obs, sha, {sha: raw}.__getitem__
 
 
-def _peer_record(subject=SUBJECT, *, producer="review", stale_report=False, path="gateway.py", store=None):
+def _peer_record(subject=SUBJECT, *, producer="review", stale_report=False, path="gateway.py", store=None,
+                 qa_values=None):
     pins = [{"repo_id": subject.repository, "commit": subject.candidate_commit,
              "tree": "d" * 40 if stale_report else subject.candidate_tree}]
     if producer == "review":
@@ -64,8 +65,9 @@ def _peer_record(subject=SUBJECT, *, producer="review", stale_report=False, path
                   "retained_sha256": sha, "blocking_finding_ids": [FINDING]}
         qa = {"status": "missing"}
     else:
+        expected, observed = ({"count": 1}, {"count": 3, "repair_path": path}) if qa_values is None else qa_values
         check = {"check_id": CHECK, "status": "failed", "reason": "expected_mismatch",
-                 "observed": {"count": 3, "repair_path": path}, "expected": {"count": 1}}
+                 "observed": observed, "expected": expected}
         report = {"schema": "sensei.qa.architecture-evidence/1.0", "stage": "pre_merge",
                   "snapshot": pins, "frozen_sha256": "9" * 64,
                   "rules": [{"obligation_id": "ac-1", "evidence": {"checks": [check]}}]}
@@ -263,6 +265,40 @@ class RepairEvidenceTests(unittest.TestCase):
                 with self.assertRaises(CodeSenseiError) as problem:
                     peer_failure(store, SUBJECT, reference)
                 self.assertEqual(problem.exception.code, "repair_receipt_missing")
+
+    def test_peer_qa_repeat_ignores_diagnostic_and_line_changes(self):
+        site = {"path": "gateway.py", "assertion_id": "gateway.retry-count"}
+
+        def failure(count, line, log, *, expected_log=None):
+            expected = {"count": 1, "location": site}
+            observed = {"count": count, "location": {**site, "line": line}}
+            if log is not None:
+                observed["log"] = log
+            if expected_log is not None:
+                expected["log"] = expected_log
+            store, reference = _peer_record(producer="qa", qa_values=(expected, observed))
+            return peer_failure(store, SUBJECT, reference)
+
+        for line, log in ((8, None), (4, "cache miss")):
+            with self.subTest(line=line, log=log):
+                original_failure = failure(3, 4, None if log is None else "cache hit")
+                original = _repair(failures=(original_failure,))
+                self.assertEqual(original.status, "ready")
+                repeated_failure = failure(3, line, log)
+                self.assertEqual(repeated_failure.line, line)
+                self.assertNotEqual(repeated_failure.observed_digest, original_failure.observed_digest)
+                self.assertNotEqual(repeated_failure.evidence_digest, original_failure.evidence_digest)
+                repeated = _repair(failures=(repeated_failure,), previous_signature=original.signature)
+                self.assertEqual((repeated.status, repeated.reason), ("hold", "repair_evidence_unchanged"))
+                self.assertEqual(repeated.signature, original.signature)
+
+        compared = _repair(failures=(failure(3, 4, "cache hit", expected_log="warm"),))
+        for count, log in ((4, "cache hit"), (3, "cache miss")):
+            with self.subTest(count=count, log=log):
+                changed = _repair(failures=(failure(count, 4, log, expected_log="warm"),),
+                                  previous_signature=compared.signature)
+                self.assertEqual(changed.status, "ready")
+                self.assertNotEqual(changed.signature, compared.signature)
 
     def test_assertion_location_uses_check_path_only_when_report_path_is_omitted(self):
         for fields, expected_path, reason in (
