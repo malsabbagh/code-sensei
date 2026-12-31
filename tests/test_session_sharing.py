@@ -1,9 +1,14 @@
 """Tests for opt-in session and artifact sharing, ownership, expiry, and revocation."""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import hashlib
+import os
+from threading import Event
 import unittest
+from unittest.mock import patch
 
 from code_sensei.errors import CodeSenseiError
 from code_sensei.session_sharing import (
@@ -209,6 +214,45 @@ class SessionSharingTests(unittest.TestCase):
                 now_utc=_NOW,
             )
         self.assertEqual(ctx.exception.code, "execution_isolation_unavailable")
+
+    @unittest.skipUnless(os.name == "posix", "Requires POSIX file locking")
+    def test_expiry_while_waiting_for_ledger_lock_refuses_export(self):
+        data = b"fixture session text"
+        grant = _grant(data, mode="native-continuation", kind="native_session")
+        ledger = self._durable_ledger()
+        ownership = SessionOwnershipRegistry()
+        writer_waiting = Event()
+        real_lock = ledger._locked
+        now = _NOW
+
+        @contextmanager
+        def observed_lock():
+            writer_waiting.set()
+            with real_lock():
+                yield
+
+        with (ThreadPoolExecutor(max_workers=1) as pool,
+              patch.object(ledger, "_locked", observed_lock),
+              patch("code_sensei.session_sharing.datetime", wraps=datetime) as clock):
+            clock.now.side_effect = lambda _tz: now
+            with real_lock():
+                future = pool.submit(
+                    export_selected,
+                    policy=SharingPolicy(enabled=True, approved_destinations=frozenset({"dest-alpha"})),
+                    grant=grant, payloads={"art-1": data}, target_cli_name="codex", target_cli_version="1.2.0",
+                    requested_destination="dest-alpha", requested_owner="owner-alice", worker_id="worker-1",
+                    ownership=ownership, ledger=ledger,
+                )
+                self.assertTrue(writer_waiting.wait(timeout=5))
+                self.assertFalse(future.done())
+                self.assertEqual(ownership.owner_of(grant.source_identity.session_id), "worker-1")
+                now = datetime.fromisoformat(_EXPIRES)
+            with self.assertRaises(CodeSenseiError) as refused:
+                future.result(timeout=5)
+        self.assertEqual(refused.exception.code, "execution_sharing_unauthorized")
+        self.assertIn("expired", str(refused.exception))
+        self.assertEqual(ledger.entries(), ())
+        self.assertIsNone(ownership.owner_of(grant.source_identity.session_id))
 
     def test_expiry_revocation_destination_and_digest_mismatch(self):
         data = b"artifact body"
