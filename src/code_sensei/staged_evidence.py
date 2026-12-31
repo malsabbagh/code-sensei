@@ -12,7 +12,7 @@ from .errors import CodeSenseiError
 from .llm_routing import SelectedRoute
 from .staged_api import API_ROUTES
 from .validation import MAX_DOCUMENT_BYTES, MAX_STAGE_WIRE_BYTES, canonical_bytes, digest, stage_wire_bytes, stage_wire_size
-from .workspace import git
+from .workspace import _git, git
 
 # A page is a local presentation unit. It is neither a model context window
 # nor permission for another invocation. A larger source budget is opt-in.
@@ -106,6 +106,96 @@ class StageInputBudget:
                                  stage=stage, lower_bound=self.lower_bound)
 
 
+def _read_source_blob(repo_path: Path, path: str, oid: str, size: int, *, verify_oid: bool = False) -> dict[str, str]:
+    raw = git(repo_path, "cat-file", "blob", oid, binary=True, failure_code="git_source_mismatch")
+    if len(raw) != size:
+        raise CodeSenseiError("git_source_mismatch", "A pinned source blob differs from its listed size.")
+    if verify_oid:
+        header = f"blob {size}\0".encode("ascii")
+        algorithm = "sha1" if len(oid) == 40 else "sha256"
+        object_hash = hashlib.new(algorithm, header)
+        object_hash.update(raw)
+        if object_hash.hexdigest() != oid:
+            raise CodeSenseiError("git_source_mismatch", "A pinned blob differs from its Git identity.")
+    if b"\0" in raw:
+        raise CodeSenseiError("stage_source_unsupported", "Selected source contains binary data.")
+    try:
+        content = raw.decode("utf-8")
+    except UnicodeError as exc:
+        raise CodeSenseiError("stage_source_unsupported", "Selected source is not UTF-8 text.") from exc
+    return {"path": path, "content": content, "sha256": _sha(raw)}
+
+
+def _tree_rows(repo_path: Path, tree: str, paths: set[str], *, recursive: bool = False) -> Iterator[tuple[str, list[bytes]]]:
+    # Bound argv even for the longest allowed product paths. Literal pathspecs
+    # keep special filenames from turning a narrow selection into a query.
+    flags = ["-z", "-t"]
+    if recursive:
+        flags.append("-r")
+    ordered = sorted(paths)
+    for start in range(0, len(ordered), 24):
+        specs = [":(literal)" + path for path in ordered[start:start + 24]]
+        raw = git(repo_path, "ls-tree", *flags, tree, "--", *specs, binary=True, failure_code="git_source_mismatch")
+        for row in raw.split(b"\0"):
+            if row:
+                try:
+                    header, name = row.split(b"\t", 1)
+                    yield name.decode("utf-8"), header.split()
+                except (ValueError, UnicodeError) as exc:
+                    raise CodeSenseiError("stage_source_unsupported", "Cannot represent the pinned source inventory.") from exc
+
+
+def pinned_context_entries(repo_path: Path, tree: str, *, paths: set[str], required_dirs: set[str]) -> dict[str, bytes]:
+    """List occupied names and Git types without opening unselected blobs."""
+    entries = {name: header[1] for name, header in _tree_rows(repo_path, tree, paths) if name in paths}
+    recursive = {scope.removesuffix("/") for scope in required_dirs}
+    entries.update((name, header[1]) for name, header in _tree_rows(repo_path, tree, recursive, recursive=True)
+                   if header[1] != b"tree" and any(name.startswith(scope) for scope in required_dirs))
+    return entries
+
+
+def read_exact_pinned_sources(
+    repo_path: Path, tree: str, paths: set[str], *, max_source_bytes: int,
+    expected_blobs: dict[str, str],
+) -> list[dict[str, str]]:
+    """Corroborate literal pins and size the entire set before loading source."""
+    blobs: dict[str, str] = {}
+    for path, fields in _tree_rows(repo_path, tree, paths):
+        if path not in paths:
+            continue
+        mode, kind, oid = fields
+        if mode not in (b"100644", b"100755") or kind != b"blob":
+            raise CodeSenseiError("stage_source_unsupported", "Selected source must be regular Git text files.")
+        blob = oid.decode("ascii")
+        if path in expected_blobs and expected_blobs[path] != blob:
+            raise CodeSenseiError("git_source_mismatch", "An indexed blob differs from the pinned tree.")
+        blobs[path] = blob
+    if paths != blobs.keys():
+        raise CodeSenseiError("stage_source_missing", "Selected source is absent from the pinned tree.")
+    if not blobs:
+        return []
+    objects = sorted(set(blobs.values()))
+    batch = _git(repo_path, "cat-file", "--batch-check=%(objectname) %(objecttype) %(objectsize)",
+                 data=("\n".join(objects) + "\n").encode("ascii"), failure_code="git_source_mismatch")
+    sizes = {}
+    for line in batch.stdout.splitlines():
+        fields = line.split()
+        if len(fields) != 3 or fields[1] != b"blob" or not fields[2].isdigit():
+            raise CodeSenseiError("git_source_mismatch", "Pinned blob metadata is unavailable.")
+        sizes[fields[0].decode("ascii")] = int(fields[2])
+    if sizes.keys() != set(objects):
+        raise CodeSenseiError("git_source_mismatch", "Pinned blob metadata is incomplete.")
+    total = sum(sizes[blob] for blob in blobs.values())
+    ceiling = min(max_source_bytes, MAX_RETAINED_SOURCE_BYTES)
+    if total > ceiling:
+        raise capacity_error("max_source_bytes", total, ceiling, files=len(blobs))
+    for size in sizes.values():
+        if size > MAX_DOCUMENT_BYTES:
+            raise capacity_error("whole_source_utf8_bytes", size, MAX_DOCUMENT_BYTES)
+    return [_read_source_blob(repo_path, path, blobs[path], sizes[blobs[path]], verify_oid=True)
+            for path in sorted(blobs)]
+
+
 def read_pinned_sources(
     repo_path: Path, base_commit: str, allow_scopes: list[str], *,
     max_source_bytes: int = DEFAULT_SOURCE_BYTES, required_reads: tuple[str, ...] = (),
@@ -160,16 +250,7 @@ def read_pinned_sources(
                            "required_bytes": size, "allowed_bytes": MAX_DOCUMENT_BYTES,
                            "max_source_bytes": max_source_bytes, "complete": False}],
             )
-        raw = git(repo_path, "cat-file", "blob", oid, binary=True, failure_code="git_source_mismatch")
-        if len(raw) != size:
-            raise CodeSenseiError("git_source_mismatch", "A pinned source blob differs from its listed size.")
-        if b"\0" in raw:
-            raise CodeSenseiError("stage_source_unsupported", "Selected source contains binary data.")
-        try:
-            text = raw.decode("utf-8")
-        except UnicodeError as exc:
-            raise CodeSenseiError("stage_source_unsupported", "Selected source is not UTF-8 text.") from exc
-        snippets.append({"path": path, "content": text, "sha256": _sha(raw)})
+        snippets.append(_read_source_blob(repo_path, path, oid, size))
     return snippets
 
 

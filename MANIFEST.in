@@ -695,3 +695,6 @@ include src/code_sensei/resources/schemas/context-v1/selection-manifest.schema.j
 include tests/fixtures/context-v1/manifest.json
 include tests/fixtures/context-v1/request.json
 include tests/test_context_contracts.py
+include docs/context-snapshots.md
+include src/code_sensei/core_snapshot.py
+include tests/test_context_index.py
