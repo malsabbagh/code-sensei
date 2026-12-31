@@ -658,14 +658,22 @@ def dispatch_stage_api(
         response = _exchange(provider, model, request, credential=credential,
                              timeout_seconds=timeout_seconds, **launch_options)
         result = _decode(provider, response, model=model, credential=credential, upstream=upstream)
-        if privacy_enabled():
-            project_packet(result, channel="model-response", destination=destination,
-                           allow_changes=False, outcome="unknown")
-            verify_packet(result, channel="model-response", destination=destination, outcome="unknown")
     except CodeSenseiError as exc:
         if intent is not None:
             intent.finish("not_sent" if exc.effect_outcome == "not_sent" else "unknown")
         raise
+
+    if privacy_enabled():
+        try:
+            project_packet(result, channel="model-response", destination=destination,
+                           allow_changes=False, outcome="unknown")
+            verify_packet(result, channel="model-response", destination=destination, outcome="unknown")
+        except CodeSenseiError:
+            if intent is not None:
+                # The decoded response confirms delivery. Withhold the result
+                # and any usage reported inside it that did not pass screening.
+                intent.finish("acknowledged")
+            raise
     if intent is not None:
         intent.finish("acknowledged", result["usage_cost"])
     return result
