@@ -345,7 +345,8 @@ class FinalPrivacyTests(unittest.TestCase):
         self.assertTrue(result["verified_pass"])
         self.assertFalse(result["handoff"]["delivery_authorized"])
         self.assertIsNone(store.setting(_live_cache_key(run_id)))
-        with mock.patch.object(staged_api, "run_bounded") as owner:
+        with (mock.patch.object(staged_api, "run_bounded") as owner,
+              outbound_privacy(_Screen(), require_clean=_Screen.clean)):
             replay = run_staged_workflow(store, repository=repo, base_commit=base, config=config,
                                          task=task, run_id=run_id, operation_key="protected-run")
             owner.assert_not_called()
@@ -405,11 +406,46 @@ class FinalPrivacyTests(unittest.TestCase):
         self.assertEqual(len(peer.requests), 3)
         usage = inspect_provider_usage(store, run_id)
         self.assertEqual((usage["acknowledged"], usage["held"], usage["not_sent"]), (3, 0, 0))
+        frozen_index = store.setting(staged_runner._live_run_key(run_id))
+        routes = (
+            ("replay", lambda: staged_runner.replay_staged_workflow(store, run_id=run_id)),
+            ("run", lambda: run_staged_workflow(store, **args)),
+            ("reconcile", lambda: reconcile_staged_workflow(store, **args)),
+        )
         with mock.patch.object(staged_api, "run_bounded") as owner:
-            replay = staged_runner.replay_staged_workflow(store, run_id=run_id)
-        owner.assert_not_called()
-        self.assertTrue(replay["verified_pass"])
-        self.assertEqual(replay["new_model_calls"], 0)
+            for name, replay in routes:
+                with self.subTest(route=name):
+                    with self.assertRaises(CodeSenseiError) as caught:
+                        replay()
+                    self.assertEqual((caught.exception.code, caught.exception.effect_outcome),
+                                     ("outbound_privacy_recovery_required", "known"))
+                    with (outbound_privacy(_Screen(), require_clean=_Screen.clean,
+                                           authorize=lambda channel, dest: not revoked.is_set()),
+                          self.assertRaises(CodeSenseiError) as caught):
+                        replay()
+                    self.assertEqual((caught.exception.code, caught.exception.effect_outcome),
+                                     ("outbound_privacy_grant_changed", "known"))
+
+                    grant = mock.Mock(side_effect=[True, True, False])
+                    verify = mock.Mock(side_effect=_Screen.clean)
+                    with (outbound_privacy(_Screen(), require_clean=verify, authorize=grant),
+                          self.assertRaises(CodeSenseiError) as caught):
+                        replay()
+                    self.assertEqual((caught.exception.code, caught.exception.effect_outcome),
+                                     ("outbound_privacy_grant_changed", "known"))
+                    self.assertEqual(grant.call_args_list, [mock.call("report", "local-review")] * 3)
+                    verify.assert_called_once()
+
+                    verified = mock.Mock(side_effect=_Screen.clean)
+                    with outbound_privacy(_Screen(), require_clean=verified):
+                        result = replay()
+                    self.assertTrue(result["verified_pass"])
+                    self.assertTrue(result["replayed"])
+                    self.assertEqual(result["new_model_calls"], 0)
+                    self.assertEqual(verified.call_args.args[0], result)
+                    self.assertEqual(store.setting(staged_runner._live_run_key(run_id)), frozen_index)
+                    self.assertEqual(inspect_provider_usage(store, run_id), usage)
+            owner.assert_not_called()
 
     def test_opaque_subprocess_routes_hold_before_side_effects(self):
         screen = _Screen()

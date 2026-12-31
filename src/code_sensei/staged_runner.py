@@ -3050,6 +3050,26 @@ def _check_replay(
     return frozen
 
 
+def _confirm_staged_report(seal, report: dict[str, Any]) -> None:
+    if seal is not None:
+        try:
+            seal.confirm(report)
+        except CodeSenseiError as exc:
+            # Withholding the report does not undo the recorded provider effects.
+            raise CodeSenseiError(exc.code, exc.message, exit_code=exc.exit_code, effect_outcome="known") from None
+
+
+def _release_staged_replay(store: Any, run_id: str, report: dict[str, Any]) -> dict[str, Any]:
+    if staged_run_requires_privacy(store, run_id):
+        if not privacy_enabled():
+            _refuse("outbound_privacy_recovery_required", "Protected replay requires current report authorization.",
+                    effect_outcome="known")
+        bind_privacy_task("staged-run", run_id)
+        seal = verify_packet(report, channel="report", destination="local-review", outcome="known")
+        _confirm_staged_report(seal, report)
+    return report
+
+
 def replay_staged_workflow(store: Any, *, run_id: str) -> dict[str, Any]:
     """Return a frozen staged workflow run and CandidateHandoff/v1 with zero new calls."""
     run_id = _uuid_str(run_id, "run_id")
@@ -3065,7 +3085,7 @@ def replay_staged_workflow(store: Any, *, run_id: str) -> dict[str, Any]:
     frozen["stage_receipts"] = inspect_staged_workflow(store, run_id=run_id)["stages"]
     frozen["replayed"] = True
     frozen["new_model_calls"] = 0
-    return frozen
+    return _release_staged_replay(store, run_id, frozen)
 
 
 def _execute_advisory_stage(
@@ -5612,12 +5632,7 @@ def _run_staged_workflow(
                 rebuild_status=True,
             )
 
-        if report_seal is not None:
-            try:
-                report_seal.confirm(result)
-            except CodeSenseiError as exc:
-                # Only the report is withheld. Provider effects are already settled in receipts.
-                raise CodeSenseiError(exc.code, exc.message, exit_code=exc.exit_code, effect_outcome="known") from None
+        _confirm_staged_report(report_seal, result)
         completed_normally = True
         return result
     finally:
@@ -5647,13 +5662,17 @@ def run_staged_workflow(store: Any, *, run_id: str, operation_key: str, **kwargs
         exact_modify_path=kwargs.get("exact_modify_path"),
         executable_pin=kwargs.get("executable_pin"),
     )
-    if os.name != "posix":
-        return _run_staged_workflow(store, run_id=run_id, operation_key=operation_key, **kwargs)
-    with store.guard(run_id, "dispatch"):
-        return _run_staged_workflow(store, run_id=run_id, operation_key=operation_key, **kwargs)
+    if os.name == "posix":
+        with store.guard(run_id, "dispatch"):
+            result = _run_staged_workflow(store, run_id=run_id, operation_key=operation_key, **kwargs)
+    else:
+        result = _run_staged_workflow(store, run_id=run_id, operation_key=operation_key, **kwargs)
+    if result.get("replayed"):
+        return _release_staged_replay(store, run_id, result)
+    return result
 
 
-def reconcile_staged_workflow(
+def _reconcile_staged_workflow(
     store: Any,
     *,
     run_id: str,
@@ -5702,7 +5721,8 @@ def reconcile_staged_workflow(
             _refuse("selected_context_invalid", "Select one explicit native context admission.")
         context_checkpoint = context_receipts.ContextCheckpoint(selected_context.authority)
     context_authority = context_receipts.authority_document(context_checkpoint)
-    refuse_opaque_outbound()
+    if not staged_run_requires_privacy(store, run_id):
+        refuse_opaque_outbound()
     refuse_unintegrated_provider()
     if staged_run_requires_privacy(store, run_id) and store.setting(_live_run_key(run_id)) is None:
         _refuse("outbound_privacy_recovery_required", "Protected run cannot redispatch without its original privacy session.")
@@ -6237,3 +6257,12 @@ def reconcile_staged_workflow(
             if reconcile_lock_doc is not None:
                 with store.transaction() as db:
                     db.execute("DELETE FROM settings WHERE name=? AND document=?", (reconcile_lock_key, reconcile_lock_doc))
+
+
+@wraps(_reconcile_staged_workflow)
+def reconcile_staged_workflow(store: Any, *, run_id: str, **kwargs: Any) -> dict[str, Any]:
+    run_id = _uuid_str(run_id, "run_id")
+    result = _reconcile_staged_workflow(store, run_id=run_id, **kwargs)
+    if result.get("replayed"):
+        return _release_staged_replay(store, run_id, result)
+    return result
