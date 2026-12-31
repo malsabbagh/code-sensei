@@ -25,6 +25,13 @@ INPUTS = (
 HEX = re.compile(r"[a-f0-9]{64}")
 REVISION = re.compile(r"[a-f0-9]{40}")
 WHEEL_LIMIT = 64 * 1024 * 1024
+_REQUIRED_CONTROLS = {
+    "full": frozenset({"privacy_projection"}),
+    "selected": frozenset({
+        "privacy_projection", "tuning_native_selection", "independent_snapshot_reader",
+        "scope_digest_mismatch", "narrower_scope", "changed_revision", "cache_prune", "rollback_full",
+    }),
+}
 GAPS = (
     "code_context_cli_final_admission", "changed_revision_incremental_impact",
     "frozen_checkpoint_replay_restart", "required_receipt_corruption",
@@ -144,22 +151,35 @@ def _comparison(full, selected):
     after = {row["id"]: row for row in selected_cases}
     full_source_bytes = full.get("fixture_selected_source_bytes", {})
     selected_source_bytes = selected.get("fixture_selected_source_bytes", {}) if selected else {}
-    if selected:
-        rollback = selected["controls"]["rollback_full"]
-        if rollback["stable_sha256"] != baseline_digest:
-            regressions.append({"scope": "selection", "reason": "standalone_rollback_changed"})
-        for case, native in full["native"].items():
-            if benchmark.digest(planner_identity(native)) != rollback["native_fingerprints"].get(case):
-                regressions.append({"case": case, "scope": "selection", "reason": "native_full_rollback_changed"})
-    for lane in (full, selected):
+    for scope, lane in (("full", full), ("selected", selected)):
         if lane is None:
             continue
         for case, value in lane["native"].items():
             for reason in value["regressions"]:
-                regressions.append({"case": case, "scope": lane["mode"], "reason": reason})
-        for control, value in lane["controls"].items():
-            if not value["passed"]:
-                regressions.append({"scope": lane["mode"], "reason": control})
+                regressions.append({"case": case, "scope": scope, "reason": reason})
+        controls = lane.get("controls", {})
+        if type(controls) is not dict:
+            regressions.append({"scope": scope, "reason": "invalid_controls"})
+            continue
+        required = _REQUIRED_CONTROLS[scope]
+        if controls.keys() - required:
+            regressions.append({"scope": scope, "reason": "unexpected_controls"})
+        for control in sorted(required):
+            if control not in controls:
+                regressions.append({"scope": scope, "reason": control + "_missing"})
+            elif type(value := controls[control]) is not dict or value.get("passed") is not True:
+                regressions.append({"scope": scope, "reason": control})
+        rollback = controls.get("rollback_full") if scope == "selected" else None
+        if type(rollback) is dict:
+            if rollback.get("stable_sha256") != baseline_digest:
+                regressions.append({"scope": "selection", "reason": "standalone_rollback_changed"})
+            fingerprints = rollback.get("native_fingerprints")
+            if type(fingerprints) is not dict:
+                regressions.append({"scope": "selection", "reason": "invalid_rollback_fingerprints"})
+            else:
+                for case, native in full["native"].items():
+                    if benchmark.digest(planner_identity(native)) != fingerprints.get(case):
+                        regressions.append({"case": case, "scope": "selection", "reason": "native_full_rollback_changed"})
     rows = []
     for key, original in before.items():
         chosen = after.get(key)
@@ -257,7 +277,10 @@ def qualify(*, code_wheel, code_sha256, wheelhouse, code_revision=None,
             "full": standalone["environment"],
             "selected": selected["environment"] if selected else None,
         },
-        "controls": {"full": standalone["controls"], "selected": selected["controls"] if selected else None},
+        "controls": {
+            "full": standalone.get("controls", {}),
+            "selected": selected.get("controls", {}) if selected else None,
+        },
         "comparison": comparison,
         "unverified": [*GAPS, *([] if selected else ["installed_core_selection"])],
         "w3": {"product": "code-sensei", "qualification": 195, "status": "unverified"},

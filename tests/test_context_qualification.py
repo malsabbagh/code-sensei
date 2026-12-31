@@ -26,7 +26,8 @@ class ContextQualificationTests(unittest.TestCase):
 
     def _full(self):
         return {
-            "mode": "full", "benchmark": copy.deepcopy(self.baseline), "controls": {},
+            "mode": "full", "benchmark": copy.deepcopy(self.baseline),
+            "controls": {"privacy_projection": {"passed": True}},
             "native": {row["id"]: {"regressions": [], "status": "ready"} for row in self.baseline["cases"]},
         }
 
@@ -37,6 +38,7 @@ class ContextQualificationTests(unittest.TestCase):
         self.assertEqual(report["full"]["verified_successes"], 5)
         self.assertIsNone(report["full"]["simulated_spend_micro_usd"])
         self.assertIsNone(report["selected"])
+        self.assertEqual(report["regressions"], [])
         self.assertTrue(all(row["selected"] is None for row in report["cases"]))
         self.assertTrue(all(row["full"]["fixture_selected_source_bytes"] is None for row in report["cases"]))
         limits = {row["case"]: row["limits"] for row in report["cases"]}
@@ -49,12 +51,45 @@ class ContextQualificationTests(unittest.TestCase):
 
         selected = copy.deepcopy(full)
         selected["mode"] = "selected"
+        selected["controls"].update({
+            name: {"passed": True} for name in (
+                "cache_prune", "changed_revision", "independent_snapshot_reader",
+                "narrower_scope", "scope_digest_mismatch", "tuning_native_selection",
+            )
+        })
         selected["controls"]["rollback_full"] = {
             "passed": True, "stable_sha256": benchmark.digest(self.baseline),
             "native_fingerprints": {case: benchmark.digest(planner_identity(native))
                                     for case, native in full["native"].items()},
         }
         return selected
+
+    def test_each_lane_requires_its_own_controls(self):
+        for scope, name in (
+            ("full", "privacy_projection"),
+            ("selected", "privacy_projection"),
+            ("selected", "tuning_native_selection"),
+            ("selected", "rollback_full"),
+        ):
+            with self.subTest(scope=scope, control=name):
+                full = self._full()
+                selected = self._matching_selected(full)
+                self.assertEqual(self.qualification._comparison(full, selected)["regressions"], [])
+                lane = full if scope == "full" else selected
+                del lane["controls"][name]
+                regressions = self.qualification._comparison(full, selected)["regressions"]
+                self.assertEqual(regressions, [{"scope": scope, "reason": f"{name}_missing"}])
+
+    def test_qualification_rejects_unknown_or_malformed_controls(self):
+        for control, reason in (
+            ({"cache_prune": {"passed": True}}, "unexpected_controls"),
+            ({"privacy_projection": {"passed": "yes"}}, "privacy_projection"),
+        ):
+            with self.subTest(control=control):
+                full = self._full()
+                full["controls"].update(control)
+                regressions = self.qualification._comparison(full, None)["regressions"]
+                self.assertEqual(regressions, [{"scope": "full", "reason": reason}])
 
     def test_appended_duplicate_cannot_report_a_clean_comparison(self):
         from evaluation import context_benchmark as benchmark

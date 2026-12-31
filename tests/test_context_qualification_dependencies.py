@@ -40,13 +40,14 @@ class ContextQualificationDependencyTests(unittest.TestCase):
         full = {
             "mode": "full",
             "benchmark": stable,
-            "controls": {},
+            "controls": {control: {"passed": True} for control in qualification._REQUIRED_CONTROLS["full"]},
             "native": {row["id"]: {"regressions": [], "status": "ready"} for row in stable["cases"]},
             "environment": {"dependencies": {"jsonschema": "4.26.0"}, "sensei_core": None},
         }
         selected = deepcopy(full)
         selected["mode"] = "selected"
         selected["environment"]["sensei_core"] = "0.1.0"
+        selected["controls"] = {control: {"passed": True} for control in qualification._REQUIRED_CONTROLS["selected"]}
         selected["controls"]["rollback_full"] = {
             "passed": True,
             "stable_sha256": benchmark.digest(stable),
