@@ -22,7 +22,9 @@ class PlannerWireFixtures:
     def _planner_wire(row, *, paths=None, replacements=None):
         from code_sensei.staged_evidence import project_source_batches
         from evaluation import context_benchmark as benchmark
-        from evaluation.fixtures import COMMON, revisions
+        from evaluation.context_qualification import _expected_planner_context
+        from evaluation.context_trial import _OFFLINE_PLANNER_PREFIX
+        from evaluation.fixtures import CASES, COMMON, revisions
 
         initial, change = revisions(row["repository"])
         files = COMMON | initial | change | (replacements or {})
@@ -30,13 +32,11 @@ class PlannerWireFixtures:
         sources = [{"path": path, "content": files[path], "sha256": hashlib.sha256(files[path].encode()).hexdigest()}
                    for path in paths]
         pages, coverage = project_source_batches(sources, compact_coverage=True)
-        envelope = {
-            "stage": "ImplementationPlanner", "schema": "sensei.code.implementation-planner-input/2.0",
-            "subject": {"repo": row["repository"], "base": row["commit"], "head": None},
-            "payload": {"source_snippets": pages, "source_coverage": coverage},
-        }
+        case = next(case for case in CASES if case.id == row["id"])
+        envelope = _expected_planner_context(case, row["commit"])
+        envelope["payload"].update(source_snippets=pages, source_coverage=coverage)
         envelope["request_digest"] = benchmark.digest(envelope)
-        return b"Offline comparison fixture\n\nSTAGE_INPUT_ENVELOPE_JSON:\n" + benchmark.wire(envelope) + b"\n"
+        return _OFFLINE_PLANNER_PREFIX + benchmark.wire(envelope) + b"\n"
 
     def _full(self):
         from evaluation import context_benchmark as benchmark
@@ -165,6 +165,58 @@ class ContextQualificationTests(PlannerWireFixtures, unittest.TestCase):
                     {"case": case, "scope": "selected", "reason": "invalid_native_capacity_proof"},
                 ])
                 self.assertNotIn(full["capacity_wire_hex"], json.dumps(report))
+
+    def test_ready_and_capacity_wires_require_the_frozen_task_projection(self):
+        from evaluation import context_benchmark as benchmark
+        from evaluation.context_trial import _OFFLINE_PLANNER_PREFIX as prefix
+
+        ready = self.baseline["cases"][0]["id"]
+        for scope in ("full", "selected"):
+            for capacity in (False, True):
+                case = "H09-capacity" if capacity else ready
+                for field, change in (
+                    ("goal", "Change the frozen objective"),
+                    ("acceptance_criteria", []),
+                    ("extra", "Unrelated planner input"),
+                ):
+                    with self.subTest(scope=scope, case=case, field=field):
+                        full = self._full()
+                        selected = self._matching_selected(full) if scope == "selected" else None
+                        lane = selected if selected is not None else full
+                        encoded = lane["capacity_wire_hex"] if capacity else lane["finalized_wire_hex"][case]
+                        envelope = json.loads(bytes.fromhex(encoded)[len(prefix):-1])
+                        envelope["payload"][field] = change
+                        del envelope["request_digest"]
+                        envelope["request_digest"] = benchmark.digest(envelope)
+                        wire = prefix + benchmark.wire(envelope) + b"\n"
+                        native = lane["native"][case]
+                        if capacity:
+                            lane["capacity_wire_hex"] = wire.hex()
+                            native["failure_bytes"][0] = len(wire)
+                            reason = "invalid_native_capacity_proof"
+                        else:
+                            self.assertLessEqual(len(wire), self.baseline["cases"][0]["settings"]["max_input_bytes"])
+                            lane["finalized_wire_hex"][case] = wire.hex()
+                            native.update(wire_bytes=len(wire), wire_sha256=hashlib.sha256(wire).hexdigest())
+                            reason = "invalid_native_wire_source_pages"
+                        report = self.qualification._comparison(full, selected)
+                        self.assertEqual(report["regressions"], [{"case": case, "scope": scope, "reason": reason}])
+
+    def test_each_lane_requires_exact_native_case_ids(self):
+        missing = self.baseline["cases"][0]["id"]
+        for scope in ("full", "selected"):
+            with self.subTest(scope=scope):
+                full = self._full()
+                selected = self._matching_selected(full) if scope == "selected" else None
+                lane = selected if selected is not None else full
+                lane["native"]["unexpected-case"] = {"regressions": []}
+                del lane["native"][missing]
+                report = self.qualification._comparison(full, selected)
+                self.assertEqual(report["regressions"], [
+                    {"scope": scope, "reason": "unexpected_native_observation", "count": 1},
+                    {"case": missing, "scope": scope, "reason": "missing_native_observation"},
+                ])
+                self.assertIsNone(report["cases"][0][scope]["native_planner"])
 
     def test_each_lane_requires_its_own_controls(self):
         for scope, name in (
@@ -633,6 +685,19 @@ class ContextQualificationTests(PlannerWireFixtures, unittest.TestCase):
                     q._trial(base / "absent", base / "deps", base / "code.whl")
                 with self.assertRaisesRegex(q.QualificationError, "installed_cli_version_mismatch"):
                     q._trial(base / "mismatch", base / "deps", base / "code.whl")
+
+    def test_runner_refuses_nonfinite_child_diagnostics(self):
+        q = self.qualification
+        for token in (b"NaN", b"Infinity", b"-Infinity", b"1e999"):
+            with self.subTest(token=token), tempfile.TemporaryDirectory() as scratch:
+                raw = (b'{"environment":{"code_sensei":"0.1.0a1"},'
+                       b'"controls":{"privacy_projection":{"passed":true,"diagnostic":' + token + b'}}}')
+                base = Path(scratch)
+                with (
+                    patch.object(q, "_run", side_effect=(b"", b"", b"code-sensei 0.1.0a1\n", raw)),
+                    self.assertRaisesRegex(q.QualificationError, "invalid_installed_trial_result"),
+                ):
+                    q._trial(base / "lane", base / "deps", base / "code.whl")
 
     def test_compact_native_wire_keeps_frozen_retry_cases_and_negative_controls(self):
         from importlib import import_module
