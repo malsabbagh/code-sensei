@@ -492,18 +492,22 @@ class SelectedExecution:
                 budget = replace(budget, framing_bytes=len(empty_wire) - len(b"{}"))
             budget = replace(budget, max_input_bytes=ceiling)
             reads = spec.get("reads", ())
+            known_reads = _known_advisory_reads(reads, self.task_input) if is_advisory else {}
             if is_advisory and "source.snippets" not in reads:
                 _build_envelope(
                     stage=stage, upstream=[], input_version=2, is_advisory=True,
                     subject={"repo": self.task_input["repository"], "base": self.base_commit, "head": None},
-                    payload={"chat_history_included": False,
-                             "projected_reads": _known_advisory_reads(reads, self.task_input)},
+                    payload={"chat_history_included": False, "projected_reads": known_reads},
                     sanitizer=None, _packet_budget=budget,
                 )
                 continue
             task_scope = f"staged-run:{run_id}:preview:{stage}"
             extra = _alternative_input_floor(evidence, subject, mandatory, compact=budget.compact_coverage,
                                              task_scope=task_scope)
+            if known_reads:
+                # The source preview already has the projected_reads object.
+                # Its prepared entries add their JSON bytes and one comma, without braces.
+                extra += stage_wire_size(known_reads) - 1
             budget = replace(budget, framing_bytes=budget.framing_bytes + extra)
             if budget.compact_coverage:
                 preview_session = _CompactSourcePreview(task_scope=task_scope)
