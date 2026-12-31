@@ -225,9 +225,15 @@ def _required_sources(subject: dict, root: Path, tree: str, paths: set[str]) -> 
     new = {row["path"] for row in subject["edit_targets"] if row["operation"] == "create"}
     required.update(row["path"] for row in subject["edit_targets"] if row["operation"] != "create")
     ancestors = {parent.as_posix() for path in new for parent in Path(path).parents} - {"."}
-    entries = pinned_context_entries(root, tree,
-                                     paths=set(subject["candidates"]) | required | new | ancestors,
-                                     required_dirs=directories)
+    try:
+        entries = pinned_context_entries(
+            root, tree, paths=set(subject["candidates"]) | required | new | ancestors,
+            required_dirs=directories, approved_paths=paths, max_entries=subject["budget"]["max_evidence_items"],
+        )
+    except CodeSenseiError as exc:
+        if exc.code == "stage_required_source_missing":
+            raise _Refusal("required_source") from None
+        raise
     _require(not new.intersection(entries) and all(entries.get(path, b"tree") == b"tree" for path in ancestors),
              "false_new_file")
     required.update(path for path, kind in entries.items()
@@ -258,13 +264,20 @@ def _context_projection(subject: dict, raw: bytes | None, grant: dict | None,
 
 def read_context_snapshot(
     request: ContextRequest, raw: bytes | None, *, grant: dict | None, root: str | Path,
-    selected_paths: set[str], required_fact_ids: frozenset[str] = frozenset(),
+    selected_paths: set[str] | None, required_fact_ids: frozenset[str] = frozenset(),
     approved_rule_ids: frozenset[str] = frozenset(),
 ) -> ContextSnapshot:
-    """Project a grant-bound subset into Code's native staged source inventory."""
+    """Verify selected bodies, or discover the approved pool when paths are None.
+
+    Discovery uses the local retained-source cap. Preflight still applies the
+    task's source budget to the complete files it actually chooses.
+    """
     subject = request.to_document()
     snapshot, pin, allowed = _context_projection(subject, raw, grant, root)
     repo, commit, tree = (pin[key] for key in ("id", "commit", "tree"))
+    budget = subject["budget"]["max_source_bytes"]
+    if selected_paths is None:
+        selected_paths, budget = allowed, MAX_RETAINED_SOURCE_BYTES
     _require(selected_paths <= allowed, "denied")
     _require(all(_matches(_SHA, item) for item in required_fact_ids | approved_rule_ids))
     if snapshot["coverage"] != "complete" and required_fact_ids:
@@ -287,7 +300,7 @@ def read_context_snapshot(
         checkout = _root(root, pin)
         try:
             entries = _required_sources(subject, checkout, tree, selected_paths)
-            sources = _sources(checkout, tree, selected_paths, facts, subject["budget"]["max_source_bytes"])
+            sources = _sources(checkout, tree, selected_paths, facts, budget)
         except CodeSenseiError as exc:
             if required_fact_ids and exc.code in {"context_index_stale", "context_index_required_source"}:
                 raise _required_fact_error() from None

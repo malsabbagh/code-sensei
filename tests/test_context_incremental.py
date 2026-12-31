@@ -1,6 +1,7 @@
 """Verify incremental selection against cold pinned plans with synthetic Git."""
 from __future__ import annotations
 
+import ast
 from copy import deepcopy
 from hashlib import sha256
 import json
@@ -124,14 +125,14 @@ class ContextIncrementalTests(unittest.TestCase):
         })
         return request, _wire(snap), grant
 
-    def rows(self, request, *, impact=None):
+    def rows(self, request, *, impact=None, preferred=()):
         """One original deterministic chooser shared by the cold and incremental tests."""
         doc = request.to_document()
         mandatory = set(doc["required_reads"]) | {edit["path"] for edit in doc["edit_targets"]}
         existing = set(doc["candidates"]) & self.files.keys()
         chosen = set(mandatory)
         used = sum(len(self.files[path].encode()) for path in mandatory)
-        for path in sorted(existing - mandatory):
+        for path in sorted(existing - mandatory, key=lambda path: (path not in preferred, path)):
             size = len(self.files[path].encode())
             if used + size <= doc["budget"]["max_source_bytes"]:
                 chosen.add(path)
@@ -147,8 +148,8 @@ class ContextIncrementalTests(unittest.TestCase):
                          "coverage": "complete" if path in chosen else "omitted"})
         return rows
 
-    def cold_manifest(self, request, raw, grant):
-        rows = self.rows(request)
+    def cold_manifest(self, request, raw, grant, *, preferred=()):
+        rows = self.rows(request, preferred=preferred)
         projected = read_context_snapshot(request, raw, grant=grant, root=self.repo,
                                           selected_paths={row["path"] for row in rows if row["disposition"] == "selected"})
         return SelectionManifest.seal(rows, request=request, inventory=projected.inventory)
@@ -201,6 +202,42 @@ class ContextIncrementalTests(unittest.TestCase):
                 if "gateway.py" in changes:
                     self.assertEqual(result.changed_required_reads, ("gateway.py",))
                 self.prior, self.raw, self.grant, self.manifest = request, raw, grant, result.manifest
+
+    def test_validated_impact_changes_the_budgeted_selection_and_matches_cold_dependency_scan(self):
+        mandatory = {"gateway.py", "service.py"}
+        contract, related_test = "adr.md", "test_gateway.py"
+        candidates = mandatory | {contract, related_test}
+        test_source = "from gateway import handle\n\ndef test_gateway():\n    assert handle() == 3\n"
+        available = len(test_source.encode())
+        budget = sum(len(INITIAL[path].encode()) for path in mandatory) + available
+        self.assertLess(len(INITIAL[contract].encode()), available)
+
+        self.prior, self.raw, self.grant = self.projection(candidates=candidates, max_bytes=budget)
+        self.manifest = self.cold_manifest(self.prior, self.raw, self.grant)
+        self.apply("Link the test to the gateway", {related_test: test_source})
+        request, raw, grant = self.projection(candidates=candidates, max_bytes=budget)
+
+        def choose(current, *, impact=None):
+            return self.rows(current, preferred=impact.affected_paths if impact else ())
+
+        client = FixtureImpact(changed=(related_test,), affected=(related_test,))
+        result = self.refresh(request, raw, grant, client=client, select=choose)
+        self.assertEqual(result.status, "refreshed", result.redacted())
+        self.assertEqual(result.reasons, ("authorized_impact",))
+        commit = request.to_document()["base_commit"]
+        cold_related = {
+            path for path in candidates - mandatory if path.endswith(".py")
+            and any(isinstance(node, ast.ImportFrom) and node.module == "gateway"
+                    for node in ast.walk(ast.parse(self.git("show", f"{commit}:{path}"))))
+        }
+        self.assertEqual(cold_related, {related_test})
+        cold = self.cold_manifest(request, raw, grant, preferred=cold_related)
+        self.assertEqual(result.manifest, cold)
+        self.assertEqual({row["path"] for row in cold.to_document()["evidence"] if row["disposition"] == "selected"},
+                         mandatory | {related_test})
+        without_impact = choose(request)
+        self.assertEqual({row["path"] for row in without_impact if row["disposition"] == "selected"},
+                         mandatory | {contract})
 
     def test_changed_budget_and_policy_force_cold_and_hit_counts_stay_outside_identity(self):
         client = FixtureImpact()

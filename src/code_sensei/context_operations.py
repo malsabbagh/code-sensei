@@ -293,11 +293,16 @@ def _native_sources(root: Path, request: ContextRequest, paths: set[str] | None 
     scopes = subject["read_scopes"] + subject["write_scopes"]
     explicit = {scope for scope in scopes if not scope.endswith("/")}
     recursive = {scope for scope in scopes if scope.endswith("/")}
-    ancestors = {path.as_posix() for edit in subject["edit_targets"] if edit["operation"] == "create"
-                 for path in Path(edit["path"]).parents if path.as_posix() != "."}
+    new = {edit["path"] for edit in subject["edit_targets"] if edit["operation"] == "create"}
+    ancestors = {parent.as_posix() for target in new for parent in Path(target).parents} - {"."}
     with isolated_git():
-        entries = pinned_context_entries(root, subject["base_tree"], paths=explicit | ancestors,
-                                         required_dirs=recursive)
+        entries = pinned_context_entries(
+            root, subject["base_tree"], paths=explicit | new | ancestors, required_dirs=recursive,
+            max_entries=subject["budget"]["max_evidence_items"],
+        )
+        if new.intersection(entries) or any(entries.get(path, b"tree") != b"tree" for path in ancestors):
+            raise _error("context_false_new_file", "A create target conflicts with the pinned inventory.")
+        entries = {path: kind for path, kind in entries.items() if path not in ancestors}
         native = {path for path in entries if path in explicit or any(path.startswith(scope) for scope in recursive)}
         if len(native) > 4096:
             raise _error("context_over_budget", "The pinned native inventory exceeds the file limit.")
@@ -321,7 +326,7 @@ def _observed_snapshot(
     if not _strings(scoped) or set(scoped) != set(task["candidates"]):
         raise _error("context_index_denied", "The local grant must cover the exact approved candidate universe.")
     return read_context_snapshot(
-        request, artifact, grant=grant, root=root, selected_paths=set(task["candidates"]) if paths is None else paths,
+        request, artifact, grant=grant, root=root, selected_paths=paths,
         required_fact_ids=frozenset(task["required_fact_ids"]),
         approved_rule_ids=frozenset(task["approved_rule_ids"]),
     )
