@@ -740,3 +740,5 @@ include docs/context-qualification.md
 include evaluation/context_qualification.py
 include evaluation/context_trial.py
 include tests/test_context_qualification.py
+include tests/fixtures/context-v1/explicit-coverage-plan.json
+include tests/test_selected_stage_capacity.py
