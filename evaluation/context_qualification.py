@@ -16,6 +16,7 @@ from tempfile import TemporaryDirectory
 
 from . import context_benchmark as benchmark
 from .context_trial import planner_identity
+from .fixtures import CASES, ROLES
 from .oracle import ORACLES
 
 SOURCE = Path(__file__).resolve().parent
@@ -37,6 +38,7 @@ _NATIVE_HOLD_REASONS = {
     "stage_source_missing": "missing",
     "stage_input_capacity": "capacity",
 }
+_CASE_WIRE_LIMITS = {case.id: case.wire_limit for case in CASES}
 GAPS = (
     "code_context_cli_final_admission", "changed_revision_incremental_impact",
     "frozen_checkpoint_replay_restart", "required_receipt_corruption",
@@ -142,6 +144,24 @@ def _trial(root, wheelhouse, code, core=None):
     return result
 
 
+def _valid_simulated_stage_bytes(row):
+    sent = row["payload"]["simulated_stage_bytes"]
+    if type(sent) is not dict or sent.keys() != set(ROLES):
+        return False
+    outcome = row["outcome"]
+    baseline = outcome["baseline_check"]
+    # A failed baseline starts the planner once. Each proposal runs coder and self-review.
+    planner_calls = int(baseline is not None and baseline["passed"] is False)
+    attempts = len(outcome["attempts"])
+    counts = (planner_calls, attempts, attempts)
+    reported = row["usage"]["simulated_calls"]
+    return type(reported) is int and reported == sum(counts) and all(
+        type(sizes := sent[role]) is list and len(sizes) == count
+        and all(type(size) is int and size > 0 for size in sizes)
+        for role, count in zip(ROLES, counts, strict=True)
+    )
+
+
 def _comparison(full, selected):
     baseline_digest = benchmark.digest(full["benchmark"])
     expected = json.loads((SOURCE / "expected.json").read_bytes())["held-out"]
@@ -163,6 +183,8 @@ def _comparison(full, selected):
             calls = row["usage"]["model_calls"]
             if type(calls) is not int or calls != 0:
                 regressions.append({"case": row["id"], "scope": scope, "reason": "unexpected_model_calls"})
+            if not _valid_simulated_stage_bytes(row):
+                regressions.append({"case": row["id"], "scope": scope, "reason": "simulated_stage_bytes_mismatch"})
         for case, value in lane["native"].items():
             oracle = ORACLES.get(case)
             if oracle is not None:
@@ -170,6 +192,11 @@ def _comparison(full, selected):
                 expected_preflight = ("ready", []) if hold is None else ("hold", [hold])
                 if (value.get("status"), value.get("reasons")) != expected_preflight:
                     regressions.append({"case": case, "scope": scope, "reason": "native_preflight_mismatch"})
+                elif hold is None:
+                    size, wire_digest = value.get("wire_bytes"), value.get("wire_sha256")
+                    if (type(size) is not int or not 0 < size <= _CASE_WIRE_LIMITS[case]
+                            or type(wire_digest) is not str or not HEX.fullmatch(wire_digest)):
+                        regressions.append({"case": case, "scope": scope, "reason": "invalid_native_wire_proof"})
             for reason in value["regressions"]:
                 regressions.append({"case": case, "scope": scope, "reason": reason})
         controls = lane.get("controls", {})

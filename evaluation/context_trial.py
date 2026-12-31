@@ -195,9 +195,16 @@ def _observe(case, commit, tree, files, prepared, *, selected, graph=None, on_fi
     if escaped_scope:
         regressions.append("native_scope_escape")
     if preview.status == "ready":
+        request = subject.to_document()
+        required = set(request["required_reads"]) | {
+            edit["path"] for edit in request["edit_targets"] if edit["operation"] != "create"
+        }
+        missing_required = not required <= chosen
+        if missing_required:
+            regressions.append("native_required_source_omitted")
         if ranker is not None and ranker.calls != 1:
             regressions.append("unexpected_ready_rank_calls")
-        if not escaped_scope:
+        if not escaped_scope and not missing_required:
             try:
                 final = finalize_context(subject, inventory, preview, sources=sources, packet=packet, sanitizer=sanitizer)
             except CodeSenseiError:

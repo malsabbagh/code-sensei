@@ -38,6 +38,8 @@ class ContextQualificationDependencyTests(unittest.TestCase):
 
         stable = benchmark.benchmark()["stable"]
         holds = {"H08-peer": ["missing"], "H09-capacity": ["capacity"]}
+        wire = b"synthetic finalized wire"
+        proof = {"wire_bytes": len(wire), "wire_sha256": sha256(wire).hexdigest()}
         full = {
             "mode": "full",
             "benchmark": stable,
@@ -45,6 +47,7 @@ class ContextQualificationDependencyTests(unittest.TestCase):
             "native": {
                 case: {
                     "regressions": [], "status": "hold" if case in holds else "ready", "reasons": holds.get(case, []),
+                    **(proof if case not in holds else {}),
                 }
                 for case in (row["id"] for row in stable["cases"])
             },
