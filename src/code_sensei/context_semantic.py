@@ -90,7 +90,8 @@ def _candidates(rows, subject, required):
         path, score = row["path"], row["score"]
         _require(type(path) is str and path in allowed, "scope_denied")
         _require(path not in found and type(score) is int and 0 <= score <= 1_000_000
-                 and _hex(row["blob"], len(subject["base_commit"])) and _hex(row["sha256"]))
+                 and _hex(row["blob"], len(subject["base_commit"]))
+                 and (_hex(row["sha256"]) or (row["sha256"] is None and score == 0)))
         _require(path not in required or score == 0, "mandatory_score")
         order = (-score, path)
         _require(recent is None or recent < order, "rank_order")
@@ -100,14 +101,20 @@ def _candidates(rows, subject, required):
     return found
 
 
-def _pinned_sizes(root, tree, records):
+def _pinned_sizes(root, tree, records, mandatory):
     """Verify the complete tree inventory and size blobs without loading their bodies."""
     observed = staged_evidence.pinned_context_objects(root, tree, set(records))
     _require(observed.keys() == records.keys(), "stale")
     blobs = {}
     for path, (mode, kind, oid) in observed.items():
-        _require(mode in (b"100644", b"100755") and kind == b"blob"
-                 and oid == records[path]["blob"].encode("ascii"), "stale")
+        row = records[path]
+        _require(oid == row["blob"].encode("ascii"), "stale")
+        if mode not in (b"100644", b"100755") or kind != b"blob":
+            _require(path not in mandatory, "unsupported")
+            # A metadata-only row pins the tree entry but claims no source bytes.
+            _require(row["sha256"] is None, "stale")
+            continue
+        _require(row["sha256"] is not None, "stale")
         blobs[path] = oid
     if not blobs:
         return {}
@@ -165,7 +172,11 @@ def preview_ranking(
     measure_wire: Callable[[tuple[dict[str, str], ...]], int] | None = None,
     max_optional_files: int | None = None,
 ) -> RankingPreview:
-    """Apply complete-file budgets to a pinned ranking. The preview grants no effects."""
+    """Apply complete-file budgets to a pinned ranking. The preview grants no effects.
+
+    A non-regular optional candidate uses a zero score and null source SHA-256
+    while still pinning its Git object ID in the blob field.
+    """
     subject = request.to_document()
     if subject["mode"] == "full":
         return RankingPreview("skipped", "full_scope")
@@ -182,7 +193,7 @@ def preview_ranking(
         tree = subject["base_tree"]
         with isolated_git():
             root = _root(repository, {"commit": subject["base_commit"], "tree": tree})
-            sizes = _pinned_sizes(root, tree, records)
+            sizes = _pinned_sizes(root, tree, records, mandatory)
 
         verification_limit = min(staged_evidence.MAX_RETAINED_SOURCE_BYTES, context_components._MAX_VERIFY_BYTES)
         paths = list(native.required_paths)
