@@ -716,3 +716,8 @@ include docs/context-components.md
 include evaluation/context_components.py
 include src/code_sensei/context_components.py
 include tests/test_context_components.py
+include docs/context-semantic.md
+include evaluation/context_rankings.json
+include evaluation/context_semantic.py
+include src/code_sensei/context_semantic.py
+include tests/test_context_semantic.py

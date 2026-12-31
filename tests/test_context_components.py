@@ -84,6 +84,8 @@ class OptionalComponentTests(unittest.TestCase):
     def test_missing_optional_and_incompatible_capability(self):
         self.assertEqual(self.preview(raw=None).status, "skipped")
         self.assertEqual(self.preview(raw=None, required=True).status, "hold")
+        self.assertEqual(self.preview(required_languages=frozenset({"python"})).reason,
+                         "language_coverage")
         self.assertEqual(
             self.preview(raw=None, required_languages=frozenset({"typescript"})).reason, "unavailable",
         )
