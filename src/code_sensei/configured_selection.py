@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -203,12 +204,22 @@ def content_sha(raw: bytes) -> str:
     return sha256(raw).hexdigest()
 
 
+def _fixture_claim(record):
+    return {
+        "format": "configured-provider-claim/1", "run_id": record["run_id"],
+        "plan_digest": record["request_digest"], "intent_digest": record["intent_digest"],
+        "configuration_digest": record["configuration_digest"], "reserved_controller_submissions": 1,
+        "remote_usage": "not_sent", "automatic_retry_allowed": False,
+    }
+
+
 def run_fixture(store, config, plan, prompt, *, request, output, run_id, deadline_ms, admit, mode, exchange):
     """Exercise the configured owner without launching a native client or tools."""
     from tempfile import TemporaryDirectory
 
     from . import local_provider_runtime as owner
     from .artifact_io import read_regular
+    from .local_provider_controls import _read_run
     from .local_provider_tasks import verify_task
     from .local_provider_workspace import prepare_owned_workspace, verify_owned_workspace
     from .supervised_pilot import _destination, _write
@@ -241,6 +252,28 @@ def run_fixture(store, config, plan, prompt, *, request, output, run_id, deadlin
         "fixture_only": True, "limits": config["limits"],
     }, root, "preflight")
     claimed = False
+
+    def record_stop(state=None, **details):
+        try:
+            # A failed event write can leave a newer event file or SQLite revision.
+            current = _read_run(store, run_id, required_format="configured-provider-run/1")
+            if current is None or current[0] != record:
+                raise ValueError("Fixture revision changed.")
+            claim = store.setting("configured-provider-claim:" + record["intent_digest"])
+            reserved = claim is not None and canonical_bytes(claim) == canonical_bytes(_fixture_claim(record))
+            if not reserved and (claimed or claim is not None and (
+                type(claim) is not dict or not owner._reserved_id(claim.get("run_id")) or claim["run_id"] == run_id
+            )):
+                raise ValueError("Fixture claim could not be verified.")
+            owner._event(store, record, root, state or ("failed" if reserved else "blocked"),
+                         controller_submissions=claim["reserved_controller_submissions"] if reserved else 0,
+                         **details)
+        except (CodeSenseiError, OSError, ValueError, sqlite3.Error):
+            raise CodeSenseiError(
+                "provider_history_conflict", "The selected fixture history could not be verified; preserve it.",
+                exit_code=4, effect_outcome="uncertain",
+            ) from None
+
     try:
         # The fixture adapter receives only bytes. The product separately
         # stages, inventories and removes the disposable repository.
@@ -300,12 +333,12 @@ def run_fixture(store, config, plan, prompt, *, request, output, run_id, deadlin
         return owner._event(store, record, root, "fixture_proposal_ready",
                             proposal=artifact.to_dict(), proposal_path=str(root / "proposed.patch"),
                             workspace_retired=True)
-    except (CodeSenseiError, OSError) as exc:
+    except (CodeSenseiError, OSError, sqlite3.Error) as exc:
         code = getattr(exc, "code", "provider_local_io")
-        owner._event(store, record, root, "failed" if claimed else "blocked", error=code)
+        record_stop(error=code)
         refuse(code, "The selected fixture stopped; inspect the retained local attempt.")
     except KeyboardInterrupt:
-        owner._event(store, record, root, "interrupted")
+        record_stop("interrupted")
         raise
 
 
@@ -328,12 +361,7 @@ def verify_fixture_result(store, result: dict) -> None:
     plan_raw = read(control, "plan.json")
     plan = validate_plan(loads(plan_raw))
     claim = store.setting("configured-provider-claim:" + result["intent_digest"])
-    if claim != {
-        "format": "configured-provider-claim/1", "run_id": result["run_id"],
-        "plan_digest": result["request_digest"], "intent_digest": result["intent_digest"],
-        "configuration_digest": result["configuration_digest"], "reserved_controller_submissions": 1,
-        "remote_usage": "not_sent", "automatic_retry_allowed": False,
-    } or (plan["format"] != PLAN_FORMAT or plan["digest"] != result["request_digest"]
+    if claim != _fixture_claim(result) or (plan["format"] != PLAN_FORMAT or plan["digest"] != result["request_digest"]
           or canonical_bytes(plan) != plan_raw):
         refuse("provider_history_conflict", "The retained fixture claim or task plan changed.")
     visibility = result["workspace_visibility"]

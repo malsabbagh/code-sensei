@@ -468,6 +468,54 @@ class ConfiguredVisibilityTests(unittest.TestCase):
         self.assertFalse(list(self.output.glob(".selected-workspace-*")))
         self.assertFalse((self.output / "proposed.patch").exists())
 
+    def test_failed_starting_event_preserves_claim_and_event_history(self):
+        store = self.service._store
+        write = owner._write
+
+        for published in (False, True):
+            with self.subTest(published=published):
+                key = f"starting-write-{published}"
+                self.output = self.root / key
+                request = self.choose(task=f"Synthetic {key} task.")
+                plan = self.prepare(request)
+                claim_key = "configured-provider-claim:" + plan["intent_digest"]
+
+                def fail_starting(root, name, data, *, claim_key=claim_key, published=published):
+                    if name == "events/0002.json" and json.loads(data)["state"] == "starting":
+                        self.assertEqual(store.setting(claim_key)["reserved_controller_submissions"], 1)
+                        if published:
+                            write(root, name, data)
+                        raise OSError("Synthetic starting event write failure.")
+                    return write(root, name, data)
+
+                with self.fixture(plan, self.inspect_and_reply), patch.object(owner, "_write", side_effect=fail_starting):
+                    with self.assertRaises(CodeSenseiError) as failure:
+                        self.execute(request, plan, key=key)
+                    with self.assertRaises(CodeSenseiError) as retry:
+                        self.execute(request, plan, key=f"{key}-retry")
+
+                self.assertEqual(retry.exception.code, "provider_already_submitted")
+                self.assertEqual(self.calls, [])
+                claim = store.setting(claim_key)
+                self.assertEqual(claim["reserved_controller_submissions"], 1)
+                self.assertEqual(claim["remote_usage"], "not_sent")
+                retained = store.setting("provider-run:" + claim["run_id"])
+                events = sorted((self.output / "events").iterdir())
+                self.assertEqual([entry.name for entry in events], ["0001.json", "0002.json"])
+                if published:
+                    self.assertEqual((failure.exception.code, failure.exception.effect_outcome),
+                                     ("provider_history_conflict", "uncertain"))
+                    self.assertEqual((retained["revision"], retained["state"]), (1, "preflight"))
+                    self.assertEqual(json.loads(events[0].read_bytes()), retained)
+                    self.assertEqual(json.loads(events[1].read_bytes())["state"], "starting")
+                else:
+                    self.assertEqual((failure.exception.code, failure.exception.effect_outcome),
+                                     ("provider_local_io", "not_sent"))
+                    self.assertEqual((retained["revision"], retained["state"], retained["controller_submissions"]),
+                                     (2, "failed", 1))
+                    self.assertEqual(json.loads(events[1].read_bytes()), retained)
+                self.assertFalse(list(self.output.glob(".selected-workspace-*")))
+
     def test_unified_diff_and_sanitized_workspace_remain_manual(self):
         request = self.choose(artifact_format="unified-diff/1", private=True)
         plan = self.prepare(request)
@@ -480,6 +528,13 @@ class ConfiguredVisibilityTests(unittest.TestCase):
         self.assertFalse(result["patch_applied"])
         self.assert_created_file_proposal(result)
         self.assertEqual((self.repo / "private-reference.txt").read_text(encoding="utf-8"), REFERENCE_MAIL)
+        retained = {
+            file for root in (Path(result["output"]), Path(result["control_root"]))
+            for file in root.rglob("*") if file.is_file()
+        }
+        self.assertTrue(retained)
+        for file in retained:
+            self.assertNotIn(REFERENCE_MAIL.encode(), file.read_bytes(), file.name)
 
     def test_selected_proposals_enforce_approved_operations_in_both_formats(self):
         replace_fields = {"modify": {"existing.py": "value = 2\n"}, "delete": {"existing.py": None}}
