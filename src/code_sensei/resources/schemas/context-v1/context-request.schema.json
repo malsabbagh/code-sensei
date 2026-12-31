@@ -189,6 +189,7 @@
       "uniqueItems": true
     },
     "edit_targets": {
+      "description": "Each path may appear only once across all edit operations. Validate with the native ContextRequest reader to enforce uniqueness by path.",
       "type": "array",
       "maxItems": 4096,
       "items": {

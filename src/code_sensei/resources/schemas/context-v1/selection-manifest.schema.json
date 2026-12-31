@@ -191,6 +191,20 @@
       "$ref": "#/$defs/sha"
     }
   },
+  "if": {
+    "properties": {
+      "outcome": {
+        "const": "ready"
+      }
+    }
+  },
+  "then": {
+    "properties": {
+      "remediation": {
+        "const": []
+      }
+    }
+  },
   "$defs": {
     "path": {
       "$ref": "#/$defs/scope_path",
