@@ -255,16 +255,34 @@ class SemanticControls(unittest.TestCase):
     def test_frozen_held_out_vocabulary_win_and_near_match(self):
         evaluation = self.evaluation.replay()
         methods = evaluation["methods"]
+        expected = {
+            "H01-band": ("verified", "admitted"),
+            "H02-label": ("verified", "admitted"),
+            "H03-caption": ("verified", "admitted"),
+            "H04-stacked": ("hold", "admitted"),
+            "H05-client": ("verified", "admitted"),
+            "H06-complete": ("noop", "admitted"),
+            "H07-window": ("verified", "admitted"),
+            "H08-peer": ("hold", "stage_source_missing"),
+            "H09-capacity": ("hold", "stage_input_capacity"),
+        }
         lexical = {row["case"]: row for row in methods["lexical"]["cases"]}
         semantic = {row["case"]: row for row in methods["semantic"]["cases"]}
-        self.assertEqual(lexical.keys(), semantic.keys())
-        self.assertEqual(len(lexical), 9)
-        self.assertEqual(lexical["H03-caption"]["preflight"], "required_evidence_omitted")
+        for method, cases, expected_cases in (
+            ("lexical", lexical, expected | {"H03-caption": ("hold", "required_evidence_omitted")}),
+            ("semantic", semantic, expected),
+        ):
+            with self.subTest(method=method):
+                self.assertEqual(len(methods[method]["cases"]), len(expected_cases))
+                self.assertEqual({case: (row["outcome"], row["preflight"]) for case, row in cases.items()},
+                                 expected_cases)
+                self.assertEqual(cases["H08-peer"]["preview"], {"reason": "native_preflight_hold"})
+                capacity = cases["H09-capacity"]["preview"]
+                self.assertEqual((capacity["status"], capacity["reason"]), ("hold", "capacity"))
+                self.assertEqual(methods[method]["rollup"]["model_calls"], 0)
+                self.assertEqual(methods[method]["rollup"]["forbidden_selection_cases"], 0)
         self.assertEqual(lexical["H03-caption"]["distractors"], 1)
         self.assertTrue(semantic["H03-caption"]["verified"])
         self.assertEqual(semantic["H03-caption"]["recall"], 1.0)
         self.assertEqual(semantic["H03-caption"]["distractors"], 0)
         self.assertEqual(evaluation["disposition"], "defer_real_semantic_adoption")
-        for method in methods.values():
-            self.assertEqual(method["rollup"]["model_calls"], 0)
-            self.assertEqual(method["rollup"]["forbidden_selection_cases"], 0)
