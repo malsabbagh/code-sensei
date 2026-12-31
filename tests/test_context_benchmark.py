@@ -73,6 +73,26 @@ class ContextBenchmarkTests(unittest.TestCase):
                 self.assertEqual(outcome["decision"], decision)
         self.assertEqual(self.rows["H06-complete"]["usage"]["simulated_calls"], 0)
 
+    def test_retry_oracle_refuses_an_extra_leaf_call_after_recovered_success(self):
+        from evaluation.fixtures import LOOP, RETRY_LOOP, revisions
+        from evaluation.oracle import retry
+
+        initial, latest = revisions("mesh-client")
+        files = initial | latest
+        self.assertTrue(retry(files)["passed"])
+        continues_after_success = RETRY_LOOP.replace(
+            "            return action()\n",
+            "            value = action()\n"
+            "            if 0 < index < count - 1:\n"
+            "                action()\n"
+            "            return value\n",
+        )
+        observed = retry(files | {LOOP: continues_after_success})
+        self.assertEqual(observed["boundaries"], {"relay": 1, "client": 1, "leaf": 3})
+        self.assertTrue(observed["last_failure_preserved"])
+        self.assertTrue(observed["value_preserved"])
+        self.assertFalse(observed["passed"])
+
     def test_missing_dependency_and_capacity_are_native_preflight_holds(self):
         missing, over = self.rows["H08-peer"], self.rows["H09-capacity"]
         self.assertEqual(missing["preflight"], "stage_source_missing")

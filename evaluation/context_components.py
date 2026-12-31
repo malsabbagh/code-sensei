@@ -60,6 +60,11 @@ def observed_file(path, text, *, spans=(), coverage="covered"):
 
 
 def _compare_case(case, root, commit, tree, files):
+    baseline = run_case(case, commit, files, None)
+    expected_preview = {
+        "admitted": ("agreement", "verified_preview"),
+        "stage_input_capacity": ("hold", "capacity"),
+    }.get(baseline["preflight"])
     preview_reports = []
 
     def select(bench_request):
@@ -92,13 +97,12 @@ def _compare_case(case, root, commit, tree, files):
             ) for role in bench_request.roles),
         )
         preview_reports.append(preview.redacted())
-        # A capacity agreement cannot admit anything. The frozen native
-        # benchmark receives the same paths to observe its own capacity hold.
-        if preview.status == "agreement" or preview.reason == "capacity":
+        # Only replay the paths for a matched preview. A corroborated capacity
+        # hold then preserves the native gate's complete byte measurements.
+        if (preview.status, preview.reason) == expected_preview:
             return Selection(paths)
         return Selection(hold=True)
 
-    baseline = run_case(case, commit, files, None)
     replayed = run_case(case, commit, files, Adapter("component-fixture", PROTOCOL, select))
     return baseline, replayed, preview_reports
 
