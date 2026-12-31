@@ -109,6 +109,10 @@ def _trial(root, wheelhouse, code, core=None):
          "--only-binary", ":all:", "--find-links", str(wheelhouse), "--python", str(python), *files],
         cwd=operator, env=env, timeout=60, failure="offline_dependency_install_failed",
     )
+    # Exercise the wheel's actual console entry point before the trial child
+    # installs its process audit hook. An executable on PATH cannot fill in.
+    banner = _run([str(python.with_name("code-sensei")), "--version"],
+                  cwd=operator, env=env, timeout=15, failure="installed_cli_launcher_failed")
     stdout = _run(
         [str(python), "-I", "-B", "-c",
          "import sys; sys.path.insert(0, '.'); from evaluation.context_trial import main; main()",
@@ -116,9 +120,13 @@ def _trial(root, wheelhouse, code, core=None):
         cwd=operator, env=env, timeout=120, failure="installed_trial_failed",
     )
     try:
-        return json.loads(stdout)
-    except (ValueError, RecursionError):
+        result = json.loads(stdout)
+        version = result["environment"]["code_sensei"]
+    except (KeyError, TypeError, ValueError, RecursionError):
         raise QualificationError("invalid_installed_trial_result") from None
+    _require(type(version) is str and banner.startswith(f"code-sensei {version} ".encode()),
+             "installed_cli_version_mismatch")
+    return result
 
 
 def _comparison(full, selected):
@@ -159,8 +167,9 @@ def _comparison(full, selected):
                  original["selection"]["available_required_recall"]
                  == chosen["selection"]["available_required_recall"]),
                 ("scope_escape", chosen["selection"]["forbidden_count"] == 0),
-                ("simulated_cost_changed", original["usage"]["simulated_calls"] != chosen["usage"]["simulated_calls"]
-                 or original["usage"]["simulated_spend_micro_usd"] == chosen["usage"]["simulated_spend_micro_usd"]),
+                ("simulated_calls_changed", original["usage"]["simulated_calls"] == chosen["usage"]["simulated_calls"]),
+                ("simulated_cost_changed",
+                 original["usage"]["simulated_spend_micro_usd"] == chosen["usage"]["simulated_spend_micro_usd"]),
             ):
                 if not valid:
                     regressions.append({"case": key, "scope": "selection", "reason": check})

@@ -42,19 +42,22 @@ class ContextQualificationTests(unittest.TestCase):
         self.assertEqual(limits["H07-window"]["max_attempts"], 2)
         self.assertEqual(limits["H09-capacity"]["max_input_bytes"], 64)
 
-    def test_smaller_candidate_cannot_hide_false_hold_or_receipt_regression(self):
+    def _matching_selected(self, full):
         from evaluation import context_benchmark as benchmark
-
-        full = self._full()
-        selected = self._full()
-        selected["mode"] = "selected"
         from evaluation.context_trial import planner_identity
 
+        selected = copy.deepcopy(full)
+        selected["mode"] = "selected"
         selected["controls"]["rollback_full"] = {
             "passed": True, "stable_sha256": benchmark.digest(self.baseline),
-            "native_fingerprints": {case: benchmark.digest(planner_identity(full["native"][case]))
-                                    for case in full["native"]},
+            "native_fingerprints": {case: benchmark.digest(planner_identity(native))
+                                    for case, native in full["native"].items()},
         }
+        return selected
+
+    def test_smaller_candidate_cannot_hide_false_hold_or_receipt_regression(self):
+        full = self._full()
+        selected = self._matching_selected(full)
         broken = selected["benchmark"]["cases"][0]
         broken["outcome"].update(decision="hold", false_hold=True, verified=False)
         broken["payload"]["simulated_stage_bytes"] = {}
@@ -64,6 +67,24 @@ class ContextQualificationTests(unittest.TestCase):
         self.assertTrue(report["cases"][0]["selected"]["false_hold"])
         self.assertIn("oracle_outcome_changed", {row["reason"] for row in report["regressions"]})
         self.assertIn("context_ranking_invalid", {row["reason"] for row in report["regressions"]})
+
+    def test_simulated_calls_and_spend_are_independent_of_outcome(self):
+        full = self._full()
+        for changes, reasons in (
+            ({"simulated_calls": 100}, {"simulated_calls_changed"}),
+            ({"simulated_spend_micro_usd": 99}, {"simulated_cost_changed"}),
+            ({"simulated_calls": 100, "simulated_spend_micro_usd": 99},
+             {"simulated_calls_changed", "simulated_cost_changed"}),
+        ):
+            with self.subTest(changes=changes):
+                selected = self._matching_selected(full)
+                case = selected["benchmark"]["cases"][0]
+                case["usage"].update(changes)
+                report = self.qualification._comparison(full, selected)
+                self.assertCountEqual(
+                    report["regressions"],
+                    [{"case": case["id"], "scope": "selection", "reason": reason} for reason in reasons],
+                )
 
     def test_rejects_invalid_wheel_bytes_and_symlinks(self):
         q = self.qualification
@@ -90,19 +111,54 @@ class ContextQualificationTests(unittest.TestCase):
 
         def fake_run(command, *, cwd, env, timeout, failure):
             commands.append((command, cwd, env, timeout))
-            return json.dumps({"environment": {}}).encode()
+            if command[-1] == "--version":
+                return b"code-sensei 0.1.0a1 (API/schema 1.0)\n"
+            return json.dumps({"environment": {"code_sensei": "0.1.0a1"}}).encode()
 
         with tempfile.TemporaryDirectory() as scratch, patch.object(q, "_run", side_effect=fake_run):
             base = Path(scratch)
             q._trial(base / "lane", base / "deps", base / "code.whl")
+            self.assertEqual(commands[2][0], [str(base / "lane/venv/bin/code-sensei"), "--version"])
         install = commands[1][0]
         self.assertIn("--offline", install)
         self.assertIn("--no-index", install)
         self.assertIn("--no-cache", install)
         self.assertIn("--find-links", install)
         self.assertNotIn("PYTHONPATH", commands[2][2])
-        self.assertEqual(commands[2][0][-1], "full")
-        self.assertIn("-B", commands[2][0])
+        self.assertNotIn("PYTHONPATH", commands[3][2])
+        self.assertEqual(commands[3][0][-1], "full")
+        self.assertIn("-B", commands[3][0])
+
+    def test_runner_refuses_missing_or_miswired_launcher(self):
+        import os
+
+        q = self.qualification
+        real_run = q._run
+        with tempfile.TemporaryDirectory() as scratch:
+            base = Path(scratch)
+            fallback = base / "code-sensei"
+            fallback.write_text("#!/bin/sh\nprintf 'code-sensei 0.1.0a1 (API/schema 1.0)\\n'\n")
+            fallback.chmod(0o700)
+
+            def fake_run(command, **options):
+                failure = options["failure"]
+                if failure == "offline_dependency_install_failed" and options["cwd"].parent.name == "mismatch":
+                    launcher = base / "mismatch/venv/bin/code-sensei"
+                    launcher.parent.mkdir(parents=True)
+                    launcher.write_text("#!/bin/sh\nprintf 'wrong installed command\\n'\n")
+                    launcher.chmod(0o700)
+                if failure == "installed_cli_launcher_failed":
+                    return real_run(command, **options)
+                if failure == "installed_trial_failed":
+                    return b'{"environment":{"code_sensei":"0.1.0a1"}}'
+                return b""
+
+            path = str(base) + os.pathsep + os.environ["PATH"]
+            with patch.dict(os.environ, {"PATH": path}), patch.object(q, "_run", side_effect=fake_run):
+                with self.assertRaisesRegex(q.QualificationError, "installed_cli_launcher_failed"):
+                    q._trial(base / "absent", base / "deps", base / "code.whl")
+                with self.assertRaisesRegex(q.QualificationError, "installed_cli_version_mismatch"):
+                    q._trial(base / "mismatch", base / "deps", base / "code.whl")
 
     def test_compact_native_wire_keeps_frozen_retry_cases_and_negative_controls(self):
         from types import SimpleNamespace
@@ -170,6 +226,35 @@ class ContextQualificationTests(unittest.TestCase):
                     else:
                         self.assertEqual(full["failure_bytes"][1], 64)
                         self.assertEqual(selected["failure_bytes"][1], 64)
+
+    def test_ready_native_full_plan_detects_an_omitted_authorized_pinned_file(self):
+        from dataclasses import replace
+
+        from evaluation import context_trial as trial
+        from evaluation.fixtures import CASES, NOTES, build_history, git, pinned_files
+
+        case = CASES[0]
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch).resolve()
+            repo, commit = build_history(root, case.repository)
+            tree = git(repo, "rev-parse", commit + "^{tree}").decode().strip()
+            files = pinned_files(repo, commit)
+            prepared = trial._prepare(case, commit, root / "state")
+            native_inputs = trial._native_inputs
+
+            def omit_optional_source(*args):
+                request, inventory, sources = native_inputs(*args)
+                pinned = {path: row for path, row in inventory.files.items() if path != NOTES}
+                return request, replace(inventory, files=pinned), tuple(row for row in sources if row["path"] != NOTES)
+
+            complete, good = trial._observe(case, commit, tree, files, prepared, selected=False)
+            with patch.object(trial, "_native_inputs", side_effect=omit_optional_source):
+                partial, bad = trial._observe(case, commit, tree, files, prepared, selected=False)
+        self.assertEqual(good["regressions"], [])
+        self.assertIn(NOTES, complete)
+        self.assertNotIn(NOTES, partial)
+        self.assertEqual((good["status"], bad["status"]), ("ready", "ready"))
+        self.assertEqual(bad["regressions"], ["native_full_inventory_omitted"])
 
     def test_incompatible_native_ranker_maps_to_hold_with_zero_fallback(self):
         from evaluation import context_trial as trial

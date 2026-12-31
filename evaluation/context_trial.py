@@ -2,11 +2,9 @@
 
 from __future__ import annotations
 
-import contextlib
 import hashlib
 import importlib
 import importlib.metadata as metadata
-import io
 import json
 import os
 import platform
@@ -46,13 +44,7 @@ def _distribution(name, module):
 
 
 def _environment(selected):
-    from code_sensei.cli import main as cli
-
-    with contextlib.redirect_stdout(io.StringIO()) as result:
-        code = cli(["--version"])
     version = _distribution("code-sensei", "code_sensei")
-    if code != 0 or not result.getvalue().startswith(f"code-sensei {version} "):
-        raise RuntimeError("trial_cli_version_mismatch")
     if selected:
         core = _distribution("sensei-core", "sensei_core")
     else:
@@ -204,8 +196,12 @@ def _observe(case, commit, tree, files, prepared, *, selected, graph=None):
         regressions.append("unexpected_preflight_state")
     if ranker and case.id == "H08-peer" and ranker.calls:
         regressions.append("ranking_on_missing_peer")
-    if not set(preview.selected) <= set(case.read) | set(case.write):
+    permitted = set(case.read) | set(case.write)
+    chosen = set(preview.selected)
+    if not chosen <= permitted:
         regressions.append("native_scope_escape")
+    if not selected and preview.status == "ready" and (permitted & files.keys()) - chosen:
+        regressions.append("native_full_inventory_omitted")
     return preview.selected, {
         "status": preview.status, "reasons": list(preview.reasons),
         "selected_sha256": benchmark.digest(preview.selected),
