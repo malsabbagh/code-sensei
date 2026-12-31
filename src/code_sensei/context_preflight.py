@@ -121,6 +121,7 @@ class Preflight:
     token_estimate: tuple[str, int] | None = None
     failure_bytes: tuple[int, int] | None = None
     selector_digest: str | None = None
+    wire_provider: str | None = None
 
     def redacted(self) -> dict:
         return {
@@ -151,8 +152,8 @@ def _wire_provider(packet: StagePacket) -> str:
     return provider
 
 
-def _check_packet(subject: dict, packet: StagePacket) -> int:
-    _wire_provider(packet)
+def _check_packet(subject: dict, packet: StagePacket) -> tuple[str, int]:
+    provider = _wire_provider(packet)
     if (type(packet.budget.framing_bytes) is not int or packet.budget.framing_bytes < 0
             or packet.budget.lower_bound
             or type(packet.max_file_bytes) is not int or not 1 <= packet.max_file_bytes <= MAX_DOCUMENT_BYTES):
@@ -161,7 +162,7 @@ def _check_packet(subject: dict, packet: StagePacket) -> int:
     if cap is not None and (type(cap) is not int or cap < 1):
         _refuse("context_packet_invalid", "The stage wire limit is invalid.")
     limit = subject["budget"]["max_input_bytes"]
-    return min(limit, cap) if cap is not None else limit
+    return provider, min(limit, cap) if cap is not None else limit
 
 
 def _verify_pages(
@@ -404,7 +405,7 @@ def preflight_context(
             or (subject["repo"], subject["base_commit"], subject["base_tree"]) != (
                 inventory.repo, inventory.commit, inventory.tree)):
         _refuse("context_preflight_subject", "The request, selection and native inventory do not share a pin.")
-    limit = _check_packet(subject, packet)
+    provider, limit = _check_packet(subject, packet)
     max_source, max_items = (subject["budget"][key] for key in ("max_source_bytes", "max_evidence_items"))
     targets = tuple(row["path"] for row in subject["edit_targets"] if row["operation"] == "create")
     if plan.new_targets != targets or any(path == target or path.startswith(target + "/") or target.startswith(path + "/")
@@ -471,11 +472,12 @@ def preflight_context(
 
     final, envelope_size, estimated, manifest = None, None, None, None
     status = "hold"
-    if not reasons:
-        def project(paths: set[str]):
-            return _project(subject, packet, sanitizer.preview_copy(), [rows[path] for path in sorted(paths)],
-                            targets, limit)
 
+    def project(paths: set[str]):
+        return _project(subject, packet, sanitizer.preview_copy(), [rows[path] for path in sorted(paths)],
+                        targets, limit)
+
+    if not reasons:
         covers = _mandatory_covers(picked, source_size, native_required, alternatives, inventory, max_source)
         refused_cover = False
         try:
@@ -523,56 +525,58 @@ def preflight_context(
             reasons.add("sanitization")
             failure = None
 
-        if final is not None:
-            probes = 0
-            for path in plan.optional_paths:
-                if path in picked:
-                    continue
-                if path not in rows:
-                    omitted[path] = absent.get(path, ("missing",))[0]
-                elif source_size + inventory.files[path].bytes > max_source:
-                    omitted[path] = "source_capacity"
-                elif probes >= _MAX_PROBES:
-                    omitted[path] = "probe_limit"
-                else:
-                    candidate_paths = picked | {path}
-                    probes += 1
-                    try:
-                        candidate, candidate_size = project(candidate_paths)
-                    except CodeSenseiError as error:
-                        if error.code == "stage_input_capacity":
-                            omitted[path] = "wire_capacity"
-                            continue
-                        if error.code == "sensitive_input":
-                            # This fresh probe only added one optional file to a
-                            # packet that already passed the native screen.
-                            omitted[path] = "sanitization"
-                            continue
-                        reasons.add(_projection_reason(error))
-                        final, envelope_size = None, None
-                        break
-                    final, envelope_size = candidate, candidate_size
-                    source_size += inventory.files[path].bytes
-                    picked = candidate_paths
-
-        if final is not None:
-            manifest = _manifest(subject, request, inventory, rows, picked, authorized)
-            manifest.require_ready()
-            status = "provisional" if packet.provisional else "ready"
-            if estimate_tokens is not None:
-                name, estimator = estimate_tokens
-                value = estimator(final.wire)
-                if type(name) is not str or not name or type(value) is not int or value < 0:
-                    _refuse("context_estimator_invalid", "The token estimator returned an invalid estimate.")
-                estimated = (name, value)
-
-    if status in ("hold", "no_change"):
-        # No packet was built for an authorized stage dispatch.
-        final, envelope_size = None, None
+    # Bind evidence IDs to the mandatory cover before optional files enter the packet.
     for index, row in enumerate(coverage):
         if row.id in alternatives:
             path = min(alternatives[row.id] & picked, key=lambda item: (inventory.files[item].bytes, item))
             coverage[index] = replace(row, evidence_id=digest({"path": path, "sha256": rows[path]["sha256"]}))
+
+    if final is not None:
+        probes = 0
+        for path in plan.optional_paths:
+            if path in picked:
+                continue
+            if path not in rows:
+                omitted[path] = absent.get(path, ("missing",))[0]
+            elif source_size + inventory.files[path].bytes > max_source:
+                omitted[path] = "source_capacity"
+            elif probes >= _MAX_PROBES:
+                omitted[path] = "probe_limit"
+            else:
+                candidate_paths = picked | {path}
+                probes += 1
+                try:
+                    candidate, candidate_size = project(candidate_paths)
+                except CodeSenseiError as error:
+                    if error.code == "stage_input_capacity":
+                        omitted[path] = "wire_capacity"
+                        continue
+                    if error.code == "sensitive_input":
+                        # This fresh probe only added one optional file to a
+                        # packet that already passed the native screen.
+                        omitted[path] = "sanitization"
+                        continue
+                    reasons.add(_projection_reason(error))
+                    final, envelope_size = None, None
+                    break
+                final, envelope_size = candidate, candidate_size
+                source_size += inventory.files[path].bytes
+                picked = candidate_paths
+
+    if final is not None:
+        manifest = _manifest(subject, request, inventory, rows, picked, authorized)
+        manifest.require_ready()
+        status = "provisional" if packet.provisional else "ready"
+        if estimate_tokens is not None:
+            name, estimator = estimate_tokens
+            value = estimator(final.wire)
+            if type(name) is not str or not name or type(value) is not int or value < 0:
+                _refuse("context_estimator_invalid", "The token estimator returned an invalid estimate.")
+            estimated = (name, value)
+
+    if status in ("hold", "no_change"):
+        # No packet was built for an authorized stage dispatch.
+        final, envelope_size = None, None
     omitted.update((path, "not_selected") for path in authorized - picked - omitted.keys())
     selector_digest = plan.identity
     selection_digest = manifest.to_document()["digest"] if manifest is not None else selector_digest
@@ -583,7 +587,7 @@ def preflight_context(
                                                     limit, envelope_size, len(authorized) + len(targets), max_items,
                                                     packet.max_file_bytes),
                      _hash(final.wire) if final else None, manifest, estimated, failure,
-                     selector_digest=selector_digest)
+                     selector_digest=selector_digest, wire_provider=provider)
 
 
 def finalize_context(
@@ -592,12 +596,12 @@ def finalize_context(
 ) -> FinalPacket:
     """Rebuild and verify the same packet with the live task session, immediately before dispatch."""
     subject = request.to_document()
-    limit = _check_packet(subject, packet)
+    provider, limit = _check_packet(subject, packet)
     if (preview.status != "ready" or packet.provisional or preview.manifest is None
-            or (subject["digest"], subject["stage"], packet.route, limit, packet.max_file_bytes) != (
-                preview.request_digest, preview.stage, preview.route, preview.sizing.max_input_bytes,
+            or (subject["digest"], subject["stage"], packet.route, provider, limit, packet.max_file_bytes) != (
+                preview.request_digest, preview.stage, preview.route, preview.wire_provider, preview.sizing.max_input_bytes,
                 preview.sizing.max_file_bytes)):
-        _refuse("context_preview_not_final", "The stage needs a ready preview for its exact route and limits.")
+        _refuse("context_preview_not_final", "The stage needs a ready preview for its exact route, wire provider and limits.")
     manifest = SelectionManifest(preview.manifest.to_document(), request=request, inventory=inventory)
     manifest.require_ready()
     selected = tuple(sorted(row["path"] for row in manifest.to_document()["evidence"]
