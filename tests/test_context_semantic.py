@@ -436,3 +436,73 @@ class SemanticControls(unittest.TestCase):
         self.assertEqual(semantic["H03-caption"]["recall"], 1.0)
         self.assertEqual(semantic["H03-caption"]["distractors"], 0)
         self.assertEqual(evaluation["disposition"], "defer_real_semantic_adoption")
+
+    def test_mandatory_plus_new_targets_exceeding_max_evidence_items_holds(self):
+        request = ContextRequest.seal({
+            **self.fixture.subject,
+            "write_scopes": [*self.fixture.subject["write_scopes"], "src/created.ts"],
+            "edit_targets": [
+                {"path": ENTRY, "operation": "modify"},
+                {"path": "src/created.ts", "operation": "create"},
+            ],
+            "budget": {**self.fixture.subject["budget"], "max_evidence_items": 1},
+        })
+        native = replace(
+            self.fixture.native,
+            request_digest=request.to_document()["digest"],
+            required_paths=(ENTRY,),
+            new_targets=("src/created.ts",),
+        )
+        raw, pin = self.evaluation.receipt({**self.record, "request": native.request_digest})
+        result = preview_ranking(
+            request, repository=self.fixture.repo, native=native, raw=raw, pin=pin,
+            measure_wire=lambda sources: sum(len(row["content"].encode()) for row in sources),
+        )
+        self.assertEqual((result.status, result.reason, result.paths), ("hold", "capacity", ()))
+
+    def test_absent_optional_candidate_is_allowed_while_absent_mandatory_holds(self):
+        absent = "src/removed.ts"
+        request = ContextRequest.seal({
+            **self.fixture.subject,
+            "candidates": sorted([*PATHS, absent]),
+            "budget": {**self.fixture.subject["budget"], "max_evidence_items": len(PATHS) + 1},
+        })
+        native = replace(self.fixture.native, request_digest=request.to_document()["digest"])
+        raw, pin = self.evaluation.receipt({**self.record, "request": native.request_digest})
+        result = preview_ranking(
+            request, repository=self.fixture.repo, native=native, raw=raw, pin=pin,
+            measure_wire=lambda sources: sum(len(row["content"].encode()) for row in sources),
+        )
+        self.assertEqual((result.status, result.reason, result.paths), ("selected", "verified_preview", PATHS))
+
+        absent_mandatory = ContextRequest.seal({
+            **self.fixture.subject,
+            "required_reads": [ENTRY, absent],
+            "candidates": sorted([*PATHS, absent]),
+            "budget": {**self.fixture.subject["budget"], "max_evidence_items": len(PATHS) + 1},
+        })
+        mandatory_native = replace(
+            self.fixture.native,
+            request_digest=absent_mandatory.to_document()["digest"],
+            required_paths=(ENTRY, absent),
+        )
+        raw, pin = self.evaluation.receipt({**self.record, "request": mandatory_native.request_digest})
+        held = preview_ranking(
+            absent_mandatory, repository=self.fixture.repo, native=mandatory_native, raw=raw, pin=pin,
+            measure_wire=lambda sources: sum(len(row["content"].encode()) for row in sources),
+        )
+        self.assertEqual((held.status, held.reason, held.paths), ("hold", "incomplete_inventory", ()))
+
+        with_absent_row = sorted(
+            [*self.record["candidates"], {"path": absent, "blob": "0" * len(self.fixture.subject["base_commit"]),
+                                          "sha256": "0" * 64, "score": 0}],
+            key=lambda row: (-row["score"], row["path"]),
+        )
+        raw, pin = self.evaluation.receipt({
+            **self.record, "request": mandatory_native.request_digest, "candidates": with_absent_row,
+        })
+        stale = preview_ranking(
+            absent_mandatory, repository=self.fixture.repo, native=mandatory_native, raw=raw, pin=pin,
+            measure_wire=lambda sources: sum(len(row["content"].encode()) for row in sources),
+        )
+        self.assertEqual((stale.status, stale.reason, stale.paths), ("hold", "stale", ()))

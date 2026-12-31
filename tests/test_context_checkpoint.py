@@ -419,6 +419,79 @@ class ContextCheckpointTests(unittest.TestCase):
         self.assertEqual(result["context_checkpoints"]["stages"]["plan"], legacy_ref)
         self.assertEqual(replay_staged_workflow(self.store, run_id=self.run_id)["new_model_calls"], 0)
 
+    def test_legacy_receipt_rejects_v2_fields_and_invalid_selection_digest(self):
+        self.crash("before_launch:ImplementationPlanner")
+        journal = self.store.setting(_ckpt_key(self.run_id))
+        entry = journal["stages"]["plan"]
+        base = loads(self.store.get_blob(entry[REF]))
+        for mutate in (
+            lambda doc: doc.update(schema="sensei.code.context-checkpoint/1"),
+            lambda doc: (doc.update(schema="sensei.code.context-checkpoint/1", selection_digest="not-hex"),
+                         doc.pop("selector_digest")),
+        ):
+            receipt = dict(base)
+            mutate(receipt)
+            ref = self.store.put_blob(canonical_bytes(receipt))["sha256"]
+            entry[REF] = journal["context_stage_refs"]["plan"] = ref
+            with self.assertRaises(CodeSenseiError) as error:
+                verify_history(self.store, journal)
+            self.assertEqual(error.exception.code, "context_checkpoint_invalid")
+
+    def test_bound_wire_sha_checked_while_preserving_privacy_projection(self):
+        from code_sensei.outbound_privacy import outbound_privacy
+        from code_sensei.staged_runner import _invoke_stage
+        from test_sensei_core_3 import _Screen
+
+        route = {
+            "route_id": "openai:gpt-5", "provider": "openai", "model": "gpt-5",
+            "budget": {"max_input_bytes": {"effective": 65536}, "timeout_seconds": {"effective": 30},
+                       "max_output_tokens": {"effective": 512}},
+        }
+        envelope = {"subject": {"repo": "app", "base": "a" * 40}}
+        sanitizer = SanitizationSession(task_scope="bound-wire-test")
+        with self.assertRaises(CodeSenseiError) as refused:
+            _invoke_stage(
+                stage="ImplementationPlanner", resolved_route=route, envelope=envelope,
+                stage_executor=None, sanitizer=sanitizer, sanitization_mode="sanitize-and-continue",
+                attempt_id="op:plan:0", timeout_seconds=30, bound_wire_sha256="0" * 64,
+            )
+        self.assertEqual(refused.exception.code, "context_projection_mismatch")
+
+        from code_sensei.staged_runner import _render_context_wire
+
+        valid_sha = sha256(_render_context_wire("ImplementationPlanner", route, envelope, None)).hexdigest()
+        captured = {}
+
+        def fake_dispatch(**kwargs):
+            captured.update(kwargs)
+            return {"output": {"summary": "ok"}, "observed_route": "openai:gpt-5",
+                    "usage_cost": "unknown", "finish_reason": "completed", "calls": 1}
+
+        with (
+            outbound_privacy(_Screen(), require_clean=_Screen.clean),
+            patch("code_sensei.staged_runner._stage_dispatcher", return_value=fake_dispatch),
+        ):
+            _invoke_stage(
+                stage="ImplementationPlanner", resolved_route=route, envelope=envelope,
+                stage_executor=None, sanitizer=sanitizer, sanitization_mode="sanitize-and-continue",
+                attempt_id="op:plan:0", timeout_seconds=30, bound_wire_sha256=valid_sha,
+            )
+        self.assertTrue(captured["allow_privacy_projection"])
+        self.assertNotIn("expected_wire_sha256", captured)
+
+        captured.clear()
+        with (
+            outbound_privacy(_Screen(), require_clean=_Screen.clean),
+            patch("code_sensei.staged_runner._stage_dispatcher", return_value=fake_dispatch),
+        ):
+            _invoke_stage(
+                stage="ImplementationPlanner", resolved_route=route, envelope=envelope,
+                stage_executor=None, sanitizer=sanitizer, sanitization_mode="reject",
+                attempt_id="op:plan:0", timeout_seconds=30, bound_wire_sha256=valid_sha,
+            )
+        self.assertFalse(captured["allow_privacy_projection"])
+        self.assertEqual(captured["expected_wire_sha256"], valid_sha)
+
     def test_stage_swap_and_concurrent_resume_hold(self):
         self.crash("after_result_before_receipt:Coder")
         journal = self.store.setting(_ckpt_key(self.run_id))

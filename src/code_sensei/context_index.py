@@ -54,9 +54,11 @@ class ContextIndexClient(Protocol):
     def build(self, query: IndexQuery) -> IndexArtifact | None: ...
 
 
-def _error(code: str, message: str, *, command: str | None = None) -> CodeSenseiError:
+def _error(code: str, message: str, *, command: str | None = None,
+           effect_outcome: str = "not_sent") -> CodeSenseiError:
     next_actions = [{"action": "use_core_maintenance", "command": command}] if command else None
-    return CodeSenseiError("context_index_" + code, message, exit_code=3, recovery=next_actions)
+    return CodeSenseiError("context_index_" + code, message, exit_code=3,
+                           effect_outcome=effect_outcome, recovery=next_actions)
 
 
 def _physical_directory(value: str | Path, *, private: bool = False) -> Path:
@@ -136,7 +138,11 @@ def _invoke(client: ContextIndexClient | None, operation: str, query: IndexQuery
         method = getattr(client, operation, None)
         if callable(method):
             return method(deepcopy(query))
-    except (AttributeError, CodeSenseiError, OSError, TypeError, ValueError):
+    except CodeSenseiError as exc:
+        outcome = exc.effect_outcome if exc.effect_outcome in {"not_sent", "unknown", "confirmed"} else "unknown"
+        raise _error("unavailable", f"The local index {operation} could not complete.",
+                     effect_outcome=outcome) from None
+    except (AttributeError, OSError, TypeError, ValueError):
         pass
     raise _error("unavailable", f"The local index {operation} could not complete.") from None
 

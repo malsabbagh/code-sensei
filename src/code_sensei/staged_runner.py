@@ -1260,17 +1260,18 @@ def _bound_context_input(
     stage, attempt, route, envelope, fingerprint, instruction, output_schema=None,
 ):
     if checkpoint is None:
-        return {}
+        return {}, None
     wire = _render_context_wire(stage, route, envelope, instruction, output_schema)
     schema = output_schema if output_schema is not None else STAGE_OUTPUT_SCHEMAS[stage]
     inputs = context_receipts.StageContextInput(
         stage, attempt + 1, journal["task_digest"], base_tree, route["route_id"],
         digest(schema, exclude_digest=False), read_scopes, write_scopes, copy.deepcopy(envelope), wire,
     )
-    return context_receipts.bind_stage(
+    extra = context_receipts.bind_stage(
         store, journal, checkpoint, checkout=repo_path, stage_key=stage_key,
         operation_id=operation_id, fingerprint=fingerprint, stage_input=inputs,
     )
+    return extra, hashlib.sha256(wire).hexdigest()
 
 
 def _packet_budget(
@@ -1889,6 +1890,7 @@ def _invoke_stage(
     output_schema: dict[str, Any] | None = None,
     system_instruction: str | None = None,
     expected_wire_sha256: str | None = None,
+    bound_wire_sha256: str | None = None,
 ) -> dict[str, Any]:
     # Enforce sanitize-mode=reject fail-closed before ANY outbound dispatch.
     if sanitization_mode == "reject":
@@ -1901,9 +1903,13 @@ def _invoke_stage(
             )
 
     wire_schema = output_schema if output_schema is not None else STAGE_OUTPUT_SCHEMAS[stage]
-    if expected_wire_sha256 is not None:
+    if (expected_wire_sha256 is not None and bound_wire_sha256 is not None
+            and expected_wire_sha256 != bound_wire_sha256):
+        raise StageApiNotSent("context_projection_mismatch", "The final API wire differs from the approved stage context.")
+    checked_wire_sha256 = expected_wire_sha256 if expected_wire_sha256 is not None else bound_wire_sha256
+    if checked_wire_sha256 is not None:
         wire = _render_context_wire(stage, resolved_route, envelope, system_instruction, wire_schema)
-        if hashlib.sha256(wire).hexdigest() != expected_wire_sha256:
+        if hashlib.sha256(wire).hexdigest() != checked_wire_sha256:
             raise StageApiNotSent("context_projection_mismatch", "The final API wire differs from the approved stage context.")
     if stage_executor is not None:
         refuse_opaque_outbound()
@@ -1973,12 +1979,13 @@ def _invoke_stage(
         if limits["max_input_bytes"]["effective"] != MAX_DOCUMENT_BYTES:
             extra_kwargs["max_input_bytes"] = limits["max_input_bytes"]["effective"]
     if provider in API_ROUTES:
+        allow_projection = sanitization_mode != "reject" and expected_wire_sha256 is None
         if privacy_enabled():
-            extra_kwargs["allow_privacy_projection"] = (
-                sanitization_mode != "reject" and expected_wire_sha256 is None
-            )
-        if expected_wire_sha256 is not None:
-            extra_kwargs["expected_wire_sha256"] = expected_wire_sha256
+            extra_kwargs["allow_privacy_projection"] = allow_projection
+        if expected_wire_sha256 is not None or (
+            bound_wire_sha256 is not None and not (privacy_enabled() and allow_projection)
+        ):
+            extra_kwargs["expected_wire_sha256"] = expected_wire_sha256 or bound_wire_sha256
         extra_kwargs["upstream"] = resolved_route.get("api_upstream")
         extra_kwargs["output_limit"] = resolved_route.get("budget", {}).get("max_output_tokens", {}).get("effective")
     if integration_enabled():
@@ -3273,7 +3280,7 @@ def _execute_advisory_stage(
         "request_digest": adv_envelope["request_digest"],
         "predecessor_digests": pred_digests,
     }
-    context_extra = {} if bind_context_stage is None else bind_context_stage(
+    context_extra, adv_bound_wire_sha = ({}, None) if bind_context_stage is None else bind_context_stage(
         stage_key=stage_key, operation_id=attempt_id, stage=sid, attempt=attempt,
         route=adv_route, envelope=adv_envelope, fingerprint=fp,
         instruction=runtime_info["prompt_text"], output_schema=ADVISORY_OUTPUT_WIRE_SCHEMA,
@@ -3374,6 +3381,7 @@ def _execute_advisory_stage(
                 output_schema=ADVISORY_OUTPUT_WIRE_SCHEMA,
                 system_instruction=runtime_info["prompt_text"],
                 expected_wire_sha256=adv_wire_sha,
+                bound_wire_sha256=adv_bound_wire_sha,
             )
             adv_wire = adv_res["output"]
             adv_finish = adv_res["finish_reason"]
@@ -4121,7 +4129,7 @@ def _run_staged_workflow(
         qualified_skills=planner_route["qualified_skills"],
         envelope=planner_envelope,
     )
-    planner_context = bind_context_stage(
+    planner_context, planner_bound_wire_sha = bind_context_stage(
         stage_key="plan", operation_id=f"{operation_key}:plan:0", stage="ImplementationPlanner",
         attempt=0, route=planner_route, envelope=planner_envelope, fingerprint=planner_fp,
         instruction=planner_runtime["prompt_text"],
@@ -4193,6 +4201,7 @@ def _run_staged_workflow(
             timeout_seconds=timeout_seconds,
             system_instruction=planner_runtime["prompt_text"],
             expected_wire_sha256=planner_wire_sha,
+            bound_wire_sha256=planner_bound_wire_sha,
         )
         planner_calls = planner_res["calls"]
         total_calls += planner_calls
@@ -4437,7 +4446,7 @@ def _run_staged_workflow(
                 qualified_skills=coder_route["qualified_skills"],
                 envelope=coder_envelope,
             )
-            coder_context = bind_context_stage(
+            coder_context, coder_bound_wire_sha = bind_context_stage(
                 stage_key=f"attempt:{attempt}", operation_id=coder_attempt_id, stage="Coder",
                 attempt=attempt, route=coder_route, envelope=coder_envelope, fingerprint=coder_fp,
                 instruction=coder_runtime["prompt_text"],
@@ -4518,6 +4527,7 @@ def _run_staged_workflow(
                     timeout_seconds=timeout_seconds,
                     system_instruction=coder_runtime["prompt_text"],
                     expected_wire_sha256=coder_wire_sha,
+                    bound_wire_sha256=coder_bound_wire_sha,
                 )
                 coder_calls = coder_res["calls"]
                 total_calls += coder_calls
@@ -4904,7 +4914,7 @@ def _run_staged_workflow(
                 qualified_skills=reviewer_route["qualified_skills"],
                 envelope=sr_envelope,
             )
-            reviewer_context = bind_context_stage(
+            reviewer_context, reviewer_bound_wire_sha = bind_context_stage(
                 stage_key=f"self-review:{attempt}", operation_id=sr_attempt_id, stage="SelfReviewer",
                 attempt=attempt, route=reviewer_route, envelope=sr_envelope, fingerprint=sr_fp,
                 instruction=reviewer_runtime["prompt_text"],
@@ -4980,6 +4990,7 @@ def _run_staged_workflow(
                     timeout_seconds=timeout_seconds,
                     system_instruction=reviewer_runtime["prompt_text"],
                     expected_wire_sha256=reviewer_wire_sha,
+                    bound_wire_sha256=reviewer_bound_wire_sha,
                 )
                 sr_calls = sr_res["calls"]
                 total_calls += sr_calls

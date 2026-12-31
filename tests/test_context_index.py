@@ -430,3 +430,25 @@ class ContextIndexTests(unittest.TestCase):
         with self.assertRaises(CodeSenseiError) as error:
             self.read(collision, selected_paths=paths)
         self.assertEqual(error.exception.code, "context_index_false_new_file")
+
+    def test_invoke_preserves_adapter_effect_outcome_on_build_error(self):
+        from tempfile import TemporaryDirectory
+
+        class UnknownBuildClient:
+            capabilities = frozenset({LOOKUP, BUILD})
+
+            def lookup(self, query):
+                return None
+
+            def build(self, query):
+                raise CodeSenseiError("disk_write_failed", "Failed mid-write.", effect_outcome="unknown")
+
+        with TemporaryDirectory() as cache_dir:
+            cache = IndexCache(Path(cache_dir).resolve(), "test-domain")
+            with self.assertRaises(CodeSenseiError) as error:
+                context_index_maintenance(
+                    "build", grant=self.grant, roots={"app": self.root},
+                    client=UnknownBuildClient(), cache=cache,
+                )
+        self.assertEqual(error.exception.code, "context_index_unavailable")
+        self.assertEqual(error.exception.effect_outcome, "unknown")

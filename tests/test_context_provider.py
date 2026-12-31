@@ -341,6 +341,42 @@ class ConfiguredVisibilityTests(unittest.TestCase):
         self.assertEqual(claim["run_id"], first["run_id"])
         self.assertIsNone(self.service._store.setting("configured-provider-claim:" + legacy_plan["intent_digest"]))
 
+    def test_missing_control_root_for_unrelated_unknown_claim_uses_mode_claim(self):
+        import shutil
+
+        store = self.service._store
+        first_request = self.choose(task="First synthetic task.")
+        first_plan = self.prepare(first_request)
+        with self.fixture(first_plan, self.inspect_and_reply):
+            first = self.execute(first_request, first_plan, key="first-unknown")
+        claim_key = "configured-provider-claim:" + first_plan["intent_digest"]
+        claim = store.setting(claim_key)
+        claim["remote_usage"] = "unknown"
+        store.set_setting(claim_key, claim)
+        shutil.rmtree(Path(first["control_root"]))
+
+        self.output = self.root / "second-unrelated"
+        second_request = self.choose(task="Second unrelated synthetic task.")
+        second_plan = self.prepare(second_request)
+        with self.fixture(second_plan, self.inspect_and_reply):
+            second = self.execute(second_request, second_plan, key="second-unrelated")
+        self.assertNotEqual(second["run_id"], first["run_id"])
+
+        # Same task with missing control_root still holds.
+        self.output = self.root / "first-retry"
+        with self.fixture(first_plan, self.inspect_and_reply), self.assertRaises(CodeSenseiError) as blocked:
+            self.execute(first_request, first_plan, key="first-retry")
+        self.assertEqual(blocked.exception.code, "provider_already_submitted")
+
+        # Without a mode-claim record, missing control_root still fails closed.
+        with store.transaction() as db:
+            db.execute("DELETE FROM settings WHERE name LIKE 'configured-provider-mode-claim:%'")
+        self.output = self.root / "third-unknown"
+        third_request = self.choose(task="Third synthetic task.")
+        third_plan = self.prepare(third_request)
+        with self.fixture(third_plan, self.inspect_and_reply), self.assertRaises(CodeSenseiError):
+            self.execute(third_request, third_plan, key="third-unknown")
+
     def reply_to_legacy_process(self, config, prepared, invocation, *, output_chunk, cancelled, spawned):
         receipt = ProcessReceipt("synthetic-invocation", 100, 100, 101, 1234567,
                                  sha256(self.exe.read_bytes()).hexdigest())

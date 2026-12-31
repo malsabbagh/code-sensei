@@ -97,14 +97,16 @@ def _candidates(rows, subject, required):
         _require(recent is None or recent < order, "rank_order")
         recent = order
         found[path] = row
-    _require(found.keys() == allowed, "incomplete_inventory")
+    _require(required <= found.keys(), "incomplete_inventory")
     return found
 
 
-def _pinned_sizes(root, tree, records, mandatory):
+def _pinned_sizes(root, tree, allowed, records, mandatory):
     """Verify the complete tree inventory and size blobs without loading their bodies."""
-    observed = staged_evidence.pinned_context_objects(root, tree, set(records))
-    _require(observed.keys() == records.keys(), "stale")
+    observed = staged_evidence.pinned_context_objects(root, tree, allowed)
+    _require(mandatory <= observed.keys(), "stale")
+    _require(observed.keys() <= records.keys(), "incomplete_inventory")
+    _require(records.keys() <= observed.keys(), "stale")
     blobs = {}
     for path, (mode, kind, oid) in observed.items():
         row = records[path]
@@ -193,7 +195,7 @@ def preview_ranking(
         tree = subject["base_tree"]
         with isolated_git():
             root = _root(repository, {"commit": subject["base_commit"], "tree": tree})
-            sizes = _pinned_sizes(root, tree, records, mandatory)
+            sizes = _pinned_sizes(root, tree, set(subject["candidates"]), records, mandatory)
 
         verification_limit = min(staged_evidence.MAX_RETAINED_SOURCE_BYTES, context_components._MAX_VERIFY_BYTES)
         paths = list(native.required_paths)
@@ -213,10 +215,11 @@ def preview_ranking(
                 raise
             wire = None
         budget = subject["budget"]
-        if count > budget["max_source_bytes"] or wire is None or wire > budget["max_input_bytes"]:
+        capacity = budget["max_evidence_items"] - len(native.new_targets)
+        if (count > budget["max_source_bytes"] or wire is None or wire > budget["max_input_bytes"]
+                or len(mandatory) > capacity):
             return RankingPreview("hold", "capacity", required_count=len(mandatory),
                                   omitted_count=len(records), source_bytes=count, wire_bytes=wire)
-        capacity = budget["max_evidence_items"] - len(native.new_targets)
         if max_optional_files is not None:
             capacity = min(capacity, len(mandatory) + max_optional_files)
         for path, entry in records.items():

@@ -336,20 +336,22 @@ def retry_feasibility(*, mode: str, request: dict, report: dict, assessment: dic
     """For operator output and replay. This deliberately omits peer paths and text."""
     native_pass = {"pass", "not_applicable"}
     obligations = repair["projected_obligations"] if repair is not None else assessment["obligations"]
+    values = set(obligations.values())
+    unresolved = not (values <= native_pass | {"fail"})
     if repair is None:
         decision = "no_change"
-    elif any(value == "fail" for value in obligations.values()):
-        decision = "infeasible" if mode == "full" else "partial"
-    elif set(obligations.values()) <= native_pass:
-        decision = "feasible" if mode == "full" else "partial_not_needed"
-    else:
+    elif unresolved:
         decision = "clarification_required"
+    elif "fail" in values:
+        decision = "infeasible" if mode == "full" else "partial"
+    else:
+        decision = "feasible" if mode == "full" else "partial_not_needed"
     remaining = [] if repair is None else [
         dict(layer=row["layer"], reason=row["reason"], normalized_attempts=row["normalized_attempts"])
         for row in repair["remaining_violations"]
     ]
     return dict(
-        mode=mode, decision=decision, evidence_complete=True, operation=assessment["operation"],
+        mode=mode, decision=decision, evidence_complete=not unresolved, operation=assessment["operation"],
         owner=assessment["retry_owner"], unit="attempts_per_request",
         ordered_attempts=[dict(layer=f["layer"], normalized_attempts=f["normalized_attempts"])
                           for f in assessment["ordered_factors"]],

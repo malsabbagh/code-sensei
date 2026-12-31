@@ -352,13 +352,27 @@ class FrozenReplayTests(unittest.TestCase):
         tree = git(root, "rev-parse", f"{commit}^{{tree}}").decode().strip()
         files = pinned_files(root, commit)
         cases = {case.id: case for case in CASES}
-        for case_id, preflight in (
-            ("H01-band", "selector_hold"),
-            ("H09-capacity", "stage_input_capacity"),
+
+        def measured_hold(request, *, repository, native, raw, pin, max_optional_files, measure_wire):
+            sources = [
+                {"path": path, "content": (repository / path).read_text(encoding="utf-8")}
+                for path in native.required_paths
+            ]
+            return RankingPreview("hold", "capacity", required_count=len(sources), wire_bytes=measure_wire(sources))
+
+        def wrong_rows_hold(request, *, repository, native, raw, pin, max_optional_files, measure_wire):
+            other = sorted(set(request.to_document()["candidates"]) - set(native.required_paths))[0]
+            sources = [{"path": other, "content": (repository / other).read_text(encoding="utf-8")}]
+            return RankingPreview("hold", "capacity", required_count=len(sources), wire_bytes=measure_wire(sources))
+
+        for case_id, side_effect, preflight in (
+            ("H01-band", measured_hold, "selector_hold"),
+            ("H09-capacity", measured_hold, "stage_input_capacity"),
+            ("H09-capacity", wrong_rows_hold, "selector_hold"),
         ):
             with (
-                self.subTest(case=case_id),
-                patch.object(context_semantic, "preview_ranking", return_value=RankingPreview("hold", "capacity")),
+                self.subTest(case=case_id, fn=side_effect.__name__),
+                patch.object(context_semantic, "preview_ranking", side_effect=side_effect),
             ):
                 row, evidence = context_semantic._trial(cases[case_id], root, commit, tree, files, "lexical", {})
                 self.assertEqual(evidence["preview"]["reason"], "capacity")

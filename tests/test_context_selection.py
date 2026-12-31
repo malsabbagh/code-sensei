@@ -173,7 +173,19 @@ class ContextSelectionTests(unittest.TestCase):
             diagnostics(reply)
             reply["gaps"].append({"code": "mandatory_unavailable", "file": "", "fact": ""})
 
-        self.assertTrue(self.select(ranker=FixtureRanker(unavailable)).redacted()["hold"])
+        self.assertFalse(self.select(ranker=FixtureRanker(unavailable)).redacted()["hold"])
+
+        def unavailable_optional(reply):
+            diagnostics(reply)
+            reply["gaps"].append({"code": "mandatory_unavailable", "file": reply["optional"][0]["id"], "fact": ""})
+
+        self.assertFalse(self.select(ranker=FixtureRanker(unavailable_optional)).redacted()["hold"])
+
+        def unavailable_required(reply):
+            diagnostics(reply)
+            reply["gaps"].append({"code": "mandatory_unavailable", "file": reply["required"][0]["id"], "fact": ""})
+
+        self.assertTrue(self.select(ranker=FixtureRanker(unavailable_required)).redacted()["hold"])
 
     def test_invalid_responses_fail_closed(self):
         def omit_required(reply):

@@ -280,7 +280,7 @@ def _validated_reply(profile: RankInput, reply: Mapping) -> tuple[tuple[str, ...
         # Fact identifiers from a ranker are diagnostic only. The local reader
         # supplies separately corroborated rule/diagnostic evidence.
         path = allowed[row["file"]].path if row["file"] else ""
-        gaps.add(Gap(row["code"], path, row["code"] == "mandatory_unavailable"))
+        gaps.add(Gap(row["code"], path, row["code"] == "mandatory_unavailable" and row["file"] in required))
     return tuple(explanation.path for _, explanation in optional), list(by_id.values()), gaps
 
 

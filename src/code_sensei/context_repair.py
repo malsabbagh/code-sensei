@@ -236,7 +236,13 @@ def native_failure(
             # An explicit path still has to pass normal path and scope checks.
             location.update(anchor)
         assertion_fingerprint = _assertion_fingerprint(check["outcome_ids"], location, expected, observed)
-    elif diagnostic_kind != "unittest_assertion_failure":
+    elif diagnostic_kind == "unittest_assertion_failure":
+        headers = sorted(set(re.findall(rb"^FAIL: ([^\r\n]+)", raw, re.MULTILINE)))
+        if headers:
+            assertion_fingerprint = _digest(
+                [check["outcome_ids"], "unittest_assertion_failure", [h.decode("utf-8", "replace") for h in headers]]
+            )
+    else:
         _refuse("repair_failure_unsupported")
     return _failure(subject, "native", check["check_id"], location, expected, observed,
                     check["evidence_digest"], "local_verifier", assertion_fingerprint=assertion_fingerprint)
@@ -338,7 +344,7 @@ def _qa_failure(subject, reference, observed, report):
     fingerprint = _assertion_fingerprint(
         [contract["obligation_id"]], location if type(location) is dict else {}, expected, payload,
         mismatch_reason="repair_finding_unavailable",
-        repair_path_is_anchor=type(payload) is dict and "location" not in payload,
+        repair_path_is_anchor=True,
     )
     return _failure(subject, "qa", reference.identifier, location, expected, payload,
                     reference.observation_digest, "native_peer_verifier", assertion_fingerprint=fingerprint)

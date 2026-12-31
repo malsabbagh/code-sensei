@@ -246,6 +246,44 @@ class ContextQualificationDependencyTests(unittest.TestCase):
                 q._install_trial_wheels(root / "python", declared, (product,), cwd=root, env={})
             run.assert_called_once()
 
+    def test_install_trial_wheels_rechecks_product_and_dependency_digests(self):
+        from evaluation import context_qualification as q
+
+        with TemporaryDirectory() as scratch:
+            root = Path(scratch).resolve()
+            declared = root / "declared"
+            declared.mkdir()
+            product = self._wheel(root, "code_sensei", "dependency")
+            dep = self._wheel(declared, "dependency")
+            product_sha = sha256(product.read_bytes()).hexdigest()
+            dep_sha = sha256(dep.read_bytes()).hexdigest()
+            dep_digests = {}
+            staged = q._stage_dependency_wheels(declared, root / "staged", digests=dep_digests)
+            self.assertEqual(dep_digests, {dep.name: dep_sha})
+
+            with patch.object(q, "_run") as run, self.assertRaisesRegex(q.QualificationError, "wheel_digest_mismatch"):
+                q._install_trial_wheels(
+                    root / "python", staged, (product,), cwd=root, env={},
+                    product_digests={product.name: "0" * 64}, dependency_digests=dep_digests,
+                )
+            run.assert_not_called()
+
+            def tamper_during_compile(command, **_options):
+                (root / "pylock.toml").write_text(
+                    'lock-version = "1.0"\n[[packages]]\n'
+                    f'archive = {{ path = {json.dumps(str(product))} }}\n[[packages]]\n'
+                    f'wheels = [{{ url = "{(staged / dep.name).as_uri()}" }}]\n', encoding="utf-8",
+                )
+                self._wheel(root, "code_sensei", "tampered")
+
+            with patch.object(q, "_run", side_effect=tamper_during_compile) as run, \
+                    self.assertRaisesRegex(q.QualificationError, "wheel_digest_mismatch"):
+                q._install_trial_wheels(
+                    root / "python", staged, (product,), cwd=root, env={},
+                    product_digests={product.name: product_sha}, dependency_digests=dep_digests,
+                )
+            run.assert_called_once()
+
     @unittest.skipUnless(shutil.which("uv"), "uv is needed for the offline wheel resolver")
     def test_resolved_local_transitive_wheels_install_without_an_index(self):
         from evaluation import context_qualification as q
@@ -400,8 +438,13 @@ class ContextQualificationDependencyTests(unittest.TestCase):
         selected["environment"] = {"dependencies": {}}
         seen = []
 
-        def fake_trial(root, wheelhouse, code, core=None):
+        def fake_trial(root, wheelhouse, code, core=None, *, product_digests=None, dependency_digests=None):
             seen.append((wheelhouse, code, core))
+            self.assertEqual(product_digests[code.name], sha256(code.read_bytes()).hexdigest())
+            if core is not None:
+                self.assertEqual(product_digests[core.name], sha256(core.read_bytes()).hexdigest())
+            for wheel in wheelhouse.glob("*.whl"):
+                self.assertEqual(dependency_digests[wheel.name], sha256(wheel.read_bytes()).hexdigest())
             for wheel in (code, core, *wheelhouse.glob("*.whl")):
                 if wheel is not None:
                     self.assertEqual(stat.S_IMODE(os.stat(wheel).st_mode), 0o444)

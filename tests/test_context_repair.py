@@ -392,6 +392,36 @@ class RepairEvidenceTests(unittest.TestCase):
         asserted = failure({**expected, "repair_path": "test_gateway.py"}, {**expected, "repair_path": path})
         self.assertEqual(_repair(failures=(asserted,)).status, "ready")
 
+        located_a = failure(expected, {"count": 2, "location": {"path": path}, "repair_path": path})
+        located_b = failure(expected, {"count": 2, "location": {"path": path}, "repair_path": "other.py"})
+        first_located = _repair(failures=(located_a,))
+        repeated_located = _repair(failures=(located_b,), previous_signature=first_located.signature)
+        self.assertEqual((repeated_located.status, repeated_located.reason), ("hold", "repair_evidence_unchanged"))
+
+    def test_unittest_assertion_failure_distinguishes_failing_test_identities(self):
+        def unit_failure(text):
+            raw = text.encode("utf-8")
+            sha = hashlib.sha256(raw).hexdigest()
+            obs = {
+                "check_id": CHECK, "status": "failed", "observed_by": "code-sensei-runner", "phase": "candidate",
+                "commit": SUBJECT.candidate_commit, "tree": SUBJECT.candidate_tree, "exit_code": 1,
+                "outcome_ids": ["ac-1"], "evidence_digest": "e" * 64,
+            }
+            return native_failure(SUBJECT, obs, diagnostic_sha256=sha,
+                                  diagnostic_kind="unittest_assertion_failure",
+                                  read_blob={sha: raw}.__getitem__, fallback_path="test_gateway.py")
+
+        first = unit_failure("FAIL: test_alpha (test_gateway.GatewayTests)\nAssertionError: 1 != 2\n")
+        same = unit_failure("FAIL: test_alpha (test_gateway.GatewayTests)\nAssertionError: 1 != 3\n")
+        second = unit_failure("FAIL: test_beta (test_gateway.GatewayTests)\nAssertionError: 4 != 5\n")
+        initial = _repair(failures=(first,))
+        self.assertEqual(initial.status, "ready")
+        repeat = _repair(failures=(same,), previous_signature=initial.signature)
+        self.assertEqual((repeat.status, repeat.reason), ("hold", "repair_evidence_unchanged"))
+        progressed = _repair(failures=(second,), previous_signature=initial.signature)
+        self.assertEqual(progressed.status, "ready")
+        self.assertNotEqual(progressed.signature, initial.signature)
+
     def test_nested_json_booleans_and_numbers_are_distinct_assertion_values(self):
         expected = {"settings": [{"enabled": True}]}
         observed = {"settings": [{"enabled": 1}]}

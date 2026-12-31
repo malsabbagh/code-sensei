@@ -442,6 +442,19 @@ def _check_retained_legacy_claims(store, plan, *, deadline_ms):
     """Match older claims from their checked plan without reading excluded Git inputs."""
     task_digests = {plan["selection"]["task_digest"], digest({"task": plan["task"]})}
     intents = {cross_mode_intent(plan, task_digest) for task_digest in task_digests}
+    mode_by_intent: dict[str, set[str]] = {}
+    mode_rows = store.db.execute(
+        "SELECT name, document FROM settings WHERE name >= 'configured-provider-mode-claim:' "
+        "AND name < 'configured-provider-mode-claim;'"
+    )
+    with closing(mode_rows):
+        for name, document in mode_rows:
+            entry = loads(document)
+            if (type(entry) is dict and entry.get("format") == "configured-provider-mode-claim/1"
+                    and entry.get("mode") in {"legacy", "selected"}
+                    and type(entry.get("intent_digest")) is str):
+                mode_key = name.removeprefix("configured-provider-mode-claim:")
+                mode_by_intent.setdefault(entry["intent_digest"], set()).add(mode_key)
     rows = store.db.execute(
         "SELECT document FROM settings WHERE name >= 'configured-provider-claim:' "
         "AND name < 'configured-provider-claim;'"
@@ -460,8 +473,22 @@ def _check_retained_legacy_claims(store, plan, *, deadline_ms):
                 continue
             if (claim["plan_digest"], claim["intent_digest"]) != (record.get("request_digest"), record.get("intent_digest")):
                 _fail("provider_history_conflict", "The retained native owner and claim disagree.")
-            raw = read_regular(record["control_root"], "plan.json", max_bytes=MAX_DOCUMENT_BYTES,
-                               private=True, expected_mode=0o400)
+            try:
+                raw = read_regular(record["control_root"], "plan.json", max_bytes=MAX_DOCUMENT_BYTES,
+                                   private=True, expected_mode=0o400)
+            except CodeSenseiError:
+                control = Path(record["control_root"])
+                try:
+                    os.lstat(control)
+                    os.lstat(control / "plan.json")
+                except FileNotFoundError:
+                    recorded_intents = mode_by_intent.get(claim["intent_digest"])
+                    if recorded_intents:
+                        if recorded_intents & intents:
+                            _fail("provider_already_submitted",
+                                  "This logical task already has a retained native claim.")
+                        continue
+                raise
             historical = validate_plan(loads(raw))
             if canonical_bytes(historical) != raw or (historical["digest"], historical["intent_digest"]) != (
                 claim["plan_digest"], claim["intent_digest"]

@@ -98,26 +98,48 @@ def _trial(case, root, commit, tree, files, method, scores):
                 role, bench_request.max_attempts, bench_request, sources,
             ) for role in bench_request.roles)
 
+        measured = []
+        mandatory_paths = tuple(sorted(mandatory))
+        capacity_refusal = False
+
+        def measure_wire(sources):
+            nonlocal capacity_refusal
+            paths_seen = tuple(source["path"] for source in sources)
+            try:
+                size = wire_bytes([Evidence(source["path"], source["content"]) for source in sources])
+            except CodeSenseiError as error:
+                if error.code == "stage_input_capacity" and paths_seen == mandatory_paths:
+                    capacity_refusal = True
+                raise
+            measured.append((paths_seen, size))
+            return size
+
         decision = preview_ranking(
             approved, repository=root, native=native, pin=pin, raw=raw,
             max_optional_files=1,
-            measure_wire=lambda sources: wire_bytes(
-                [Evidence(source["path"], source["content"]) for source in sources],
-            ),
+            measure_wire=measure_wire,
         )
         reports.append(decision.redacted())
         if decision.status == "selected":
             return Selection(decision.paths)
         if (decision.status, decision.reason) == ("hold", "capacity"):
             # Pass through only if the benchmark's scope and evidence gates
-            # succeed and its own packet measurement proves the capacity hold.
+            # succeed and the ranker's own mandatory measurement proved the hold.
             available = set(paths)
             covered = all(
                 available.isdisjoint(group) or mandatory.intersection(group)
                 for group in ORACLES[case.id].required
             )
             sources = [entry for entry in bench_request.inventory if entry.path in mandatory]
-            if mandatory <= available and covered and wire_bytes(sources) > bench_request.max_input_bytes:
+            expected_wire = wire_bytes(sources)
+            verified_call = (
+                (decision.wire_bytes is None and capacity_refusal)
+                or (decision.wire_bytes is not None
+                    and decision.wire_bytes == expected_wire
+                    and (mandatory_paths, expected_wire) in measured)
+            )
+            if (mandatory <= available and covered and verified_call
+                    and expected_wire > bench_request.max_input_bytes):
                 return Selection(native.required_paths)
         return Selection(hold=True)
 

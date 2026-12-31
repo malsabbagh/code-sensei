@@ -318,9 +318,11 @@ def _exchange(
                 after_claim=confirm_privacy if privacy_seal is not None else None,
             )
             if privacy_seal is not None:
-                # The provider resolver can close the privacy scope. Check its
-                # lifetime without invoking another host callback.
-                privacy_seal._privacy.require_open()
+                # The provider resolver can close the privacy scope or revoke
+                # the destination grant. Recheck once without re-entering the
+                # provider resolver, then confirm provider/stage lifetime.
+                privacy_seal.confirm(_request_surface(provider, model, request))
+                intent.attempt.require_open(intent.scope)
 
     if privacy_seal is not None or intent is not None:
         launch_options["on_spawn"] = release

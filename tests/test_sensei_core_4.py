@@ -469,6 +469,7 @@ class CoreProviderTests(unittest.TestCase):
             ("stage", "provider_contract_grant_changed"),
             ("route", "provider_contract_route_refused"),
             ("privacy", "outbound_privacy_unavailable"),
+            ("grant_in_resolve", "outbound_privacy_grant_changed"),
         ):
             with self.subTest(revocation=revocation):
                 self.run = str(uuid.uuid4())
@@ -477,6 +478,7 @@ class CoreProviderTests(unittest.TestCase):
                 peer = _HTTP()
                 late_checks = []
                 late_provider_checks = []
+                grant_revoked = False
 
                 def claim_committed():
                     rows = self.store.setting(ledger_key(self.run))["attempts"]
@@ -489,6 +491,8 @@ class CoreProviderTests(unittest.TestCase):
                             self.adapter.approve = False
                         elif revocation in {"stage", "provider"}:
                             expire()
+                        elif revocation == "grant_in_resolve" and grant_revoked:
+                            return False
                     return True
 
                 def gated_worker(*args, on_spawn, **kwargs):
@@ -503,6 +507,7 @@ class CoreProviderTests(unittest.TestCase):
                     return peer.run(*args, on_spawn=confirm, **kwargs)
 
                 def dispatch():
+                    nonlocal grant_revoked
                     with ExitStack() as privacy_scope:
                         privacy_scope.enter_context(
                             outbound_privacy(_Screen(), require_clean=_Screen.clean, authorize=authorize),
@@ -510,10 +515,13 @@ class CoreProviderTests(unittest.TestCase):
                         resolve = self.adapter.resolve
 
                         def resolve_at_release(request):
+                            nonlocal grant_revoked
                             if claim_committed():
                                 late_provider_checks.append(request)
                                 if revocation == "privacy":
                                     privacy_scope.close()
+                                elif revocation == "grant_in_resolve":
+                                    grant_revoked = True
                             return resolve(request)
 
                         with mock.patch.object(self.adapter, "resolve", side_effect=resolve_at_release):
@@ -528,8 +536,9 @@ class CoreProviderTests(unittest.TestCase):
 
                 worker.assert_called_once()
                 finish.assert_called_once_with(mock.ANY, "not_sent")
-                self.assertEqual(late_checks, ["model-request"])
-                self.assertEqual(len(late_provider_checks), int(revocation in {"route", "privacy"}))
+                expected_late = ["model-request", "model-request"] if revocation == "grant_in_resolve" else ["model-request"]
+                self.assertEqual(late_checks, expected_late)
+                self.assertEqual(len(late_provider_checks), int(revocation in {"route", "privacy", "grant_in_resolve"}))
                 self.assertEqual(peer.requests, [])
                 self.assertEqual((refused.exception.code, refused.exception.effect_outcome), (diagnostic, "not_sent"))
                 usage = inspect_provider_usage(self.store, self.run)

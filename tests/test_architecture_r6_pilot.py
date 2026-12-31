@@ -1128,6 +1128,36 @@ class R6RetryAmplificationPilotTests(unittest.TestCase):
         with Store(self.state, _existing_only=True) as store:
             self.assertFalse(store.has_unexpected_settings(set()))
 
+    def test_retry_feasibility_prefers_unresolved_obligations_over_fail(self):
+        from code_sensei.architecture_retry import retry_feasibility
+
+        assessment = {
+            "rule_id": "r1",
+            "operation": "charge",
+            "retry_owner": "http-client",
+            "ordered_factors": [{"layer": "service", "normalized_attempts": 2}],
+            "limit": 3,
+            "proven_bound": 4,
+            "obligations": {"budget": "fail", "backoff": "unknown"},
+        }
+        repair = {
+            "repo_id": "app",
+            "expected_bound_after_repair": 2,
+            "projected_obligations": {"budget": "fail", "backoff": "unknown"},
+            "remaining_violations": [{"layer": "service", "reason": "remaining_retry_layer", "normalized_attempts": 2}],
+        }
+        result = retry_feasibility(
+            mode="full",
+            request={"baseline_digest": "a" * 64, "snapshot": {"app": "b" * 64}},
+            report={"report_digest": "c" * 64},
+            assessment=assessment,
+            policy={"id": "p1"},
+            evidence_sha256="d" * 64,
+            repair=repair,
+        )
+        self.assertEqual(result["decision"], "clarification_required")
+        self.assertFalse(result["evidence_complete"])
+
     def test_aligned_retry_coverage_binds_every_factor(self):
         repo, baseline = build_single_repo_fixture(self.root, service_retries=0)
         # The optional policy unit defaults to attempts_per_request.

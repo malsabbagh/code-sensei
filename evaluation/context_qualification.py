@@ -114,13 +114,16 @@ def _validate_wheel_requirements(path):
         _require("@" not in str(requirement).partition(";")[0], "direct_wheel_dependency")
 
 
-def _stage_dependency_wheels(wheelhouse, destination):
+def _stage_dependency_wheels(wheelhouse, destination, *, digests=None):
     destination.mkdir()
     for candidate in sorted(wheelhouse.glob("*.whl")):
         _require(WHEEL_NAME.fullmatch(candidate.name), "invalid_wheel_name")
+        raw = _read_wheel(candidate)
         staged = destination / candidate.name
-        staged.write_bytes(_read_wheel(candidate))
+        staged.write_bytes(raw)
         _validate_wheel_requirements(staged)
+        if digests is not None:
+            digests[staged.name] = hashlib.sha256(raw).hexdigest()
         os.chmod(staged, 0o444)
     return destination
 
@@ -159,7 +162,25 @@ def _locked_wheels(lock, products, wheelhouse):
     _require(allowed_products <= locked, failure)
 
 
-def _install_trial_wheels(python, wheelhouse, products, *, cwd, env):
+def _verify_staged_digests(products, wheelhouse, *, product_digests=None, dependency_digests=None):
+    if product_digests is not None:
+        _require({wheel.name for wheel in products} == set(product_digests), "wheel_digest_mismatch")
+        for wheel in products:
+            _require(hashlib.sha256(_read_wheel(wheel)).hexdigest() == product_digests[wheel.name],
+                     "wheel_digest_mismatch")
+    if dependency_digests is not None:
+        candidates = sorted(wheelhouse.glob("*.whl"))
+        _require({candidate.name for candidate in candidates} == set(dependency_digests),
+                 "wheel_digest_mismatch")
+        for candidate in candidates:
+            _require(hashlib.sha256(_read_wheel(candidate)).hexdigest() == dependency_digests[candidate.name],
+                     "wheel_digest_mismatch")
+
+
+def _install_trial_wheels(python, wheelhouse, products, *, cwd, env,
+                          product_digests=None, dependency_digests=None):
+    _verify_staged_digests(products, wheelhouse,
+                           product_digests=product_digests, dependency_digests=dependency_digests)
     for wheel in products:
         _validate_wheel_requirements(wheel)
     requirements = cwd / "requirements.in"
@@ -170,6 +191,8 @@ def _install_trial_wheels(python, wheelhouse, products, *, cwd, env):
           "--format", "pylock.toml", "-o", str(lock), str(requirements)],
          cwd=cwd, env=env, timeout=60, failure="offline_dependency_resolution_failed")
     _locked_wheels(lock, products, wheelhouse)
+    _verify_staged_digests(products, wheelhouse,
+                           product_digests=product_digests, dependency_digests=dependency_digests)
     _run(["uv", "--no-config", "pip", "sync", *flags, str(lock)],
          cwd=cwd, env=env, timeout=60, failure="offline_dependency_install_failed")
 
@@ -209,7 +232,7 @@ def _finite_float(value):
     return number
 
 
-def _trial(root, wheelhouse, code, core=None):
+def _trial(root, wheelhouse, code, core=None, *, product_digests=None, dependency_digests=None):
     root.mkdir(mode=0o700)
     scratch = root / "temp"
     operator = root / "operator"
@@ -223,7 +246,8 @@ def _trial(root, wheelhouse, code, core=None):
          cwd=operator, env=env, timeout=30, failure="unable_to_create_trial_environment")
     python = root / "venv" / "bin" / "python"
     products = (code,) if core is None else (code, core)
-    _install_trial_wheels(python, wheelhouse, products, cwd=operator, env=env)
+    _install_trial_wheels(python, wheelhouse, products, cwd=operator, env=env,
+                          product_digests=product_digests, dependency_digests=dependency_digests)
     # Exercise the wheel's actual console entry point before the trial child
     # installs its process audit hook. An executable on PATH cannot fill in.
     banner = _run([str(python.with_name("code-sensei")), "--version"],
@@ -645,13 +669,22 @@ def qualify(*, code_wheel, code_sha256, wheelhouse, code_revision=None,
             selected_stage.mkdir(mode=0o700)
             selected_code = _stage_wheel(code_wheel, code_sha256, "code_sensei", selected_stage)
             selected_core = _stage_wheel(core_wheel, core_sha256, "sensei_core", selected_stage)
-        full_dependencies = _stage_dependency_wheels(wheelhouse, full_stage / "wheels")
+        full_dep_digests = {}
+        full_dependencies = _stage_dependency_wheels(wheelhouse, full_stage / "wheels", digests=full_dep_digests)
+        full_product_digests = {full_code.name: code_sha256}
+        selected_dep_digests = {}
+        selected_product_digests = None
         if core_wheel is not None:
-            selected_dependencies = _stage_dependency_wheels(wheelhouse, selected_stage / "wheels")
+            selected_dependencies = _stage_dependency_wheels(
+                wheelhouse, selected_stage / "wheels", digests=selected_dep_digests,
+            )
             selected_stage_inputs = (selected_dependencies, selected_code, selected_core)
-        standalone = _trial(root / "full", full_dependencies, full_code)
+            selected_product_digests = {selected_code.name: code_sha256, selected_core.name: core_sha256}
+        standalone = _trial(root / "full", full_dependencies, full_code,
+                            product_digests=full_product_digests, dependency_digests=full_dep_digests)
         selected = (
-            _trial(root / "selected", *selected_stage_inputs)
+            _trial(root / "selected", *selected_stage_inputs,
+                   product_digests=selected_product_digests, dependency_digests=selected_dep_digests)
             if selected_stage_inputs is not None else None
         )
     try:
