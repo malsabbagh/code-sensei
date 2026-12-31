@@ -723,3 +723,7 @@ include src/code_sensei/context_semantic.py
 include tests/test_context_semantic.py
 include src/code_sensei/context_checkpoint.py
 include tests/test_context_checkpoint.py
+include docs/context-cli.md
+include src/code_sensei/context_operations.py
+include tests/context_cli_fixture.py
+include tests/test_context_cli.py

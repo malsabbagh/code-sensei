@@ -38,6 +38,8 @@ and screened for recognizable credentials. Persistence reuses `Store.put_blob` a
 
 For explicit offline snapshot inspection, see the
 [optional W1 reader](context-snapshots.md).
+Use the [offline context commands](context-cli.md) to save, explain and
+revalidate an exact source preview before ordinary stage admission.
 
 ## Common Outbound Stage Envelope
 
