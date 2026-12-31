@@ -28,12 +28,14 @@ from code_sensei.context_contracts import (
     PinnedInventory,
     SelectionManifest,
 )
+from code_sensei.context_index import LOOKUP, IndexArtifact, IndexCache, lookup_context_index_artifact
 from code_sensei.context_preflight import (
     StagePacket,
     finalize_context,
     preflight_context,
 )
 from code_sensei.context_profiles import SelectionPlan
+from code_sensei.core_snapshot import read_context_snapshot
 from code_sensei.errors import CodeSenseiError
 from code_sensei.sanitization import SanitizationSession
 from code_sensei.staged_evidence import StageInputBudget, read_exact_pinned_sources
@@ -44,7 +46,8 @@ from code_sensei.staged_runner import (
     run_staged_workflow,
 )
 from code_sensei.store import Store
-from code_sensei.validation import canonical_bytes, loads
+from code_sensei.validation import canonical_bytes, digest, loads
+from code_sensei.workspace import git
 from code_sensei.workspace_checkpoint import (
     export_code_run_to_workspace,
     init_code_run_workspace,
@@ -64,10 +67,15 @@ def _fixture_plan(request, paths):
                          tuple(paths), (), (), (), ())
 
 
-def stage_admission(repo, native, *, overlay_digest=None):
+def stage_admission(repo, native, *, overlay_digest=None, cached_index=None):
     subject = native.envelope["subject"]
     planner_or_coder = native.stage in ("ImplementationPlanner", "Coder")
     paths = ["app.py"] if planner_or_coder else []
+    index = {"interface": "sensei.knowledge/1", "producer": "fixture", "extractor": "fixture",
+             "snapshot_digest": "e" * 64}
+    if cached_index is not None:
+        artifact, grant = cached_index
+        index.update({key: grant[key] for key in ("producer", "extractor", "snapshot_digest")})
     req = ContextRequest.seal({
         "mode": "selected", "repo": subject["repo"], "base_commit": subject["base"],
         "base_tree": native.base_tree, "task_digest": native.task_digest,
@@ -75,18 +83,21 @@ def stage_admission(repo, native, *, overlay_digest=None):
         "policy": {"digest": AUTHORITY.policy_digest, "scope_digest": AUTHORITY.scope_digest},
         "budget": {"max_source_bytes": 65536, "max_input_bytes": 65536, "max_evidence_items": 10},
         "algorithms": {"selection": "offline-fixture.v1", "coverage": "code-coverage.v1"},
-        "index": {"interface": "sensei.knowledge/1", "producer": "fixture", "extractor": "fixture",
-                  "snapshot_digest": "e" * 64},
+        "index": index,
         "read_scopes": paths, "required_reads": paths, "write_scopes": paths, "candidates": paths,
         "edit_targets": [{"path": path, "operation": "modify"} for path in paths],
         "include_hints": [], "allow_partial": False,
         "input_refs": [{"port": "advisory.overlay", "digest": overlay_digest}] if overlay_digest else [],
     })
-    sources = read_exact_pinned_sources(repo, native.base_tree, set(paths), max_source_bytes=65536,
-                                        expected_blobs={})
-    inv = PinnedInventory(subject["repo"], subject["base"], native.base_tree, {
-        row["path"]: PinnedFile(row["sha256"], len(row["content"].encode())) for row in sources
-    })
+    if cached_index is None:
+        sources = read_exact_pinned_sources(repo, native.base_tree, set(paths), max_source_bytes=65536,
+                                            expected_blobs={})
+        inv = PinnedInventory(subject["repo"], subject["base"], native.base_tree, {
+            row["path"]: PinnedFile(row["sha256"], len(row["content"].encode())) for row in sources
+        })
+    else:
+        snapshot = read_context_snapshot(req, artifact.raw, grant=grant, root=repo, selected_paths=set(paths))
+        sources, inv = snapshot.sources, snapshot.inventory
     plan = _fixture_plan(req, paths)
     packet = StagePacket(native.route, StageInputBudget(65536), lambda *_: native.envelope,
                          lambda _: native.wire)
@@ -204,17 +215,56 @@ class ContextCheckpointTests(unittest.TestCase):
         self.assertEqual(self.calls, [])
 
     def test_cache_eviction_fresh_process_and_receipt_only_terminal_replay(self):
-        cache = self.root / "rank-index"
-        cache.write_text("synthetic disposable index")
+        cache_root = self.root / "derived"
+        cache_root.mkdir(mode=0o700)
+        cache_entry = cache_root / "snapshot.json"
+        name = self.repo.name
+        tree = git(self.repo, "rev-parse", self.base + "^{tree}")
+        fact = {
+            "repo": name, "path": "app.py", "blob": git(self.repo, "rev-parse", self.base + ":app.py"),
+            "start": 1, "end": 2, "kind": "symbol", "subject": "greet", "target": "",
+            "origin": "observed", "confidence": "exact",
+            "evidence_digest": sha256((self.repo / "app.py").read_bytes()).hexdigest(),
+        }
+        binding = {
+            "producer": "fixture", "extractor": "python-ast.v1", "scope_digest": AUTHORITY.scope_digest,
+            "policy_digest": AUTHORITY.policy_digest, "repositories": [{"id": name, "commit": self.base, "tree": tree}],
+        }
+        snapshot = {**binding, "schema": "sensei.knowledge/1", "facts": [{**fact, "id": digest(fact)}],
+                    "coverage": "complete", "redaction": "passed", "omissions": 0}
+        snapshot_digest = digest(snapshot)
+        cache_entry.write_bytes(canonical_bytes({**snapshot, "digest": snapshot_digest}))
+        grant = {**binding, "snapshot_digest": snapshot_digest, "paths": {name: ["app.py"]}}
+
+        def lookup(query):
+            entry = query.cache.parent / cache_entry.name
+            return IndexArtifact(entry.read_bytes()) if entry.is_file() else None
+
+        client = Mock(capabilities=frozenset({LOOKUP}))
+        client.lookup.side_effect = lookup
+
+        def lookup_index():
+            return lookup_context_index_artifact(
+                grant=grant, roots={name: self.repo}, client=client, cache=IndexCache(cache_root, "fixture"),
+            )
+
+        def admit(native):
+            artifact = lookup_index()
+            self.assertIsInstance(artifact, IndexArtifact)
+            return stage_admission(self.repo, native, cached_index=(artifact, grant))
+
+        self.admit.side_effect = admit
         self.crash("before_launch:ImplementationPlanner")
         self.assertEqual(self.calls, [])
+        client.lookup.assert_called_once()
         before = self.store.setting(_ckpt_key(self.run_id))["stages"]["plan"]
         record = loads(self.store.get_blob(before[REF]))
         self.assertEqual(record["input"]["wire_digest"],
                          sha256(self.admit.call_args.args[0].wire).hexdigest())
         self.assertNotIn(b"def greet", self.store.get_blob(before[REF]))
-        self.assertEqual(record["request"]["index"]["snapshot_digest"], "e" * 64)
-        cache.unlink()
+        self.assertEqual(record["request"]["index"]["snapshot_digest"], snapshot_digest)
+        cache_entry.unlink()
+        self.assertIsNone(lookup_index())
 
         child = (
             "import json, sys; from pathlib import Path; "

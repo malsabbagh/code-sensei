@@ -33,6 +33,7 @@ OMITTED = "privacy-canary-synthetic-only"
 PAST = "previous-revision-synthetic-only"
 SELECTED = "Visible fixture reference.\n"
 ORIGINAL = "value = 1\n"
+CREATED = "ready = True\n"
 REFERENCE_MAIL = "synthetic-example@privacy.invalid"
 
 
@@ -187,10 +188,23 @@ class ConfiguredVisibilityTests(unittest.TestCase):
         result = {"bundle_digest": packet["bundle_digest"]}
         if packet["request"]["artifact_format"] == "unified-diff/1":
             result["patch"] = ("diff --git a/existing.py b/existing.py\n--- a/existing.py\n+++ b/existing.py\n"
-                               "@@ -1 +1 @@\n-value = 1\n+value = 2\n")
+                               "@@ -1 +1 @@\n-value = 1\n+value = 2\n"
+                               "diff --git a/new.py b/new.py\nnew file mode 100644\n"
+                               "--- /dev/null\n+++ b/new.py\n@@ -0,0 +1 @@\n"
+                               f"+{CREATED}")
         else:
-            result["changes"] = {"existing.py": "value = 2\n", "new.py": "ready = True\n"}
+            result["changes"] = {"existing.py": "value = 2\n", "new.py": CREATED}
         return canonical_bytes(result)
+
+    def assert_created_file_proposal(self, result):
+        created, = (file for file in result["proposal"]["files"] if file["path"] == "new.py")
+        self.assertIsNone(created["before"])
+        self.assertEqual(created["after"]["sha256"], sha256(CREATED.encode()).hexdigest())
+        self.assertIn(
+            f"--- /dev/null\n+++ b/new.py\n@@ -0,0 +1,1 @@\n+{CREATED}".encode(),
+            (self.output / "proposed.patch").read_bytes(),
+        )
+        self.assertFalse((self.repo / "new.py").exists())
 
     def test_copy_receipt_and_keyed_replay_bind_selected_files(self):
         request = self.choose()
@@ -211,7 +225,7 @@ class ConfiguredVisibilityTests(unittest.TestCase):
         self.assertFalse(list(self.output.glob(".selected-workspace-*")))
         self.assertEqual((self.repo / "existing.py").read_text(encoding="utf-8"), ORIGINAL)
         self.assertEqual((self.repo / "omitted.txt").read_text(encoding="utf-8"), OMITTED)
-        self.assertFalse((self.repo / "new.py").exists())
+        self.assert_created_file_proposal(result)
         self.assertIn(b"+value = 2", (self.output / "proposed.patch").read_bytes())
         for evidence in self.output.rglob("*"):
             if evidence.is_file():
@@ -372,6 +386,7 @@ class ConfiguredVisibilityTests(unittest.TestCase):
         self.assertEqual(result["proposal"]["artifact_format"], "unified-diff/1")
         self.assertTrue(result["proposal"]["manual_application_required"])
         self.assertFalse(result["patch_applied"])
+        self.assert_created_file_proposal(result)
         self.assertEqual((self.repo / "private-reference.txt").read_text(encoding="utf-8"), REFERENCE_MAIL)
 
     def test_selected_proposals_enforce_approved_operations_in_both_formats(self):
