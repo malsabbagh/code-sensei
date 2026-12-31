@@ -44,6 +44,12 @@ CANARIES = (EMAIL, PHONE, IDENTIFIER, CREDENTIAL, PRIVATE_KEY, SPLIT["email_loca
 SCHEMA = {"type": "object", "properties": {"summary": {"type": "string"}}}
 MODELS = {"openai": "fixture-model", "openrouter": "deepseek/fixture", "gemini": "fixture-model",
           "cloud-ollama": "fixture-model"}
+HTTP_CREDENTIALS = {
+    "OPENAI_API_KEY": "fixture-only-openai-auth",
+    "OPENROUTER_API_KEY": "fixture-only-openrouter-auth",
+    "GEMINI_API_KEY": "fixture-only-gemini-auth",
+    "OLLAMA_API_KEY": "fixture-only-ollama-auth",
+}
 
 
 class _Screen:
@@ -115,6 +121,7 @@ class _HTTP:
     def __init__(self, output=lambda _body: {"summary": "clean"}):
         self.output = output
         self.launches = []
+        self.connections = []
         self.requests = []
 
     def run(self, argv, *, stdin, on_spawn, _capture_private_output, **_kwargs):
@@ -137,10 +144,11 @@ class _HTTP:
             response.read.return_value = answer
 
         connection.request.side_effect = post
-        with mock.patch.object(staged_api.http.client, "HTTPSConnection", return_value=connection), \
+        with mock.patch.object(staged_api.http.client, "HTTPSConnection", return_value=connection) as connect, \
                 mock.patch.object(staged_api.sys, "stdin", SimpleNamespace(buffer=incoming)), \
                 mock.patch.object(staged_api.sys, "stdout", SimpleNamespace(buffer=outgoing)):
             exit_code = staged_api._http_worker()
+        self.connections.extend(connect.call_args_list)
         stdout = outgoing.getvalue()
         _capture_private_output(stdout, b"")
         return SimpleNamespace(exit_code=exit_code, stdout=stdout, stderr=b"", timed_out=False, cancelled=False,
@@ -149,9 +157,7 @@ class _HTTP:
 
 class FinalPrivacyTests(unittest.TestCase):
     def setUp(self):
-        self.enterContext(mock.patch.dict(os.environ, {
-            adapter.credential: "local-fake-authentication" for adapter in staged_api.API_ROUTES.values()
-        }))
+        self.enterContext(mock.patch.dict(os.environ, HTTP_CREDENTIALS))
 
     def dispatch(self, provider="openai", *, prompt="fixture prompt", **kwargs):
         return staged_api.dispatch_stage_api(
@@ -162,6 +168,14 @@ class FinalPrivacyTests(unittest.TestCase):
 
     def test_final_http_and_process_bytes_are_projected_with_task_local_labels(self):
         peer = _HTTP()
+        expected_routes = {
+            "openai": ("api.openai.com", "/v1/responses", "OPENAI_API_KEY"),
+            "openrouter": ("openrouter.ai", "/api/v1/chat/completions", "OPENROUTER_API_KEY"),
+            "gemini": (
+                "generativelanguage.googleapis.com", "/v1beta/models/fixture-model:generateContent", "GEMINI_API_KEY",
+            ),
+            "cloud-ollama": ("ollama.com", "/api/chat", "OLLAMA_API_KEY"),
+        }
         payload = {"summary": EMAIL, "code": "def add(x, y): return x + y",
                    "notes": [PHONE, IDENTIFIER, CREDENTIAL, PRIVATE_KEY, SPLIT]}
         original = copy.deepcopy(payload)
@@ -177,15 +191,34 @@ class FinalPrivacyTests(unittest.TestCase):
         self.assertEqual(payload, original)
         self.assertEqual(len(peer.requests), 8)
         self.assertEqual(len(peer.launches), 8)
-        for (_, target, data, headers), (argv, process_input) in zip(peer.requests, peer.launches):
+        for provider, connection, request, launch in zip(
+            tuple(MODELS) * 2, peer.connections, peer.requests, peer.launches, strict=True,
+        ):
+            host, expected_target, credential_name = expected_routes[provider]
+            method, target, data, headers = request
+            argv, process_input = launch
+            credential = HTTP_CREDENTIALS[credential_name]
+            expected_auth = {"x-goog-api-key": credential} if provider == "gemini" else {
+                "authorization": f"Bearer {credential}",
+            }
+            self.assertEqual(connection, mock.call(host, timeout=5))
+            self.assertEqual((method, target), ("POST", expected_target))
+            self.assertEqual(json.loads(process_input)["credential"], credential)
+            auth = {key.lower(): value for key, value in headers.items()
+                    if key.lower() in ("authorization", "x-goog-api-key")}
+            self.assertEqual(auth, expected_auth)
+            other_headers = json.dumps({key: value for key, value in headers.items() if key.lower() not in auth})
+            for secret in HTTP_CREDENTIALS.values():
+                self.assertNotIn(secret, " ".join(argv) + target)
+                self.assertNotIn(secret.encode(), data)
+                self.assertNotIn(secret, other_headers)
+                if secret != credential:
+                    self.assertNotIn(secret.encode(), process_input)
             for canary in CANARIES:
                 self.assertNotIn(canary.encode(), data)
                 self.assertNotIn(canary.encode(), process_input)
             self.assertNotIn(b"fixture-canary-only", data)
             self.assertIn(b"def add(x, y): return x + y", data)
-            self.assertNotIn("local-fake-authentication", " ".join(argv) + target)
-            self.assertNotIn(b"local-fake-authentication", data)
-            self.assertTrue(any("local-fake-authentication" in value for value in headers.values()))
         self.assertIn(b"[masked]", peer.requests[0][2])
         first = json.loads(json.loads(peer.requests[0][2])["input"])["summary"]
         fourth = json.loads(json.loads(peer.requests[4][2])["input"])["summary"]
@@ -786,6 +819,7 @@ class FinalPrivacyTests(unittest.TestCase):
 
     def test_advisory_privacy_revocation_at_owned_process_gate_records_not_sent(self):
         store, args = self.interrupted_workflow()
+        marker = store.root.parent / "advisory-worker-released"
         args["overlay"] = {
             "schema": OVERLAY_SCHEMA, "recipe": DEFAULT_RECIPE_ID,
             "add": [{"id": "privacy-advice", "kind": ADVISORY_KIND, "before": "ImplementationPlanner",
@@ -799,8 +833,12 @@ class FinalPrivacyTests(unittest.TestCase):
         def revoke_before_gate(_argv, **kwargs):
             nonlocal allowed
             allowed = False
-            # Exercise the real owner with an inert local target in place of the HTTP worker.
-            return run_bounded([sys.executable, "-I", "-B", "-c", "raise SystemExit(99)"], **kwargs)
+            # The synthetic target leaves a marker if the owner releases it.
+            return run_bounded([
+                sys.executable, "-I", "-B", "-c",
+                "import sys\nfrom pathlib import Path\nPath(sys.argv[1]).touch()\nraise SystemExit(99)",
+                str(marker),
+            ], **kwargs)
 
         with mock.patch.object(staged_api, "run_bounded", side_effect=revoke_before_gate) as owner, \
                 outbound_privacy(_Screen(), require_clean=_Screen.clean, authorize=lambda _c, _d: allowed):
@@ -809,6 +847,7 @@ class FinalPrivacyTests(unittest.TestCase):
             self.assertEqual(caught.exception.code, "outbound_privacy_grant_changed")
             self.assertEqual(caught.exception.effect_outcome, "not_sent")
             owner.assert_called_once()
+        self.assertFalse(marker.exists())
         key = staged_runner._advisory_stage_key("privacy-advice", 0)
         self.assert_stage_dispatch(store, args, key, ("not_sent", "not_started", "not_sent", "hold", False))
 
