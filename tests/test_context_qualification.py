@@ -25,6 +25,8 @@ class ContextQualificationTests(unittest.TestCase):
         cls.baseline = benchmark.benchmark()["stable"]
 
     def _full(self):
+        from evaluation import context_benchmark as benchmark
+
         holds = {"H08-peer": ["missing"], "H09-capacity": ["capacity"]}
         wire = b"synthetic finalized wire"
         proof = {"wire_bytes": len(wire), "wire_sha256": hashlib.sha256(wire).hexdigest()}
@@ -35,9 +37,12 @@ class ContextQualificationTests(unittest.TestCase):
                 case: {
                     "regressions": [], "status": "hold" if case in holds else "ready", "reasons": holds.get(case, []),
                     **(proof if case not in holds else {}),
+                    "selected_sha256": benchmark.digest(paths),
                     **({"failure_bytes": [65, 64]} if case == "H09-capacity" else {}),
                 }
-                for case in (row["id"] for row in self.baseline["cases"])
+                for case, paths in (
+                    (row["id"], row["selection"]["files"]) for row in self.baseline["cases"]
+                )
             },
         }
 
@@ -245,31 +250,63 @@ class ContextQualificationTests(unittest.TestCase):
         self.assertIn("context_ranking_invalid", {row["reason"] for row in report["regressions"]})
 
     def test_fixture_report_separates_selected_bytes_from_authorized_inventory(self):
+        from types import SimpleNamespace
+
+        from test_context_selection import FixtureRanker
+
         from evaluation import context_benchmark as benchmark
+        from evaluation import context_trial as trial
         from evaluation.fixtures import (
             CASES,
             NOTES,
             PROTOCOL,
             build_history,
+            git,
             pinned_files,
         )
+
+        def omit_optional(ranking):
+            ranking["exclusions"].extend({"id": row["id"], "reason": "no_relevance"} for row in ranking["optional"])
+            ranking["optional"] = []
+            ranking["ordered_ids"] = [row["id"] for row in ranking["required"]]
+
+        class RequiredOnlyRanker(FixtureRanker):
+            @property
+            def calls(self):
+                return len(self.seen)
 
         case = CASES[0]
         with tempfile.TemporaryDirectory() as scratch:
             repo, commit = build_history(Path(scratch), case.repository)
             files = pinned_files(repo, commit)
-        adapter = benchmark.Adapter("drop-notes", PROTOCOL, lambda request: benchmark.Selection(
-            tuple(entry.path for entry in request.inventory if entry.path != NOTES),
-        ))
+            tree = git(repo, "rev-parse", commit + "^{tree}").decode().strip()
+            prepared = trial._prepare(case, commit, Path(scratch) / "state")
+            native_paths, native = trial._observe(case, commit, tree, files, prepared, selected=False)
+            self.assertEqual((native["status"], native["regressions"]), ("ready", []))
+            self.assertIn(NOTES, native_paths)
+            with patch.object(trial, "_ranker", return_value=RequiredOnlyRanker(omit_optional)):
+                selected_paths, matching_native = trial._observe(
+                    case, commit, tree, files, prepared, selected=True, graph=SimpleNamespace(identity="7" * 64),
+                )
+            self.assertEqual((matching_native["status"], matching_native["regressions"]), ("ready", []))
+            self.assertEqual(selected_paths, case.write)
+        adapter = benchmark.Adapter("required-only", PROTOCOL, lambda request: benchmark.Selection(request.write_scope))
         chosen = benchmark.run_case(case, commit, files, adapter)
         full = self._full()
         selected = self._matching_selected(full)
         selected["benchmark"]["cases"][0] = chosen
+        selected["native"][case.id] = native
         inventory_bytes = chosen["full_inventory"]["source_bytes"]
-        chosen_bytes = inventory_bytes - len(files[NOTES].encode("utf-8"))
+        chosen_bytes = sum(len(files[path].encode("utf-8")) for path in case.write)
         full["fixture_selected_source_bytes"] = {case.id: inventory_bytes}
         selected["fixture_selected_source_bytes"] = {case.id: chosen_bytes}
 
+        mismatch = self.qualification._comparison(full, selected)
+        self.assertEqual(mismatch["regressions"], [
+            {"case": case.id, "scope": "selected", "reason": "native_fixture_selection_mismatch"},
+        ])
+
+        selected["native"][case.id] = matching_native
         report = self.qualification._comparison(full, selected)
         self.assertEqual(report["regressions"], [])
         full_metrics, selected_metrics = (report["cases"][0][lane] for lane in ("full", "selected"))
@@ -348,6 +385,64 @@ class ContextQualificationTests(unittest.TestCase):
                     report = self.qualification._comparison(full, selected)
                     self.assertIn(
                         {"case": case["id"], "scope": scope, "reason": "simulated_stage_bytes_mismatch"},
+                        report["regressions"],
+                    )
+
+    def test_reported_outcome_cannot_hide_an_infeasible_selection(self):
+        from evaluation import context_benchmark as benchmark
+        from evaluation.fixtures import (
+            BAND,
+            CASES,
+            COMMON,
+            PROTOCOL,
+            ROLES,
+            ROUTE,
+            revisions,
+        )
+
+        full = self._full()
+        selected = self._matching_selected(full)
+        row = selected["benchmark"]["cases"][0]
+        case = CASES[0]
+        paths = [path for path in row["selection"]["files"] if path != BAND]
+        initial, change = revisions(case.repository)
+        files = COMMON | initial | change
+        evidence = [benchmark.Evidence(path, files[path]) for path in paths]
+        request = benchmark.SelectionRequest(
+            PROTOCOL, row["commit"], case.task, ROLES, ROUTE, case.read, case.write,
+            case.wire_limit, case.max_attempts, tuple(evidence),
+        )
+        row["selection"]["files"] = paths
+        row["payload"]["preview_bytes"] = {
+            role: benchmark.measure(role, case.max_attempts, request, evidence) for role in ROLES
+        }
+        row["payload"]["simulated_stage_bytes"] = {
+            role: [benchmark.measure(role, 1, request, evidence)] for role in ROLES
+        }
+        selected["native"][case.id]["selected_sha256"] = benchmark.digest(paths)
+
+        report = self.qualification._comparison(full, selected)
+
+        self.assertIn(
+            {"case": case.id, "scope": "selected", "reason": "fixture_oracle_mismatch"},
+            report["regressions"],
+        )
+
+    def test_preview_byte_counts_are_rechecked_for_zero_submission_cases(self):
+        for case in ("H08-peer", "H09-capacity"):
+            for scope in ("full", "selected"):
+                with self.subTest(case=case, scope=scope):
+                    full = self._full()
+                    selected = self._matching_selected(full)
+                    lane = full if scope == "full" else selected
+                    row = next(row for row in lane["benchmark"]["cases"] if row["id"] == case)
+                    self.assertEqual(row["usage"]["simulated_calls"], 0)
+                    row["payload"]["preview_bytes"]["Coder"] += 1
+
+                    report = self.qualification._comparison(full, selected)
+
+                    self.assertIn(
+                        {"case": case, "scope": scope, "reason": "preview_bytes_mismatch"},
                         report["regressions"],
                     )
 
