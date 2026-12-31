@@ -3795,6 +3795,46 @@ class SelectedStageRunnerTest(unittest.TestCase):
         self.assertEqual(self.wires, {})
         self.assertIsNone(self.store.setting(_ckpt_key(args["run_id"])))
 
+    def test_known_compact_source_bytes_hold_before_first_send(self):
+        from dataclasses import replace
+
+        from code_sensei.context_contracts import ContextRequest
+        from code_sensei.staged_context import SelectedContext
+        from code_sensei.staged_runner import _ckpt_key
+
+        path = "tests/test_calc.py"
+        (self.repo / path).write_text("# clean\n" * 500, encoding="utf-8")
+        _git(self.repo, "add", path)
+        _git(self.repo, "commit", "-m", "Pin clean mandatory source")
+        self.base = _git(self.repo, "rev-parse", "HEAD")
+        approved = 3000
+        selected = self.selection()
+
+        def select(target):
+            evidence = selected.select(target)
+            if target.stage != "Coder":
+                return evidence
+            self.assertGreater(target.max_input_bytes, approved)
+            document = evidence.request.to_document()
+            del document["digest"]
+            document["budget"]["max_input_bytes"] = approved
+            request = ContextRequest.seal(document)
+            return replace(evidence, request=request, selection=replace(
+                evidence.selection, request_digest=request.to_document()["digest"],
+            ))
+
+        args = self.args()
+        with self.assertRaises(CodeSenseiError) as exc:
+            run_staged_workflow(self.store, **args,
+                                selected_context=SelectedContext(selected.authority, select))
+        self.assertEqual((exc.exception.code, exc.exception.effect_outcome),
+                         ("stage_input_capacity", "not_sent"))
+        recovery, = exc.exception.recovery
+        self.assertEqual((recovery["stage"], recovery["allowed_bytes"], recovery["lower_bound"]),
+                         ("Coder", approved, True))
+        self.assertEqual(self.wires, {})
+        self.assertIsNone(self.store.setting(_ckpt_key(args["run_id"])))
+
     def test_known_compact_sources_do_not_charge_preview_only_projection_hashes(self):
         from types import SimpleNamespace
 
@@ -3802,28 +3842,42 @@ class SelectedStageRunnerTest(unittest.TestCase):
         from code_sensei.staged_context import SelectedExecution
         from code_sensei.staged_evidence import StageInputBudget
         from code_sensei.staged_workflow import _build_envelope
-        from code_sensei.validation import stage_wire_bytes
+        from code_sensei.validation import MAX_DOCUMENT_BYTES, stage_wire_size
 
-        content = "An unchanged short local line.\n"
-        source_sha = hashlib.sha256(content.encode()).hexdigest()
-        rows = [{"path": f"example_{index}.py", "content": content, "sha256": source_sha} for index in range(4)]
-        budget = StageInputBudget(10_000, lower_bound=True, compact_coverage=True)
-        actual = _build_envelope(
-            stage="Coder", subject={}, upstream=[], input_version=2, _packet_budget=budget,
-            payload={"chat_history_included": False, "read_context": rows},
-            sanitizer=SanitizationSession(task_scope="unchanged-source-fixture"),
-        )
-        approved = len(stage_wire_bytes(actual))
+        budget = StageInputBudget(2 * MAX_DOCUMENT_BYTES, lower_bound=True, compact_coverage=True)
         execution = SelectedExecution(
             mock.Mock(), repository=self.repo, base_commit=self.base, base_tree="", task_input={},
             task_digest="", writable_outputs=[], write_scopes=(), specifications={"Coder": {"kind": "framework"}},
             runtime={"Coder": {"resolved_route": {}}}, packet_budget=mock.Mock(return_value=budget),
         )
-        evidence = SimpleNamespace(request=mock.Mock(
-            **{"to_document.return_value": {"budget": {"max_input_bytes": approved}}},
-        ))
-        with mock.patch.object(execution, "_evidence", return_value=(evidence, rows)):
-            execution.verify_known(existing=None, run_id="unchanged-source-fixture")
+        short_email_line = "a@b.test\n"
+        cases = [
+            ("omitted projection hashes", "An unchanged short local line.\n", 4, None, True, False),
+            ("expanded projection", short_email_line * (MAX_DOCUMENT_BYTES // len(short_email_line)),
+             1, None, False, True),
+            ("reused substitution", "https://user:fixture@'", 1, "https://user:fixture@'", False, False),
+        ]
+        for label, content, files, known_value, compact_marker, expanded in cases:
+            with self.subTest(case=label):
+                source_sha = hashlib.sha256(content.encode()).hexdigest()
+                rows = [{"path": f"example_{index}.py", "content": content, "sha256": source_sha}
+                        for index in range(files)]
+                live = SanitizationSession(task_scope="source-size-fixture")
+                if known_value:
+                    live.sanitize_text(f'password = "{known_value}"', path_label="earlier-stage")
+                actual = _build_envelope(
+                    stage="Coder", subject={}, upstream=[], input_version=2, _packet_budget=budget,
+                    payload={"chat_history_included": False, "read_context": rows},
+                    sanitizer=live,
+                )
+                coverage = actual["payload"]["source_coverage"]
+                self.assertEqual("encoding" in coverage, compact_marker)
+                self.assertEqual(coverage["source_bytes"] > MAX_DOCUMENT_BYTES, expanded)
+                evidence = SimpleNamespace(request=mock.Mock(
+                    **{"to_document.return_value": {"budget": {"max_input_bytes": stage_wire_size(actual)}}},
+                ))
+                with mock.patch.object(execution, "_evidence", return_value=(evidence, rows)):
+                    execution.verify_known(existing=None, run_id="source-size-fixture")
 
     def test_selected_coder_wire_overflow_never_sends_coder(self):
         self.config["stage_overrides"]["Coder"]["max_input_bytes"] = 8192
