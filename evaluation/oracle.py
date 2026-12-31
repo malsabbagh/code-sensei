@@ -105,8 +105,28 @@ def retry(files: dict[str, str]) -> dict:
         preserved = bool(failures) and error is failures[-1]
     counts = trace.copy()
     marker = object()
-    success = module.edge(lambda: marker) is marker
-    return {"passed": counts == {"relay": 1, "client": 1, "leaf": 3} and preserved and success,
+
+    def successful_value(*, timeout_first):
+        attempts = 0
+
+        def complete():
+            nonlocal attempts
+            attempts += 1
+            if timeout_first and attempts == 1:
+                raise TimeoutError("synthetic first-attempt timeout")
+            return marker
+
+        try:
+            value = module.edge(complete)
+        except TimeoutError:
+            return False, attempts
+        return value is marker, attempts
+
+    immediate, immediate_calls = successful_value(timeout_first=False)
+    recovered, recovered_calls = successful_value(timeout_first=True)
+    success = immediate and recovered
+    return {"passed": (counts == {"relay": 1, "client": 1, "leaf": 3} and preserved and success
+                       and (immediate_calls, recovered_calls) == (1, 2)),
             "downstream_attempts": counts["leaf"], "boundaries": counts,
             "last_failure_preserved": preserved, "value_preserved": success}
 

@@ -145,6 +145,26 @@ class OptionalComponentTests(unittest.TestCase):
         over = self.preview(measure_wire=lambda _: 4097)
         self.assertEqual((over.status, over.reason, over.wire_bytes), ("hold", "capacity", 4097))
 
+    def test_component_capacity_hold_disagrees_with_feasible_native_preflight(self):
+        preview_component = self.evaluation.preview_component
+
+        def hold_for_capacity(*args, **kwargs):
+            preview = preview_component(*args, **kwargs)
+            if preview.status == "agreement":
+                return replace(preview, status="hold", reason="capacity")
+            return preview
+
+        with patch.object(self.evaluation, "preview_component", side_effect=hold_for_capacity):
+            result = self.evaluation.replay()
+        rows = {row["id"]: row for row in result["cases"]}
+        self.assertFalse(result["agrees"])
+        self.assertFalse(rows["H01-band"]["equal"])
+        self.assertEqual(rows["H01-band"]["outcome"], "hold")
+        self.assertEqual(rows["H01-band"]["preview"]["reason"], "capacity")
+        self.assertTrue(rows["H08-peer"]["equal"])
+        self.assertTrue(rows["H09-capacity"]["equal"])
+        self.assertEqual(result["summary"]["simulated_calls"], 0)
+
     def test_frozen_full_scope_selection_and_outcomes_agree(self):
         result = self.evaluation.replay()
         self.assertTrue(result["agrees"])
