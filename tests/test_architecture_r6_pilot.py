@@ -1029,6 +1029,17 @@ class R6RetryAmplificationPilotTests(unittest.TestCase):
             payload = packet["payload"]
             self.assertIn("Partial progress only", payload["goal"])
             self.assertIn("Projected bound 27 to 9", payload["goal"])
+            self.assertIn(
+                "Deferred to separate authorization: total attempt limit, retry layer limit, retry ownership.",
+                payload["goal"],
+            )
+            self.assertEqual(payload["acceptance_criteria"], [
+                "Reduce the target service to one attempt and satisfy the frozen developer checks.",
+                "Preserve successful calls.",
+                "Preserve final error identity.",
+                "Preserve required backoff on layers that still retry.",
+                "Preserve required jitter on layers that still retry.",
+            ])
             self.assertEqual(payload["permitted_write_scope"], ["service.py"])
             self.assertNotIn("gateway.py", json.dumps(payload))
             self.assertNotIn("http_client.py", json.dumps(payload))
@@ -1445,6 +1456,8 @@ class R6RetryAmplificationPilotTests(unittest.TestCase):
 
     def test_execute_9_to_3_and_scope_enforcement_153_154_155(self):
         repo, baseline = build_single_repo_fixture(self.root)
+        local_only = "audit-only incident playbook"
+        baseline["rules"][0]["expected"] += f" Consult the {local_only}."
         req = make_retry_request(repo, baseline)
         rep = make_retry_report({"app": repo}, req, {"gateway": 0, "service": 2, "http-client": 2})
         base_commit = git(repo, "rev-parse", "HEAD")
@@ -1504,6 +1517,19 @@ class R6RetryAmplificationPilotTests(unittest.TestCase):
         for packet in packets:
             payload = packet["payload"]
             self.assertIn("Projected bound 9 to 3", payload["goal"])
+            self.assertIn("The original audit criterion remains local for independent review.", payload["goal"])
+            self.assertNotIn("Deferred to separate authorization", payload["goal"])
+            self.assertEqual(payload["acceptance_criteria"], [
+                "Reduce the target service to one attempt and satisfy the frozen developer checks.",
+                "Preserve successful calls.",
+                "Preserve final error identity.",
+                "Keep the total bound within 3 attempts per request.",
+                "Limit retrying layers to 1.",
+                "Only the approved retry owner may retry.",
+                "Preserve required backoff on layers that still retry.",
+                "Preserve required jitter on layers that still retry.",
+            ])
+            self.assertNotIn(local_only, json.dumps(payload))
             self.assertEqual(payload["permitted_write_scope"], ["service.py"])
             self.assertNotIn("gateway.py", json.dumps(payload))
             self.assertNotIn("http_client.py", json.dumps(payload))
