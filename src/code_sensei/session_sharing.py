@@ -285,42 +285,48 @@ class SharingLedger:
         _refresh_first: bool = True,
         _export_expires_at: datetime | None = None,
         _now_utc: datetime | None = None,
-        _confirm_export: Callable[[], None] | None = None,
+        _prepare_export: Callable[[LedgerEntry], Callable[[], None] | None] | None = None,
     ) -> LedgerEntry:
+        entry_id = str(uuid.uuid4())
+        selected_digests = tuple(content_digests)
+        body = {
+            "entry_id": entry_id,
+            "event": event,
+            "grant_id": grant_id,
+            "source_session_id": source_session_id,
+            "destination": destination,
+            "owner": owner,
+            "content_digests": list(selected_digests),
+            "timestamp": timestamp,
+            "reason": reason,
+            "retraction_note": retraction_note,
+        }
+        entry = LedgerEntry(
+            entry_id=entry_id,
+            event=event,
+            grant_id=grant_id,
+            source_session_id=source_session_id,
+            destination=destination,
+            owner=owner,
+            content_digests=selected_digests,
+            timestamp=timestamp,
+            reason=reason,
+            retraction_note=retraction_note,
+            entry_digest=digest(body),
+        )
+        # The verifier may revoke the grant through this ledger. Give it the
+        # candidate receipt before taking the writer lock, then confirm under it.
+        confirm_export = (
+            _prepare_export(entry) if event == "exported" and _prepare_export is not None else None
+        )
         with self._locked():
             if _refresh_first:
                 self._refresh()
-            if event == "exported" and grant_id in self._revoked:
-                refuse("execution_sharing_unauthorized", "Session sharing grant has been revoked.")
-            entry_id = str(uuid.uuid4())
-            body = {
-                "entry_id": entry_id,
-                "event": event,
-                "grant_id": grant_id,
-                "source_session_id": source_session_id,
-                "destination": destination,
-                "owner": owner,
-                "content_digests": list(content_digests),
-                "timestamp": timestamp,
-                "reason": reason,
-                "retraction_note": retraction_note,
-            }
-            entry = LedgerEntry(
-                entry_id=entry_id,
-                event=event,
-                grant_id=grant_id,
-                source_session_id=source_session_id,
-                destination=destination,
-                owner=owner,
-                content_digests=tuple(content_digests),
-                timestamp=timestamp,
-                reason=reason,
-                retraction_note=retraction_note,
-                entry_digest=digest(body),
-            )
             if event == "exported":
-                if _confirm_export is not None:
-                    _confirm_export()
+                if grant_id in self._revoked:
+                    refuse("execution_sharing_unauthorized", "Session sharing grant has been revoked.")
+                if confirm_export is not None:
+                    confirm_export()
                 if _export_expires_at is not None:
                     current = datetime.now(timezone.utc) if _now_utc is None else _now_utc
                     if current >= _export_expires_at:
@@ -542,6 +548,7 @@ def export_selected(
             )
 
     bind_privacy_task("session-handoff", grant.grant_id)
+    privacy_required = privacy_enabled()
     active_sanitizer: SanitizationSession | None = None
     if sanitize_and_continue:
         active_sanitizer = sanitization_session or SanitizationSession(
@@ -627,12 +634,14 @@ def export_selected(
         }
         if active_sanitizer is not None:
             result["sanitization"] = active_sanitizer.report()
-        confirm_export = None
-        if privacy_enabled():
+        def prepare_export(entry: LedgerEntry) -> Callable[[], None] | None:
+            result.update(ledger_entry_id=entry.entry_id, ledger_entry_digest=entry.entry_digest)
+            if not privacy_required:
+                return None
             sealed = _screen_export(result, secrets=secrets, allow_changes=sanitize_and_continue)
-            confirm_export = partial(sealed.confirm, result)
+            return partial(sealed.confirm, result)
 
-        entry = ledger.record(
+        ledger.record(
             event="exported",
             grant_id=grant.grant_id,
             source_session_id=grant.source_identity.session_id,
@@ -642,15 +651,14 @@ def export_selected(
             timestamp=now_iso,
             _export_expires_at=expires,
             _now_utc=now_utc,
-            _confirm_export=confirm_export,
+            _prepare_export=prepare_export,
         )
     except BaseException:
         if grant.mode == "native-continuation" and not already_owned_by_caller:
             ownership.release(grant.source_identity.session_id, worker_id)
         raise
 
-    return {**result, "ledger_entry_id": entry.entry_id, "ledger_entry_digest": entry.entry_digest}
-
+    return result
 
 
 def _screen_export(result: dict, *, secrets: Sequence[str | bytes], allow_changes: bool) -> VerifiedPacket:
@@ -675,5 +683,6 @@ def _screen_export(result: dict, *, secrets: Sequence[str | bytes], allow_change
             refuse("outbound_privacy_rejected", "The projected attachment still contains restricted text.")
     screen_sensitive(result)
     sealed = verify_packet(result, channel="session-handoff", destination=destination, max_bytes=MAX_DOCUMENT_BYTES)
-    assert sealed is not None
+    if sealed is None:
+        refuse("outbound_privacy_unavailable", "Outbound privacy verification refused the operation.")
     return sealed

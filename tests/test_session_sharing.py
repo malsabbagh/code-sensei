@@ -22,6 +22,7 @@ from code_sensei.session_sharing import (
     SourceIdentity,
     export_selected,
 )
+from code_sensei.validation import stage_wire_bytes
 
 _NOW = datetime(2026, 12, 21, 8, 0, 0, tzinfo=timezone.utc)
 _CREATED = "2026-12-21T07:00:00Z"
@@ -292,6 +293,77 @@ class SessionSharingTests(unittest.TestCase):
         self.assertEqual(refused.exception.code, "outbound_privacy_grant_changed")
         self.assertEqual(refused.exception.effect_outcome, "not_sent")
         self.assertEqual(ledger.entries(), ())
+
+    @unittest.skipUnless(os.name == "posix", "Requires POSIX file locking")
+    def test_contended_export_returns_the_verified_packet_and_its_ledger_receipt(self):
+        data = b"clean handoff text"
+        ledger = self._durable_ledger()
+        writer_waiting = Event()
+        real_lock = ledger._locked
+        verified = []
+        backend = Mock()
+        backend.sanitize.side_effect = lambda packet, *, native_action: packet
+
+        def require_clean(packet, *, policy, native_action):
+            if packet.get("kind") == "authorized_session_export":
+                verified.append(stage_wire_bytes(packet))
+
+        @contextmanager
+        def observed_lock():
+            writer_waiting.set()
+            with real_lock():
+                yield
+
+        def export():
+            with outbound_privacy(nullcontext(backend), require_clean=require_clean):
+                return export_selected(
+                    policy=SharingPolicy(enabled=True, approved_destinations=frozenset({"dest-alpha"})),
+                    grant=_grant(data), payloads={"art-1": data}, target_cli_name="claude-code",
+                    target_cli_version="2.0.0", requested_destination="dest-alpha", requested_owner="owner-alice",
+                    worker_id="worker-1", ownership=SessionOwnershipRegistry(), ledger=ledger, now_utc=_NOW,
+                )
+
+        with ThreadPoolExecutor(max_workers=1) as pool, patch.object(ledger, "_locked", observed_lock):
+            with real_lock():
+                future = pool.submit(export)
+                self.assertTrue(writer_waiting.wait(timeout=5))
+                self.assertFalse(future.done())
+                self.assertEqual(ledger.entries(), ())
+            exported = future.result(timeout=5)
+
+        (receipt,) = ledger.entries()
+        self.assertEqual(receipt.event, "exported")
+        self.assertEqual(exported["ledger_entry_id"], receipt.entry_id)
+        self.assertEqual(exported["ledger_entry_digest"], receipt.entry_digest)
+        self.assertEqual(verified, [stage_wire_bytes(exported)])
+
+    @unittest.skipUnless(os.name == "posix", "Requires POSIX file locking")
+    def test_receipt_policy_refusal_or_mutation_leaves_no_export_record(self):
+        data = b"clean handoff text"
+        for mutate, expected in ((False, "outbound_privacy_unavailable"), (True, "outbound_privacy_changed")):
+            with self.subTest(mutate=mutate):
+                ledger = self._durable_ledger()
+                backend = Mock()
+                backend.sanitize.side_effect = lambda packet, *, native_action: packet
+
+                def require_clean(packet, *, policy, native_action):
+                    if "ledger_entry_digest" in packet:
+                        if not mutate:
+                            raise ValueError("Synthetic policy refuses exports with receipts")
+                        packet["ledger_entry_digest"] = "0" * 64
+
+                with outbound_privacy(nullcontext(backend), require_clean=require_clean):
+                    with self.assertRaises(CodeSenseiError) as refused:
+                        export_selected(
+                            policy=SharingPolicy(enabled=True, approved_destinations=frozenset({"dest-alpha"})),
+                            grant=_grant(data), payloads={"art-1": data}, target_cli_name="claude-code",
+                            target_cli_version="2.0.0", requested_destination="dest-alpha",
+                            requested_owner="owner-alice", worker_id="worker-1",
+                            ownership=SessionOwnershipRegistry(), ledger=ledger, now_utc=_NOW,
+                        )
+                self.assertEqual(refused.exception.code, expected)
+                self.assertEqual(refused.exception.effect_outcome, "not_sent")
+                self.assertEqual(ledger.entries(), ())
 
     def test_expiry_revocation_destination_and_digest_mismatch(self):
         data = b"artifact body"
