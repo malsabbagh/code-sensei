@@ -22,9 +22,15 @@ from .context_repair import FailureSubject, PeerReference
 from .errors import CodeSenseiError
 from .persona_workflow import ADVISORY_KIND
 from .sanitization import SanitizationSession
-from .staged_evidence import StageInputBudget, capacity_error, pinned_context_entries, read_exact_pinned_sources
+from .staged_evidence import (
+    StageInputBudget,
+    capacity_error,
+    pinned_context_entries,
+    project_source_batches,
+    read_exact_pinned_sources,
+)
 from .staged_workflow import preflight_source_input
-from .validation import MAX_DOCUMENT_BYTES, digest, stage_projection_digest
+from .validation import MAX_DOCUMENT_BYTES, digest, screen_sensitive_text, stage_projection_digest
 
 
 @dataclass(frozen=True)
@@ -193,6 +199,52 @@ def acceptance_identity(task_input):
     return digest(task_input["acceptance_criteria"], exclude_digest=False)
 
 
+class _CompactSourcePreview(SanitizationSession):
+    """Discard variable source text before the preview's size and sensitivity screens."""
+
+    def sanitize_text(self, text, *, path_label, field_name=None):
+        projected = super().sanitize_text(text, path_label=path_label, field_name=field_name)
+        if field_name == "content":
+            if projected != text:
+                return ""
+            try:
+                screen_sensitive_text(projected)
+            except CodeSenseiError as exc:
+                if exc.code != "sensitive_input":
+                    raise
+                # A later stage may already know a substitution for this text.
+                # Its real packet still has to pass the native screen.
+                return ""
+        return projected
+
+
+class _CompactSourceLowerBound(StageInputBudget):
+    """Charge the native preview's stable source bytes and minimum compact metadata."""
+
+    def require(self, stage, envelope):
+        payload = envelope["payload"]
+        coverage = payload["source_coverage"]
+        reads = payload.get("projected_reads", payload)
+        port, = reads.keys() & {"source.snippets", "source_snippets", "read_context"}
+        empty_sha = sha256(b"").hexdigest()
+        # One piece per file in a single batch bounds the metadata even when
+        # live pagination changes. The compact marker costs less than the
+        # extra hash present if the live packet omits the marker entirely.
+        empty_pieces, minimum_coverage = project_source_batches([
+            {"path": reads[port][entry["start"]]["path"], "content": "", "sha256": empty_sha}
+            for entry in coverage["entries"]
+        ], compact_coverage=True)
+        minimum_payload = {**payload, "source_coverage": minimum_coverage}
+        if "projected_reads" in payload:
+            minimum_payload["projected_reads"] = {**reads, port: empty_pieces}
+        else:
+            minimum_payload[port] = empty_pieces
+        # JSON can expand the nonempty text, so count only its raw byte floor.
+        budget = StageInputBudget(self.max_input_bytes, self.framing_bytes + coverage["source_bytes"],
+                                  lower_bound=True)
+        budget.require(stage, {**envelope, "payload": minimum_payload})
+
+
 class SelectedExecution:
     """Task-local stage evidence and admissions, with no cross-run cache."""
 
@@ -263,19 +315,17 @@ class SelectedExecution:
                 runtime = self.runtime[stage]
                 budget = self.packet_budget(stage, runtime["resolved_route"], runtime, lower_bound=True)
                 approved = evidence.request.to_document()["budget"]["max_input_bytes"]
-                budget = replace(budget, max_input_bytes=min(approved, budget.max_input_bytes))
+                ceiling = min(approved, budget.max_input_bytes)
+                preview_session = SanitizationSession
                 if budget.compact_coverage:
-                    # Size a single empty piece per file with the smallest compact
-                    # coverage record. Preview-only text changes can add hashes
-                    # that the actual unchanged projection would omit.
-                    empty_sha = sha256(b"").hexdigest()
-                    mandatory = [
-                        {"path": row["path"], "content": "", "sha256": empty_sha}
-                        for row in mandatory
-                    ]
+                    budget = _CompactSourceLowerBound(ceiling, budget.framing_bytes,
+                                                     lower_bound=True, compact_coverage=True)
+                    preview_session = _CompactSourcePreview
+                else:
+                    budget = replace(budget, max_input_bytes=ceiling)
                 preflight_source_input(
                     stage, mandatory, is_advisory=spec["kind"] == ADVISORY_KIND,
-                    sanitizer=SanitizationSession(task_scope=f"staged-run:{run_id}:preview:{stage}"),
+                    sanitizer=preview_session(task_scope=f"staged-run:{run_id}:preview:{stage}"),
                     budget=budget,
                 )
 
