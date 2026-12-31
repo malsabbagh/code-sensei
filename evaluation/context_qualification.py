@@ -144,18 +144,18 @@ def _trial(root, wheelhouse, code, core=None):
     return result
 
 
-def _fixture_regressions(row, native, baseline, *, selected):
-    """Replay the claimed paths using only the frozen sources and scripted oracle."""
+def _fixture_evidence(row, native, baseline, *, selected):
+    """Replay the claimed paths and measure them using only the frozen sources."""
     case = _FROZEN_CASES.get(row["id"])
     if case is None or baseline is None:
-        return ("invalid_fixture_selection",)
+        return ("invalid_fixture_selection",), None
     initial, change = revisions(case.repository)
     files = COMMON | initial | change
     allowed = (set(case.read) | set(case.write)) & files.keys()
     paths = row["selection"]["files"]
     if (type(paths) is not list or any(type(path) is not str or path not in allowed for path in paths)
             or paths != sorted(set(paths))):
-        return ("invalid_fixture_selection",)
+        return ("invalid_fixture_selection",), None
     adapter = None
     if selected:
         # A blocked native trial has no finalized wire and can explicitly
@@ -173,8 +173,22 @@ def _fixture_regressions(row, native, baseline, *, selected):
          [replay["payload"]["simulated_stage_bytes"], replay["usage"]["simulated_calls"]]),
     )
     # The child crosses JSON, which normalizes fixture tuples to lists.
-    return tuple(reason for reason, reported, observed in checks
-                 if benchmark.wire(reported) != benchmark.wire(observed))
+    regressions = tuple(reason for reason, reported, observed in checks
+                        if benchmark.wire(reported) != benchmark.wire(observed))
+    source_bytes = sum(len(files[path].encode("utf-8")) for path in paths)
+    return regressions, source_bytes
+
+
+def _matches_finalized_wire(native, encoded_wire, limit):
+    size = native.get("wire_bytes")
+    if (type(size) is not int or not 0 < size <= limit
+            or type(encoded_wire) is not str or len(encoded_wire) != 2 * size):
+        return False
+    try:
+        wire = bytes.fromhex(encoded_wire)
+    except ValueError:
+        return False
+    return len(wire) == size and hashlib.sha256(wire).hexdigest() == native.get("wire_sha256")
 
 
 def _comparison(full, selected):
@@ -191,8 +205,8 @@ def _comparison(full, selected):
         regressions.append({"scope": "selected", "reason": "comparison_route_changed"})
     before = {row["id"]: row for row in full_cases}
     after = {row["id"]: row for row in selected_cases}
-    full_source_bytes = full.get("fixture_selected_source_bytes", {})
-    selected_source_bytes = selected.get("fixture_selected_source_bytes", {}) if selected else {}
+    fixture_source_bytes = {"full": {}, "selected": {}}
+    verified_wires = {"full": set(), "selected": set()}
     for scope, lane, case_rows in (("full", full, full_cases), ("selected", selected, selected_cases)):
         if lane is None:
             continue
@@ -200,15 +214,20 @@ def _comparison(full, selected):
         if lane.get("mode") != scope or lane["benchmark"].get("mode") != expected_mode:
             regressions.append({"scope": scope, "reason": "trial_lane_mismatch"})
         fixture_paths = {}
+        finalized_wire = lane.get("finalized_wire_hex", {})
+        if type(finalized_wire) is not dict:
+            finalized_wire = {}
         for row in case_rows:
             case_id = row["id"]
             fixture_paths[case_id] = row["selection"]["files"]
             calls = row["usage"]["model_calls"]
             if type(calls) is not int or calls != 0:
                 regressions.append({"case": case_id, "scope": scope, "reason": "unexpected_model_calls"})
-            for reason in _fixture_regressions(
+            fixture_regressions, source_bytes = _fixture_evidence(
                 row, lane["native"].get(case_id, {}), before.get(case_id), selected=scope == "selected",
-            ):
+            )
+            fixture_source_bytes[scope][case_id] = source_bytes
+            for reason in fixture_regressions:
                 regressions.append({"case": case_id, "scope": scope, "reason": reason})
         for case, value in lane["native"].items():
             oracle = ORACLES.get(case)
@@ -218,13 +237,13 @@ def _comparison(full, selected):
                 if (value.get("status"), value.get("reasons")) != expected_preflight:
                     regressions.append({"case": case, "scope": scope, "reason": "native_preflight_mismatch"})
                 elif hold is None:
-                    size, wire_digest = value.get("wire_bytes"), value.get("wire_sha256")
-                    if (type(size) is not int or not 0 < size <= _FROZEN_CASES[case].wire_limit
-                            or type(wire_digest) is not str or not HEX.fullmatch(wire_digest)):
+                    if not _matches_finalized_wire(value, finalized_wire.get(case), _FROZEN_CASES[case].wire_limit):
                         regressions.append({"case": case, "scope": scope, "reason": "invalid_native_wire_proof"})
                     elif (case not in fixture_paths
                           or value.get("selected_sha256") != benchmark.digest(fixture_paths[case])):
                         regressions.append({"case": case, "scope": scope, "reason": "native_fixture_selection_mismatch"})
+                    else:
+                        verified_wires[scope].add(case)
                 elif (hold == "capacity" and not _native_capacity_exceeded(value, _FROZEN_CASES[case].wire_limit)
                       and "invalid_native_capacity_proof" not in value["regressions"]):
                     regressions.append({"case": case, "scope": scope, "reason": "invalid_native_capacity_proof"})
@@ -278,9 +297,15 @@ def _comparison(full, selected):
                 "settings": original["settings"], "inventory": original["full_inventory"],
                 "commit": original["commit"], "route": full["benchmark"]["route"],
             }),
-            "full": _case_metrics(original, full["native"][key], full_source_bytes.get(key)),
+            "full": _case_metrics(
+                original, full["native"][key], fixture_source_bytes["full"].get(key),
+                wire_verified=key in verified_wires["full"],
+            ),
             "selected": (
-                _case_metrics(chosen, selected["native"][key], selected_source_bytes.get(key)) if chosen else None
+                _case_metrics(
+                    chosen, selected["native"][key], fixture_source_bytes["selected"].get(key),
+                    wire_verified=key in verified_wires["selected"],
+                ) if chosen else None
             ),
         })
     return {
@@ -292,9 +317,12 @@ def _comparison(full, selected):
     }
 
 
-def _case_metrics(row, native, selected_source_bytes=None):
+def _case_metrics(row, native, selected_source_bytes, *, wire_verified):
     outcome = row["outcome"]
     inventory_source_bytes = row["full_inventory"]["source_bytes"]
+    native_planner = {key: value for key, value in native.items() if key != "regressions"}
+    if native.get("status") == "ready" and not wire_verified:
+        native_planner.update(wire_bytes=None, wire_sha256=None)
     return {
         "decision": outcome["decision"], "reason": outcome["reason"],
         "first_attempt_success": outcome["first_attempt_success"], "repairs": outcome["repairs"],
@@ -310,7 +338,7 @@ def _case_metrics(row, native, selected_source_bytes=None):
         "model_calls": row["usage"]["model_calls"],
         "simulated_spend_micro_usd": row["usage"]["simulated_spend_micro_usd"],
         "live_spend_micro_usd": None,
-        "native_planner": {key: value for key, value in native.items() if key != "regressions"},
+        "native_planner": native_planner,
     }
 
 
