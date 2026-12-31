@@ -20,9 +20,9 @@ import uuid
 from code_sensei import autofix, local_provider_runtime, staged_api, staged_cli, staged_runner
 from code_sensei.autofix_contract import load_request
 from code_sensei.errors import CodeSenseiError
-from code_sensei.outbound_privacy import outbound_privacy
+from code_sensei.outbound_privacy import outbound_privacy, staged_run_requires_privacy
 from code_sensei.persona_workflow import ADVISORY_KIND, DEFAULT_RECIPE_ID, OVERLAY_SCHEMA
-from code_sensei.provider_contracts import DispatchLimits, inspect_provider_usage, provider_session
+from code_sensei.provider_contracts import DispatchLimits, inspect_provider_usage, ledger_key, provider_session
 from code_sensei.session_sharing import SessionOwnershipRegistry, SharingLedger, SharingPolicy, export_selected
 from code_sensei.staged_runner import _live_cache_key, reconcile_staged_workflow, run_staged_workflow
 from code_sensei.staged_workflow import STAGE_CONFIG_SCHEMA_V2
@@ -355,6 +355,62 @@ class FinalPrivacyTests(unittest.TestCase):
             self.assertNotIn(IDENTIFIER.encode(), body)
             self.assertNotIn(b"owner@example.org", body)
 
+    def test_final_report_rechecks_grant_after_replay_write(self):
+        store, args = self.interrupted_workflow()
+        args["config"]["default_route"]["max_output_tokens"] = 512
+        args["max_repairs"] = 0
+        run_id = args["run_id"]
+        adapter = SimpleNamespace(resolve=lambda request: request, require_clean=_Screen.clean)
+        limits = DispatchLimits(max_calls=3, max_input_bytes=65536, max_response_bytes=65536, timeout_seconds=180)
+        outputs = {
+            "ImplementationPlanner": {
+                "summary": "Fix addition", "scope_summary": ["src/calc.py"], "risks": [],
+                "steps": [{"step_id": "fix-add", "description": "Add the operands", "order": 1,
+                           "target_paths": ["src/calc.py"], "verification_checks": ["unit-calc"]}],
+            },
+            "Coder": {
+                "summary": "Fix addition", "changes": [
+                    {"path": "src/calc.py", "content": "def add(a: int, b: int) -> int:\n    return a + b\n"},
+                ],
+                "claimed_steps": ["fix-add"], "claimed_outcomes": ["ac-add-sum"],
+                "claimed_effects": ["modify"], "claimed_checks": [], "unresolved_work": [],
+            },
+            "SelfReviewer": {"summary": "No blocking findings", "clean": True, "findings": []},
+        }
+        def answer(body):
+            packet = json.loads(body["input"].split("STAGE_INPUT_ENVELOPE_JSON:\n", 1)[1])
+            return outputs[packet["stage"]]
+
+        peer = _HTTP(answer)
+        revoked = Event()
+        record = staged_runner._ckpt_record
+
+        def revoke_at_handoff(store, journal, key, **entry):
+            record(store, journal, key, **entry)
+            if key == "handoff" and store.setting(staged_runner._live_run_key(run_id)) is not None:
+                revoked.set()
+
+        with (
+            provider_session(store, run_id=run_id, adapter=adapter, limits=limits),
+            outbound_privacy(_Screen(), require_clean=_Screen.clean, authorize=lambda _c, _d: not revoked.is_set()),
+            mock.patch.object(staged_runner, "_ckpt_record", side_effect=revoke_at_handoff),
+            mock.patch.object(staged_api, "run_bounded", side_effect=peer.run),
+            self.assertRaises(CodeSenseiError) as caught,
+        ):
+            run_staged_workflow(store, **args)
+
+        self.assertTrue(revoked.is_set())
+        self.assertEqual((caught.exception.code, caught.exception.effect_outcome),
+                         ("outbound_privacy_grant_changed", "known"))
+        self.assertEqual(len(peer.requests), 3)
+        usage = inspect_provider_usage(store, run_id)
+        self.assertEqual((usage["acknowledged"], usage["held"], usage["not_sent"]), (3, 0, 0))
+        with mock.patch.object(staged_api, "run_bounded") as owner:
+            replay = staged_runner.replay_staged_workflow(store, run_id=run_id)
+        owner.assert_not_called()
+        self.assertTrue(replay["verified_pass"])
+        self.assertEqual(replay["new_model_calls"], 0)
+
     def test_opaque_subprocess_routes_hold_before_side_effects(self):
         screen = _Screen()
         root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="cs-privacy-opaque-"))).resolve()
@@ -403,6 +459,65 @@ class FinalPrivacyTests(unittest.TestCase):
             self.assertEqual(caught.exception.code, "outbound_privacy_recovery_required")
             owner.assert_not_called()
         self.assert_stage_dispatch(store, args, "plan", ("not_sent", "not_started", "not_sent", "hold", False))
+
+    def test_claim_refuses_concurrent_mode_changes_in_either_order(self):
+        store, args = self.interrupted_workflow()
+        args["config"]["default_route"]["max_output_tokens"] = 128
+        args["max_repairs"] = 0
+        adapter = SimpleNamespace(resolve=lambda request: request, require_clean=_Screen.clean)
+        limits = DispatchLimits(max_calls=3, max_input_bytes=65536, max_response_bytes=65536, timeout_seconds=180)
+
+        def mode(selected, state, run_id):
+            if selected == "privacy":
+                return outbound_privacy(_Screen(), require_clean=_Screen.clean)
+            if selected == "provider":
+                return provider_session(state, run_id=run_id, adapter=adapter, limits=limits)
+            return nullcontext()
+
+        def run_loser(selected, invocation, preflight_done, winner_committed):
+            with Store(store.root) as contender, mode(selected, contender, invocation["run_id"]):
+                put_blob = contender.put_blob
+
+                def wait_before_claim(*args, **kwargs):
+                    preflight_done.set()
+                    self.assertTrue(winner_committed.wait(timeout=5))
+                    return put_blob(*args, **kwargs)
+
+                with mock.patch.object(contender, "put_blob", side_effect=wait_before_claim):
+                    return staged_runner._run_staged_workflow(contender, **invocation)
+
+        for protected, code in (("privacy", "outbound_privacy_recovery_required"),
+                                ("provider", "provider_contract_reconcile_original")):
+            for first_mode, second_mode in ((protected, "standalone"), ("standalone", protected)):
+                with self.subTest(first=first_mode, second=second_mode):
+                    run_id = str(uuid.uuid4())
+                    invocation = dict(args, run_id=run_id, operation_key=f"claim-{run_id}")
+                    preflight_done, winner_committed = Event(), Event()
+
+                    # Test the database boundary independently of the public POSIX dispatch guard.
+                    with (
+                        mock.patch.object(staged_runner, "prepare_code_task",
+                                          side_effect=CodeSenseiError("fixture_after_claim", "Stop after claim.")) as prepare,
+                        mock.patch.object(staged_api, "run_bounded") as owner,
+                        ThreadPoolExecutor(max_workers=1) as pool,
+                    ):
+                        loser = pool.submit(run_loser, second_mode, invocation, preflight_done, winner_committed)
+                        try:
+                            self.assertTrue(preflight_done.wait(timeout=5))
+                            with mode(first_mode, store, run_id), self.assertRaises(CodeSenseiError) as winner_error:
+                                staged_runner._run_staged_workflow(store, **invocation)
+                            self.assertEqual(winner_error.exception.code, "fixture_after_claim")
+                            before = store.setting(staged_runner._ckpt_key(run_id))
+                        finally:
+                            winner_committed.set()
+                        with self.assertRaises(CodeSenseiError) as loser_error:
+                            loser.result(timeout=5)
+                        self.assertEqual(loser_error.exception.code, code)
+                        prepare.assert_called_once()
+                        owner.assert_not_called()
+                    self.assertEqual(store.setting(staged_runner._ckpt_key(run_id)), before)
+                    self.assertEqual(staged_run_requires_privacy(store, run_id), first_mode == "privacy")
+                    self.assertEqual(store.setting(ledger_key(run_id)) is not None, first_mode == "provider")
 
     def interrupted_workflow(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="cs-privacy-interrupted-")))

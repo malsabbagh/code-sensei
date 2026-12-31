@@ -455,8 +455,9 @@ def _advisory_checkpoint_spec(
 
 
 def _ckpt_init(
-    store: Any,
+    db: Any,
     *,
+    existing: dict[str, Any] | None,
     run_id: str,
     operation_key: str,
     repo: str,
@@ -471,7 +472,6 @@ def _ckpt_init(
     compact_coverage: bool = False,
 ) -> dict[str, Any]:
     coverage_encoding = COMPACT_SOURCE_COVERAGE if compact_coverage else None
-    existing = store.setting(_ckpt_key(run_id))
     if isinstance(existing, dict):
         context_receipts.require_authority(existing, context_authority)
         if (
@@ -520,7 +520,7 @@ def _ckpt_init(
         journal["source_coverage_encoding"] = coverage_encoding
     if context_authority is not None:
         journal["context_authority"] = context_authority
-    store.set_setting(_ckpt_key(run_id), journal)
+    db.execute("INSERT INTO settings VALUES (?,?)", (_ckpt_key(run_id), canonical_bytes(journal).decode()))
     return journal
 
 
@@ -3693,19 +3693,33 @@ def _run_staged_workflow(
     source_coverage = {k: v for k, v in inventory.items() if k != "entries"}
     source_coverage["manifest_sha256"] = store.put_blob(canonical_bytes(inventory))["sha256"]
 
-    # Claim operation_key -> run_id binding durably so concurrent/cross-run reuse refuses.
+    # The run checkpoint, operation claim and mode markers share one SQLite snapshot.
+    # A contender may have passed all preflight reads before the first claim committed.
     with store.transaction() as db:
-        prior_op = db.execute("SELECT document FROM settings WHERE name=?", (_live_op_key(operation_key),)).fetchone()
+        prior_op = store.setting(_live_op_key(operation_key))
         if prior_op is not None:
-            prior_op_doc = loads(prior_op[0])
-            context_receipts.require_authority(prior_op_doc, context_authority)
-            if prior_op_doc.get("run_id") != run_id:
+            context_receipts.require_authority(prior_op, context_authority)
+            if prior_op.get("run_id") != run_id:
                 _refuse(
                     "stage_replay_conflict",
                     f"Operation key {operation_key!r} is already bound to a different run_id.",
                     exit_code=4,
                 )
-        else:
+        prior_ckpt = store.setting(_ckpt_key(run_id))
+        required_privacy = staged_run_requires_privacy(store, run_id)
+        required_provider = store.setting(ledger_key(run_id)) is not None
+        protected = privacy_enabled()
+        integrated = provider_ledger is not None
+        if prior_op is not None or prior_ckpt is not None or required_privacy or required_provider:
+            if protected != required_privacy:
+                _refuse("outbound_privacy_recovery_required", "An admitted run cannot change its outbound privacy mode.")
+            if integrated or required_provider:
+                _refuse(
+                    "provider_contract_reconcile_original", "An admitted run cannot switch its provider contract.",
+                    effect_outcome="unknown" if required_provider else "not_sent",
+                )
+
+        if prior_op is None:
             db.execute(
                 "INSERT INTO settings VALUES (?,?)",
                 (_live_op_key(operation_key), canonical_bytes({
@@ -3713,31 +3727,29 @@ def _run_staged_workflow(
                     **({"context_authority": context_authority} if context_authority is not None else {}),
                 }).decode("utf-8")),
             )
-
-        if privacy_enabled():
-            db.execute("INSERT OR IGNORE INTO settings VALUES (?,?)",
+        if protected and not required_privacy:
+            db.execute("INSERT INTO settings VALUES (?,?)",
                        (staged_run_privacy_key(run_id), canonical_bytes({"mode": "required"}).decode()))
         if provider_ledger is not None:
             db.execute("INSERT INTO settings VALUES (?,?)",
                        (ledger_key(run_id), canonical_bytes(provider_ledger).decode()))
 
-
-    # Claim durable checkpoint journal before any dispatch.
-    ckpt_journal = _ckpt_init(
-        store,
-        run_id=run_id,
-        operation_key=operation_key,
-        repo=repo_label,
-        base_commit=resolved_base,
-        config_digest=config_digest,
-        task_digest=task_digest,
-        effective_workflow_digest=checkpoint_digest,
-        overlay_sha256=overlay_sha256,
-        authority_digest=authority_digest,
-        max_repairs=max_repairs,
-        context_authority=context_authority,
-        compact_coverage=compact_coverage,
-    )
+        ckpt_journal = _ckpt_init(
+            db,
+            existing=prior_ckpt,
+            run_id=run_id,
+            operation_key=operation_key,
+            repo=repo_label,
+            base_commit=resolved_base,
+            config_digest=config_digest,
+            task_digest=task_digest,
+            effective_workflow_digest=checkpoint_digest,
+            overlay_sha256=overlay_sha256,
+            authority_digest=authority_digest,
+            max_repairs=max_repairs,
+            context_authority=context_authority,
+            compact_coverage=compact_coverage,
+        )
     if selected_execution is not None:
         selected_execution.journal = ckpt_journal
     bind_context_stage = partial(
@@ -5433,7 +5445,7 @@ def _run_staged_workflow(
                 "authority": context_authority, "stages": context_receipts.stage_refs(ckpt_journal),
             }
         screen_sensitive(result)
-        verify_packet(result, channel="report", destination="local-review", outcome="unknown")
+        report_seal = verify_packet(result, channel="report", destination="local-review", outcome="unknown")
 
         # RS-088B48: Remove temporary worktrees BEFORE committing the durable
         # replay index so a cleanup failure can never leave a verified_pass
@@ -5503,6 +5515,12 @@ def _run_staged_workflow(
                 rebuild_status=True,
             )
 
+        if report_seal is not None:
+            try:
+                report_seal.confirm(result)
+            except CodeSenseiError as exc:
+                # Only the report is withheld. Provider effects are already settled in receipts.
+                raise CodeSenseiError(exc.code, exc.message, exit_code=exc.exit_code, effect_outcome="known") from None
         completed_normally = True
         return result
     finally:
