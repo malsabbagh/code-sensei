@@ -25,6 +25,16 @@ charged by the selected route, including prompt framing and any schema,
 escaping and request envelope overhead. Supply a stage estimate separately
 as an estimator name and function if useful for reporting.
 
+For configured routes, the resolved `provider` determines the expected wire
+format. The staged runner passes it as `StagePacket.wire_provider` and uses it
+to select the renderer. The `route_id` identifies the route and can be any
+valid configured ID, including `openai` for a route whose provider is
+`gemini`. For direct `StagePacket` callers, omit `wire_provider` only when
+the route is a known provider name or a default `provider/model` ID whose
+prefix is known to be the provider. Supply the resolved provider explicitly
+for a custom ID. Preflight and finalization hold if the renderer returns
+the wrong wire format. The host still owns route authorization.
+
 The required packet must fit before Code tries optional files. It tries
 ranked options within the original permissions in a bounded pass. Files that
 exceed the raw or wire limit are recorded as omissions. The redacted result

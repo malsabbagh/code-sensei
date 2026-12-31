@@ -1,10 +1,12 @@
 """Byte-edge and hold cases for complete stage preflight."""
 from __future__ import annotations
 
+import json
 import tempfile
 import unittest
 import uuid
 from dataclasses import replace
+from functools import partial
 from hashlib import sha256
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -16,9 +18,10 @@ from code_sensei.errors import CodeSenseiError
 from code_sensei.sanitization import SanitizationSession
 from code_sensei.staged_api import _encode, _request
 from code_sensei.staged_evidence import StageInputBudget, project_source_batches
-from code_sensei.staged_runner import _format_stage_prompt
+from code_sensei.staged_runner import _format_stage_prompt, _render_context_wire, _selected_stage_input
 from code_sensei.staged_workflow import (
-    build_coder_input, build_planner_input, prepare_code_task, record_implementation_plan,
+    STAGE_CONFIG_SCHEMA_V2, build_coder_input, build_planner_input, prepare_code_task,
+    record_implementation_plan, resolve_stage_route,
 )
 from code_sensei.store import Store
 from code_sensei.validation import digest, stage_projection_digest, stage_wire_bytes
@@ -123,6 +126,45 @@ class ContextValidationTests(unittest.TestCase):
                     finalize_context(self.subject, self.inventory, ready, packet=wrong_packet,
                                      sources=self.sources, sanitizer=self.sanitizer)
                 self.assertEqual(refused.exception.code, "context_projection_mismatch")
+
+    def test_configured_provider_controls_wire_for_custom_id_named_like_another_provider(self):
+        route = resolve_stage_route({
+            "schema": STAGE_CONFIG_SCHEMA_V2,
+            "default_route": {
+                "route_id": "openai", "provider": "gemini", "model": "fixture-model",
+                "route_mode": "live_provider", "profile_id": "synthetic-profile",
+                "qualified": True, "max_output_tokens": 128,
+            },
+        }, PLANNER)
+        self.assertEqual((route["route_id"], route["provider"]), ("openai", "gemini"))
+        plan = self.mandatory_only()
+
+        def project(_store, _stage, _attempt, *, packet, sanitizer, repair_priority_paths):
+            preview = self.preflight(packet=packet, plan=plan, sanitizer=sanitizer)
+            self.assertEqual(preview.status, "ready")
+            return finalize_context(self.subject, self.inventory, preview, packet=packet,
+                                    sources=self.sources, sanitizer=sanitizer)
+
+        selection = Mock()
+        selection.project.side_effect = project
+        envelope, wire_digest = _selected_stage_input(
+            selection, None, PLANNER, 0, route=route, runtime={"prompt_text": FRAME},
+            builder=partial(build_planner_input, prepared_task=self.prepared, qualified_skills=[], input_version=2),
+            source_field="source_snippets", source_snippets=[], sanitizer=self.sanitizer,
+        )
+        packet = selection.project.call_args.kwargs["packet"]
+        self.assertEqual((packet.route, packet.wire_provider), ("openai", "gemini"))
+        wire = packet.render(envelope)
+        self.assertEqual(wire_digest, sha256(wire).hexdigest())
+        body = json.loads(wire)
+        self.assertEqual(set(body), {"contents", "generationConfig"})
+        self.assertEqual(body["generationConfig"]["maxOutputTokens"], 128)
+
+        wrong_packet = replace(packet, render=lambda value: _render_context_wire(
+            PLANNER, route | {"provider": "openai"}, value, FRAME,
+        ))
+        held = self.preflight(packet=wrong_packet, plan=plan)
+        self.assertEqual((held.status, held.reasons), ("hold", ("projection",)))
 
     def test_custom_route_requires_a_wire_provider_for_plain_and_http_renderings(self):
         plain = self.packet().render
