@@ -703,5 +703,8 @@ include tests/test_context_index.py
 include docs/context-profiles.md
 include src/code_sensei/context_profiles.py
 include tests/test_context_selection.py
+include docs/context-preflight.md
 include src/code_sensei/context_index.py
+include src/code_sensei/context_preflight.py
 include tests/test_context_cache.py
+include tests/test_context_validation.py
