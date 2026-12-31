@@ -183,6 +183,52 @@ class ContextCliTests(unittest.TestCase):
         self.assertEqual(result["reasons"], ["capacity"])
         self.assertEqual(result["failure_bytes"][1], 32)
 
+    def test_nested_create_and_one_source_fit_the_exact_evidence_budget(self):
+        repo = self.local / "nested"
+        source, target = "src/pkg/only.py", "src/pkg/generated.py"
+        (repo / source).parent.mkdir(parents=True)
+        (repo / source).write_text("def example(): pass\n", encoding="utf-8")
+        with isolated_git():
+            git(repo, "init", "--quiet", "--template=", "--initial-branch=main", "--object-format=sha1")
+            git(repo, "add", "--all")
+            git(repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "Nested source")
+            base = git(repo, "rev-parse", "HEAD")
+            for ancestor in ("src", "src/pkg"):
+                self.assertEqual(git(repo, "cat-file", "-t", f"{base}:{ancestor}"), "tree")
+        task = {
+            **self.task("full").to_document(),
+            "read_scopes": ["src/"],
+            "required_reads": ["src/"],
+            "edit_targets": [{"path": target, "operation": "create"}],
+            "budget": {"max_evidence_items": 2},
+        }
+
+        def plan(name, changes=None, *, code=0):
+            task_path = write(self.local, f"{name}.json", {**task, **(changes or {})})
+            self.manifest = self.local / f"{name}-plan.json"
+            result = self.run_cli("plan", "--task", task_path, "--repo", repo, "--base", base,
+                                  "--stage", STAGE, "--output", self.manifest, code=code)
+            return task_path, result
+
+        task_path, result = plan("exact")
+        report = result["data"]
+        self.assertEqual(report["status"], "ready")
+        self.assertEqual(report["sizing"]["evidence_items"], 2)
+        manifest = self.view().to_document()
+        self.assertEqual([row["path"] for row in manifest["selection"]["evidence"]], [source])
+        self.assertEqual(manifest["request"]["edit_targets"], task["edit_targets"])
+        validated = self.run_cli("validate", "--manifest", self.manifest, "--task", task_path,
+                                 "--repo", repo, "--base", base)["data"]
+        self.assertTrue(validated["validated"])
+        self.assertFalse((repo / target).exists())
+
+        _, limited = plan("limited", {"budget": {"max_evidence_items": 1}}, code=3)
+        self.assertEqual(limited["errors"][0]["code"], "context_over_budget")
+        self.assertEqual(limited["data"]["reasons"], ["capacity"])
+        _, missing = plan("missing", {"required_reads": ["src/", "src/pkg/missing.py"]}, code=3)
+        self.assertEqual(missing["errors"][0]["code"], "context_insufficient")
+        self.assertEqual(missing["data"]["reasons"], ["missing"])
+
     def test_wire_overflow_for_many_singleton_facts_stays_a_capacity_hold(self):
         import hashlib
 
