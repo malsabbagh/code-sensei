@@ -256,6 +256,99 @@ class ContextQualificationTests(unittest.TestCase):
         self.assertEqual((good["status"], bad["status"]), ("ready", "ready"))
         self.assertEqual(bad["regressions"], ["native_full_inventory_omitted"])
 
+    def test_native_rerun_regressions_survive_matching_fingerprints(self):
+        from types import SimpleNamespace
+
+        from evaluation import context_benchmark as benchmark
+        from evaluation import context_trial as trial
+        from evaluation.fixtures import CASES
+
+        case = CASES[0]
+        chosen = tuple(sorted(set(case.read) | set(case.write)))
+        observation = {"status": "ready", "reasons": [], "wire_bytes": 100, "wire_sha256": "f" * 64,
+                       "regressions": []}
+        clean_fingerprint = benchmark.digest(trial.planner_identity(observation))
+        graph = SimpleNamespace(identity="a" * 64)
+        for number, phase in ((1, "warm"), (2, "no_cache"), (3, "rollback_full")):
+            with self.subTest(phase=phase):
+                reruns = [copy.deepcopy(observation) for _ in range(4)]
+                reruns[number]["regressions"].append("final_packet_changed")
+                self.assertEqual(benchmark.digest(trial.planner_identity(reruns[number])), clean_fingerprint)
+                with (patch.object(trial, "CASES", [case]),
+                      patch.object(trial, "_environment", return_value={}),
+                      patch.object(trial, "_privacy_control", return_value={"passed": True}),
+                      patch.object(trial, "_tuning_control", return_value={}),
+                      patch.object(trial, "_index", return_value=(graph, {"status": "hit"})),
+                      patch.object(trial, "_observe", side_effect=[(chosen, row) for row in reruns]),
+                      patch.object(benchmark, "benchmark", return_value={"ok": True, "stable": self.baseline})):
+                    result = trial.run(selected=True)
+                current = result["native"][case.id]
+                rollback = result["controls"]["rollback_full"]
+                self.assertIn(phase + "_final_packet_changed", current["regressions"])
+                self.assertEqual(current["cache_parity"], phase == "rollback_full")
+                self.assertEqual(rollback["passed"], phase != "rollback_full")
+                self.assertEqual(rollback["native_fingerprints"][case.id], clean_fingerprint)
+
+    def test_narrowed_paths_are_checked_independently_of_the_scope_pin(self):
+        from context_cli_fixture import make_fixture
+
+        from code_sensei.core_snapshot import verify_snapshot
+        from evaluation import context_trial as trial
+
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch).resolve()
+            repo, _ = make_fixture(root)
+            raw = (root / "snapshot.json").read_bytes()
+            grant = json.loads((root / "grant.json").read_bytes())
+            repository = grant["repositories"][0]["id"]
+            path = json.loads(raw)["facts"][0]["path"]
+            roots = {repository: repo}
+            self.assertEqual(verify_snapshot(raw, grant=grant, roots=roots)["status"], "verified")
+            controls = trial._snapshot_scope_controls(raw, grant, roots, repository, path)
+            self.assertEqual(controls, {
+                "scope_digest_mismatch": {"passed": True, "status": "denied"},
+                "narrower_scope": {"passed": True, "status": "denied"},
+            })
+
+            def ignore_allowlist(raw, *, grant, roots):
+                return ({"status": "verified"} if grant["scope_digest"] == original_scope
+                        else {"status": "denied"})
+
+            original_scope = grant["scope_digest"]
+            with patch("code_sensei.core_snapshot.verify_snapshot", side_effect=ignore_allowlist) as verifier:
+                controls = trial._snapshot_scope_controls(raw, grant, roots, repository, path)
+            narrowed = verifier.call_args_list[1].kwargs["grant"]
+            self.assertEqual({k: v for k, v in narrowed.items() if k != "paths"},
+                             {k: v for k, v in grant.items() if k != "paths"})
+            self.assertNotIn(path, narrowed["paths"][repository])
+            self.assertTrue(controls["scope_digest_mismatch"]["passed"])
+            self.assertFalse(controls["narrower_scope"]["passed"])
+
+    def test_final_privacy_wire_keeps_marker_and_removes_canary(self):
+        from dataclasses import replace
+
+        from code_sensei.context_preflight import finalize_context
+        from evaluation import context_trial as trial
+
+        marker = trial._PRIVACY_MARKER.encode()
+        canary = trial._PRIVACY_CANARY.encode()
+        with tempfile.TemporaryDirectory() as scratch:
+            result = trial._privacy_control(Path(scratch).resolve(), selected=False)
+        self.assertTrue(result["passed"])
+        self.assertTrue(result["canary_removed"])
+        self.assertTrue(result["marker_retained"])
+        for field, change in (("canary_removed", lambda wire: wire + canary),
+                              ("marker_retained", lambda wire: wire.replace(marker, b""))):
+            with self.subTest(field=field), tempfile.TemporaryDirectory() as scratch:
+                def corrupt(*args, **kwargs):
+                    final = finalize_context(*args, **kwargs)
+                    return replace(final, wire=change(final.wire))
+
+                with patch("code_sensei.context_preflight.finalize_context", side_effect=corrupt):
+                    result = trial._privacy_control(Path(scratch).resolve(), selected=False)
+                self.assertFalse(result["passed"])
+                self.assertFalse(result[field])
+
     def test_incompatible_native_ranker_maps_to_hold_with_zero_fallback(self):
         from evaluation import context_trial as trial
         from evaluation.fixtures import CASES

@@ -20,6 +20,8 @@ from .fixtures import CASES, DISTRACTOR, NOTES, PROTOCOL, ROUTE, build_history, 
 
 STAGE = "ImplementationPlanner"
 _EXPECTED_NATIVE_HOLDS = {"H08-peer": "missing", "H09-capacity": "capacity"}
+_PRIVACY_CANARY = "synthetic-context-canary"
+_PRIVACY_MARKER = "fixture-visible-qualification-marker"
 
 
 def _digest(raw):
@@ -137,7 +139,7 @@ def _ranker(graph):
     return CoreRanker()
 
 
-def _observe(case, commit, tree, files, prepared, *, selected, graph=None):
+def _observe(case, commit, tree, files, prepared, *, selected, graph=None, on_final_wire=None):
     from code_sensei.context_preflight import StagePacket, finalize_context, preflight_context
     from code_sensei.context_profiles import TaskSignals, select_context
     from code_sensei.errors import CodeSenseiError
@@ -192,6 +194,8 @@ def _observe(case, commit, tree, files, prepared, *, selected, graph=None):
         finalized = len(final.wire)
         if finalized != preview.sizing.input_bytes or _digest(final.wire) != wire_digest:
             regressions.append("final_packet_changed")
+        if on_final_wire is not None:
+            on_final_wire(final.wire, sanitizer.report()["redaction_count"])
     if preview.status not in ("ready", "hold"):
         regressions.append("unexpected_preflight_state")
     if ranker and case.id == "H08-peer" and ranker.calls:
@@ -236,6 +240,20 @@ def _parity(left, right):
     return planner_identity(left) == planner_identity(right)
 
 
+def _snapshot_scope_controls(raw, grant, roots, repository, path):
+    from code_sensei.core_snapshot import verify_snapshot
+
+    mismatched_digest = grant | {"scope_digest": benchmark.digest([])}
+    narrowed = grant | {
+        "paths": grant["paths"] | {repository: [item for item in grant["paths"][repository] if item != path]},
+    }
+    controls = {}
+    for name, altered in (("scope_digest_mismatch", mismatched_digest), ("narrower_scope", narrowed)):
+        status = verify_snapshot(raw, grant=altered, roots=roots)["status"]
+        controls[name] = {"passed": status == "denied", "status": status}
+    return controls
+
+
 def _snapshot_controls(repo, case, commit, tree, files, cache):
     from code_sensei.core_snapshot import verify_snapshot
     from sensei_core.artifacts.projection import project_graphs
@@ -256,8 +274,7 @@ def _snapshot_controls(repo, case, commit, tree, files, cache):
     raw = canonical(record)
     grant["snapshot_digest"] = record["digest"]
     good = verify_snapshot(raw, grant=grant, roots=roots)["status"]
-    narrower = grant | {"scope_digest": benchmark.digest([]), "paths": {case.repository: []}}
-    narrow = verify_snapshot(raw, grant=narrower, roots=roots)["status"]
+    scope_controls = _snapshot_scope_controls(raw, grant, roots, case.repository, path)
     previous = git(repo, "rev-parse", "HEAD^").decode().strip()
     previous_tree = git(repo, "rev-parse", previous + "^{tree}").decode().strip()
     old = grant | {"repositories": [{"id": case.repository, "commit": previous, "tree": previous_tree}]}
@@ -268,7 +285,7 @@ def _snapshot_controls(repo, case, commit, tree, files, cache):
     independent = _digest(raw) == before and pinned_files(repo, commit) == files and not git(repo, "status", "--porcelain")
     return {
         "independent_snapshot_reader": {"passed": good == "verified", "status": good, "case": case.id},
-        "narrower_scope": {"passed": narrow == "denied", "status": narrow},
+        **scope_controls,
         "changed_revision": {"passed": stale == "stale", "status": stale},
         "cache_prune": {
             "passed": pruned.get("entries", 0) > 0 and after == "verified" and independent,
@@ -278,14 +295,31 @@ def _snapshot_controls(repo, case, commit, tree, files, cache):
     }
 
 
-def _privacy_control():
-    from code_sensei.sanitization import SanitizationSession
+def _privacy_control(base, *, selected):
+    # A separate fixture commit leaves the frozen corpus and index cache intact.
+    case = next(c for c in CASES if c.split == "tuning")
+    directory = base / "privacy"
+    directory.mkdir()
+    repo, _ = build_history(directory, case.repository)
+    path, = case.write
+    with (repo / path).open("a", encoding="utf-8") as source:
+        source.write(f"\n# {_PRIVACY_MARKER}\npassword = '{_PRIVACY_CANARY}'\n")
+    git(repo, "add", "--", path)
+    git(repo, "commit", "--quiet", "-m", "Synthetic privacy control")
+    commit, tree = git(repo, "rev-parse", "HEAD", "HEAD^{tree}").decode().splitlines()
+    files = pinned_files(repo, commit)
+    prepared = _prepare(case, commit, directory / "state.sqlite")
+    graph = _index(case, repo, commit, tree, files, None, no_cache=True)[0] if selected else None
+    observed = {"canary_removed": False, "marker_retained": False, "count": 0}
 
-    canary = "synthetic-context-canary"
-    session = SanitizationSession(task_scope="qualification-canary")
-    projected = session.sanitize_text(f"password='{canary}'", path_label="synthetic.py")
-    return {"passed": canary not in projected and projected != f"password='{canary}'",
-            "count": session.report()["redaction_count"]}
+    def inspect(wire, redaction_count):
+        observed.update(canary_removed=_PRIVACY_CANARY.encode() not in wire,
+                        marker_retained=_PRIVACY_MARKER.encode() in wire, count=redaction_count)
+
+    paths, plan = _observe(case, commit, tree, files, prepared, selected=selected, graph=graph, on_final_wire=inspect)
+    passed = (plan["status"] == "ready" and not plan["regressions"] and path in paths
+              and observed["canary_removed"] and observed["marker_retained"] and observed["count"] > 0)
+    return {"passed": passed, **observed}
 
 
 def _adapter(commit, selected, observation):
@@ -335,12 +369,13 @@ def _check_native_preflight(case_id, observation):
 def run(selected):
     environment = _environment(selected)
     observations, native, histories, rollback_native = [], {}, {}, {}
-    controls = {"privacy_projection": _privacy_control()}
+    rollback_clean = True
     cases = [case for case in CASES if case.split == "held-out"]
     with tempfile.TemporaryDirectory(prefix="code-context-native-") as scratch:
         base = Path(scratch).resolve()
         cache = base / "derived"
         cache.mkdir(mode=0o700)
+        controls = {"privacy_projection": _privacy_control(base, selected=selected)}
         for case in cases:
             if case.repository not in histories:
                 repo, commit = build_history(base, case.repository)
@@ -363,7 +398,10 @@ def run(selected):
                 current["cache_parity"] = (
                     graph.identity == warm.identity == bypass.identity and hit["status"] == "hit"
                     and _parity(current, warm_trial) and _parity(current, cold_trial)
+                    and not (warm_trial["regressions"] or cold_trial["regressions"])
                 )
+                for phase, rerun in (("warm", warm_trial), ("no_cache", cold_trial)):
+                    current["regressions"].extend(f"{phase}_{reason}" for reason in rerun["regressions"])
                 if not current["cache_parity"]:
                     current["regressions"].append("cache_parity_changed")
             native[case.id] = current
@@ -372,11 +410,13 @@ def run(selected):
                 observations.append(benchmark.run_case(case, commit, files, adapter))
                 _, rollback_plan = _observe(case, commit, tree, files, prepared, selected=False)
                 rollback_native[case.id] = benchmark.digest(planner_identity(rollback_plan))
+                rollback_clean = rollback_clean and not rollback_plan["regressions"]
+                current["regressions"].extend(f"rollback_full_{reason}" for reason in rollback_plan["regressions"])
         if selected:
             controls.update(_tuning_control(base, cache))
             rollback = benchmark.benchmark()
             controls["rollback_full"] = {
-                "passed": rollback["ok"], "stable_sha256": benchmark.digest(rollback["stable"]),
+                "passed": rollback["ok"] and rollback_clean, "stable_sha256": benchmark.digest(rollback["stable"]),
                 "native_fingerprints": rollback_native,
             }
         else:
