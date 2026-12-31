@@ -710,3 +710,6 @@ include tests/test_context_cache.py
 include tests/test_context_validation.py
 include src/code_sensei/context_checkpoint.py
 include tests/test_context_checkpoint.py
+include src/code_sensei/context_repair.py
+include src/code_sensei/staged_context_repair.py
+include tests/test_context_repair.py

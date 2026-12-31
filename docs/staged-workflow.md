@@ -715,3 +715,40 @@ stage reuse (Epic #146: #147–#150), and durable keyed stage receipts. It does
   Environments and only `OLLAMA_API_KEY` configured).
 - Independent `ReviewSensei` and `QASensei` acceptance gates, which remain
   mandatory after `SelfReviewer`.
+
+### Bounded repair with selected context
+
+Selected staging can use a retained mandatory check failure to prioritize the
+failed source, its pinned test and caller relationships, and verified contract
+alternatives for the next Coder attempt. The next attempt edits the original
+base. The failed candidate commit and tree identify the observation. Original
+acceptance criteria, mandatory whole files, writable outputs and route ceilings
+still govern packing and dispatch. Raw console excerpts are omitted from the
+selected repair packet. Structured assertion data passes through existing local
+sanitization and the exact-wire privacy boundary.
+
+The local Python runner can also accept an explicitly supplied lookup of
+`PeerReference` values for the exact `FailureSubject`. Each reference addresses
+an already verified Code architecture observation and retained producer record.
+The runner executes no peer CLI from this lookup. Missing, stale, unsupported or
+outside-grant evidence yields a hold. Final Review and QA decisions remain with
+their own verification paths. A local repair attempt cannot resolve an external
+finding.
+
+Each ready repair stores a private immutable admission binding the failed
+candidate, authority, evidence receipts and prior repair signature. The next
+Coder input binds that admission through its diagnostic identity. Replay uses
+its frozen selection. Unknown effects, repeated equivalent failures on unchanged
+evidence, exhausted attempts and missing failure anchors cannot schedule another
+call. Enable this behavior only with selected staging. New tasks using ordinary
+full-scope staging continue to use the existing repair flow.
+
+In the offline addition fixture, the initial Coder packet holds the edit base,
+a test and unrelated logging notes. On the next allowed attempt, the test and
+edit base remain, the caller and governing contract are added, and the logging
+notes are omitted. The redacted delta is two retained, two added and one removed.
+The fixture uses local test execution and a stage transport double.
+
+```sh
+python -m unittest discover -s tests -p 'test_context_repair.py'
+```
