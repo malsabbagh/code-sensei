@@ -255,6 +255,7 @@ def _validated_reply(profile: RankInput, reply: Mapping) -> tuple[tuple[str, ...
     optional = list(_reply_rows(reply["optional"], allowed, required, required=False))
     ordered = [key for key, _ in known + optional]
     if (not isinstance(reply["ordered_ids"], (list, tuple)) or list(reply["ordered_ids"]) != ordered
+            or len(ordered) != len(set(ordered))
             or {key for key, _ in known} != required or len(optional) > profile.max_optional):
         _invalid_reply()
     by_id = dict(known + optional)

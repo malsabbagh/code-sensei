@@ -249,6 +249,49 @@ class ContextIndexTests(unittest.TestCase):
         self.assertEqual(error.exception.code, "context_index_unavailable")
         self.assertEqual(len(read_pinned_sources(self.root, self.commit, sorted(self.paths))), 5)
 
+    def test_discovery_omits_unavailable_candidates_but_keeps_mandatory_and_exact_checks(self):
+        too_large = "large.py"
+        (self.root / too_large).write_bytes(b"x" * (1024 * 1024 + 1))
+        self.git("add", too_large)
+        self.git("commit", "-m", "Add oversized synthetic optional source")
+        self.commit = self.git("rev-parse", "HEAD")
+        self.tree = self.git("rev-parse", "HEAD^{tree}")
+        repo = {"id": "app", "commit": self.commit, "tree": self.tree}
+        unavailable = {"absent.py", "alias.py", "binary.py", too_large}
+        candidates = set(TEXT) | unavailable
+        binary_fact = self.fact("binary.py", "symbol", "synthetic_binary")
+        large_fact = self.fact(too_large, "rule", "synthetic_large")
+        self.raw, self.grant = self.projection({
+            **self.document, "repositories": [repo], "facts": [*self.fact_rows, binary_fact, large_fact],
+        }, paths=sorted(candidates))
+        request = self.request(read_scopes=sorted(candidates), candidates=sorted(candidates))
+
+        projected = self.read(request, selected_paths=None)
+        available = {row["path"] for row in projected.sources}
+        self.assertEqual(available, set(TEXT))
+        self.assertTrue(all(projected.inventory.files.get(path) is None for path in unavailable))
+        self.assertTrue(all(fact["path"] in available for fact in (
+            projected.observed + projected.approved_rules + projected.advisory)))
+        self.assertIn("unused.py", available)
+        mandatory = {"gateway.py", "service.py"}
+        for path in sorted(unavailable):
+            with self.subTest(path=path), self.assertRaises(CodeSenseiError) as error:
+                self.read(request, selected_paths=mandatory | {path})
+            expected = "stage_input_capacity" if path == too_large else "context_index_stale"
+            self.assertEqual(error.exception.code, expected)
+        with self.assertRaises(CodeSenseiError) as error:
+            self.read(request, selected_paths=None, required_fact_ids=frozenset({binary_fact["id"]}))
+        self.assertEqual(error.exception.code, "context_index_required_fact")
+        with self.assertRaises(CodeSenseiError) as error:
+            self.read(request, selected_paths=None, approved_rule_ids=frozenset({large_fact["id"]}))
+        self.assertEqual(error.exception.code, "stage_input_capacity")
+        for path, reason in (("absent.py", "context_index_required_source"), ("alias.py", "context_index_stale"),
+                             ("binary.py", "context_index_stale"), (too_large, "stage_input_capacity")):
+            with self.subTest(mandatory=path), self.assertRaises(CodeSenseiError) as error:
+                self.read(self.request(read_scopes=sorted(candidates), candidates=sorted(candidates),
+                                       required_reads=["gateway.py", path]), selected_paths=None)
+            self.assertEqual(error.exception.code, reason)
+
     def test_recursive_required_reads_and_nested_create(self):
         (self.root / "pkg").mkdir()
         for name in ("engine.py", "client.py"):

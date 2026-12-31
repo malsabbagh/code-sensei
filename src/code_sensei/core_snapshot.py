@@ -9,12 +9,24 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .context_contracts import ContextRequest, PinnedFile, PinnedInventory, path_in_scope
+from .context_contracts import (
+    ContextRequest,
+    PinnedFile,
+    PinnedInventory,
+    path_in_scope,
+)
 from .errors import CodeSenseiError
 from .paths import safe_relative
-from .staged_evidence import MAX_RETAINED_SOURCE_BYTES, pinned_context_entries, read_exact_pinned_sources
-from .validation import loads
-from .workspace import git, isolated_git
+from .staged_evidence import (
+    MAX_RETAINED_SOURCE_BYTES,
+    _read_source_blob,
+    capacity_error,
+    pinned_context_entries,
+    pinned_context_objects,
+    read_exact_pinned_sources,
+)
+from .validation import MAX_DOCUMENT_BYTES, loads
+from .workspace import _git, git, isolated_git
 
 _SCHEMA = "sensei.knowledge/1"
 _EXTRACTOR = "python-ast.v1"
@@ -161,6 +173,13 @@ def _root(root: str | Path, pin: dict) -> Path:
     return path
 
 
+def _check_fact_sources(sources: list[dict[str, str]], facts: list[dict]) -> None:
+    identities = {row["path"]: (row["sha256"], len(row["content"].splitlines())) for row in sources}
+    for record in facts:
+        sha, lines = identities[record["path"]]
+        _require(sha == record["evidence_digest"] and record["end"] <= lines, "stale")
+
+
 def _sources(root: Path, tree: str, paths: set[str], facts: list[dict], budget: int) -> list[dict[str, str]]:
     blobs = {}
     for record in facts:
@@ -173,10 +192,49 @@ def _sources(root: Path, tree: str, paths: set[str], facts: list[dict], budget: 
         if exc.code == "stage_input_capacity":
             raise
         raise _Refusal("stale") from None
-    identities = {row["path"]: (row["sha256"], len(row["content"].splitlines())) for row in sources}
-    for record in facts:
-        sha, lines = identities[record["path"]]
-        _require(sha == record["evidence_digest"] and record["end"] <= lines, "stale")
+    _check_fact_sources(sources, facts)
+    return sources
+
+
+def _optional_sources(
+    root: Path, tree: str, paths: set[str], facts: list[dict], *, used: int, budget: int,
+) -> list[dict[str, str]]:
+    """Discover readable optional blobs under the same aggregate retention bound."""
+    try:
+        objects = pinned_context_objects(root, tree, paths)
+        blobs = {path: oid.decode("ascii") for path, (mode, kind, oid) in objects.items()
+                 if mode in (b"100644", b"100755") and kind == b"blob"}
+        if not blobs:
+            return []
+        requested = set(blobs.values())
+        report = _git(root, "cat-file", "--batch-check=%(objectname) %(objecttype) %(objectsize)",
+                      data=("\n".join(sorted(requested)) + "\n").encode("ascii"), failure_code="git_source_mismatch")
+    except (CodeSenseiError, UnicodeError):
+        raise _Refusal("stale") from None
+    sizes = {}
+    for line in report.stdout.splitlines():
+        fields = line.split()
+        _require(len(fields) == 3 and fields[1] == b"blob" and fields[2].isdigit(), "stale")
+        oid = fields[0].decode("ascii")
+        _require(oid in requested and oid not in sizes, "stale")
+        sizes[oid] = int(fields[2])
+    _require(sizes.keys() == requested, "stale")
+
+    readable = {path: oid for path, oid in blobs.items() if sizes[oid] <= MAX_DOCUMENT_BYTES}
+    total = used + sum(sizes[oid] for oid in readable.values())
+    if total > budget:
+        raise capacity_error("max_source_bytes", total, budget)
+    sources = []
+    for path, oid in sorted(readable.items()):
+        try:
+            sources.append(_read_source_blob(root, path, oid, sizes[oid], verify_oid=True))
+        except CodeSenseiError as exc:
+            if exc.code != "stage_source_unsupported":
+                raise _Refusal("stale") from None
+    observed = {row["path"] for row in sources}
+    verified_facts = [record for record in facts if record["path"] in observed]
+    _require(all(blobs[row["path"]] == row["blob"] for row in verified_facts), "stale")
+    _check_fact_sources(sources, verified_facts)
     return sources
 
 
@@ -218,7 +276,7 @@ def _required_fact_error() -> CodeSenseiError:
                            recovery=[{"action": "refresh_required_snapshot_evidence"}])
 
 
-def _required_sources(subject: dict, root: Path, tree: str, paths: set[str]) -> dict[str, bytes]:
+def _required_sources(subject: dict, root: Path, tree: str, paths: set[str]) -> tuple[dict[str, bytes], set[str]]:
     required = set(subject["required_reads"])
     directories = {path for path in required if path.endswith("/")}
     required.difference_update(directories)
@@ -241,7 +299,7 @@ def _required_sources(subject: dict, root: Path, tree: str, paths: set[str]) -> 
     _require(required <= paths and required <= entries.keys()
              and all(any(path_in_scope(path, scope) for path in required) for scope in directories), "required_source")
     # Ancestor tree rows are only for verifying that create targets can be absent.
-    return {path: kind for path, kind in entries.items() if path in subject["candidates"]}
+    return {path: kind for path, kind in entries.items() if path in subject["candidates"]}, required
 
 
 def _context_projection(subject: dict, raw: bytes | None, grant: dict | None,
@@ -269,13 +327,14 @@ def read_context_snapshot(
 ) -> ContextSnapshot:
     """Verify selected bodies, or discover the approved pool when paths are None.
 
-    Discovery uses the local retained-source cap. Preflight still applies the
-    task's source budget to the complete files it actually chooses.
+    Discovery uses the local retained-source cap. Unreadable optional candidates
+    contribute no bodies or facts. Preflight applies the task budget to its selection.
     """
     subject = request.to_document()
     snapshot, pin, allowed = _context_projection(subject, raw, grant, root)
     repo, commit, tree = (pin[key] for key in ("id", "commit", "tree"))
     budget = subject["budget"]["max_source_bytes"]
+    discover = selected_paths is None
     if selected_paths is None:
         selected_paths, budget = allowed, MAX_RETAINED_SOURCE_BYTES
     _require(selected_paths <= allowed, "denied")
@@ -299,13 +358,26 @@ def read_context_snapshot(
     with isolated_git():
         checkout = _root(root, pin)
         try:
-            entries = _required_sources(subject, checkout, tree, selected_paths)
-            sources = _sources(checkout, tree, selected_paths, facts, budget)
+            entries, required = _required_sources(subject, checkout, tree, selected_paths)
+            if discover:
+                required.update(row["path"] for row in observed + approved
+                                if row["id"] in required_fact_ids or row["kind"] == "rule")
+                sources = _sources(checkout, tree, required, [row for row in facts if row["path"] in required], budget)
+                used = sum(len(row["content"].encode("utf-8")) for row in sources)
+                sources.extend(_optional_sources(checkout, tree, selected_paths - required, facts,
+                                                 used=used, budget=budget))
+                sources.sort(key=lambda row: row["path"])
+            else:
+                sources = _sources(checkout, tree, selected_paths, facts, budget)
         except CodeSenseiError as exc:
             if required_fact_ids and exc.code in {"context_index_stale", "context_index_required_source"}:
                 raise _required_fact_error() from None
             raise
     inventory = dict.fromkeys(entries)
     inventory.update((row["path"], PinnedFile(row["sha256"], len(row["content"].encode("utf-8")))) for row in sources)
-    return ContextSnapshot(tuple(sources), PinnedInventory(repo, commit, tree, inventory),
-                           tuple(observed), tuple(approved), tuple(advisory))
+    return ContextSnapshot(
+        tuple(sources), PinnedInventory(repo, commit, tree, inventory),
+        tuple(row for row in observed if inventory.get(row["path"]) is not None),
+        tuple(row for row in approved if inventory.get(row["path"]) is not None),
+        tuple(row for row in advisory if inventory.get(row["path"]) is not None),
+    )
