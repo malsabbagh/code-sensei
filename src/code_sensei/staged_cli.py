@@ -227,16 +227,31 @@ def dispatch_stage_cli(
                         "timeout_seconds": timeout_seconds, "max_response_bytes": maximum}
 
             if integrated:
+                original_workspace = workspace.lstat()
                 intent = reserve(native_launch(), descriptor=provider_contract, input_bytes=input_size,
                                  timeout_seconds=timeout_seconds, response_bytes=maximum)
 
+            def check_integrated_launch():
+                _check_pin(pin)
+                try:
+                    current_workspace = workspace.lstat()
+                    if ((current_workspace.st_dev, current_workspace.st_ino)
+                            == (original_workspace.st_dev, original_workspace.st_ino)
+                            and not any(workspace.iterdir())):
+                        return
+                except OSError:
+                    pass
+                _refuse("The native workspace changed before the release gate.",
+                        code="provider_contract_request_changed", outcome="not_sent")
+
             def release(_receipt):
-                _check_pin(pin, after_launch=intent is None)
-                if intent is not None:
-                    if any(workspace.iterdir()):
-                        _refuse("Unexpected native workspace contents before the release gate.",
-                                code="provider_contract_request_changed", outcome="not_sent")
-                    intent.begin(native_launch())
+                if intent is None:
+                    _check_pin(pin, after_launch=True)
+                    return
+                check_integrated_launch()
+                intent.begin(native_launch())
+                # The claim can wait for a ledger writer while the gate is closed.
+                check_integrated_launch()
 
             owner_invoked = True
             owner_outcome = "unknown"
