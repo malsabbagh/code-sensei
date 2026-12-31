@@ -250,10 +250,10 @@ def acceptance_identity(task_input):
 
 
 def _surviving_source_floor(text: str, projected: str) -> int:
-    """Count aligned source lines without assuming the future alias registry."""
-    original_lines, projected_lines = text.split("\n"), projected.split("\n")
-    if len(original_lines) != len(projected_lines):
+    """Count lines that cannot disappear into a multiline substitution."""
+    if text.count("\n") != projected.count("\n"):
         return 0
+    original_lines = text.split("\n")
 
     # A learned phone value can replace text across a newline between number
     # groups. Digits elsewhere and quotes do not make a line span multiple lines.
@@ -264,12 +264,13 @@ def _surviving_source_floor(text: str, projected: str) -> int:
 
     shortest_label = len("<<CS_SSN_1>>")
     total = 0
-    for index, (before, after) in enumerate(zip(original_lines, projected_lines, strict=True)):
+    for index, line in enumerate(original_lines):
         # Dense credentials can also span lines. An otherwise eligible line
-        # can still shrink to a single learned label.
-        if before != after or index in phone_lines or re.search(r'[\\\x00-\x1f]|[A-Za-z0-9+/=_-]{40}', before):
+        # can still shrink to a single learned label. Even a screened line
+        # contributes that minimum, since redaction substitutes a nonempty label.
+        if index in phone_lines or re.search(r'[\\\x00-\x1f]|[A-Za-z0-9+/=_-]{40}', line):
             continue
-        total += min(len(before.strip().encode("utf-8")), shortest_label)
+        total += min(len(line.strip().encode("utf-8")), shortest_label)
     return total
 
 
