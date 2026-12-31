@@ -519,6 +519,58 @@ class FinalPrivacyTests(unittest.TestCase):
                     self.assertEqual(staged_run_requires_privacy(store, run_id), first_mode == "privacy")
                     self.assertEqual(store.setting(ledger_key(run_id)) is not None, first_mode == "provider")
 
+    def test_claim_refuses_stale_same_mode_contender_after_one_planner_send(self):
+        store, args = self.interrupted_workflow()
+        run_id = args["run_id"]
+        preflight_done, winner_settled = Event(), Event()
+        peer = _HTTP(lambda _body: {
+            "summary": "Fix addition", "scope_summary": ["src/calc.py"], "risks": [],
+            "steps": [{"step_id": "fix-add", "description": "Add the operands", "order": 1,
+                       "target_paths": ["src/calc.py"], "verification_checks": ["unit-calc"]}],
+        })
+
+        def stop_after_planner(event, _entry):
+            if event == "after_result_before_receipt:ImplementationPlanner":
+                raise RuntimeError("fixture planner response saved")
+
+        def check_public_guard(event, entry):
+            if event == "after_result_before_receipt:ImplementationPlanner":
+                with Store(store.root) as other, self.assertRaises(CodeSenseiError) as conflict:
+                    run_staged_workflow(other, **args)
+                self.assertEqual(conflict.exception.code, "operation_in_progress")
+            stop_after_planner(event, entry)
+
+        def run_loser():
+            with Store(store.root) as contender, outbound_privacy(_Screen(), require_clean=_Screen.clean):
+                put_blob = contender.put_blob
+
+                def wait_before_claim(*args, **kwargs):
+                    preflight_done.set()
+                    self.assertTrue(winner_settled.wait(timeout=5))
+                    return put_blob(*args, **kwargs)
+
+                # Isolate the SQLite claim by entering below the public POSIX guard.
+                with mock.patch.object(contender, "put_blob", side_effect=wait_before_claim):
+                    return staged_runner._run_staged_workflow(contender, **args, _checkpoint_hook=stop_after_planner)
+
+        with mock.patch.object(staged_api, "run_bounded", side_effect=peer.run), ThreadPoolExecutor(max_workers=1) as pool:
+            loser = pool.submit(run_loser)
+            try:
+                self.assertTrue(preflight_done.wait(timeout=5))
+                with outbound_privacy(_Screen(), require_clean=_Screen.clean), self.assertRaisesRegex(
+                    RuntimeError, "fixture planner response saved"
+                ):
+                    run_staged_workflow(store, **args, _checkpoint_hook=check_public_guard)
+                before = store.setting(staged_runner._ckpt_key(run_id))
+            finally:
+                winner_settled.set()
+            with self.assertRaises(CodeSenseiError) as caught:
+                loser.result(timeout=5)
+        self.assertEqual((caught.exception.code, caught.exception.effect_outcome), ("stage_replay_conflict", "not_sent"))
+        self.assertEqual(len(peer.requests), 1)
+        self.assertEqual(store.setting(staged_runner._ckpt_key(run_id)), before)
+        self.assert_stage_dispatch(store, args, "plan", ("receipt_staged", "completed", "confirmed", "reconcile", True))
+
     def interrupted_workflow(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="cs-privacy-interrupted-")))
         repo, base = _init_repo(root)

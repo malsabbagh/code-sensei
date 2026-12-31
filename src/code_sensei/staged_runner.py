@@ -3719,6 +3719,13 @@ def _run_staged_workflow(
                     "provider_contract_reconcile_original", "An admitted run cannot switch its provider contract.",
                     effect_outcome="unknown" if required_provider else "not_sent",
                 )
+            # The checkpoint is the dispatch claim. Only native reconciliation may resume it.
+            if prior_ckpt is not None and not (resume_interrupted and _reconcile_ctx is not None):
+                _refuse(
+                    "stage_replay_conflict",
+                    "The staged run is already claimed. Use native reconciliation to continue the original run.",
+                    exit_code=4,
+                )
 
         if prior_op is None:
             db.execute(
