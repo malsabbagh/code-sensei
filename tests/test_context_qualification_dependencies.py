@@ -1,6 +1,7 @@
 """Source regressions for installed context trial boundaries."""
 
 from contextlib import redirect_stdout
+from dataclasses import replace
 from hashlib import sha256
 from io import StringIO
 import json
@@ -17,8 +18,10 @@ def load_tests(_loader, tests, _pattern):
 
 class ContextTrialControlTests(unittest.TestCase):
     def test_shared_planner_projection_cannot_drop_required_caption_source(self):
+        from test_context_qualification import PlannerWireFixtures
         from test_context_selection import FixtureRanker
 
+        from code_sensei.context_preflight import preflight_context
         from code_sensei.staged_workflow import build_planner_input
         from evaluation import context_trial as trial
         from evaluation.fixtures import ALIAS, CASES, build_history, git, pinned_files
@@ -50,8 +53,8 @@ class ContextTrialControlTests(unittest.TestCase):
                 observed.append("".join(row["content"] for row in pieces if row["path"] == ALIAS))
 
             with patch.object(trial, "_ranker", side_effect=lambda _graph: CountingRanker()):
-                paths, ready = trial._observe(*args, **options, on_final_wire=check_final_wire)
-                self.assertIn(ALIAS, paths)
+                selected_paths, ready = trial._observe(*args, **options, on_final_wire=check_final_wire)
+                self.assertIn(ALIAS, selected_paths)
                 self.assertEqual((ready["status"], ready["regressions"]), ("ready", []))
                 self.assertEqual(observed, [files[ALIAS]])
                 with patch("code_sensei.staged_workflow.build_planner_input", side_effect=omit_caption) as project:
@@ -60,10 +63,39 @@ class ContextTrialControlTests(unittest.TestCase):
                     )
                     project.assert_called_once()
 
+                # Simulate both installed stages agreeing on an incomplete wire.
+                wire = PlannerWireFixtures._planner_wire(
+                    {"repository": case.repository, "commit": commit},
+                    paths=[path for path in selected_paths if path != ALIAS],
+                )
+
+                def accept_incomplete(*args, **kwargs):
+                    preview = preflight_context(*args, **kwargs)
+                    return replace(preview, sizing=replace(preview.sizing, input_bytes=len(wire)),
+                                   wire_digest=sha256(wire).hexdigest())
+
+                with (
+                    patch("code_sensei.context_preflight.preflight_context", side_effect=accept_incomplete),
+                    patch("code_sensei.context_preflight.finalize_context", return_value=SimpleNamespace(wire=wire)),
+                ):
+                    checked_paths, incomplete = trial._observe(
+                        *args, **options, on_final_wire=lambda *_: self.fail("incomplete wire reached replay"),
+                    )
+
             self.assertIn(ALIAS, paths)
             self.assertEqual((held["status"], held["reasons"], held["wire_bytes"]), ("hold", ["projection"], None))
             replay = trial.benchmark.run_case(case, commit, files, trial._adapter(commit, paths, held))
             self.assertEqual((replay["preflight"], replay["usage"]["simulated_calls"]), ("selector_hold", 0))
+        self.assertEqual(checked_paths, selected_paths)
+        self.assertEqual(incomplete["regressions"], ["invalid_native_wire_source_pages"])
+        self.assertIsNone(incomplete["wire_bytes"])
+        adapter = trial._fixture_adapter(case, commit, checked_paths, incomplete)
+        replay = trial.benchmark.run_case(case, commit, files, adapter)
+        self.assertEqual(replay["preflight"], "selector_hold")
+        self.assertFalse(replay["outcome"]["verified"])
+        self.assertEqual(
+            (replay["usage"]["simulated_calls"], replay["usage"]["simulated_spend_micro_usd"]), (0, 0),
+        )
 
     def test_scope_digest_control_detects_a_reader_that_only_checks_its_grant(self):
         from evaluation import context_trial as trial
@@ -108,6 +140,30 @@ class ContextQualificationDependencyTests(unittest.TestCase):
         for event in ("os.posix_spawn", "os.fork", "os.forkpty"):
             with self.subTest(event=event), self.assertRaisesRegex(RuntimeError, "trial_external_effect_refused"):
                 _audit(event, ())
+
+    def test_trial_cannot_emit_a_clean_report_after_caught_audit_refusal(self):
+        from evaluation import context_trial as trial
+
+        hooks = []
+        output = StringIO()
+
+        def fallback(selected):
+            self.assertTrue(selected)
+            with self.assertRaisesRegex(RuntimeError, "^trial_external_effect_refused$"):
+                hooks[-1]("socket.__new__", ())
+            return {"fallback": True}
+
+        with (patch.object(trial.sys, "argv", ["context_trial", "selected"]),
+              patch.object(trial.sys, "addaudithook", side_effect=hooks.append),
+              redirect_stdout(output)):
+            with (patch.object(trial, "run", side_effect=fallback),
+                  self.assertRaisesRegex(RuntimeError, "^trial_external_effect_refused$")):
+                trial.main()
+            self.assertEqual(output.getvalue(), "")
+            hooks[0]("socket.__new__", ())  # The completed trial's hook is inert.
+            with patch.object(trial, "run", return_value={"clean": True}):
+                trial.main()
+        self.assertEqual(json.loads(output.getvalue()), {"clean": True})
 
     def test_empty_core_path_cannot_silently_select_standalone(self):
         from evaluation import context_qualification as qualification

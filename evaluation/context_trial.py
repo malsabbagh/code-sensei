@@ -153,6 +153,8 @@ def _observe(case, commit, tree, files, prepared, *, selected, graph=None, on_fi
     from code_sensei.staged_runner import _format_stage_prompt
     from code_sensei.staged_workflow import build_planner_input
 
+    from .context_qualification import _matches_source_pages
+
     start = perf_counter_ns()
     graph_identity = graph.identity if graph else benchmark.digest("required_input_absent")
     subject, inventory, sources = _native_inputs(case, commit, tree, files, selected, graph_identity)
@@ -236,6 +238,10 @@ def _observe(case, commit, tree, files, prepared, *, selected, graph=None, on_fi
                     regressions.append("final_packet_over_budget")
                 elif final_size != preview.sizing.input_bytes or _digest(final.wire) != wire_digest:
                     regressions.append("final_packet_changed")
+                elif selected and case.split == "held-out" and not _matches_source_pages(
+                    final.wire, case, commit, preview.selected,
+                ):
+                    regressions.append("invalid_native_wire_source_pages")
                 else:
                     finalized = final_size
                     if on_final_wire is not None:
@@ -581,5 +587,25 @@ def run(selected):
 
 
 def main():
-    sys.addaudithook(_audit)
-    print(json.dumps(run(sys.argv[1] == "selected"), ensure_ascii=True, allow_nan=False))
+    active = True
+    refusal = None
+
+    def trial_audit(event, args):
+        nonlocal refusal
+        if not active:
+            return
+        try:
+            _audit(event, args)
+        except RuntimeError as error:
+            refusal = str(error)
+            raise
+
+    # Python audit hooks cannot be removed. Disarm this one when its trial ends.
+    sys.addaudithook(trial_audit)
+    try:
+        report = json.dumps(run(sys.argv[1] == "selected"), ensure_ascii=True, allow_nan=False)
+    finally:
+        active = False
+    if refusal is not None:
+        raise RuntimeError(refusal)
+    print(report)
