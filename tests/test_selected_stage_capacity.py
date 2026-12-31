@@ -12,7 +12,8 @@ from code_sensei.context_contracts import ContextRequest, PinnedFile
 from code_sensei.context_preflight import Obligation
 from code_sensei.errors import CodeSenseiError
 from code_sensei.persona_workflow import ADVISORY_KIND, ADVISORY_OUTPUT_WIRE_SCHEMA
-from code_sensei.staged_context import SelectedExecution
+from code_sensei.sanitization import SanitizationSession
+from code_sensei.staged_context import SelectedExecution, _CompactSourcePreview
 from code_sensei.staged_runner import (
     _ckpt_key,
     _format_stage_prompt,
@@ -129,7 +130,7 @@ class SelectedStageCapacityTest(TestCase):
         executor.assert_called_once()
         self.assertEqual(executor.call_args.kwargs["stage"], "ImplementationPlanner")
 
-    def test_compact_mandatory_source_counts_short_unchanged_lines_alongside_redactions(self):
+    def test_compact_mandatory_source_counts_unchanged_lines_alongside_redactions(self):
         from test_staged_runner import SelectedStageRunnerTest, _git
 
         fixture = SelectedStageRunnerTest()
@@ -152,17 +153,20 @@ class SelectedStageCapacityTest(TestCase):
             ))
 
         selected = replace(original, select=select)
-        for too_large, content in (
-            (True, "# café\n" * 500 + "Fixture contact: case@fixture.invalid\n"),
-            (False, 'password = "' + "synthetic private fixture text " * 500 + '"\n# small\n'),
+        for case, too_large, content in (
+            ("short-lines", True, "# café\n" * 500 + "Fixture contact: case@fixture.invalid\n"),
+            ("long-lines", True,
+             "# A café fixture comment remains untouched during local source projection.\n" * 500
+             + "Fixture contact: case@fixture.invalid\n"),
+            ("fitting-redaction", False, 'password = "' + "synthetic private fixture text " * 500 + '"\n# small\n'),
         ):
-            with self.subTest(too_large=too_large):
+            with self.subTest(case=case):
                 (fixture.repo / path).write_text(content, encoding="utf-8")
                 _git(fixture.repo, "add", path)
                 _git(fixture.repo, "commit", "-m", "Pin mixed mandatory source")
                 fixture.base = _git(fixture.repo, "rev-parse", "HEAD")
                 executor = mock.Mock(side_effect=CodeSenseiError("fixture_planner_reached", "Synthetic stop."))
-                args = fixture.args(stage_executor=executor, operation_key=f"mixed-source-{too_large}")
+                args = fixture.args(stage_executor=executor, operation_key=f"mixed-source-{case}")
                 with self.assertRaises(CodeSenseiError) as caught:
                     run_staged_workflow(fixture.store, **args, selected_context=selected)
                 if too_large:
@@ -178,6 +182,32 @@ class SelectedStageCapacityTest(TestCase):
                     self.assertEqual(caught.exception.code, "fixture_planner_reached")
                     executor.assert_called_once()
                     self.assertEqual(executor.call_args.kwargs["stage"], "ImplementationPlanner")
+
+    def test_compact_source_floor_allows_a_long_line_to_shrink_to_a_known_label(self):
+        line = "# A café fixture comment can also appear as a learned single-line value."
+        source = (line + "\n") * 50 + "Fixture contact: case@fixture.invalid\n"
+        preview = _CompactSourcePreview(task_scope="mixed-source-preview")
+        self.assertEqual(preview.sanitize_text(source, path_label="fixture", field_name="content"), "")
+
+        live = SanitizationSession(task_scope="mixed-source-live")
+        live.sanitize_text(f'password = "{line}"', path_label="earlier-fixture")
+        projected = live.sanitize_text(source, path_label="fixture", field_name="content")
+        self.assertNotIn(line, projected)
+        self.assertGreater(preview.stable_bytes, 0)
+        self.assertLessEqual(preview.stable_bytes, len(projected.encode("utf-8")))
+        self.assertLess(len(projected.encode("utf-8")), len(source.encode("utf-8")))
+
+    def test_compact_source_floor_excludes_a_learned_multiline_value(self):
+        block = "\n".join(("alpha" * 10, "bravo" * 10, "charlie" * 8))
+        source = (f"!{block}!\n" * 30) + "Fixture contact: case@fixture.invalid\n"
+        preview = _CompactSourcePreview(task_scope="mixed-multiline-preview")
+        self.assertEqual(preview.sanitize_text(source, path_label="fixture", field_name="content"), "")
+
+        live = SanitizationSession(task_scope="mixed-multiline-live")
+        live.sanitize_text(block, path_label="earlier-fixture")
+        projected = live.sanitize_text(source, path_label="fixture", field_name="content")
+        self.assertNotIn(block, projected)
+        self.assertLessEqual(preview.stable_bytes, len(projected.encode("utf-8")))
 
     def test_known_empty_advisory_floor_uses_native_wire_for_each_transport(self):
         stage = "capacity-advisor"
