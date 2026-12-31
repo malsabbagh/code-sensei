@@ -208,6 +208,7 @@ include src/code_sensei/persona_workflow.py
 include src/code_sensei/portable_candidate_v2.py
 include src/code_sensei/process.py
 include src/code_sensei/protocol_projections.py
+include src/code_sensei/provider_contracts.py
 include src/code_sensei/provider_evidence.py
 include src/code_sensei/provider_wire.py
 include src/code_sensei/qualification.py
@@ -587,6 +588,7 @@ include tests/test_runtime_policy.py
 include tests/test_runtime_qualification.py
 include tests/test_scope.py
 include tests/test_sensei_core_3.py
+include tests/test_sensei_core_4.py
 include tests/test_sensei_ports.py
 include tests/test_session_sharing.py
 include tests/test_skills.py

@@ -20,6 +20,7 @@ from .errors import CodeSenseiError
 from .local_provider_artifacts import _blob, proposal_shapes, validate_response
 from .local_sanitizer import privacy_task
 from .outbound_privacy import refuse_opaque_outbound
+from .provider_contracts import refuse_unintegrated_provider
 from .local_provider_capture import PrivateCapture
 from .local_provider_contract import ProviderLimits
 from .local_provider_tasks import (MAX_WRITABLE_PATHS, TASK_DEFAULTS, codex_git_entry_floor,
@@ -537,6 +538,7 @@ def run(store, provider, *, request, output=None, _run_id=None, _admit=None, _de
         _sanitization_backend=None, _sanitization_session=None, _sanitization_mode=None, _restriction_hook=None,
         _route_configuration_digest=None):
     """Internal reserved runs supply a UUID, an idempotent gate and a UTC epoch-ms deadline together."""
+    refuse_unintegrated_provider()
     refuse_opaque_outbound()
     if any(value is not None for value in (_run_id, _admit, _deadline_ms)):
         try:
@@ -941,6 +943,7 @@ def run_once(store, provider, *, request, output, key,
     if previous is not None:
         return _reserved_result(store, previous, key, payload, provider, retain=_autofix is None,
                                 expected=expected, handoff_digest=handoff_digest, autofix_digest=subject)
+    refuse_unintegrated_provider()
     refuse_opaque_outbound()
     sanitization_mode = _resolve_sanitization_mode(request, _sanitization_mode)
     config = _configuration(store, provider)

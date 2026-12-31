@@ -16,6 +16,7 @@ import sys
 import subprocess
 
 from .outbound_privacy import refuse_opaque_outbound
+from .provider_contracts import refuse_unintegrated_provider
 from . import supervised_pilot as pilot
 from . import muse_response_schema as schema
 from .artifact_io import read_regular, _file_state, _parent, _regular, _unchanged_directories
@@ -813,6 +814,7 @@ def _claim(store, bundle_root, manifest, record):
 
 
 def run(store, *, bundle=None, request=None, output=None, _successor=None):
+    refuse_unintegrated_provider()
     refuse_opaque_outbound()
     config = _configuration(store)
     if sys.platform != "darwin":

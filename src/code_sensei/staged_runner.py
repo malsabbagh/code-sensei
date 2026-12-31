@@ -50,7 +50,7 @@ from .delivery_integrity import (
     verify_delivery_integrity_receipt,
 )
 from .errors import CodeSenseiError
-from .llm_routing import CodeRouteOverrides
+from .llm_routing import CodeRouteOverrides, provider_resolution_request
 from .outbound_privacy import bind_privacy_task, privacy_enabled, refuse_opaque_outbound, verify_packet
 from .persona_workflow import (
     ADVISORY_KIND,
@@ -62,6 +62,10 @@ from .persona_workflow import (
     resolve_effective_workflow_runtime,
 )
 from .process import ProcessBoundaryError, minimal_environment, run_bounded
+from .provider_contracts import (
+    integration_enabled, ledger_key, preflight_workflow, proven_no_dispatch, reconcile_original,
+    refuse_unintegrated_provider, stage_attempt,
+)
 from .sanitization import SANITIZATION_MODES, SanitizationSession
 from .staged_api import API_ROUTES, dispatch_stage_api, preflight_api_route
 from .staged_cli import dispatch_stage_cli, preflight_cli_route
@@ -1237,6 +1241,7 @@ def _dispatch_claude_code(
     max_turns: int = DEFAULT_CLAUDE_TURNS,
 ) -> dict[str, Any]:
     refuse_opaque_outbound()
+    refuse_unintegrated_provider()
     claude_bin = executable_pin[0] if executable_pin is not None else shutil.which("claude")
     if not claude_bin:
         _refuse("stage_route_unavailable", f"claude CLI not found on PATH for stage {stage!r} (no hidden fallback).")
@@ -1419,6 +1424,7 @@ def _dispatch_codex(
     max_input_bytes: int = MAX_DOCUMENT_BYTES,
 ) -> dict[str, Any]:
     refuse_opaque_outbound()
+    refuse_unintegrated_provider()
     codex_bin = executable_pin[0] if executable_pin is not None else shutil.which("codex")
     if not codex_bin:
         _refuse("stage_route_unavailable", f"codex CLI not found on PATH for stage {stage!r} (no hidden fallback).")
@@ -1550,6 +1556,26 @@ def _dispatch_codex(
     }
 
 
+def _provider_resolution(route: dict[str, Any]) -> dict:
+    provider, model = route["provider"], route["model"]
+    effort = route.get("native_reasoning_effort")
+    if provider in API_ROUTES:
+        native = API_ROUTES[provider]
+        return provider_resolution_request(
+            route, transport="api", endpoint_profile=native.profile, origin="https://" + native.host,
+            target=native.path.format(model=model), options={"reasoning_effort": effort,
+                "upstream": route.get("api_upstream"),
+                "max_output_tokens": route["budget"].get("max_output_tokens", {}).get("effective")},
+        )
+    if provider == "gemini-cli":
+        return provider_resolution_request(
+            route, transport="cli", endpoint_profile=CLI_PROFILES[provider], origin="native",
+            target="owned-executable", options={"reasoning_effort": effort},
+        )
+    refuse_unintegrated_provider()
+    raise AssertionError("unreachable")
+
+
 def _dispatch_api(
     *, provider: str, stage: str, model: str, envelope: dict[str, Any], timeout_seconds: int,
     output_schema: dict[str, Any] | None = None, system_instruction: str | None = None,
@@ -1557,6 +1583,7 @@ def _dispatch_api(
     output_limit: int | None = None, upstream: str | None = None,
     executable_pin: tuple[str, str] | None = None,
     allow_privacy_projection: bool = True,
+    provider_contract: dict | None = None,
 ) -> dict[str, Any]:
     if executable_pin is not None:
         _refuse("stage_route_unavailable", "An approved CLI executable cannot dispatch a direct API route.")
@@ -1573,6 +1600,8 @@ def _dispatch_api(
             ),
             "allow_privacy_projection": allow_privacy_projection,
         }
+    if provider_contract is not None:
+        privacy_options["provider_contract"] = provider_contract
     result = dispatch_stage_api(provider, model, prompt, wire_schema, timeout_seconds=timeout_seconds,
                                 max_input_bytes=max_input_bytes, output_limit=output_limit,
                                 effort=reasoning_effort, upstream=upstream, **privacy_options)
@@ -1587,13 +1616,15 @@ def _dispatch_cli(
     output_schema: dict[str, Any] | None = None, system_instruction: str | None = None,
     reasoning_effort: str | None = None, max_input_bytes: int = MAX_DOCUMENT_BYTES,
     executable_pin: tuple[str, str] | None = None,
+    provider_contract: dict | None = None,
 ) -> dict[str, Any]:
     if executable_pin is not None:
         _refuse("stage_route_unavailable", "A distinct native CLI requires its own staged admission.")
     wire_schema = output_schema if output_schema is not None else STAGE_OUTPUT_SCHEMAS[stage]
     prompt = _format_stage_prompt(stage, envelope, system_instruction=system_instruction)
+    options = {} if provider_contract is None else {"provider_contract": provider_contract}
     result = dispatch_stage_cli(provider, model, prompt, wire_schema, timeout_seconds=timeout_seconds,
-                                max_input_bytes=max_input_bytes, effort=reasoning_effort)
+                                max_input_bytes=max_input_bytes, effort=reasoning_effort, **options)
     result["output"] = _validate_output_schema(stage, result["output"], output_schema=wire_schema)
     result["usage_cost"] = _validate_usage_cost(result["usage_cost"], stage)
     return result
@@ -1697,9 +1728,28 @@ def _invoke_stage(
             extra_kwargs["allow_privacy_projection"] = sanitization_mode != "reject"
         extra_kwargs["upstream"] = resolved_route.get("api_upstream")
         extra_kwargs["output_limit"] = resolved_route.get("budget", {}).get("max_output_tokens", {}).get("effective")
-    result = dispatch(stage=stage, model=model, envelope=envelope, timeout_seconds=timeout_seconds, **extra_kwargs)
+    if integration_enabled():
+        extra_kwargs["provider_contract"] = _provider_resolution(resolved_route)
+        with stage_attempt(stage, attempt_id):
+            result = dispatch(stage=stage, model=model, envelope=envelope, timeout_seconds=timeout_seconds, **extra_kwargs)
+    else:
+        result = dispatch(stage=stage, model=model, envelope=envelope, timeout_seconds=timeout_seconds, **extra_kwargs)
     result["finish_reason"] = _finish_reason(result, "completed", allowed=_RECORDED_TERMINALS)
     return result
+
+
+def _invoke_committed_stage(store: Any, journal: dict, checkpoint: str, **kwargs: Any) -> dict:
+    try:
+        return _invoke_stage(**kwargs)
+    except CodeSenseiError as exc:
+        if integration_enabled() and exc.effect_outcome == "not_sent":
+            if not proven_no_dispatch(store, journal["run_id"], kwargs["attempt_id"]):
+                raise CodeSenseiError(exc.code, exc.message, exit_code=exc.exit_code, effect_outcome="unknown") from None
+            current = journal["stages"][checkpoint]
+            _ckpt_record(store, journal, checkpoint, workspace_stage_id=current["workspace_stage_id"],
+                         acknowledgment_state="not_sent", execution_state="not_started", effect_certainty="not_sent",
+                         next_safe_action="hold", dispatched=False, extra={"reason": exc.code})
+        raise
 
 
 def _normalize_and_validate_stage_output(
@@ -3018,7 +3068,8 @@ def _execute_advisory_stage(
             proven_not_sent = (
                 stage_executor is None
                 and exc.effect_outcome == "not_sent"
-                and exc.code in {"stage_route_unavailable", "sanitization_rejected"}
+                and (proven_no_dispatch(store, journal["run_id"], attempt_id) if integration_enabled()
+                     else exc.code in {"stage_route_unavailable", "sanitization_rejected"})
             )
             if proven_not_sent and stage_spec["optional"] and exc.code == "stage_route_unavailable":
                 adv_wire = {
@@ -3038,7 +3089,8 @@ def _execute_advisory_stage(
                 was_dispatched = False
             else:
                 if proven_not_sent:
-                    checkpoint("not_sent", "not_started", "not_sent", "resume", dispatched=False)
+                    checkpoint("not_sent", "not_started", "not_sent", "hold" if integration_enabled() else "resume",
+                               dispatched=False)
                 elif exc.effect_outcome == "not_sent":
                     raise CodeSenseiError(
                         exc.code, exc.message, exit_code=exc.exit_code, effect_outcome="unknown",
@@ -3257,6 +3309,13 @@ def _run_staged_workflow(
         s["id"]: runtime_map[s["id"]]["resolved_route"] for s in effective_wf["stages"]
     }
 
+    usage_record = store.setting(ledger_key(run_id))
+    if usage_record is not None and store.setting(_live_run_key(run_id)) is None:
+        _refuse("provider_contract_reconcile_original", "Original integrated provider effects require native reconciliation.",
+                effect_outcome="unknown")
+    if integration_enabled() and (stage_executor is not None or base_run_id is not None or resume_interrupted
+                                  or _reconcile_ctx is not None or executable_pin is not None):
+        refuse_unintegrated_provider()
     if privacy_enabled() and any(route["provider"] not in API_ROUTES for route in resolved_routes.values()):
         refuse_opaque_outbound()
 
@@ -3311,6 +3370,13 @@ def _run_staged_workflow(
             )
             if replayed is not None:
                 return replayed
+    provider_ledger = None
+    if integration_enabled():
+        if store.setting(_live_op_key(operation_key)) is not None or store.setting(_ckpt_key(run_id)) is not None:
+            _refuse("provider_contract_reconcile_original", "An admitted run cannot switch its provider contract.")
+        resolutions = [_provider_resolution(route) for route in resolved_routes.values()]
+        provider_ledger = preflight_workflow(store, run_id, resolutions)
+
     # A fresh live workflow checks every mandatory adapter before any stage
     # can incur a call. Receipt-only recovery needs only retained evidence.
     # Before a new call, reconciliation checks every mandatory stage that
@@ -3328,7 +3394,10 @@ def _run_staged_workflow(
                 provider = resolved_routes[spec["id"]]["provider"]
                 _stage_dispatcher(provider)
                 if provider in API_ROUTES:
-                    preflight_api_route(provider)
+                    if integration_enabled():
+                        preflight_api_route(provider, check_credential=False)
+                    else:
+                        preflight_api_route(provider)
                 if provider in CLI_PROFILES:
                     preflight_cli_route(provider)
         dispatchers_checked = True
@@ -3456,6 +3525,10 @@ def _run_staged_workflow(
         if privacy_enabled():
             db.execute("INSERT OR IGNORE INTO settings VALUES (?,?)",
                        (protected, canonical_bytes({"mode": "required"}).decode()))
+        if provider_ledger is not None:
+            db.execute("INSERT INTO settings VALUES (?,?)",
+                       (ledger_key(run_id), canonical_bytes(provider_ledger).decode()))
+
 
     # Claim durable checkpoint journal before any dispatch.
     ckpt_journal = _ckpt_init(
@@ -3699,7 +3772,7 @@ def _run_staged_workflow(
             extra={"input_fingerprint": planner_fp},
             hook_event="after_launch_intent:ImplementationPlanner",
         )
-        planner_res = _invoke_stage(
+        planner_res = _invoke_committed_stage(store, ckpt_journal, "plan",
             executable_pin=executable_pin,
             stage="ImplementationPlanner",
             resolved_route=planner_route,
@@ -3994,7 +4067,7 @@ def _run_staged_workflow(
                     extra={"input_fingerprint": coder_fp},
                     hook_event="after_launch_intent:Coder",
                 )
-                coder_res = _invoke_stage(
+                coder_res = _invoke_committed_stage(store, ckpt_journal, f"attempt:{attempt}",
                     executable_pin=executable_pin,
                     stage="Coder",
                     resolved_route=coder_route,
@@ -4443,7 +4516,7 @@ def _run_staged_workflow(
                     extra={"input_fingerprint": sr_fp},
                     hook_event="after_launch_intent:SelfReviewer",
                 )
-                sr_res = _invoke_stage(
+                sr_res = _invoke_committed_stage(store, ckpt_journal, f"self-review:{attempt}",
                     executable_pin=executable_pin,
                     stage="SelfReviewer",
                     resolved_route=reviewer_route,
@@ -5205,6 +5278,7 @@ def reconcile_staged_workflow(
     key_check(operation_key)
 
     refuse_opaque_outbound()
+    refuse_unintegrated_provider()
     if store.setting(_privacy_run_key(run_id)) is not None and store.setting(_live_run_key(run_id)) is None:
         _refuse("outbound_privacy_recovery_required", "Protected run cannot redispatch without its original privacy session.")
 
@@ -5363,6 +5437,7 @@ def reconcile_staged_workflow(
                     replayed["new_handoffs"] = 0
                     return replayed
 
+            integrated_reconciliation = store.setting(ledger_key(run_id)) is not None
             journal = store.setting(_ckpt_key(run_id))
             if not isinstance(journal, dict):
                 _refuse("staged_checkpoint_not_found", f"No checkpoint journal found for run {run_id!r}.", exit_code=3)
@@ -5471,7 +5546,8 @@ def reconcile_staged_workflow(
                     if (
                         stage_name is None
                         or entry.get("dispatched") is not True
-                        or (advisory_spec is not None and (probe_res or {}).get("native_operation_id") != entry.get("native_operation_id"))
+                        or ((advisory_spec is not None or integrated_reconciliation)
+                            and (probe_res or {}).get("native_operation_id") != entry.get("native_operation_id"))
                     ):
                         _ckpt_record(
                             store,
@@ -5516,6 +5592,8 @@ def reconcile_staged_workflow(
                         drop_keys=("wire_blob_sha", "finish_reason", "completion_digest", "observed_route", "usage_cost", "calls", "reason"),
                     )
                     stages[stage_key] = entry
+                    if integrated_reconciliation and isinstance(entry.get("native_operation_id"), str):
+                        reconcile_original(store, run_id, entry["native_operation_id"], not_sent=True)
                 elif probe_status == "completed" and isinstance((probe_res or {}).get("output"), dict):
                     raw_calls = probe_res.get("calls") if isinstance(probe_res, dict) else None
                     exp_op_id = entry.get("native_operation_id")
@@ -5601,6 +5679,8 @@ def reconcile_staged_workflow(
                         drop_keys=("reason",),
                     )
                     stages[stage_key] = entry
+                    if integrated_reconciliation and isinstance(exp_op_id, str):
+                        reconcile_original(store, run_id, exp_op_id, not_sent=False, usage=validated_cost)
                 else:
                     _ckpt_record(
                         store,
@@ -5659,6 +5739,24 @@ def reconcile_staged_workflow(
                         "new_handoffs": 0,
                         "reconciled": False,
                     }
+
+            if integrated_reconciliation:
+                # Reapply already validated native observations if the original
+                # reconciler stopped between its checkpoint and usage write.
+                for entry in stages.values():
+                    operation = entry.get("native_operation_id")
+                    if not isinstance(operation, str):
+                        continue
+                    if entry["acknowledgment_state"] == "not_sent":
+                        reconcile_original(store, run_id, operation, not_sent=True)
+                    elif entry["acknowledgment_state"] in {"receipt_staged", "acknowledged"} and entry.get("calls") == 1:
+                        reconcile_original(store, run_id, operation, not_sent=False, usage=entry.get("usage_cost", "unknown"))
+                return {
+                    "state": "held", "status": "held", "run_id": run_id, "operation_key": operation_key,
+                    "next_safe_action": "hold", "reason": "provider_contract_reconcile_original",
+                    "new_model_calls": 0, "new_checks": 0, "new_builds": 0, "new_handoffs": 0,
+                    "reconciled": True,
+                }
 
             before_counters = dict(journal.get("counters") or {})
             res = _run_staged_workflow(
