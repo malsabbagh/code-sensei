@@ -124,6 +124,23 @@
               "unavailable"
             ]
           }
+        },
+        "if": {
+          "properties": {
+            "disposition": {
+              "const": "selected"
+            }
+          }
+        },
+        "then": {
+          "properties": {
+            "coverage": {
+              "const": "complete"
+            },
+            "sha256": {
+              "$ref": "#/$defs/sha"
+            }
+          }
         }
       }
     },
