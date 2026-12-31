@@ -56,6 +56,31 @@ class ContextQualificationTests(unittest.TestCase):
         }
         return selected
 
+    def test_appended_duplicate_cannot_report_a_clean_comparison(self):
+        from evaluation import context_benchmark as benchmark
+
+        full = self._full()
+        selected = self._matching_selected(full)
+        full["environment"] = selected["environment"] = {"dependencies": {}}
+        cases = selected["benchmark"]["cases"]
+        cases.append(copy.deepcopy(cases[0]))
+        selected["benchmark"]["summary"] = benchmark.summarize(cases)
+        with (
+            tempfile.TemporaryDirectory() as wheelhouse,
+            patch.object(self.qualification, "_stage_wheel", return_value=Path("wheel")),
+            patch.object(self.qualification, "_trial", side_effect=[full, selected]),
+        ):
+            result = self.qualification.qualify(
+                code_wheel="code.whl", code_sha256="a" * 64, wheelhouse=wheelhouse,
+                core_wheel="core.whl", core_sha256="b" * 64,
+            )
+        self.assertEqual(result["comparison_status"], "regression")
+        comparison = result["comparison"]
+        self.assertTrue(comparison["baseline_verified"])
+        self.assertEqual(comparison["full"]["assigned"], 9)
+        self.assertEqual(comparison["selected"]["assigned"], 10)
+        self.assertIn({"scope": "selection", "reason": "assigned_cases_changed"}, comparison["regressions"])
+
     def test_smaller_candidate_cannot_hide_false_hold_or_receipt_regression(self):
         full = self._full()
         selected = self._matching_selected(full)
@@ -629,6 +654,37 @@ class ContextQualificationTests(unittest.TestCase):
                     self.assertIn({"case": case.id, "scope": "selected", "reason": reason}, report["regressions"])
                     self.assertEqual(selected["benchmark"]["cases"][0]["outcome"]["attempts"], [])
 
+    def test_populated_prune_preview_must_preserve_tuning_and_held_out_hits(self):
+        from evaluation import context_trial as trial
+
+        binding = {"cache_parent": object()}
+        tuning, held_out = object(), object()
+        def run_control(removed):
+            cached = {tuning, held_out}
+            entries = len(cached)
+
+            def inspect(repo, **_):
+                if repo in cached:
+                    return {"status": "hit", "reason": "tree_hit"}
+                return {"status": "miss", "reason": "cache_absent"}
+
+            def prune(*, apply, **_):
+                nonlocal entries
+                count = entries
+                if apply:
+                    entries = 0
+                    cached.clear()
+                else:
+                    # Model damaged bindings that leave the reported entry count intact.
+                    cached.difference_update(removed)
+                return {"status": "pruned" if apply else "preview", "entries": count, "bytes": count * 256}
+
+            return trial._prune_index(tuning, binding, [(held_out, binding)], inspect=inspect, prune=prune)
+
+        for removed in (set(), {tuning}, {held_out}):
+            with self.subTest(side_effect=bool(removed), tuning_removed=tuning in removed):
+                self.assertEqual(run_control(removed)["passed"], not removed)
+
     def test_prune_control_requires_pinned_cache_absence_and_no_remaining_entries(self):
         from unittest.mock import Mock, call
 
@@ -650,17 +706,19 @@ class ContextQualificationTests(unittest.TestCase):
             (hit, absent, empty, hit, False), (hit, absent, empty, busy, False),
         ):
             with self.subTest(before=before, after=after, preview=preview, first_held_out=first_held_out):
-                inspect = Mock(side_effect=[before, after, first_held_out, absent])
-                prune = Mock(side_effect=[{"status": "pruned", "entries": 7, "bytes": 1024}, preview])
+                inspect = Mock(side_effect=[before, hit, hit, hit, after, first_held_out, absent])
+                populated = {"status": "preview", "entries": 7, "bytes": 1024}
+                prune = Mock(side_effect=[populated, populated | {"status": "pruned"}, preview])
                 result = trial._prune_index(repo, binding, held_out, inspect=inspect, prune=prune)
                 self.assertEqual(result["passed"], passed)
                 self.assertEqual(result["removed_entries"], 7)
-                expected_calls = [call(repo, **binding), call(repo, **binding)]
-                expected_calls.extend(call(root, **cached) for root, cached in held_out)
+                caller_checks = [call(root, **cached) for root, cached in held_out]
+                expected_calls = [call(repo, **binding)] * 2 + caller_checks + [call(repo, **binding)] + caller_checks
                 self.assertEqual(inspect.call_args_list, expected_calls)
                 self.assertEqual(result["held_out_checked"], 2)
                 self.assertEqual(result["held_out_absent"], 2 if first_held_out == absent else 1)
                 self.assertEqual(prune.call_args_list, [
+                    call(cache_parent=binding["cache_parent"], apply=False, remove_all=True),
                     call(cache_parent=binding["cache_parent"], apply=True, remove_all=True),
                     call(cache_parent=binding["cache_parent"], apply=False, remove_all=True),
                 ])

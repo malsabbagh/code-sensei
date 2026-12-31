@@ -133,15 +133,17 @@ def _trial(root, wheelhouse, code, core=None):
 def _comparison(full, selected):
     baseline_digest = benchmark.digest(full["benchmark"])
     expected = json.loads((SOURCE / "expected.json").read_bytes())["held-out"]
-    before = {row["id"]: row for row in full["benchmark"]["cases"]}
-    after = {row["id"]: row for row in selected["benchmark"]["cases"]} if selected else {}
-    full_source_bytes = full.get("fixture_selected_source_bytes", {})
-    selected_source_bytes = selected.get("fixture_selected_source_bytes", {}) if selected else {}
+    full_cases = full["benchmark"]["cases"]
+    selected_cases = selected["benchmark"]["cases"] if selected else []
     regressions = []
     if baseline_digest != expected:
         regressions.append({"scope": "baseline", "reason": "frozen_baseline_mismatch"})
-    if selected and tuple(before) != tuple(after):
+    if selected and [row["id"] for row in full_cases] != [row["id"] for row in selected_cases]:
         regressions.append({"scope": "selection", "reason": "assigned_cases_changed"})
+    before = {row["id"]: row for row in full_cases}
+    after = {row["id"]: row for row in selected_cases}
+    full_source_bytes = full.get("fixture_selected_source_bytes", {})
+    selected_source_bytes = selected.get("fixture_selected_source_bytes", {}) if selected else {}
     if selected:
         rollback = selected["controls"]["rollback_full"]
         if rollback["stable_sha256"] != baseline_digest:

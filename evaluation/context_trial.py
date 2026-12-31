@@ -282,6 +282,9 @@ def _snapshot_scope_controls(raw, grant, roots, repository, path):
 
 def _prune_index(repo, binding, held_out_hits, *, inspect, prune):
     before = inspect(repo, **binding)["status"]
+    preview = prune(cache_parent=binding["cache_parent"], apply=False, remove_all=True)
+    after_preview = inspect(repo, **binding)["status"]
+    held_out_preview_hits = sum(inspect(root, **cached)["status"] == "hit" for root, cached in held_out_hits)
     pruned = prune(cache_parent=binding["cache_parent"], apply=True, remove_all=True)
     after = inspect(repo, **binding)
     remaining = prune(cache_parent=binding["cache_parent"], apply=False, remove_all=True)
@@ -289,7 +292,9 @@ def _prune_index(repo, binding, held_out_hits, *, inspect, prune):
     held_out_statuses = (inspect(root, **cached) for root, cached in held_out_hits)
     held_out_absent = sum((row["status"], row["reason"]) == absent for row in held_out_statuses)
     return {
-        "passed": (before == "hit" and pruned["status"] == "pruned" and pruned["entries"] > 0
+        "passed": (before == after_preview == "hit" and held_out_preview_hits == len(held_out_hits)
+                   and preview["status"] == "preview" and pruned["status"] == "pruned"
+                   and preview["entries"] == pruned["entries"] > 0 and preview["bytes"] == pruned["bytes"]
                    and (after["status"], after["reason"]) == absent
                    and remaining["status"] in {"preview", "cache_absent"}
                    and remaining["entries"] == remaining["bytes"] == 0
