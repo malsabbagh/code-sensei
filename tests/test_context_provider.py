@@ -114,7 +114,7 @@ class ConfiguredVisibilityTests(unittest.TestCase):
         return self.service.configure_provider(provider, config)
 
     def choose(self, *, artifact_format="file-replacements/1", private=False, max_input_bytes=1048576,
-               existing_operation="modify", task="Update the synthetic code."):
+               existing_operation="modify", task="Update the synthetic code.", include_optional=False):
         request = {
             "repository": str(self.repo), "base_commit": self.base, "task": task,
             "read_paths": ["reference.txt", "omitted.txt"], "writable_paths": ["existing.py", "new.py"],
@@ -125,7 +125,9 @@ class ConfiguredVisibilityTests(unittest.TestCase):
             request["sanitization_mode"] = "sanitize-and-continue"
         seed = self.service.prepare_provider_task("codex", request={**request, "read_paths": []})
         reads = ["private-reference.txt"] if private else ["reference.txt"]
-        required = set(reads) | {"existing.py"}
+        selected_reasons = dict.fromkeys(reads, "required_read") | {"existing.py": "edit_baseline"}
+        if include_optional:
+            selected_reasons["omitted.txt"] = "selected_for_task"
         candidates = set(request["read_paths"]) | {"existing.py"}
         context = ContextRequest.seal({
             "mode": "selected", "repo": seed["repository_identity"], "base_commit": self.base, "base_tree": self.tree,
@@ -146,12 +148,12 @@ class ConfiguredVisibilityTests(unittest.TestCase):
                 if (raw := (self.repo / name).read_bytes())}
         rows = []
         for name in sorted(candidates):
-            selected = name in required
+            selected = name in selected_reasons
             rows.append({
                 "path": name, "sha256": pins[name].sha256 if selected else None,
                 "bytes": pins[name].bytes if selected else 0, "origin": "observed",
                 "provenance": "pinned_git", "confidence": "exact", "reference_digest": None,
-                "reason": ("edit_baseline" if name == "existing.py" else "required_read") if selected else "not_selected",
+                "reason": selected_reasons.get(name, "not_selected"),
                 "coverage": "complete" if selected else "omitted", "disposition": "selected" if selected else "excluded",
             })
         manifest = SelectionManifest.seal(rows, request=context,
@@ -254,24 +256,39 @@ class ConfiguredVisibilityTests(unittest.TestCase):
         self.assertEqual((self.repo / "omitted.txt").read_text(encoding="utf-8"), OMITTED)
         self.assert_created_file_proposal(result)
         self.assertIn(b"+value = 2", (self.output / "proposed.patch").read_bytes())
-        for evidence in self.output.rglob("*"):
-            if evidence.is_file():
-                raw = evidence.read_bytes()
-                for marker in (OMITTED.encode(), PAST.encode(), b"omitted.txt"):
-                    self.assertNotIn(marker, raw)
+        control = Path(result["control_root"])
+        self.assertTrue((control / "plan.json").is_file())
+        for root in (Path(result["output"]), control):
+            for evidence in root.rglob("*"):
+                relative = evidence.relative_to(root).as_posix()
+                self.assertNotIn("omitted.txt", relative)
+                if evidence.is_file():
+                    raw = evidence.read_bytes()
+                    for marker in (OMITTED.encode(), PAST.encode(), b"omitted.txt"):
+                        self.assertNotIn(marker, raw, relative)
 
     def test_new_key_and_selection_digest_cannot_redispatch_claimed_task(self):
         original = self.choose()
         plan = self.prepare(original)
+        self.assertEqual(set(plan["read_context"]), {"reference.txt"})
         with self.fixture(plan, self.inspect_and_reply):
             self.execute(original, plan)
-        edited = self.choose(max_input_bytes=1048575)
-        changed_plan = self.prepare(edited)
-        self.assertNotEqual(plan["selection"]["selection_digest"], changed_plan["selection"]["selection_digest"])
-        self.assertEqual(plan["intent_digest"], changed_plan["intent_digest"])
-        with self.fixture(changed_plan, self.inspect_and_reply), self.assertRaises(CodeSenseiError) as replay:
-            self.execute(edited, changed_plan, key="different")
-        self.assertEqual(replay.exception.code, "provider_already_submitted")
+        for key, edited, expected_reads in (
+            ("different", self.choose(max_input_bytes=1048575), {"reference.txt"}),
+            ("different-read-context", self.choose(include_optional=True), {"reference.txt", "omitted.txt"}),
+        ):
+            with self.subTest(key=key):
+                changed_plan = self.prepare(edited)
+                self.assertEqual(set(changed_plan["read_context"]), expected_reads)
+                for field in ("repository", "base_commit", "task", "read_paths", "writable_paths"):
+                    self.assertEqual(edited[field], original[field])
+                self.assertNotEqual(plan["selection"]["selection_digest"], changed_plan["selection"]["selection_digest"])
+                self.assertEqual(plan["intent_digest"], changed_plan["intent_digest"])
+                with (self.fixture(changed_plan, self.inspect_and_reply), patch.object(owner, "_process") as native,
+                      self.assertRaises(CodeSenseiError) as replay):
+                    self.execute(edited, changed_plan, key=key)
+                native.assert_not_called()
+                self.assertEqual(replay.exception.code, "provider_already_submitted")
         self.assertEqual(len(self.calls), 1)
 
     def test_keyed_replay_authenticates_retained_plan_before_prompt_check(self):
