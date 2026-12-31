@@ -213,6 +213,8 @@ def _load(store, journal, stage_key, entry, *, checkout=None, base_tree=None):
     try:
         raw = store.get_blob(address)
         record = loads(raw)
+        if type(record) is not dict:
+            _refuse()
         schema = record.get("schema")
         fields = {"schema", "native", "request", "manifest", "input", "selection_digest"}
         if schema == _SCHEMA:
@@ -336,16 +338,19 @@ def bind_stage(store, journal, checkpoint, *, checkout, stage_key, operation_id,
     if (
         (preview.status, preview.request_digest, preview.stage, preview.route, preview.wire_digest)
         != ("ready", subject["digest"], stage_input.stage, stage_input.route, inputs["wire_digest"])
-        or type(preview.manifest) is not SelectionManifest or not _sha(preview.selection_digest)
+        or type(preview.manifest) is not SelectionManifest
+        or not _sha(preview.selection_digest) or not _sha(preview.selector_digest)
         or final.wire != stage_input.wire
         or stage_projection_digest(final.envelope) != inputs["envelope_digest"]
         or stage_projection_digest(stage_input.envelope) != inputs["envelope_digest"]
     ):
         _refuse("context_input_changed")
+    manifest = preview.manifest.to_document()
+    if preview.selection_digest != manifest["digest"]:
+        _refuse("context_input_changed")
     context_limit = subject["budget"]["max_input_bytes"]
     if inputs["wire_bytes"] > context_limit:
         raise capacity_error("max_input_bytes", inputs["wire_bytes"], context_limit, stage=stage_input.stage)
-    manifest = preview.manifest.to_document()
     selected = sorted((row for row in manifest["evidence"] if row["disposition"] == "selected"),
                       key=lambda row: row["path"])
     _verify_pages(final.envelope, selected, subject, stage_key.startswith("advisory:"))
@@ -355,7 +360,7 @@ def bind_stage(store, journal, checkpoint, *, checkout, stage_key, operation_id,
         _require_overlay(checkpoint, overlay)
     record = {"schema": _SCHEMA, "native": _native_pins(journal, stage_key, operation_id, fingerprint),
               "request": subject, "manifest": manifest, "input": inputs,
-              "selection_digest": manifest["digest"], "selector_digest": preview.selection_digest}
+              "selection_digest": manifest["digest"], "selector_digest": preview.selector_digest}
     screen_sensitive(record)
     address = store.put_blob(canonical_bytes(record))["sha256"]
     return {_REF: address, "input_fingerprint": fingerprint}

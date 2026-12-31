@@ -158,7 +158,7 @@ class ContextCheckpointTests(unittest.TestCase):
         )
         plan = _fixture_plan(request, admission.preview.selected)
         preview = replace(admission.preview, manifest=manifest, request_digest=plan.request_digest,
-                          selection_digest=plan.identity)
+                          selection_digest=manifest.to_document()["digest"], selector_digest=plan.identity)
         return ContextAdmission(request, preview, admission.final)
 
     def test_native_scope_distinguishes_literal_files_from_directories(self):
@@ -178,6 +178,18 @@ class ContextCheckpointTests(unittest.TestCase):
         self.assertEqual(record["request"]["budget"]["max_input_bytes"], record["input"]["wire_bytes"])
         self.assertEqual(record["selection_digest"], record["manifest"]["digest"])
         self.assertEqual(record["selector_digest"], _fixture_plan(ContextRequest(record["request"]), ["app.py"]).identity)
+        self.assertEqual(self.calls, [])
+
+    def test_unrelated_preview_selection_digest_refuses_before_intent(self):
+        def admit(native):
+            admission = stage_admission(self.repo, native)
+            return replace(admission, preview=replace(admission.preview, selection_digest="9" * 64))
+
+        self.admit.side_effect = admit
+        with self.assertRaises(CodeSenseiError) as error:
+            run_staged_workflow(self.store, **self.args)
+        self.assertEqual(error.exception.code, "context_input_changed")
+        self.assertNotIn("plan", self.store.setting(_ckpt_key(self.run_id))["stages"])
         self.assertEqual(self.calls, [])
 
     def test_matching_oversized_wire_refuses_before_binding_or_dispatch(self):
@@ -257,6 +269,25 @@ class ContextCheckpointTests(unittest.TestCase):
         result = reconcile_staged_workflow(self.store, original_status_probe=original_probe, **self.args)
         self.assertEqual(result["reason"], "context_checkpoint_invalid")
         original_probe.assert_not_called()
+        self.assertEqual(self.calls, [])
+
+    def test_non_object_checkpoint_holds_before_recovery_probe(self):
+        self.crash("after_launch_intent:ImplementationPlanner")
+        journal = self.store.setting(_ckpt_key(self.run_id))
+        address = self.store.put_blob(b"[]")["sha256"]
+        journal["stages"]["plan"][REF] = journal["context_stage_refs"]["plan"] = address
+        self.store.set_setting(_ckpt_key(self.run_id), journal)
+
+        probe = Mock(side_effect=AssertionError)
+        result = reconcile_staged_workflow(self.store, original_status_probe=probe, **self.args)
+        self.assertEqual((result["state"], result["reason"]), ("held", "context_checkpoint_invalid"))
+        with (
+            patch("code_sensei.context_checkpoint.loads", return_value=[]),
+            self.assertRaises(CodeSenseiError) as error,
+        ):
+            verify_history(self.store, journal)
+        self.assertEqual(error.exception.code, "context_checkpoint_invalid")
+        probe.assert_not_called()
         self.assertEqual(self.calls, [])
 
     def test_unrelated_selection_digest_holds_before_recovery_probe(self):

@@ -90,6 +90,8 @@ class Sizing:
 
 @dataclass(frozen=True)
 class Preflight:
+    """A ready preview identifies its manifest and retains selector provenance."""
+
     request_digest: str
     selection_digest: str
     stage: str
@@ -105,6 +107,7 @@ class Preflight:
     manifest: SelectionManifest | None
     token_estimate: tuple[str, int] | None = None
     failure_bytes: tuple[int, int] | None = None
+    selector_digest: str | None = None
 
     def redacted(self) -> dict:
         return {
@@ -454,13 +457,16 @@ def preflight_context(
         # No packet was built for an authorized stage dispatch.
         final, envelope_size = None, None
     omitted.update((path, "not_selected") for path in authorized - picked - omitted.keys())
-    return Preflight(subject["digest"], plan.identity, subject["stage"], packet.route, status,
+    selector_digest = plan.identity
+    selection_digest = manifest.to_document()["digest"] if manifest is not None else selector_digest
+    return Preflight(subject["digest"], selection_digest, subject["stage"], packet.route, status,
                      tuple(sorted(coverage, key=lambda row: row.id)), tuple(sorted(picked)), targets,
                      tuple(sorted((path, reason) for path, reason in omitted.items() if path not in picked)),
                      tuple(sorted(reasons)), Sizing(source_size, max_source, len(final.wire) if final else None,
                                                     limit, envelope_size, len(authorized) + len(targets), max_items,
                                                     packet.max_file_bytes),
-                     _hash(final.wire) if final else None, manifest, estimated, failure)
+                     _hash(final.wire) if final else None, manifest, estimated, failure,
+                     selector_digest=selector_digest)
 
 
 def finalize_context(
