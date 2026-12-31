@@ -155,6 +155,18 @@ class RepairEvidenceTests(unittest.TestCase):
             native_failure(newer, obs, diagnostic_sha256=sha, diagnostic_kind="assertion_report", read_blob=read)
         self.assertEqual(problem.exception.code, "repair_candidate_stale")
 
+    def test_changed_asserted_log_value_is_new_evidence(self):
+        decisions = []
+        for log in ("cache hit", "cache miss"):
+            observed = {"count": 2, "log": log, "location": {"path": "test_gateway.py"}}
+            obs, sha, read = _native(expected={"count": 1}, observed=observed)
+            failure = native_failure(SUBJECT, obs, diagnostic_sha256=sha, diagnostic_kind="assertion_report",
+                                     read_blob=read)
+            decisions.append(_repair(failures=(failure,),
+                                     previous_signature=decisions[0].signature if decisions else None))
+        self.assertEqual([decision.status for decision in decisions], ["ready", "ready"])
+        self.assertNotEqual(decisions[0].signature, decisions[1].signature)
+
     def test_no_action_for_budget_unknown_scope_or_lost_original_evidence(self):
         variations = (
             ({"repairs_remaining": 0}, "repair_budget_exhausted"),
@@ -264,10 +276,10 @@ class SelectedRepairRunnerTests(unittest.TestCase):
         checks = _task()["checks"]
         checks[0]["command"] = [sys.executable, "-B", "-c", """
 import json, sys
-from src.calc import add
+from src.calc import add, diagnostic_attempt
 value = add(2, 3)
 if value != 5:
-    print('unrelated console log fixture@example.org', file=sys.stderr)
+    print(f'unrelated console log {diagnostic_attempt} fixture@example.org', file=sys.stderr)
     print(json.dumps({'schema': 'sensei.code.assertion-failure/1.0', 'check_id': 'unit-calc',
                       'outcome_ids': ['ac-add-sum'], 'expected': {'value': 5},
                       'observed': {'value': value, 'location': {'path':'tests/test_calc.py', 'line': 7}}}))
@@ -283,7 +295,8 @@ sys.exit(value != 5)
                 coders.append(envelope)
                 content = "return a - b + 0" if len(coders) == 1 or repeated else "return a + b"
                 return {"summary": "Repair addition", "changes": [
-                    {"path": "src/calc.py", "content": f"def add(a, b):\n    {content}\n"},
+                    {"path": "src/calc.py",
+                     "content": f"diagnostic_attempt = {len(coders)}\ndef add(a, b):\n    {content}\n"},
                 ], "claimed_steps": ["s1"], "claimed_outcomes": ["ac-add-sum"],
                     "claimed_effects": ["modify"], "claimed_checks": [], "unresolved_work": []}
             if stage == "SelfReviewer":
@@ -313,6 +326,18 @@ sys.exit(value != 5)
                 result = reconcile_staged_workflow(reopened, **args, selected_context=context)
         else:
             result = run_staged_workflow(fixture.store, **args, selected_context=context)
+        if repeated:
+            journal = fixture.store.setting(_ckpt_key(args["run_id"]))["stages"]
+            first, second = (json.loads(fixture.store.get_blob(journal[f"checks:{attempt}"]["checks_blob_sha"]))
+                             for attempt in range(2))
+            for attempt, checks_doc in enumerate((first, second), start=1):
+                check, = checks_doc["candidate_checks"]
+                stderr = f"unrelated console log {attempt} fixture@example.org\n".encode()
+                self.assertIn("stderr_sha256=" + hashlib.sha256(stderr).hexdigest(), check["detail"])
+            self.assertNotEqual(first["candidate_checks"][0]["evidence_digest"],
+                                second["candidate_checks"][0]["evidence_digest"])
+            self.assertEqual(first["candidate_check_meta"]["unit-calc"]["diagnostic_sha256"],
+                             second["candidate_check_meta"]["unit-calc"]["diagnostic_sha256"])
         if result["verified_pass"]:
             replay = replay_staged_workflow(fixture.store, run_id=args["run_id"])
             self.assertEqual(replay["new_model_calls"], 0)
@@ -346,7 +371,7 @@ sys.exit(value != 5)
         self.assertEqual(result["context_selection"]["attempt:1"]["repair_delta"],
                          {"added": 2, "removed": 1, "retained": 2})
 
-    def test_repeated_unchanged_failure_holds_before_third_attempt(self):
+    def test_repeated_assertion_with_changed_stderr_holds_before_third_attempt(self):
         result, coders, stages = self._scenario(repeated=True)
         self.assertEqual(len(coders), 2)
         self.assertEqual(len(stages), 5)
