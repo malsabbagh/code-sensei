@@ -394,7 +394,7 @@ class ContextIncrementalTests(unittest.TestCase):
                 self.assertEqual((result.status, result.reasons), ("cold_selected", (reason,)))
                 self.assertEqual(result.manifest, cold)
 
-    def test_current_grant_authorizes_both_sides_of_same_pin_comparison(self):
+    def test_same_revision_snapshot_change_requires_an_exact_prior_grant(self):
         snapshot = json.loads(self.raw)
         fact = snapshot["facts"][0]
         fact["subject"] = "renamed_fact"
@@ -407,11 +407,28 @@ class ContextIncrementalTests(unittest.TestCase):
         current = ContextRequest.seal({
             **prior, "index": {**prior["index"], "snapshot_digest": snapshot["digest"]},
         })
-        client = FixtureImpact()
-        result = self.refresh(current, _wire(snapshot), grant, previous_grant=None, client=client, select=self.rows)
-        self.assertEqual((result.status, result.reasons), ("refreshed", ("unchanged_scoped_inventory",)))
-        self.assertEqual(client.calls[0].base_grant, grant)
-        self.assertEqual(client.calls[0].base, client.calls[0].target)
+        raw = _wire(snapshot)
+        cold = self.cold_manifest(current, raw, grant)
+        for historical, reason in ((None, "base_grant_unavailable"), (grant, "base_grant_invalid")):
+            with self.subTest(reason=reason):
+                client = FixtureImpact()
+                chooser = Mock(side_effect=self.rows)
+                result = self.refresh(current, raw, grant, previous_grant=historical, client=client, select=chooser)
+                self.assertEqual((result.status, result.reasons), ("cold_selected", (reason,)))
+                self.assertEqual(client.calls, [])
+                chooser.assert_called_once_with(current, impact=None)
+                self.assertEqual(result.manifest, cold)
+
+        client = FixtureImpact(affected=(fact["path"],))
+        chooser = Mock(side_effect=self.rows)
+        result = self.refresh(current, raw, grant, previous_grant=self.grant, client=client, select=chooser)
+        self.assertEqual((result.status, result.reasons), ("refreshed", ("authorized_impact",)))
+        (query,) = client.calls
+        self.assertEqual(query.base, query.target)
+        self.assertEqual(query.base_grant, self.grant)
+        self.assertEqual(query.access.grant, grant)
+        self.assertEqual(chooser.call_args.kwargs["impact"].affected_paths, (fact["path"],))
+        self.assertEqual(result.manifest, cold)
 
     def test_identity_changes_or_forged_fresh_evidence_cannot_replace_a_plan(self):
         request, raw, grant = self.projection(stage="ImplementationPlanner", write_scopes=[], edit_targets=[])

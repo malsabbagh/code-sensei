@@ -133,7 +133,7 @@ def _index_impact(
     target = Revision(current["base_commit"], current["base_tree"])
     repo = current["repo"]
     checkout = access.roots[repo]
-    if base == target:
+    if base == target and previous["index"]["snapshot_digest"] == current["index"]["snapshot_digest"]:
         base_grant = access.grant
     else:
         if previous_grant is None:
@@ -186,8 +186,8 @@ def refresh_context_selection(
 ) -> SelectionRefresh:
     """Refresh with validated impact or select cold.
 
-    A distinct prior revision requires an independently supplied trusted
-    `previous_grant` for the exact prior request and current comparison scope.
+    A distinct prior Git revision or index snapshot requires an independently
+    supplied trusted `previous_grant` for the exact prior request and scope.
     """
     current, prior = request.to_document(), previous_request.to_document()
     admitted = previous_manifest.to_document()
