@@ -135,6 +135,62 @@ class SemanticControls(unittest.TestCase):
         self.assertIn(("cat-file", "blob", candidate["blob"]), [call.args[1:] for call in observed.call_args_list])
         self.assertEqual((result.status, result.reason, result.paths), ("hold", "stale", ()))
 
+    def test_unavailable_rank_rows_bind_tree_entries_and_skip_their_bodies(self):
+        from evaluation.fixtures import git
+
+        repo = self.fixture.repo
+        symlink, gitlink = "src/alias.ts", "src/peer"
+        (repo / symlink).symlink_to(Path(LIBRARY).name)
+        git(repo, "add", "--", symlink)
+        peer = git(repo, "rev-parse", "HEAD").decode().strip()
+        git(repo, "update-index", "--add", "--cacheinfo", f"160000,{peer},{gitlink}")
+        git(repo, "commit", "--quiet", "-m", "Add synthetic symlink and gitlink")
+        commit, tree = git(repo, "rev-parse", "HEAD", "HEAD^{tree}").decode().splitlines()
+        candidates = sorted([*PATHS, symlink, gitlink])
+        rows = self.record["candidates"] + [
+            {"path": path, "blob": git(repo, "rev-parse", f"{tree}:{path}").decode().strip(),
+             "sha256": None, "score": 0}
+            for path in (symlink, gitlink)
+        ]
+
+        def preview(entries, *, required_paths=(ENTRY,)):
+            request = ContextRequest.seal({
+                **self.fixture.subject, "base_commit": commit, "base_tree": tree, "candidates": candidates,
+                "required_reads": list(required_paths),
+                "budget": {**self.fixture.subject["budget"], "max_evidence_items": len(candidates)},
+            })
+            native = replace(self.fixture.native, request_digest=request.to_document()["digest"],
+                             required_paths=required_paths)
+            raw, pin = self.evaluation.receipt({
+                **self.record, "request": native.request_digest,
+                "candidates": sorted(entries, key=lambda row: (-row["score"], row["path"])),
+            })
+            return preview_ranking(
+                request, repository=repo, native=native, raw=raw, pin=pin,
+                measure_wire=lambda sources: sum(len(row["content"].encode()) for row in sources),
+            )
+
+        with (
+            patch.object(semantic, "_verified_source", wraps=semantic._verified_source) as read,
+            patch.object(semantic, "_git", wraps=semantic._git) as inspect,
+        ):
+            result = preview(rows)
+        self.assertEqual((result.status, result.paths, result.omitted_count), ("selected", PATHS, 2))
+        self.assertEqual([call.args[1] for call in read.call_args_list], list(PATHS))
+        batch, = [call for call in inspect.call_args_list if call.args[2].startswith("--batch-check")]
+        self.assertEqual(set(batch.kwargs["data"].decode().split()), {row["blob"] for row in self.record["candidates"]})
+
+        for path in (symlink, gitlink):
+            with self.subTest(required=path):
+                self.assertEqual(preview(rows, required_paths=(ENTRY, path)).reason, "unsupported")
+            with self.subTest(stale=path):
+                stale_oid = [{**row, "blob": "0" * len(row["blob"])} if row["path"] == path else row for row in rows]
+                self.assertEqual(preview(stale_oid).reason, "stale")
+                missing_row = [row for row in rows if row["path"] != path]
+                self.assertEqual(preview(missing_row).reason, "incomplete_inventory")
+        disguised = [{**row, "score": 0, "sha256": None} if row["path"] == LIBRARY else row for row in rows]
+        self.assertEqual(preview(disguised).reason, "stale")
+
     def test_unsupported_ranked_bodies_are_charged_or_hold_when_required(self):
         from evaluation.fixtures import git
 

@@ -335,38 +335,70 @@ class ContextIndexTests(unittest.TestCase):
         self.assertEqual({row["path"]: row["content"] for row in projected.sources}, TEXT)
         self.assertTrue(all(projected.inventory.files[path] is None for path in unsupported))
 
+        with patch("code_sensei.core_snapshot.MAX_RETAINED_SOURCE_BYTES", retained_bytes - 1):
+            projected = self.read(request, selected_paths=None)
+        self.assertEqual({row["path"] for row in projected.sources}, set(TEXT) - {"unused.py"})
+        self.assertIsNone(projected.inventory.files["unused.py"])
+        self.assertNotIn("unused.py", {row["path"] for row in projected.observed})
+
+        mandatory_bytes = sum(len(TEXT[path].encode()) for path in ("gateway.py", "service.py"))
         with (
-            patch("code_sensei.core_snapshot.MAX_RETAINED_SOURCE_BYTES", retained_bytes - 1),
+            patch("code_sensei.core_snapshot.MAX_RETAINED_SOURCE_BYTES", mandatory_bytes - 1),
             self.assertRaises(CodeSenseiError) as error,
         ):
             self.read(request, selected_paths=None)
         self.assertEqual(error.exception.code, "stage_input_capacity")
-        recovery = error.exception.recovery[0]
-        self.assertEqual(recovery["field"], "max_source_bytes")
-        self.assertEqual(recovery["required_bytes"], retained_bytes)
-        self.assertEqual(recovery["allowed_bytes"], retained_bytes - 1)
-        self.assertTrue(recovery["lower_bound"])
+        self.assertEqual(error.exception.recovery[0]["required_bytes"], mandatory_bytes)
 
-    def test_discovery_bounds_optional_inspection_before_reading_bodies(self):
-        with patch("code_sensei.core_snapshot._read_source_blob") as read_body:
-            with (
-                patch("code_sensei.core_snapshot._MAX_DISCOVERY_SCAN_BYTES", 1),
-                self.assertRaises(CodeSenseiError) as error,
-            ):
-                self.read(selected_paths=None)
-            self.assertEqual(error.exception.code, "stage_input_capacity")
-            recovery = error.exception.recovery[0]
-            self.assertEqual(recovery["field"], "source_scan_bytes")
-            self.assertGreater(recovery["required_bytes"], recovery["allowed_bytes"])
-            read_body.assert_not_called()
+    def test_discovery_preserves_verified_subset_at_the_optional_scan_limit(self):
+        from code_sensei import core_snapshot
 
+        candidates = sorted(set(TEXT) | {"binary.py"})
+        raw, grant = self.projection(self.document, paths=candidates)
+        request = self.request(read_scopes=candidates, candidates=candidates)
+        binary_bytes = (self.root / "binary.py").stat().st_size
+        client_bytes = len(TEXT["client.py"].encode())
+
+        for limit, expected in (
+            (client_bytes, ["binary.py"]),
+            (client_bytes + binary_bytes, ["binary.py", "client.py"]),
+        ):
             with (
-                patch("code_sensei.core_snapshot.monotonic", side_effect=(0, 31)),
-                self.assertRaises(CodeSenseiError) as error,
+                self.subTest(limit=limit),
+                patch.object(core_snapshot, "_MAX_DISCOVERY_SCAN_BYTES", limit),
+                patch.object(core_snapshot, "_read_source_blob", wraps=core_snapshot._read_source_blob) as read,
             ):
-                self.read(selected_paths=None)
-            self.assertEqual(error.exception.code, "git_unavailable")
-            read_body.assert_not_called()
+                projected = self.read(request, raw=raw, grant=grant, selected_paths=None)
+                self.assertEqual([call.args[1] for call in read.call_args_list], expected)
+                available = {"gateway.py", "service.py"} | (set(expected) - {"binary.py"})
+                self.assertEqual({row["path"] for row in projected.sources}, available)
+                self.assertEqual(set(projected.inventory.files), set(candidates))
+                for path in set(candidates) - available:
+                    self.assertIsNone(projected.inventory.files[path])
+                self.assertTrue(all(row["path"] in available for row in projected.observed))
+
+    def test_discovery_refuses_a_changed_optional_pin_outside_the_scan_budget(self):
+        facts = [seal({**row, "blob": "0" * len(row["blob"])}, "id") if row["path"] == "client.py" else row
+                 for row in self.fact_rows]
+        raw, grant = self.projection({**self.document, "facts": facts}, paths=list(TEXT))
+        index = {**self.request().to_document()["index"], "snapshot_digest": grant["snapshot_digest"]}
+        with (
+            patch("code_sensei.core_snapshot._MAX_DISCOVERY_SCAN_BYTES", 0),
+            patch("code_sensei.core_snapshot._read_source_blob") as read_body,
+            self.assertRaises(CodeSenseiError) as error,
+        ):
+            self.read(self.request(index=index), raw=raw, grant=grant, selected_paths=None)
+        read_body.assert_not_called()
+        self.assertEqual(error.exception.code, "context_index_stale")
+
+    def test_discovery_does_not_start_optional_reads_after_the_deadline(self):
+        with (
+            patch("code_sensei.core_snapshot.monotonic", side_effect=(0, 31)),
+            patch("code_sensei.core_snapshot._read_source_blob") as read_body,
+        ):
+            projected = self.read(selected_paths=None)
+        read_body.assert_not_called()
+        self.assertEqual({row["path"] for row in projected.sources}, {"gateway.py", "service.py"})
 
     def test_recursive_required_reads_and_nested_create(self):
         (self.root / "pkg").mkdir()

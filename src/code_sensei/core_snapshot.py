@@ -21,7 +21,6 @@ from .paths import safe_relative
 from .staged_evidence import (
     MAX_RETAINED_SOURCE_BYTES,
     _read_source_blob,
-    capacity_error,
     pinned_context_entries,
     pinned_context_objects,
     read_exact_pinned_sources,
@@ -223,31 +222,29 @@ def _optional_sources(
         sizes[oid] = int(fields[2])
     _require(sizes.keys() == requested, "stale")
 
-    readable = {path: oid for path, oid in blobs.items() if sizes[oid] <= MAX_DOCUMENT_BYTES}
-    scan_bytes = sum(sizes[oid] for oid in readable.values())
-    if scan_bytes > _MAX_DISCOVERY_SCAN_BYTES:
-        raise capacity_error("source_scan_bytes", scan_bytes, _MAX_DISCOVERY_SCAN_BYTES)
+    # Tree pins can be checked even for candidates that will not fit a body read.
+    _require(all(blobs[row["path"]] == row["blob"] for row in facts if row["path"] in blobs), "stale")
     deadline = monotonic() + _DISCOVERY_BLOB_SCAN_SECONDS
+    scanned = 0
     sources = []
-    for path, oid in sorted(readable.items()):
+    for path, oid in sorted(blobs.items()):
         if monotonic() >= deadline:
-            raise CodeSenseiError("git_unavailable", "Optional source inspection exceeded its time limit.")
+            break
+        size = sizes[oid]
+        if size > min(MAX_DOCUMENT_BYTES, _MAX_DISCOVERY_SCAN_BYTES - scanned, budget - used):
+            continue
+        # Charge inspection before decoding; only retained text uses source space.
+        scanned += size
         try:
-            source = _read_source_blob(root, path, oid, sizes[oid], verify_oid=True)
+            source = _read_source_blob(root, path, oid, size, verify_oid=True)
         except CodeSenseiError as exc:
             if exc.code != "stage_source_unsupported":
                 raise _Refusal("stale") from None
             continue
-        used += sizes[oid]
-        if used > budget:
-            raise capacity_error("max_source_bytes", used, budget, lower_bound=True)
+        used += size
         sources.append(source)
-    if monotonic() >= deadline:
-        raise CodeSenseiError("git_unavailable", "Optional source inspection exceeded its time limit.")
     observed = {row["path"] for row in sources}
-    verified_facts = [record for record in facts if record["path"] in observed]
-    _require(all(blobs[row["path"]] == row["blob"] for row in verified_facts), "stale")
-    _check_fact_sources(sources, verified_facts)
+    _check_fact_sources(sources, [record for record in facts if record["path"] in observed])
     return sources
 
 
@@ -342,8 +339,8 @@ def read_context_snapshot(
     """Verify selected bodies, or discover the approved pool when paths are None.
 
     Discovery bounds optional blob inspection separately from source retention.
-    Unreadable optional candidates contribute no bodies or facts. Preflight
-    applies the task budget to its selection.
+    Unreadable and uninspected optional candidates contribute no bodies or facts.
+    Preflight applies the task budget to its selection.
     """
     subject = request.to_document()
     snapshot, pin, allowed = _context_projection(subject, raw, grant, root)
