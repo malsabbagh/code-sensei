@@ -31,6 +31,7 @@ from code_sensei.session_sharing import SessionOwnershipRegistry, SharingLedger,
 from code_sensei.staged_runner import _live_cache_key, reconcile_staged_workflow, run_staged_workflow
 from code_sensei.staged_workflow import STAGE_CONFIG_SCHEMA_V2
 from code_sensei.store import Store
+from code_sensei.validation import digest as document_digest
 from test_session_sharing import _grant, _NOW
 from test_staged_runner import _init_repo, _task
 
@@ -265,7 +266,11 @@ class FinalPrivacyTests(unittest.TestCase):
                     with (outbound_privacy(screen, require_clean=screen.clean),
                           mock.patch.object(staged_api, "run_bounded", side_effect=peer.run)):
                         malformed = copy.deepcopy(envelope)
-                        malformed["payload"]["source_coverage"]["entries"][0]["stop"] = 1
+                        malformed_coverage = malformed["payload"]["source_coverage"]
+                        malformed_coverage["entries"][0]["stop"] = 1
+                        malformed_coverage["digest"] = document_digest(malformed_coverage)
+                        del malformed["request_digest"]
+                        malformed["request_digest"] = staged_runner.stage_projection_digest(malformed)
                         with self.assertRaises(CodeSenseiError) as missing_page:
                             dispatch(malformed)
                         self.assertEqual((missing_page.exception.code, missing_page.exception.effect_outcome),
