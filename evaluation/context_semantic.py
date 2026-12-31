@@ -10,6 +10,7 @@ from tempfile import TemporaryDirectory
 from code_sensei.context_contracts import ContextRequest
 from code_sensei.context_profiles import SelectionPlan
 from code_sensei.context_semantic import SCHEMA, FrozenRankPin, preview_ranking
+from code_sensei.errors import CodeSenseiError
 
 from .context_benchmark import (
     Adapter,
@@ -130,16 +131,13 @@ def _trial(case, root, commit, tree, files, method, scores):
                 available.isdisjoint(group) or mandatory.intersection(group)
                 for group in ORACLES[case.id].required
             )
-            sources = [entry for entry in bench_request.inventory if entry.path in mandatory]
-            expected_wire = wire_bytes(sources)
             verified_call = (
                 (decision.wire_bytes is None and capacity_refusal)
                 or (decision.wire_bytes is not None
-                    and decision.wire_bytes == expected_wire
-                    and (mandatory_paths, expected_wire) in measured)
+                    and decision.wire_bytes > bench_request.max_input_bytes
+                    and (mandatory_paths, decision.wire_bytes) in measured)
             )
-            if (mandatory <= available and covered and verified_call
-                    and expected_wire > bench_request.max_input_bytes):
+            if mandatory <= available and covered and verified_call:
                 return Selection(native.required_paths)
         return Selection(hold=True)
 

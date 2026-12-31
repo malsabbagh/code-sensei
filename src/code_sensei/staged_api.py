@@ -319,10 +319,13 @@ def _exchange(
             )
             if privacy_seal is not None:
                 # The provider resolver can close the privacy scope or revoke
-                # the destination grant. Recheck once without re-entering the
-                # provider resolver, then confirm provider/stage lifetime.
+                # the destination grant. Recheck once, then re-verify route
+                # approval and both lifetimes without looping.
                 privacy_seal.confirm(_request_surface(provider, model, request))
                 intent.attempt.require_open(intent.scope)
+                intent.scope.approve(intent.route)
+                intent.attempt.require_open(intent.scope)
+                privacy_seal.require_open()
 
     if privacy_seal is not None or intent is not None:
         launch_options["on_spawn"] = release

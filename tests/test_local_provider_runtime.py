@@ -1330,6 +1330,90 @@ class ProviderOwnerTests(unittest.TestCase):
             dispatch.assert_not_called()
         self.assertEqual(attempts, [result["run_id"]])
 
+    def test_run_once_checks_legacy_claims_inside_transaction_after_existing_reservation(self):
+        from contextlib import contextmanager
+
+        self.configure()
+        store = self.service._store
+        request = self.request()
+        config = owner._configuration(store, "codex")
+        plan = owner.prepare(store, "codex", request=request)
+        key = "dup-op-key"
+        name, payload = owner._operation_identity("codex", request, None, key)
+        in_tx = {"active": False}
+        tx_checks = []
+        original_tx = store.transaction
+
+        @contextmanager
+        def tracking_tx():
+            in_tx["active"] = True
+            try:
+                with original_tx() as db:
+                    yield db
+            finally:
+                in_tx["active"] = False
+
+        # First verify a racing caller sees the winning reservation rather than failing early.
+        original_setting = store.setting
+        seen = {"initial": False}
+        winning = {"state": "blocked", "run_id": "win-1", "automatic_retry_allowed": False,
+                   "native_state": "unknown", "blockers": [{"code": "provider_operation_unresolved", "effect_outcome": "uncertain"}]}
+        reservation = {"operation_key": key, "payload_digest": payload, "run_id": "r" * 32,
+                       "configuration_digest": config["digest"], "plan_digest": plan["digest"],
+                       "deadline_ms": 9999999999999}
+        reservation["digest"] = owner.digest(reservation)
+
+        def racing_setting(setting_name):
+            if setting_name == name and not seen["initial"]:
+                seen["initial"] = True
+                return None
+            if setting_name == name and in_tx["active"]:
+                return reservation
+            return original_setting(setting_name)
+
+        def record_legacy_check(*args, **kwargs):
+            tx_checks.append(in_tx["active"])
+
+        with (
+            patch.object(store, "transaction", side_effect=tracking_tx),
+            patch.object(store, "setting", side_effect=racing_setting),
+            patch.object(owner.configured_selection, "require_fixture", return_value=object()),
+            patch.object(owner, "prepare", return_value={**plan, "format": owner.configured_selection.PLAN_FORMAT}),
+            patch.object(owner, "_check_approval"),
+            patch.object(owner, "_check_retained_legacy_claims", side_effect=record_legacy_check),
+            patch.object(owner, "_reserved_result", return_value=winning) as reserved,
+        ):
+            result = owner.run_once(
+                store, "codex", request=request, output=None, key=key,
+                expected_plan_digest=plan["digest"], expected_configuration_digest=config["digest"],
+            )
+        self.assertEqual(result, winning)
+        reserved.assert_called_once()
+        self.assertEqual(tx_checks, [])
+
+        # And when there is no reservation yet, _check_retained_legacy_claims runs inside transaction.
+        selected_request = {**request, "context_selection": {}}
+
+        def fake_prepare(*args, _prompt_out=None, **kwargs):
+            if _prompt_out is not None:
+                _prompt_out.append("prompt")
+            return {**plan, "format": owner.configured_selection.PLAN_FORMAT}
+
+        with (
+            patch.object(store, "transaction", side_effect=tracking_tx),
+            patch.object(owner.configured_selection, "require_fixture", return_value=object()),
+            patch.object(owner, "prepare", side_effect=fake_prepare),
+            patch.object(owner, "_check_approval"),
+            patch.object(owner, "_require_available_claim"),
+            patch.object(owner, "_check_retained_legacy_claims", side_effect=record_legacy_check),
+            patch.object(owner.configured_selection, "run_fixture", return_value={"state": "fixture_proposal_ready"}),
+        ):
+            owner.run_once(
+                store, "codex", request=selected_request, output=None, key=key + "-new",
+                expected_plan_digest=plan["digest"], expected_configuration_digest=config["digest"],
+            )
+        self.assertEqual(tx_checks, [True])
+
 
 if __name__ == "__main__":
     unittest.main()

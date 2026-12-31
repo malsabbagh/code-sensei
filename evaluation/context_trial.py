@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import importlib
 import importlib.metadata as metadata
+import importlib.util
 import json
 import os
 import platform
@@ -59,6 +60,8 @@ def _environment(selected):
         except metadata.PackageNotFoundError:
             core = None
         else:
+            raise RuntimeError("trial_standalone_contains_core")
+        if "sensei_core" in sys.modules or importlib.util.find_spec("sensei_core") is not None:
             raise RuntimeError("trial_standalone_contains_core")
     dependencies = {
         name: metadata.version(name) for name in (

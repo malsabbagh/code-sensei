@@ -2031,7 +2031,7 @@ def _invoke_committed_stage(store: Any, journal: dict, checkpoint: str, **kwargs
             _ckpt_record(store, journal, checkpoint, workspace_stage_id=current["workspace_stage_id"],
                          acknowledgment_state="not_sent", execution_state="not_started", effect_certainty="not_sent",
                          next_safe_action="hold", dispatched=False, extra={"reason": exc.code})
-        elif integration_enabled() and exc.effect_outcome == "not_sent":
+        elif exc.effect_outcome == "not_sent":
             raise CodeSenseiError(exc.code, exc.message, exit_code=exc.exit_code, effect_outcome="unknown") from None
         raise
 
@@ -6213,7 +6213,7 @@ def _reconcile_staged_workflow(
                     raw_calls = probe_res.get("calls")
                     exp_op_id = native_operation
                     got_op_id = probe_res.get("native_operation_id")
-                    settle_without_output = protected_reconciliation
+                    settle_without_output = settlement_only
                     if (
                         stage_name is None
                         or entry.get("dispatched") is not True
@@ -6232,7 +6232,7 @@ def _reconcile_staged_workflow(
                             validated_cost = _validate_usage_cost(probe_res.get("usage_cost", "unknown"), stage_name)
                         except CodeSenseiError:
                             probe_err = "probe_output_invalid"
-                    if probe_err is None and not protected_reconciliation:
+                    if probe_err is None and not settlement_only:
                         try:
                             probe_finish = _finish_reason(probe_res, "completed", allowed=_RECORDED_TERMINALS)
                             validated_out = _normalize_and_validate_stage_output(

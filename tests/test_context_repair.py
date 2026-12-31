@@ -398,6 +398,15 @@ class RepairEvidenceTests(unittest.TestCase):
         repeated_located = _repair(failures=(located_b,), previous_signature=first_located.signature)
         self.assertEqual((repeated_located.status, repeated_located.reason), ("hold", "repair_evidence_unchanged"))
 
+        null_location = failure(expected, {"count": 2, "location": None, "repair_path": path})
+        self.assertEqual((null_location.path, null_location.line), (path, None))
+
+        line_only = failure(expected, {"count": 2, "location": {"line": 12}, "repair_path": path})
+        self.assertEqual((line_only.path, line_only.line), (path, 12))
+
+        invalid_path = failure(expected, {"count": 2, "location": {"path": "../evil.py"}, "repair_path": path})
+        self.assertIsNone(invalid_path.path)
+
     def test_unittest_assertion_failure_distinguishes_failing_test_identities(self):
         def unit_failure(text):
             raw = text.encode("utf-8")

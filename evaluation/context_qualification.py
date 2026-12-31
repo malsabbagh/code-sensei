@@ -376,15 +376,17 @@ def _matches_source_pages(wire, case, commit, paths):
                 or coverage["assembly"] != "For each file concatenate snippet contents in [start, stop) order. Read all batches."):
             return False
         if (any(type(rows) is not list for rows in (parts, entries, batches))
-                or coverage["complete"] is not True or coverage["files"] != len(paths)
+                or coverage["complete"] is not True
+                or type(coverage["files"]) is not int or coverage["files"] != len(paths)
                 or len(entries) != len(paths) or coverage["digest"] != benchmark.digest({
                     key: value for key, value in coverage.items() if key != "digest"
                 })):
             return False
         cursor, sizes = 0, []
         for path, entry in zip(paths, entries, strict=True):
-            stop = entry["stop"]
-            if type(stop) is not int or not cursor < stop <= len(parts):
+            start, stop, byte_count = entry["start"], entry["stop"], entry["bytes"]
+            if (any(type(value) is not int for value in (start, stop, byte_count))
+                    or not cursor < stop <= len(parts)):
                 return False
             expected = files[path].encode("utf-8")
             source_hash = hashlib.sha256(expected).hexdigest()
@@ -403,12 +405,14 @@ def _matches_source_pages(wire, case, commit, paths):
             if b"".join(contents) != expected:
                 return False
             cursor = stop
-        if cursor != len(parts) or coverage["source_bytes"] != sum(sizes):
+        if (cursor != len(parts) or type(coverage["source_bytes"]) is not int
+                or coverage["source_bytes"] != sum(sizes)):
             return False
         cursor = 0
         for batch in batches:
-            stop = batch["stop"]
-            if (type(stop) is not int or not cursor < stop <= len(parts)
+            start, stop, byte_count = batch["start"], batch["stop"], batch["bytes"]
+            if (any(type(value) is not int for value in (start, stop, byte_count))
+                    or not cursor < stop <= len(parts)
                     or batch != {"start": cursor, "stop": stop, "bytes": sum(sizes[cursor:stop])}):
                 return False
             cursor = stop

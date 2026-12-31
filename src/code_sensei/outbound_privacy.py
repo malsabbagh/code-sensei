@@ -202,10 +202,15 @@ class VerifiedPacket:
     wire: bytes
     _privacy: _Privacy
 
-    def confirm(self, packet: dict) -> None:
-        """Recheck authorization and exact canonical input immediately before the sink."""
+    def require_open(self) -> None:
+        """Recheck privacy binding and session lifetime without calling back."""
         if _active.get() is not self._privacy:
             _refuse("outbound_privacy_unavailable")
+        self._privacy.require_open()
+
+    def confirm(self, packet: dict) -> None:
+        """Recheck authorization and exact canonical input immediately before the sink."""
+        self.require_open()
         self._privacy.check_grant(self.channel, self.destination)
         if _wire(packet, len(self.wire), "not_sent") != self.wire:
             _refuse("outbound_privacy_changed")

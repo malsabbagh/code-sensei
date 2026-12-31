@@ -452,3 +452,49 @@ class ContextIndexTests(unittest.TestCase):
                 )
         self.assertEqual(error.exception.code, "context_index_unavailable")
         self.assertEqual(error.exception.effect_outcome, "unknown")
+
+    def test_build_reports_unknown_effect_outcome_on_post_start_failure_and_bad_artifact(self):
+        from tempfile import TemporaryDirectory
+
+        from code_sensei.context_index import IndexArtifact
+
+        for exc_type in (OSError, AttributeError, TypeError, ValueError):
+            with self.subTest(exception=exc_type.__name__):
+                class FailingBuildClient:
+                    capabilities = frozenset({LOOKUP, BUILD})
+
+                    def lookup(self, query):
+                        return None
+
+                    def build(self, query):
+                        raise exc_type("boom")
+
+                with TemporaryDirectory() as cache_dir:
+                    cache = IndexCache(Path(cache_dir).resolve(), "test-domain")
+                    with self.assertRaises(CodeSenseiError) as error:
+                        context_index_maintenance(
+                            "build", grant=self.grant, roots={"app": self.root},
+                            client=FailingBuildClient(), cache=cache,
+                        )
+                self.assertEqual(error.exception.code, "context_index_unavailable")
+                self.assertEqual(error.exception.effect_outcome, "unknown")
+
+        for bad_artifact in ("not-an-artifact", IndexArtifact(b"{}")):
+            with self.subTest(bad_artifact=type(bad_artifact).__name__):
+                class BadArtifactBuildClient:
+                    capabilities = frozenset({LOOKUP, BUILD})
+
+                    def lookup(self, query):
+                        return None
+
+                    def build(self, query):
+                        return bad_artifact
+
+                with TemporaryDirectory() as cache_dir:
+                    cache = IndexCache(Path(cache_dir).resolve(), "test-domain")
+                    with self.assertRaises(CodeSenseiError) as error:
+                        context_index_maintenance(
+                            "build", grant=self.grant, roots={"app": self.root},
+                            client=BadArtifactBuildClient(), cache=cache,
+                        )
+                self.assertEqual(error.exception.effect_outcome, "unknown")

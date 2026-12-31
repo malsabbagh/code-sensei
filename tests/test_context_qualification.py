@@ -1425,3 +1425,38 @@ class ContextQualificationTests(PlannerWireFixtures, unittest.TestCase):
         row = trial.benchmark.run_case(case, "1" * 40, files, adapter)
         self.assertEqual(row["preflight"], "selector_hold")
         self.assertEqual(row["usage"]["simulated_calls"], 0)
+
+    def test_matches_source_pages_rejects_bool_and_float_counters(self):
+        from evaluation import context_benchmark as benchmark
+        from evaluation.context_trial import _OFFLINE_PLANNER_PREFIX
+        from evaluation.fixtures import CASES
+
+        row = next(row for row in self.baseline["cases"] if row["id"] == "H01-band")
+        case = next(case for case in CASES if case.id == row["id"])
+        wire = self._planner_wire(row)
+        paths = row["selection"]["files"]
+        self.assertTrue(self.qualification._matches_source_pages(wire, case, row["commit"], paths))
+
+        envelope = json.loads(wire[len(_OFFLINE_PLANNER_PREFIX):-1].decode("utf-8"))
+
+        def repack(mutated):
+            coverage = mutated["payload"]["source_coverage"]
+            coverage["digest"] = benchmark.digest({key: value for key, value in coverage.items() if key != "digest"})
+            mutated["request_digest"] = benchmark.digest({k: v for k, v in mutated.items() if k != "request_digest"})
+            return _OFFLINE_PLANNER_PREFIX + benchmark.wire(mutated) + b"\n"
+
+        mutations = [
+            ("coverage.files.float", lambda cov: cov.__setitem__("files", float(cov["files"]))),
+            ("coverage.source_bytes.float", lambda cov: cov.__setitem__("source_bytes", float(cov["source_bytes"]))),
+            ("entry.start.bool", lambda cov: cov["entries"][0].__setitem__("start", False)),
+            ("entry.start.float", lambda cov: cov["entries"][0].__setitem__("start", 0.0)),
+            ("entry.bytes.float", lambda cov: cov["entries"][0].__setitem__("bytes", float(cov["entries"][0]["bytes"]))),
+            ("batch.start.bool", lambda cov: cov["batches"][0].__setitem__("start", False)),
+            ("batch.start.float", lambda cov: cov["batches"][0].__setitem__("start", 0.0)),
+            ("batch.bytes.float", lambda cov: cov["batches"][0].__setitem__("bytes", float(cov["batches"][0]["bytes"]))),
+        ]
+        for label, mutate in mutations:
+            with self.subTest(mutation=label):
+                candidate = copy.deepcopy(envelope)
+                mutate(candidate["payload"]["source_coverage"])
+                self.assertFalse(self.qualification._matches_source_pages(repack(candidate), case, row["commit"], paths))

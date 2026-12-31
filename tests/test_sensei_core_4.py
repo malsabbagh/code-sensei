@@ -470,6 +470,7 @@ class CoreProviderTests(unittest.TestCase):
             ("route", "provider_contract_route_refused"),
             ("privacy", "outbound_privacy_unavailable"),
             ("grant_in_resolve", "outbound_privacy_grant_changed"),
+            ("route_in_final_privacy", "provider_contract_route_refused"),
         ):
             with self.subTest(revocation=revocation):
                 self.run = str(uuid.uuid4())
@@ -493,6 +494,8 @@ class CoreProviderTests(unittest.TestCase):
                             expire()
                         elif revocation == "grant_in_resolve" and grant_revoked:
                             return False
+                        elif revocation == "route_in_final_privacy" and len(late_checks) == 2:
+                            self.adapter.approve = False
                     return True
 
                 def gated_worker(*args, on_spawn, **kwargs):
@@ -536,9 +539,16 @@ class CoreProviderTests(unittest.TestCase):
 
                 worker.assert_called_once()
                 finish.assert_called_once_with(mock.ANY, "not_sent")
-                expected_late = ["model-request", "model-request"] if revocation == "grant_in_resolve" else ["model-request"]
+                expected_late = (
+                    ["model-request", "model-request"]
+                    if revocation in {"grant_in_resolve", "route_in_final_privacy"}
+                    else ["model-request"]
+                )
                 self.assertEqual(late_checks, expected_late)
-                self.assertEqual(len(late_provider_checks), int(revocation in {"route", "privacy", "grant_in_resolve"}))
+                expected_provider_checks = 2 if revocation == "route_in_final_privacy" else int(
+                    revocation in {"route", "privacy", "grant_in_resolve"}
+                )
+                self.assertEqual(len(late_provider_checks), expected_provider_checks)
                 self.assertEqual(peer.requests, [])
                 self.assertEqual((refused.exception.code, refused.exception.effect_outcome), (diagnostic, "not_sent"))
                 usage = inspect_provider_usage(self.store, self.run)
@@ -911,7 +921,8 @@ class CoreProviderTests(unittest.TestCase):
             settle.assert_called_once()
             observed.assert_called_once()
             journal = self.store.setting(checkpoint)
-            self.assertEqual(journal["stages"]["plan"]["acknowledgment_state"], "receipt_staged")
+            self.assertEqual(journal["stages"]["plan"]["acknowledgment_state"], "acknowledged")
+            self.assertNotIn("wire_blob_sha", journal["stages"]["plan"])
             self.assertEqual(journal["stages"]["plan"]["calls"], 1)
             self.assertEqual(inspect_provider_usage(self.store, self.run), before)
 
@@ -1083,3 +1094,67 @@ class CoreProviderTests(unittest.TestCase):
         self.assertEqual(self.store.setting(checkpoint), saved_journal)
         self.assertEqual(self.store.setting(ledger_key(self.run)), saved_ledger)
         self.assertEqual(self.store.setting(checkpoint)["stages"]["plan"]["wire_blob_sha"], wire_sha)
+
+    def test_integrated_reconciliation_does_not_persist_sensitive_stage_output(self):
+        secret = "sk-proj-SYNTHETICSECRET1234567890"
+        outputs = {
+            "plan": {
+                "summary": f"Plan with {secret}", "scope_summary": ["src/calc.py"], "risks": [],
+                "steps": [{"step_id": "fix", "description": "Add", "order": 1,
+                           "target_paths": ["src/calc.py"], "verification_checks": ["unit-calc"]}],
+            },
+            "attempt:0": {"summary": f"Patch {secret}", "changes": [{"path": "src/calc.py", "content": "x = 1\n"}],
+                          "notes": []},
+            "self-review:0": {"verdict": "pass", "summary": f"Review {secret}", "issues": []},
+        }
+
+        def lose_reply(*args, on_spawn, **kwargs):
+            on_spawn(None)
+            raise ProcessBoundaryError("fixture closed after release", effect_outcome="uncertain")
+
+        for stage_key, output in outputs.items():
+            with self.subTest(stage_key=stage_key), Store(self.root / f"no-persist-{stage_key.replace(':', '-')}") as store:
+                run_id = str(uuid.uuid4())
+                args = {**self._run_args(), "run_id": run_id}
+                with self._scope_for(store, run_id), mock.patch.object(staged_api, "run_bounded", side_effect=lose_reply), \
+                        self.assertRaises(CodeSenseiError):
+                    run_staged_workflow(store, **args)
+                checkpoint = _ckpt_key(run_id)
+                journal = store.setting(checkpoint)
+                plan_entry = journal["stages"].pop("plan")
+                if stage_key != "plan":
+                    journal["stages"][stage_key] = {**plan_entry, "workspace_stage_id": f"code:{stage_key}"}
+                else:
+                    journal["stages"]["plan"] = plan_entry
+                store.set_setting(checkpoint, journal)
+                operation = journal["stages"][stage_key]["native_operation_id"]
+                probe = mock.Mock(return_value={
+                    "status": "completed", "native_operation_id": operation, "calls": 1,
+                    "output": output,
+                    "usage_cost": {"provider": "openai", "total_cost_usd": "0.125", "usage": {"input_tokens": 12}},
+                })
+                with mock.patch.object(store, "put_blob") as put_blob:
+                    held = reconcile_staged_workflow(store, **args, original_status_probe=probe)
+                put_blob.assert_not_called()
+                self.assertEqual((held["status"], held["reconciled"]), ("held", True))
+                settled = store.setting(checkpoint)["stages"][stage_key]
+                self.assertEqual(settled["acknowledgment_state"], "acknowledged")
+                self.assertNotIn("wire_blob_sha", settled)
+                self.assertNotIn(secret, repr(store.setting(checkpoint)))
+                for blob in (store.root / "blobs").rglob("*") if (store.root / "blobs").exists() else ():
+                    if blob.is_file():
+                        self.assertNotIn(secret.encode(), blob.read_bytes())
+
+    def _scope_for(self, store, run_id):
+        return provider_session(store, run_id=run_id, adapter=self.adapter, limits=LIMITS)
+
+    def test_standalone_invoke_committed_stage_normalizes_unproven_not_sent_to_unknown(self):
+        journal = {"run_id": str(uuid.uuid4()), "stages": {"plan": {"workspace_stage_id": "code:plan"}}}
+        unproven = CodeSenseiError("stage_output_invalid", "Malformed response", effect_outcome="not_sent")
+        with mock.patch.object(staged_runner, "_invoke_stage", side_effect=unproven), \
+                self.assertRaises(CodeSenseiError) as caught:
+            staged_runner._invoke_committed_stage(
+                self.store, journal, "plan", attempt_id="op:plan:0", stage_executor=None,
+            )
+        self.assertEqual(caught.exception.code, "stage_output_invalid")
+        self.assertEqual(caught.exception.effect_outcome, "unknown")

@@ -339,10 +339,17 @@ def _qa_failure(subject, reference, observed, report):
     if not _same_json(check, trusted_check) or check["status"] != "failed" or check["reason"] != "expected_mismatch":
         _refuse("repair_finding_unavailable")
     payload = check["observed"]
-    location = payload.get("location", {"path": payload.get("repair_path")}) if type(payload) is dict else {}
+    if type(payload) is dict:
+        location = {"path": payload.get("repair_path")}
+        anchor = payload.get("location")
+        if type(anchor) is dict:
+            # An explicit path still has to pass normal path and scope checks.
+            location.update(anchor)
+    else:
+        location = {}
     expected = check["expected"]
     fingerprint = _assertion_fingerprint(
-        [contract["obligation_id"]], location if type(location) is dict else {}, expected, payload,
+        [contract["obligation_id"]], location, expected, payload,
         mismatch_reason="repair_finding_unavailable",
         repair_path_is_anchor=True,
     )

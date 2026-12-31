@@ -120,12 +120,25 @@ def _summary(grant: dict) -> dict:
             "paths": sum(len(paths) for paths in grant["paths"].values())}
 
 
-def _artifact_status(artifact: IndexArtifact, *, grant: dict, roots: dict, mode: str) -> dict:
+def _artifact_status(
+    artifact: IndexArtifact, *, grant: dict, roots: dict, mode: str,
+    effect_outcome: str = "not_sent",
+) -> dict:
     if not isinstance(artifact, IndexArtifact):
-        raise _error("invalid", "The index client returned an invalid artifact.")
-    report = verify_snapshot(artifact.raw, grant=grant, roots=roots)
+        raise _error("invalid", "The index client returned an invalid artifact.",
+                     effect_outcome=effect_outcome)
+    try:
+        report = verify_snapshot(artifact.raw, grant=grant, roots=roots)
+    except CodeSenseiError as exc:
+        if effect_outcome == "unknown" and exc.effect_outcome == "not_sent":
+            raise CodeSenseiError(
+                exc.code, exc.message, exit_code=exc.exit_code,
+                retryable=exc.retryable, effect_outcome="unknown", recovery=exc.recovery,
+            ) from None
+        raise
     if report["status"] not in {"verified", "incomplete"}:
-        raise _error(report["status"], "The snapshot could not be admitted by the local reader.")
+        raise _error(report["status"], "The snapshot could not be admitted by the local reader.",
+                     effect_outcome=effect_outcome)
     stamp = artifact.observed_mtime_ns
     age = max(0, (time.time_ns() - stamp) // 1_000_000_000) if type(stamp) is int and stamp >= 0 else None
     return {**report, "mode": mode, "snapshot_digest": grant["snapshot_digest"],
@@ -134,16 +147,21 @@ def _artifact_status(artifact: IndexArtifact, *, grant: dict, roots: dict, mode:
 
 
 def _invoke(client: ContextIndexClient | None, operation: str, query: IndexQuery) -> IndexArtifact | None:
+    started = False
     try:
         method = getattr(client, operation, None)
         if callable(method):
-            return method(deepcopy(query))
+            copied = deepcopy(query)
+            started = True
+            return method(copied)
     except CodeSenseiError as exc:
         outcome = exc.effect_outcome if exc.effect_outcome in {"not_sent", "unknown", "confirmed"} else "unknown"
         raise _error("unavailable", f"The local index {operation} could not complete.",
                      effect_outcome=outcome) from None
     except (AttributeError, OSError, TypeError, ValueError):
-        pass
+        outcome = "unknown" if started and operation == "build" else "not_sent"
+        raise _error("unavailable", f"The local index {operation} could not complete.",
+                     effect_outcome=outcome) from None
     raise _error("unavailable", f"The local index {operation} could not complete.") from None
 
 
@@ -221,7 +239,10 @@ def context_index_maintenance(
     built = _invoke(client, "build", q)
     if built is None:
         return {"status": "built", "mode": "no_cache" if no_cache else "client", "scope": _summary(q.grant)}
-    return _artifact_status(built, grant=q.grant, roots=q.roots, mode="no_cache" if no_cache else "client")
+    return _artifact_status(
+        built, grant=q.grant, roots=q.roots, mode="no_cache" if no_cache else "client",
+        effect_outcome="unknown",
+    )
 
 
 def read_index_input(path: str | Path) -> IndexArtifact:

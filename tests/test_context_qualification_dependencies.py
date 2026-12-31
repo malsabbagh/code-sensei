@@ -553,3 +553,37 @@ class ContextQualificationDependencyTests(unittest.TestCase):
             {"case": "H01-band", "scope": "full", "reason": "b"},
             report["regressions"],
         )
+
+    def test_standalone_environment_rejects_importable_sensei_core_without_dist_info(self):
+        import importlib.metadata as metadata
+        import importlib.util
+        import types
+
+        from evaluation import context_trial as trial
+
+        def missing_core(name):
+            raise metadata.PackageNotFoundError(name)
+
+        with (
+            patch.object(trial, "_distribution", return_value="1.0.0"),
+            patch.object(trial.metadata, "distribution", side_effect=missing_core),
+            patch.object(trial.metadata, "version", return_value="1.0.0"),
+            patch.object(trial, "git", return_value=b"git version 2.0"),
+        ):
+            with patch.dict(sys.modules, {"sensei_core": types.ModuleType("sensei_core")}):
+                with self.assertRaisesRegex(RuntimeError, "trial_standalone_contains_core"):
+                    trial._environment(False)
+
+            without_core = {k: v for k, v in sys.modules.items() if k != "sensei_core"}
+            with (
+                patch.dict(sys.modules, without_core, clear=True),
+                patch.object(importlib.util, "find_spec", return_value=object()),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "trial_standalone_contains_core"):
+                    trial._environment(False)
+
+            with (
+                patch.dict(sys.modules, without_core, clear=True),
+                patch.object(importlib.util, "find_spec", return_value=None),
+            ):
+                self.assertIsNone(trial._environment(False)["sensei_core"])

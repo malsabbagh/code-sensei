@@ -506,3 +506,27 @@ class SemanticControls(unittest.TestCase):
             measure_wire=lambda sources: sum(len(row["content"].encode()) for row in sources),
         )
         self.assertEqual((stale.status, stale.reason, stale.paths), ("hold", "stale", ()))
+
+    def test_replay_handles_stage_input_capacity_from_single_mandatory_measurement(self):
+        from evaluation.fixtures import CASES
+
+        h09 = next(case for case in CASES if case.id == "H09-capacity")
+        original_measure = self.evaluation.measure
+        h09_calls = []
+
+        def measure_with_capacity_refusal(role, max_attempts, request, sources):
+            if request.task == h09.task and request.max_input_bytes == h09.wire_limit:
+                h09_calls.append(tuple(entry.path for entry in sources))
+                raise CodeSenseiError("stage_input_capacity", "synthetic capacity limit")
+            return original_measure(role, max_attempts, request, sources)
+
+        with patch.object(self.evaluation, "measure", side_effect=measure_with_capacity_refusal):
+            evaluation = self.evaluation.replay()
+
+        self.assertEqual(len(h09_calls), 2)  # once for lexical, once for semantic
+        for method in ("lexical", "semantic"):
+            cases = {row["case"]: row for row in evaluation["methods"][method]["cases"]}
+            row = cases["H09-capacity"]
+            self.assertEqual((row["outcome"], row["preflight"]), ("hold", "stage_input_capacity"))
+            self.assertEqual((row["preview"]["status"], row["preview"]["reason"]), ("hold", "capacity"))
+            self.assertIsNone(row["preview"]["wire_bytes"])

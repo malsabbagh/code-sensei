@@ -1034,9 +1034,7 @@ def run_once(store, provider, *, request, output, key,
         if any(item is None for item in expected):
             _fail("provider_approval_mismatch", "A selected fixture requires both prepared and configured digests.")
         _check_approval(expected, plan["digest"], config["digest"], reserved=False)
-        _require_available_claim(store, plan, task=request["task"])
         fixture_deadline = int(time.time() * 1000) + 1000 * config["limits"]["attempt_seconds"]
-        _check_retained_legacy_claims(store, plan, deadline_ms=fixture_deadline)
 
     with store.transaction() as db:
         previous = store.setting(name)
@@ -1044,6 +1042,8 @@ def run_once(store, provider, *, request, output, key,
             _check_handoff(handoff_digest, expected, None)
             _check_approval(expected, plan["digest"], config["digest"], reserved=False)
             _require_available_claim(store, plan, task=request["task"])
+            if exchange is not None:
+                _check_retained_legacy_claims(store, plan, deadline_ms=fixture_deadline)
             reservation = {"operation_key": key, "payload_digest": payload, "run_id": identifier(),
                            "configuration_digest": config["digest"], "plan_digest": plan["digest"],
                            "deadline_ms": fixture_deadline or int(time.time() * 1000) + 1000 * config["limits"]["attempt_seconds"]}
