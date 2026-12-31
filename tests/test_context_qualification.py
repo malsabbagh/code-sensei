@@ -572,6 +572,24 @@ class ContextQualificationTests(unittest.TestCase):
 
                 with patch("code_sensei.staged_runner._format_stage_prompt", side_effect=faulty_renderer):
                     result = trial._privacy_control(Path(scratch).resolve(), selected=False)
+                # The native envelope check rejects both mutations before any
+                # final-wire observation. Neither property can be attested.
+                self.assertEqual(result, {"passed": False, "marker_retained": False,
+                                          "canary_removed": False, "count": 0})
+
+            # Exercise each independent privacy check after a valid projection.
+            with self.subTest(observer=bad), tempfile.TemporaryDirectory() as scratch:
+                observe = trial._observe
+
+                def mutate_observation(*args, on_final_wire, **kwargs):
+                    def inspect(wire, count):
+                        on_final_wire(change(wire.decode("utf-8")).encode("utf-8"), count)
+
+                    return observe(*args, on_final_wire=inspect, **kwargs)
+
+                with patch.object(trial, "_observe", side_effect=mutate_observation):
+                    result = trial._privacy_control(Path(scratch).resolve(), selected=False)
+                self.assertGreater(result["count"], 0)
                 self.assertFalse(result["passed"])
                 self.assertFalse(result[bad])
                 self.assertTrue(result[good])
