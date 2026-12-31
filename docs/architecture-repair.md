@@ -66,6 +66,66 @@ jq '.data.qa' candidate.json > qa-handoff.json
 
 One [story route](story-routing.md) reserves one attempt of three controller call units. The [staged runner](staged-workflow.md) plans, codes once and self-reviews with a 120-second limit per call and zero repair iterations. These limits do not cap vendor retries, tokens or charges. The gate rechecks the approved input and source before each outbound stage. Only one literal, existing text file up to 64 KiB can be modified. No add, move, delete, rename, path alias, policy document or declared check edit. Use a separately authorized policy process for intentional evolution. The [portable inventory](portable-v2-and-ports.md) holds sources above 4,096 entries, 8 MiB per file or 64 MiB total, and rejects unsupported modes and dirty files. Strict JSON inputs have a 1 MiB bound. Nothing is silently truncated.
 
+## Opt-in retry feasibility
+
+Select `--retry-mode full --retry-evidence retry-evidence.json` alongside the
+same preview and run inputs shown above. An authorized local adapter can supply
+the evidence as a closed JSON record:
+
+```json
+{
+  "schema": "sensei.code.retry-evidence/1.0",
+  "rule_id": "RESILIENCE-001",
+  "policy_sha256": "<canonical retry policy SHA-256>",
+  "report_digest": "<standalone report_digest>",
+  "snapshot_sha256": "<canonical request snapshot vector SHA-256>",
+  "expires_at": "2099-01-01T00:00:00Z",
+  "ordered_attempts": [
+    {"layer": "gateway", "normalized_attempts": 3},
+    {"layer": "service", "normalized_attempts": 3},
+    {"layer": "http-client", "normalized_attempts": 3}
+  ]
+}
+```
+
+Use a short expiry for a real grant. Canonical hashes use sorted compact
+UTF-8 JSON with no trailing newline, as implemented by
+`code_sensei.architecture_evidence.h`. Pass the approved full baseline,
+standalone report, and every repository pin to the native reader. Code
+compares each factor against the Git-anchored report and independently
+recalculates the projected bound and obligations. Attempts include the
+initial call. The evidence document conveys facts. The plan, exact preview
+approval and repository checks still grant and constrain the work.
+
+A full preview with 27 → 9 under limit 3 holds before route selection, attempt
+reservation or any provider launch. The preview identifies the gateway and
+the requirement for separate authority. An unknown bound or a missing peer
+factor asks for evidence rather than authorizing a retry. A 9 → 3 projection
+can proceed through the normal plan and approval. To check an aligned rule
+for a no-change recommendation, omit `--finding` and supply its exact
+report and retry evidence. A verified 3 → 3 complete path returns `no_change`
+with an empty proposed scope. The operator preview omits local repository
+paths and peer source.
+
+For a separately approved service-only experiment, use `--retry-mode partial`
+on a new key, with the same evidence and a normal plan. Review its preview,
+including the residual obligations, then supply **both** the ordinary
+`--approve` digest and `--approve-partial PARTIAL_INTENT_SHA256` from that
+partial preview. Code admits only the original target file. It retains the
+remaining obligations and requires the original developer checks and frozen
+QA oracle. A failed end-to-end check can still reject the partial candidate.
+Independent Review and QA remain required for any compliance claim.
+
+The planner, coder and self-reviewer receive the approved operation, owner,
+layer counts, limit and projected bound in the existing task goal. The
+worker's read and write scopes remain the one target file. The approved
+snapshot, finding, report, policy, mode and evidence file are bound to the
+run. Exact run replay rechecks the inputs and current Git source and
+returns zero new calls. Use `read` for offline history after sources or
+grants move. Omit both retry flags for new jobs to use the existing
+standalone repair workflow. This adapter and its conformance tests work
+without installing another package.
+
 ## Observe independent results
 
 ReviewSensei's `--verify` rebuilds one snapshot at a time. Code compares the two standalone reports, including each retry layer's evidence and the attempt bound. All required QA check IDs and expected values must match across phases.

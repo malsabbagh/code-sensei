@@ -377,6 +377,14 @@ class Architecture(unittest.TestCase):
         self.assertEqual(self.cli("run", *args[:-1], "0"*64, ok=False)["code"], "operation_key_conflict")
         self.assertEqual(len(self.calls.read_text().splitlines()), 3)
 
+    def test_requested_retry_capability_refuses_without_evidence_before_reservation(self):
+        args = self.prepare()
+        refusal = self.cli("run", *args, "--retry-mode", "full", ok=False)
+        self.assertEqual(refusal["code"], "architecture_retry_evidence_required")
+        self.assertFalse(self.calls.exists())
+        with Store(self.state, _existing_only=True) as store:
+            self.assertFalse(store.has_unexpected_settings(set()))
+
     def test_unknown_dispatch(self):
         args = self.prepare(manager=True)
         (self.calls.parent / "interrupt").touch()
