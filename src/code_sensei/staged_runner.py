@@ -4936,10 +4936,10 @@ def _run_staged_workflow(
                     last_repair_trigger = "self_review_and_check_failure"
                 elif repairable_mandatory_failures:
                     last_repair_trigger = "independent_check_failure"
-                elif peer_references:
-                    last_repair_trigger = "verified_peer_failure"
-                else:
+                elif sr_repair_needed:
                     last_repair_trigger = "self_review_findings"
+                else:
+                    last_repair_trigger = None
                 if selected_execution is not None and attempt >= repair_limit:
                     repair_needed = True
                     repair_blocked_reason = "repair_budget_exhausted"
@@ -4970,6 +4970,8 @@ def _run_staged_workflow(
                         repair_needed = True
                         repair_blocked_reason = repair_decision.reason
                         break
+                    if peer_references and not repairable_mandatory_failures:
+                        last_repair_trigger = "verified_peer_failure"
                     repair_signature = repair_decision.signature
                     repair_priority_paths = repair_decision.priority_paths
                     native_diagnostic = _repair_diagnostic(
