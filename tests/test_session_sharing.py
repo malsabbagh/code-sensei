@@ -296,10 +296,49 @@ class SessionSharingTests(unittest.TestCase):
         self.assertEqual(ledger.entries(), ())
 
     @unittest.skipUnless(os.name == "posix", "Requires POSIX file locking")
+    def test_privacy_grant_withdrawn_during_ledger_refresh_refuses_export(self):
+        data = b"clean handoff text"
+        ledger = self._durable_ledger()
+        backend = Mock()
+        backend.sanitize.side_effect = lambda packet, *, native_action: packet
+        original_refresh = ledger._refresh
+        receipt_verified = withdrawn = False
+
+        def require_clean(packet, *, policy, native_action):
+            nonlocal receipt_verified
+            if packet.get("kind") == "authorized_session_export":
+                receipt_verified = True
+
+        def refresh():
+            nonlocal withdrawn
+            original_refresh()
+            if receipt_verified:
+                withdrawn = True
+
+        with (
+            patch.object(ledger, "_refresh", refresh),
+            outbound_privacy(nullcontext(backend), require_clean=require_clean,
+                              authorize=lambda _channel, _destination: not withdrawn),
+            self.assertRaises(CodeSenseiError) as refused,
+        ):
+            export_selected(
+                policy=SharingPolicy(enabled=True, approved_destinations=frozenset({"dest-alpha"})),
+                grant=_grant(data), payloads={"art-1": data}, target_cli_name="claude-code",
+                target_cli_version="2.0.0", requested_destination="dest-alpha", requested_owner="owner-alice",
+                worker_id="worker-1", ownership=SessionOwnershipRegistry(), ledger=ledger, now_utc=_NOW,
+            )
+
+        self.assertTrue(withdrawn)
+        self.assertEqual(refused.exception.code, "outbound_privacy_grant_changed")
+        self.assertEqual(refused.exception.effect_outcome, "not_sent")
+        self.assertEqual(SharingLedger(ledger_path=ledger._ledger_path).entries(), ())
+
+    @unittest.skipUnless(os.name == "posix", "Requires POSIX file locking")
     def test_final_privacy_authorization_can_revoke_the_ledger_grant(self):
         data = b"clean handoff text"
         grant = _grant(data)
         ledger = self._durable_ledger()
+        other_writer = SharingLedger(ledger_path=ledger._ledger_path)
         backend = Mock()
         backend.sanitize.side_effect = lambda packet, *, native_action: packet
         real_lock = ledger._locked
@@ -326,10 +365,11 @@ class SessionSharingTests(unittest.TestCase):
 
         def authorize(_channel, _destination):
             nonlocal receipt_checks
+            self.assertFalse(writer_held, "Authorization ran under the ledger writer lock")
             if receipt_verified:
                 receipt_checks += 1
                 if receipt_checks == 2:
-                    ledger.revoke(grant, revoked_by="owner-alice", reason="withdrawn", at=_CREATED)
+                    other_writer.revoke(grant, revoked_by="owner-alice", reason="withdrawn", at=_CREATED)
             return True
 
         with (

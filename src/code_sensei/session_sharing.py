@@ -205,14 +205,13 @@ class SharingLedger:
         self._ledger_path = Path(ledger_path) if ledger_path is not None else None
         self._entries: list[LedgerEntry] = []
         self._revoked: dict[str, dict[str, str]] = {}
-        if self._ledger_path is not None and self._ledger_path.exists():
-            self._load()
+        self._refresh()
 
-    def _load(self) -> None:
-        assert self._ledger_path is not None
+    def _load(self) -> tuple[list[LedgerEntry], dict[str, dict[str, str]]]:
+        if self._ledger_path is None or not self._ledger_path.exists():
+            return self._entries, self._revoked
         raw = json.loads(self._ledger_path.read_text(encoding="utf-8"))
-        self._revoked = dict(raw.get("revoked", {}))
-        self._entries = [
+        entries = [
             LedgerEntry(
                 entry_id=item["entry_id"],
                 event=item["event"],
@@ -228,6 +227,7 @@ class SharingLedger:
             )
             for item in raw.get("entries", [])
         ]
+        return entries, dict(raw.get("revoked", {}))
 
     def _persist(self) -> None:
         if self._ledger_path is None:
@@ -249,8 +249,16 @@ class SharingLedger:
         os.replace(tmp_path, self._ledger_path)
 
     def _refresh(self) -> None:
-        if self._ledger_path is not None and self._ledger_path.exists():
-            self._load()
+        self._entries, self._revoked = self._load()
+
+    def _generation(self) -> tuple[int, int, int, int, int] | None:
+        if self._ledger_path is None:
+            return None
+        try:
+            info = self._ledger_path.stat()
+        except FileNotFoundError:
+            return None
+        return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
     @contextmanager
     def _locked(self, *, blocking: bool = True) -> Iterator[bool]:
@@ -277,17 +285,20 @@ class SharingLedger:
             os.close(fd)
 
     @contextmanager
-    def _lock_for_export(self, verified: VerifiedPacket, packet: dict[str, Any]) -> Iterator[None]:
+    def _lock_for_export(self, grant_id: str, verified: VerifiedPacket, packet: dict[str, Any]) -> Iterator[None]:
         while True:
-            # Authorization can write to this ledger. If the writer lock is
-            # busy, wait for it to clear and obtain fresh authorization.
+            with self._locked():
+                self._refresh()
+                if grant_id in self._revoked:
+                    refuse("execution_sharing_unauthorized", "Session sharing grant has been revoked.")
+                generation = self._generation()
+            # The authorizer can write to this ledger. Confirm outside the lock
+            # and retry any wait or change before using the refreshed state.
             verified.confirm(packet)
             with self._locked(blocking=False) as acquired:
-                if acquired:
+                if acquired and self._generation() == generation:
                     yield
                     return
-            with self._locked():
-                pass
 
     def record(
         self,
@@ -337,9 +348,9 @@ class SharingLedger:
         prepared = (
             _prepare_export(entry) if event == "exported" and _prepare_export is not None else None
         )
-        lock = self._locked() if prepared is None else self._lock_for_export(*prepared)
+        lock = self._locked() if prepared is None else self._lock_for_export(grant_id, *prepared)
         with lock:
-            if _refresh_first or event == "exported":
+            if prepared is None and (_refresh_first or event == "exported"):
                 self._refresh()
             if event == "exported":
                 if grant_id in self._revoked:
@@ -400,16 +411,16 @@ class SharingLedger:
             return entry
 
     def is_revoked(self, grant_id: str) -> bool:
-        self._refresh()
-        return grant_id in self._revoked
+        _, revoked = self._load()
+        return grant_id in revoked
 
     @property
     def durable(self) -> bool:
         return self._ledger_path is not None and _fcntl is not None
 
     def entries(self) -> tuple[LedgerEntry, ...]:
-        self._refresh()
-        return tuple(self._entries)
+        entries, _ = self._load()
+        return tuple(entries)
 
 
 class SessionOwnershipRegistry:
