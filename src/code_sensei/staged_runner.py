@@ -6138,11 +6138,12 @@ def _reconcile_staged_workflow(
                     if integrated_reconciliation and isinstance(entry.get("native_operation_id"), str):
                         reconcile_original(store, run_id, entry["native_operation_id"], not_sent=True)
                 elif probe_status == "completed" and probe_res is not None and (
-                    protected_reconciliation or isinstance(probe_res.get("output"), dict)
+                    settlement_only or isinstance(probe_res.get("output"), dict)
                 ):
                     raw_calls = probe_res.get("calls")
                     exp_op_id = native_operation
                     got_op_id = probe_res.get("native_operation_id")
+                    settle_without_output = protected_reconciliation
                     if (
                         stage_name is None
                         or entry.get("dispatched") is not True
@@ -6159,21 +6160,25 @@ def _reconcile_staged_workflow(
                         probe_err = None
                         try:
                             validated_cost = _validate_usage_cost(probe_res.get("usage_cost", "unknown"), stage_name)
-                            # The protected path settles only the confirmed effect.
-                            # Artifact checks apply when a reusable receipt is staged.
-                            if not protected_reconciliation:
-                                probe_finish = _finish_reason(probe_res, "completed", allowed=_RECORDED_TERMINALS)
-                                validated_out = _normalize_and_validate_stage_output(
-                                    stage_name, probe_res["output"],
-                                    output_schema=ADVISORY_OUTPUT_WIRE_SCHEMA if advisory_spec is not None else None,
-                                )
-                                if advisory_spec is not None:
-                                    screen_sensitive(validated_out)
-                                validated_route = _validate_observed_route(
-                                    probe_res.get("observed_route", "unknown"), stage_name,
-                                )
                         except CodeSenseiError:
                             probe_err = "probe_output_invalid"
+                    if probe_err is None and not protected_reconciliation:
+                        try:
+                            probe_finish = _finish_reason(probe_res, "completed", allowed=_RECORDED_TERMINALS)
+                            validated_out = _normalize_and_validate_stage_output(
+                                stage_name, probe_res.get("output"),
+                                output_schema=ADVISORY_OUTPUT_WIRE_SCHEMA if advisory_spec is not None else None,
+                            )
+                            if advisory_spec is not None:
+                                screen_sensitive(validated_out)
+                            validated_route = _validate_observed_route(
+                                probe_res.get("observed_route", "unknown"), stage_name,
+                            )
+                        except CodeSenseiError:
+                            if integrated_reconciliation:
+                                settle_without_output = True
+                            else:
+                                probe_err = "probe_output_invalid"
                     if probe_err is not None:
                         _ckpt_record(
                             store,
@@ -6205,8 +6210,6 @@ def _reconcile_staged_workflow(
                             "reconciled": False,
                         }
                     if protected_reconciliation:
-                        # Settle the original effect without retaining unscreened model
-                        # output or creating a receipt that could authorize continuation.
                         provider = stage_providers[stage_name]
                         if type(validated_cost) is dict and validated_cost.get("provider") == provider:
                             counts = validated_cost.get("usage", {})
@@ -6220,6 +6223,8 @@ def _reconcile_staged_workflow(
                             }
                         else:
                             validated_cost = "unknown"
+                    if settle_without_output:
+                        # Keep the confirmed effect and usage without a reusable output.
                         stages[stage_key] = _ckpt_record(
                             store, journal, stage_key,
                             workspace_stage_id=entry.get("workspace_stage_id", f"code:{stage_key}"),
@@ -6228,8 +6233,10 @@ def _reconcile_staged_workflow(
                             native_operation_id=exp_op_id, dispatched=True,
                             counter_inc={"model_calls": raw_calls},
                             extra={"calls": raw_calls, "usage_cost": validated_cost},
-                            drop_keys=("reason",),
+                            drop_keys=("reason", "wire_blob_sha", "completion_digest", "finish_reason", "observed_route"),
                         )
+                        if not protected_reconciliation and isinstance(exp_op_id, str):
+                            reconcile_original(store, run_id, exp_op_id, not_sent=False, usage=validated_cost)
                         continue
                     wire_sha = store.put_blob(stage_wire_bytes(validated_out), media_type="application/json")["sha256"]
                     entry = _ckpt_record(
