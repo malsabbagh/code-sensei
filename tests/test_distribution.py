@@ -52,6 +52,23 @@ class ReviewArchiveTests(unittest.TestCase):
 class QualificationShardTests(unittest.TestCase):
     """The final gate must fail closed when a shard result is incomplete."""
 
+    def test_dependency_comparison_runs_only_in_the_producer(self):
+        root = Path(__file__).resolve().parents[1]
+        name = 'test_context_qualification_dependencies'
+        path = root / 'tests' / (name + '.py')
+        spec = importlib.util.spec_from_file_location(name, path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        loader = unittest.TestLoader()
+        producer = loader.loadTestsFromModule(module)
+        self.assertGreater(producer.countTestCases(), 0)
+        with mock.patch.object(module, '__file__', str(root / 'installed-tests' / path.name)):
+            self.assertEqual(loader.loadTestsFromModule(module).countTestCases(), 0)
+        installed = 'test_example.InstalledTests.test_reader'
+        suite = unittest.TestSuite([producer, mock.Mock(**{'id.return_value': installed})])
+        with mock.patch.object(unittest.TestLoader, 'discover', return_value=suite):
+            self.assertEqual(self.shards.discover_inventory(root), [installed])
+
     def test_all_repository_behavior_tests_are_packaged_in_harness(self):
         root = Path(__file__).resolve().parents[1]
         inventory = auditor.load_inventory(root)
