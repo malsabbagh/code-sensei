@@ -24,7 +24,9 @@ Pass `--code-revision` and `--core-revision` with the 40-character revisions
 from the wheel producer if available. Code compares the supplied wheel hashes
 to the exact installed inputs. A source revision is caller-supplied build
 provenance. Omit both Core flags to measure standalone behavior only. The
-runner validates the installed CLI version and ignores ambient Python paths.
+runner invokes `code-sensei --version` through the trial environment's installed
+launcher and checks it against the wheel's version. The trial ignores ambient
+Python paths.
 Use trusted product and dependency wheels and a trusted Git executable.
 The trial exercises local fixture planning with zero model calls. A best-effort
 Python audit hook rejects socket activity and unexpected subprocesses after
@@ -44,11 +46,13 @@ the selected inventory and its scripted candidates. Native ranker refusals
 remain holds, with no simulated send or full-scope fallback. The native
 planner must report missing evidence for H08 and capacity for H09. A hold
 with the wrong reason is a regression even if the scripted outcome matches.
+Every ready full-mode native packet must include all authorized pinned files.
 
 The report includes frozen baseline integrity, per-case input fingerprints,
 wire and source bytes, cache work and elapsed time, first-attempt and verified
 outcomes, correct and false holds, omissions, and simulated repair and usage
-counts. Simulated spend includes failed attempts. An unavailable charge makes
+counts. The comparison checks simulated call counts and spend independently.
+Simulated spend includes failed attempts. An unavailable charge makes
 the aggregate cost unavailable. Live cost remains unmeasured. Planner wire
 bytes are final offline render sizes. Simulated stage bytes come from the frozen
 fixture envelope. Compare each measure within its own pair.
