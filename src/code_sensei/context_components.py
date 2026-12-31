@@ -207,8 +207,11 @@ def preview_component(
         value = _payload(raw, pin, subject)
         files = _files(value["files"], subject)
         _links(value["links"], files, native_links)
-        if any(path not in files or files[path]["coverage"] != "covered"
-               for path in subject["candidates"] if _language(path) in required_languages):
+        present = {_language(path) for path in subject["candidates"]}
+        if not required_languages <= present or any(
+            path not in files or files[path]["coverage"] != "covered"
+            for path in subject["candidates"] if _language(path) in required_languages
+        ):
             raise _Hold("language_coverage")
         order = _selection(subject, native, value["order"])
         _require(all(path in files for path in order), "missing_evidence")
