@@ -21,6 +21,7 @@ import time
 from .artifact_io import _parent, _unchanged_directories, read_regular, stage_regular
 from .configured_selection import PLAN_FORMAT
 from .errors import CodeSenseiError
+from .local_provider_artifacts import _projected_git_objects
 from .local_provider_tasks import task_limits_for, validate_plan
 from .process import ProcessBoundaryError, fingerprint, run_bounded
 from .validation import canonical_bytes, digest
@@ -318,8 +319,6 @@ def _observe(plan, workspace, control, work_fd, control_fd, executable, *, deadl
             or canonical_bytes(before) != canonical_bytes(_inventory(work_fd))):
         _fail()
     if plan["format"] == PLAN_FORMAT:
-        from .local_provider_runtime import _projected_git_objects
-
         blobs, trees = _projected_git_objects({
             path: snapshot for path, (_, snapshot) in _selected(plan).items() if snapshot is not None
         })

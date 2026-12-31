@@ -19,7 +19,7 @@ import uuid
 from .artifact_io import read_regular, _parent, _unchanged_directories
 from . import configured_selection
 from .errors import CodeSenseiError
-from .local_provider_artifacts import _blob, proposal_shapes, validate_response
+from .local_provider_artifacts import _projected_git_objects, proposal_shapes, validate_response
 from .local_sanitizer import privacy_task
 from .outbound_privacy import refuse_opaque_outbound
 from .provider_contracts import refuse_unintegrated_provider
@@ -206,40 +206,6 @@ def _observe_request(config, request, *, session, mode, measurements=None):
         artifact_format=request.get("artifact_format", "file-replacements/1"),
         sanitization_mode=sanitization_mode, sanitization_session=session, task_limits=request.get("task_limits"),
         context_selection=request.get("context_selection"), _measurements=measurements)
-
-
-def _projected_git_objects(files):
-    """Return distinct (blob_oids, tree_oids) for the projected Git snapshot."""
-    entries = {"": []}
-    subdirs = {"": set()}
-    blobs = set()
-    for path, snapshot in files.items():
-        oid = _blob(snapshot["content"].encode("utf-8"))
-        blobs.add(oid)
-        parent, _, name = path.rpartition("/")
-        raw_name = name.encode("utf-8")
-        entries.setdefault(parent, []).append(
-            (raw_name, snapshot["git_mode"].encode("ascii"), raw_name, oid)
-        )
-        while parent:
-            grandparent, _, dirname = parent.rpartition("/")
-            entries.setdefault(parent, [])
-            subdirs.setdefault(parent, set())
-            subdirs.setdefault(grandparent, set()).add((dirname, parent))
-            parent = grandparent
-    tree_oid_by_dir = {}
-    trees = set()
-    for directory in sorted(entries, key=lambda item: (bool(item), item.count("/")), reverse=True):
-        children = entries[directory]
-        for dirname, child_path in subdirs.get(directory, ()):
-            raw_name = dirname.encode("utf-8")
-            children.append((raw_name + b"/", b"40000", raw_name, tree_oid_by_dir[child_path]))
-        body = b"".join(mode + b" " + name + b"\0" + bytes.fromhex(oid)
-                        for _, mode, name, oid in sorted(children))
-        oid = hashlib.sha1(b"tree " + str(len(body)).encode("ascii") + b"\0" + body).hexdigest()
-        tree_oid_by_dir[directory] = oid
-        trees.add(oid)
-    return blobs, trees
 
 
 def _workspace_entry_floor(plan, *, limit=None):

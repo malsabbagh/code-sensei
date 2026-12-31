@@ -50,7 +50,7 @@ class ConfiguredVisibilityTests(unittest.TestCase):
         self.addCleanup(self.service.close)
         environment = patch.dict(os.environ, {key: value for key, value in os.environ.items()
             if not key.startswith(("GIT_", "SENSEI_")) and key != "CODEX_HOME"}
-            | {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}, clear=True)
+            | {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_ATTR_NOSYSTEM": "1"}, clear=True)
         environment.start()
         self.addCleanup(environment.stop)
         # A clock-dependent commit ID can contain a card-like run of digits.
@@ -78,7 +78,8 @@ class ConfiguredVisibilityTests(unittest.TestCase):
         self.calls = []
 
     def git(self, directory, *args, required=True, raw=False):
-        cmd = ["git", "-c", "core.hooksPath=" + os.devnull, "-c", "commit.gpgSign=false", "-C", str(directory), *args]
+        cmd = ["git", "-c", "core.hooksPath=" + os.devnull, "-c", "commit.gpgSign=false",
+               "-c", "core.attributesFile=" + os.devnull, "-C", str(directory), *args]
         result = subprocess.run(cmd, capture_output=True, check=required, timeout=12)
         if raw:
             return result.stdout
