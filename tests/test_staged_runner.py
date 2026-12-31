@@ -3073,10 +3073,10 @@ runpy.run_module("code_sensei.staged_api", run_name="__main__")
         repo, base = _init_repo(self.root, with_secret=True)
         executor = mock.Mock(side_effect=AssertionError("Reject mode must stop before model execution."))
         untrusted = mock.Mock(side_effect=CodeSenseiError("sanitization_rejected", "Synthetic executor refusal."))
-        for mode, stage_executor, expected in (
-            ("reject", None, ("not_sent", "not_started", "not_sent", "hold", False)),
-            ("reject", executor, ("dispatched_unacknowledged", "running", "unknown", "reconcile", True)),
-            ("sanitize-and-continue", untrusted,
+        for mode, stage_executor, effect, expected in (
+            ("reject", None, "not_sent", ("not_sent", "not_started", "not_sent", "hold", False)),
+            ("reject", executor, "not_sent", ("dispatched_unacknowledged", "running", "unknown", "reconcile", True)),
+            ("sanitize-and-continue", untrusted, "unknown",
              ("dispatched_unacknowledged", "running", "unknown", "reconcile", True)),
         ):
             with self.subTest(mode=mode, native=stage_executor is None):
@@ -3095,7 +3095,7 @@ runpy.run_module("code_sensei.staged_api", run_name="__main__")
                         stage_executor=stage_executor,
                     )
                 self.assertEqual((caught.exception.code, caught.exception.effect_outcome),
-                                 ("sanitization_rejected", "not_sent"))
+                                 ("sanitization_rejected", effect))
                 native.assert_not_called()
                 with Store(self.root / "state") as reopened:
                     stage = reopened.setting(_ckpt_key(run_id))["stages"]["plan"]
@@ -3148,16 +3148,28 @@ runpy.run_module("code_sensei.staged_api", run_name="__main__")
         checkpoint = _ckpt_key(run_id)
         original = self.store.setting(checkpoint)["stages"]["plan"]
         self.assertEqual(original["acknowledgment_state"], "dispatched_unacknowledged")
-        self.assertEqual(inspect_provider_usage(self.store, run_id)["held"], 1)
+        original_usage = inspect_provider_usage(self.store, run_id)
+        self.assertEqual(original_usage["held"], 1)
 
         probe = mock.Mock(return_value={"status": "not_sent", "native_operation_id": original["native_operation_id"]})
         with (Store(self.root / "state") as reopened,
               mock.patch.object(staged_api, "run_bounded") as dispatch):
             for _ in range(2):
+                held = reconcile_staged_workflow(reopened, **args)
+                self.assertEqual((held["status"], held["reason"], held["next_safe_action"], held["new_model_calls"]),
+                                 ("held", "original_provider_status_unknown", "hold", 0))
+                self.assertIs(held["reconciled"], False)
+                self.assertEqual((held["acknowledgment_state"], held["native_operation_id"]),
+                                 ("unknown", original["native_operation_id"]))
+                self.assertEqual(inspect_provider_usage(reopened, run_id), original_usage)
+            unresolved = reopened.setting(checkpoint)["stages"]["plan"]
+            self.assertEqual(unresolved["effect_certainty"], "unknown")
+            for _ in range(2):
                 held = reconcile_staged_workflow(reopened, **args, original_status_probe=probe)
                 self.assertEqual((held["status"], held["reason"], held["next_safe_action"], held["new_model_calls"]),
                                  ("held", "provider_contract_reconcile_original", "hold", 0))
-            probe.assert_called_once_with("plan", original)
+                self.assertIs(held["reconciled"], True)
+            probe.assert_called_once_with("plan", unresolved)
             dispatch.assert_not_called()
             settled = reopened.setting(checkpoint)["stages"]["plan"]
             self.assertEqual(
