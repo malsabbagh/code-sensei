@@ -22,6 +22,7 @@ Design invariants:
 """
 from __future__ import annotations
 
+import copy
 import functools
 from importlib import resources
 import re
@@ -543,6 +544,18 @@ class SanitizationSession:
         )
 
     __str__ = __repr__
+
+    def preview_copy(self) -> SanitizationSession:
+        """Fork the built-in task state without advancing its live allocator."""
+        if not self._is_builtin or self._restriction_hook is not None:
+            raise _unavailable("This sanitization backend does not support isolated stage previews.")
+        preview = copy.copy(self)
+        preview._allocator = copy.deepcopy(self._allocator)
+        preview._backend = _BuiltinOfflineBackend(preview._allocator)
+        preview._covered_paths = self._covered_paths.copy()
+        preview._limitations = self._limitations.copy()
+        preview._result_cache = self._result_cache.copy()
+        return preview
 
     @property
     def backend_name(self) -> str:
