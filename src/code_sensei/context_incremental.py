@@ -125,20 +125,8 @@ def _index_impact(
     client: ContextImpactClient | None, previous: dict, current: dict, access: IndexQuery, allowed: set[str],
     *, cache: IndexCache | None, protected_roots: tuple,
 ) -> tuple[str | None, IndexImpact | None, set[str]]:
-    features = getattr(client, "capabilities", None)
-    if client is None:
-        return "index_client_unavailable", None, set()
-    if not isinstance(features, frozenset) or IMPACT not in features:
-        return "index_client_incompatible", None, set()
     if allowed != set(current["candidates"]):
         return "projection_scope_changed", None, set()
-    if not access.no_cache:
-        if cache is None:
-            return "index_cache_unconfigured", None, set()
-        try:
-            access = replace(access, cache=_checked_cache(cache, access.roots, protected_roots=protected_roots))
-        except CodeSenseiError:
-            return "index_cache_unavailable", None, set()
     base = Revision(previous["base_commit"], previous["base_tree"])
     target = Revision(current["base_commit"], current["base_tree"])
     repo = current["repo"]
@@ -151,6 +139,20 @@ def _index_impact(
         except CodeSenseiError:
             return "base_inventory_unavailable", None, set()
     changed = {path for path in allowed if old.get(path) != new.get(path)}
+
+    # The native comparison also supplies diagnostics for cold selection.
+    if client is None:
+        return "index_client_unavailable", None, changed
+    features = getattr(client, "capabilities", None)
+    if not isinstance(features, frozenset) or IMPACT not in features:
+        return "index_client_incompatible", None, changed
+    if not access.no_cache:
+        if cache is None:
+            return "index_cache_unconfigured", None, changed
+        try:
+            access = replace(access, cache=_checked_cache(cache, access.roots, protected_roots=protected_roots))
+        except CodeSenseiError:
+            return "index_cache_unavailable", None, changed
     query = ImpactQuery(base, target, access)
     try:
         impact = getattr(client, "impact", None)
