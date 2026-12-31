@@ -16,7 +16,8 @@ from code_sensei.errors import CodeSenseiError
 from code_sensei.persona_workflow import resolve_effective_workflow_runtime
 from code_sensei.process import ProcessBoundaryError, fingerprint
 from code_sensei.provider_contracts import (
-    DispatchLimits, inspect_provider_usage, ledger_key, preflight_workflow, provider_session, stage_attempt,
+    DispatchLimits, inspect_provider_usage, ledger_key, preflight_workflow, provider_session,
+    reconcile_original, stage_attempt,
 )
 from code_sensei.staged_runner import _provider_resolution, reconcile_staged_workflow, run_staged_workflow
 from code_sensei.staged_workflow import STAGE_CONFIG_SCHEMA_V2
@@ -190,6 +191,16 @@ class CoreProviderTests(unittest.TestCase):
             transport.assert_not_called()
         report = inspect_provider_usage(self.store, self.run)
         self.assertEqual((report["not_sent"], report["held"], report["unknown_cost"]), (1, 1, 1))
+        reconcile_original(self.store, self.run, "after-send", not_sent=True)
+        corrected = inspect_provider_usage(self.store, self.run)
+        self.assertEqual(corrected["receipts"], report["receipts"])
+        self.assertEqual(corrected["effective_receipts"], [])
+        self.assertEqual(corrected["observed_units"], {})
+        self.assertEqual((corrected["measured_usd"], corrected["estimated_usd"]), ("0", "0"))
+        self.assertEqual((corrected["not_sent"], corrected["held"], corrected["unknown_cost"]), (2, 0, 0))
+        reconcile_original(self.store, self.run, "after-send", not_sent=True)
+        self.assertEqual(inspect_provider_usage(self.store, self.run), corrected)
+        self.assertEqual(peer.requests, [])
 
     def test_revocation_at_release_does_not_reach_http(self):
         peer = _HTTP()
@@ -234,6 +245,60 @@ class CoreProviderTests(unittest.TestCase):
         self.assertEqual(measured["source"], "provider")
         self.assertEqual(measured["units"], {"input": 10, "cached_input": 3, "output": 6, "reasoning": 2,
                                              "cached_in_input": True, "reasoning_in_output": True})
+
+    def test_reconciled_usage_uses_original_rates_and_survives_replay(self):
+        rates = {"version": 1, "rates": [{"provider": "openai", "model": MODEL, "currency": "USD",
+                                         "rate_version": "original-fixture-rate",
+                                         "per_token": {"input": "0.02", "cached_input": "0.01",
+                                                       "output": "0.05", "reasoning": "0.03"}}]}
+
+        def lost_response(*_args, on_spawn, **_kwargs):
+            on_spawn(None)
+            raise ProcessBoundaryError("fixture lost its response", effect_outcome="uncertain")
+
+        usage = {"provider": "openai", "usage": {"input_tokens": 10, "cached_input_tokens": 3,
+                                               "output_tokens": 6, "reasoning_tokens": 2}}
+        with self._scope(rates=rates):
+            route = self._native_descriptor()
+            with (
+                mock.patch.object(staged_api, "run_bounded", side_effect=lost_response) as exchange,
+                stage_attempt("ImplementationPlanner", "lost-response"),
+                self.assertRaises(CodeSenseiError),
+            ):
+                self._api(route)
+            exchange.assert_called_once()
+
+        before = inspect_provider_usage(self.store, self.run)
+        self.assertEqual((before["held"], before["unknown_cost"]), (1, 1))
+        with Store(self.root / "state") as reopened:
+            ledger = reopened.setting(ledger_key(self.run))
+            reference = ledger["rates_blob_sha256"]
+            self.assertEqual(reference, ledger["rates_sha256"])
+            saved_rates = reopened.get_blob(reference)
+            self.assertEqual(saved_rates, canonical_bytes(rates))
+            retained = reopened.blob_root / reference
+            retained.write_bytes(b'{"rates":[],"version":1}')
+            try:
+                with self.assertRaises(CodeSenseiError) as corrupt:
+                    reconcile_original(reopened, self.run, "lost-response", not_sent=False, usage=usage)
+                self.assertEqual(corrupt.exception.code, "provider_contract_rate_evidence_unavailable")
+                self.assertEqual(corrupt.exception.effect_outcome, "unknown")
+                self.assertEqual(inspect_provider_usage(reopened, self.run), before)
+            finally:
+                retained.write_bytes(saved_rates)
+
+            reconcile_original(reopened, self.run, "lost-response", not_sent=False, usage=usage)
+            after = inspect_provider_usage(reopened, self.run)
+            self.assertEqual((after["measured_usd"], after["estimated_usd"]), ("0", "0.43"))
+            self.assertEqual((after["held"], after["unknown_cost"], after["acknowledged"]), (0, 0, 1))
+            self.assertEqual(after["estimates"][0]["rate_version"], "original-fixture-rate")
+            self.assertEqual(after["observed_units"],
+                             {"input": 10, "cached_input": 3, "output": 6, "reasoning": 2})
+            self.assertEqual(after["receipts"][0], before["receipts"][0])
+            self.assertEqual(after["effective_receipts"], [after["receipts"][1]])
+            self.assertEqual(after["receipts"][1]["corrects"], before["receipts"][0]["event"])
+            reconcile_original(reopened, self.run, "lost-response", not_sent=False, usage=usage)
+            self.assertEqual(inspect_provider_usage(reopened, self.run), after)
 
     def test_native_cli_fixture_parity_and_live_gate(self):
         wire = json.dumps({"response": json.dumps({"summary": "synthetic reply"}),

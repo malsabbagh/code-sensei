@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from functools import partial
 from hashlib import sha256
 from pathlib import Path
 import contextlib
@@ -148,7 +149,7 @@ class ConfiguredVisibilityTests(unittest.TestCase):
         ).fetchone()
         self.assertEqual(rows[0], 0)
 
-    def inspect_and_reply(self, prompt, *, max_response_bytes):
+    def inspect_and_reply(self, prompt, *, max_response_bytes, expected_path="reference.txt"):
         self.calls.append(prompt)
         self.assertGreater(max_response_bytes, 0)
         packet = json.loads(prompt.split(b"\n", 1)[1])
@@ -161,6 +162,7 @@ class ConfiguredVisibilityTests(unittest.TestCase):
         for source_commit in (self.base, self.past):
             self.assertNotEqual(self.git(workspace, "cat-file", "-e", source_commit, required=False).returncode, 0)
         visible = packet["request"]["read_context"]
+        self.assertEqual(set(visible), {expected_path})
         for path, snapshot in visible.items():
             self.assertEqual((workspace / path).read_text(encoding="utf-8"), snapshot["content"])
             self.assertEqual(self.git(workspace, "show", f"HEAD:{path}"), snapshot["content"].strip())
@@ -220,7 +222,8 @@ class ConfiguredVisibilityTests(unittest.TestCase):
         request = self.choose(artifact_format="unified-diff/1", private=True)
         plan = self.prepare(request)
         self.assertNotIn(REFERENCE_MAIL, plan["read_context"]["private-reference.txt"]["content"])
-        with self.fixture(plan, self.inspect_and_reply):
+        inspect_prompt = partial(self.inspect_and_reply, expected_path="private-reference.txt")
+        with self.fixture(plan, inspect_prompt):
             result = self.execute(request, plan)
         self.assertEqual(result["proposal"]["artifact_format"], "unified-diff/1")
         self.assertTrue(result["proposal"]["manual_application_required"])
