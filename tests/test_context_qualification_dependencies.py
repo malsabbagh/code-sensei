@@ -1,0 +1,60 @@
+"""Source regression for dependency parity between installed context trials."""
+
+from contextlib import redirect_stdout
+from copy import deepcopy
+from io import StringIO
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+
+def load_tests(_loader, tests, _pattern):
+    return unittest.TestSuite() if Path(__file__).parent.name == "installed-tests" else tests
+
+
+class ContextQualificationDependencyTests(unittest.TestCase):
+    def test_dependency_drift_prevents_a_clean_comparison(self):
+        from evaluation import context_benchmark as benchmark
+        from evaluation import context_qualification as qualification
+        from evaluation.context_trial import planner_identity
+
+        stable = benchmark.benchmark()["stable"]
+        full = {
+            "mode": "full",
+            "benchmark": stable,
+            "controls": {},
+            "native": {row["id"]: {"regressions": [], "status": "ready"} for row in stable["cases"]},
+            "environment": {"dependencies": {"jsonschema": "4.26.0"}, "sensei_core": None},
+        }
+        selected = deepcopy(full)
+        selected["mode"] = "selected"
+        selected["environment"]["sensei_core"] = "0.1.0"
+        selected["controls"]["rollback_full"] = {
+            "passed": True,
+            "stable_sha256": benchmark.digest(stable),
+            "native_fingerprints": {case: benchmark.digest(planner_identity(native))
+                                    for case, native in full["native"].items()},
+        }
+        for version, status, code, regressions in (
+            ("4.26.0", "compared", 0, []),
+            ("4.27.0", "regression", 1, [{"scope": "selection", "reason": "dependency_versions_changed"}]),
+        ):
+            with self.subTest(version=version), TemporaryDirectory() as wheelhouse:
+                selected["environment"]["dependencies"]["jsonschema"] = version
+                output = StringIO()
+                with (patch.object(qualification, "_stage_wheel"),
+                      patch.object(qualification, "_trial", side_effect=[full, selected]),
+                      redirect_stdout(output)):
+                    observed = qualification.main([
+                        "--wheelhouse", wheelhouse,
+                        "--code-wheel", "code.whl", "--code-sha256", "a" * 64,
+                        "--core-wheel", "core.whl", "--core-sha256", "b" * 64,
+                    ])
+                report = json.loads(output.getvalue())
+                self.assertEqual(report["comparison_status"], status)
+                self.assertEqual(observed, code)
+                self.assertTrue(report["comparison"]["baseline_verified"])
+                self.assertEqual(report["comparison"]["regressions"], regressions)
+                self.assertEqual(report["decision"], "hold")
