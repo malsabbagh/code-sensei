@@ -5,6 +5,7 @@ import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from hashlib import sha256
+from itertools import pairwise
 from pathlib import Path
 
 from .context_contracts import ContextRequest, PinnedInventory, path_in_scope
@@ -248,6 +249,30 @@ def acceptance_identity(task_input):
     return digest(task_input["acceptance_criteria"], exclude_digest=False)
 
 
+def _surviving_source_floor(text: str, projected: str) -> int:
+    """Count aligned source lines without assuming the future alias registry."""
+    original_lines, projected_lines = text.split("\n"), projected.split("\n")
+    if len(original_lines) != len(projected_lines):
+        return 0
+
+    # A learned phone value can replace text across a newline between number
+    # groups. Digits elsewhere and quotes do not make a line span multiple lines.
+    phone_lines = set()
+    for index, (left, right) in enumerate(pairwise(original_lines)):
+        if re.search(r"[\d)]$", left) and re.match(r"\(?\d", right):
+            phone_lines.update((index, index + 1))
+
+    shortest_label = len("<<CS_SSN_1>>")
+    total = 0
+    for index, (before, after) in enumerate(zip(original_lines, projected_lines, strict=True)):
+        # Dense credentials can also span lines. An otherwise eligible line
+        # can still shrink to a single learned label.
+        if before != after or index in phone_lines or re.search(r'[\\\x00-\x1f]|[A-Za-z0-9+/=_-]{40}', before):
+            continue
+        total += min(len(before.strip().encode("utf-8")), shortest_label)
+    return total
+
+
 class _CompactSourcePreview(SanitizationSession):
     """Preserve a byte floor for variable source without retaining preview labels."""
 
@@ -259,17 +284,7 @@ class _CompactSourcePreview(SanitizationSession):
         projected = super().sanitize_text(text, path_label=path_label, field_name=field_name)
         if field_name == "content":
             if projected != text:
-                # A learned single-line value can shrink even an unchanged line,
-                # but its replacement is at least as long as the shortest label.
-                # Skip ambiguous alignment after multiline redactions, and omit
-                # lines that could participate in dense blocks or numeric spans.
-                shortest_label = len("<<CS_SSN_1>>")
-                if text.count("\n") == projected.count("\n"):
-                    for before, after in zip(text.split("\n"), projected.split("\n")):
-                        if before == after and not re.search(
-                            r'[\d"\\\x00-\x09\x0b-\x1f]|[A-Za-z0-9+/=_-]{40}', before,
-                        ):
-                            self.stable_bytes += min(len(before.strip().encode("utf-8")), shortest_label)
+                self.stable_bytes += _surviving_source_floor(text, projected)
                 return ""
             try:
                 screen_sensitive_text(projected)

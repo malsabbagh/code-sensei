@@ -158,6 +158,8 @@ class SelectedStageCapacityTest(TestCase):
             ("long-lines", True,
              "# A café fixture comment remains untouched during local source projection.\n" * 500
              + "Fixture contact: case@fixture.invalid\n"),
+            ("numeric-lines", True, "fixture_limit = 17\n" * 500 + "Fixture contact: case@fixture.invalid\n"),
+            ("quoted-lines", True, 'banner = "fixture label"\n' * 500 + "Fixture contact: case@fixture.invalid\n"),
             ("fitting-redaction", False, 'password = "' + "synthetic private fixture text " * 500 + '"\n# small\n'),
         ):
             with self.subTest(case=case):
@@ -184,7 +186,7 @@ class SelectedStageCapacityTest(TestCase):
                     self.assertEqual(executor.call_args.kwargs["stage"], "ImplementationPlanner")
 
     def test_compact_source_floor_allows_a_long_line_to_shrink_to_a_known_label(self):
-        line = "# A café fixture comment can also appear as a learned single-line value."
+        line = "value_42 = 'A café fixture value can also appear in an earlier projection.'"
         source = (line + "\n") * 50 + "Fixture contact: case@fixture.invalid\n"
         preview = _CompactSourcePreview(task_scope="mixed-source-preview")
         self.assertEqual(preview.sanitize_text(source, path_label="fixture", field_name="content"), "")
@@ -208,6 +210,18 @@ class SelectedStageCapacityTest(TestCase):
         projected = live.sanitize_text(source, path_label="fixture", field_name="content")
         self.assertNotIn(block, projected)
         self.assertLessEqual(preview.stable_bytes, len(projected.encode("utf-8")))
+
+    def test_compact_source_floor_excludes_lines_crossed_by_a_learned_phone_label(self):
+        phone = "212\n555\n0100"
+        source = (f"before{phone}after\n" * 30) + "Fixture contact: case@fixture.invalid\n"
+        preview = _CompactSourcePreview(task_scope="mixed-phone-preview")
+        self.assertEqual(preview.sanitize_text(source, path_label="fixture", field_name="content"), "")
+        self.assertEqual(preview.stable_bytes, 0)
+
+        live = SanitizationSession(task_scope="mixed-phone-live")
+        self.assertNotEqual(live.sanitize_text(phone, path_label="earlier-fixture"), phone)
+        projected = live.sanitize_text(source, path_label="fixture", field_name="content")
+        self.assertNotIn(phone, projected)
 
     def test_known_empty_advisory_floor_uses_native_wire_for_each_transport(self):
         stage = "capacity-advisor"
