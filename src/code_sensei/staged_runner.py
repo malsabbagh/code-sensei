@@ -1806,9 +1806,17 @@ def _dispatch_api(
         privacy_options["provider_contract"] = provider_contract
     if expected_wire_sha256 is not None:
         privacy_options["expected_wire_sha256"] = expected_wire_sha256
-    result = dispatch_stage_api(provider, model, prompt, wire_schema, timeout_seconds=timeout_seconds,
-                                max_input_bytes=max_input_bytes, output_limit=output_limit,
-                                effort=reasoning_effort, upstream=upstream, **privacy_options)
+    try:
+        result = dispatch_stage_api(provider, model, prompt, wire_schema, timeout_seconds=timeout_seconds,
+                                    max_input_bytes=max_input_bytes, output_limit=output_limit,
+                                    effort=reasoning_effort, upstream=upstream, **privacy_options)
+    except CodeSenseiError as exc:
+        # For a bound selected packet, retain the owned API's affirmative
+        # staging or closed-gate proof even without optional integrations.
+        if (expected_wire_sha256 is not None and exc.effect_outcome == "not_sent"
+                and exc.code in {"stage_provider_staging_failed", "stage_provider_cleanup_failed"}):
+            raise StageApiNotSent(exc.code, exc.message, exit_code=exc.exit_code) from None
+        raise
     result["output"] = _validate_output_schema(stage, result["output"], output_schema=wire_schema)
     result["observed_route"] = _validate_observed_route(result["observed_route"], stage)
     result["usage_cost"] = _validate_usage_cost(result["usage_cost"], stage)
