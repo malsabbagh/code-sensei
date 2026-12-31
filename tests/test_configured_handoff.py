@@ -1,6 +1,6 @@
 """Harmless controller tests. Synthetic pipe records and clocks never qualify a provider."""
 import copy
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from io import StringIO
 import hashlib
 import json
@@ -154,6 +154,64 @@ class ConfiguredHandoffTests(unittest.TestCase):
             self.service.configured_handoff_status("generated-campaign")
         self.assertEqual(conflict.exception.code, "campaign_history_changed")
 
+    def test_guarded_redelivery_reads_settled_and_unknown_reservations(self):
+        from test_sensei_core_3 import _Screen
+        from test_sensei_core_4 import LIMITS, _Adapter
+
+        from code_sensei.outbound_privacy import outbound_privacy
+        from code_sensei.provider_contracts import provider_session
+
+        def scopes():
+            screen = _Screen()
+            return (
+                ("outbound_privacy_unsupported", outbound_privacy(screen, require_clean=screen.clean)),
+                ("provider_contract_transport_unsupported", provider_session(
+                    self.store, run_id="handoff-replay", adapter=_Adapter(), limits=LIMITS,
+                )),
+            )
+
+        with patch.object(owner, "_process", side_effect=native):
+            producer = self.phase("producer", "first")
+        artifact = producer["artifact"]["sha256"]
+
+        # In both guarded modes, a fresh phase is refused before preparation
+        # or reservation. Reserved phases must be read without either action.
+        @contextmanager
+        def read_only():
+            with (patch.object(owner, "prepare", side_effect=AssertionError("unexpected preparation")),
+                  patch.object(owner, "run", side_effect=AssertionError("unexpected dispatch")),
+                  patch.object(self.store, "transaction", side_effect=AssertionError("unexpected transaction")),
+                  patch.object(self.store, "put_blob", side_effect=AssertionError("unexpected blob write"))):
+                yield
+
+        with read_only():
+            for expected, scope in scopes():
+                with self.subTest(guard=expected, state="new"), scope, self.assertRaises(CodeSenseiError) as exc:
+                    self.phase("consumer", "second", artifact)
+                self.assertEqual(exc.exception.code, expected)
+                self.assertIsNone(self.store.setting("configured-handoff:generated-campaign:consumer"))
+
+        with patch.object(owner, "run", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            self.phase("consumer", "second", artifact)
+        unknown = self.service.configured_handoff_status("generated-campaign")["phases"]["consumer"]
+        self.assertEqual(unknown["native_state"], "unknown")
+
+        with read_only():
+            for expected, scope in scopes():
+                with self.subTest(guard=expected, state="reserved"), scope:
+                    self.assertEqual(self.phase("producer", "first"), producer)
+                    held = self.phase("consumer", "second", artifact)
+                    self.assertEqual((held["state"], held["run_id"]), ("blocked", unknown["run_id"]))
+                    self.assertEqual(held["blockers"], [
+                        {"code": "campaign_native_result_unresolved", "effect_outcome": "uncertain"},
+                    ])
+                    self.assertFalse(held["automatic_retry_allowed"])
+                    for key, pin in (("different", artifact), ("second", "0" * 64)):
+                        with self.assertRaises(CodeSenseiError) as conflict:
+                            self.phase("consumer", key, pin)
+                        self.assertEqual(conflict.exception.code, "operation_key_conflict")
+        self.assertEqual(self.base.claims(), 1)
+
     def test_held_producer_is_not_a_predecessor_even_with_intact_artifact(self):
         with patch.object(owner, "_process", side_effect=native):
             producer = self.phase("producer", "producer-key")
@@ -290,6 +348,14 @@ class ConfiguredHandoffTests(unittest.TestCase):
     def test_status_reopens_native_proposal_without_replaying_after_interruption(self):
         with patch.object(owner, "_process", side_effect=native):
             producer = self.phase("producer", "p")
+        slot = "configured-handoff:generated-campaign:producer-receipt"
+        missing_event = producer | {"native": producer["native"] | {"native_event": None}}
+        self.store.set_setting(slot, missing_event | {"digest": digest(missing_event)})
+        with (patch.object(self.store, "put_blob", side_effect=AssertionError("status wrote a blob")),
+              self.assertRaises(CodeSenseiError) as missing):
+            self.service.configured_handoff_status("generated-campaign")
+        self.assertEqual(missing.exception.code, "campaign_history_changed")
+        self.store.set_setting(slot, producer)
         event = self.store.setting("provider-run:" + producer["run_id"])
         staged = Path(event["proposal_path"])
         staged.chmod(0o600)
