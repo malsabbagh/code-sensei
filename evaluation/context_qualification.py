@@ -1,0 +1,272 @@
+"""Run the installed offline context comparison on explicitly pinned local wheels."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from . import context_benchmark as benchmark
+from .context_trial import planner_identity
+
+SOURCE = Path(__file__).resolve().parent
+INPUTS = (
+    "__init__.py", "context_benchmark.py", "expected.json", "fixtures.py", "oracle.py",
+    "context_qualification.py", "context_trial.py",
+)
+HEX = re.compile(r"[a-f0-9]{64}")
+REVISION = re.compile(r"[a-f0-9]{40}")
+WHEEL_LIMIT = 64 * 1024 * 1024
+GAPS = (
+    "code_context_cli_final_admission", "changed_revision_incremental_impact",
+    "frozen_checkpoint_replay_restart", "required_receipt_corruption",
+    "per_role_coder_and_self_review", "retry_feasibility_before_dispatch",
+    "bounded_native_repair", "configured_disposable_workspace",
+    "configured_transport_and_usage_settlement", "live_vendor_qualification",
+    "independent_platform_qualification",
+)
+
+
+class QualificationError(ValueError):
+    """Fixed redacted problem code."""
+
+
+def _require(condition, code):
+    if not condition:
+        raise QualificationError(code)
+
+
+def _stage_wheel(path, expected, distribution, destination):
+    _require(type(expected) is str and HEX.fullmatch(expected), "invalid_wheel_digest")
+    path = Path(path).absolute()
+    name = path.name
+    _require(name.startswith(distribution + "-") and name.endswith(".whl")
+             and re.fullmatch(r"[A-Za-z0-9_.+-]{1,160}", name), "invalid_wheel_name")
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        _require(stat.S_ISREG(info.st_mode) and info.st_size <= WHEEL_LIMIT, "invalid_wheel_file")
+        raw = stream.read(WHEEL_LIMIT + 1)
+    _require(len(raw) == info.st_size and hashlib.sha256(raw).hexdigest() == expected,
+             "wheel_digest_mismatch")
+    output = destination / name
+    output.write_bytes(raw)
+    return output
+
+
+def _environment(temp):
+    return {
+        "PATH": os.environ["PATH"],
+        "LC_ALL": "C",
+        "TZ": "UTC",
+        "TMPDIR": str(temp),
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "UV_OFFLINE": "1",
+        "UV_NO_CACHE": "1",
+        "UV_PYTHON_DOWNLOADS": "never",
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_NO_LAZY_FETCH": "1",
+        "GIT_ALLOW_PROTOCOL": "",
+    }
+
+
+def _run(command, *, cwd, env, timeout, failure):
+    try:
+        result = subprocess.run(command, check=False, timeout=timeout,
+                                cwd=cwd, env=env, capture_output=True)
+    except (OSError, subprocess.SubprocessError):
+        raise QualificationError(failure) from None
+    _require(result.returncode == 0, failure)
+    return result.stdout
+
+
+def _trial(root, wheelhouse, code, core=None):
+    root.mkdir(mode=0o700)
+    scratch = root / "temp"
+    operator = root / "operator"
+    harness = operator / "evaluation"
+    scratch.mkdir()
+    harness.mkdir(parents=True)
+    for name in INPUTS:
+        shutil.copyfile(SOURCE / name, harness / name)
+    env = _environment(scratch)
+    _run([sys.executable, "-I", "-B", "-m", "venv", "--without-pip", str(root / "venv")],
+         cwd=operator, env=env, timeout=30, failure="unable_to_create_trial_environment")
+    python = root / "venv" / "bin" / "python"
+    files = [str(code), *([str(core)] if core is not None else [])]
+    _run(
+        ["uv", "--no-config", "pip", "install", "--offline", "--no-index", "--no-cache",
+         "--only-binary", ":all:", "--find-links", str(wheelhouse), "--python", str(python), *files],
+        cwd=operator, env=env, timeout=60, failure="offline_dependency_install_failed",
+    )
+    stdout = _run(
+        [str(python), "-I", "-B", "-c",
+         "import sys; sys.path.insert(0, '.'); from evaluation.context_trial import main; main()",
+         "selected" if core is not None else "full"],
+        cwd=operator, env=env, timeout=120, failure="installed_trial_failed",
+    )
+    try:
+        return json.loads(stdout)
+    except (ValueError, RecursionError):
+        raise QualificationError("invalid_installed_trial_result") from None
+
+
+def _comparison(full, selected):
+    baseline_digest = benchmark.digest(full["benchmark"])
+    expected = json.loads((SOURCE / "expected.json").read_bytes())["held-out"]
+    before = {row["id"]: row for row in full["benchmark"]["cases"]}
+    after = {row["id"]: row for row in selected["benchmark"]["cases"]} if selected else {}
+    regressions = []
+    if baseline_digest != expected:
+        regressions.append({"scope": "baseline", "reason": "frozen_baseline_mismatch"})
+    if selected and tuple(before) != tuple(after):
+        regressions.append({"scope": "selection", "reason": "assigned_cases_changed"})
+    if selected:
+        rollback = selected["controls"]["rollback_full"]
+        if rollback["stable_sha256"] != baseline_digest:
+            regressions.append({"scope": "selection", "reason": "standalone_rollback_changed"})
+        for case, native in full["native"].items():
+            if benchmark.digest(planner_identity(native)) != rollback["native_fingerprints"].get(case):
+                regressions.append({"case": case, "scope": "selection", "reason": "native_full_rollback_changed"})
+    for lane in (full, selected):
+        if lane is None:
+            continue
+        for case, value in lane["native"].items():
+            for reason in value["regressions"]:
+                regressions.append({"case": case, "scope": lane["mode"], "reason": reason})
+        for control, value in lane["controls"].items():
+            if not value["passed"]:
+                regressions.append({"scope": lane["mode"], "reason": control})
+    rows = []
+    for key, original in before.items():
+        chosen = after.get(key)
+        if chosen:
+            if any(original[name] != chosen[name] for name in ("commit", "settings", "full_inventory")):
+                regressions.append({"case": key, "scope": "selection", "reason": "comparison_inputs_changed"})
+            for check, valid in (
+                ("oracle_outcome_changed", original["outcome"] == chosen["outcome"]),
+                ("available_required_evidence_changed",
+                 original["selection"]["available_required_recall"]
+                 == chosen["selection"]["available_required_recall"]),
+                ("scope_escape", chosen["selection"]["forbidden_count"] == 0),
+                ("simulated_cost_changed", original["usage"]["simulated_calls"] != chosen["usage"]["simulated_calls"]
+                 or original["usage"]["simulated_spend_micro_usd"] == chosen["usage"]["simulated_spend_micro_usd"]),
+            ):
+                if not valid:
+                    regressions.append({"case": key, "scope": "selection", "reason": check})
+        rows.append({
+            "case": key, "commit": original["commit"],
+            "limits": {name: original["settings"][name] for name in ("max_input_bytes", "max_attempts")},
+            "comparison_sha256": benchmark.digest({
+                "settings": original["settings"], "inventory": original["full_inventory"],
+                "commit": original["commit"], "route": full["benchmark"]["route"],
+            }),
+            "full": _case_metrics(original, full["native"][key]),
+            "selected": _case_metrics(chosen, selected["native"][key]) if chosen else None,
+        })
+    return {
+        "baseline_sha256": baseline_digest, "expected_baseline_sha256": expected,
+        "baseline_verified": baseline_digest == expected,
+        "full": full["benchmark"]["summary"],
+        "selected": selected["benchmark"]["summary"] if selected else None,
+        "cases": rows, "regressions": regressions,
+    }
+
+
+def _case_metrics(row, native):
+    outcome = row["outcome"]
+    return {
+        "decision": outcome["decision"], "reason": outcome["reason"],
+        "first_attempt_success": outcome["first_attempt_success"], "repairs": outcome["repairs"],
+        "false_hold": outcome["false_hold"], "bypass": outcome["bypass"],
+        "available_required_recall": row["selection"]["available_required_recall"],
+        "checks": [outcome["baseline_check"], *(attempt["observed"] for attempt in outcome["attempts"])],
+        "fixture_source_bytes": row["full_inventory"]["source_bytes"],
+        "fixture_preview_bytes": row["payload"]["preview_bytes"],
+        "fixture_sent_bytes": sum(sum(sizes) for sizes in row["payload"]["simulated_stage_bytes"].values()),
+        "simulated_calls": row["usage"]["simulated_calls"],
+        "model_calls": row["usage"]["model_calls"],
+        "simulated_spend_micro_usd": row["usage"]["simulated_spend_micro_usd"],
+        "live_spend_micro_usd": None,
+        "native_planner": {key: value for key, value in native.items() if key != "regressions"},
+    }
+
+
+def qualify(*, code_wheel, code_sha256, wheelhouse, code_revision=None,
+            core_wheel=None, core_sha256=None, core_revision=None):
+    """Produce bounded offline observations; the installed migration decision stays held."""
+    _require(sys.platform in ("darwin", "linux"), "unsupported_trial_platform")
+    _require((core_wheel is None) == (core_sha256 is None), "incomplete_core_pin")
+    _require(core_wheel is not None or core_revision is None, "incomplete_core_pin")
+    for revision in (code_revision, core_revision):
+        _require(revision is None or (type(revision) is str and REVISION.fullmatch(revision)),
+                 "invalid_source_revision")
+    wheelhouse = Path(wheelhouse).resolve()
+    _require(wheelhouse.is_dir(), "local_dependency_wheelhouse_missing")
+    with TemporaryDirectory(prefix="code-context-qualification-") as name:
+        root = Path(name).resolve()
+        code = _stage_wheel(code_wheel, code_sha256, "code_sensei", root)
+        core = _stage_wheel(core_wheel, core_sha256, "sensei_core", root) if core_wheel else None
+        standalone = _trial(root / "full", wheelhouse, code)
+        selected = _trial(root / "selected", wheelhouse, code, core) if core else None
+    comparison = _comparison(standalone, selected)
+    return {
+        "schema": "sensei.code.context-qualification/1",
+        "evidence": "installed_offline_subset",
+        "decision": "hold",
+        "comparison_status": ("regression" if comparison["regressions"] else
+                              "compared" if selected else "standalone_only"),
+        "builds": {
+            "code-sensei": {"sha256": code_sha256, "revision": code_revision},
+            "sensei-core": {"sha256": core_sha256, "revision": core_revision} if selected else None,
+        },
+        "environment": {
+            "full": standalone["environment"],
+            "selected": selected["environment"] if selected else None,
+        },
+        "controls": {"full": standalone["controls"], "selected": selected["controls"] if selected else None},
+        "comparison": comparison,
+        "unverified": [*GAPS, *([] if selected else ["installed_core_selection"])],
+        "w3": {"product": "code-sensei", "qualification": 195, "status": "unverified"},
+    }
+
+
+class _Parser(argparse.ArgumentParser):
+    def error(self, _):
+        self.exit(2, "Invalid qualification arguments. See --help.\n")
+
+
+def main(argv=None):
+    parser = _Parser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--code-wheel", required=True)
+    parser.add_argument("--code-sha256", required=True)
+    parser.add_argument("--code-revision")
+    parser.add_argument("--core-wheel")
+    parser.add_argument("--core-sha256")
+    parser.add_argument("--core-revision")
+    parser.add_argument("--wheelhouse", required=True, help="Directory containing local dependency wheels")
+    args = parser.parse_args(argv)
+    try:
+        report = qualify(**vars(args))
+    except QualificationError as error:
+        print(json.dumps({"status": "unverified", "reason": str(error)}), file=sys.stderr)
+        return 2
+    except (KeyError, OSError, TypeError, ValueError):
+        print(json.dumps({"status": "unverified", "reason": "qualification_input_failed"}), file=sys.stderr)
+        return 2
+    print(json.dumps(report, sort_keys=True, allow_nan=False))
+    return 1 if report["comparison_status"] == "regression" else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

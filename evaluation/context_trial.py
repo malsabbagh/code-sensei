@@ -1,0 +1,396 @@
+"""Isolated wheel child for native planning and immutable benchmark observations."""
+
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import importlib
+import importlib.metadata as metadata
+import io
+import json
+import os
+import platform
+import re
+import sys
+import tempfile
+import uuid
+from pathlib import Path
+from time import perf_counter_ns
+
+from . import context_benchmark as benchmark
+from .fixtures import CASES, DISTRACTOR, NOTES, PROTOCOL, ROUTE, build_history, git, pinned_files
+
+STAGE = "ImplementationPlanner"
+
+
+def _digest(raw):
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _audit(event, args):
+    if event.startswith("socket.") or event in ("os.system", "os.exec", "os.spawn"):
+        raise RuntimeError("trial_external_effect_refused")
+    if event == "subprocess.Popen" and Path(os.fsdecode(args[0])).name != "git":
+        raise RuntimeError("trial_foreign_process_refused")
+
+
+def _distribution(name, module):
+    dist = metadata.distribution(name)
+    origin = Path(importlib.import_module(module).__file__).resolve()
+    owned = {dist.locate_file(path).resolve() for path in dist.files or ()}
+    if origin not in owned or not origin.is_relative_to(Path(sys.prefix).resolve()):
+        raise RuntimeError("trial_editable_distribution_refused")
+    return dist.version
+
+
+def _environment(selected):
+    from code_sensei.cli import main as cli
+
+    with contextlib.redirect_stdout(io.StringIO()) as result:
+        code = cli(["--version"])
+    version = _distribution("code-sensei", "code_sensei")
+    if code != 0 or not result.getvalue().startswith(f"code-sensei {version} "):
+        raise RuntimeError("trial_cli_version_mismatch")
+    if selected:
+        core = _distribution("sensei-core", "sensei_core")
+    else:
+        try:
+            metadata.distribution("sensei-core")
+        except metadata.PackageNotFoundError:
+            core = None
+        else:
+            raise RuntimeError("trial_standalone_contains_core")
+    dependencies = {
+        name: metadata.version(name) for name in (
+            "jsonschema", "PyYAML", "attrs", "jsonschema-specifications", "referencing", "rpds-py",
+        )
+    }
+    return {
+        "code_sensei": version, "sensei_core": core, "dependencies": dependencies,
+        "python": platform.python_version(), "platform": platform.system(),
+        "system_git": git(Path.cwd(), "--version").decode().strip(),
+    }
+
+
+def _native_inputs(case, commit, tree, files, selected, graph_identity):
+    from code_sensei.context_contracts import ContextRequest, PinnedFile, PinnedInventory
+
+    permitted = set(case.read) | set(case.write)
+    paths = sorted(permitted & files.keys())
+    sources = tuple({"path": path, "content": files[path], "sha256": _digest(files[path].encode())}
+                    for path in paths)
+    pins = {row["path"]: PinnedFile(row["sha256"], len(row["content"].encode())) for row in sources}
+    # These are host read obligations from the task scope. The general notebook
+    # and example form the optional portion of the permission grant.
+    original_reads = sorted(set(case.read) - {NOTES, DISTRACTOR})
+    request = ContextRequest.seal({
+        "repo": case.repository, "base_commit": commit, "base_tree": tree,
+        "task_digest": benchmark.digest(case.task), "acceptance_digest": benchmark.digest([case.task]),
+        "stage": STAGE, "attempt": 1,
+        "policy": {"digest": benchmark.digest(case.category), "scope_digest": benchmark.digest(paths)},
+        "budget": {"max_source_bytes": 8192, "max_input_bytes": case.wire_limit, "max_evidence_items": 32},
+        "algorithms": {"selection": "k4.v1", "coverage": "code-coverage.v1"},
+        "read_scopes": list(case.read), "required_reads": original_reads, "write_scopes": list(case.write),
+        "edit_targets": [{"path": path, "operation": "modify"} for path in case.write],
+        "mode": "selected" if selected else "full", "candidates": paths if selected else [],
+        "include_hints": [], "input_refs": [{"port": "ranking.graph", "digest": graph_identity}] if selected else [],
+        "allow_partial": False,
+    })
+    return request, PinnedInventory(case.repository, commit, tree, pins), sources
+
+
+def _prepare(case, commit, state):
+    from code_sensei.staged_workflow import prepare_code_task
+    from code_sensei.store import Store
+
+    with Store(state) as store:
+        return prepare_code_task(store, operation_key="qualification-prepare", task_input={
+            "schema": "CodeTaskInput/v1",
+            "run_id": str(uuid.uuid5(uuid.NAMESPACE_OID, f"context-qualification:{case.id}:{commit}")),
+            "repository": case.repository, "base_commit": commit, "story_id": case.id, "story_revision": 1,
+            "goal": case.task, "non_goals": ["No provider calls"], "acceptance_criteria": [case.task],
+            "permitted_write_scope": list(case.write), "read_scope": list(case.read),
+            "permitted_effects": ["local_edit"], "data_restrictions": ["no_secrets"],
+            "developer_checks": ["offline-fixture"], "constraints": ["strict JSON only"],
+            "method_version": "1.0",
+            "qualified_skills": [{"skill_id": "code-sensei-run", "version": "1.0.0", "sha256": "1" * 64}],
+        })["artifact"]
+
+
+def _ranker(graph):
+    from code_sensei.context_profiles import RANKING_CAPABILITY
+
+    class CoreRanker:
+        capability = RANKING_CAPABILITY
+        calls = 0
+
+        def rank(self, value):
+            from sensei_core.context.ranking import Candidate, RankBudget, RankPolicy, TaskSignals, rank_evidence
+
+            self.calls += 1
+            if graph is None or value.graph_identity != graph.identity:
+                raise RuntimeError("trial_rank_without_pin")
+            rows = tuple(Candidate(item.id, item.path, item.blob, item.evidence_digest)
+                         for item in value.candidates)
+            return rank_evidence(
+                role=value.role, task=value.task, candidates=rows, mandatory_ids=value.mandatory_ids,
+                graph=graph, budget=RankBudget(max_optional=value.max_optional),
+                policy=RankPolicy(frozenset(item.id for item in rows)), profile=value.profile,
+                signals=TaskSignals(paths=value.paths, symbols=value.symbols, acceptance=value.acceptance,
+                                    failure_paths=value.failure_paths, finding_ids=value.finding_ids),
+            ).to_dict()
+
+    return CoreRanker()
+
+
+def _observe(case, commit, tree, files, prepared, *, selected, graph=None):
+    from code_sensei.context_preflight import StagePacket, finalize_context, preflight_context
+    from code_sensei.context_profiles import TaskSignals, select_context
+    from code_sensei.errors import CodeSenseiError
+    from code_sensei.sanitization import SanitizationSession
+    from code_sensei.staged_evidence import StageInputBudget
+    from code_sensei.staged_runner import _format_stage_prompt
+    from code_sensei.staged_workflow import build_planner_input
+
+    start = perf_counter_ns()
+    graph_identity = graph.identity if graph else benchmark.digest("required_input_absent")
+    subject, inventory, sources = _native_inputs(case, commit, tree, files, selected, graph_identity)
+    ranker = _ranker(graph) if selected else None
+    try:
+        plan = select_context(
+            subject, inventory, sources=sources, graph_identity=graph_identity, ranker=ranker,
+            signals=TaskSignals(case.category, case.task, (case.task,), tuple(case.write)),
+        )
+    except CodeSenseiError as error:
+        if not selected:
+            raise
+        code = error.code if error.code in (
+            "context_ranking_invalid", "context_ranker_unavailable", "context_ranker_incompatible",
+            "context_profile_invalid", "context_source_mismatch",
+        ) else "native_context_refused"
+        graph_gaps = sorted({
+            gap.code for gap in (graph.gaps if graph is not None else ())
+            if re.fullmatch("[a-z_]{1,64}", gap.code)
+        })
+        return (), {
+            "status": "hold", "reasons": [code], "selected_sha256": None,
+            "selected_files": 0, "source_bytes": None, "wire_bytes": None, "wire_sha256": None,
+            "rank_calls": ranker.calls, "elapsed_ns": perf_counter_ns() - start,
+            "graph_gap_codes": graph_gaps, "regressions": [code],
+        }
+
+    def project(rows, _new, session, budget):
+        return build_planner_input(prepared_task=prepared, source_snippets=rows, input_version=2,
+                                   qualified_skills=[], sanitizer=session, _packet_budget=budget)
+
+    def render(envelope):
+        return _format_stage_prompt(STAGE, envelope, system_instruction="Offline comparison fixture").encode()
+
+    packet = StagePacket("offline-planner-wire", StageInputBudget(case.wire_limit, len(render({})) - 2),
+                         project, render)
+    sanitizer = SanitizationSession(task_scope="offline-qualification")
+    preview = preflight_context(subject, inventory, plan, sources=sources, packet=packet, sanitizer=sanitizer)
+    wire_digest = preview.wire_digest
+    finalized = None
+    regressions = []
+    if preview.status == "ready":
+        final = finalize_context(subject, inventory, preview, sources=sources, packet=packet, sanitizer=sanitizer)
+        finalized = len(final.wire)
+        if finalized != preview.sizing.input_bytes or _digest(final.wire) != wire_digest:
+            regressions.append("final_packet_changed")
+    if preview.status not in ("ready", "hold"):
+        regressions.append("unexpected_preflight_state")
+    if ranker and case.id == "H08-peer" and ranker.calls:
+        regressions.append("ranking_on_missing_peer")
+    if not set(preview.selected) <= set(case.read) | set(case.write):
+        regressions.append("native_scope_escape")
+    return preview.selected, {
+        "status": preview.status, "reasons": list(preview.reasons),
+        "selected_sha256": benchmark.digest(preview.selected),
+        "selected_files": len(preview.selected), "source_bytes": preview.sizing.source_bytes,
+        "wire_bytes": finalized, "wire_sha256": wire_digest, "failure_bytes": preview.failure_bytes,
+        "rank_calls": ranker.calls if ranker else 0,
+        "elapsed_ns": perf_counter_ns() - start, "regressions": regressions,
+    }
+
+
+def _index(case, repo, commit, tree, files, cache, *, no_cache=False):
+    from sensei_core.knowledge.index import Grant, index
+
+    paths = tuple(sorted((set(case.read) | set(case.write)) & files.keys()))
+    grant = Grant("offline-qualification", case.repository, benchmark.digest(case.category), paths)
+    start = perf_counter_ns()
+    result = index(repo, commit=commit, tree=tree, grant=grant, cache_parent=cache, no_cache=no_cache)
+    stats = {key: result.report.get(key) for key in (
+        "status", "bytes", "files", "gaps", "syntax_hits", "syntax_misses", "reused_facts",
+    )}
+    return result.graph, stats | {"elapsed_ns": perf_counter_ns() - start}
+
+
+def planner_identity(observation):
+    return {key: observation.get(key) for key in (
+        "status", "reasons", "selected_files", "selected_sha256", "source_bytes",
+        "wire_bytes", "wire_sha256", "failure_bytes", "graph_gap_codes",
+    )}
+
+
+def _parity(left, right):
+    return planner_identity(left) == planner_identity(right)
+
+
+def _snapshot_controls(repo, case, commit, tree, files, cache):
+    from code_sensei.core_snapshot import verify_snapshot
+    from sensei_core.artifacts.projection import project_graphs
+    from sensei_core.artifacts.wire import canonical
+    from sensei_core.knowledge import build_graph
+    from sensei_core.knowledge.index import prune
+
+    path, = case.write
+    graph = build_graph(repo, commit=commit, tree=tree, paths=[path])
+    roots = {case.repository: repo}
+    grant = {
+        "producer": "sensei-core", "extractor": "python-ast.v1",
+        "scope_digest": benchmark.digest([path]), "policy_digest": benchmark.digest(case.category),
+        "repositories": [{"id": case.repository, "commit": commit, "tree": tree}],
+        "paths": {case.repository: [path]},
+    }
+    record = project_graphs({case.repository: graph}, grant=grant, roots=roots)
+    raw = canonical(record)
+    grant["snapshot_digest"] = record["digest"]
+    good = verify_snapshot(raw, grant=grant, roots=roots)["status"]
+    narrower = grant | {"scope_digest": benchmark.digest([]), "paths": {case.repository: []}}
+    narrow = verify_snapshot(raw, grant=narrower, roots=roots)["status"]
+    previous = git(repo, "rev-parse", "HEAD^").decode().strip()
+    previous_tree = git(repo, "rev-parse", previous + "^{tree}").decode().strip()
+    old = grant | {"repositories": [{"id": case.repository, "commit": previous, "tree": previous_tree}]}
+    stale = verify_snapshot(raw, grant=old, roots=roots)["status"]
+    before = _digest(raw)
+    pruned = prune(cache_parent=cache, apply=True, remove_all=True)
+    after = verify_snapshot(raw, grant=grant, roots=roots)["status"]
+    independent = _digest(raw) == before and pinned_files(repo, commit) == files and not git(repo, "status", "--porcelain")
+    return {
+        "independent_snapshot_reader": {"passed": good == "verified", "status": good, "case": case.id},
+        "narrower_scope": {"passed": narrow == "denied", "status": narrow},
+        "changed_revision": {"passed": stale == "stale", "status": stale},
+        "cache_prune": {
+            "passed": pruned.get("entries", 0) > 0 and after == "verified" and independent,
+            "removed_entries": pruned.get("entries"), "removed_bytes": pruned.get("bytes"),
+            "immutable_snapshot_status": after, "source_unchanged": independent,
+        },
+    }
+
+
+def _privacy_control():
+    from code_sensei.sanitization import SanitizationSession
+
+    canary = "synthetic-context-canary"
+    session = SanitizationSession(task_scope="qualification-canary")
+    projected = session.sanitize_text(f"password='{canary}'", path_label="synthetic.py")
+    return {"passed": canary not in projected and projected != f"password='{canary}'",
+            "count": session.report()["redaction_count"]}
+
+
+def _adapter(commit, selected, observation):
+    def select(request):
+        if request.commit != commit or set(selected) - {item.path for item in request.inventory}:
+            raise RuntimeError("trial_benchmark_subject_mismatch")
+        if observation["regressions"] and observation["status"] == "hold":
+            return benchmark.Selection(hold=True)
+        return benchmark.Selection(selected)
+
+    return benchmark.Adapter("installed-core-k4-native-planner", PROTOCOL, select)
+
+
+def _tuning_control(base, cache):
+    case = next(c for c in CASES if c.split == "tuning")
+    repo, commit = build_history(base, case.repository)
+    tree = git(repo, "rev-parse", commit + "^{tree}").decode().strip()
+    files = pinned_files(repo, commit)
+    prepared = _prepare(case, commit, base / (case.id + ".sqlite"))
+    graph, _ = _index(case, repo, commit, tree, files, cache)
+    paths, native = _observe(case, commit, tree, files, prepared, selected=True, graph=graph)
+    legacy = benchmark.run_case(case, commit, files, None)
+    chosen = benchmark.run_case(case, commit, files, _adapter(commit, paths, native))
+    report = {
+        "passed": native["status"] == "ready" and not native["regressions"]
+        and legacy["outcome"] == chosen["outcome"],
+        "case": case.id, "native": native,
+        "fixture_decision": chosen["outcome"]["decision"],
+        "fixture_full_bytes": sum(sum(x) for x in legacy["payload"]["simulated_stage_bytes"].values()),
+        "fixture_selected_bytes": sum(sum(x) for x in chosen["payload"]["simulated_stage_bytes"].values()),
+    }
+    return {"tuning_native_selection": report, **_snapshot_controls(repo, case, commit, tree, files, cache)}
+
+
+def run(selected):
+    environment = _environment(selected)
+    observations, native, histories, rollback_native = [], {}, {}, {}
+    controls = {"privacy_projection": _privacy_control()}
+    cases = [case for case in CASES if case.split == "held-out"]
+    with tempfile.TemporaryDirectory(prefix="code-context-native-") as scratch:
+        base = Path(scratch).resolve()
+        cache = base / "derived"
+        cache.mkdir(mode=0o700)
+        for case in cases:
+            if case.repository not in histories:
+                repo, commit = build_history(base, case.repository)
+                tree = git(repo, "rev-parse", commit + "^{tree}").decode().strip()
+                histories[case.repository] = (repo, commit, tree, pinned_files(repo, commit))
+            repo, commit, tree, files = histories[case.repository]
+            prepared = _prepare(case, commit, base / (case.id + ".sqlite"))
+            complete = (set(case.read) | set(case.write)) <= files.keys()
+            indexed = selected and complete
+            graph, stats = (_index(case, repo, commit, tree, files, cache) if indexed else (None, None))
+            chosen, current = _observe(case, commit, tree, files, prepared, selected=selected, graph=graph)
+            current["tree"] = tree
+            expected_ready = case.id not in ("H08-peer", "H09-capacity")
+            if (current["status"] == "ready") != expected_ready:
+                issue = (
+                    "native_capacity_holds_frozen_admission" if "capacity" in current["reasons"]
+                    else "unexpected_native_preflight_decision"
+                )
+                current["regressions"].append(issue)
+            if indexed:
+                warm, hit = _index(case, repo, commit, tree, files, cache)
+                bypass, uncached = _index(case, repo, commit, tree, files, cache, no_cache=True)
+                _, warm_trial = _observe(case, commit, tree, files, prepared, selected=True, graph=warm)
+                _, cold_trial = _observe(case, commit, tree, files, prepared, selected=True, graph=bypass)
+                current["index"] = {"initial": stats, "warm": hit, "no_cache": uncached}
+                current["cache_parity"] = (
+                    graph.identity == warm.identity == bypass.identity and hit["status"] == "hit"
+                    and _parity(current, warm_trial) and _parity(current, cold_trial)
+                )
+                if not current["cache_parity"]:
+                    current["regressions"].append("cache_parity_changed")
+            native[case.id] = current
+            if selected:
+                adapter = _adapter(commit, chosen, current)
+                observations.append(benchmark.run_case(case, commit, files, adapter))
+                _, rollback_plan = _observe(case, commit, tree, files, prepared, selected=False)
+                rollback_native[case.id] = benchmark.digest(planner_identity(rollback_plan))
+        if selected:
+            controls.update(_tuning_control(base, cache))
+            rollback = benchmark.benchmark()
+            controls["rollback_full"] = {
+                "passed": rollback["ok"], "stable_sha256": benchmark.digest(rollback["stable"]),
+                "native_fingerprints": rollback_native,
+            }
+        else:
+            legacy = benchmark.benchmark()
+    if selected:
+        baseline = controls["rollback_full"]["stable_sha256"]
+        stable = {
+            "mode": "selected", "route": ROUTE, "cases": observations,
+            "summary": benchmark.summarize(observations), "rollback_baseline_sha256": baseline,
+        }
+    else:
+        stable = legacy["stable"]
+        if any(row["commit"] != histories[row["repository"]][1] for row in stable["cases"]):
+            raise RuntimeError("trial_frozen_cases_changed")
+    return {"mode": "selected" if selected else "full", "benchmark": stable, "native": native,
+            "controls": controls, "environment": environment}
+
+
+def main():
+    sys.addaudithook(_audit)
+    print(json.dumps(run(sys.argv[1] == "selected"), ensure_ascii=True, allow_nan=False))
