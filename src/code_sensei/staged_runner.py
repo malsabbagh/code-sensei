@@ -87,7 +87,7 @@ from .staged_cli import dispatch_stage_cli, preflight_cli_route
 from .staged_cli_contract import CLI_PROFILES
 from .staged_evidence import (
     COMPACT_SOURCE_COVERAGE, DEFAULT_CLAUDE_TURNS, DEFAULT_STAGE_TIMEOUT, StageInputBudget, capacity_error, projected_utf8_pages,
-    read_pinned_sources as _read_pinned_source_snippets, source_inventory, wire_digest,
+    project_source_batches, read_pinned_sources as _read_pinned_source_snippets, source_inventory, wire_digest,
 )
 from .staged_workflow import (
     ASSERTION_JSON_EVIDENCE_SCHEMA,
@@ -108,7 +108,7 @@ from .staged_workflow import (
 from .store import key_check
 from .validation import (
     MAX_DOCUMENT_BYTES, MAX_STAGE_WIRE_BYTES, canonical_bytes, digest, loads, loads_stage_wire,
-    screen_sensitive, stage_wire_bytes, stage_wire_size,
+    screen_sensitive, stage_projection_digest, stage_wire_bytes, stage_wire_size,
 )
 from .workspace import git
 
@@ -1666,6 +1666,93 @@ def _provider_resolution(route: dict[str, Any]) -> dict:
     raise AssertionError("unreachable")
 
 
+# Exact wire locations for prose. Paths, check references, and retained
+# diagnostics are verified on the assembled wire alongside these fields.
+_STAGE_TASK_TEXT = (
+    ("goal",), ("non_goals", "*"), ("constraints", "*"), ("data_restrictions", "*"),
+)
+_STAGE_ACCEPTANCE_TEXT = (("acceptance_criteria", "*"),)
+_STAGE_API_TEXT = (
+    *_STAGE_TASK_TEXT, *_STAGE_ACCEPTANCE_TEXT,
+    ("selected_steps", "*", "description"),
+    ("repair_findings", "findings", "*", "message"),
+    ("claimed_outcomes", "*", "claim"),
+    ("advice", "*", "summary"),
+    *(("advice", "*", field, "*") for field in ("notes", "risks", "constraints", "questions", "limitations")),
+    *(("projected_reads", "prepared.task", *path) for path in _STAGE_TASK_TEXT),
+    *(("projected_reads", "prepared.acceptance", *path) for path in _STAGE_ACCEPTANCE_TEXT),
+    ("projected_reads", "plan.steps", "*", "description"),
+    ("projected_reads", "plan.interface_steps", "*", "description"),
+    ("projected_reads", "plan.checks", "risks", "*"),
+    ("projected_reads", "plan.questions", "risks", "*"),
+    ("projected_reads", "plan.questions", "questions", "*"),
+    ("projected_reads", "coder.proposal", "summary"),
+    ("projected_reads", "coder.claims", "claimed_outcomes", "*", "claim"),
+    ("projected_reads", "coder.claims", "claimed_checks", "*", "claim"),
+)
+
+
+def _stage_text_slots(value, path):
+    key, *rest = path
+    if key == "*" and type(value) is list:
+        items = enumerate(value)
+    elif type(value) is dict and key in value:
+        items = ((key, value[key]),)
+    else:
+        return
+    for index, child in items:
+        if rest:
+            yield from _stage_text_slots(child, rest)
+        elif type(child) is str:
+            yield value, index
+
+
+def _stage_api_privacy_input(stage, envelope, instruction, max_input_bytes):
+    outbound = copy.deepcopy(envelope)
+    payload = outbound["payload"]
+    slots = [slot for path in _STAGE_API_TEXT for slot in _stage_text_slots(payload, path)]
+    text = [parent[key] for parent, key in slots]
+    reads = payload.get("projected_reads", payload)
+    port = "source.snippets" if reads is not payload else (
+        "source_snippets" if stage == "ImplementationPlanner" else "read_context"
+    )
+    rows = reads.get(port, [])
+    source = [row["content"] for row in rows]
+
+    def render(parts):
+        for (parent, key), value in zip(slots, parts["text"], strict=True):
+            parent[key] = value
+        if parts["source"] != source:
+            coverage = payload.get("source_coverage")
+            if coverage is None:
+                reads[port] = [
+                    {**row, "content": content, "sha256": _sha256_text(content)}
+                    for row, content in zip(rows, parts["source"], strict=True)
+                ]
+            else:
+                # Repack from the pinned inventory. Paths and original source
+                # hashes are provenance. Page hashes and coverage describe the wire.
+                projected_rows = [
+                    {"path": rows[entry["start"]]["path"],
+                     "sha256": entry["source_sha256"],
+                     "content": "".join(parts["source"][entry["start"]:entry["stop"]])}
+                    for entry in coverage["entries"]
+                ]
+                reads[port], payload["source_coverage"] = project_source_batches(
+                    projected_rows, stage=stage, max_input_bytes=max_input_bytes,
+                    compact_coverage=coverage.get("encoding") == COMPACT_SOURCE_COVERAGE,
+                )
+        if parts["text"] != text or parts["source"] != source:
+            # The checkpoint and upstream references still identify native
+            # input. The request digest binds this final outbound envelope.
+            outbound["request_digest"] = stage_projection_digest(
+                {key: value for key, value in outbound.items() if key != "request_digest"}
+            )
+        return _format_stage_prompt(stage, outbound, system_instruction=parts["instruction"])
+
+    return {"instruction": instruction, "text": text, "source": source}, render
+
+
 def _dispatch_api(
     *, provider: str, stage: str, model: str, envelope: dict[str, Any], timeout_seconds: int,
     output_schema: dict[str, Any] | None = None, system_instruction: str | None = None,
@@ -1683,12 +1770,10 @@ def _dispatch_api(
     privacy_options = {}
     if privacy_enabled():
         instruction = system_instruction if system_instruction is not None else _STAGE_SYSTEM_INSTRUCTIONS[stage]
-        controls = copy.deepcopy({key: value for key, value in envelope.items() if key != "payload"})
+        privacy_input, render_input = _stage_api_privacy_input(stage, envelope, instruction, max_input_bytes)
         privacy_options = {
-            "privacy_input": {"instruction": instruction, "payload": envelope["payload"]},
-            "render_input": lambda parts: _format_stage_prompt(
-                stage, {**controls, "payload": parts["payload"]}, system_instruction=parts["instruction"],
-            ),
+            "privacy_input": privacy_input,
+            "render_input": render_input,
             "allow_privacy_projection": allow_privacy_projection,
         }
     if provider_contract is not None:

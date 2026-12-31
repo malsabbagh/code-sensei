@@ -1355,6 +1355,126 @@ if stage == "Coder" and (Path(__file__).parent / "exit-nonzero").exists():
                          ("stage_provider_staging_failed", "not_sent"))
         launch.assert_not_called()
 
+    def test_staged_api_privacy_projects_content_and_rebinds_wire_metadata(self):
+        from types import SimpleNamespace
+
+        from code_sensei import staged_api
+        from code_sensei.outbound_privacy import outbound_privacy
+        from code_sensei.staged_evidence import DEFAULT_SOURCE_BYTES, StageInputBudget
+        from code_sensei.staged_runner import _dispatch_api
+        from code_sensei.staged_workflow import _build_envelope
+        from code_sensei.validation import stage_projection_digest
+
+        stage = "ImplementationPlanner"
+        source_path = "src/protocol.py"
+        canary = "fixture-private-content"
+        alias = "[redacted]"
+        proof = "a" * 64
+        output = {
+            "summary": "Plan", "scope_summary": [source_path], "risks": [],
+            "steps": [{"step_id": "edit", "description": "Edit", "order": 1,
+                       "target_paths": [source_path], "verification_checks": []}],
+        }
+
+        def project(value):
+            if isinstance(value, dict):
+                return {key: project(item) for key, item in value.items()}
+            if isinstance(value, list):
+                return [project(item) for item in value]
+            if isinstance(value, str):
+                replacement = value.replace(canary, alias)
+                if value == source_path or value == proof or value.startswith("For each file concatenate"):
+                    return "invalid replacement"
+                return replacement
+            return value
+
+        def sanitize(packet, *, native_action):
+            self.assertEqual(native_action, "continue")
+            return project(packet) if "instruction" in packet else packet
+
+        def require_clean(packet, *, policy, native_action):
+            self.assertNotIn(canary, json.dumps(packet))
+
+        def refuse_path(packet, *, policy, native_action):
+            require_clean(packet, policy=policy, native_action=native_action)
+            if source_path in json.dumps(packet):
+                raise ValueError("synthetic refusal for an immutable path")
+
+        def send(provider, model, request, **kwargs):
+            self.assertIsNotNone(kwargs.get("privacy_seal"))
+            return json.dumps({
+                "object": "response", "status": "completed", "model": model,
+                "output": [{"type": "message", "role": "assistant", "status": "completed",
+                            "content": [{"type": "output_text", "text": json.dumps(output)}]}],
+            }).encode()
+
+        for version in (1, 2):
+            with self.subTest(version=version):
+                line = canary + "\n"
+                content = canary if version == 1 else line * (DEFAULT_SOURCE_BYTES // len(line) + 1)
+                source_sha = hashlib.sha256(content.encode()).hexdigest()
+                envelope = _build_envelope(
+                    stage=stage, input_version=version, sanitizer=None,
+                    _packet_budget=StageInputBudget(compact_coverage=True),
+                    subject={"repo": "fixture/repo", "base": "b" * 40, "head": None},
+                    upstream=[{"artifact_id": "fixture", "artifact_digest": proof, "projection_digest": proof}],
+                    payload={
+                        "goal": canary, "permitted_write_scope": [source_path], "chat_history_included": False,
+                        "qualified_skills": [{"skill_id": "fixture", "version": "1", "sha256": proof}],
+                        "source_snippets": [{"path": source_path, "content": content, "sha256": source_sha}],
+                    },
+                )
+                original = copy.deepcopy(envelope)
+                backend = SimpleNamespace(sanitize=sanitize)
+                with (mock.patch.object(staged_api, "_credential", return_value="fixture-only-token"),
+                      mock.patch.object(staged_api, "_exchange", side_effect=send) as transport,
+                      outbound_privacy(nullcontext(backend), require_clean=require_clean)):
+                    _dispatch_api(provider="openai", stage=stage, model="fixture-model", envelope=envelope,
+                                  timeout_seconds=2)
+                wire = transport.call_args.args[2]["input"]
+                final = json.loads(wire.split("STAGE_INPUT_ENVELOPE_JSON:\n", 1)[1])
+                self.assertEqual(envelope, original)
+                self.assertEqual(final["upstream"], original["upstream"])
+                self.assertEqual(final["subject"], original["subject"])
+                self.assertEqual(final["payload"]["permitted_write_scope"], [source_path])
+                claimed_digest = final.pop("request_digest")
+                self.assertNotEqual(claimed_digest, original["request_digest"])
+                self.assertEqual(claimed_digest, stage_projection_digest(final))
+                payload = final["payload"]
+                self.assertEqual(payload["goal"], alias)
+                self.assertEqual(payload["qualified_skills"], original["payload"]["qualified_skills"])
+                rows = payload["source_snippets"]
+                safe_content = content.replace(canary, alias)
+                self.assertEqual("".join(row["content"] for row in rows), safe_content)
+                for row in rows:
+                    self.assertEqual(row["path"], source_path)
+                    self.assertEqual(row["sha256"], hashlib.sha256(row["content"].encode()).hexdigest())
+                if version == 2:
+                    coverage = payload["source_coverage"]
+                    self.assertEqual(coverage["assembly"], original["payload"]["source_coverage"]["assembly"])
+                    self.assertEqual(coverage["source_bytes"], len(safe_content.encode()))
+                    self.assertEqual(coverage["entries"], [{
+                        "start": 0, "stop": len(rows), "bytes": len(safe_content.encode()), "source_sha256": source_sha,
+                        "projected_sha256": hashlib.sha256(safe_content.encode()).hexdigest(),
+                    }])
+                    self.assertEqual(coverage["batches"], [
+                        {"start": 0, "stop": len(rows), "bytes": len(safe_content.encode())},
+                    ])
+                    self.assertLess(len(rows), len(original["payload"]["source_snippets"]))
+                    self.assertEqual(coverage["digest"], stage_projection_digest(
+                        {key: item for key, item in coverage.items() if key != "digest"}
+                    ))
+
+                with (mock.patch.object(staged_api, "_credential", return_value="fixture-only-token"),
+                      mock.patch.object(staged_api, "_exchange") as transport,
+                      outbound_privacy(nullcontext(backend), require_clean=refuse_path),
+                      self.assertRaises(CodeSenseiError) as caught):
+                    _dispatch_api(provider="openai", stage=stage, model="fixture-model", envelope=envelope,
+                                  timeout_seconds=2)
+                self.assertEqual((caught.exception.code, caught.exception.effect_outcome),
+                                 ("outbound_privacy_unavailable", "not_sent"))
+                transport.assert_not_called()
+
     def test_standalone_privacy_api_staging_and_cleanup_have_distinct_checkpoints(self):
         from code_sensei import staged_api
         from code_sensei.outbound_privacy import outbound_privacy
