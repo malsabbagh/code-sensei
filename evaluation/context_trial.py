@@ -477,6 +477,7 @@ def _fixture_adapter(case, commit, paths, native):
 def run(selected):
     environment = _environment(selected)
     observations, native, histories, rollback_native = [], {}, {}, {}
+    finalized_wire_hex = {}
     held_out_hits = []
     rollback_clean = True
     cases = [case for case in CASES if case.split == "held-out"]
@@ -495,7 +496,14 @@ def run(selected):
             complete = (set(case.read) | set(case.write)) <= files.keys()
             binding = _index_binding(case, commit, tree, files, cache) if selected and complete else None
             graph, stats = _index(repo, binding) if binding is not None else (None, None)
-            chosen, current = _observe(case, commit, tree, files, prepared, selected=selected, graph=graph)
+
+            def capture_wire(wire, _redactions):
+                if 0 < len(wire) <= case.wire_limit:
+                    finalized_wire_hex[case.id] = wire.hex()
+
+            chosen, current = _observe(
+                case, commit, tree, files, prepared, selected=selected, graph=graph, on_final_wire=capture_wire,
+            )
             current["tree"] = tree
             _check_native_preflight(case, current)
             adapter = _fixture_adapter(case, commit, chosen, current) if selected else None
@@ -543,17 +551,10 @@ def run(selected):
         stable = legacy["stable"]
         if any(row["commit"] != histories[row["repository"]][1] for row in stable["cases"]):
             raise RuntimeError("trial_frozen_cases_changed")
-    # Keep these observations outside the frozen benchmark document. Candidate
-    # paths come from the fixture replay rather than the native preview alone.
-    selected_source_bytes = {}
-    for row in stable["cases"]:
-        files = histories[row["repository"]][3]
-        selected_source_bytes[row["id"]] = sum(
-            len(files[path].encode("utf-8")) for path in row["selection"]["files"]
-        )
+    # The parent verifies this synthetic evidence in memory before reporting metrics.
     return {
         "mode": "selected" if selected else "full", "benchmark": stable, "native": native,
-        "controls": controls, "environment": environment, "fixture_selected_source_bytes": selected_source_bytes,
+        "controls": controls, "environment": environment, "finalized_wire_hex": finalized_wire_hex,
     }
 
 
