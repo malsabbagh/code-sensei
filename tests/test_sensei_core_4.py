@@ -526,8 +526,13 @@ class CoreProviderTests(unittest.TestCase):
         self.assertEqual(len(peer.requests), 3)
         before = inspect_provider_usage(self.store, self.run)
         with mock.patch.object(staged_api, "run_bounded") as transport:
-            replayed = run_staged_workflow(self.store, **self._run_args())
+            with self.assertRaises(CodeSenseiError) as refused:
+                run_staged_workflow(self.store, **self._run_args())
+            self.assertEqual(refused.exception.code, "outbound_privacy_recovery_required")
+            with outbound_privacy(privacy, require_clean=privacy.clean):
+                replayed = run_staged_workflow(self.store, **self._run_args())
         self.assertTrue(replayed["replayed"])
+        self.assertEqual(replayed["new_model_calls"], 0)
         self.assertEqual(inspect_provider_usage(self.store, self.run), before)
         transport.assert_not_called()
 
