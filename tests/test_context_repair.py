@@ -281,12 +281,33 @@ class RepairEvidenceTests(unittest.TestCase):
         self.assertEqual(len({decision.signature for decision in decisions}), 3)
 
     def test_diagnostic_metadata_alone_cannot_verify_an_assertion_mismatch(self):
-        obs, sha, read = _native(observed={
-            "count": 1, "location": {"path": "test_gateway.py"}, "diagnostics": "cache hit",
-        })
-        with self.assertRaises(CodeSenseiError) as problem:
-            native_failure(SUBJECT, obs, diagnostic_sha256=sha, diagnostic_kind="assertion_report", read_blob=read)
-        self.assertEqual(problem.exception.code, "repair_failure_invalid")
+        for location in ({"path": "test_gateway.py"}, None, "test_gateway.py", ["test_gateway.py"]):
+            with self.subTest(location=location):
+                obs, sha, read = _native(observed={"count": 1, "location": location, "diagnostics": "cache hit"})
+                with self.assertRaises(CodeSenseiError) as problem:
+                    native_failure(SUBJECT, obs, diagnostic_sha256=sha, diagnostic_kind="assertion_report",
+                                   read_blob=read, fallback_path="test_gateway.py")
+                self.assertEqual(problem.exception.code, "repair_failure_invalid")
+
+    def test_fallback_location_preserves_asserted_and_substantive_mismatches(self):
+        path = "test_gateway.py"
+
+        def failure(expected, observed):
+            obs, sha, read = _native(expected=expected, observed=observed)
+            return native_failure(SUBJECT, obs, diagnostic_sha256=sha, diagnostic_kind="assertion_report",
+                                  read_blob=read, fallback_path=path)
+
+        expected = {"count": 1}
+        observed = {"count": 2, "location": None}
+        substantive = failure(expected, observed)
+        self.assertEqual(substantive.path, path)
+        self.assertEqual(substantive.observed_digest, digest(observed))
+        self.assertEqual(substantive.assertion_fingerprint, failure(expected, {"count": 2}).assertion_fingerprint)
+        self.assertEqual(_repair(failures=(substantive,)).status, "ready")
+
+        asserted = failure({**expected, "location": None}, {**expected, "location": ["test_gateway.py"]})
+        self.assertEqual(asserted.path, path)
+        self.assertEqual(_repair(failures=(asserted,)).status, "ready")
 
     def test_native_and_qa_compare_only_asserted_location_fields(self):
         site = {"path": "test_gateway.py"}
