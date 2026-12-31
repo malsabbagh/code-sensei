@@ -56,7 +56,7 @@ class IndexStatusTests(unittest.TestCase):
         self.checkpoint.write_bytes(b'{"existing":"native-evidence"}')
         self.db = self.state / "state.sqlite3"
         self.db.write_bytes(b"synthetic-native-ledger")
-        self.git("init", "-b", "main")
+        self.git("init", "--template=", "-b", "main")
         data = b"def read(): return 3\n"
         (self.repo / "source.py").write_bytes(data)
         self.git("add", "source.py")
@@ -88,6 +88,8 @@ class IndexStatusTests(unittest.TestCase):
                                         *args], env=env, text=True, stderr=subprocess.PIPE, timeout=10).strip()
 
     def test_fixture_git_ignores_ambient_git_paths_and_user_attributes(self):
+        for filename in ("attributes", "exclude"):
+            self.assertFalse((self.repo / ".git" / "info" / filename).exists())
         config = self.base / "xdg"
         attrs = config / "git" / "attributes"
         attrs.parent.mkdir(parents=True)
