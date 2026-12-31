@@ -152,6 +152,40 @@ class ContextEnrichmentTests(unittest.TestCase):
                                     allowed_route_digest=ROUTE)
         self.assertEqual(error.exception.code, "context_overlay_citation_unverified")
 
+    def test_policy_blocks_aliases_with_equivalent_words(self):
+        task = "Consolidate the display—heading in the current label service."
+        for alias, blocked in (
+            ("display-heading", "display heading"),
+            ("display heading", "display-heading"),
+            ("display--heading-", "display-heading"),
+        ):
+            with self.subTest(alias=alias, blocked=blocked):
+                binding, reader = self.fixture(annotation_changes={"aliases": [alias]})
+                allowed = self.choose(binding, reader, task=task, blocked_aliases=("display",))
+                self.assertEqual(allowed.plan.optional_paths, (TARGET, TEST))
+                with self.assertRaises(CodeSenseiError) as error:
+                    self.choose(binding, reader, task=task, blocked_aliases=(blocked,))
+                self.assertEqual(error.exception.code, "context_overlay_policy_conflict")
+
+    def test_policy_normalization_preserves_alias_validation(self):
+        binding, reader = self.fixture()
+        for aliases in (
+            ["display_heading"], ["display—heading"], ["café"], ["display heading", "display heading"],
+        ):
+            with self.subTest(aliases=aliases):
+                annotated, annotated_reader = self.fixture(annotation_changes={"aliases": aliases})
+                with self.assertRaises(CodeSenseiError) as rejected:
+                    self.choose(annotated, annotated_reader)
+                self.assertEqual(rejected.exception.code, "context_overlay_invalid")
+                with self.assertRaises(CodeSenseiError) as rejected_policy:
+                    self.choose(binding, reader, blocked_aliases=tuple(aliases))
+                self.assertEqual(rejected_policy.exception.code, "context_overlay_binding_mismatch")
+        reader.read.assert_not_called()
+
+        binding, reader = self.fixture(annotation_changes={"aliases": ["display heading", "display-heading"]})
+        result = self.choose(binding, reader, blocked_aliases=("other heading", "other-heading"))
+        self.assertEqual(result.plan.optional_paths, (TARGET, TEST))
+
     def test_core_ascii_canonical_encoding_accepts_reviewed_unicode_summary(self):
         binding, reader = self.fixture(annotation_changes={"summary": "The café service renders headings."})
         self.assertEqual(self.choose(binding, reader).plan.optional_paths[0], TARGET)

@@ -212,7 +212,8 @@ def verify_reviewed_overlay(
         or type(annotation["aliases"]) is not list or not _aliases(annotation["aliases"])
     ):
         _hold("context_overlay_invalid")
-    if set(annotation["aliases"]) & set(blocked_aliases):
+    blocked_words = {_words(alias) for alias in blocked_aliases}
+    if any(_words(alias) in blocked_words for alias in annotation["aliases"]):
         _hold("context_overlay_policy_conflict")
     text = {"summary": annotation["summary"], "aliases": annotation["aliases"]}
     try:
