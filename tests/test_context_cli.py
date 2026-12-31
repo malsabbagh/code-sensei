@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from contextlib import redirect_stderr, redirect_stdout
+from dataclasses import replace
 from hashlib import sha256
 from io import StringIO
 import json
@@ -16,6 +17,7 @@ from code_sensei.api import ContextPlanManifest, ContextTask, context_explain, c
 from code_sensei.cli import main
 from code_sensei.context_index import LOOKUP, IndexArtifact, IndexCache
 from code_sensei.context_preflight import Obligation
+from code_sensei.context_profiles import select_snapshot_context
 from code_sensei.errors import CodeSenseiError
 from code_sensei.validation import digest
 from code_sensei.workspace import git, isolated_git
@@ -160,6 +162,43 @@ class ContextCliTests(unittest.TestCase):
         refusal = self.validate_cli("selected", "--snapshot", self.scratch / "snapshot.json",
                                     "--grant", changed_file, code=4)
         self.assertEqual(refusal["errors"][0]["code"], "context_manifest_stale")
+
+    def test_validation_requires_an_approved_rule_for_a_fact_listed_in_both_roles(self):
+        document = self.task("selected").to_document()
+        snapshot = json.loads((self.scratch / "snapshot.json").read_bytes())
+        with isolated_git():
+            blob = git(self.repo, "rev-parse", f"HEAD:{CALLER}")
+        fact = signed({
+            "repo": document["repository"], "path": CALLER, "blob": blob, "start": 1, "end": 1,
+            "kind": "symbol", "subject": "caption", "target": "", "origin": "observed", "confidence": "exact",
+            "evidence_digest": sha256((self.repo / CALLER).read_bytes()).hexdigest(),
+        })
+        document["approved_rule_ids"] = document["required_fact_ids"] = [fact["id"]]
+        snapshot.pop("digest")
+        snapshot.update(facts=[fact], policy_digest=ContextTask(document).policy_digest)
+        pin = sha256(wire(snapshot)).hexdigest()
+        document["index"]["snapshot_digest"] = pin
+        task = ContextTask(document)
+        grant = json.loads((self.scratch / "grant.json").read_bytes()) | {
+            "policy_digest": task.policy_digest, "snapshot_digest": pin,
+        }
+        options = {"repo": self.repo, "base": self.base, "artifact": wire(snapshot | {"digest": pin}), "grant": grant}
+        held = context_plan(task, stage=STAGE, ranker=FixtureRanker(), **options).redacted()
+        self.assertEqual((held["status"], held["reasons"]), ("hold", ["missing"]))
+
+        def ignore_rule_requirement(request, snapshot, *, signals, **kwargs):
+            return select_snapshot_context(request, snapshot, signals=replace(signals, required_rule_ids=()), **kwargs)
+
+        # Construct a ready saved plan with the weaker observed-fact obligation. Validation receives no mocks.
+        with (
+            patch("code_sensei.context_operations.select_snapshot_context", side_effect=ignore_rule_requirement),
+            patch("code_sensei.context_operations._approvals", return_value=(Obligation(fact["id"], (CALLER,)),)),
+        ):
+            claimed = context_plan(task, stage=STAGE, ranker=FixtureRanker(), **options)
+        self.assertEqual((claimed.redacted()["status"], claimed.redacted()["approved_rules"]), ("ready", 0))
+        with self.assertRaises(CodeSenseiError) as caught:
+            context_validate(claimed.manifest, task, **options)
+        self.assertEqual(caught.exception.code, "context_manifest_stale")
 
 
     def test_preview_later_stages_is_provisional_in_both_modes(self):
@@ -324,6 +363,30 @@ class ContextCliTests(unittest.TestCase):
             self.assertEqual(self.validate_cli(code=4)["errors"][0]["code"], "context_manifest_stale")
         finally:
             caller.write_bytes(original)
+
+    def test_saved_create_target_conflicts_with_a_current_file_or_dangling_link(self):
+        target = "src/planned-fixture.py"
+        task = self.task("full").to_document() | {"edit_targets": [{"path": target, "operation": "create"}]}
+        task_path = write(self.local, "create-task.json", task)
+        common = ("--task", task_path, "--repo", self.repo, "--base", self.base)
+        planned = self.run_cli("plan", *common, "--stage", STAGE, "--output", self.manifest)["data"]
+        self.assertEqual(planned["status"], "ready")
+        validation = ("validate", *common, "--manifest", self.manifest)
+        self.assertTrue(self.run_cli(*validation)["data"]["validated"])
+
+        path = self.repo / target
+        for scenario in ("regular-file", "dangling-symlink"):
+            with self.subTest(scenario=scenario):
+                try:
+                    if scenario == "regular-file":
+                        path.write_text("# Local fixture conflict\n", encoding="utf-8")
+                    else:
+                        path.symlink_to(self.local / "missing-fixture-target")
+                    refused = self.run_cli(*validation, code=4)
+                    self.assertEqual(refused["errors"][0]["code"], "context_manifest_stale")
+                finally:
+                    path.unlink(missing_ok=True)
+        self.assertTrue(self.run_cli(*validation)["data"]["validated"])
 
     def test_only_preview_commands_redact_argparse_errors(self):
         option = "--unexpected-private-fixture"
