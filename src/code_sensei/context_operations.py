@@ -269,16 +269,21 @@ def _request(task: ContextTask, base: str, tree: str, stage: str) -> ContextRequ
     if stage not in STAGES:
         raise _task_invalid()
     data = task.to_document()
+    index = data["index"]
+    task_identity = data
+    if type(index) is dict:
+        # Refresh compares the task across revisions. The exact request below still pins the snapshot.
+        task_identity = data | {"index": {key: value for key, value in index.items() if key != "snapshot_digest"}}
     references = [{"port": "context.route", "digest": digest(data["route"])}]
     if data["graph_identity"] is not None:
         references.append({"port": "ranking.graph", "digest": data["graph_identity"]})
     try:
         return ContextRequest.seal({
             "mode": data["mode"], "repo": data["repository"], "base_commit": base, "base_tree": tree,
-            "task_digest": digest(data), "acceptance_digest": digest(data["acceptance"]),
+            "task_digest": digest(task_identity), "acceptance_digest": digest(data["acceptance"]),
             "stage": stage, "attempt": 1, "policy": {"digest": task.policy_digest, "scope_digest": task.scope_digest},
             "budget": data["budget"], "algorithms": {"selection": "code-preview.v1", "coverage": "code-coverage.v1"},
-            "index": data["index"], "read_scopes": data["read_scopes"], "required_reads": data["required_reads"],
+            "index": index, "read_scopes": data["read_scopes"], "required_reads": data["required_reads"],
             "write_scopes": [edit["path"] for edit in data["edit_targets"]], "candidates": data["candidates"],
             "edit_targets": data["edit_targets"], "include_hints": [], "input_refs": references, "allow_partial": False,
         })
