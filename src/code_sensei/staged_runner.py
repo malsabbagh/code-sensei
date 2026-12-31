@@ -5708,8 +5708,8 @@ def _reconcile_staged_workflow(
     - Reuses verified ``receipt_staged`` / ``acknowledged`` stage outputs,
       candidate commits, independent check observations, build receipts, and
       handoffs with zero duplicate calls, commits, checks, builds, or handoffs.
-    - For unfinished integrated provider runs, settles original provider outcomes and
-      holds workflow continuation even when all provider receipts are present.
+    - For unfinished protected or integrated runs, settles original provider
+      outcomes and holds workflow continuation even when all effects are known.
     - Holds without mutation on changed subject/config/task/overlay/authority
       or missing/corrupt blobs.
     """
@@ -5721,11 +5721,11 @@ def _reconcile_staged_workflow(
             _refuse("selected_context_invalid", "Select one explicit native context admission.")
         context_checkpoint = context_receipts.ContextCheckpoint(selected_context.authority)
     context_authority = context_receipts.authority_document(context_checkpoint)
-    if not staged_run_requires_privacy(store, run_id):
+    if staged_run_requires_privacy(store, run_id):
+        bind_privacy_task("staged-run", run_id)
+    else:
         refuse_opaque_outbound()
     refuse_unintegrated_provider()
-    if staged_run_requires_privacy(store, run_id) and store.setting(_live_run_key(run_id)) is None:
-        _refuse("outbound_privacy_recovery_required", "Protected run cannot redispatch without its original privacy session.")
 
     norm_config = validate_stage_config(config)
     config_digest = _stage_config_digest(norm_config)
@@ -5811,9 +5811,6 @@ def _reconcile_staged_workflow(
                         }
                     raise
 
-        if staged_run_requires_privacy(store, run_id) and store.setting(_live_run_key(run_id)) is None:
-            _refuse("outbound_privacy_recovery_required", "Protected run cannot redispatch without its original privacy session.")
-
         now_epoch = int(time.time())
         stage_timeout = max(s["route"]["budget"]["timeout_seconds"]["effective"] for s in effective_wf["stages"])
         ttl = max(int(reconcile_lock_ttl_seconds), stage_timeout * 4, 1)
@@ -5885,6 +5882,8 @@ def _reconcile_staged_workflow(
                     return replayed
 
             integrated_reconciliation = store.setting(ledger_key(run_id)) is not None
+            protected_reconciliation = staged_run_requires_privacy(store, run_id)
+            stage_providers = {spec["id"]: spec["route"]["provider"] for spec in effective_wf["stages"]}
             journal = store.setting(_ckpt_key(run_id))
             if not isinstance(journal, dict):
                 _refuse("staged_checkpoint_not_found", f"No checkpoint journal found for run {run_id!r}.", exit_code=3)
@@ -5981,13 +5980,13 @@ def _reconcile_staged_workflow(
                                 "reconciled": False,
                             }
 
-            # Resolve any dispatched_unacknowledged stage strictly via original_status_probe.
+            # Resolve possible sends only through the original native operation probe.
             for stage_key, entry in list(stages.items()):
                 advisory_spec = _advisory_checkpoint_spec(
                     stage_key, entry, advisory_specs, operation_key, max_repairs,
                 )
                 if entry.get("acknowledgment_state") != "dispatched_unacknowledged" and not (
-                    advisory_spec is not None
+                    (advisory_spec is not None or protected_reconciliation)
                     and entry.get("acknowledgment_state") == "unknown"
                     and original_status_probe is not None
                 ):
@@ -6002,12 +6001,18 @@ def _reconcile_staged_workflow(
                 if type(probe_res) is not dict:
                     probe_res = None
                 probe_status = (probe_res or {}).get("status", "unknown")
+                native_operation = entry.get("native_operation_id")
+                protected_binding_invalid = protected_reconciliation and (
+                    not isinstance(native_operation, str) or not native_operation
+                    or (probe_res or {}).get("native_operation_id") != native_operation
+                )
                 if probe_status == "not_sent":
                     if (
                         stage_name is None
                         or entry.get("dispatched") is not True
+                        or protected_binding_invalid
                         or ((advisory_spec is not None or integrated_reconciliation)
-                            and (probe_res or {}).get("native_operation_id") != entry.get("native_operation_id"))
+                            and (probe_res or {}).get("native_operation_id") != native_operation)
                     ):
                         _ckpt_record(
                             store,
@@ -6046,7 +6051,7 @@ def _reconcile_staged_workflow(
                         acknowledgment_state="not_sent",
                         execution_state="not_started",
                         effect_certainty="not_sent",
-                        next_safe_action="resume",
+                        next_safe_action="hold" if protected_reconciliation else "resume",
                         native_operation_id=entry.get("native_operation_id"),
                         dispatched=False,
                         drop_keys=("wire_blob_sha", "finish_reason", "completion_digest", "observed_route", "usage_cost", "calls", "reason"),
@@ -6065,6 +6070,8 @@ def _reconcile_staged_workflow(
                         or type(raw_calls) is not int
                         or isinstance(raw_calls, bool)
                         or raw_calls < 1
+                        or protected_binding_invalid
+                        or (protected_reconciliation and raw_calls != 1)
                         or (exp_op_id is not None and got_op_id != exp_op_id)
                     ):
                         probe_err = "probe_output_invalid"
@@ -6112,6 +6119,33 @@ def _reconcile_staged_workflow(
                             "new_handoffs": 0,
                             "reconciled": False,
                         }
+                    if protected_reconciliation:
+                        # Settle the original effect without retaining unscreened model
+                        # output or creating a receipt that could authorize continuation.
+                        provider = stage_providers[stage_name]
+                        if type(validated_cost) is dict and validated_cost.get("provider") == provider:
+                            counts = validated_cost.get("usage", {})
+                            validated_cost = {
+                                "provider": provider,
+                                "total_cost_usd": validated_cost.get("total_cost_usd", "unknown"),
+                                "usage": {key: counts[key] for key in (
+                                    "input_tokens", "output_tokens", "total_tokens",
+                                    "cached_input_tokens", "reasoning_tokens",
+                                ) if key in counts},
+                            }
+                        else:
+                            validated_cost = "unknown"
+                        stages[stage_key] = _ckpt_record(
+                            store, journal, stage_key,
+                            workspace_stage_id=entry.get("workspace_stage_id", f"code:{stage_key}"),
+                            acknowledgment_state="acknowledged", execution_state="completed",
+                            effect_certainty="confirmed", next_safe_action="hold",
+                            native_operation_id=exp_op_id, dispatched=True,
+                            counter_inc={"model_calls": raw_calls},
+                            extra={"calls": raw_calls, "usage_cost": validated_cost},
+                            drop_keys=("reason",),
+                        )
+                        continue
                     wire_sha = store.put_blob(stage_wire_bytes(validated_out), media_type="application/json")["sha256"]
                     entry = _ckpt_record(
                         store,
@@ -6155,7 +6189,7 @@ def _reconcile_staged_workflow(
                         dispatched=True,
                         extra={"reason": "original_provider_status_unknown"},
                     )
-                    if sensei_dir is not None and workspace_run_namespace is not None:
+                    if not protected_reconciliation and sensei_dir is not None and workspace_run_namespace is not None:
                         from .workspace_checkpoint import export_code_run_to_workspace
                         export_code_run_to_workspace(
                             sensei_dir,
@@ -6211,9 +6245,12 @@ def _reconcile_staged_workflow(
                         reconcile_original(store, run_id, operation, not_sent=True)
                     elif entry["acknowledgment_state"] in {"receipt_staged", "acknowledged"} and entry.get("calls") == 1:
                         reconcile_original(store, run_id, operation, not_sent=False, usage=entry.get("usage_cost", "unknown"))
+            if integrated_reconciliation or protected_reconciliation:
                 return {
                     "state": "held", "status": "held", "run_id": run_id, "operation_key": operation_key,
-                    "next_safe_action": "hold", "reason": "provider_contract_reconcile_original",
+                    "next_safe_action": "hold",
+                    "reason": ("outbound_privacy_recovery_required" if protected_reconciliation
+                               else "provider_contract_reconcile_original"),
                     "new_model_calls": 0, "new_checks": 0, "new_builds": 0, "new_handoffs": 0,
                     "reconciled": True,
                 }

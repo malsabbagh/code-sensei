@@ -21,6 +21,7 @@ from code_sensei import autofix, local_provider_runtime, staged_api, staged_cli,
 from code_sensei.autofix_contract import load_request
 from code_sensei.errors import CodeSenseiError
 from code_sensei.outbound_privacy import outbound_privacy, staged_run_requires_privacy
+from code_sensei.process import ProcessBoundaryError
 from code_sensei.persona_workflow import ADVISORY_KIND, DEFAULT_RECIPE_ID, OVERLAY_SCHEMA
 from code_sensei.provider_contracts import DispatchLimits, inspect_provider_usage, ledger_key, provider_session
 from code_sensei.session_sharing import SessionOwnershipRegistry, SharingLedger, SharingPolicy, export_selected
@@ -486,10 +487,12 @@ class FinalPrivacyTests(unittest.TestCase):
                 run_staged_workflow(store, **args)
             self.assertEqual(caught.exception.code, "outbound_privacy_unavailable")
             self.assertEqual(caught.exception.effect_outcome, "not_sent")
-            for operation in (run_staged_workflow, reconcile_staged_workflow):
-                with self.assertRaises(CodeSenseiError) as caught:
-                    operation(store, **args)
-                self.assertEqual(caught.exception.code, "outbound_privacy_recovery_required")
+            with self.assertRaises(CodeSenseiError) as caught:
+                run_staged_workflow(store, **args)
+            self.assertEqual(caught.exception.code, "outbound_privacy_recovery_required")
+            held = reconcile_staged_workflow(store, **args)
+            self.assertEqual((held["status"], held["reason"], held["new_model_calls"]),
+                             ("held", "outbound_privacy_recovery_required", 0))
             with outbound_privacy(_Screen(), require_clean=_Screen.clean), self.assertRaises(CodeSenseiError) as caught:
                 run_staged_workflow(store, **args)
             self.assertEqual(caught.exception.code, "outbound_privacy_recovery_required")
@@ -672,6 +675,88 @@ class FinalPrivacyTests(unittest.TestCase):
             owner.assert_called_once()
         key = staged_runner._advisory_stage_key("privacy-advice", 0)
         self.assert_stage_dispatch(store, args, key, ("not_sent", "not_started", "not_sent", "hold", False))
+
+    def test_protected_reconciliation_settles_original_without_continuation(self):
+        def lose_reply(*args, on_spawn, **kwargs):
+            on_spawn(None)
+            raise ProcessBoundaryError("synthetic acknowledgment lost", effect_outcome="uncertain")
+
+        adapter = SimpleNamespace(resolve=lambda request: request, require_clean=_Screen.clean)
+        limits = DispatchLimits(max_calls=3, max_input_bytes=65536, max_response_bytes=65536, timeout_seconds=180)
+        for integrated, status in ((False, "completed"), (True, "completed"), (True, "not_sent")):
+            with self.subTest(integrated=integrated, status=status):
+                store, args = self.interrupted_workflow()
+                run_id = args["run_id"]
+                args["config"]["default_route"]["max_output_tokens"] = 512
+                scope = provider_session(store, run_id=run_id, adapter=adapter, limits=limits) if integrated else nullcontext()
+                with (scope, outbound_privacy(_Screen(), require_clean=_Screen.clean),
+                      mock.patch.object(staged_api, "run_bounded", side_effect=lose_reply),
+                      self.assertRaises(CodeSenseiError) as caught):
+                    run_staged_workflow(store, **args)
+                self.assertEqual(caught.exception.effect_outcome, "unknown")
+                key = staged_runner._ckpt_key(run_id)
+                original = store.setting(key)["stages"]["plan"]
+                self.assertEqual(original["acknowledgment_state"], "dispatched_unacknowledged")
+                if integrated:
+                    self.assertEqual(inspect_provider_usage(store, run_id)["held"], 1)
+                observation = {"status": status, "native_operation_id": original["native_operation_id"]}
+                if status == "completed":
+                    observation.update(
+                        calls=1,
+                        output={
+                            "summary": f"Synthetic recovery with {IDENTIFIER}",
+                            "scope_summary": ["src/calc.py"], "risks": [],
+                            "steps": [{"step_id": "edit", "description": "Edit", "order": 1,
+                                       "target_paths": ["src/calc.py"], "verification_checks": []}],
+                        },
+                        usage_cost={"provider": "openai", "total_cost_usd": "0.125",
+                                    "thread_id": IDENTIFIER, "usage": {"input_tokens": 12, IDENTIFIER: 1}},
+                    )
+                with (mock.patch.object(staged_api, "run_bounded") as owner,
+                      mock.patch.object(staged_runner, "_run_staged_workflow") as continuation,
+                      mock.patch.object(store, "put_blob", wraps=store.put_blob) as store_blob):
+                    wrong = mock.Mock(return_value={**observation, "native_operation_id": "another-operation"})
+                    held = reconcile_staged_workflow(store, **args, original_status_probe=wrong)
+                    self.assertEqual(held["reason"], "probe_output_invalid")
+                    self.assert_stage_dispatch(store, args, "plan", ("unknown", "unknown", "unknown", "hold", True))
+                    if integrated:
+                        self.assertEqual(inspect_provider_usage(store, run_id)["held"], 1)
+
+                    def observe(stage, entry):
+                        self.assertEqual((stage, entry["native_operation_id"]), ("plan", original["native_operation_id"]))
+                        return observation
+
+                    probe = mock.Mock(side_effect=observe)
+                    for _ in range(2):
+                        held = reconcile_staged_workflow(store, **args, original_status_probe=probe)
+                        self.assertEqual((held["status"], held["reason"], held["reconciled"], held["next_safe_action"]),
+                                         ("held", "outbound_privacy_recovery_required", True, "hold"))
+                        for counter in ("new_model_calls", "new_checks", "new_builds", "new_handoffs"):
+                            self.assertEqual(held[counter], 0)
+                    probe.assert_called_once()
+                    owner.assert_not_called()
+                    continuation.assert_not_called()
+                    store_blob.assert_not_called()
+
+                journal = store.setting(key)
+                self.assertEqual(journal["counters"]["model_calls"], int(status == "completed"))
+                settled = journal["stages"]["plan"]
+                if status == "completed":
+                    self.assert_stage_dispatch(store, args, "plan", ("acknowledged", "completed", "confirmed", "hold", True))
+                    self.assertNotIn("wire_blob_sha", settled)
+                    self.assertNotIn("completion_digest", settled)
+                    self.assertNotIn(IDENTIFIER, json.dumps(settled))
+                else:
+                    self.assert_stage_dispatch(store, args, "plan", ("not_sent", "not_started", "not_sent", "hold", False))
+                if integrated:
+                    usage = inspect_provider_usage(store, run_id)
+                    self.assertEqual(usage["held"], 0)
+                    self.assertEqual((usage["acknowledged"], usage["not_sent"]),
+                                     (1, 0) if status == "completed" else (0, 1))
+                    if status == "completed":
+                        self.assertEqual(usage["measured_usd"], "0.125")
+                        self.assertEqual(usage["observed_units"], {"input": 12})
+                self.assertIsNone(store.setting(staged_runner._live_run_key(run_id)))
 
     def test_post_send_privacy_refusal_keeps_dispatch_uncertain(self):
         store, args = self.interrupted_workflow()
