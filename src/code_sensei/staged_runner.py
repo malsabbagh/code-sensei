@@ -5574,6 +5574,8 @@ def reconcile_staged_workflow(
     - Reuses verified ``receipt_staged`` / ``acknowledged`` stage outputs,
       candidate commits, independent check observations, build receipts, and
       handoffs with zero duplicate calls, commits, checks, builds, or handoffs.
+    - For unfinished integrated provider runs, settles original provider outcomes and
+      holds workflow continuation even when all provider receipts are present.
     - Holds without mutation on changed subject/config/task/overlay/authority
       or missing/corrupt blobs.
     """
