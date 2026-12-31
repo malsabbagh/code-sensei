@@ -16,6 +16,7 @@ from .validation import canonical_bytes, digest, loads
 
 SELECTION = "configured-provider-selection/1"
 BINDING = "configured-provider-selection-binding/1"
+BINDING_V2 = "configured-provider-selection-binding/2"
 PLAN_FORMAT = "configured-provider-task-plan/3"
 
 
@@ -51,12 +52,13 @@ class ObservedSelection:
         if {row["path"] for row in manifest.to_document()["evidence"] if row["disposition"] == "selected"} != set(observed):
             refuse("provider_selection_scope_denied", "The selected source does not cover the complete native output baselines.")
         return {
-            "format": BINDING,
+            "format": BINDING_V2,
             "request_digest": subject["digest"],
             "task_digest": subject["task_digest"],
             "selection_digest": manifest.to_document()["digest"],
             "native_scope_digest": self.native_scopes,
             "max_input_bytes": subject["budget"]["max_input_bytes"],
+            "edit_operations": {row["path"]: row["operation"] for row in subject["edit_targets"]},
         }
 
 
@@ -89,15 +91,36 @@ def observe_selection(value: dict, *, task: str, reads: list[str], writes: list[
                              creates, native_scope)
 
 
-def validate_selection_binding(binding: object) -> None:
+def validate_selection_binding(binding: object, writable_outputs: dict) -> None:
     from .local_provider_controls import _sha
 
-    if (type(binding) is not dict or set(binding) != {
-            "format", "request_digest", "task_digest", "selection_digest", "native_scope_digest", "max_input_bytes"
-        } or binding["format"] != BINDING
+    fields = {
+        "format", "request_digest", "task_digest", "selection_digest", "native_scope_digest", "max_input_bytes",
+    }
+    if (type(binding) is not dict or not (
+            binding.get("format") == BINDING and set(binding) == fields
+            or binding.get("format") == BINDING_V2 and set(binding) == fields | {"edit_operations"})
         or not all(_sha(binding[key]) for key in ("request_digest", "task_digest", "selection_digest", "native_scope_digest"))
         or type(binding["max_input_bytes"]) is not int or not 1 <= binding["max_input_bytes"] <= 8 * 1048576):
         refuse("provider_selection_invalid", "The task plan requires a sealed configured selection binding.")
+    if binding["format"] == BINDING_V2:
+        operations = binding["edit_operations"]
+        if type(operations) is not dict or set(operations) != set(writable_outputs) or any(
+            operation not in ("modify", "delete", "create")
+            or (operation == "create") != (writable_outputs[path] is None)
+            for path, operation in operations.items()
+        ):
+            refuse("provider_selection_invalid", "Each writable baseline must match its bound edit operation.")
+
+
+def prompt_request(plan: dict) -> dict:
+    request = {key: plan[key] for key in (
+        "base_commit", "base_tree", "task", "provider", "backend", "model", "reasoning_effort",
+        "context_policy", "artifact_format", "read_context", "writable_outputs",
+    )}
+    if plan["format"] == PLAN_FORMAT and plan["selection"]["format"] == BINDING_V2:
+        request["edit_operations"] = plan["selection"]["edit_operations"]
+    return request
 
 
 def check_projected_prompt(plan: dict, prompt: bytes) -> None:
@@ -110,11 +133,22 @@ def check_projected_prompt(plan: dict, prompt: bytes) -> None:
     decoded = loads(payload)
     if (type(decoded) is not dict or set(decoded) != {"bundle_digest", "request"}
             or decoded["bundle_digest"] != plan["digest"]
-            or decoded.get("request") != {key: plan[key] for key in (
-                "base_commit", "base_tree", "task", "provider", "backend", "model",
-                "reasoning_effort", "context_policy", "artifact_format", "read_context", "writable_outputs",
-            )}):
+            or decoded.get("request") != prompt_request(plan)):
         refuse("provider_selection_projection_changed", "Prompt and disposable workspace must use the same screened snapshots.")
+
+
+def _validate_response(plan, response, **limits):
+    from .local_provider_artifacts import validate_response
+
+    artifact = validate_response(plan, response, **limits)
+    # Historical bindings remain readable. Fresh preparation always binds operations.
+    if plan["selection"]["format"] == BINDING_V2:
+        operations = plan["selection"]["edit_operations"]
+        for file in artifact.to_dict()["files"]:
+            operation = "create" if file["before"] is None else "delete" if file["after"] is None else "modify"
+            if operations[file["path"]] != operation:
+                refuse("provider_selection_operation_denied", "The proposal differs from an approved edit operation.")
+    return artifact
 
 
 class FixtureExchange(Protocol):
@@ -175,7 +209,6 @@ def run_fixture(store, config, plan, prompt, *, request, output, run_id, deadlin
 
     from . import local_provider_runtime as owner
     from .artifact_io import read_regular
-    from .local_provider_artifacts import validate_response
     from .local_provider_tasks import verify_task
     from .local_provider_workspace import prepare_owned_workspace, verify_owned_workspace
     from .supervised_pilot import _destination, _write
@@ -258,8 +291,8 @@ def run_fixture(store, config, plan, prompt, *, request, output, run_id, deadlin
             verify_task(plan, repository=request["repository"], sanitization_mode=mode, selection_request=request)
             if owner._cancelled(store, record, control):
                 refuse("cancel_pending", "The selected fixture is cancelled.")
-            artifact = validate_response(plan, response, max_proposal_bytes=limit,
-                                         max_patch_bytes=owner._adapters().patch_limit(config["format"]))
+            artifact = _validate_response(plan, response, max_proposal_bytes=limit,
+                                          max_patch_bytes=owner._adapters().patch_limit(config["format"]))
             remaining()
         _write(root, "response.json", canonical_bytes(response))
         _write(root, "proposed.patch", artifact.patch_bytes)
@@ -281,7 +314,6 @@ def verify_fixture_result(store, result: dict) -> None:
     from pathlib import Path
 
     from .artifact_io import read_regular
-    from .local_provider_artifacts import validate_response
     from .local_provider_tasks import validate_plan
     from .validation import MAX_DOCUMENT_BYTES, screen_sensitive
 
@@ -318,7 +350,7 @@ def verify_fixture_result(store, result: dict) -> None:
     proposal = result["proposal"]
     response = loads(read(root, "response.json", maximum=limit, expected=proposal["response_sha256"]))
     screen_sensitive(response)
-    artifact = validate_response(plan, response, max_proposal_bytes=limit)
+    artifact = _validate_response(plan, response, max_proposal_bytes=limit)
     if (artifact.to_dict() != proposal or artifact.manifest_json != read(root, "proposal.json")
             or artifact.patch_bytes != read(root, "proposed.patch", expected=proposal["patch_sha256"])):
         refuse("provider_history_conflict", "Retained fixture proposal changed.")

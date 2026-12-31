@@ -87,9 +87,10 @@ class ConfiguredVisibilityTests(unittest.TestCase):
         }
         return self.service.configure_provider(provider, config)
 
-    def choose(self, *, artifact_format="file-replacements/1", private=False, max_input_bytes=1048576):
+    def choose(self, *, artifact_format="file-replacements/1", private=False, max_input_bytes=1048576,
+               existing_operation="modify", task="Update the synthetic code."):
         request = {
-            "repository": str(self.repo), "base_commit": self.base, "task": "Update the synthetic code.",
+            "repository": str(self.repo), "base_commit": self.base, "task": task,
             "read_paths": ["reference.txt", "omitted.txt"], "writable_paths": ["existing.py", "new.py"],
             "artifact_format": artifact_format,
         }
@@ -111,7 +112,7 @@ class ConfiguredVisibilityTests(unittest.TestCase):
             "algorithms": {"selection": "synthetic", "coverage": "code-coverage.v1"},
             "read_scopes": request["read_paths"], "required_reads": reads, "write_scopes": request["writable_paths"],
             "candidates": sorted(candidates), "edit_targets": [
-                {"path": "existing.py", "operation": "modify"}, {"path": "new.py", "operation": "create"},
+                {"path": "existing.py", "operation": existing_operation}, {"path": "new.py", "operation": "create"},
             ],
             "include_hints": [], "input_refs": [], "allow_partial": False,
         })
@@ -158,6 +159,7 @@ class ConfiguredVisibilityTests(unittest.TestCase):
         self.calls.append(prompt)
         self.assertGreater(max_response_bytes, 0)
         packet = json.loads(prompt.split(b"\n", 1)[1])
+        self.assertEqual(packet["request"]["edit_operations"], {"existing.py": "modify", "new.py": "create"})
         (workspace,) = self.output.glob(".selected-workspace-*")
         self.assertFalse((workspace / "omitted.txt").exists())
         self.assertFalse((workspace / "new.py").exists())
@@ -281,6 +283,45 @@ class ConfiguredVisibilityTests(unittest.TestCase):
         self.assertTrue(result["proposal"]["manual_application_required"])
         self.assertFalse(result["patch_applied"])
         self.assertEqual((self.repo / "private-reference.txt").read_text(encoding="utf-8"), REFERENCE_MAIL)
+
+    def test_selected_proposals_enforce_approved_operations_in_both_formats(self):
+        replace_fields = {"modify": {"existing.py": "value = 2\n"}, "delete": {"existing.py": None}}
+        patch_fields = {
+            "modify": "--- a/existing.py\n+++ b/existing.py\n@@ -1 +1 @@\n-value = 1\n+value = 2\n",
+            "delete": "--- a/existing.py\n+++ /dev/null\n@@ -1 +0,0 @@\n-value = 1\n",
+        }
+        for artifact_format, field, proposals in (
+            ("file-replacements/1", "changes", replace_fields),
+            ("unified-diff/1", "patch", patch_fields),
+        ):
+            for approved, proposed in (("modify", "delete"), ("delete", "modify"), ("delete", "delete")):
+                with self.subTest(artifact_format=artifact_format, approved=approved, proposed=proposed):
+                    example = f"{field}-{approved}-{proposed}"
+                    self.output = self.root / example
+                    request = self.choose(artifact_format=artifact_format, existing_operation=approved,
+                                          task=f"Synthetic {example} example.")
+                    plan = self.prepare(request)
+                    expected_ops = {"existing.py": approved, "new.py": "create"}
+                    self.assertEqual(plan["selection"]["edit_operations"], expected_ops)
+
+                    def reply(prompt, *, max_response_bytes):
+                        packet = json.loads(prompt.split(b"\n", 1)[1])
+                        return canonical_bytes({"bundle_digest": packet["bundle_digest"], field: proposals[proposed]})
+
+                    with self.fixture(plan, reply), patch.object(owner, "_process") as native:
+                        if approved == proposed:
+                            result = self.execute(request, plan, key=example)
+                            change, = result["proposal"]["files"]
+                            self.assertIsNotNone(change["before"])
+                            self.assertIsNone(change["after"])
+                        else:
+                            with self.assertRaises(CodeSenseiError) as denied:
+                                self.execute(request, plan, key=example)
+                            self.assertEqual(denied.exception.code, "provider_selection_operation_denied")
+                            self.assertFalse((self.output / "proposed.patch").exists())
+                    native.assert_not_called()
+                    self.assertFalse(list(self.output.glob(".selected-workspace-*")))
+                    self.assertEqual((self.repo / "existing.py").read_text(encoding="utf-8"), ORIGINAL)
 
     def test_changed_base_and_substituted_plan_fail_without_claim(self):
         request = self.choose()
