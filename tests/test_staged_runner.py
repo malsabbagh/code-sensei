@@ -4617,6 +4617,85 @@ class SelectedStageRunnerTest(unittest.TestCase):
         forbidden.assert_not_called()
         transport.assert_called_once()
 
+    def test_selected_reconciliation_holds_without_committed_peer_repair_evidence(self):
+        from dataclasses import replace
+
+        from code_sensei import staged_runner
+        from test_context_repair import _peer_record
+
+        class Interrupted(Exception):
+            pass
+
+        def stop(event, entry):
+            if event == "before_launch:Coder" and entry["native_operation_id"].endswith(":coder:1"):
+                raise Interrupted
+
+        references = []
+
+        def observe_peer(subject):
+            _, reference = _peer_record(subject, path="src/calc.py", store=self.store)
+            references.append(reference)
+            return (reference,)
+
+        for stage in ("Coder", "SelfReviewer"):
+            self.config["stage_overrides"][stage]["max_calls"] = 3
+        execute = mock.Mock(side_effect=self.fake)
+        args = self.args(stage_executor=execute, max_repairs=1)
+        selected = replace(self.selection(), repair_observations=observe_peer)
+        with self.assertRaises(Interrupted):
+            run_staged_workflow(self.store, **args, selected_context=selected, _checkpoint_hook=stop)
+
+        run_id = args["run_id"]
+        key = staged_runner._ckpt_key(run_id)
+        committed = self.store.setting(key)["stages"]["attempt:1"]
+        self.assertEqual(committed["acknowledgment_state"], "intent_committed")
+        self.assertEqual([call.kwargs["stage"] for call in execute.call_args_list],
+                         ["ImplementationPlanner", "Coder", "SelfReviewer"])
+        reference, = references
+
+        def verify_hold(reopened, lookup, reason):
+            result = reconcile_staged_workflow(
+                reopened, **args, selected_context=replace(selected, repair_observations=lookup),
+            )
+            self.assertEqual((result["status"], result["repair_blocked_reason"], result["new_model_calls"]),
+                             ("held", reason, 0))
+            self.assertFalse(result["verified_pass"])
+            self.assertIsNone(result["handoff"])
+            self.assertEqual(reopened.setting(key)["stages"]["attempt:1"], committed)
+            self.assertIsNone(reopened.setting(staged_runner._live_run_key(run_id)))
+
+        for name, lookup in (
+            ("empty", lambda _: ()),
+            ("missing", None),
+            ("changed", lambda _: (replace(reference, observation_digest="a" * 64),)),
+        ):
+            with self.subTest(peer=name), Store(self.root / "state") as reopened:
+                verify_hold(reopened, lookup, "repair_frozen_input_changed")
+
+        with Store(self.root / "state") as reopened:
+            read_blob = reopened.get_blob
+
+            def without_peer_receipt(address, **options):
+                if address == reference.observation_digest:
+                    raise KeyError(address)
+                return read_blob(address, **options)
+
+            with mock.patch.object(reopened, "get_blob", side_effect=without_peer_receipt):
+                verify_hold(reopened, lambda _: (reference,), "repair_receipt_missing")
+        self.assertEqual(execute.call_count, 3)
+
+        self.wires.clear()
+        restored_lookup = mock.Mock(side_effect=[(reference,), ()])
+        with Store(self.root / "state") as reopened:
+            result = reconcile_staged_workflow(
+                reopened, **args, selected_context=replace(selected, repair_observations=restored_lookup),
+            )
+            self.assertTrue(result["verified_pass"])
+            self.assertEqual(result["attempts"], 2)
+            self.assertEqual(result["new_model_calls"], 2)
+            self.assertEqual(replay_staged_workflow(reopened, run_id=run_id)["new_model_calls"], 0)
+        self.assertEqual([call.kwargs["stage"] for call in execute.call_args_list[3:]], ["Coder", "SelfReviewer"])
+
     def test_selected_reconciliation_rejects_plain_checkpoint_before_first_binding(self):
         from code_sensei import staged_runner
         from code_sensei.context_checkpoint import ContextCheckpoint

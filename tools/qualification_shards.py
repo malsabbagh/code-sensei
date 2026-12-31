@@ -201,7 +201,7 @@ def validate_lane(directory: Path, binding: dict, system: str, python: str, lane
     expected = {'kind': 'qualification_shard', 'format_version': 1, 'lane': lane,
         'os_profile': system, 'python_profile': python, 'binding': binding,
         'files': hashes(directory, files), 'producer_identity_sha256': json_digest(producer)}
-    if format_version in (3, 4):
+    if format_version in (3, 4, 5):
         expected.update(format_version=2, qualification_format_version=format_version)
     path = directory / 'shard.json'
     if seal:
@@ -248,7 +248,7 @@ def aggregate(root: Path, binding: dict, profiles=PROFILES, *, format_version: i
             'qualification_seconds': {m: r['elapsed_seconds'] for m, r in lanes.items()}})
     result = {'kind': 'qualification_aggregate', 'format_version': 1, 'ok': True,
               'binding': binding, 'shards': len(expected), 'profiles': summaries}
-    if format_version in (3, 4):
+    if format_version in (3, 4, 5):
         result.update(format_version=2, qualification_format_version=format_version)
     return result
 

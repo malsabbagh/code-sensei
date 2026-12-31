@@ -12,12 +12,22 @@ import shutil
 import stat
 import subprocess
 import sys
+import tomllib
 import uuid
+import zlib
+from email.parser import BytesParser
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from urllib.parse import unquote, urlsplit
+from zipfile import BadZipFile, ZipFile
 
 from . import context_benchmark as benchmark
-from .context_trial import _CAPACITY_WITNESS_LIMIT, _OFFLINE_PLANNER_PREFIX, _native_capacity_exceeded, planner_identity
+from .context_trial import (
+    _CAPACITY_WITNESS_LIMIT,
+    _OFFLINE_PLANNER_PREFIX,
+    _native_capacity_exceeded,
+    planner_identity,
+)
 from .fixtures import CASES, COMMON, DISTRACTOR, NOTES, PROTOCOL, revisions
 from .oracle import ORACLES
 
@@ -29,6 +39,8 @@ INPUTS = (
 HEX = re.compile(r"[a-f0-9]{64}")
 REVISION = re.compile(r"[a-f0-9]{40}")
 WHEEL_LIMIT = 64 * 1024 * 1024
+WHEEL_NAME = re.compile(r"[A-Za-z0-9_.+-]{1,156}\.whl")
+METADATA_LIMIT = 4 * 1024 * 1024
 _REQUIRED_CONTROLS = {
     "full": frozenset({"privacy_projection"}),
     "selected": frozenset({
@@ -60,23 +72,97 @@ def _require(condition, code):
         raise QualificationError(code)
 
 
-def _stage_wheel(path, expected, distribution, destination):
-    _require(type(expected) is str and HEX.fullmatch(expected), "invalid_wheel_digest")
-    _require(path != "", "invalid_wheel_name")
-    path = Path(path).absolute()
-    name = path.name
-    _require(name.startswith(distribution + "-") and name.endswith(".whl")
-             and re.fullmatch(r"[A-Za-z0-9_.+-]{1,160}", name), "invalid_wheel_name")
+def _read_wheel(path):
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, "rb") as stream:
         info = os.fstat(stream.fileno())
         _require(stat.S_ISREG(info.st_mode) and info.st_size <= WHEEL_LIMIT, "invalid_wheel_file")
         raw = stream.read(WHEEL_LIMIT + 1)
-    _require(len(raw) == info.st_size and hashlib.sha256(raw).hexdigest() == expected,
-             "wheel_digest_mismatch")
-    output = destination / name
+    _require(len(raw) == info.st_size, "invalid_wheel_file")
+    return raw
+
+
+def _stage_wheel(path, expected, distribution, destination):
+    _require(type(expected) is str and HEX.fullmatch(expected), "invalid_wheel_digest")
+    _require(path != "", "invalid_wheel_name")
+    path = Path(path).absolute()
+    _require(path.name.startswith(distribution + "-") and WHEEL_NAME.fullmatch(path.name), "invalid_wheel_name")
+    raw = _read_wheel(path)
+    _require(hashlib.sha256(raw).hexdigest() == expected, "wheel_digest_mismatch")
+    output = destination / path.name
     output.write_bytes(raw)
     return output
+
+
+def _validate_wheel_requirements(path):
+    try:
+        with ZipFile(path) as wheel:
+            entries = [entry for entry in wheel.infolist() if re.fullmatch(r"[^/]+\.dist-info/METADATA", entry.filename)]
+            _require(len(entries) == 1 and entries[0].file_size <= METADATA_LIMIT, "invalid_wheel_metadata")
+            metadata = BytesParser().parsebytes(wheel.read(entries[0]), headersonly=True)
+    except QualificationError:
+        raise
+    except (BadZipFile, EOFError, NotImplementedError, OSError, RuntimeError, ValueError, zlib.error):
+        raise QualificationError("invalid_wheel_metadata") from None
+    _require(not metadata.defects and metadata.get("Name") and metadata.get("Version"), "invalid_wheel_metadata")
+    # PEP 508 places the direct-reference delimiter before any marker.
+    for requirement in metadata.get_all("Requires-Dist", []):
+        _require("@" not in str(requirement).partition(";")[0], "direct_wheel_dependency")
+
+
+def _stage_dependency_wheels(wheelhouse, destination):
+    destination.mkdir()
+    for candidate in sorted(wheelhouse.glob("*.whl")):
+        _require(WHEEL_NAME.fullmatch(candidate.name), "invalid_wheel_name")
+        staged = destination / candidate.name
+        staged.write_bytes(_read_wheel(candidate))
+        _validate_wheel_requirements(staged)
+    return destination
+
+
+def _locked_wheels(lock, products, wheelhouse):
+    """Accept only explicit product paths and validated wheelhouse artifacts."""
+    allowed = set(products) | set(wheelhouse.glob("*.whl"))
+    locked = set()
+    failure = "invalid_dependency_resolution"
+    try:
+        document = tomllib.loads(lock.read_text(encoding="utf-8"))
+        _require(document["lock-version"] == "1.0", failure)
+        for package in document["packages"]:
+            _require(not package.keys() & {"sdist", "directory", "vcs"}, failure)
+            _require(("archive" in package) != ("wheels" in package), failure)
+            artifacts = [package["archive"]] if "archive" in package else package["wheels"]
+            _require(type(artifacts) is list and artifacts, failure)
+            for artifact in artifacts:
+                if "path" in artifact:
+                    _require("url" not in artifact, failure)
+                    path = lock.parent / artifact["path"]
+                else:
+                    url = urlsplit(artifact["url"])
+                    _require(url.scheme == "file" and not (url.netloc or url.query or url.fragment), failure)
+                    path = Path(unquote(url.path))
+                _require(path in allowed, failure)
+                locked.add(path)
+    except QualificationError:
+        raise
+    except (AttributeError, KeyError, OSError, TypeError, ValueError):
+        raise QualificationError(failure) from None
+    _require(set(products) <= locked, failure)
+
+
+def _install_trial_wheels(python, wheelhouse, products, *, cwd, env):
+    for wheel in products:
+        _validate_wheel_requirements(wheel)
+    requirements = cwd / "requirements.in"
+    requirements.write_text("\n".join(wheel.as_uri() for wheel in products) + "\n", encoding="utf-8")
+    lock = cwd / "pylock.toml"
+    flags = ["--offline", "--no-index", "--no-cache", "--only-binary", ":all:", "--python", str(python)]
+    _run(["uv", "--no-config", "pip", "compile", *flags, "--find-links", str(wheelhouse),
+          "--format", "pylock.toml", "-o", str(lock), str(requirements)],
+         cwd=cwd, env=env, timeout=60, failure="offline_dependency_resolution_failed")
+    _locked_wheels(lock, products, wheelhouse)
+    _run(["uv", "--no-config", "pip", "sync", *flags, str(lock)],
+         cwd=cwd, env=env, timeout=60, failure="offline_dependency_install_failed")
 
 
 def _environment(temp):
@@ -127,12 +213,8 @@ def _trial(root, wheelhouse, code, core=None):
     _run([sys.executable, "-I", "-B", "-m", "venv", "--without-pip", str(root / "venv")],
          cwd=operator, env=env, timeout=30, failure="unable_to_create_trial_environment")
     python = root / "venv" / "bin" / "python"
-    files = [str(code), *([str(core)] if core is not None else [])]
-    _run(
-        ["uv", "--no-config", "pip", "install", "--offline", "--no-index", "--no-cache",
-         "--only-binary", ":all:", "--find-links", str(wheelhouse), "--python", str(python), *files],
-        cwd=operator, env=env, timeout=60, failure="offline_dependency_install_failed",
-    )
+    products = (code,) if core is None else (code, core)
+    _install_trial_wheels(python, wheelhouse, products, cwd=operator, env=env)
     # Exercise the wheel's actual console entry point before the trial child
     # installs its process audit hook. An executable on PATH cannot fill in.
     banner = _run([str(python.with_name("code-sensei")), "--version"],
@@ -303,19 +385,45 @@ def _matches_source_pages(wire, case, commit, paths):
 
 
 def _matches_capacity_witness(native, encoded, case, baseline, *, selected):
-    wire = _decode_wire(encoded, _CAPACITY_WITNESS_LIMIT)
+    """Verify the pre-render budget's size estimate and frozen envelope."""
+    witness = _decode_wire(encoded, _CAPACITY_WITNESS_LIMIT)
     paths = sorted((set(case.read) - ({NOTES, DISTRACTOR} if selected else set())) | set(case.write))
     return (_native_capacity_exceeded(native, case.wire_limit)
-            and len(wire) == native["failure_bytes"][0]
+            and len(witness) == native["failure_bytes"][0]
             and baseline is not None
-            and _matches_source_pages(wire, case, baseline["commit"], paths))
+            and _matches_source_pages(witness, case, baseline["commit"], paths))
+
+
+def _trial_case_rows(lane):
+    failure = "invalid_installed_trial_result"
+    _require(type(lane) is dict and type(lane.get("benchmark")) is dict, failure)
+    rows = lane["benchmark"].get("cases")
+    _require(type(rows) is list and type(lane["benchmark"].get("summary")) is dict, failure)
+    for row in rows:
+        _require(type(row) is dict and type(row.get("id")) is str, failure)
+        _require(all(type(row.get(key)) is dict for key in (
+            "selection", "settings", "full_inventory", "outcome", "usage", "payload",
+        )), failure)
+        attempts = row["outcome"].get("attempts")
+        _require(type(attempts) is list and all(type(attempt) is dict for attempt in attempts), failure)
+        sent = row["payload"].get("simulated_stage_bytes")
+        _require(type(sent) is dict and all(type(sizes) in (list, tuple)
+                 and all(type(size) is int for size in sizes) for sizes in sent.values()), failure)
+    return rows
+
+
+def _trial_environment(lane):
+    environment = lane.get("environment")
+    _require(type(environment) is dict and type(environment.get("dependencies")) is dict,
+             "invalid_installed_trial_result")
+    return environment
 
 
 def _comparison(full, selected):
+    full_cases = _trial_case_rows(full)
+    selected_cases = _trial_case_rows(selected) if selected is not None else []
     baseline_digest = benchmark.digest(full["benchmark"])
     expected = json.loads((SOURCE / "expected.json").read_bytes())["held-out"]
-    full_cases = full["benchmark"]["cases"]
-    selected_cases = selected["benchmark"]["cases"] if selected else []
     regressions = []
     if baseline_digest != expected:
         regressions.append({"scope": "baseline", "reason": "frozen_baseline_mismatch"})
@@ -479,6 +587,8 @@ def _case_metrics(row, native, selected_source_bytes, *, wire_verified):
         if native.get("status") != "ready":
             native_planner.pop("wire_bytes", None)
             native_planner.pop("wire_sha256", None)
+            if row["id"] == "H09-capacity" and (native.get("status"), native.get("reasons")) == ("hold", ["capacity"]):
+                native_planner["failure_bytes_kind"] = "pre_render_budget"
         elif not wire_verified:
             native_planner.update(wire_bytes=None, wire_sha256=None)
     return {
@@ -515,12 +625,18 @@ def qualify(*, code_wheel, code_sha256, wheelhouse, code_revision=None,
         root = Path(name).resolve()
         code = _stage_wheel(code_wheel, code_sha256, "code_sensei", root)
         core = _stage_wheel(core_wheel, core_sha256, "sensei_core", root) if core_wheel is not None else None
-        standalone = _trial(root / "full", wheelhouse, code)
-        selected = _trial(root / "selected", wheelhouse, code, core) if core else None
-    comparison = _comparison(standalone, selected)
-    if selected is not None and (
-        standalone["environment"]["dependencies"] != selected["environment"]["dependencies"]
-    ):
+        dependencies = _stage_dependency_wheels(wheelhouse, root / "wheels")
+        standalone = _trial(root / "full", dependencies, code)
+        selected = _trial(root / "selected", dependencies, code, core) if core else None
+    try:
+        comparison = _comparison(standalone, selected)
+    except QualificationError:
+        raise
+    except (AttributeError, KeyError, TypeError, ValueError, RecursionError):
+        raise QualificationError("invalid_installed_trial_result") from None
+    full_environment = _trial_environment(standalone)
+    selected_environment = _trial_environment(selected) if selected is not None else None
+    if selected_environment is not None and full_environment["dependencies"] != selected_environment["dependencies"]:
         comparison["regressions"].append({"scope": "selection", "reason": "dependency_versions_changed"})
     return {
         "schema": "sensei.code.context-qualification/1",
@@ -533,8 +649,8 @@ def qualify(*, code_wheel, code_sha256, wheelhouse, code_revision=None,
             "sensei-core": {"sha256": core_sha256, "revision": core_revision} if selected else None,
         },
         "environment": {
-            "full": standalone["environment"],
-            "selected": selected["environment"] if selected else None,
+            "full": full_environment,
+            "selected": selected_environment,
         },
         "controls": {
             "full": standalone.get("controls", {}),

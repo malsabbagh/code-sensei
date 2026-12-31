@@ -93,6 +93,33 @@ class ContextBenchmarkTests(unittest.TestCase):
         self.assertTrue(observed["value_preserved"])
         self.assertFalse(observed["passed"])
 
+    def test_retry_oracle_refuses_upstream_retry_after_client_exhaustion(self):
+        from evaluation.fixtures import CLIENT, RELAY, revisions
+        from evaluation.oracle import retry
+
+        initial, latest = revisions("mesh-client")
+        files = initial | latest
+        expected = retry(files)
+        self.assertTrue(expected["passed"])
+        # The first exhaustion still happens in the client, but thereafter the
+        # relay can re-enter it to recover from a transient timeout.
+        client = """fallback = False
+
+def client(action):
+    global fallback
+    if fallback:
+        return action()
+    try:
+        return attempt(3, action)
+    except TimeoutError:
+        fallback = True
+        raise
+"""
+        relay = """def relay(action):
+    return attempt(2 if fallback else 1, lambda: client(action))
+"""
+        self.assertEqual(retry(files | {CLIENT: client, RELAY: relay}), expected | {"passed": False})
+
     def test_retry_oracle_requires_immediate_propagation_of_non_timeout_failure(self):
         from evaluation.fixtures import LOOP, RETRY_LOOP, revisions
         from evaluation.oracle import retry

@@ -668,11 +668,14 @@ def dispatch_stage_api(
             project_packet(result, channel="model-response", destination=destination,
                            allow_changes=False, outcome="unknown")
             response_seal = verify_packet(result, channel="model-response", destination=destination, outcome="unknown")
-        except CodeSenseiError:
+        except CodeSenseiError as exc:
             if intent is not None:
                 # The decoded response confirms delivery. Withhold the result
                 # and any usage reported inside it that did not pass screening.
                 intent.finish("acknowledged")
+                raise CodeSenseiError(
+                    exc.code, exc.message, exit_code=exc.exit_code, effect_outcome="known",
+                ) from None
             raise
     if intent is not None:
         intent.finish("acknowledged", result["usage_cost"])

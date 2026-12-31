@@ -374,6 +374,7 @@ class ContextQualificationTests(PlannerWireFixtures, unittest.TestCase):
                         self.assertNotIn("wire_sha256", planner)
                         if case_id == "H09-capacity":
                             self.assertEqual(planner["failure_bytes"], [len(wire), 64])
+                            self.assertEqual(planner["failure_bytes_kind"], "pre_render_budget")
 
     def test_rehashed_finalized_wire_requires_pinned_paths_and_source_bytes(self):
         from evaluation.fixtures import ALIAS, revisions
@@ -684,19 +685,28 @@ class ContextQualificationTests(PlannerWireFixtures, unittest.TestCase):
                 return b"code-sensei 0.1.0a1 (API/schema 1.0)\n"
             return json.dumps({"environment": {"code_sensei": "0.1.0a1"}}).encode()
 
-        with tempfile.TemporaryDirectory() as scratch, patch.object(q, "_run", side_effect=fake_run):
+        with (
+            tempfile.TemporaryDirectory() as scratch,
+            patch.object(q, "_run", side_effect=fake_run),
+            patch.object(q, "_validate_wheel_requirements"),
+            patch.object(q, "_locked_wheels") as validate_lock,
+        ):
             base = Path(scratch)
             q._trial(base / "lane", base / "deps", base / "code.whl")
-            self.assertEqual(commands[2][0], [str(base / "lane/venv/bin/code-sensei"), "--version"])
-        install = commands[1][0]
-        self.assertIn("--offline", install)
-        self.assertIn("--no-index", install)
-        self.assertIn("--no-cache", install)
-        self.assertIn("--find-links", install)
-        self.assertNotIn("PYTHONPATH", commands[2][2])
+            self.assertEqual(commands[3][0], [str(base / "lane/venv/bin/code-sensei"), "--version"])
+            validate_lock.assert_called_once_with(base / "lane/operator/pylock.toml", (base / "code.whl",), base / "deps")
+        resolve, install = commands[1][0], commands[2][0]
+        self.assertEqual((resolve[3], install[3]), ("compile", "sync"))
+        for command in (resolve, install):
+            self.assertIn("--offline", command)
+            self.assertIn("--no-index", command)
+            self.assertIn("--no-cache", command)
+        self.assertIn("--find-links", resolve)
+        self.assertNotIn("--find-links", install)
         self.assertNotIn("PYTHONPATH", commands[3][2])
-        self.assertEqual(commands[3][0][-1], "full")
-        self.assertIn("-B", commands[3][0])
+        self.assertNotIn("PYTHONPATH", commands[4][2])
+        self.assertEqual(commands[4][0][-1], "full")
+        self.assertIn("-B", commands[4][0])
 
     def test_runner_refuses_missing_or_miswired_launcher(self):
         import os
@@ -723,7 +733,12 @@ class ContextQualificationTests(PlannerWireFixtures, unittest.TestCase):
                 return b""
 
             path = str(base) + os.pathsep + os.environ["PATH"]
-            with patch.dict(os.environ, {"PATH": path}), patch.object(q, "_run", side_effect=fake_run):
+            with (
+                patch.dict(os.environ, {"PATH": path}),
+                patch.object(q, "_run", side_effect=fake_run),
+                patch.object(q, "_validate_wheel_requirements"),
+                patch.object(q, "_locked_wheels"),
+            ):
                 with self.assertRaisesRegex(q.QualificationError, "installed_cli_launcher_failed"):
                     q._trial(base / "absent", base / "deps", base / "code.whl")
                 with self.assertRaisesRegex(q.QualificationError, "installed_cli_version_mismatch"):
@@ -737,7 +752,8 @@ class ContextQualificationTests(PlannerWireFixtures, unittest.TestCase):
                        b'"controls":{"privacy_projection":{"passed":true,"diagnostic":' + token + b'}}}')
                 base = Path(scratch)
                 with (
-                    patch.object(q, "_run", side_effect=(b"", b"", b"code-sensei 0.1.0a1\n", raw)),
+                    patch.object(q, "_install_trial_wheels"),
+                    patch.object(q, "_run", side_effect=(b"", b"code-sensei 0.1.0a1\n", raw)),
                     self.assertRaisesRegex(q.QualificationError, "invalid_installed_trial_result"),
                 ):
                     q._trial(base / "lane", base / "deps", base / "code.whl")

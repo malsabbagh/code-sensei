@@ -396,10 +396,10 @@ def plan_repair(
     if not seeds or len(seeds) > _MAX_REPAIR_PATHS:
         return RepairDecision("hold", "repair_source_location_required")
     priority = _walk_paths(seeds, links, allowed)
-    equivalent = []
+    equivalent = set()
     for failure in failures:
         fingerprint = failure.assertion_fingerprint or failure.finding_fingerprint
-        equivalent.append((
+        equivalent.add((
             failure.producer, failure.identifier, failure.path or "",
             0 if fingerprint else (failure.line or 0),
             "" if fingerprint else (failure.symbol or ""),

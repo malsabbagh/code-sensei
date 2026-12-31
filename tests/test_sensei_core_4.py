@@ -734,11 +734,11 @@ class CoreProviderTests(unittest.TestCase):
                     "usage": {"input_tokens": 31, "output_tokens": 7, "total_tokens": 38}}
 
         cases = (
-            ({"summary": EMAIL}, "outbound_privacy_rejected", "confirmed"),
-            ({"summary": "fixture-canary-only"}, "outbound_privacy_unavailable", "confirmed"),
-            ("invalid stage output", "stage_output_incomplete", "unknown"),
+            ({"summary": EMAIL}, "outbound_privacy_rejected", "known", "confirmed"),
+            ({"summary": "fixture-canary-only"}, "outbound_privacy_unavailable", "known", "confirmed"),
+            ("invalid stage output", "stage_output_incomplete", "unknown", "unknown"),
         )
-        for response, code, outcome in cases:
+        for response, code, effect, outcome in cases:
             with self.subTest(code=code):
                 self.run = str(uuid.uuid4())
                 privacy = _Screen()
@@ -753,7 +753,7 @@ class CoreProviderTests(unittest.TestCase):
                     route = self._native_descriptor()
                     with stage_attempt("ImplementationPlanner", operation), self.assertRaises(CodeSenseiError) as caught:
                         self._api(route)
-                    self.assertEqual((caught.exception.code, caught.exception.effect_outcome), (code, "unknown"))
+                    self.assertEqual((caught.exception.code, caught.exception.effect_outcome), (code, effect))
                     with stage_attempt("ImplementationPlanner", operation), self.assertRaises(CodeSenseiError) as repeated:
                         self._api(route)
                     self.assertEqual(repeated.exception.code, "provider_contract_already_claimed")
@@ -769,8 +769,9 @@ class CoreProviderTests(unittest.TestCase):
                                  (outcome, "unavailable", {}))
                 self.assertEqual(report["unknown_cost"], 1)
                 self.assertFalse(report["estimates"])
-                self.assertNotIn(EMAIL, json.dumps(ledger))
-                self.assertNotIn("fixture-canary-only", json.dumps(ledger))
+                evidence = json.dumps([caught.exception.to_dict(), ledger])
+                self.assertNotIn(EMAIL, evidence)
+                self.assertNotIn("fixture-canary-only", evidence)
 
     def test_integrated_api_rechecks_response_grant_after_acknowledgment(self):
         from code_sensei.outbound_privacy import outbound_privacy

@@ -1,15 +1,18 @@
 """Source regressions for installed context trial boundaries."""
 
-from contextlib import redirect_stdout
+import json
+import shutil
+import sys
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
 from hashlib import sha256
 from io import StringIO
-import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-import unittest
 from unittest.mock import patch
+from zipfile import ZipFile
 
 
 def load_tests(_loader, tests, _pattern):
@@ -191,6 +194,113 @@ class ContextTrialControlTests(unittest.TestCase):
 
 
 class ContextQualificationDependencyTests(unittest.TestCase):
+    @staticmethod
+    def _wheel(directory, name, *requirements, extras=()):
+        path = directory / f"{name}-1.0-py3-none-any.whl"
+        info = f"{name}-1.0.dist-info"
+        with ZipFile(path, "w") as archive:
+            metadata = f"Metadata-Version: 2.1\nName: {name}\nVersion: 1.0\n"
+            metadata += "".join(f"Provides-Extra: {extra}\n" for extra in extras)
+            archive.writestr(f"{info}/METADATA", metadata + "".join(f"Requires-Dist: {r}\n" for r in requirements))
+            archive.writestr(f"{info}/WHEEL", "Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n")
+            archive.writestr(f"{info}/RECORD", "")
+        return path
+
+    def test_direct_requirements_are_refused_in_product_and_dependency_wheels(self):
+        from evaluation import context_qualification as q
+
+        with TemporaryDirectory() as scratch:
+            root = Path(scratch).resolve()
+            declared = root / "declared"
+            declared.mkdir()
+            direct = "other @ file:///other-1.0-py3-none-any.whl ; python_version < '3'"
+            product = self._wheel(root, "code_sensei", direct)
+            with patch.object(q, "_run") as run, self.assertRaisesRegex(q.QualificationError, "direct_wheel_dependency"):
+                q._install_trial_wheels(root / "python", declared, (product,), cwd=root, env={})
+            run.assert_not_called()
+            self._wheel(declared, "dependency", direct)
+            with self.assertRaisesRegex(q.QualificationError, "direct_wheel_dependency"):
+                q._stage_dependency_wheels(declared, root / "staged")
+
+    def test_resolved_wheel_outside_the_staged_inputs_never_reaches_install(self):
+        from evaluation import context_qualification as q
+
+        with TemporaryDirectory() as scratch:
+            root = Path(scratch).resolve()
+            declared = root / "wheels"
+            declared.mkdir()
+            product = self._wheel(root, "code_sensei", "dependency")
+            elsewhere = self._wheel(root, "dependency")
+            self._wheel(declared, "dependency")
+
+            def fake_resolve(command, **_options):
+                self.assertEqual(command[3], "compile")
+                (root / "pylock.toml").write_text(
+                    'lock-version = "1.0"\n[[packages]]\n'
+                    f'archive = {{ path = {json.dumps(str(product))} }}\n[[packages]]\n'
+                    f'wheels = [{{ url = "{elsewhere.as_uri()}" }}]\n', encoding="utf-8",
+                )
+
+            with (patch.object(q, "_run", side_effect=fake_resolve) as run,
+                  self.assertRaisesRegex(q.QualificationError, "invalid_dependency_resolution")):
+                q._install_trial_wheels(root / "python", declared, (product,), cwd=root, env={})
+            run.assert_called_once()
+
+    @unittest.skipUnless(shutil.which("uv"), "uv is needed for the offline wheel resolver")
+    def test_resolved_local_transitive_wheels_install_without_an_index(self):
+        from evaluation import context_qualification as q
+
+        with TemporaryDirectory() as scratch:
+            root = Path(scratch).resolve()
+            declared = root / "declared"
+            declared.mkdir()
+            product = self._wheel(root, "code_sensei", "dependency[extra]>=1")
+            self._wheel(declared, "dependency", "leaf; extra == 'extra'", extras=("extra",))
+            self._wheel(declared, "leaf")
+            self._wheel(declared, "unused")
+            (declared / "index.html").write_text("unused", encoding="utf-8")
+            staged = q._stage_dependency_wheels(declared, root / "local wheels")
+            self.assertFalse((staged / "index.html").exists())
+            env = q._environment(root)
+            q._run([sys.executable, "-I", "-B", "-m", "venv", "--without-pip", str(root / "venv")],
+                   cwd=root, env=env, timeout=30, failure="create_test_venv")
+            python = root / "venv/bin/python"
+            q._install_trial_wheels(python, staged, (product,), cwd=root, env=env)
+            inspect = ("from importlib.metadata import distributions; "
+                       "print(' '.join(sorted(d.metadata['Name'] for d in distributions())))")
+            installed = q._run(
+                [str(python), "-I", "-B", "-c", inspect],
+                cwd=root, env=env, timeout=15, failure="inspect_test_venv",
+            )
+            self.assertEqual(installed.split(), [b"code_sensei", b"dependency", b"leaf"])
+
+    def test_malformed_nested_lane_evidence_exits_two_with_a_fixed_reason(self):
+        from test_context_qualification import PlannerWireFixtures
+
+        from evaluation import context_benchmark as benchmark
+        from evaluation import context_qualification as q
+
+        fixtures = PlannerWireFixtures()
+        fixtures.baseline = benchmark.benchmark()["stable"]
+        full = fixtures._full()
+        full["environment"] = {"dependencies": {}}
+        for field in ([], {"planner": 9}, {"planner": [None]}):
+            with self.subTest(field=field), TemporaryDirectory() as wheelhouse:
+                selected = fixtures._matching_selected(full)
+                selected["benchmark"]["cases"][0]["payload"]["simulated_stage_bytes"] = field
+                stdout, stderr = StringIO(), StringIO()
+                with (patch.object(q, "_stage_wheel"), patch.object(q, "_trial", side_effect=[full, selected]),
+                      redirect_stdout(stdout), redirect_stderr(stderr)):
+                    exit_code = q.main([
+                        "--wheelhouse", wheelhouse, "--code-wheel", "code.whl", "--code-sha256", "a" * 64,
+                        "--core-wheel", "core.whl", "--core-sha256", "b" * 64,
+                    ])
+                self.assertEqual(exit_code, 2)
+                self.assertEqual(stdout.getvalue(), "")
+                self.assertEqual(json.loads(stderr.getvalue()), {
+                    "status": "unverified", "reason": "invalid_installed_trial_result",
+                })
+
     def test_trial_audit_rejects_direct_process_creation(self):
         from evaluation.context_trial import _audit
 

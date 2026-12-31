@@ -219,6 +219,24 @@ class RepairEvidenceTests(unittest.TestCase):
             native_failure(newer, obs, diagnostic_sha256=sha, diagnostic_kind="assertion_report", read_blob=read)
         self.assertEqual(problem.exception.code, "repair_candidate_stale")
 
+    def test_duplicate_failures_do_not_reopen_repair(self):
+        original = _repair()
+        newer = replace(SUBJECT, candidate_commit="d" * 40, candidate_tree="e" * 40)
+        obs, sha, read = _native(newer)
+        repeated = native_failure(newer, obs, diagnostic_sha256=sha, diagnostic_kind="assertion_report",
+                                  read_blob=read)
+        duplicate = _repair(newer, failures=(repeated, repeated), previous_signature=original.signature)
+        self.assertEqual((duplicate.status, duplicate.reason), ("hold", "repair_evidence_unchanged"))
+        self.assertEqual(duplicate.signature, original.signature)
+
+        obs, sha, read = _native(newer, observed={"count": 3, "location": {"path": "test_gateway.py"}})
+        changed = native_failure(newer, obs, diagnostic_sha256=sha, diagnostic_kind="assertion_report",
+                                 read_blob=read)
+        ready = _repair(newer, failures=(repeated, changed, repeated), previous_signature=original.signature)
+        self.assertEqual(ready.status, "ready")
+        self.assertNotEqual(ready.signature, original.signature)
+        self.assertEqual(ready.signature, _repair(newer, failures=(changed, repeated)).signature)
+
     def test_changed_asserted_log_value_is_new_evidence(self):
         decisions = []
         for log in ("cache hit", "cache miss"):

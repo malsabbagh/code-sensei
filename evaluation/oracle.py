@@ -88,7 +88,8 @@ def retry(files: dict[str, str]) -> dict:
     module = load(files, LOOP, CLIENT, RELAY, EDGE)
     # Mesh functions share a namespace in this fixture. Count boundary entries
     # and leaf calls separately so an edge-owned three-attempt result fails.
-    trace = {"relay": 0, "client": 0, "leaf": 0}
+    empty_trace = {"relay": 0, "client": 0, "leaf": 0}
+    trace = empty_trace.copy()
     for name in ("relay", "client"):
         original = getattr(module, name)
 
@@ -111,45 +112,47 @@ def retry(files: dict[str, str]) -> dict:
         module.edge(fail)
     except TimeoutError as error:
         preserved = bool(failures) and error is failures[-1]
-    counts = trace.copy()
+    exhausted_counts = trace.copy()
     marker = object()
 
     def successful_value(*, timeout_first):
-        attempts = 0
+        trace.update(empty_trace)
 
         def complete():
-            nonlocal attempts
-            attempts += 1
-            if timeout_first and attempts == 1:
+            trace["leaf"] += 1
+            if timeout_first and trace["leaf"] == 1:
                 raise TimeoutError("synthetic first-attempt timeout")
             return marker
 
         try:
             value = module.edge(complete)
         except TimeoutError:
-            return False, attempts
-        return value is marker, attempts
+            value = None
+        return value is marker, trace.copy()
 
-    immediate, immediate_calls = successful_value(timeout_first=False)
-    recovered, recovered_calls = successful_value(timeout_first=True)
+    immediate, immediate_counts = successful_value(timeout_first=False)
+    recovered, recovered_counts = successful_value(timeout_first=True)
     success = immediate and recovered
     sentinel = RuntimeError("synthetic non-timeout failure")
-    non_timeout_calls = 0
+    trace.update(empty_trace)
 
     def non_timeout_failure():
-        nonlocal non_timeout_calls
-        non_timeout_calls += 1
+        trace["leaf"] += 1
         raise sentinel
 
     propagated = False
     try:
         module.edge(non_timeout_failure)
     except Exception as error:
-        propagated = error is sentinel and non_timeout_calls == 1
+        propagated = error is sentinel
 
-    return {"passed": (counts == {"relay": 1, "client": 1, "leaf": 3} and preserved and success
-                       and (immediate_calls, recovered_calls) == (1, 2) and propagated),
-            "downstream_attempts": counts["leaf"], "boundaries": counts,
+    one_entry = {"relay": 1, "client": 1}
+    return {"passed": (preserved and success and propagated
+                       and exhausted_counts == dict(one_entry, leaf=3)
+                       and immediate_counts == dict(one_entry, leaf=1)
+                       and recovered_counts == dict(one_entry, leaf=2)
+                       and trace == dict(one_entry, leaf=1)),
+            "downstream_attempts": exhausted_counts["leaf"], "boundaries": exhausted_counts,
             "last_failure_preserved": preserved, "value_preserved": success}
 
 

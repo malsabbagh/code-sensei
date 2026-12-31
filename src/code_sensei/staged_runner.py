@@ -72,7 +72,7 @@ from .provider_contracts import (
 )
 from .sanitization import SANITIZATION_MODES, SanitizationSession
 from .context_preflight import StagePacket
-from .context_repair import FailureSubject, PeerReference
+from .context_repair import FailureSubject, PeerReference, peer_failure
 from .staged_context import SelectedContext, SelectedExecution
 from .staged_context_repair import (
     freeze_repair_required_paths,
@@ -5116,7 +5116,18 @@ def _run_staged_workflow(
                         repair_blocked_reason = "repair_peer_unavailable"
                         break
 
-            if sr_repair_needed or repairable_mandatory_failures or peer_references:
+            repair_triggered = sr_repair_needed or bool(repairable_mandatory_failures or peer_references)
+            committed_repair = (
+                selected_execution is not None
+                and f"attempt:{attempt + 1}" in (rec_ctx.get("stages") or {})
+            )
+            if committed_repair and (not repair_triggered or attempt >= repair_limit):
+                # A changed lookup cannot clear a repair already in the journal.
+                repair_needed = True
+                repair_blocked_reason = "repair_frozen_input_changed"
+                break
+
+            if repair_triggered:
                 repair_blocked_reason = "stage_call_capacity" if attempt >= repair_limit and repair_limit < max_repairs else None
                 if sr_repair_needed and repairable_mandatory_failures:
                     last_repair_trigger = "self_review_and_check_failure"
@@ -5157,6 +5168,18 @@ def _run_staged_workflow(
                         repair_needed = True
                         repair_blocked_reason = repair_decision.reason
                         break
+                    if committed_repair:
+                        # The frozen binding pins receipt identities. Recheck
+                        # that those exact receipts still verify for this candidate.
+                        try:
+                            for reference in peer_references:
+                                peer_failure(store, repair_subject, reference)
+                        except CodeSenseiError as failure:
+                            repair_needed = True
+                            repair_blocked_reason = (
+                                failure.code if failure.code.startswith("repair_") else "repair_evidence_unavailable"
+                            )
+                            break
                     if peer_references and not repairable_mandatory_failures:
                         last_repair_trigger = "verified_peer_failure"
                     repair_signature = repair_decision.signature
