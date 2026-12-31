@@ -391,6 +391,79 @@ class SessionSharingTests(unittest.TestCase):
         self.assertEqual([entry.event for entry in ledger.entries()], ["revoked"])
 
     @unittest.skipUnless(os.name == "posix", "Requires POSIX file locking")
+    def test_authorization_retries_stop_on_expiry_or_repeated_ledger_changes(self):
+        data = b"clean handoff text"
+        for scenario, audit_count, reason in (
+            ("changes_once", 1, None),
+            ("expires_after_change", 1, "expired"),
+            ("keeps_changing", 3, "could not be stabilized"),
+        ):
+            with self.subTest(scenario=scenario):
+                grant = _grant(data)
+                ledger = self._durable_ledger()
+                backend = Mock()
+                backend.sanitize.side_effect = lambda packet, *, native_action: packet
+                audit_entries = []
+                receipt_verified = False
+                receipt_checks = 0
+                now = _NOW
+
+                def require_clean(packet, *, policy, native_action):
+                    nonlocal receipt_verified
+                    if packet.get("kind") == "authorized_session_export":
+                        receipt_verified = True
+
+                def authorize(_channel, _destination):
+                    nonlocal now, receipt_checks
+                    if not receipt_verified:
+                        return True
+                    receipt_checks += 1
+                    if receipt_checks == 1 or (scenario == "changes_once" and audit_entries):
+                        return True
+                    self.assertLess(len(audit_entries), 4, "Export authorization retried without a bound")
+                    with ledger._locked(blocking=False) as acquired:
+                        self.assertTrue(acquired, "Authorization ran under the ledger writer lock")
+                    audit_entries.append(ledger.record(
+                        event="granted", grant_id="fixture-audit", source_session_id="fixture-session",
+                        destination=grant.destination, owner=grant.owner, content_digests=(), timestamp=_CREATED,
+                    ))
+                    if scenario == "expires_after_change":
+                        now = datetime.fromisoformat(_EXPIRES)
+                    return True
+
+                def export():
+                    return export_selected(
+                        policy=SharingPolicy(enabled=True, approved_destinations=frozenset({"dest-alpha"})),
+                        grant=grant, payloads={"art-1": data}, target_cli_name="claude-code", target_cli_version="2.0.0",
+                        requested_destination="dest-alpha", requested_owner="owner-alice", worker_id="worker-1",
+                        ownership=SessionOwnershipRegistry(), ledger=ledger,
+                    )
+
+                with (
+                    patch("code_sensei.session_sharing.datetime", wraps=datetime) as clock,
+                    outbound_privacy(nullcontext(backend), require_clean=require_clean, authorize=authorize),
+                ):
+                    clock.now.side_effect = lambda _tz: now
+                    if reason is None:
+                        exported = export()
+                    else:
+                        with self.assertRaises(CodeSenseiError) as refused:
+                            export()
+                        self.assertEqual(refused.exception.code, "execution_sharing_unauthorized")
+                        self.assertIn(reason, str(refused.exception))
+                        self.assertEqual(refused.exception.effect_outcome, "not_sent")
+
+                self.assertEqual(len(audit_entries), audit_count)
+                retained = SharingLedger(ledger_path=ledger._ledger_path).entries()
+                if reason is None:
+                    *prior, receipt = retained
+                    self.assertEqual(prior, audit_entries)
+                    self.assertEqual(receipt.event, "exported")
+                    self.assertEqual(receipt.entry_digest, exported["ledger_entry_digest"])
+                else:
+                    self.assertEqual(retained, tuple(audit_entries))
+
+    @unittest.skipUnless(os.name == "posix", "Requires POSIX file locking")
     def test_contended_export_returns_the_verified_packet_and_its_ledger_receipt(self):
         data = b"clean handoff text"
         ledger = self._durable_ledger()
