@@ -12,12 +12,13 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
 
-from code_sensei.api import refresh_context_selection
+from code_sensei.api import ContextTask, context_plan, refresh_context_selection
 from code_sensei.context_contracts import ContextRequest, SelectionManifest
 from code_sensei.context_incremental import IMPACT, IndexImpact
 from code_sensei.context_index import IndexCache
 from code_sensei.core_snapshot import read_context_snapshot
 from code_sensei.errors import CodeSenseiError
+from test_context_selection import FixtureRanker
 
 INITIAL = {
     "gateway.py": "from service import fetch\n\ndef handle():\n    return fetch()\n",
@@ -92,10 +93,11 @@ class ContextIncrementalTests(unittest.TestCase):
                 self.files[path] = content
         self.commit(message)
 
-    def projection(self, *, candidates=PATHS, policy="b" * 64, max_bytes=4096, omissions=0, **changes):
+    def projection(self, *, candidates=PATHS, policy="b" * 64, scope_digest=None,
+                   max_bytes=4096, omissions=0, **changes):
         commit, tree = self.git("rev-parse", "HEAD", "HEAD^{tree}").splitlines()
         paths = {"app": sorted(candidates)}
-        header = {"producer": "fixture-index", "extractor": "python-ast.v1", "scope_digest": _digest(paths),
+        header = {"producer": "fixture-index", "extractor": "python-ast.v1", "scope_digest": scope_digest or _digest(paths),
                   "policy_digest": policy, "repositories": [{"id": "app", "commit": commit, "tree": tree}]}
         facts = []
         for path in sorted(candidates & self.files.keys()):
@@ -171,6 +173,54 @@ class ContextIncrementalTests(unittest.TestCase):
         self.assertTrue(result.redacted()["reused_plan"])
         self.assertEqual(client.calls, [])
         chooser.assert_not_called()
+
+    def test_plan_requests_refresh_across_snapshots_and_replan_for_a_changed_goal(self):
+        candidates = sorted(INITIAL)
+        task = {
+            "repository": "app", "goal": "Keep the gateway output stable.",
+            "acceptance": ["The gateway returns the expected value."],
+            "mode": "selected", "graph_identity": "e" * 64,
+            "read_scopes": candidates, "candidates": candidates, "required_reads": ["gateway.py"],
+            "edit_targets": [{"path": "service.py", "operation": "modify"}],
+            "index": self.prior.to_document()["index"],
+        }
+        original = ContextTask(task)
+
+        def plan(goal):
+            fixture, raw, grant = self.projection(candidates=set(candidates), policy=original.policy_digest,
+                                                  scope_digest=original.scope_digest)
+            pins = fixture.to_document()
+            current_task = ContextTask(task | {"goal": goal, "index": pins["index"]})
+            result = context_plan(current_task, repo=self.repo, base=pins["base_commit"], stage="ImplementationPlanner",
+                                  artifact=raw, grant=grant, ranker=FixtureRanker(), no_cache=True)
+            self.assertEqual(result.redacted()["status"], "ready", result.redacted())
+            return result.manifest.to_document(), raw, grant
+
+        prior, raw, grant = plan(task["goal"])
+        self.prior = ContextRequest(prior["request"])
+        paths = {row["path"] for row in prior["selection"]["evidence"] if row["disposition"] == "selected"}
+        inventory = read_context_snapshot(self.prior, raw, grant=grant, root=self.repo, selected_paths=paths).inventory
+        self.manifest = SelectionManifest(prior["selection"], request=self.prior, inventory=inventory)
+        self.grant = grant
+
+        self.apply("Change the gateway input", {"client.py": "def send():\n    return 4\n"})
+        current, raw, grant = plan(task["goal"])
+        request = ContextRequest(current["request"])
+        client = FixtureImpact(changed=("client.py",), affected=("client.py", "gateway.py", "service.py"))
+        result = self.refresh(request, raw, grant, client=client)
+        self.assertEqual(result.status, "recompute_required", result.redacted())
+        self.assertEqual(result.reasons, ("authorized_impact",))
+        self.assertEqual(len(client.calls), 1)
+        self.assertEqual(prior["request"]["task_digest"], current["request"]["task_digest"])
+        self.assertNotEqual(prior["request"]["digest"], current["request"]["digest"])
+        self.assertNotEqual(prior["request"]["index"]["snapshot_digest"], current["request"]["index"]["snapshot_digest"])
+
+        changed, raw, grant = plan("Expose the client response directly.")
+        changed_client = FixtureImpact()
+        result = self.refresh(ContextRequest(changed["request"]), raw, grant, client=changed_client)
+        self.assertEqual(result.status, "cold_required")
+        self.assertEqual(result.reasons, ("task_inputs_changed",))
+        self.assertEqual(changed_client.calls, [])
 
     def test_moves_deletes_callers_imports_policy_and_missing_peers_match_cold(self):
         edits = (
