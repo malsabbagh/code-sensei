@@ -8,7 +8,7 @@ from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from code_sensei.context_components import SCHEMA, ComponentPin, preview_component
 from code_sensei.context_contracts import ContextRequest
@@ -117,6 +117,21 @@ class OptionalComponentTests(ComponentFixture, unittest.TestCase):
             self.assertEqual(self.preview(payload).reason, "incompatible")
         _, pin = component_receipt(self.payload)
         self.assertEqual(self.preview(pin=replace(pin, producer="another")).reason, "untrusted")
+
+    def test_non_object_payload_with_matching_pin_returns_redacted_hold(self):
+        _, pin = component_receipt(self.payload)
+        measure = Mock()
+        with patch("code_sensei.context_components._sources") as read:
+            for raw in (b"[]", b"null", b'"src/private-component.ts"'):
+                with self.subTest(payload=raw):
+                    matching_pin = replace(pin, payload_sha256=hashlib.sha256(raw).hexdigest())
+                    result = self.preview(raw=raw, pin=matching_pin, required=True, measure_wire=measure)
+                    self.assertEqual(result.redacted(), {
+                        "status": "hold", "reason": "invalid", "files": 0, "omissions": 0,
+                        "selected": 0, "source_bytes": 0, "wire_bytes": None, "effect_outcome": "not_sent",
+                    })
+        read.assert_not_called()
+        measure.assert_not_called()
 
     def test_legacy_full_mode_ignores_even_malformed_projection(self):
         full = ContextRequest.seal({
