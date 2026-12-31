@@ -80,20 +80,27 @@ class IndexStatusTests(unittest.TestCase):
 
     def git(self, *args):
         env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
-        env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+        env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", GIT_ATTR_NOSYSTEM="1")
         return subprocess.check_output(["git", "-C", str(self.repo), "-c", "user.name=Fixture",
                                         "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false",
-                                        "-c", "core.hooksPath=/dev/null", *args], env=env, text=True,
-                                       stderr=subprocess.PIPE, timeout=10).strip()
+                                        "-c", "core.hooksPath=/dev/null", "-c", f"core.attributesFile={os.devnull}",
+                                        *args], env=env, text=True, stderr=subprocess.PIPE, timeout=10).strip()
 
-    def test_fixture_git_ignores_ambient_git_paths(self):
+    def test_fixture_git_ignores_ambient_git_paths_and_user_attributes(self):
+        config = self.base / "xdg"
+        attrs = config / "git" / "attributes"
+        attrs.parent.mkdir(parents=True)
+        attrs.write_text("source.py working-tree-encoding=UTF-16LE\n", encoding="utf-8")
         with patch.dict(os.environ, {
             "GIT_DIR": str(self.base / "foreign-git"),
             "GIT_WORK_TREE": str(self.state),
             "GIT_INDEX_FILE": str(self.base / "foreign-index"),
+            "XDG_CONFIG_HOME": str(config),
         }):
             commit = self.git("rev-parse", "HEAD")
+            encoding = self.git("check-attr", "working-tree-encoding", "--", "source.py")
         self.assertEqual(commit, self.grant["repositories"][0]["commit"])
+        self.assertEqual(encoding, "source.py: working-tree-encoding: unspecified")
         self.assertFalse((self.base / "foreign-index").exists())
 
     def test_standalone_and_supplied_snapshot_with_read_only_root(self):

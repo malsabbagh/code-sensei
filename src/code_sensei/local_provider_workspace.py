@@ -327,7 +327,10 @@ def _observe(plan, workspace, control, work_fd, control_fd, executable, *, deadl
         expected.update(f"{oid} tree".encode("ascii") for oid in trees)
         expected.add(f"{head} commit".encode("ascii"))
         objects = git("cat-file", "--batch-all-objects", "--batch-check=%(objectname) %(objecttype)").splitlines()
-        if len(objects) != len(expected) or set(objects) != expected:
+        # The object list describes what Git read. Its post-call inventory must
+        # still match the workspace we observed before the read-only commands.
+        if (len(objects) != len(expected) or set(objects) != expected
+                or git.inventory != before):
             _fail()
     orig_digest = plan["digest"] if original_plan_digest is None else original_plan_digest
     eff_digest = orig_digest if effective_plan_digest is None else effective_plan_digest
