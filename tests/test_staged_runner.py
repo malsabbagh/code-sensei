@@ -1529,6 +1529,87 @@ if stage == "Coder" and (Path(__file__).parent / "exit-nonzero").exists():
         self.assertFalse(launches.exists())
 
     @unittest.skipUnless(os.name == "posix", "native stage process ownership requires POSIX")
+    def test_integrated_cli_rechecks_pin_and_workspace_after_claim_before_release(self):
+        import sys
+        from code_sensei import staged_cli
+        from code_sensei.process import fingerprint, run_bounded
+        from code_sensei.provider_contracts import (
+            DispatchLimits, Intent, inspect_provider_usage, ledger_key, preflight_workflow,
+            proven_no_dispatch, provider_session, stage_attempt,
+        )
+
+        model = "fixture-model"
+        stage = "ImplementationPlanner"
+        operation = "first-attempt"
+        descriptor = {"provider": "gemini-cli", "model": model, "mode": "cli", "origin": "native",
+                      "target": "owned-executable", "endpoint_profile": staged_cli.CLI_PROFILES["gemini-cli"],
+                      "options": {"reasoning_effort": None}}
+        adapter = mock.Mock()
+        adapter.resolve.side_effect = lambda request: request
+        adapter.require_clean.return_value = None
+        limits = DispatchLimits(max_calls=1, max_input_bytes=1024, max_response_bytes=4096, timeout_seconds=10)
+        original_begin = Intent.begin
+
+        for change in ("pin", "contents", "replacement"):
+            with self.subTest(change=change):
+                run_id = f"native-claim-{change}"
+                key = ledger_key(run_id)
+                launched = self.root / f"launched-{change}"
+                program = self.root / f"native-fixture-{change}"
+                source = f"#!{sys.executable}\nfrom pathlib import Path\nPath({str(launched)!r}).touch()\n"
+                program.write_text(source, encoding="utf-8")
+                program.chmod(0o700)
+                pin = (str(program), fingerprint(program))
+                workspace = None
+
+                def owner(*args, **kwargs):
+                    nonlocal workspace
+                    workspace = kwargs["cwd"]
+                    return run_bounded(*args, **kwargs)
+
+                def begin_and_change(intent, packet):
+                    original_begin(intent, packet)
+                    self.assertEqual(self.store.setting(key)["attempts"][0]["state"], "in_flight")
+                    if change == "pin":
+                        program.write_text(source + "# changed\n", encoding="utf-8")
+                    elif change == "contents":
+                        (workspace / "unexpected").touch()
+                    else:
+                        workspace.rename(workspace.with_name("original-workspace"))
+                        workspace.mkdir()
+
+                def dispatch():
+                    return staged_cli.dispatch_stage_cli(
+                        "gemini-cli", model, "synthetic", {}, timeout_seconds=10,
+                        max_input_bytes=1024, effort=None, provider_contract=descriptor,
+                    )
+
+                with provider_session(self.store, run_id=run_id, adapter=adapter, limits=limits):
+                    ledger = preflight_workflow(self.store, run_id, [descriptor | {"stage": stage}])
+                    with self.store.transaction() as db:
+                        db.execute("INSERT INTO settings VALUES (?,?)", (key, canonical_bytes(ledger).decode()))
+                    with (mock.patch.object(staged_cli, "native_cli_binding", return_value=pin),
+                          mock.patch.object(staged_cli, "run_bounded", side_effect=owner) as launch,
+                          mock.patch.object(Intent, "begin", begin_and_change),
+                          stage_attempt(stage, operation)):
+                        with self.assertRaises(CodeSenseiError) as caught:
+                            dispatch()
+                        self.assertFalse(launched.exists())
+                        self.assertEqual((caught.exception.code, caught.exception.effect_outcome),
+                                         ("stage_provider_failed", "not_sent"))
+                        self.assertTrue(proven_no_dispatch(self.store, run_id, operation))
+                        usage = inspect_provider_usage(self.store, run_id)
+                        self.assertEqual((usage["not_sent"], usage["held"], usage["acknowledged"]), (1, 0, 0))
+                        self.assertEqual(usage["receipts"], [])
+
+                        program.write_text(source, encoding="utf-8")
+                        with self.assertRaises(CodeSenseiError) as repeated:
+                            dispatch()
+                        self.assertEqual(repeated.exception.code, "provider_contract_already_claimed")
+                        launch.assert_called_once()
+                        self.assertEqual(inspect_provider_usage(self.store, run_id), usage)
+
+    @unittest.skipUnless(os.name == "posix", "native stage process ownership requires POSIX")
     def test_native_cli_measures_full_multibyte_input_before_dispatch(self):
         import sys
         from code_sensei.process import fingerprint
