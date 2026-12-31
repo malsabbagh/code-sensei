@@ -499,7 +499,14 @@ class FinalPrivacyTests(unittest.TestCase):
                                    "target_paths": ["src/calc.py"], "verification_checks": ["unit-calc"]}]}
             if stage == "Coder":
                 first = seen.count("Coder") == 1
-                self.assertEqual(packet["payload"]["targeted_diagnostic"] is None, first)
+                diagnostic = packet["payload"]["targeted_diagnostic"]
+                if first:
+                    self.assertIsNone(diagnostic)
+                else:
+                    self.assertEqual(diagnostic["diagnostic_id"], "check-fail:0")
+                    failure, = diagnostic["failures"]
+                    self.assertEqual((failure["check_id"], failure["outcome_ids"]), ("unit-calc", ["ac-add-sum"]))
+                    self.assertIn("test_add", json.dumps(failure["diagnostic"]))
                 operator = "-" if first else "+"
                 source = f"def add(a: int, b: int) -> int:\n    return a {operator} b + 0\n"
                 return {"summary": "Fix addition", "changes": [{"path": "src/calc.py", "content": source}],

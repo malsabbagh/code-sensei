@@ -173,22 +173,18 @@ def _assertion_fingerprint(
     if type(observed) is dict:
         expected_fields = expected if type(expected) is dict else {}
         compared = observed.copy()
-        # Legacy drivers can attach a top-level log rather than diagnostics.
-        # Keep either field when the expectation explicitly compares it.
-        for field in ("diagnostics", "log"):
+        # Metadata participates in the comparison only when the expectation includes it.
+        for field in ("diagnostics", "log", "location"):
             if field not in expected_fields:
                 compared.pop(field, None)
         if repair_path_is_anchor and "repair_path" not in expected_fields:
             compared.pop("repair_path", None)
         observed_location = observed.get("location")
-        if type(observed_location) is dict:
-            if "location" not in expected_fields:
-                compared.pop("location")
-            elif type(expected_fields["location"]) is dict:
-                asserted_location = expected_fields["location"]
-                compared["location"] = {
-                    key: value for key, value in observed_location.items() if key in asserted_location
-                }
+        asserted_location = expected_fields.get("location")
+        if type(observed_location) is dict and type(asserted_location) is dict:
+            compared["location"] = {
+                key: value for key, value in observed_location.items() if key in asserted_location
+            }
 
     if _same_json(compared, expected):
         _refuse(mismatch_reason)
