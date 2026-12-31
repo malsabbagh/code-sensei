@@ -22,11 +22,13 @@ from .context_benchmark import (
     wire,
 )
 from .context_components import SNAPSHOT, observed_file
-from .fixtures import CASES, PROTOCOL, RETRY_FILES, build_history, git, pinned_files
+from .fixtures import CASES, PROTOCOL, RETRY_FILES, ROUTE, SOURCE_BASE, build_history, git, pinned_files
 from .oracle import ORACLES
 
 _RANKINGS = Path(__file__).with_name("context_rankings.json")
 _RANKINGS_SHA = "3f83091d769b13abf245d802f8bc37af8740e4355e07c0625208e58b282ef993"
+# Bind these scores to the existing held-out pin in expected.json, even if a future corpus updates that file.
+_HELD_OUT_BASELINE_SHA = "ba3c14073216b7dd0fb56a2d3d87730557e972267b4870b800e2762a58f017b4"
 _PREPROCESSING = digest("fixture-utf8-path-pin-v1")
 _METHODS = ("lexical", "semantic")
 
@@ -133,6 +135,21 @@ def _trial(case, root, commit, tree, files, method, scores):
     }
 
 
+def _verify_held_out_baseline(cases, histories):
+    """Verify the full-scope baseline on the exact histories that will receive scores."""
+    rows = []
+    for case in cases:
+        _, commit, _, files = histories[case.repository]
+        rows.append(run_case(case, commit, files, adapter=None))
+    stable = {
+        "source_base": SOURCE_BASE, "split": "held-out", "mode": "full-scope", "selector": "full-scope",
+        "protocol": PROTOCOL, "qualification": "offline_fixture_only", "route": ROUTE, "model": None,
+        "trial_order": [case.id for case in cases], "cases": rows, "summary": summarize(rows),
+    }
+    if digest(stable) != _HELD_OUT_BASELINE_SHA or not all(row["outcome"]["matches_oracle"] for row in rows):
+        raise ValueError("frozen held-out baseline mismatch")
+
+
 def replay():
     raw = _RANKINGS.read_bytes()
     if hashlib.sha256(raw).hexdigest() != _RANKINGS_SHA:
@@ -150,6 +167,8 @@ def replay():
                 root, commit = build_history(Path(temporary).resolve(), case.repository)
                 tree = git(root, "rev-parse", f"{commit}^{{tree}}").decode().strip()
                 histories[case.repository] = root, commit, tree, pinned_files(root, commit)
+        _verify_held_out_baseline(cases, histories)
+        for case in cases:
             for method in _METHODS:
                 row, summary = _trial(case, *histories[case.repository], method,
                                       fixture["cases"][case.id][method])

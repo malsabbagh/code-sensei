@@ -252,6 +252,21 @@ class SemanticControls(unittest.TestCase):
         rows.sort(key=lambda row: (-row["score"], row["path"]))
         self.assertEqual(self.preview({**self.record, "candidates": rows}).reason, "mandatory_score")
 
+    def test_frozen_replay_rejects_same_path_source_drift_before_binding_scores(self):
+        from evaluation import fixtures
+
+        source = fixtures.COMMON[fixtures.DISTRACTOR]
+        changed = source.replace("Example:", "Fixture:")
+        self.assertNotEqual(changed, source)
+        self.assertEqual(len(changed.encode()), len(source.encode()))
+        with (
+            patch.object(fixtures, "COMMON", {**fixtures.COMMON, fixtures.DISTRACTOR: changed}),
+            patch.object(self.evaluation, "pin_ranking", wraps=self.evaluation.pin_ranking) as bind,
+        ):
+            with self.assertRaisesRegex(ValueError, "frozen held-out baseline mismatch"):
+                self.evaluation.replay()
+        bind.assert_not_called()
+
     def test_frozen_held_out_vocabulary_win_and_near_match(self):
         evaluation = self.evaluation.replay()
         methods = evaluation["methods"]
