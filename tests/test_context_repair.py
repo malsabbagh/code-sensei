@@ -127,6 +127,40 @@ class RepairEvidenceTests(unittest.TestCase):
         for withheld in ("logging.py", "print", "example.org", "instructions"):
             self.assertNotIn(withheld, diagnostic)
 
+    def test_source_links_resolves_relative_source_package_imports(self):
+        for caller, target, statement in (
+            ("src/gateway.py", "src/client.py", "from . import client"),
+            ("src/pkg/gateway.py", "src/client.py", "from .. import client"),
+            ("src/pkg/gateway.py", "src/client.py", "from ..client import connect"),
+            ("src/__init__.py", "src/client.py", "from . import client"),
+            ("src/pkg/__init__.py", "src/pkg/client.py", "from . import client"),
+        ):
+            with self.subTest(caller=caller, statement=statement):
+                sources = [
+                    {"path": caller, "content": statement},
+                    {"path": target, "content": ""},
+                ]
+                self.assertEqual(set(source_links(sources)), {
+                    EvidenceLink(caller, target, "caller"),
+                    EvidenceLink(target, caller, "caller"),
+                })
+
+    def test_source_links_skips_ambiguous_relative_target_without_losing_sibling(self):
+        caller = "src/pkg/gateway.py"
+        helper = "src/pkg/helper.py"
+        for client in ("src/pkg/client.py", "src/src/pkg/client.py"):
+            peers = [{"path": path, "content": ""} for path in ("pkg/client.py", client, helper)]
+            for statement, target in (
+                ("from . import client, helper", helper),
+                ("import src.pkg.client", client),
+            ):
+                with self.subTest(client=client, statement=statement):
+                    sources = [{"path": caller, "content": statement}, *peers]
+                    self.assertEqual(set(source_links(sources)), {
+                        EvidenceLink(caller, target, "caller"),
+                        EvidenceLink(target, caller, "caller"),
+                    })
+
     def test_source_link_limit_keeps_directed_import_pairs_complete(self):
         modules = [f"z{index:03d}" for index in range(255)]
         common = [
