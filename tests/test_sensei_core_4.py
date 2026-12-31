@@ -1,7 +1,7 @@
 """Offline provider resolution, one-use native effects, and usage accounting."""
 
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, closing
+from contextlib import ExitStack, closing, nullcontext
 from contextvars import copy_context
 import copy
 import json
@@ -746,9 +746,12 @@ class CoreProviderTests(unittest.TestCase):
 
         with self.subTest(mode="integrated"):
             self._check_integrated_reconciliation_restart(lose_reply)
-        for name, artifact in (("missing", {}), ("invalid", {"output": {"summary": "No valid plan"}})):
-            with self.subTest(artifact=name), Store(self.root / f"protected-{name}") as store:
-                self._check_protected_completion(store, lose_reply, artifact)
+        for protected in (False, True):
+            for name, artifact in (("missing", {}), ("invalid", {"output": {"summary": "No valid plan"}})):
+                with self.subTest(protected=protected, artifact=name), Store(
+                    self.root / f"settlement-{protected}-{name}",
+                ) as store:
+                    self._check_usage_only_completion(store, lose_reply, artifact, protected=protected)
 
     def _check_integrated_reconciliation_restart(self, lose_reply):
         class Interrupted(Exception):
@@ -833,14 +836,16 @@ class CoreProviderTests(unittest.TestCase):
         transport.assert_not_called()
         self.assertEqual(inspect_provider_usage(self.store, self.run), report)
 
-    def _check_protected_completion(self, store, lose_reply, artifact):
+    def _check_usage_only_completion(self, store, lose_reply, artifact, *, protected):
         from code_sensei.outbound_privacy import outbound_privacy
 
         run_id = str(uuid.uuid4())
         args = {**self._run_args(), "run_id": run_id}
         privacy = _Screen()
+        privacy_scope = outbound_privacy(privacy, require_clean=privacy.clean) if protected else nullcontext()
+        reason = "outbound_privacy_recovery_required" if protected else "provider_contract_reconcile_original"
         with (provider_session(store, run_id=run_id, adapter=self.adapter, limits=LIMITS),
-              outbound_privacy(privacy, require_clean=privacy.clean),
+              privacy_scope,
               mock.patch.object(staged_api, "run_bounded", side_effect=lose_reply),
               self.assertRaises(CodeSenseiError) as caught):
             run_staged_workflow(store, **args)
@@ -848,20 +853,35 @@ class CoreProviderTests(unittest.TestCase):
         key = _ckpt_key(run_id)
         original = store.setting(key)["stages"]["plan"]
         self.assertEqual(original["acknowledgment_state"], "dispatched_unacknowledged")
-        self.assertEqual(inspect_provider_usage(store, run_id)["held"], 1)
+        initial_usage = inspect_provider_usage(store, run_id)
+        self.assertEqual(initial_usage["held"], 1)
 
-        observed = mock.Mock(return_value={
+        observation = {
             "status": "completed", "native_operation_id": original["native_operation_id"], "calls": 1,
             "usage_cost": {"provider": "openai", "total_cost_usd": "0.125", "usage": {"input_tokens": 12}},
             **artifact,
-        })
+        }
         with (mock.patch.object(staged_api, "run_bounded") as transport,
               mock.patch.object(staged_runner, "_run_staged_workflow") as continuation,
               mock.patch.object(store, "put_blob") as put_blob):
+            if not protected:
+                for invalid in (
+                    {"native_operation_id": "another-operation"},
+                    {"calls": 2},
+                    {"usage_cost": {"provider": "openai", "usage": {"input_tokens": -1}}},
+                ):
+                    with self.subTest(invalid=invalid):
+                        probe = mock.Mock(return_value={**observation, **invalid})
+                        held = reconcile_staged_workflow(store, **args, original_status_probe=probe)
+                        self.assertEqual((held["reason"], held["reconciled"], held["new_model_calls"]),
+                                         ("probe_output_invalid", False, 0))
+                        self.assertEqual(inspect_provider_usage(store, run_id), initial_usage)
+                original = store.setting(key)["stages"]["plan"]
+            observed = mock.Mock(return_value=observation)
             for _ in range(2):
                 held = reconcile_staged_workflow(store, **args, original_status_probe=observed)
                 self.assertEqual((held["status"], held["reason"], held["reconciled"], held["next_safe_action"]),
-                                 ("held", "outbound_privacy_recovery_required", True, "hold"))
+                                 ("held", reason, True, "hold"))
                 for counter in ("new_model_calls", "new_checks", "new_builds", "new_handoffs"):
                     self.assertEqual(held[counter], 0)
             observed.assert_called_once_with("plan", original)
@@ -877,6 +897,7 @@ class CoreProviderTests(unittest.TestCase):
             self.assertNotIn(field, settled)
         usage = inspect_provider_usage(store, run_id)
         self.assertEqual((usage["held"], usage["acknowledged"], usage["measured_usd"]), (0, 1, "0.125"))
+        self.assertEqual(usage["observed_units"], {"input": 12})
         self.assertEqual([row["outcome"] for row in usage["receipts"]], ["unknown", "confirmed"])
         self.assertIsNone(store.setting(_live_run_key(run_id)))
 
