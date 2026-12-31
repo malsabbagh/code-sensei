@@ -11,7 +11,15 @@ from code_sensei.context_components import SCHEMA, ComponentPin, preview_compone
 from code_sensei.context_contracts import ContextRequest
 from code_sensei.context_profiles import SelectionPlan
 
-from .context_benchmark import Adapter, Selection, digest, measure, run_case, summarize, wire
+from .context_benchmark import (
+    Adapter,
+    Selection,
+    digest,
+    measure,
+    run_case,
+    summarize,
+    wire,
+)
 from .fixtures import CASES, PROTOCOL, build_history, git, pinned_files
 
 BUILD = "7" * 64
@@ -51,6 +59,50 @@ def observed_file(path, text, *, spans=(), coverage="covered"):
     }
 
 
+def _compare_case(case, root, commit, tree, files):
+    preview_reports = []
+
+    def select(bench_request):
+        paths = tuple(entry.path for entry in bench_request.inventory)
+        writes = set(case.write)
+        approved = ContextRequest.seal({
+            "repo": case.repository, "base_commit": commit, "base_tree": tree,
+            "task_digest": digest(case.task), "acceptance_digest": digest("fixture"),
+            "stage": "Coder", "attempt": 1,
+            "policy": {"digest": "5" * 64, "scope_digest": digest(paths)},
+            "budget": {"max_source_bytes": 4096, "max_input_bytes": case.wire_limit,
+                       "max_evidence_items": 32},
+            "algorithms": {"selection": "native-full.v1", "coverage": "code-coverage.v1"},
+            "read_scopes": list(case.read), "required_reads": list(set(case.read) & set(paths)),
+            "write_scopes": list(writes),
+            "edit_targets": [{"path": path, "operation": "modify"} for path in sorted(writes)],
+            "mode": "selected", "candidates": list(paths), "include_hints": [],
+            "input_refs": [{"port": "ranking.graph", "digest": SNAPSHOT}], "allow_partial": False,
+        })
+        native = SelectionPlan(
+            approved.to_document()["digest"], "selected", "bug", "implementation",
+            None, paths, (), (), (), (),
+        )
+        evidence = [observed_file(entry.path, entry.content) for entry in bench_request.inventory]
+        raw, pin = receipt(fixture_payload("python-ast", approved, evidence, paths))
+        preview = preview_component(
+            approved, repository=root, native=native, pin=pin, raw=raw,
+            measure_wire=lambda _: max(measure(
+                role, case.max_attempts, bench_request, list(bench_request.inventory),
+            ) for role in bench_request.roles),
+        )
+        preview_reports.append(preview.redacted())
+        # A capacity agreement cannot admit anything. The frozen native
+        # benchmark receives the same paths to observe its own capacity hold.
+        if preview.status == "agreement" or preview.reason == "capacity":
+            return Selection(paths)
+        return Selection(hold=True)
+
+    baseline = run_case(case, commit, files, None)
+    replayed = run_case(case, commit, files, Adapter("component-fixture", PROTOCOL, select))
+    return baseline, replayed, preview_reports
+
+
 def replay():
     summaries, rows = [], []
     with TemporaryDirectory(prefix="code-context-components-") as temporary:
@@ -61,46 +113,7 @@ def replay():
                 tree = git(root, "rev-parse", f"{commit}^{{tree}}").decode().strip()
                 histories[case.repository] = root, commit, tree, pinned_files(root, commit)
             root, commit, tree, files = histories[case.repository]
-            preview_reports = []
-
-            def select(bench_request):
-                paths = tuple(entry.path for entry in bench_request.inventory)
-                writes = set(case.write)
-                approved = ContextRequest.seal({
-                    "repo": case.repository, "base_commit": commit, "base_tree": tree,
-                    "task_digest": digest(case.task), "acceptance_digest": digest("fixture"),
-                    "stage": "Coder", "attempt": 1,
-                    "policy": {"digest": "5" * 64, "scope_digest": digest(paths)},
-                    "budget": {"max_source_bytes": 4096, "max_input_bytes": case.wire_limit,
-                               "max_evidence_items": 32},
-                    "algorithms": {"selection": "native-full.v1", "coverage": "code-coverage.v1"},
-                    "read_scopes": list(case.read), "required_reads": list(set(case.read) & set(paths)),
-                    "write_scopes": list(writes),
-                    "edit_targets": [{"path": path, "operation": "modify"} for path in sorted(writes)],
-                    "mode": "selected", "candidates": list(paths), "include_hints": [],
-                    "input_refs": [{"port": "ranking.graph", "digest": SNAPSHOT}], "allow_partial": False,
-                })
-                native = SelectionPlan(
-                    approved.to_document()["digest"], "selected", "bug", "implementation",
-                    None, paths, (), (), (), (),
-                )
-                evidence = [observed_file(entry.path, entry.content) for entry in bench_request.inventory]
-                raw, pin = receipt(fixture_payload("python-ast", approved, evidence, paths))
-                preview = preview_component(
-                    approved, repository=root, native=native, pin=pin, raw=raw,
-                    measure_wire=lambda _: max(measure(
-                        role, case.max_attempts, bench_request, list(bench_request.inventory),
-                    ) for role in bench_request.roles),
-                )
-                preview_reports.append(preview.redacted())
-                # A capacity agreement cannot admit anything. The frozen native
-                # benchmark receives the same paths to observe its own capacity hold.
-                if preview.status == "agreement" or preview.reason == "capacity":
-                    return Selection(paths)
-                return Selection(hold=True)
-
-            baseline = run_case(case, commit, files, None)
-            replayed = run_case(case, commit, files, Adapter("component-fixture", PROTOCOL, select))
+            baseline, replayed, preview_reports = _compare_case(case, root, commit, tree, files)
             rows.append(replayed)
             summaries.append({
                 "id": case.id, "equal": replayed == baseline,

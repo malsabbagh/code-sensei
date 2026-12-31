@@ -9,12 +9,17 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from evaluation.context_components import SNAPSHOT, fixture_payload, observed_file, receipt, replay
-from evaluation.fixtures import git
-
 from code_sensei.context_components import preview_component
 from code_sensei.context_contracts import ContextRequest
 from code_sensei.context_profiles import SelectionPlan
+from evaluation.context_components import (
+    SNAPSHOT,
+    fixture_payload,
+    observed_file,
+    receipt,
+    replay,
+)
+from evaluation.fixtures import git
 
 ENTRY, LIBRARY = "src/entry.ts", "src/format.ts"
 PATHS = (ENTRY, LIBRARY)
