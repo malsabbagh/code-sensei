@@ -115,8 +115,20 @@ class _Scope:
             _refuse("provider_contract_unverified_packet")
 
 
+@dataclass(frozen=True, slots=True)
+class _StageAttempt:
+    stage: str
+    operation: str
+    closed: Event = field(default_factory=Event, compare=False, repr=False)
+
+    def require_open(self, scope: _Scope) -> None:
+        scope.require_open()
+        if self.closed.is_set():
+            _refuse("provider_contract_grant_changed")
+
+
 _active: ContextVar[_Scope | None] = ContextVar("code_sensei_provider_contracts", default=None)
-_attempt: ContextVar[tuple[str, str] | None] = ContextVar("code_sensei_provider_attempt", default=None)
+_attempt: ContextVar[_StageAttempt | None] = ContextVar("code_sensei_provider_attempt", default=None)
 
 
 @contextmanager
@@ -186,40 +198,43 @@ def preflight_workflow(store: Any, run_id: str, routes: list[dict]) -> dict:
 @contextmanager
 def stage_attempt(stage: str, operation: str) -> Iterator[None]:
     """Bind the existing Code stage intent to its single transport exchange."""
-    token = _attempt.set((stage, _digest(operation.encode("utf-8"))))
+    attempt = _StageAttempt(stage, _digest(operation.encode("utf-8")))
+    token = _attempt.set(attempt)
     try:
         yield
     finally:
+        attempt.closed.set()
         _attempt.reset(token)
 
 
 @dataclass(frozen=True, slots=True)
 class Intent:
     scope: _Scope
+    attempt: _StageAttempt
     request_id: str
     route: bytes
     launch_sha256: str
 
     def begin(self, packet: dict) -> None:
         """Consume the original intent at the native process release gate."""
-        self.scope.require_open()
+        self.attempt.require_open(self.scope)
         wire = stage_wire_bytes(packet)
         if self.launch_sha256 != _digest(wire):
             _refuse("provider_contract_request_changed")
         with self.scope.store.transaction() as db:
-            self.scope.require_open()
+            self.attempt.require_open(self.scope)
             ledger, row = self._read()
             if row["state"] != "reserved" or row["launch_sha256"] != self.launch_sha256:
                 _refuse("provider_contract_already_claimed", outcome="unknown")
             row["state"] = "in_flight"
             _store_document(db, self.scope.run_id, ledger)
-            self.scope.require_open()
+            self.attempt.require_open(self.scope)
         # A competing writer can delay the claim. Ask the adapter to confirm
         # the pinned route after commit, while the native release gate is closed.
         self.scope.approve(self.route)
         if stage_wire_bytes(packet) != wire:
             _refuse("provider_contract_request_changed")
-        self.scope.require_open()
+        self.attempt.require_open(self.scope)
 
     def _read(self) -> tuple[dict, dict]:
         ledger = self.scope.store.setting(ledger_key(self.scope.run_id))
@@ -252,7 +267,8 @@ def reserve(
     attempt = _attempt.get()
     if attempt is None:
         _refuse("provider_contract_unbound_intent")
-    stage, operation = attempt
+    attempt.require_open(scope)
+    stage, operation = attempt.stage, attempt.operation
     ledger = scope.store.setting(ledger_key(scope.run_id))
     if ledger is None:
         _refuse("provider_contract_unbound_intent")
@@ -270,14 +286,16 @@ def reserve(
             or not 0 < response_bytes <= limits.max_response_bytes):
         _refuse("provider_contract_budget")
     scope.approve(route)
+    attempt.require_open(scope)
     wire = stage_wire_bytes(packet)
     scope.screen(wire)
+    attempt.require_open(scope)
     if stage_wire_bytes(packet) != wire:
         _refuse("provider_contract_request_changed")
 
     request_id = _digest(canonical_bytes([scope.run_id, stage, operation]))
     with scope.store.transaction() as db:
-        scope.require_open()
+        attempt.require_open(scope)
         ledger = scope.store.setting(ledger_key(scope.run_id))
         rows = ledger["attempts"]
         if any(r["request"] == request_id for r in rows):
@@ -291,8 +309,8 @@ def reserve(
                      "model": _alias(request["model"]), "route_sha256": route_sha, "launch_sha256": _digest(wire),
                      "state": "reserved", "occurred_ms": _now()})
         _store_document(db, scope.run_id, ledger)
-        scope.require_open()
-    return Intent(scope, request_id, route, _digest(wire))
+        attempt.require_open(scope)
+    return Intent(scope, attempt, request_id, route, _digest(wire))
 
 
 def response_cap(default: int) -> int:
