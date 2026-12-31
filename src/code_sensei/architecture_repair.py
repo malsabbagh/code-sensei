@@ -305,6 +305,30 @@ def read(store, key):
     return {**result, "replayed": True, "new_model_calls": 0}
 
 
+def _selected_retry_task(selected, target_path, max_retry_layers):
+    """Project approved retry obligations without copying local audit prose."""
+    goal = retry_stage_goal(selected, target_path)
+    goal += " The original audit criterion remains local for independent review."
+    criteria = [
+        "Reduce the target service to one attempt and satisfy the frozen developer checks.",
+        "Preserve successful calls.",
+        "Preserve final error identity.",
+    ]
+    policy_criteria = {
+        "budget": ("total attempt limit", f"Keep the total bound within {selected['limit']} attempts per request."),
+        "retry_layers": ("retry layer limit", f"Limit retrying layers to {max_retry_layers}."),
+        "owner": ("retry ownership", "Only the approved retry owner may retry."),
+        "backoff": ("backoff", "Preserve required backoff on layers that still retry."),
+        "jitter": ("jitter", "Preserve required jitter on layers that still retry."),
+    }
+    projected = selected["projected_obligations"]
+    criteria.extend(requirement for key, (_, requirement) in policy_criteria.items() if projected[key] == "pass")
+    deferred = [label for key, (label, _) in policy_criteria.items() if projected[key] == "fail"]
+    if deferred:
+        goal += f" Deferred to separate authorization: {', '.join(deferred)}."
+    return goal, criteria
+
+
 def _admit(store, view, run):
     auth = view["authorization_subject"]
     plan, req, finding = auth["plan"], view["request"], view["finding"]
@@ -340,21 +364,22 @@ def _admit(store, view, run):
     non_goals = ["Do not change checks, baseline or other files. No publication."]
     stage_criteria = common["criteria"]
     repair = view.get("retry_repair")
+    selected = view.get("retry_feasibility")
     if repair is not None:
-        selected = view.get("retry_feasibility")
         if selected is None:
             goal += (f" Remove only the redundant retry loop in {target_path}; preserve owner retries in "
                      f"{repair['owner_path']}, backoff, jitter, and final error propagation.")
         else:
-            goal = retry_stage_goal(selected, target_path)
-            stage_criteria = ["Reduce the redundant service attempts to one and preserve the frozen checks. "
-                              "Retain any unresolved policy obligations in the proposal."]
+            goal, stage_criteria = _selected_retry_task(selected, target_path, repair["max_retry_layers"])
         non_goals.append("Do not modify retry owner, gateway, client, baseline, policy, or max_total_attempts.")
     task = dict(repository=repo, story_id=finding["finding_id"], story_revision=1,
                 goal=goal,
                 acceptance_criteria=stage_criteria, permitted_write_scope=paths, read_scope=paths,
                 permitted_effects=["modify"], checks=checks,
                 non_goals=non_goals)
+    if selected is not None:
+        # The projected criteria describe the one approved, checked outcome.
+        task["intended_outcome_ids"] = ["ac-1"]
     return model, attempt["attempt_id"], task
 
 
