@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
 import re
@@ -9,9 +10,9 @@ from typing import TypedDict
 
 from .artifact_io import read_regular, stage_regular
 from .context_contracts import ContextRequest, PinnedFile, PinnedInventory, SelectionManifest
-from .context_preflight import Obligation, StagePacket, preflight_context
+from .context_preflight import _REMEDIATION, Obligation, StagePacket, preflight_context
 from .context_profiles import SelectionPlan, TaskSignals, select_context, select_snapshot_context
-from .core_snapshot import read_context_snapshot
+from .core_snapshot import _checked_grant, _EXTRACTOR, read_context_snapshot
 from .context_index import ContextIndexClient, IndexCache, lookup_context_index_artifact
 from .errors import CodeSenseiError
 from .staged_evidence import (
@@ -30,10 +31,7 @@ _BUDGET = {"max_input_bytes": MAX_DOCUMENT_BYTES, "max_source_bytes": DEFAULT_SO
 _SCHEMA = "sensei.code.context-plan/1"
 _ROLES = dict(zip(STAGES, ("planning", "implementation", "review"), strict=True))
 _PROVIDERS = frozenset({"offline", "openai", "openrouter", "gemini", "cloud-ollama"})
-_REASONS = frozenset({
-    "scope_denied", "missing", "ambiguous", "contradiction", "stale", "unsupported", "capacity",
-    "sanitization", "projection",
-})
+_REASONS = frozenset(_REMEDIATION)
 _EXPLANATIONS = frozenset({
     "required", "required_read", "edit_baseline", "approved_rule", "explicit", "symbol", "dependency", "test",
     "applicability", "lexical", "history", "incomplete_coverage", "no_relevance", "optional_limit",
@@ -315,16 +313,32 @@ def _native_sources(root: Path, request: ContextRequest, paths: set[str] | None 
     return PinnedInventory(subject["repo"], subject["base_commit"], subject["base_tree"], evidence), sources
 
 
+def _bound_grant(subject: dict, root: str | Path, grant: dict | None) -> dict:
+    """Copy a trusted grant after checking its binding without opening its pin."""
+    if grant is None:
+        raise _error("context_index_unavailable", "Supply the explicitly selected snapshot and current local grant.")
+    repo = subject["repo"]
+    pins, paths = _checked_grant(grant, {repo: root})
+    if paths[repo] != set(subject["candidates"]):
+        raise _error("context_index_denied", "The local grant must cover the exact approved candidate universe.")
+    index = subject["index"]
+    if grant["producer"] != index["producer"] or grant["extractor"] != index["extractor"] or grant["extractor"] != _EXTRACTOR:
+        raise _error("context_index_incompatible", "The local grant pins a different producer or extractor.")
+    if (grant["policy_digest"], grant["scope_digest"]) != (subject["policy"]["digest"], subject["policy"]["scope_digest"]):
+        raise _error("context_index_denied", "The local grant must match the current policy and read scope.")
+    if (grant["snapshot_digest"] != index["snapshot_digest"]
+            or pins[repo] != {"id": repo, "commit": subject["base_commit"], "tree": subject["base_tree"]}):
+        raise _stale()
+    return deepcopy(grant)
+
+
 def _observed_snapshot(
     request: ContextRequest, root: Path, task: dict, artifact: bytes | None, grant: dict | None,
     paths: set[str] | None = None,
 ):
-    if artifact is None or grant is None:
+    if artifact is None:
         raise _error("context_index_unavailable", "Supply the explicitly selected snapshot and current local grant.")
-    grant_paths = grant.get("paths") if type(grant) is dict else None
-    scoped = grant_paths.get(task["repository"]) if type(grant_paths) is dict else None
-    if not _strings(scoped) or set(scoped) != set(task["candidates"]):
-        raise _error("context_index_denied", "The local grant must cover the exact approved candidate universe.")
+    grant = _bound_grant(request.to_document(), root, grant)
     return read_context_snapshot(
         request, artifact, grant=grant, root=root, selected_paths=paths,
         required_fact_ids=frozenset(task["required_fact_ids"]),
@@ -477,6 +491,7 @@ def context_plan(
             if not no_cache and (index_client is not None or cache is not None):
                 if artifact is not None:
                     raise _task_invalid()
+                grant = _bound_grant(request.to_document(), root, grant)
                 found = lookup_context_index_artifact(grant=grant, roots={data["repository"]: root},
                                                       client=index_client, cache=cache)
                 artifact = found.raw if found is not None else None

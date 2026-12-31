@@ -8,6 +8,7 @@ from typing import Protocol
 
 from .context_contracts import ContextRequest, SelectionManifest, path_in_scope
 from .context_index import IndexCache, IndexQuery, _checked_cache, _error, _validated_query
+from .context_operations import _bound_grant
 from .core_snapshot import _context_projection, _matches, _root, _SHA, read_context_snapshot
 from .errors import CodeSenseiError
 from .staged_evidence import pinned_context_objects
@@ -24,11 +25,12 @@ class Revision:
 
 @dataclass(frozen=True, repr=False)
 class ImpactQuery:
-    """The host authorizes both pins under the current exact path grant."""
+    """The host authorizes both pins under their respective exact path grants."""
 
     base: Revision
     target: Revision
     access: IndexQuery
+    base_grant: dict
 
 
 @dataclass(frozen=True, repr=False)
@@ -123,7 +125,7 @@ def _checked_impact(report: IndexImpact, query: ImpactQuery, allowed: set[str],
 
 def _index_impact(
     client: ContextImpactClient | None, previous: dict, current: dict, access: IndexQuery, allowed: set[str],
-    *, cache: IndexCache | None, protected_roots: tuple,
+    *, previous_grant: dict | None, cache: IndexCache | None, protected_roots: tuple,
 ) -> tuple[str | None, IndexImpact | None, set[str]]:
     if allowed != set(current["candidates"]):
         return "projection_scope_changed", None, set()
@@ -131,6 +133,15 @@ def _index_impact(
     target = Revision(current["base_commit"], current["base_tree"])
     repo = current["repo"]
     checkout = access.roots[repo]
+    if base == target:
+        base_grant = access.grant
+    else:
+        if previous_grant is None:
+            return "base_grant_unavailable", None, set()
+        try:
+            base_grant = _bound_grant(previous, checkout, previous_grant)
+        except CodeSenseiError:
+            return "base_grant_invalid", None, set()
     with isolated_git():
         try:
             _root(checkout, {"commit": base.commit, "tree": base.tree})
@@ -153,7 +164,7 @@ def _index_impact(
             access = replace(access, cache=_checked_cache(cache, access.roots, protected_roots=protected_roots))
         except CodeSenseiError:
             return "index_cache_unavailable", None, changed
-    query = ImpactQuery(base, target, access)
+    query = ImpactQuery(base, target, access, base_grant)
     try:
         impact = getattr(client, "impact", None)
         if not callable(impact):
@@ -168,11 +179,16 @@ def _index_impact(
 def refresh_context_selection(
     request: ContextRequest, *, previous_request: ContextRequest, previous_manifest: SelectionManifest,
     raw: bytes | None = None, grant: dict | None = None, root: str | Path | None = None,
+    previous_grant: dict | None = None,
     select: SelectionChooser | None = None, client: ContextImpactClient | None = None,
     cache: IndexCache | None = None, no_cache: bool = False, protected_roots: tuple = (),
     required_fact_ids: frozenset[str] = frozenset(), approved_rule_ids: frozenset[str] = frozenset(),
 ) -> SelectionRefresh:
-    """Plan a fresh selection with validated impact or require a cold selection."""
+    """Refresh with validated impact or select cold.
+
+    A distinct prior revision requires an independently supplied trusted
+    `previous_grant` for the exact prior request and current comparison scope.
+    """
     current, prior = request.to_document(), previous_request.to_document()
     admitted = previous_manifest.to_document()
     if admitted["request_digest"] != prior["digest"]:
@@ -183,7 +199,7 @@ def refresh_context_selection(
     snapshot, pin, allowed = _context_projection(current, raw, grant, root)
     if snapshot["coverage"] != "complete":
         return SelectionRefresh("cold_required", ("snapshot_incomplete",), previous_digest)
-    # The grant and local pins are checked before a client can inspect either revision.
+    # Validate the current grant and pin before selecting or comparing revisions.
     access = _validated_query(grant, {pin["id"]: root}, cache=None, no_cache=no_cache,
                               protected_roots=protected_roots)
 
@@ -211,7 +227,10 @@ def refresh_context_selection(
     footprint = set()
     impact = None
     if not reasons:
-        reason, impact, footprint = _index_impact(client, prior, current, access, allowed, cache=cache, protected_roots=protected_roots)
+        reason, impact, footprint = _index_impact(
+            client, prior, current, access, allowed, previous_grant=previous_grant,
+            cache=cache, protected_roots=protected_roots,
+        )
         if reason:
             reasons.append(reason)
     if impact is not None:
