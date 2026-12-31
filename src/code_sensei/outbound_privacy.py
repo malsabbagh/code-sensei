@@ -107,6 +107,16 @@ def privacy_enabled() -> bool:
     return _active.get() is not None
 
 
+def staged_run_privacy_key(run_id: str) -> str:
+    """Return the existing durable privacy marker key for a staged run."""
+    return f"staged-outbound-privacy:{run_id}"
+
+
+def staged_run_requires_privacy(store: Any, run_id: str) -> bool:
+    """Check a run's admitted privacy mode independently of the active session."""
+    return store.setting(staged_run_privacy_key(run_id)) is not None
+
+
 def refuse_opaque_outbound() -> None:
     """Hold a route whose complete model-visible input is outside our control."""
     if privacy_enabled():
