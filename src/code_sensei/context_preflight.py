@@ -352,7 +352,6 @@ def preflight_context(
     if not required <= authorized or not set(plan.optional_paths) <= authorized or (mode == "full" and plan.optional_paths):
         reasons.add("scope_denied")
     rows, absent = _native_rows(inventory, sources, authorized, packet.max_file_bytes)
-    native_required = required.copy()
     alternatives: dict[str, set[str]] = {}
     coverage = []
     identifiers = set()
@@ -377,6 +376,11 @@ def preflight_context(
             reasons.add(quality)
         coverage.append(Coverage(obligation.id, quality, None))
 
+    # Singletons have no alternate cover, including the CLI's pinned facts.
+    for paths in alternatives.values():
+        if len(paths) == 1:
+            required.update(paths)
+    native_required = required.copy()
     for key in sorted(alternatives):
         paths = alternatives[key]
         required.add(min(paths, key=lambda path: (path not in required, inventory.files[path].bytes, path)))
@@ -407,6 +411,7 @@ def preflight_context(
                             targets, limit)
 
         covers = _mandatory_covers(picked, source_size, native_required, alternatives, inventory, max_source)
+        refused_cover = False
         try:
             for index, (paths, size) in enumerate(covers):
                 if (index == 0 and fix is not None and verify_fix is not None and _SHA.fullmatch(fix.receipt_digest)
@@ -418,6 +423,19 @@ def preflight_context(
                 try:
                     final, envelope_size = project(paths)
                 except CodeSenseiError as error:
+                    if error.code == "sensitive_input" and paths != native_required:
+                        if not refused_cover:
+                            # A complete probe does not identify the rejected
+                            # input. Check the fixed projection before replacing
+                            # any interchangeable source. Neither probe is sent.
+                            try:
+                                project(native_required)
+                            except CodeSenseiError:
+                                reasons.add("sanitization")
+                                failure = None
+                                break
+                        refused_cover = True
+                        continue
                     if error.code != "stage_input_capacity":
                         reasons.add(_projection_reason(error))
                         failure = None
@@ -430,9 +448,13 @@ def preflight_context(
                 picked, source_size, failure = paths, size, None
                 break
             else:
-                reasons.add("capacity")
+                if not refused_cover:
+                    reasons.add("capacity")
         except _CoverSearchExhausted:
             reasons.add("coverage_search_exhausted")
+            failure = None
+        if final is None and refused_cover:
+            reasons.add("sanitization")
             failure = None
 
         if final is not None:

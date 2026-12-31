@@ -15,8 +15,9 @@ from code_sensei.api import ContextPlanManifest, ContextTask, context_explain, c
 from code_sensei.cli import main
 from code_sensei.errors import CodeSenseiError
 from code_sensei.validation import digest
-from context_cli_fixture import make_fixture
-from test_context_selection import CALLER, FORBIDDEN, POLICY, TEST, FixtureRanker
+from code_sensei.workspace import git, isolated_git
+from context_cli_fixture import make_fixture, signed, wire
+from test_context_selection import CALLER, FORBIDDEN, GRAPH, POLICY, TEST, FixtureRanker
 
 STAGE = "ImplementationPlanner"
 
@@ -179,6 +180,48 @@ class ContextCliTests(unittest.TestCase):
         result = context_plan(ContextTask(document), repo=self.repo, base=self.base, stage=STAGE).redacted()
         self.assertEqual(result["reasons"], ["capacity"])
         self.assertEqual(result["failure_bytes"][1], 32)
+
+    def test_wire_overflow_for_many_singleton_facts_stays_a_capacity_hold(self):
+        import hashlib
+
+        repo = self.local / "facts"
+        (repo / "src").mkdir(parents=True)
+        paths = [f"src/fact_{index:02}.py" for index in range(65)]
+        content = b"def example(): pass\n"
+        for path in paths:
+            (repo / path).write_bytes(content)
+        with isolated_git():
+            git(repo, "init", "--quiet", "--template=", "--initial-branch=main", "--object-format=sha1")
+            git(repo, "add", "--all")
+            git(repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "Facts")
+            base, tree, blob = git(repo, "rev-parse", "HEAD", "HEAD^{tree}", f"HEAD:{paths[0]}").splitlines()
+        source_sha = hashlib.sha256(content).hexdigest()
+        facts = [signed({"repo": "workshop", "path": path, "blob": blob, "start": 1, "end": 1,
+                         "kind": "symbol", "subject": "example", "target": "", "origin": "observed",
+                         "confidence": "exact", "evidence_digest": source_sha}) for path in paths]
+        document = {
+            "repository": "workshop", "goal": "Preserve the facts.", "acceptance": ["Keep the example."],
+            "read_scopes": ["src/"], "required_reads": [paths[0]], "edit_targets": [{"path": paths[0], "operation": "modify"}],
+            "mode": "selected", "candidates": paths, "graph_identity": GRAPH,
+            "index": {"interface": "sensei.knowledge/1", "producer": "fixture-index", "extractor": "python-ast.v1",
+                      "snapshot_digest": "0" * 64},
+            "required_fact_ids": [fact["id"] for fact in facts], "budget": {"max_input_bytes": 512},
+        }
+        task = ContextTask(document)
+        header = {"producer": "fixture-index", "extractor": "python-ast.v1", "policy_digest": task.policy_digest,
+                  "scope_digest": task.scope_digest, "repositories": [{"id": "workshop", "commit": base, "tree": tree}]}
+        body = header | {"schema": "sensei.knowledge/1", "coverage": "complete", "redaction": "passed", "omissions": 0,
+                         "facts": sorted(facts, key=lambda fact: fact["id"])}
+        snapshot_digest = hashlib.sha256(wire(body)).hexdigest()
+        document["index"]["snapshot_digest"] = snapshot_digest
+        snapshot = wire(body | {"digest": snapshot_digest})
+        grant = header | {"paths": {"workshop": paths}, "snapshot_digest": snapshot_digest}
+        result = context_plan(ContextTask(document), repo=repo, base=base, stage=STAGE, artifact=snapshot,
+                              grant=grant, ranker=FixtureRanker(), no_cache=True).redacted()
+        self.assertEqual((result["status"], result["reasons"], result["next_action"]),
+                         ("hold", ["capacity"], "review_stage_budget"))
+        self.assertEqual(result["failure_bytes"][1], 512)
+        self.assertGreater(result["failure_bytes"][0], 512)
 
     def test_task_base_policy_and_dirty_selected_bytes_are_stale(self):
         self.plan_cli()
