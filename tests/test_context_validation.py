@@ -97,6 +97,33 @@ class ContextValidationTests(unittest.TestCase):
         self.assertEqual((over.status, over.reasons, over.failure_bytes), ("hold", ("capacity",), (exact, exact - 1)))
         self.assertEqual(self.sanitizer.report(), session_counts)
 
+    def test_native_http_projection_holds_when_the_provider_wrapper_changes(self):
+        def renderer(provider):
+            def render(envelope):
+                prompt = _format_stage_prompt(PLANNER, envelope, system_instruction=FRAME)
+                return _encode(_request(provider, "fixture-model", prompt, {}, output_limit=None,
+                                        effort=None, upstream="fixture" if provider == "openrouter" else None))
+            return render
+
+        for route, provider, wire_provider, incorrect in (
+            ("openai/fixture-model", "openai", None, "openrouter"),
+            ("custom-api-route", "openrouter", "openrouter", "cloud-ollama"),
+            ("cloud-ollama", "cloud-ollama", None, "openrouter"),
+            ("gemini", "gemini", None, "openai"),
+        ):
+            with self.subTest(provider=provider, incorrect=incorrect):
+                plan = self.mandatory_only()
+                packet = self.packet(route=route, wire_provider=wire_provider, render=renderer(provider))
+                ready = self.preflight(plan=plan, packet=packet)
+                self.assertEqual(ready.status, "ready")
+                wrong_packet = replace(packet, render=renderer(incorrect))
+                held = self.preflight(plan=plan, packet=wrong_packet)
+                self.assertEqual((held.status, held.reasons), ("hold", ("projection",)))
+                with self.assertRaises(CodeSenseiError) as refused:
+                    finalize_context(self.subject, self.inventory, ready, packet=wrong_packet,
+                                     sources=self.sources, sanitizer=self.sanitizer)
+                self.assertEqual(refused.exception.code, "context_projection_mismatch")
+
     def test_api_render_counts_schema_multibyte_escaping_and_redaction_expansion(self):
         self.inventory, self.sources = native(CONTENT | {CALLER: SPECIAL})
         cli_packet = self.packet()

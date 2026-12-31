@@ -260,6 +260,31 @@ class ConfiguredVisibilityTests(unittest.TestCase):
         self.assertEqual(replay.exception.code, "provider_already_submitted")
         self.assertEqual(len(self.calls), 1)
 
+    def test_keyed_replay_authenticates_retained_plan_before_prompt_check(self):
+        request = self.choose()
+        plan = self.prepare(request)
+        standalone = self.prepare({key: value for key, value in request.items() if key != "context_selection"})
+        different = self.prepare(self.choose(task="Review another synthetic change."))
+        self.assertNotIn("selection", standalone)
+        self.assertEqual(different["format"], plan["format"])
+        self.assertNotEqual(different["digest"], plan["digest"])
+        with self.fixture(plan, self.inspect_and_reply):
+            result = self.execute(request, plan)
+        self.assertEqual(result, self.execute(request, plan))
+        retained = Path(result["control_root"]) / "plan.json"
+        with patch.object(configured_selection, "check_projected_prompt",
+                          wraps=configured_selection.check_projected_prompt) as check_prompt:
+            for replacement in (standalone, different):
+                with self.subTest(format=replacement["format"]):
+                    retained.chmod(0o600)
+                    retained.write_bytes(canonical_bytes(replacement))
+                    retained.chmod(0o400)
+                    with self.assertRaises(CodeSenseiError) as refused:
+                        self.execute(request, plan)
+                    self.assertEqual(refused.exception.code, "provider_history_conflict")
+        check_prompt.assert_not_called()
+        self.assertEqual(len(self.calls), 1)
+
     def test_selected_claim_blocks_legacy_retry_even_without_a_mode_record(self):
         selected = self.choose()
         plan = self.prepare(selected)

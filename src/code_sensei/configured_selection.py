@@ -333,14 +333,14 @@ def verify_fixture_result(store, result: dict) -> None:
         "plan_digest": result["request_digest"], "intent_digest": result["intent_digest"],
         "configuration_digest": result["configuration_digest"], "reserved_controller_submissions": 1,
         "remote_usage": "not_sent", "automatic_retry_allowed": False,
-    } or canonical_bytes(plan) != plan_raw:
+    } or (plan["format"] != PLAN_FORMAT or plan["digest"] != result["request_digest"]
+          or canonical_bytes(plan) != plan_raw):
         refuse("provider_history_conflict", "The retained fixture claim or task plan changed.")
     visibility = result["workspace_visibility"]
     receipt = loads(read(control, "workspace.json", expected=visibility["workspace_receipt_sha256"]))
     prompt = read(control, "prompt.txt", expected=visibility["prompt_sha256"])
     check_projected_prompt(plan, prompt)
-    if (plan["format"] != PLAN_FORMAT or plan["digest"] != result["request_digest"]
-            or plan["selection"]["selection_digest"] != visibility["selection_digest"]
+    if (plan["selection"]["selection_digest"] != visibility["selection_digest"]
             or receipt["plan_digest"] != plan["digest"] or receipt["digest"] != digest(receipt)
             or (receipt["head"], receipt["tree"]) != (visibility["git_head"], visibility["git_tree"])
             or visibility["model_tools"] != "none" or visibility["native_containment"] != "unqualified"):
