@@ -158,7 +158,8 @@ def _selection(subject, native, value):
     _require(targets <= set(native.required_paths), "native_plan_hold")
     _require(all(any(path_in_scope(path, scope) for path in native.required_paths)
                  for scope in subject["required_reads"]), "native_plan_hold")
-    _require(len(order) + len(native.new_targets) <= subject["budget"]["max_evidence_items"], "capacity")
+    # Native preflight accounts for all candidates, including excluded rows, plus create targets.
+    _require(len(allowed) + len(native.new_targets) <= subject["budget"]["max_evidence_items"], "capacity")
     _require(type(value) is list and len(value) <= len(allowed))
     _require(all(type(path) is str and path in allowed for path in value), "scope_denied")
     _require(tuple(value) == order, "selection_disagreement")

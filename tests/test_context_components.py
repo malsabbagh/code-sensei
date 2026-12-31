@@ -172,3 +172,30 @@ class OptionalComponentTests(unittest.TestCase):
         self.assertEqual(sum(row["preview"]["reason"] == "verified_preview" for row in result["cases"]), 7)
         self.assertEqual(result["summary"]["model_calls"], 0)
         self.assertEqual(result["summary"]["forbidden_selection_cases"], 0)
+
+    def test_component_capacity_counts_excluded_candidates_and_create_targets(self):
+        created = ("src/new.ts",)
+        for new_targets, limit, expected in (
+            ((), 1, ("hold", "capacity")),
+            ((), 2, ("agreement", "verified_preview")),
+            (created, 2, ("hold", "capacity")),
+            (created, 3, ("agreement", "verified_preview")),
+        ):
+            with self.subTest(new_targets=new_targets, limit=limit):
+                request = ContextRequest.seal({
+                    **self.subject,
+                    "budget": {**self.subject["budget"], "max_evidence_items": limit},
+                    "write_scopes": [*self.subject["write_scopes"], *new_targets],
+                    "edit_targets": [
+                        *self.subject["edit_targets"],
+                        *({"path": path, "operation": "create"} for path in new_targets),
+                    ],
+                })
+                native = replace(self.native, request_digest=request.to_document()["digest"],
+                                 optional_paths=(), new_targets=new_targets)
+                # Only ENTRY is proposed, but the native manifest must account for LIBRARY too.
+                payload = self.evaluation.fixture_payload("tree-sitter", request, self.payload["files"][:1], (ENTRY,))
+                raw, pin = self.evaluation.receipt(payload)
+                result = preview_component(request, repository=self.repo, native=native,
+                                           raw=raw, pin=pin, measure_wire=lambda _: 128)
+                self.assertEqual((result.status, result.reason), expected)
