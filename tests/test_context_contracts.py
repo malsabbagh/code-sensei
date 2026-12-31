@@ -52,9 +52,13 @@ class ContextContractTests(unittest.TestCase):
             Draft202012Validator.check_schema(schema)
             Draft202012Validator(schema).validate(example)
 
-    def test_packaged_request_path_rules_match_native_literal_paths(self):
-        resource = files("code_sensei.resources").joinpath("schemas", "context-v1", "context-request.schema.json")
-        validator = Draft202012Validator(loads(resource.read_bytes()))
+    def test_packaged_path_rules_match_native_literal_paths(self):
+        schemas = files("code_sensei.resources").joinpath("schemas", "context-v1")
+        request = loads(schemas.joinpath("context-request.schema.json").read_bytes())
+        manifest = loads(schemas.joinpath("selection-manifest.schema.json").read_bytes())
+        for name in ("path", "scope_path"):
+            self.assertEqual(request["$defs"][name], manifest["$defs"][name])
+        validator = Draft202012Validator(request)
         rejected = (
             "", ".", "..", "../private", "src/../private", "./src", "src/./module.py",
             "/src", "src//module.py", "src//", "src\\module.py", "C:/src", "src/file:name",
@@ -79,6 +83,12 @@ class ContextContractTests(unittest.TestCase):
                             _path(path, directory=directory)
                     value = [{"path": path, "operation": "modify"}] if field == "edit_targets" else [path]
                     self.assertEqual(validator.is_valid(self.request_doc | {field: value}), expected)
+        evidence = Draft202012Validator(manifest)
+        row = self.manifest_doc["evidence"][0]
+        for path, expected in [*cases, ("src/nested/", False)]:
+            with self.subTest(field="evidence.path", path=path):
+                document = self.manifest_doc | {"evidence": [row | {"path": path}]}
+                self.assertEqual(evidence.is_valid(document), expected)
 
     def test_packaged_schema_requires_complete_selected_evidence_with_digest(self):
         resource = files("code_sensei.resources").joinpath("schemas", "context-v1", "selection-manifest.schema.json")
