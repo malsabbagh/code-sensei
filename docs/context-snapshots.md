@@ -119,11 +119,18 @@ cache arguments are omitted.
 
 Keep the admitted request and manifest as immutable inputs. Supply a new
 request and the verified W1 artifact for the current pin and grant. An optional
-local adapter advertises `context.index.impact.v1` and projects the Core
-comparison into Code's `IndexImpact`. Give it the exact current authorized
-paths at both revisions. Map Core's changed and affected paths, caller and
-test leads, policy fact identifiers, unresolved paths, and syntax hit count.
-An unresolved edge without a path sets `has_unscoped_gap`.
+local adapter advertises `context.index.impact.v1` and implements
+`impact(query: ImpactQuery) -> IndexImpact`. Give it the exact current
+authorized paths at both revisions. Map Core's changed and affected paths,
+caller and test leads, policy fact identifiers, unresolved paths, and syntax
+hit count. An unresolved edge without a path sets `has_unscoped_gap`.
+
+Set `IndexImpact.base_snapshot_digest` and `IndexImpact.target_snapshot_digest`
+from the snapshots actually compared. Code checks these against
+`query.base_grant["snapshot_digest"]` and
+`query.access.grant["snapshot_digest"]`, respectively, in addition to the
+Git revision pins. An absent or mismatched report digest yields
+`impact_snapshot_mismatch` and requires cold selection.
 
 ```python
 from code_sensei.api import refresh_context_selection
@@ -143,10 +150,12 @@ result = refresh_context_selection(
 print(result.redacted())
 ```
 
-For distinct revisions, supply the trusted grant that accompanied the prior
-request. Code checks both grants before opening the previous tree or calling
-the impact adapter. An absent or invalid prior grant selects cold under the
-current grant. Identical revision pins can use the current grant for both.
+Pass the trusted grant for the admitted request as `previous_grant` when the
+Git commit, tree or snapshot digest changes. This includes a new snapshot at
+the same commit and tree. Code checks the grants against their respective
+requests before opening the previous tree or calling the impact adapter. An
+absent or invalid prior grant requires cold selection under the current
+grant. Code can use the current grant for both when all three pins match.
 
 The product independently compares pinned Git objects within the grant. It
 uses available impact as guidance to the chooser, then reopens selected blobs

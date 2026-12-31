@@ -125,9 +125,18 @@ selection identity. The ranking-plan digest is retained as `selector_digest`
 for provenance.
 
 Private receipt v1 (`sensei.code.context-checkpoint/1`) used `selection_digest`
-for the ranking-plan digest. V1 receipts remain readable under their original
-checks. The reader verifies their stored request and manifest without rebuilding
-the ranking plan, whose inputs were not retained.
+for the ranking-plan digest. The reader preserves that identity and verifies
+the stored request and manifest without rebuilding the ranking plan, whose
+inputs were not retained.
+
+The original preflight and finalizer enforced the smaller of the context and
+route byte ceilings. The v1 binder trusted the host callback to supply that
+preflight and could retain an oversized packet supplied directly by the
+callback. The current reader requires `input.wire_bytes` to fit the stored
+request's `budget.max_input_bytes` for both receipt versions. An oversized v1
+receipt yields `context_checkpoint_invalid` and holds reconciliation before
+any provider status probe. Preserve the original receipt and treat the
+original send status as unresolved.
 
 - Before intent commit, an interrupted attempt can obtain a fresh selection.
   Any unreferenced blob remains in the private store under the existing
