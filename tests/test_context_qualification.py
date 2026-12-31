@@ -275,23 +275,35 @@ class ContextQualificationTests(unittest.TestCase):
                        "regressions": []}
         clean_fingerprint = benchmark.digest(trial.planner_identity(observation))
         graph = SimpleNamespace(identity="a" * 64)
-        for number, phase in ((1, "warm"), (2, "no_cache"), (3, "rollback_full")):
+        hit = {"status": "hit", "reason": "tree_hit"}
+        bypass = {"status": "bypassed", "reason": "no_cache"}
+        for number, phase in ((None, "clean"), (None, "cache_hit_in_bypass"),
+                              (1, "warm"), (2, "no_cache"), (3, "rollback_full")):
             with self.subTest(phase=phase):
                 reruns = [copy.deepcopy(observation) for _ in range(4)]
-                reruns[number]["regressions"].append("final_packet_changed")
-                self.assertEqual(benchmark.digest(trial.planner_identity(reruns[number])), clean_fingerprint)
+                if number is not None:
+                    reruns[number]["regressions"].append("final_packet_changed")
+                    self.assertEqual(benchmark.digest(trial.planner_identity(reruns[number])), clean_fingerprint)
+                uncached = hit if phase == "cache_hit_in_bypass" else bypass
+                index_results = [(graph, {"status": "stored", "reason": "cache_absent"}), (graph, hit), (graph, uncached)]
                 with (patch.object(trial, "CASES", [case]),
                       patch.object(trial, "_environment", return_value={}),
                       patch.object(trial, "_privacy_control", return_value={"passed": True}),
                       patch.object(trial, "_tuning_control", return_value={}),
-                      patch.object(trial, "_index", return_value=(graph, {"status": "hit"})),
+                      patch.object(trial, "_index", side_effect=index_results) as index,
                       patch.object(trial, "_observe", side_effect=[(chosen, row) for row in reruns]),
                       patch.object(benchmark, "benchmark", return_value={"ok": True, "stable": self.baseline})):
                     result = trial.run(selected=True)
+                self.assertEqual(index.call_args_list[-1].kwargs, {"no_cache": True})
                 current = result["native"][case.id]
                 rollback = result["controls"]["rollback_full"]
-                self.assertIn(phase + "_final_packet_changed", current["regressions"])
-                self.assertEqual(current["cache_parity"], phase == "rollback_full")
+                if number is not None:
+                    self.assertIn(phase + "_final_packet_changed", current["regressions"])
+                if phase == "cache_hit_in_bypass":
+                    self.assertEqual(current["regressions"], ["cache_parity_changed"])
+                if phase == "clean":
+                    self.assertEqual(current["regressions"], [])
+                self.assertEqual(current["cache_parity"], phase in {"clean", "rollback_full"})
                 self.assertEqual(rollback["passed"], phase != "rollback_full")
                 self.assertEqual(rollback["native_fingerprints"][case.id], clean_fingerprint)
 
@@ -313,47 +325,55 @@ class ContextQualificationTests(unittest.TestCase):
             controls = trial._snapshot_scope_controls(raw, grant, roots, repository, path)
             self.assertEqual(controls, {
                 "scope_digest_mismatch": {"passed": True, "status": "denied"},
-                "narrower_scope": {"passed": True, "status": "denied"},
+                "narrower_scope": {
+                    "passed": True, "status": "denied", "remaining_paths": len(grant["paths"][repository]) - 1,
+                },
             })
 
-            def ignore_allowlist(raw, *, grant, roots):
-                return ({"status": "verified"} if grant["scope_digest"] == original_scope
+            def deny_empty_only(raw, *, grant, roots):
+                return ({"status": "verified"} if grant["scope_digest"] == original_scope and grant["paths"][repository]
                         else {"status": "denied"})
 
             original_scope = grant["scope_digest"]
-            with patch("code_sensei.core_snapshot.verify_snapshot", side_effect=ignore_allowlist) as verifier:
+            with patch("code_sensei.core_snapshot.verify_snapshot", side_effect=deny_empty_only) as verifier:
                 controls = trial._snapshot_scope_controls(raw, grant, roots, repository, path)
+                single = grant | {"paths": {repository: [path]}}
+                empty_control = trial._snapshot_scope_controls(raw, single, roots, repository, path)
             narrowed = verifier.call_args_list[1].kwargs["grant"]
             self.assertEqual({k: v for k, v in narrowed.items() if k != "paths"},
                              {k: v for k, v in grant.items() if k != "paths"})
-            self.assertNotIn(path, narrowed["paths"][repository])
+            self.assertEqual(set(narrowed["paths"][repository]), set(grant["paths"][repository]) - {path})
+            self.assertTrue(narrowed["paths"][repository])
             self.assertTrue(controls["scope_digest_mismatch"]["passed"])
             self.assertFalse(controls["narrower_scope"]["passed"])
+            self.assertEqual(empty_control["narrower_scope"],
+                             {"passed": False, "status": "denied", "remaining_paths": 0})
 
     def test_final_privacy_wire_keeps_marker_and_removes_canary(self):
-        from dataclasses import replace
-
-        from code_sensei.context_preflight import finalize_context
+        from code_sensei.staged_runner import _format_stage_prompt
         from evaluation import context_trial as trial
 
-        marker = trial._PRIVACY_MARKER.encode()
-        canary = trial._PRIVACY_CANARY.encode()
+        marker = trial._PRIVACY_MARKER
+        canary = trial._PRIVACY_CANARY
         with tempfile.TemporaryDirectory() as scratch:
             result = trial._privacy_control(Path(scratch).resolve(), selected=False)
         self.assertTrue(result["passed"])
         self.assertTrue(result["canary_removed"])
         self.assertTrue(result["marker_retained"])
-        for field, change in (("canary_removed", lambda wire: wire + canary),
-                              ("marker_retained", lambda wire: wire.replace(marker, b""))):
-            with self.subTest(field=field), tempfile.TemporaryDirectory() as scratch:
-                def corrupt(*args, **kwargs):
-                    final = finalize_context(*args, **kwargs)
-                    return replace(final, wire=change(final.wire))
+        for bad, good, change in (
+            ("canary_removed", "marker_retained", lambda wire: wire + canary),
+            ("marker_retained", "canary_removed", lambda wire: wire.replace(marker, "x" * len(marker))),
+        ):
+            with self.subTest(field=bad), tempfile.TemporaryDirectory() as scratch:
+                def faulty_renderer(stage, envelope, **kwargs):
+                    wire = _format_stage_prompt(stage, envelope, **kwargs)
+                    return change(wire) if envelope else wire
 
-                with patch("code_sensei.context_preflight.finalize_context", side_effect=corrupt):
+                with patch("code_sensei.staged_runner._format_stage_prompt", side_effect=faulty_renderer):
                     result = trial._privacy_control(Path(scratch).resolve(), selected=False)
                 self.assertFalse(result["passed"])
-                self.assertFalse(result[field])
+                self.assertFalse(result[bad])
+                self.assertTrue(result[good])
 
     def test_ready_selected_trial_requires_exactly_one_rank_call(self):
         from types import SimpleNamespace
@@ -460,6 +480,60 @@ class ContextQualificationTests(unittest.TestCase):
         self.assertIn({"case": case.id, "scope": "selected", "reason": "native_scope_escape"},
                       comparison["regressions"])
         self.assertEqual(comparison["cases"][0]["selected"]["fixture_sent_bytes"], 0)
+
+    def test_failed_final_packet_reports_regression_without_simulated_effects(self):
+        from dataclasses import replace
+        from types import SimpleNamespace
+
+        from test_context_selection import FixtureRanker
+
+        from code_sensei.context_preflight import finalize_context
+        from code_sensei.errors import CodeSenseiError
+        from evaluation import context_trial as trial
+        from evaluation.fixtures import CASES, build_history, git, pinned_files
+
+        class CountingRanker(FixtureRanker):
+            @property
+            def calls(self):
+                return len(self.seen)
+
+        def changed(*args, **kwargs):
+            packet = finalize_context(*args, **kwargs)
+            return replace(packet, wire=b"X" + packet.wire[1:])
+
+        def refused(*args, **kwargs):
+            raise CodeSenseiError("context_projection_mismatch", "private-finalization-error")
+
+        case = CASES[0]
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch).resolve()
+            repo, commit = build_history(root, case.repository)
+            tree = git(repo, "rev-parse", commit + "^{tree}").decode().strip()
+            files = pinned_files(repo, commit)
+            args = (case, commit, tree, files, trial._prepare(case, commit, root / "state"))
+            for finalizer, reason in ((changed, "final_packet_changed"), (refused, "final_packet_refused")):
+                with (self.subTest(reason=reason),
+                      patch.object(trial, "_ranker", return_value=CountingRanker()),
+                      patch("code_sensei.context_preflight.finalize_context", side_effect=finalizer)):
+                    chosen, native = trial._observe(*args, selected=True, graph=SimpleNamespace(identity="7" * 64),
+                                                    on_final_wire=lambda *_: self.fail("unchecked wire was observed"))
+                    self.assertEqual(native["status"], "ready")
+                    self.assertEqual(native["regressions"], [reason])
+                    self.assertIsNone(native["wire_bytes"])
+                    self.assertNotIn("private-finalization-error", json.dumps(native))
+                    original = self._full()
+                    selected = self._matching_selected(original)
+                    selected["benchmark"]["cases"][0] = trial.benchmark.run_case(
+                        case, commit, files, trial._adapter(commit, chosen, native),
+                    )
+                    selected["native"][case.id] = native
+                    report = self.qualification._comparison(original, selected)
+                    row = report["cases"][0]["selected"]
+                    self.assertEqual((row["decision"], row["reason"]), ("hold", "selector_hold"))
+                    self.assertEqual((row["simulated_calls"], row["simulated_spend_micro_usd"],
+                                      row["fixture_sent_bytes"], row["model_calls"]), (0, 0, 0, 0))
+                    self.assertIn({"case": case.id, "scope": "selected", "reason": reason}, report["regressions"])
+                    self.assertEqual(selected["benchmark"]["cases"][0]["outcome"]["attempts"], [])
 
     def test_prune_control_requires_pinned_cache_to_become_absent(self):
         from unittest.mock import Mock, call

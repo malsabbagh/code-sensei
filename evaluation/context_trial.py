@@ -20,6 +20,7 @@ from .fixtures import CASES, DISTRACTOR, NOTES, PROTOCOL, ROUTE, build_history, 
 
 STAGE = "ImplementationPlanner"
 _EXPECTED_NATIVE_HOLDS = {"H08-peer": "missing", "H09-capacity": "capacity"}
+_FINAL_PACKET_FAILURES = frozenset({"final_packet_changed", "final_packet_refused"})
 _PRIVACY_CANARY = "synthetic-context-canary"
 _PRIVACY_MARKER = "fixture-visible-qualification-marker"
 
@@ -198,12 +199,17 @@ def _observe(case, commit, tree, files, prepared, *, selected, graph=None, on_fi
         if ranker is not None and ranker.calls != 1:
             regressions.append("unexpected_ready_rank_calls")
         if not escaped_scope:
-            final = finalize_context(subject, inventory, preview, sources=sources, packet=packet, sanitizer=sanitizer)
-            finalized = len(final.wire)
-            if finalized != preview.sizing.input_bytes or _digest(final.wire) != wire_digest:
-                regressions.append("final_packet_changed")
-            if on_final_wire is not None:
-                on_final_wire(final.wire, sanitizer.report()["redaction_count"])
+            try:
+                final = finalize_context(subject, inventory, preview, sources=sources, packet=packet, sanitizer=sanitizer)
+            except CodeSenseiError:
+                regressions.append("final_packet_refused")
+            else:
+                if len(final.wire) != preview.sizing.input_bytes or _digest(final.wire) != wire_digest:
+                    regressions.append("final_packet_changed")
+                else:
+                    finalized = len(final.wire)
+                    if on_final_wire is not None:
+                        on_final_wire(final.wire, sanitizer.report()["redaction_count"])
     if preview.status not in ("ready", "hold"):
         regressions.append("unexpected_preflight_state")
     if ranker and case.id == "H08-peer" and ranker.calls:
@@ -235,7 +241,7 @@ def _index(case, repo, commit, tree, files, cache, *, no_cache=False):
     start = perf_counter_ns()
     result = index(repo, **binding, no_cache=no_cache)
     stats = {key: result.report.get(key) for key in (
-        "status", "bytes", "files", "gaps", "syntax_hits", "syntax_misses", "reused_facts",
+        "status", "reason", "bytes", "files", "gaps", "syntax_hits", "syntax_misses", "reused_facts",
     )}
     return result.graph, stats | {"elapsed_ns": perf_counter_ns() - start}
 
@@ -251,18 +257,26 @@ def _parity(left, right):
     return planner_identity(left) == planner_identity(right)
 
 
+def _cache_bypassed(stats):
+    return (stats["status"], stats["reason"]) == ("bypassed", "no_cache")
+
+
 def _snapshot_scope_controls(raw, grant, roots, repository, path):
     from code_sensei.core_snapshot import verify_snapshot
 
     mismatched_digest = grant | {"scope_digest": benchmark.digest([])}
-    narrowed = grant | {
-        "paths": grant["paths"] | {repository: [item for item in grant["paths"][repository] if item != path]},
+    allowed = grant["paths"][repository]
+    remaining = [item for item in allowed if item != path]
+    narrowed = grant | {"paths": grant["paths"] | {repository: remaining}}
+    digest_status = verify_snapshot(raw, grant=mismatched_digest, roots=roots)["status"]
+    path_status = verify_snapshot(raw, grant=narrowed, roots=roots)["status"]
+    return {
+        "scope_digest_mismatch": {"passed": digest_status == "denied", "status": digest_status},
+        "narrower_scope": {
+            "passed": path_status == "denied" and bool(remaining) and len(remaining) == len(allowed) - 1,
+            "status": path_status, "remaining_paths": len(remaining),
+        },
     }
-    controls = {}
-    for name, altered in (("scope_digest_mismatch", mismatched_digest), ("narrower_scope", narrowed)):
-        status = verify_snapshot(raw, grant=altered, roots=roots)["status"]
-        controls[name] = {"passed": status == "denied", "status": status}
-    return controls
 
 
 def _prune_index(repo, binding, *, inspect, prune):
@@ -285,19 +299,22 @@ def _snapshot_controls(repo, case, commit, tree, files, cache):
     from sensei_core.knowledge.index import inspect, prune
 
     path, = case.write
-    graph = build_graph(repo, commit=commit, tree=tree, paths=[path])
+    paths = sorted((path, DISTRACTOR))
+    graph = build_graph(repo, commit=commit, tree=tree, paths=paths)
     roots = {case.repository: repo}
     grant = {
         "producer": "sensei-core", "extractor": "python-ast.v1",
-        "scope_digest": benchmark.digest([path]), "policy_digest": benchmark.digest(case.category),
+        "scope_digest": benchmark.digest(paths), "policy_digest": benchmark.digest(case.category),
         "repositories": [{"id": case.repository, "commit": commit, "tree": tree}],
-        "paths": {case.repository: [path]},
+        "paths": {case.repository: paths},
     }
     record = project_graphs({case.repository: graph}, grant=grant, roots=roots)
     raw = canonical(record)
     grant["snapshot_digest"] = record["digest"]
     good = verify_snapshot(raw, grant=grant, roots=roots)["status"]
     scope_controls = _snapshot_scope_controls(raw, grant, roots, case.repository, path)
+    if not any(fact["repo"] == case.repository and fact["path"] == path for fact in record["facts"]):
+        scope_controls["narrower_scope"]["passed"] = False
     previous = git(repo, "rev-parse", "HEAD^").decode().strip()
     previous_tree = git(repo, "rev-parse", previous + "^{tree}").decode().strip()
     old = grant | {"repositories": [{"id": case.repository, "commit": previous, "tree": previous_tree}]}
@@ -333,7 +350,7 @@ def _privacy_control(base, *, selected):
     commit, tree = git(repo, "rev-parse", "HEAD", "HEAD^{tree}").decode().splitlines()
     files = pinned_files(repo, commit)
     prepared = _prepare(case, commit, directory / "state.sqlite")
-    graph = _index(case, repo, commit, tree, files, None, no_cache=True)[0] if selected else None
+    graph, stats = _index(case, repo, commit, tree, files, directory, no_cache=True) if selected else (None, None)
     observed = {"canary_removed": False, "marker_retained": False, "count": 0}
 
     def inspect(wire, redaction_count):
@@ -342,6 +359,7 @@ def _privacy_control(base, *, selected):
 
     paths, plan = _observe(case, commit, tree, files, prepared, selected=selected, graph=graph, on_final_wire=inspect)
     passed = (plan["status"] == "ready" and not plan["regressions"] and path in paths
+              and (not selected or _cache_bypassed(stats))
               and observed["canary_removed"] and observed["marker_retained"] and observed["count"] > 0)
     return {"passed": passed, **observed}
 
@@ -351,6 +369,7 @@ def _adapter(commit, selected, observation):
         if request.commit != commit:
             raise RuntimeError("trial_benchmark_subject_mismatch")
         if (set(selected) - {item.path for item in request.inventory}
+                or _FINAL_PACKET_FAILURES.intersection(observation["regressions"])
                 or (observation["regressions"] and observation["status"] == "hold")):
             return benchmark.Selection(hold=True)
         return benchmark.Selection(selected)
@@ -421,7 +440,8 @@ def run(selected):
                 _, cold_trial = _observe(case, commit, tree, files, prepared, selected=True, graph=bypass)
                 current["index"] = {"initial": stats, "warm": hit, "no_cache": uncached}
                 current["cache_parity"] = (
-                    graph.identity == warm.identity == bypass.identity and hit["status"] == "hit"
+                    graph.identity == warm.identity == bypass.identity
+                    and stats["status"] in {"stored", "hit"} and hit["status"] == "hit" and _cache_bypassed(uncached)
                     and _parity(current, warm_trial) and _parity(current, cold_trial)
                     and not (warm_trial["regressions"] or cold_trial["regressions"])
                 )
