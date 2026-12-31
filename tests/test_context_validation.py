@@ -147,6 +147,21 @@ class ContextValidationTests(unittest.TestCase):
         self.assertEqual({row["path"]: row["sha256"] for row in selected},
                          {path: self.inventory.files[path].sha256 for path in (CALLER, TARGET)})
 
+    def test_only_projections_spend_the_optional_probe_limit(self):
+        self.inventory, self.sources = native(CONTENT | {TEST: "a" * 500})
+        self.subject = request(stage=PLANNER, budget={
+            "max_source_bytes": len(CONTENT[CALLER].encode()) + len(CONTENT[TARGET].encode()),
+            "max_input_bytes": 8192, "max_evidence_items": 6,
+        })
+        plan = replace(self.plan(), optional_paths=(TEST, TARGET))
+        with patch("code_sensei.context_preflight._MAX_PROBES", 1):
+            result = self.preflight(plan=plan)
+            self.assertIn((TEST, "source_capacity"), result.omitted)
+            self.assertEqual(result.selected, (CALLER, TARGET))
+            self.subject = request(stage=PLANNER)
+            projected = self.preflight(plan=replace(self.plan(), optional_paths=(TEST, TARGET)))
+            self.assertIn((TARGET, "probe_limit"), projected.omitted)
+
     def test_whole_file_pages_preserve_multibyte_source_identity(self):
         content = "safe caption café\n" * 15_000
         self.inventory, self.sources = native(CONTENT | {CALLER: content})

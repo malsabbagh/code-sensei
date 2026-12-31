@@ -2,6 +2,7 @@
 
 from contextlib import redirect_stdout
 from copy import deepcopy
+from hashlib import sha256
 from io import StringIO
 import json
 from pathlib import Path
@@ -15,6 +16,21 @@ def load_tests(_loader, tests, _pattern):
 
 
 class ContextQualificationDependencyTests(unittest.TestCase):
+    def test_empty_core_path_cannot_silently_select_standalone(self):
+        from evaluation import context_qualification as qualification
+
+        with TemporaryDirectory() as wheelhouse:
+            code = Path(wheelhouse) / "code_sensei-fixture.whl"
+            code.write_bytes(b"fixture")
+            with (patch.object(qualification, "_trial", side_effect=AssertionError("invalid pin reached trial")) as trial,
+                  self.assertRaisesRegex(qualification.QualificationError, "invalid_wheel_name")):
+                qualification.qualify(
+                    wheelhouse=wheelhouse, code_wheel=code,
+                    code_sha256=sha256(code.read_bytes()).hexdigest(),
+                    core_wheel="", core_sha256="b" * 64,
+                )
+            trial.assert_not_called()
+
     def test_dependency_drift_prevents_a_clean_comparison(self):
         from evaluation import context_benchmark as benchmark
         from evaluation import context_qualification as qualification

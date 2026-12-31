@@ -458,17 +458,19 @@ def preflight_context(
             failure = None
 
         if final is not None:
-            for index, path in enumerate(plan.optional_paths):
+            probes = 0
+            for path in plan.optional_paths:
                 if path in picked:
                     continue
-                if index >= _MAX_PROBES:
-                    omitted[path] = "probe_limit"
-                elif path not in rows:
+                if path not in rows:
                     omitted[path] = absent.get(path, ("missing",))[0]
                 elif source_size + inventory.files[path].bytes > max_source:
                     omitted[path] = "source_capacity"
+                elif probes >= _MAX_PROBES:
+                    omitted[path] = "probe_limit"
                 else:
                     candidate_paths = picked | {path}
+                    probes += 1
                     try:
                         candidate, candidate_size = project(candidate_paths)
                     except CodeSenseiError as error:

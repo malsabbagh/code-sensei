@@ -46,6 +46,7 @@ def _require(condition, code):
 
 def _stage_wheel(path, expected, distribution, destination):
     _require(type(expected) is str and HEX.fullmatch(expected), "invalid_wheel_digest")
+    _require(path != "", "invalid_wheel_name")
     path = Path(path).absolute()
     name = path.name
     _require(name.startswith(distribution + "-") and name.endswith(".whl")
@@ -225,7 +226,7 @@ def qualify(*, code_wheel, code_sha256, wheelhouse, code_revision=None,
     with TemporaryDirectory(prefix="code-context-qualification-") as name:
         root = Path(name).resolve()
         code = _stage_wheel(code_wheel, code_sha256, "code_sensei", root)
-        core = _stage_wheel(core_wheel, core_sha256, "sensei_core", root) if core_wheel else None
+        core = _stage_wheel(core_wheel, core_sha256, "sensei_core", root) if core_wheel is not None else None
         standalone = _trial(root / "full", wheelhouse, code)
         selected = _trial(root / "selected", wheelhouse, code, core) if core else None
     comparison = _comparison(standalone, selected)

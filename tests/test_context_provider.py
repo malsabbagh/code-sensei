@@ -72,9 +72,11 @@ class ConfiguredVisibilityTests(unittest.TestCase):
         self.profile = self.configure()
         self.calls = []
 
-    def git(self, directory, *args, required=True):
+    def git(self, directory, *args, required=True, raw=False):
         cmd = ["git", "-c", "core.hooksPath=" + os.devnull, "-c", "commit.gpgSign=false", "-C", str(directory), *args]
         result = subprocess.run(cmd, capture_output=True, check=required, timeout=12)
+        if raw:
+            return result.stdout
         return result.stdout.decode("utf-8").strip() if required else result
 
     def configure(self, *, policy="native-only", provider="codex"):
@@ -173,8 +175,9 @@ class ConfiguredVisibilityTests(unittest.TestCase):
         visible = packet["request"]["read_context"]
         self.assertEqual(set(visible), {expected_path})
         for path, snapshot in visible.items():
-            self.assertEqual((workspace / path).read_text(encoding="utf-8"), snapshot["content"])
-            self.assertEqual(self.git(workspace, "show", f"HEAD:{path}"), snapshot["content"].strip())
+            expected = snapshot["content"].encode("utf-8")
+            self.assertEqual((workspace / path).read_bytes(), expected)
+            self.assertEqual(self.git(workspace, "show", f"HEAD:{path}", raw=True), expected)
         self.assertNotIn(OMITTED.encode(), prompt)
         self.assertNotIn(REFERENCE_MAIL.encode(), prompt)
         self.assertNotIn(PAST.encode(), prompt)
