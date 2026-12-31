@@ -15,10 +15,11 @@ from code_sensei.context_enrichment import (
     OVERLAY_CAPABILITY, OverlayBinding, prioritize_optional, verify_reviewed_overlay,
 )
 from code_sensei.context_profiles import Gap, NativeReference, TaskSignals, select_context
-from code_sensei.core_snapshot import ContextSnapshot
+from code_sensei.core_snapshot import ContextSnapshot, read_context_snapshot
 from code_sensei.errors import CodeSenseiError
 from code_sensei.staged_runner import _ckpt_key, reconcile_staged_workflow, run_staged_workflow
 from code_sensei.store import Store
+from context_cli_fixture import make_fixture, signed
 from test_checkpoint_workspace import _config, _init_repo, _make_executor, _task
 from test_context_checkpoint import AUTHORITY, REF, Crash, stage_admission
 from test_context_selection import (
@@ -58,7 +59,8 @@ class ContextEnrichmentTests(unittest.TestCase):
             "extractor": "fixture", "snapshot_digest": SNAPSHOT,
         })
         self.target_fact = fact_for(TARGET, CONTENT[TARGET], self.inventory.files[TARGET].sha256)
-        self.snapshot = ContextSnapshot(self.sources, self.inventory, (self.target_fact,), (), ())
+        self.snapshot = ContextSnapshot(self.sources, self.inventory, (self.target_fact,), (), (),
+                                        snapshot_digest=SNAPSHOT)
         self.rank = FixtureRanker()
         rule = NativeReference(RULE, POLICY, self.inventory.files[POLICY].sha256)
         self.plan = select_context(
@@ -133,6 +135,10 @@ class ContextEnrichmentTests(unittest.TestCase):
             with self.subTest(alternate=alternate), self.assertRaises(CodeSenseiError) as error:
                 self.choose(alternate, reader)
             self.assertEqual(error.exception.code, "context_overlay_binding_mismatch")
+        with self.assertRaises(CodeSenseiError) as error:
+            verify_reviewed_overlay(self.subject, replace(self.snapshot, snapshot_digest=None),
+                                    binding=binding, reader=reader, allowed_route_digest=ROUTE)
+        self.assertEqual(error.exception.code, "context_overlay_binding_mismatch")
         reader.read.assert_not_called()
         with self.assertRaises(CodeSenseiError) as error:
             self.choose(binding, reader, blocked_aliases=("display heading",))
@@ -151,6 +157,62 @@ class ContextEnrichmentTests(unittest.TestCase):
             verify_reviewed_overlay(self.subject, stale, binding=binding, reader=reader,
                                     allowed_route_digest=ROUTE)
         self.assertEqual(error.exception.code, "context_overlay_citation_unverified")
+
+    def test_overlay_requires_the_requested_snapshot_with_a_narrow_grant(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        repo, commit = make_fixture(root)
+        original = json.loads((root / "snapshot.json").read_bytes())
+        grant = json.loads((root / "grant.json").read_bytes())
+        grant["paths"]["workshop"].remove(DISTRACTOR)
+        rule = next(fact for fact in original["facts"] if fact["kind"] == "rule")
+        fact = signed({key: value for key, value in self.target_fact.items() if key != "id"}
+                      | {"target": "", "confidence": "exact"})
+        alternate = {key: value for key, value in original.items() if key != "digest"}
+        alternate["facts"] = sorted([*original["facts"], fact], key=lambda row: row["id"])
+        alternate["digest"] = sha256(wire(alternate)).hexdigest()
+
+        def projection(document):
+            digest = document["digest"]
+            subject = request(
+                base_commit=commit, base_tree=grant["repositories"][0]["tree"],
+                policy={"digest": grant["policy_digest"], "scope_digest": grant["scope_digest"]},
+                index={"interface": document["schema"], "producer": document["producer"],
+                       "extractor": document["extractor"], "snapshot_digest": digest},
+            )
+            snapshot = read_context_snapshot(
+                subject, wire(document), grant={**grant, "snapshot_digest": digest}, root=repo,
+                selected_paths=None, approved_rule_ids=frozenset({rule["id"]}),
+            )
+            return subject, snapshot
+
+        subject, snapshot = projection(original)
+        alternate_subject, alternate_snapshot = projection(alternate)
+        self.assertEqual(snapshot.inventory, alternate_snapshot.inventory)
+        self.assertEqual(snapshot.observed, ())
+        self.assertEqual(alternate_snapshot.observed, (fact,))
+        self.assertIn(DISTRACTOR, subject.to_document()["candidates"])
+        self.assertNotIn(DISTRACTOR, {row["path"] for row in snapshot.sources})
+        plan = select_context(
+            subject, snapshot.inventory, sources=snapshot.sources, graph_identity=GRAPH, ranker=self.rank,
+            signals=TaskSignals("refactor", QUERY, ("Keep headings intact.",), required_rule_ids=(rule["id"],)),
+            approved_rules=(NativeReference(rule["id"], POLICY, rule["evidence_digest"]),),
+        )
+        self.assertEqual(plan.optional_paths, (TEST, TARGET))
+        citation = {key: fact[key] for key in ("id", "repo", "path", "blob", "start", "end")}
+        citation["symbol"] = fact["subject"]
+        binding, reader = self.fixture(annotation_changes={"citations": [citation]})
+        binding = replace(binding, snapshot_digest=original["digest"],
+                          policy_digest=grant["policy_digest"], scope_digest=grant["scope_digest"])
+        with self.assertRaises(CodeSenseiError) as error:
+            prioritize_optional(subject, plan, alternate_snapshot, task=QUERY, binding=binding,
+                                allowed_route_digest=ROUTE, reader=reader)
+        self.assertEqual(error.exception.code, "context_overlay_binding_mismatch")
+        reader.read.assert_not_called()
+        overlay = verify_reviewed_overlay(
+            alternate_subject, alternate_snapshot, binding=replace(binding, snapshot_digest=alternate["digest"]),
+            allowed_route_digest=ROUTE, reader=reader,
+        )
+        self.assertEqual(overlay.path, TARGET)
 
     def test_policy_blocks_aliases_with_equivalent_words(self):
         task = "Consolidate the display—heading in the current label service."

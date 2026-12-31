@@ -161,6 +161,7 @@ def verify_reviewed_overlay(
         or (binding.snapshot_digest, binding.policy_digest, binding.scope_digest, binding.route_digest)
         != (index["snapshot_digest"], subject["policy"]["digest"], subject["policy"]["scope_digest"],
             allowed_route_digest)
+        or snapshot.snapshot_digest != index["snapshot_digest"]
         or (snapshot.inventory.repo, snapshot.inventory.commit, snapshot.inventory.tree)
         != (subject["repo"], subject["base_commit"], subject["base_tree"])
         or binding.target_path not in subject["candidates"]
