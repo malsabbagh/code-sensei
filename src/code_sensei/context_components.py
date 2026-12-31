@@ -12,7 +12,7 @@ from .context_contracts import ContextRequest, path_in_scope
 from .context_profiles import SelectionPlan
 from .core_snapshot import _root
 from .errors import CodeSenseiError
-from .staged_evidence import MAX_RETAINED_SOURCE_BYTES, read_exact_pinned_sources
+from .staged_evidence import MAX_RETAINED_SOURCE_BYTES, pinned_context_entries, read_exact_pinned_sources
 from .validation import loads
 from .workspace import isolated_git
 
@@ -169,16 +169,26 @@ def _selection(subject, native, value):
     return order
 
 
-def _sources(repository, subject, files):
+def _sources(repository, subject, files, required_paths):
     pin = {"commit": subject["base_commit"], "tree": subject["base_tree"]}
+    directories = {scope for scope in subject["required_reads"] if scope.endswith("/")}
     try:
         with isolated_git():
             root = _root(repository, pin)
+            if directories:
+                entries = pinned_context_entries(
+                    root, pin["tree"], paths=set(), required_dirs=directories,
+                    approved_paths=set(required_paths), max_entries=subject["budget"]["max_evidence_items"],
+                )
+                _require(all(any(path_in_scope(path, scope) for path in entries) for scope in directories),
+                         "native_plan_hold")
             sources = read_exact_pinned_sources(
                 root, pin["tree"], set(files), max_source_bytes=min(MAX_RETAINED_SOURCE_BYTES, _MAX_VERIFY_BYTES),
                 expected_blobs={path: row["blob"] for path, row in files.items()},
             )
     except CodeSenseiError as error:
+        if error.code == "stage_required_source_missing":
+            raise _Hold("native_plan_hold") from None
         raise _Hold("capacity" if error.code == "stage_input_capacity" else "stale") from None
     for source in sources:
         row = files[source["path"]]
@@ -223,7 +233,7 @@ def preview_component(
             raise _Hold("ambiguous_coverage" if any(
                 files[path]["coverage"] == "ambiguous" for path in native.required_paths
             ) else "required_coverage")
-        sources = _sources(repository, subject, files)
+        sources = _sources(repository, subject, files, native.required_paths)
         selected = tuple(sources[path] for path in order)
         count = sum(len(source["content"].encode("utf-8")) for source in selected)
         _require(measure_wire is not None, "measurement_unavailable")
