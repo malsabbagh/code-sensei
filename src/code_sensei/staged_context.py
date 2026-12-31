@@ -193,14 +193,20 @@ def verify_stage_evidence(
     required_scopes = set(subject["required_reads"])
     directories = {path for path in required_scopes if path.endswith("/")}
     new = {row["path"] for row in subject["edit_targets"] if row["operation"] == "create"}
+    max_items = subject["budget"]["max_evidence_items"]
+    if len(candidates) + len(new) > max_items:
+        _hold("selected_context_coverage_hold", "The complete context inventory exceeds the stage item ceiling.")
     parents = {parent.as_posix() for path in new for parent in Path(path).parents} - {"."}
-    occupied = pinned_context_entries(
-        repository, target.base_tree, paths=candidates | new | parents | (required_scopes - directories),
-        required_dirs=directories,
-    )
+    try:
+        occupied = pinned_context_entries(
+            repository, target.base_tree, paths=candidates | new | parents | (required_scopes - directories),
+            required_dirs=directories, approved_paths=candidates, max_entries=max_items - len(new),
+        )
+    except CodeSenseiError as exc:
+        if exc.code == "stage_required_source_missing":
+            _hold("selected_context_scope_denied", "A required directory contains a file outside the approved candidates.")
+        raise
     if (new.intersection(occupied) or any(occupied.get(path, b"tree") != b"tree" for path in parents)
-            or any(path not in candidates for path, kind in occupied.items()
-                   if kind != b"tree" and any(path_in_scope(path, scope) for scope in directories))
             or any(not any(kind != b"tree" and path_in_scope(path, scope)
                            for path, kind in occupied.items()) for scope in required_scopes)):
         _hold("selected_context_scope_denied", "Required reads or new edit markers differ from the pinned tree.")
@@ -222,8 +228,6 @@ def verify_stage_evidence(
     ceiling = subject["budget"]["max_source_bytes"]
     sizes = {path: pin.bytes for path, pin in value.inventory.files.items() if path in available and pin is not None}
     required = _known_mandatory_sources(required, alternatives, sizes, ceiling, target.stage)
-    if len(candidates) + len(new) > subject["budget"]["max_evidence_items"]:
-        _hold("selected_context_coverage_hold", "The complete context inventory exceeds the stage item ceiling.")
     local = read_exact_pinned_sources(repository, target.base_tree, required, max_source_bytes=ceiling,
                                       expected_blobs={})
     if any(available[row["path"]]["sha256"] != row["sha256"] for row in local):

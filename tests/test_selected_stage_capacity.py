@@ -132,6 +132,106 @@ class SelectedStageCapacityTest(TestCase):
         executor.assert_called_once()
         self.assertEqual(executor.call_args.kwargs["stage"], "ImplementationPlanner")
 
+    def test_alternatives_within_source_budget_can_exceed_the_input_floor(self):
+        from test_staged_runner import SelectedStageRunnerTest, _git
+
+        fixture = SelectedStageRunnerTest()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        first, second, small = "src/first.txt", "src/second.txt", "src/small.txt"
+        texts = {first: "# first\n" * 800, second: "# next\n" * 800, small: "# small\n"}
+        for path, text in texts.items():
+            (fixture.repo / path).write_text(text, encoding="utf-8")
+        _git(fixture.repo, "add", ".")
+        _git(fixture.repo, "commit", "-m", "Pin wire capacity alternatives")
+        fixture.base = _git(fixture.repo, "rev-parse", "HEAD")
+        sources = tuple(
+            {"path": path, "content": text, "sha256": sha256(text.encode()).hexdigest()}
+            for path, text in texts.items()
+        )
+        pins = {row["path"]: PinnedFile(row["sha256"], len(row["content"].encode())) for row in sources}
+        source_ceiling = sum(pin.bytes for pin in pins.values())
+        input_ceiling = 4096
+        alternatives = (first, second)
+        original = fixture.selection()
+
+        def select(target):
+            evidence = original.select(target)
+            if target.stage != "SelfReviewer":
+                return evidence
+            document = evidence.request.to_document()
+            del document["digest"]
+            document["budget"].update(max_source_bytes=source_ceiling, max_input_bytes=input_ceiling)
+            document["candidates"] = list(texts)
+            document["required_reads"] = []
+            request = ContextRequest.seal(document)
+            return replace(
+                evidence, request=request, inventory=replace(evidence.inventory, files=pins),
+                selection=replace(
+                    evidence.selection, request_digest=request.to_document()["digest"],
+                    required_paths=(), optional_paths=(), explanations=(),
+                ),
+                sources=sources, obligations=(Obligation("a" * 64, alternatives),),
+            )
+
+        selected = replace(original, select=select)
+        executor = mock.Mock(side_effect=CodeSenseiError("fixture_planner_reached", "Synthetic stop."))
+        args = fixture.args(stage_executor=executor)
+        with self.assertRaises(CodeSenseiError) as caught:
+            run_staged_workflow(fixture.store, **args, selected_context=selected)
+        self.assertEqual((caught.exception.code, caught.exception.effect_outcome),
+                         ("stage_input_capacity", "not_sent"))
+        recovery, = caught.exception.recovery
+        self.assertEqual((recovery["stage"], recovery["field"], recovery["allowed_bytes"], recovery["lower_bound"]),
+                         ("SelfReviewer", "max_input_bytes", input_ceiling, True))
+        self.assertGreater(recovery["required_bytes"], input_ceiling)
+        executor.assert_not_called()
+        self.assertIsNone(fixture.store.setting(_ckpt_key(args["run_id"])))
+
+        alternatives = (first, small)
+        args = fixture.args(stage_executor=executor, operation_key="wire-alternative-admitted")
+        with self.assertRaises(CodeSenseiError) as caught:
+            run_staged_workflow(fixture.store, **args, selected_context=selected)
+        self.assertEqual(caught.exception.code, "fixture_planner_reached")
+        executor.assert_called_once()
+        self.assertEqual(executor.call_args.kwargs["stage"], "ImplementationPlanner")
+
+    def test_selected_required_directory_stops_at_first_unapproved_file(self):
+        from test_staged_runner import SelectedStageRunnerTest
+
+        fixture = SelectedStageRunnerTest()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        original = fixture.selection()
+
+        def select(target):
+            evidence = original.select(target)
+            document = evidence.request.to_document()
+            del document["digest"]
+            document["required_reads"] = ["src/"]
+            document["budget"]["max_evidence_items"] = 1
+            request = ContextRequest.seal(document)
+            return replace(evidence, request=request, selection=replace(
+                evidence.selection, request_digest=request.to_document()["digest"],
+            ))
+
+        row = b"100644 blob " + b"a" * 40 + b"\tsrc/contract.md\0"
+        stream = mock.Mock()
+        stream.read.side_effect = [row, AssertionError("Read past an unapproved file")]
+
+        def listing(_root, *args, stream_reader, **_kwargs):
+            self.assertIn("-r", args)
+            stream_reader(None, stream)
+
+        args = fixture.args()
+        with mock.patch("code_sensei.staged_evidence._git", side_effect=listing), self.assertRaises(CodeSenseiError) as caught:
+            run_staged_workflow(fixture.store, **args, selected_context=replace(original, select=select))
+        self.assertEqual((caught.exception.code, caught.exception.effect_outcome),
+                         ("selected_context_scope_denied", "not_sent"))
+        stream.read.assert_called_once()
+        self.assertEqual(fixture.wires, {})
+        self.assertIsNone(fixture.store.setting(_ckpt_key(args["run_id"])))
+
     def test_compact_mandatory_source_counts_unchanged_lines_alongside_redactions(self):
         from test_staged_runner import SelectedStageRunnerTest, _git
 
