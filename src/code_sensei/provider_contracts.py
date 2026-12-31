@@ -189,8 +189,8 @@ class Intent:
 
     def begin(self, packet: dict) -> None:
         """Consume the original intent at the native process release gate."""
-        self.scope.approve(self.route)
-        if self.launch_sha256 != _digest(stage_wire_bytes(packet)):
+        wire = stage_wire_bytes(packet)
+        if self.launch_sha256 != _digest(wire):
             _refuse("provider_contract_request_changed")
         with self.scope.store.transaction() as db:
             ledger, row = self._read()
@@ -198,6 +198,11 @@ class Intent:
                 _refuse("provider_contract_already_claimed", outcome="unknown")
             row["state"] = "in_flight"
             _store_document(db, self.scope.run_id, ledger)
+        # A competing writer can delay the claim. Ask the adapter to confirm
+        # the pinned route after commit, while the native release gate is closed.
+        self.scope.approve(self.route)
+        if stage_wire_bytes(packet) != wire:
+            _refuse("provider_contract_request_changed")
 
     def _read(self) -> tuple[dict, dict]:
         ledger = self.scope.store.setting(ledger_key(self.scope.run_id))
