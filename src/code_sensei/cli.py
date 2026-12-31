@@ -76,6 +76,24 @@ def _architecture_commands(parser):
             p.add_argument("--approved-baseline", required=True)
 
 
+def _context_commands(parser):
+    context = parser.add_subparsers(dest="action", required=True)
+    index = context.add_parser("index", allow_abbrev=False)
+    actions = index.add_subparsers(dest="index_action", required=True)
+    for action in ("status", "build", "refresh", "prune"):
+        command = actions.add_parser(action, allow_abbrev=False)
+        command.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+        command.add_argument("--grant")
+        command.add_argument("--roots")
+        command.add_argument("--cache-parent")
+        command.add_argument("--trust-domain")
+        command.add_argument("--no-cache", action="store_true")
+        if action == "status":
+            command.add_argument("--snapshot")
+        else:
+            command.add_argument("--dry-run", action="store_true")
+
+
 def _merge_workspace_cli_flags(args) -> tuple[list[str], str | None]:
     roots = list(getattr(args, "sensei_dir", None) or ()) + list(getattr(args, "sub_sensei_dir", None) or ())
     root_cfg = getattr(args, "workspace_config", None)
@@ -106,6 +124,7 @@ def parser():
     p = command("guide"); p.add_argument("name", nargs="?", default="fixture", choices=("fixture", "operations", "contracts", "qualification", "ordered"))
     _host_commands(command("autofix-host"))
     _architecture_commands(command("architecture-repair"))
+    _context_commands(command("context"))
     p = command("configure-provider"); p.add_argument("provider"); p.add_argument("--config", required=True)
     inspect_help = "Open the explicitly selected existing State read-only, without initialization."
     command("providers").add_argument("--existing-state", action="store_true", help=inspect_help)
@@ -444,6 +463,18 @@ def main(argv=None):
             return exc.code
         if args.command == "provider-operation" and args.include_reservation and not json_output:
             raise CodeSenseiError("invalid_cli", "Use --json with --include-reservation.")
+        if args.command == "context" and args.action == "index":
+            from .context_index import cli_index
+            from .workspace_checkpoint import resolve_sensei_root
+            roots, config = _merge_workspace_cli_flags(args)
+            workspace = resolve_sensei_root(
+                cli_state_dir=args.state_dir, explicit_roots=roots or None, config_path=config,
+            )
+            protected = tuple(path for path in (args.state_dir, workspace["root"]) if path is not None)
+            result = cli_index(args, protected_roots=protected)
+            print(canonical_bytes(envelope("context", data=result)).decode()
+                  if json_output else json.dumps(result, indent=2))
+            return 3 if result["status"] == "incomplete" else 0
         if args.command == "architecture-repair":
             from .architecture_repair import command
             result = command(args)

@@ -6,6 +6,7 @@ from pathlib import Path
 import shutil
 import sqlite3
 
+from .context_index import context_index_maintenance, context_index_status
 from .errors import CodeSenseiError
 from .paths import default_state_dir
 from .store import Store, identifier

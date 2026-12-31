@@ -80,3 +80,37 @@ The synthetic cases verify native source identity after a dirty checkout and
 after a rename, rule approval, required recursive reads, restricted edits and
 redacted refusals for changed grants, stale facts, binary content and symlinks.
 The fixture tests require only the Code Sensei package and local Git.
+
+## Inspect a snapshot from the CLI
+
+Use owner-only files and a private directory for the snapshot, trusted grant,
+and checkout-root map. Status can use that artifact on a read-only checkout.
+
+```sh
+code-sensei context index status --no-cache --json \
+  --snapshot "$snapshot" --grant "$grant" --roots "$roots"
+```
+
+The report includes the verified snapshot and scope digests, repository and
+path counts, coverage, and age based on the observed file modification time.
+Age is informational. Omitting the snapshot and grant reports standalone mode.
+`code_sensei.api.context_index_status` also accepts a capability-checked local
+client. Each lookup rechecks the current grant, and a cache miss requires a
+separately requested build. Use an explicit owner-private, physical cache
+parent separate from repositories, workspace runs, native State and exported
+evidence. Assign a distinct trust domain for each isolation boundary.
+
+Preview a scoped build with `code-sensei context index build --dry-run` and the
+same grant and roots. Add `--no-cache` for an in-memory build or specify
+`--cache-parent` and `--trust-domain` together. The Python API
+`context_index_maintenance("build", ...)` can delegate an explicit build to a
+compatible local adapter. Apply maintenance in the owning Core CLI:
+
+- `sensei-core knowledge index --repo "$repo" --commit "$commit" --tree "$tree" --trust-domain "$tenant" --repository-id "$repo_id" --policy-digest "$policy" --cache-parent "$cache" --allow "$path"` builds the exact scope. Repeat `--allow` for each authorized file.
+- `sensei-core knowledge refresh` takes the same scope plus `--base-commit` and `--base-tree` for a different pinned revision.
+- `sensei-core knowledge prune --cache-parent "$cache"` previews eligible derived entries. After reviewing the preview, Core accepts `--apply`. Keep all run receipts and immutable exports in their own protected locations.
+
+A damaged cache, unavailable client or mismatched artifact returns a typed
+refusal. Roll back new tasks to the standalone full-source mode. For an
+explicit new snapshot, Core's `knowledge export` builds in memory when the
+cache arguments are omitted.
