@@ -137,7 +137,6 @@ class SelectedStageCapacityTest(TestCase):
         self.addCleanup(fixture.doCleanups)
         fixture.setUp()
         path = "tests/test_calc.py"
-        approved = 3000
         original = fixture.selection()
 
         def select(target):
@@ -153,14 +152,16 @@ class SelectedStageCapacityTest(TestCase):
             ))
 
         selected = replace(original, select=select)
-        for case, too_large, content in (
-            ("short-lines", True, "# café\n" * 500 + "Fixture contact: case@fixture.invalid\n"),
-            ("long-lines", True,
+        for case, approved, too_large, content in (
+            ("short-lines", 3000, True, "# café\n" * 500 + "Fixture contact: case@fixture.invalid\n"),
+            ("long-lines", 3000, True,
              "# A café fixture comment remains untouched during local source projection.\n" * 500
              + "Fixture contact: case@fixture.invalid\n"),
-            ("numeric-lines", True, "fixture_limit = 17\n" * 500 + "Fixture contact: case@fixture.invalid\n"),
-            ("quoted-lines", True, 'banner = "fixture label"\n' * 500 + "Fixture contact: case@fixture.invalid\n"),
-            ("fitting-redaction", False, 'password = "' + "synthetic private fixture text " * 500 + '"\n# small\n'),
+            ("numeric-lines", 3000, True, "fixture_limit = 17\n" * 500 + "Fixture contact: case@fixture.invalid\n"),
+            ("quoted-lines", 3000, True, 'banner = "fixture label"\n' * 500 + "Fixture contact: case@fixture.invalid\n"),
+            # This ceiling fits the metadata and the former unchanged-line floor.
+            ("single-long-line", 2860, True, 'password = "synthetic secret"\n# ' + "ordinary fixture text " * 250 + "\n"),
+            ("fitting-redaction", 3000, False, 'password = "' + "synthetic private fixture text " * 500 + '"\n# small\n'),
         ):
             with self.subTest(case=case):
                 (fixture.repo / path).write_text(content, encoding="utf-8")
@@ -213,10 +214,14 @@ class SelectedStageCapacityTest(TestCase):
 
     def test_compact_source_floor_excludes_lines_crossed_by_a_learned_phone_label(self):
         phone = "212\n555\n0100"
-        source = (f"before{phone}after\n" * 30) + "Fixture contact: case@fixture.invalid\n"
+        contact = "Fixture contact: case@fixture.invalid\n"
+        source = (f"before{phone}after\n" * 30) + contact
+        contact_only = _CompactSourcePreview(task_scope="contact-preview")
+        contact_only.sanitize_text(contact, path_label="fixture", field_name="content")
         preview = _CompactSourcePreview(task_scope="mixed-phone-preview")
         self.assertEqual(preview.sanitize_text(source, path_label="fixture", field_name="content"), "")
-        self.assertEqual(preview.stable_bytes, 0)
+        self.assertGreater(contact_only.stable_bytes, 0)
+        self.assertEqual(preview.stable_bytes, contact_only.stable_bytes)
 
         live = SanitizationSession(task_scope="mixed-phone-live")
         self.assertNotEqual(live.sanitize_text(phone, path_label="earlier-fixture"), phone)
