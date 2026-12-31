@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 from collections import Counter
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from copy import deepcopy
 from dataclasses import asdict, dataclass, replace
 from fractions import Fraction
 
@@ -13,7 +15,7 @@ from .context_profiles import SelectionPlan
 from .errors import CodeSenseiError
 from .sanitization import SanitizationSession
 from .staged_evidence import COMPACT_SOURCE_COVERAGE, StageInputBudget, capacity_error
-from .validation import MAX_DOCUMENT_BYTES, digest, stage_projection_digest, stage_wire_bytes
+from .validation import MAX_DOCUMENT_BYTES, _pairs, digest, loads_stage_wire, stage_projection_digest, stage_wire_bytes
 
 _SHA = re.compile(r"[a-f0-9]{64}")
 _MAX_PROBES = 64
@@ -212,6 +214,40 @@ def _verify_pages(
         _refuse("context_projection_mismatch", "The native stage projection changed its subject or whole-file coverage.")
 
 
+def _verify_rendered_envelope(wire: bytes, envelope: bytes) -> None:
+    """Read the verified stage document back from the native prompt field."""
+    marker = "\n\nSTAGE_INPUT_ENVELOPE_JSON:\n"
+    try:
+        prompt = wire.decode("utf-8")
+        if marker not in prompt:
+            # The API renderer wraps the prompt in JSON. Its aggregate prompt
+            # string can be larger than an individual stage envelope field.
+            request = json.loads(prompt, object_pairs_hook=_pairs)
+            if type(request) is not dict:
+                raise ValueError
+            field, = {"input", "contents", "messages"} & request.keys()
+            if field == "input":
+                prompt = request["input"]
+            else:
+                message, = request[field]
+                if message["role"] != "user":
+                    raise ValueError
+                if field == "contents":
+                    part, = message["parts"]
+                    prompt = part["text"]
+                else:
+                    prompt = message["content"]
+                    if "response_format" not in request:  # Ollama Cloud appends the schema to the prompt.
+                        prompt, separator, _ = prompt.rpartition("\nJSON output schema:\n")
+                        if not separator:
+                            raise ValueError
+        _, separator, rendered = prompt.rpartition(marker)
+        if not separator or stage_wire_bytes(loads_stage_wire(rendered)) != envelope:
+            raise ValueError
+    except (AttributeError, CodeSenseiError, KeyError, TypeError, ValueError, RecursionError):
+        _refuse("context_projection_mismatch", "The native wire does not contain the verified stage envelope.")
+
+
 def _project(
     subject: dict, packet: StagePacket, session: SanitizationSession, rows: list[dict[str, str]],
     new_targets: tuple[str, ...], limit: int,
@@ -222,12 +258,14 @@ def _project(
     # recording any verification-only allocations in the stage session.
     _verify_pages(envelope, rows, subject, packet.advisory, sanitizer=session.preview_copy() if rows else None)
     budget.require(subject["stage"], envelope)
-    envelope_size = len(stage_wire_bytes(envelope))
-    wire = packet.render(envelope)
+    encoded_envelope = stage_wire_bytes(envelope)
+    envelope_size = len(encoded_envelope)
+    wire = packet.render(deepcopy(envelope))
     if type(wire) is not bytes or len(wire) < envelope_size + budget.framing_bytes:
         _refuse("context_projection_mismatch", "The route renderer omitted the complete packet or framing.")
     if len(wire) > limit:
         raise capacity_error("max_input_bytes", len(wire), limit, stage=subject["stage"])
+    _verify_rendered_envelope(wire, encoded_envelope)
     return FinalPacket(envelope, wire), envelope_size
 
 
