@@ -35,6 +35,7 @@ class ContextQualificationTests(unittest.TestCase):
                 case: {
                     "regressions": [], "status": "hold" if case in holds else "ready", "reasons": holds.get(case, []),
                     **(proof if case not in holds else {}),
+                    **({"failure_bytes": [65, 64]} if case == "H09-capacity" else {}),
                 }
                 for case in (row["id"] for row in self.baseline["cases"])
             },
@@ -60,6 +61,7 @@ class ContextQualificationTests(unittest.TestCase):
 
         selected = copy.deepcopy(full)
         selected["mode"] = "selected"
+        selected["benchmark"]["mode"] = "selected"
         selected["controls"].update({
             name: {"passed": True} for name in (
                 "cache_prune", "changed_revision", "independent_snapshot_reader",
@@ -72,6 +74,38 @@ class ContextQualificationTests(unittest.TestCase):
                                     for case, native in full["native"].items()},
         }
         return selected
+
+    def test_wrong_reported_route_or_lane_cannot_pass(self):
+        for key, value, reason in (
+            ("route", "fixture-other-route", "comparison_route_changed"),
+            ("mode", "full-scope", "trial_lane_mismatch"),
+        ):
+            with self.subTest(key=key):
+                full = self._full()
+                selected = self._matching_selected(full)
+                self.assertEqual(self.qualification._comparison(full, selected)["regressions"], [])
+                selected["benchmark"][key] = value
+                report = self.qualification._comparison(full, selected)
+                self.assertIn({"scope": "selected", "reason": reason}, report["regressions"])
+
+    def test_capacity_proof_required_in_each_lane(self):
+        case = "H09-capacity"
+        for scope in ("full", "selected"):
+            for observed in (None, [63, 64], [64, 64], [65, 63], [65, True]):
+                with self.subTest(scope=scope, observed=observed):
+                    full = self._full()
+                    selected = self._matching_selected(full) if scope == "selected" else None
+                    lane = selected if selected is not None else full
+                    native = lane["native"][case]
+                    if observed is None:
+                        del native["failure_bytes"]
+                    else:
+                        native["failure_bytes"] = observed
+                    report = self.qualification._comparison(full, selected)
+                    self.assertIn(
+                        {"case": case, "scope": scope, "reason": "invalid_native_capacity_proof"},
+                        report["regressions"],
+                    )
 
     def test_each_lane_requires_its_own_controls(self):
         for scope, name in (
@@ -293,9 +327,9 @@ class ContextQualificationTests(unittest.TestCase):
                     expected.append({"case": case["id"], "scope": "selected", "reason": "simulated_stage_bytes_mismatch"})
                 self.assertCountEqual(report["regressions"], expected)
 
-    def test_each_lane_requires_positive_bytes_for_each_simulated_role(self):
+    def test_each_lane_requires_exact_bytes_for_each_simulated_role(self):
         for scope in ("full", "selected"):
-            for fault in ("missing_role", "misallocated_call", "nonpositive_bytes"):
+            for fault in ("missing_role", "misallocated_call", "nonpositive_bytes", "wrong_positive_bytes"):
                 with self.subTest(scope=scope, fault=fault):
                     full = self._full()
                     selected = self._matching_selected(full) if scope == "selected" else None
@@ -307,6 +341,8 @@ class ContextQualificationTests(unittest.TestCase):
                         del sent["SelfReviewer"]
                     elif fault == "misallocated_call":
                         sent["Coder"].append(sent["SelfReviewer"].pop())
+                    elif fault == "wrong_positive_bytes":
+                        sent["SelfReviewer"][0] = 1
                     else:
                         sent["SelfReviewer"][0] = 0
                     report = self.qualification._comparison(full, selected)
@@ -451,10 +487,10 @@ class ContextQualificationTests(unittest.TestCase):
                     wrong_reason = "capacity" if reason == "missing" else "missing"
                     for observation in (full, selected):
                         self.assertEqual(observation["reasons"], [reason])
-                        trial._check_native_preflight(case.id, observation)
+                        trial._check_native_preflight(case, observation)
                         self.assertEqual(observation["regressions"], [])
                         wrong = observation | {"reasons": [wrong_reason], "regressions": []}
-                        trial._check_native_preflight(case.id, wrong)
+                        trial._check_native_preflight(case, wrong)
                         self.assertEqual(wrong["regressions"], ["unexpected_native_hold_reason"])
                     if case.id == "H08-peer":
                         self.assertEqual(selected["rank_calls"], 0)
@@ -470,6 +506,14 @@ class ContextQualificationTests(unittest.TestCase):
                     if case.id == "H09-capacity":
                         self.assertEqual(row["selection"]["files"], list(case.write))
                         self.assertEqual(row["preflight"], "stage_input_capacity")
+                        for measurement in (None, (64, 64), (100, 65)):
+                            invalid = selected | {"failure_bytes": measurement, "regressions": []}
+                            adapter = trial._fixture_adapter(case, commit, selected_paths, invalid)
+                            refused = trial.benchmark.run_case(case, commit, source, adapter)
+                            self.assertEqual(refused["preflight"], "selector_hold")
+                            self.assertEqual(refused["usage"]["simulated_calls"], 0)
+                            trial._check_native_preflight(case, invalid)
+                            self.assertEqual(invalid["regressions"], ["invalid_native_capacity_proof"])
 
     def test_ready_native_full_plan_detects_an_omitted_authorized_pinned_file(self):
         from dataclasses import replace

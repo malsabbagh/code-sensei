@@ -15,8 +15,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from . import context_benchmark as benchmark
-from .context_trial import planner_identity
-from .fixtures import CASES, ROLES
+from .context_trial import _native_capacity_exceeded, planner_identity
+from .fixtures import CASES, COMMON, PROTOCOL, ROLES, ROUTE, revisions
 from .oracle import ORACLES
 
 SOURCE = Path(__file__).resolve().parent
@@ -38,7 +38,7 @@ _NATIVE_HOLD_REASONS = {
     "stage_source_missing": "missing",
     "stage_input_capacity": "capacity",
 }
-_CASE_WIRE_LIMITS = {case.id: case.wire_limit for case in CASES}
+_FROZEN_CASES = {case.id: case for case in CASES if case.split == "held-out"}
 GAPS = (
     "code_context_cli_final_admission", "changed_revision_incremental_impact",
     "frozen_checkpoint_replay_restart", "required_receipt_corruption",
@@ -148,17 +148,33 @@ def _valid_simulated_stage_bytes(row):
     sent = row["payload"]["simulated_stage_bytes"]
     if type(sent) is not dict or sent.keys() != set(ROLES):
         return False
+    case = _FROZEN_CASES.get(row["id"])
+    if case is None:
+        return False
+    initial, change = revisions(case.repository)
+    files = COMMON | initial | change
+    allowed = (set(case.read) | set(case.write)) & files.keys()
+    paths = row["selection"]["files"]
+    if (type(paths) is not list or any(type(path) is not str or path not in allowed for path in paths)
+            or paths != sorted(set(paths))):
+        return False
+    request = benchmark.SelectionRequest(
+        PROTOCOL, row["commit"], case.task, ROLES, ROUTE, case.read, case.write,
+        case.wire_limit, case.max_attempts,
+        tuple(benchmark.Evidence(path, files[path]) for path in sorted(allowed)),
+    )
+    evidence = [benchmark.Evidence(path, files[path]) for path in paths]
     outcome = row["outcome"]
     baseline = outcome["baseline_check"]
     # A failed baseline starts the planner once. Each proposal runs coder and self-review.
-    planner_calls = int(baseline is not None and baseline["passed"] is False)
-    attempts = len(outcome["attempts"])
-    counts = (planner_calls, attempts, attempts)
+    planner = (1,) if baseline is not None and baseline["passed"] is False else ()
+    attempts = range(1, len(outcome["attempts"]) + 1)
+    ordinals = (planner, attempts, attempts)
     reported = row["usage"]["simulated_calls"]
-    return type(reported) is int and reported == sum(counts) and all(
-        type(sizes := sent[role]) is list and len(sizes) == count
-        and all(type(size) is int and size > 0 for size in sizes)
-        for role, count in zip(ROLES, counts, strict=True)
+    return type(reported) is int and reported == sum(map(len, ordinals)) and all(
+        type(sizes := sent[role]) is list and all(type(size) is int for size in sizes)
+        and sizes == [benchmark.measure(role, ordinal, request, evidence) for ordinal in calls]
+        for role, calls in zip(ROLES, ordinals, strict=True)
     )
 
 
@@ -172,6 +188,8 @@ def _comparison(full, selected):
         regressions.append({"scope": "baseline", "reason": "frozen_baseline_mismatch"})
     if selected and [row["id"] for row in full_cases] != [row["id"] for row in selected_cases]:
         regressions.append({"scope": "selection", "reason": "assigned_cases_changed"})
+    if selected and selected["benchmark"].get("route") != full["benchmark"].get("route"):
+        regressions.append({"scope": "selected", "reason": "comparison_route_changed"})
     before = {row["id"]: row for row in full_cases}
     after = {row["id"]: row for row in selected_cases}
     full_source_bytes = full.get("fixture_selected_source_bytes", {})
@@ -179,6 +197,9 @@ def _comparison(full, selected):
     for scope, lane, case_rows in (("full", full, full_cases), ("selected", selected, selected_cases)):
         if lane is None:
             continue
+        expected_mode = "full-scope" if scope == "full" else "selected"
+        if lane.get("mode") != scope or lane["benchmark"].get("mode") != expected_mode:
+            regressions.append({"scope": scope, "reason": "trial_lane_mismatch"})
         for row in case_rows:
             calls = row["usage"]["model_calls"]
             if type(calls) is not int or calls != 0:
@@ -194,9 +215,12 @@ def _comparison(full, selected):
                     regressions.append({"case": case, "scope": scope, "reason": "native_preflight_mismatch"})
                 elif hold is None:
                     size, wire_digest = value.get("wire_bytes"), value.get("wire_sha256")
-                    if (type(size) is not int or not 0 < size <= _CASE_WIRE_LIMITS[case]
+                    if (type(size) is not int or not 0 < size <= _FROZEN_CASES[case].wire_limit
                             or type(wire_digest) is not str or not HEX.fullmatch(wire_digest)):
                         regressions.append({"case": case, "scope": scope, "reason": "invalid_native_wire_proof"})
+                elif (hold == "capacity" and not _native_capacity_exceeded(value, _FROZEN_CASES[case].wire_limit)
+                      and "invalid_native_capacity_proof" not in value["regressions"]):
+                    regressions.append({"case": case, "scope": scope, "reason": "invalid_native_capacity_proof"})
             for reason in value["regressions"]:
                 regressions.append({"case": case, "scope": scope, "reason": reason})
         controls = lane.get("controls", {})

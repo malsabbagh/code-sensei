@@ -16,6 +16,14 @@ def load_tests(_loader, tests, _pattern):
 
 
 class ContextQualificationDependencyTests(unittest.TestCase):
+    def test_trial_audit_rejects_direct_process_creation(self):
+        from evaluation.context_trial import _audit
+
+        _audit("subprocess.Popen", ("git", ["git", "--version"], None, None))
+        for event in ("os.posix_spawn", "os.fork", "os.forkpty"):
+            with self.subTest(event=event), self.assertRaisesRegex(RuntimeError, "trial_external_effect_refused"):
+                _audit(event, ())
+
     def test_empty_core_path_cannot_silently_select_standalone(self):
         from evaluation import context_qualification as qualification
 
@@ -48,6 +56,7 @@ class ContextQualificationDependencyTests(unittest.TestCase):
                 case: {
                     "regressions": [], "status": "hold" if case in holds else "ready", "reasons": holds.get(case, []),
                     **(proof if case not in holds else {}),
+                    **({"failure_bytes": [65, 64]} if case == "H09-capacity" else {}),
                 }
                 for case in (row["id"] for row in stable["cases"])
             },
@@ -55,6 +64,7 @@ class ContextQualificationDependencyTests(unittest.TestCase):
         }
         selected = deepcopy(full)
         selected["mode"] = "selected"
+        selected["benchmark"]["mode"] = "selected"
         selected["environment"]["sensei_core"] = "0.1.0"
         selected["controls"] = {control: {"passed": True} for control in qualification._REQUIRED_CONTROLS["selected"]}
         selected["controls"]["rollback_full"] = {

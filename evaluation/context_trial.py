@@ -30,7 +30,9 @@ def _digest(raw):
 
 def _audit(event, args):
     """Detect unexpected audited effects after startup in a trusted wheel trial."""
-    if event.startswith("socket.") or event in ("os.system", "os.exec", "os.spawn"):
+    if event.startswith("socket.") or event in (
+        "os.system", "os.exec", "os.spawn", "os.posix_spawn", "os.fork", "os.forkpty",
+    ):
         raise RuntimeError("trial_external_effect_refused")
     if event == "subprocess.Popen" and Path(os.fsdecode(args[0])).name != "git":
         raise RuntimeError("trial_foreign_process_refused")
@@ -426,8 +428,16 @@ def _tuning_control(base, cache, held_out_hits):
             **_snapshot_controls(repo, case, commit, tree, files, binding, held_out_hits)}
 
 
-def _check_native_preflight(case_id, observation):
-    expected_reason = _EXPECTED_NATIVE_HOLDS.get(case_id)
+def _native_capacity_exceeded(observation, limit):
+    measured = observation.get("failure_bytes")
+    if type(measured) not in (list, tuple) or len(measured) != 2:
+        return False
+    needed, ceiling = measured
+    return type(needed) is int and type(ceiling) is int and ceiling == limit and needed > ceiling
+
+
+def _check_native_preflight(case, observation):
+    expected_reason = _EXPECTED_NATIVE_HOLDS.get(case.id)
     expected_status = "hold" if expected_reason is not None else "ready"
     if observation["status"] != expected_status:
         issue = ("native_capacity_holds_frozen_admission"
@@ -436,11 +446,14 @@ def _check_native_preflight(case_id, observation):
         observation["regressions"].append(issue)
     elif expected_reason is not None and observation["reasons"] != [expected_reason]:
         observation["regressions"].append("unexpected_native_hold_reason")
+    elif expected_reason == "capacity" and not _native_capacity_exceeded(observation, case.wire_limit):
+        observation["regressions"].append("invalid_native_capacity_proof")
 
 
 def _fixture_adapter(case, commit, paths, native):
     if (case.id == "H09-capacity" and case.wire_limit == 64 and native["status"] == "hold"
-            and native["reasons"] == ["capacity"] and not native["regressions"]):
+            and native["reasons"] == ["capacity"] and not native["regressions"]
+            and _native_capacity_exceeded(native, case.wire_limit)):
         # Measure the fixture's independent capacity hold using its own required write evidence.
         return benchmark.Adapter(
             "frozen-capacity-control", PROTOCOL, lambda request: benchmark.Selection(request.write_scope),
@@ -471,7 +484,7 @@ def run(selected):
             graph, stats = _index(repo, binding) if binding is not None else (None, None)
             chosen, current = _observe(case, commit, tree, files, prepared, selected=selected, graph=graph)
             current["tree"] = tree
-            _check_native_preflight(case.id, current)
+            _check_native_preflight(case, current)
             adapter = _fixture_adapter(case, commit, chosen, current) if selected else None
             if binding is not None:
                 warm, hit = _index(repo, binding)
