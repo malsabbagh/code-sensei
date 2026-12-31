@@ -4132,6 +4132,7 @@ class SelectedStageRunnerTest(unittest.TestCase):
             ("closed_gate_cleanup", "stage_provider_cleanup_failed", "not_sent"),
             ("released_cleanup", "stage_provider_cleanup_failed", "unknown"),
             ("opaque_executor", "stage_provider_staging_failed", "unknown"),
+            ("opaque_invalid_output", "stage_artifact_invalid", "unknown"),
         ):
             with self.subTest(phase=phase):
                 directory = mock.MagicMock()
@@ -4146,6 +4147,8 @@ class SelectedStageRunnerTest(unittest.TestCase):
                 executor = None
                 if phase == "opaque_executor":
                     executor = mock.Mock(side_effect=staged_api.StageApiNotSent(code, "synthetic opaque claim"))
+                elif phase == "opaque_invalid_output":
+                    executor = mock.Mock(return_value=None)
                 args = self.args(stage_executor=executor, operation_key=f"selected-{phase}")
 
                 with (
@@ -4156,10 +4159,8 @@ class SelectedStageRunnerTest(unittest.TestCase):
                 ):
                     run_staged_workflow(self.store, **args, selected_context=self.selection())
 
-                self.assertEqual(caught.exception.code, code)
-                if executor is None:
-                    self.assertEqual(caught.exception.effect_outcome, effect)
-                else:
+                self.assertEqual((caught.exception.code, caught.exception.effect_outcome), (code, effect))
+                if executor is not None:
                     executor.assert_called_once()
                 self.assertEqual(process.call_count, int(phase in {"closed_gate_cleanup", "released_cleanup"}))
                 with Store(self.root / "state") as persisted:
@@ -4175,6 +4176,42 @@ class SelectedStageRunnerTest(unittest.TestCase):
                 )
                 if effect == "not_sent":
                     self.assertEqual(stage["reason"], code)
+
+    def test_selected_api_worker_packet_overflow_settles_before_launch(self):
+        from code_sensei import staged_api
+        from code_sensei.staged_runner import _ckpt_key
+
+        args = self.args(stage_executor=None)
+        exchange = staged_api._exchange
+
+        def enforce_worker_cap(provider, model, request, **kwargs):
+            # The approved API request fits. Its credential-bearing worker packet does not.
+            request_bytes = len(staged_api._encode(request))
+            self.assertLessEqual(request_bytes, 8192)
+            with mock.patch.object(staged_api, "_MAX_HTTP_PACKET_BYTES", request_bytes):
+                return exchange(provider, model, request, **kwargs)
+
+        with (
+            mock.patch.dict(os.environ, {"OPENAI_API_KEY": "synthetic-local-api-key"}),
+            mock.patch.object(staged_api, "_exchange", side_effect=enforce_worker_cap) as transport,
+            mock.patch.object(staged_api, "run_bounded") as process,
+            self.assertRaises(CodeSenseiError) as caught,
+        ):
+            run_staged_workflow(self.store, **args, selected_context=self.selection())
+
+        self.assertEqual((caught.exception.code, caught.exception.effect_outcome),
+                         ("stage_input_capacity", "not_sent"))
+        transport.assert_called_once()
+        process.assert_not_called()
+        with Store(self.root / "state") as reopened:
+            journal = reopened.setting(_ckpt_key(args["run_id"]))
+        stage = journal["stages"]["plan"]
+        self.assertEqual(
+            (stage["acknowledgment_state"], stage["effect_certainty"], stage["next_safe_action"], stage["dispatched"]),
+            ("not_sent", "not_sent", "hold", False),
+        )
+        self.assertEqual(stage["reason"], "stage_input_capacity")
+        self.assertEqual(journal["counters"]["model_calls"], 0)
 
     def test_selected_checkpoint_preserves_explicit_directory_grants(self):
         from dataclasses import replace
