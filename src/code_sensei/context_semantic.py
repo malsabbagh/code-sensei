@@ -7,6 +7,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
+from . import context_components, staged_evidence
 from .context_components import (
     _LABEL,
     _MAX_FILES,
@@ -16,12 +17,13 @@ from .context_components import (
     _Hold,
     _require,
     _selection,
-    _sources,
 )
 from .context_contracts import ContextRequest
 from .context_profiles import SelectionPlan
+from .core_snapshot import _root
 from .errors import CodeSenseiError
-from .validation import loads
+from .validation import MAX_DOCUMENT_BYTES, loads
+from .workspace import _git, isolated_git
 
 SCHEMA = "code.context-rank-replay/1"
 
@@ -98,6 +100,39 @@ def _candidates(rows, subject, required):
     return found
 
 
+def _pinned_sizes(root, tree, records):
+    """Verify the complete tree inventory and size blobs without loading their bodies."""
+    observed = staged_evidence.pinned_context_objects(root, tree, set(records))
+    _require(observed.keys() == records.keys(), "stale")
+    blobs = {}
+    for path, (mode, kind, oid) in observed.items():
+        _require(mode in (b"100644", b"100755") and kind == b"blob"
+                 and oid == records[path]["blob"].encode("ascii"), "stale")
+        blobs[path] = oid
+    if not blobs:
+        return {}
+
+    objects = set(blobs.values())
+    report = _git(root, "cat-file", "--batch-check=%(objectname) %(objecttype) %(objectsize)",
+                  data=b"\n".join(sorted(objects)) + b"\n", failure_code="git_source_mismatch")
+    sizes = {}
+    for line in report.stdout.splitlines():
+        fields = line.split()
+        _require(len(fields) == 3, "stale")
+        oid, kind, size = fields
+        _require(oid in objects and oid not in sizes and kind == b"blob" and size.isdigit(), "stale")
+        sizes[oid] = int(size)
+    _require(sizes.keys() == objects, "stale")
+    return {path: sizes[oid] for path, oid in blobs.items()}
+
+
+def _verified_source(root, path, record, size):
+    with isolated_git():
+        source = staged_evidence._read_source_blob(root, path, record["blob"], size, verify_oid=True)
+    _require(source["sha256"] == record["sha256"], "stale")
+    return source
+
+
 def _measure(measure_wire, sources):
     _require(measure_wire is not None, "measurement_unavailable")
     try:
@@ -125,14 +160,19 @@ def preview_ranking(
         _selection(subject, native, [*native.required_paths, *native.optional_paths])
         mandatory = set(native.required_paths)
         records = _candidates(rows, subject, mandatory)
-        # Ranking records carry byte identities and no source text. Read each
-        # authorized original through the same native pin verifier as components.
-        files = {path: {**entry, "spans": ()} for path, entry in records.items()}
-        sources = _sources(repository, subject, files)
-        sizes = {path: len(source["content"].encode()) for path, source in sources.items()}
+        tree = subject["base_tree"]
+        with isolated_git():
+            root = _root(repository, {"commit": subject["base_commit"], "tree": tree})
+            sizes = _pinned_sizes(root, tree, records)
+
+        verification_limit = min(staged_evidence.MAX_RETAINED_SOURCE_BYTES, context_components._MAX_VERIFY_BYTES)
         paths = list(native.required_paths)
         count = sum(sizes[path] for path in paths)
-        wire = _measure(measure_wire, [sources[path] for path in paths])
+        _require(count <= verification_limit and all(sizes[path] <= MAX_DOCUMENT_BYTES for path in paths),
+                 "capacity")
+        selected = [_verified_source(root, path, records[path], sizes[path]) for path in paths]
+        verified_bytes = count
+        wire = _measure(measure_wire, selected)
         budget = subject["budget"]
         if count > budget["max_source_bytes"] or wire > budget["max_input_bytes"]:
             return RankingPreview("hold", "capacity", required_count=len(mandatory),
@@ -141,15 +181,23 @@ def preview_ranking(
         for path, entry in records.items():
             if path in mandatory or not entry["score"] or len(paths) >= capacity:
                 continue
-            if count + sizes[path] > budget["max_source_bytes"]:
+            size = sizes[path]
+            if size > MAX_DOCUMENT_BYTES or count + size > budget["max_source_bytes"]:
                 continue
-            measured = _measure(measure_wire, [sources[name] for name in (*paths, path)])
+            # Charge every verified body, including candidates rejected by wire measurement.
+            _require(verified_bytes + size <= verification_limit, "capacity")
+            source = _verified_source(root, path, entry, size)
+            verified_bytes += size
+            measured = _measure(measure_wire, [*selected, source])
             if measured <= budget["max_input_bytes"]:
+                selected.append(source)
                 paths.append(path)
-                count += sizes[path]
+                count += size
                 wire = measured
         return RankingPreview(
             "selected", "verified_preview", tuple(paths), len(mandatory), len(records) - len(paths), count, wire,
         )
     except _Hold as error:
         return RankingPreview("hold", str(error))
+    except CodeSenseiError:
+        return RankingPreview("hold", "stale")
