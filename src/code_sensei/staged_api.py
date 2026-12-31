@@ -342,11 +342,12 @@ def _exchange(
                     owner_outcome = "not_sent"
                     if intent is not None:
                         _not_sent(exc.code, "The integrated API request did not pass the owned process gate.")
-                    if privacy_seal is not None:
-                        message = ("Outbound privacy verification refused the operation."
-                                   if exc.code.startswith("outbound_privacy_") else
-                                   "The staged API request did not pass the owned process gate.")
-                        raise StageApiNotSent(exc.code, message) from None
+                    # The process owner can prove a closed gate even for a
+                    # standalone request with no optional privacy binding.
+                    message = ("Outbound privacy verification refused the operation."
+                               if exc.code.startswith("outbound_privacy_") else
+                               "The staged API request did not pass the owned process gate.")
+                    raise StageApiNotSent(exc.code, message) from None
                 _held("The staged API request could not be settled.", code="stage_provider_failed")
             except OSError:
                 _held("The staged API request could not be settled.", code="stage_provider_failed")

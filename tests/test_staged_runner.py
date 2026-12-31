@@ -4186,6 +4186,8 @@ class SelectedStageRunnerTest(unittest.TestCase):
 
         for phase, code, effect in (
             ("staging", "stage_provider_staging_failed", "not_sent"),
+            ("closed_gate", "process_boundary_failed", "not_sent"),
+            ("uncertain_gate", "stage_provider_failed", "unknown"),
             ("closed_gate_cleanup", "stage_provider_cleanup_failed", "not_sent"),
             ("released_cleanup", "stage_provider_cleanup_failed", "unknown"),
             ("opaque_executor", "stage_provider_staging_failed", "unknown"),
@@ -4197,10 +4199,13 @@ class SelectedStageRunnerTest(unittest.TestCase):
                     directory.side_effect = OSError("synthetic staging failure")
                 else:
                     directory.return_value.__enter__.return_value = str(self.root)
-                    directory.return_value.__exit__.side_effect = OSError("synthetic cleanup failure")
+                    if phase in {"closed_gate_cleanup", "released_cleanup"}:
+                        directory.return_value.__exit__.side_effect = OSError("synthetic cleanup failure")
                 process = mock.Mock(return_value=_proc_result("200\n{}"))
-                if phase == "closed_gate_cleanup":
+                if phase in {"closed_gate", "closed_gate_cleanup"}:
                     process.side_effect = ProcessBoundaryError("synthetic closed gate", effect_outcome="not_sent")
+                elif phase == "uncertain_gate":
+                    process.side_effect = ProcessBoundaryError("synthetic uncertain gate", effect_outcome="uncertain")
                 executor = None
                 if phase == "opaque_executor":
                     executor = mock.Mock(side_effect=staged_api.StageApiNotSent(code, "synthetic opaque claim"))
@@ -4219,7 +4224,9 @@ class SelectedStageRunnerTest(unittest.TestCase):
                 self.assertEqual((caught.exception.code, caught.exception.effect_outcome), (code, effect))
                 if executor is not None:
                     executor.assert_called_once()
-                self.assertEqual(process.call_count, int(phase in {"closed_gate_cleanup", "released_cleanup"}))
+                self.assertEqual(process.call_count, int(phase in {
+                    "closed_gate", "uncertain_gate", "closed_gate_cleanup", "released_cleanup",
+                }))
                 with Store(self.root / "state") as persisted:
                     stage = persisted.setting(_ckpt_key(args["run_id"]))["stages"]["plan"]
                 if effect == "not_sent":
