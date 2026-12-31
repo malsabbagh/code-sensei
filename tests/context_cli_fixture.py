@@ -95,12 +95,17 @@ def make_fixture(root):
         ranker = FixtureRanker()
         result = context_plan(ContextTask(selected), repo=repo, base=base, stage=stage,
                               artifact=wire(snapshot), grant=grant, ranker=ranker, no_cache=True)
-        assert result.redacted()["status"] == ("ready" if stage == "ImplementationPlanner" else "provisional")
+        summary = result.redacted()
+        expected_status = "ready" if stage == "ImplementationPlanner" else "provisional"
+        if summary["status"] != expected_status:
+            raise AssertionError(f"{stage} fixture expected a {expected_status} preview")
         ranking = ranker.rank(ranker.seen[0])
-        assert ranking["optional"][0]["path"] == TEST
-        assert any(row["reason"] == "no_relevance" for row in ranking["exclusions"]) and DISTRACTOR in paths
+        if not ranking["optional"] or ranking["optional"][0]["path"] != TEST:
+            raise AssertionError(f"{stage} fixture did not rank the related test first")
+        if DISTRACTOR not in paths or not any(row["reason"] == "no_relevance" for row in ranking["exclusions"]):
+            raise AssertionError(f"{stage} fixture did not demonstrate a relevance exclusion")
         filename = "ranking.json" if stage == "ImplementationPlanner" else f"ranking-{stage}.json"
-        write(root, filename, {"request_digest": result.redacted()["request_digest"], "ranking": ranking})
+        write(root, filename, {"request_digest": summary["request_digest"], "ranking": ranking})
     return repo, base
 
 
