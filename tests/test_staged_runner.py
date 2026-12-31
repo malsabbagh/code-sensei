@@ -1432,6 +1432,69 @@ if stage == "Coder" and (Path(__file__).parent / "exit-nonzero").exists():
                 if disposition == "not_sent":
                     self.assertEqual(stage["reason"], code)
 
+    def test_standalone_privacy_api_uses_native_no_send_proof(self):
+        from code_sensei import staged_api, staged_runner
+        from code_sensei.outbound_privacy import outbound_privacy
+        from code_sensei.process import ProcessBoundaryError
+
+        repo, base = _init_repo(self.root)
+        route = {
+            "provider": "openai", "model": "gpt-6.2-sol",
+            "profile_id": staged_api.API_ROUTES["openai"].profile,
+            "qualified": True, "route_mode": "live_provider", "capabilities": ["plan", "edit", "review"],
+        }
+        config = {"schema": STAGE_CONFIG_SCHEMA_V2, "default_route": route}
+        backend = mock.Mock()
+        backend.sanitize.side_effect = lambda packet, *, native_action: packet
+        synthetic_secret = "sk-" + "SyntheticOnly" * 3
+
+        def dispatch_with_rendered_secret(*args, **kwargs):
+            render = kwargs["render_input"]
+            kwargs["render_input"] = lambda packet: render(packet) + "\n" + synthetic_secret
+            return staged_api.dispatch_stage_api(*args, **kwargs)
+
+        for scenario, code, effect, expected in (
+            ("screen", "sensitive_input", "not_sent", ("not_sent", "not_started", "not_sent", "hold", False)),
+            ("closed_gate", "runtime_lifecycle_unsupported", "not_sent",
+             ("not_sent", "not_started", "not_sent", "hold", False)),
+            ("uncertain_gate", "stage_provider_failed", "unknown",
+             ("dispatched_unacknowledged", "running", "unknown", "reconcile", True)),
+        ):
+            with self.subTest(scenario=scenario):
+                def owner_failure(*_args, on_spawn, **_options):
+                    if scenario == "uncertain_gate":
+                        on_spawn(_proc_result("").receipt)
+                    raise ProcessBoundaryError(
+                        "Synthetic owner failed.", code="runtime_lifecycle_unsupported",
+                        effect_outcome="not_sent" if scenario == "closed_gate" else "uncertain",
+                    )
+
+                run_id = str(uuid.uuid4())
+                dispatch = dispatch_with_rendered_secret if scenario == "screen" else staged_api.dispatch_stage_api
+                with (
+                    mock.patch.dict(os.environ, {"OPENAI_API_KEY": "synthetic-fixture-credential"}),
+                    mock.patch.object(staged_runner, "dispatch_stage_api", dispatch),
+                    mock.patch.object(staged_api, "run_bounded", side_effect=owner_failure) as owner,
+                    outbound_privacy(nullcontext(backend), require_clean=mock.Mock(return_value=None)),
+                    self.assertRaises(CodeSenseiError) as failure,
+                ):
+                    run_staged_workflow(
+                        self.store, repository=repo, base_commit=base, config=config,
+                        task=_task(), run_id=run_id, operation_key=f"api-no-send-{run_id}",
+                    )
+                self.assertEqual(owner.call_count, int(scenario != "screen"))
+                self.assertEqual((failure.exception.code, failure.exception.effect_outcome), (code, effect))
+                self.assertNotIn(synthetic_secret, failure.exception.message)
+                with Store(self.root / "state") as persisted:
+                    entry = persisted.setting(staged_runner._ckpt_key(run_id))["stages"]["plan"]
+                self.assertEqual(
+                    (entry["acknowledgment_state"], entry["execution_state"], entry["effect_certainty"],
+                     entry["next_safe_action"], entry["dispatched"]),
+                    expected,
+                )
+                if effect == "not_sent":
+                    self.assertEqual(entry["reason"], code)
+
     def test_native_cli_cleanup_failure_does_not_mask_proven_closed_gate(self):
         from code_sensei.process import ProcessBoundaryError
         from code_sensei.staged_cli import dispatch_stage_cli

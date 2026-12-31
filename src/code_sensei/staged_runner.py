@@ -80,7 +80,7 @@ from .staged_context_repair import (
     repair_diagnostic,
     validate_repair_selection,
 )
-from .staged_api import API_ROUTES, dispatch_stage_api, preflight_api_route
+from .staged_api import API_ROUTES, StageApiNotSent, dispatch_stage_api, preflight_api_route
 from .staged_api import _encode as _encode_api_request
 from .staged_api import _request as _build_api_request
 from .staged_cli import dispatch_stage_cli, preflight_cli_route
@@ -1848,6 +1848,8 @@ def _proven_stage_not_sent(
         return False
     if integration_enabled():
         return proven_no_dispatch(store, run_id, attempt_id)
+    if isinstance(exc, StageApiNotSent):
+        return True
     # The native API reports these failures as not_sent only before
     # dispatch or when the process owner proves the gate stayed closed.
     if privacy_enabled() and exc.code in {
