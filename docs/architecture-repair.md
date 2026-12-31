@@ -120,9 +120,11 @@ The planner, coder and self-reviewer receive the approved operation, owner,
 layer counts, limit and projected bound in the existing task goal. The
 worker's read and write scopes remain the one target file. The approved
 snapshot, finding, report, policy, mode and evidence file are bound to the
-run. Exact run replay rechecks the inputs and current Git source and
-returns zero new calls. Use `read` for offline history after sources or
-grants move. Omit both retry flags for new jobs to use the existing
+run. Exact run replay checks the original input bytes and approval digests
+and returns the retained result with zero new calls, even after expiry or
+checkout changes. Fresh admissions still check evidence, scope and route
+against the current source. Use `read` for offline history when the original
+input files are unavailable. Omit both retry flags for new jobs to use the existing
 standalone repair workflow. This adapter and its conformance tests work
 without installing another package.
 

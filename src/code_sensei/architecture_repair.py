@@ -166,7 +166,7 @@ def require_repair_coverage(view):
 
 
 def _retry_selection(args):
-    """The file is an explicit product-local adapter for immutable authorized facts."""
+    """Read the selected evidence and its identity without checking freshness."""
     mode = getattr(args, "retry_mode", None)
     path = getattr(args, "retry_evidence", None)
     if mode is None and path is None:
@@ -179,7 +179,6 @@ def _retry_selection(args):
         evidence, raw = document(path)
     except OSError:
         require(False, "architecture_retry_evidence_required")
-    validate_selected_evidence(evidence)
     return mode, evidence, raw
 
 
@@ -192,6 +191,8 @@ _CLARIFY = frozenset({
 
 def prepare(args):
     selection = _retry_selection(args)
+    if selection is not None:
+        validate_selected_evidence(selection[1])
     try:
         view = preview(args, retry_selection=selection) if selection else preview(args)
     except CodeSenseiError as exc:
@@ -469,10 +470,8 @@ def execute(store, args):
         if prior:
             if prior["input_digest"] != input_digest:
                 raise CodeSenseiError("operation_key_conflict", "The approved repair inputs changed.", exit_code=4)
-            if getattr(args, "retry_mode", None) is not None:
-                current = prepare(args)
-                require(h(current) == prior["preview_sha256"], "architecture_reapproval_required")
-                _require_selected_approval(current, args)
+            # The reserved digest binds the original inputs and approvals.
+            # Historical replay verifies the retained blobs, without preparing a new dispatch.
             return read(store, args.key)
         view = prepare(args)
         if view.get("state") in ("held", "no_change"):
