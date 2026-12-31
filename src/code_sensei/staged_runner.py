@@ -1840,17 +1840,36 @@ def _invoke_stage(
     return result
 
 
+def _proven_stage_not_sent(
+    store: Any, run_id: str, attempt_id: str, exc: CodeSenseiError, *,
+    native_dispatch: bool, standalone_codes: tuple[str, ...] = (),
+) -> bool:
+    if not native_dispatch or exc.effect_outcome != "not_sent":
+        return False
+    if integration_enabled():
+        return proven_no_dispatch(store, run_id, attempt_id)
+    # The native API reports these privacy codes as not_sent only before
+    # dispatch or when the process owner proves the gate stayed closed.
+    if privacy_enabled() and exc.code in {
+        "outbound_privacy_capacity", "outbound_privacy_changed", "outbound_privacy_grant_changed",
+        "outbound_privacy_rejected", "outbound_privacy_unavailable", "sanitization_rejected",
+    }:
+        return True
+    return exc.code in standalone_codes
+
+
 def _invoke_committed_stage(store: Any, journal: dict, checkpoint: str, **kwargs: Any) -> dict:
     try:
         return _invoke_stage(**kwargs)
     except CodeSenseiError as exc:
-        if integration_enabled() and exc.effect_outcome == "not_sent":
-            if not proven_no_dispatch(store, journal["run_id"], kwargs["attempt_id"]):
-                raise CodeSenseiError(exc.code, exc.message, exit_code=exc.exit_code, effect_outcome="unknown") from None
+        if _proven_stage_not_sent(store, journal["run_id"], kwargs["attempt_id"], exc,
+                                  native_dispatch=kwargs["stage_executor"] is None):
             current = journal["stages"][checkpoint]
             _ckpt_record(store, journal, checkpoint, workspace_stage_id=current["workspace_stage_id"],
                          acknowledgment_state="not_sent", execution_state="not_started", effect_certainty="not_sent",
                          next_safe_action="hold", dispatched=False, extra={"reason": exc.code})
+        elif integration_enabled() and exc.effect_outcome == "not_sent":
+            raise CodeSenseiError(exc.code, exc.message, exit_code=exc.exit_code, effect_outcome="unknown") from None
         raise
 
 
@@ -3188,14 +3207,9 @@ def _execute_advisory_stage(
             extra_lims = []
             was_dispatched = True
         except CodeSenseiError as exc:
-            # Admit only the built-in pre-dispatch refusal contract. A generic
-            # provider failure or callback error is not native no-send evidence,
-            # even if the exception carries the default not_sent disposition.
-            proven_not_sent = (
-                stage_executor is None
-                and exc.effect_outcome == "not_sent"
-                and (proven_no_dispatch(store, journal["run_id"], attempt_id) if integration_enabled()
-                     else exc.code in {"stage_route_unavailable", "sanitization_rejected"})
+            proven_not_sent = _proven_stage_not_sent(
+                store, journal["run_id"], attempt_id, exc, native_dispatch=stage_executor is None,
+                standalone_codes=("stage_route_unavailable", "sanitization_rejected"),
             )
             if proven_not_sent and stage_spec["optional"] and exc.code == "stage_route_unavailable":
                 adv_wire = {
@@ -3215,8 +3229,8 @@ def _execute_advisory_stage(
                 was_dispatched = False
             else:
                 if proven_not_sent:
-                    checkpoint("not_sent", "not_started", "not_sent", "hold" if integration_enabled() else "resume",
-                               dispatched=False)
+                    action = "hold" if integration_enabled() or privacy_enabled() else "resume"
+                    checkpoint("not_sent", "not_started", "not_sent", action, dispatched=False)
                 elif exc.effect_outcome == "not_sent":
                     raise CodeSenseiError(
                         exc.code, exc.message, exit_code=exc.exit_code, effect_outcome="unknown",

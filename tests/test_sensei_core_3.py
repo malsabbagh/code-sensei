@@ -7,6 +7,7 @@ import io
 import json
 import os
 from pathlib import Path
+import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -17,6 +18,7 @@ from code_sensei import autofix, local_provider_runtime, staged_api, staged_cli,
 from code_sensei.autofix_contract import load_request
 from code_sensei.errors import CodeSenseiError
 from code_sensei.outbound_privacy import outbound_privacy
+from code_sensei.persona_workflow import ADVISORY_KIND, DEFAULT_RECIPE_ID, OVERLAY_SCHEMA
 from code_sensei.session_sharing import SessionOwnershipRegistry, SharingLedger, SharingPolicy, export_selected
 from code_sensei.staged_runner import _live_cache_key, reconcile_staged_workflow, run_staged_workflow
 from code_sensei.staged_workflow import STAGE_CONFIG_SCHEMA_V2
@@ -324,23 +326,81 @@ class FinalPrivacyTests(unittest.TestCase):
             autofix_owner.assert_not_called()
 
     def test_downgrade_of_interrupted_stage_is_refused(self):
-        root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="cs-privacy-downgrade-")))
+        store, args = self.interrupted_workflow()
+        screen = _Screen()
+        screen.sanitize = mock.Mock(side_effect=ValueError(EMAIL))
+        with mock.patch.object(staged_api, "run_bounded") as owner:
+            with outbound_privacy(screen, require_clean=screen.clean), self.assertRaises(CodeSenseiError) as caught:
+                run_staged_workflow(store, **args)
+            self.assertEqual(caught.exception.code, "outbound_privacy_unavailable")
+            self.assertEqual(caught.exception.effect_outcome, "not_sent")
+            for operation in (run_staged_workflow, reconcile_staged_workflow):
+                with self.assertRaises(CodeSenseiError) as caught:
+                    operation(store, **args)
+                self.assertEqual(caught.exception.code, "outbound_privacy_recovery_required")
+            with outbound_privacy(_Screen(), require_clean=_Screen.clean), self.assertRaises(CodeSenseiError) as caught:
+                run_staged_workflow(store, **args)
+            self.assertEqual(caught.exception.code, "outbound_privacy_recovery_required")
+            owner.assert_not_called()
+        self.assert_stage_dispatch(store, args, "plan", ("not_sent", "not_started", "not_sent", "hold", False))
+
+    def interrupted_workflow(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="cs-privacy-interrupted-")))
         repo, base = _init_repo(root)
         store = self.enterContext(Store(root / "state"))
         route = {"provider": "openai", "model": MODELS["openai"], "profile_id": staged_api.API_ROUTES["openai"].profile,
                  "qualified": True, "route_mode": "live_provider", "capabilities": ["plan", "edit", "review"]}
         args = dict(repository=repo, base_commit=base, config={"schema": STAGE_CONFIG_SCHEMA_V2, "default_route": route},
                     task=_task(), run_id=str(uuid.uuid4()), operation_key="protected-interrupted")
-        screen = _Screen()
-        screen.sanitize = mock.Mock(side_effect=ValueError(EMAIL))
-        with mock.patch.object(staged_api, "run_bounded") as owner:
-            with outbound_privacy(screen, require_clean=screen.clean), self.assertRaises(CodeSenseiError):
+        return store, args
+
+    def assert_stage_dispatch(self, store, args, key, expected):
+        stage = store.setting(staged_runner._ckpt_key(args["run_id"]))["stages"][key]
+        self.assertEqual((stage["acknowledgment_state"], stage["execution_state"], stage["effect_certainty"],
+                          stage["next_safe_action"], stage["dispatched"]), expected)
+
+    def test_advisory_privacy_revocation_at_owned_process_gate_records_not_sent(self):
+        store, args = self.interrupted_workflow()
+        args["overlay"] = {
+            "schema": OVERLAY_SCHEMA, "recipe": DEFAULT_RECIPE_ID,
+            "add": [{"id": "privacy-advice", "kind": ADVISORY_KIND, "before": "ImplementationPlanner",
+                     "reads": ["prepared.acceptance"], "deliver_to": "ImplementationPlanner.advice",
+                     "optional": True, "route": dict(args["config"]["default_route"],
+                                                    capabilities=["structured_output"])}],
+        }
+        allowed = True
+        run_bounded = staged_api.run_bounded
+
+        def revoke_before_gate(_argv, **kwargs):
+            nonlocal allowed
+            allowed = False
+            # Exercise the real owner with an inert local target in place of the HTTP worker.
+            return run_bounded([sys.executable, "-I", "-B", "-c", "raise SystemExit(99)"], **kwargs)
+
+        with mock.patch.object(staged_api, "run_bounded", side_effect=revoke_before_gate) as owner, \
+                outbound_privacy(_Screen(), require_clean=_Screen.clean, authorize=lambda _c, _d: allowed):
+            with self.assertRaises(CodeSenseiError) as caught:
                 run_staged_workflow(store, **args)
-            for operation in (run_staged_workflow, reconcile_staged_workflow):
-                with self.assertRaises(CodeSenseiError) as caught:
-                    operation(store, **args)
-                self.assertEqual(caught.exception.code, "outbound_privacy_recovery_required")
-            owner.assert_not_called()
+            self.assertEqual(caught.exception.code, "outbound_privacy_grant_changed")
+            self.assertEqual(caught.exception.effect_outcome, "not_sent")
+            owner.assert_called_once()
+        key = staged_runner._advisory_stage_key("privacy-advice", 0)
+        self.assert_stage_dispatch(store, args, key, ("not_sent", "not_started", "not_sent", "hold", False))
+
+    def test_post_send_privacy_refusal_keeps_dispatch_uncertain(self):
+        store, args = self.interrupted_workflow()
+        peer = _HTTP(lambda _body: {"summary": EMAIL})
+        with mock.patch.object(staged_api, "run_bounded", side_effect=peer.run), \
+                outbound_privacy(_Screen(), require_clean=_Screen.clean):
+            with self.assertRaises(CodeSenseiError) as caught:
+                run_staged_workflow(store, **args)
+            self.assertEqual(caught.exception.code, "outbound_privacy_rejected")
+            self.assertEqual(caught.exception.effect_outcome, "unknown")
+            with self.assertRaises(CodeSenseiError) as retry:
+                run_staged_workflow(store, **args)
+            self.assertEqual(retry.exception.code, "outbound_privacy_recovery_required")
+        self.assertEqual(len(peer.requests), 1)
+        self.assert_stage_dispatch(store, args, "plan", ("dispatched_unacknowledged", "running", "unknown", "reconcile", True))
 
 
 class FinalHandoffTests(unittest.TestCase):
