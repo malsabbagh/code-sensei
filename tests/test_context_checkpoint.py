@@ -37,7 +37,7 @@ class Crash(Exception):
     pass
 
 
-def stage_admission(repo, native):
+def stage_admission(repo, native, *, overlay_digest=None):
     subject = native.envelope["subject"]
     planner_or_coder = native.stage in ("ImplementationPlanner", "Coder")
     paths = ["app.py"] if planner_or_coder else []
@@ -52,7 +52,8 @@ def stage_admission(repo, native):
                   "snapshot_digest": "e" * 64},
         "read_scopes": paths, "required_reads": paths, "write_scopes": paths, "candidates": paths,
         "edit_targets": [{"path": path, "operation": "modify"} for path in paths],
-        "include_hints": [], "input_refs": [], "allow_partial": False,
+        "include_hints": [], "allow_partial": False,
+        "input_refs": [{"port": "advisory.overlay", "digest": overlay_digest}] if overlay_digest else [],
     })
     sources = read_exact_pinned_sources(repo, native.base_tree, set(paths), max_source_bytes=65536,
                                         expected_blobs={})
