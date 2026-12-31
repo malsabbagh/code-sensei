@@ -138,6 +138,7 @@ class ContextQualificationDependencyTests(unittest.TestCase):
             "mode": "full",
             "benchmark": stable,
             "controls": {control: {"passed": True} for control in qualification._REQUIRED_CONTROLS["full"]},
+            "finalized_wire_hex": {row["id"]: wire.hex() for row in stable["cases"] if row["id"] not in holds},
             "native": {
                 case: {
                     "regressions": [], "status": "hold" if case in holds else "ready", "reasons": holds.get(case, []),

@@ -766,7 +766,13 @@ class ContextQualificationTests(unittest.TestCase):
                 },
             })
             mismatch, denied, accepted = verifier.call_args_list
-            self.assertEqual(mismatch.args, (raw,))
+            mismatched = json.loads(mismatch.args[0])
+            mismatch_pin = mismatched.pop("digest")
+            self.assertEqual(mismatch_pin, hashlib.sha256(wire(mismatched)).hexdigest())
+            self.assertEqual(mismatch.kwargs["grant"], grant | {"snapshot_digest": mismatch_pin})
+            self.assertNotEqual(mismatched["scope_digest"], grant["scope_digest"])
+            self.assertEqual(mismatched | {"digest": snapshot["digest"], "scope_digest": snapshot["scope_digest"]},
+                             snapshot)
             remaining = sorted(set(grant["paths"][repository]) - {path})
             for call, facts in ((denied, snapshot["facts"]),
                                 (accepted, [fact for fact in snapshot["facts"] if fact["path"] != path])):
