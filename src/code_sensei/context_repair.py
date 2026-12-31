@@ -221,7 +221,8 @@ def native_failure(
         expected, observed = report["expected"], report["observed"]
         anchor = observed.get("location") if type(observed) is dict else None
         if type(anchor) is dict:
-            location = anchor
+            # An explicit path still has to pass normal path and scope checks.
+            location.update(anchor)
         assertion_fingerprint = _assertion_fingerprint(check["outcome_ids"], location, expected, observed)
     elif diagnostic_kind != "unittest_assertion_failure":
         _refuse("repair_failure_unsupported")

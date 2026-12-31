@@ -264,6 +264,31 @@ class RepairEvidenceTests(unittest.TestCase):
                     peer_failure(store, SUBJECT, reference)
                 self.assertEqual(problem.exception.code, "repair_receipt_missing")
 
+    def test_assertion_location_uses_check_path_only_when_report_path_is_omitted(self):
+        for fields, expected_path, reason in (
+            ({}, "test_gateway.py", None),
+            ({"path": "gateway.py"}, "gateway.py", None),
+            ({"path": None}, None, "repair_source_location_required"),
+            ({"path": "../out-of-scope.py"}, None, "repair_source_location_required"),
+            ({"path": "out-of-scope.py"}, "out-of-scope.py", "repair_scope_denied"),
+        ):
+            with self.subTest(fields=fields):
+                obs, sha, read = _native(observed={
+                    "count": 2,
+                    "location": {"assertion_id": "gateway.retry-count", "line": 8, **fields},
+                })
+                failure = native_failure(
+                    SUBJECT, obs, diagnostic_sha256=sha, diagnostic_kind="assertion_report",
+                    read_blob=read, fallback_path="test_gateway.py",
+                )
+                self.assertEqual((failure.path, failure.line), (expected_path, 8))
+                decision = _repair(failures=(failure,))
+                if reason is None:
+                    self.assertEqual(decision.status, "ready")
+                    self.assertEqual(decision.anchor_paths, (expected_path,))
+                else:
+                    self.assertEqual((decision.status, decision.reason), ("hold", reason))
+
     def test_native_rejects_unsupported_schema_and_invalid_blob(self):
         obs, sha, read = _native(schema="other-schema/1")
         with self.assertRaises(CodeSenseiError) as problem:
