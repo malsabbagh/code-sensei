@@ -141,6 +141,28 @@
               "$ref": "#/$defs/sha"
             }
           }
+        },
+        "else": {
+          "if": {
+            "properties": {
+              "disposition": {
+                "const": "missing"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "coverage": {
+                "const": "unavailable"
+              },
+              "sha256": {
+                "type": "null"
+              },
+              "bytes": {
+                "const": 0
+              }
+            }
+          }
         }
       }
     },

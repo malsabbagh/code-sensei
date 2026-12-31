@@ -111,21 +111,22 @@ class ContextCliTests(unittest.TestCase):
         self.assertFalse(index.exists())
 
     def test_preexisting_explicit_coverage_plan_still_validates(self):
-        from code_sensei import context_operations
+        # Emitted by `context plan` at de9b5141f157b00787f0ce81a9971ebccd43cad8
+        # using make_fixture's full task and the ImplementationPlanner stage.
+        fixture = Path(__file__).parent / "fixtures" / "context-v1" / "explicit-coverage-plan.json"
+        self.manifest.write_bytes(fixture.read_bytes())
+        self.manifest.chmod(0o400)
+        saved = json.loads(self.manifest.read_bytes())
+        self.assertNotIn("source_coverage_encoding", saved["operator"])
 
-        packet = context_operations._packet
-        with patch.object(context_operations, "_packet",
-                          side_effect=lambda request, task: packet(request, task, compact_coverage=False)):
-            old = context_plan(self.task("full"), repo=self.repo, base=self.base, stage=STAGE)
-        saved = old.manifest.to_document()
-        del saved["operator"]["source_coverage_encoding"]
-        saved["digest"] = digest(saved)
-        legacy = ContextPlanManifest(saved)
-        verified = context_validate(legacy, self.task("full"), repo=self.repo, base=self.base)
-        current = context_plan(self.task("full"), repo=self.repo, base=self.base, stage=STAGE)
+        with patch("code_sensei.context_operations.select_context", side_effect=AssertionError("validation reselected")):
+            verified = self.validate_cli()["data"]
         self.assertTrue(verified["validated"])
-        self.assertEqual(old.redacted()["coverage"], current.redacted()["coverage"])
-        self.assertLess(current.redacted()["sizing"]["input_bytes"], verified["sizing"]["input_bytes"])
+        self.assertEqual(verified["manifest_digest"], saved["digest"])
+        self.assertEqual(verified["sizing"], saved["operator"]["sizing"])
+        current = context_plan(self.task("full"), repo=self.repo, base=self.base, stage=STAGE).redacted()
+        self.assertEqual(current["coverage"], verified["coverage"])
+        self.assertLess(current["sizing"]["input_bytes"], verified["sizing"]["input_bytes"])
 
     def test_selected_plan_uses_snapshot_and_only_approved_rules(self):
         result = self.plan_cli("selected", STAGE, *self.opt_in(), "--ranking", self.scratch / "ranking.json")["data"]
