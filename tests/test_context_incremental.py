@@ -297,6 +297,25 @@ class ContextIncrementalTests(unittest.TestCase):
         self.assertEqual(client.calls, [])
         self.assertEqual(self.manifest.to_document(), old)
 
+    def test_malformed_impact_callable_falls_back_to_verified_cold_selection(self):
+        self.apply("Revise gateway", {"gateway.py": INITIAL["gateway.py"] + "# new behavior\n"})
+        request, raw, grant = self.projection()
+        cold = self.cold_manifest(request, raw, grant)
+
+        def wrong_signature():
+            self.fail("incompatible adapter should not enter its body")
+
+        for method in (None, wrong_signature):
+            with self.subTest(method=method):
+                client = FixtureImpact()
+                client.impact = method
+                chooser = Mock(side_effect=self.rows)
+                result = self.refresh(request, raw, grant, client=client, select=chooser)
+                chooser.assert_called_once_with(request, impact=None)
+                self.assertEqual((result.status, result.reasons), ("cold_selected", ("impact_unavailable",)))
+                self.assertEqual(result.manifest, cold)
+                self.assertEqual(result.changed_required_reads, ("gateway.py",))
+
     def test_identity_changes_or_forged_fresh_evidence_cannot_replace_a_plan(self):
         request, raw, grant = self.projection(stage="ImplementationPlanner", write_scopes=[], edit_targets=[])
         chooser = Mock(return_value=[{"path": "other.py", "disposition": "selected"}])

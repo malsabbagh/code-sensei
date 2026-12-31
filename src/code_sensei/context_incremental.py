@@ -153,8 +153,11 @@ def _index_impact(
     changed = {path for path in allowed if old.get(path) != new.get(path)}
     query = ImpactQuery(base, target, access)
     try:
-        report = client.impact(deepcopy(query))
-    except (AttributeError, CodeSenseiError, OSError, ValueError):
+        impact = getattr(client, "impact", None)
+        if not callable(impact):
+            return "impact_unavailable", None, changed
+        report = impact(deepcopy(query))
+    except (AttributeError, CodeSenseiError, OSError, TypeError, ValueError):
         return "impact_unavailable", None, changed
     reason, checked = _checked_impact(report, query, allowed, changed)
     return reason, checked, changed

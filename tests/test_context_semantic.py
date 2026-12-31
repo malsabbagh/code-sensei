@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 import test_context_components as component_tests
 
+from code_sensei import staged_evidence
 from code_sensei.context_contracts import ContextRequest
 from code_sensei.context_semantic import preview_ranking
 
@@ -58,11 +59,89 @@ class SemanticControls(unittest.TestCase):
         outdated = {**self.record, "schema": "code.context-rank-replay/0"}
         self.assertEqual(self.preview(outdated).reason, "incompatible")
 
+    def test_ineligible_optional_bodies_do_not_consume_verification_allowance(self):
+        required_bytes = len(SOURCES[ENTRY].encode())
+        for condition in ("zero_score", "item_budget", "source_budget"):
+            with self.subTest(condition=condition):
+                budget = dict(self.fixture.subject["budget"])
+                if condition == "source_budget":
+                    budget["max_source_bytes"] = required_bytes
+                elif condition == "item_budget":
+                    budget["max_evidence_items"] = 1
+                subject = ContextRequest.seal({**self.fixture.subject, "budget": budget})
+                native = replace(self.fixture.native, request_digest=subject.to_document()["digest"],
+                                 optional_paths=())
+                rows = [
+                    {**row, "score": 0} if condition == "zero_score" else row
+                    for row in self.record["candidates"]
+                ]
+                record = {**self.record, "request": native.request_digest,
+                          "candidates": sorted(rows, key=lambda row: (-row["score"], row["path"]))}
+                raw, pin = self.evaluation.receipt(record)
+                with (
+                    patch("code_sensei.context_components._MAX_VERIFY_BYTES", required_bytes),
+                    patch.object(staged_evidence, "_read_source_blob", wraps=staged_evidence._read_source_blob) as read,
+                ):
+                    preview = preview_ranking(
+                        subject, repository=self.fixture.repo, native=native, raw=raw, pin=pin,
+                        measure_wire=lambda rows: sum(len(row["content"].encode()) for row in rows),
+                    )
+                self.assertEqual((preview.status, preview.paths, preview.omitted_count),
+                                 ("selected", (ENTRY,), 1))
+                self.assertEqual([call.args[1] for call in read.call_args_list], [ENTRY])
+                self.assertTrue(read.call_args.kwargs["verify_oid"])
+
+    def test_ranking_still_requires_every_tree_oid_and_verified_selected_hashes(self):
+        for path, field, optional_score in (
+            (LIBRARY, "blob", 0), (ENTRY, "sha256", 0), (LIBRARY, "sha256", 9),
+        ):
+            with self.subTest(path=path, field=field):
+                rows = []
+                for row in self.record["candidates"]:
+                    modified = {**row, "score": optional_score if row["path"] == LIBRARY else 0}
+                    if row["path"] == path:
+                        modified[field] = "0" * len(row[field])
+                    rows.append(modified)
+                record = {**self.record, "candidates": sorted(rows, key=lambda row: (-row["score"], row["path"]))}
+                result = self.preview(record)
+                self.assertEqual((result.status, result.reason, result.paths), ("hold", "stale", ()))
+
+    def test_wire_rejected_body_still_counts_toward_verification_ceiling(self):
+        from evaluation.fixtures import git
+
+        peer, content = "src/peer.ts", "export const peer = 42;\n"
+        repo = self.fixture.repo
+        (repo / peer).write_text(content, encoding="utf-8")
+        git(repo, "add", "--", peer)
+        git(repo, "commit", "--quiet", "-m", "Add synthetic peer")
+        commit, tree = git(repo, "rev-parse", "HEAD", "HEAD^{tree}").decode().splitlines()
+        request = ContextRequest.seal({
+            **self.fixture.subject, "base_commit": commit, "base_tree": tree, "candidates": [*PATHS, peer],
+        })
+        native = replace(self.fixture.native, request_digest=request.to_document()["digest"])
+        evidence = tuple(self.benchmark.Evidence(path, text) for path, text in {**SOURCES, peer: content}.items())
+        record = self.evaluation.pin_ranking("semantic", request, evidence, {ENTRY}, {LIBRARY: 9, peer: 8})
+        raw, pin = self.evaluation.receipt(record)
+        ceiling = sum(len(SOURCES[path].encode()) for path in PATHS)
+
+        def measure(rows):
+            if rows[-1]["path"] == LIBRARY:
+                return 4097
+            return sum(len(row["content"].encode()) for row in rows)
+
+        with (
+            patch("code_sensei.context_components._MAX_VERIFY_BYTES", ceiling),
+            patch.object(staged_evidence, "_read_source_blob", wraps=staged_evidence._read_source_blob) as read,
+        ):
+            result = preview_ranking(request, repository=repo, native=native, raw=raw, pin=pin, measure_wire=measure)
+        self.assertEqual((result.status, result.reason, result.paths), ("hold", "capacity", ()))
+        self.assertEqual([call.args[1] for call in read.call_args_list], [ENTRY, LIBRARY])
+
     def test_scope_hidden_candidate_and_stale_revision_hold_without_reads(self):
         hidden = {**self.record, "candidates": [
             {**self.record["candidates"][0], "path": "separate/outside.ts"}, self.record["candidates"][1],
         ]}
-        with patch("code_sensei.context_semantic._sources") as read:
+        with patch("code_sensei.context_semantic._pinned_sizes") as read:
             result = self.preview(hidden)
         self.assertEqual(result.reason, "scope_denied")
         self.assertNotIn("separate/outside.ts", repr(result))
