@@ -14,6 +14,7 @@ import sys
 import tempfile
 import time
 import unittest
+from datetime import datetime, timezone
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
@@ -21,8 +22,9 @@ from unittest.mock import patch
 
 from code_sensei.architecture_evidence import audit, h, sha, validators
 from code_sensei.architecture_observation import _build_receipt, _qa_row, _qa_transition, _review
-from code_sensei.architecture_repair import fingerprint
+from code_sensei.architecture_repair import command, fingerprint
 from code_sensei.architecture_retry import RETRY_EVIDENCE_SCHEMA, retry_finding_id
+from code_sensei.cli import parser
 from code_sensei.errors import CodeSenseiError
 from code_sensei.store import Store
 from code_sensei.story_routing import read_story_routing
@@ -1033,7 +1035,23 @@ class R6RetryAmplificationPilotTests(unittest.TestCase):
         self.assertEqual(git(repo, "status", "--porcelain"), "")
         read = self.cli("read", "--key", plan["key"])
         self.assertEqual(read["retry_feasibility"], rejected["retry_feasibility"])
-        self.assertEqual(self.cli("run", *partial_run, ok=False)["new_model_calls"], 0)
+        args = parser().parse_args([
+            "--state-dir", str(self.state), "architecture-repair", "run", *partial_run,
+        ])
+        # Advance the admission clock without editing the original evidence bytes.
+        with patch("code_sensei.architecture_retry.datetime") as clock:
+            clock.now.return_value = datetime(2100, 1, 1, tzinfo=timezone.utc)
+            self.assertEqual(command(args), read)
+            changed_grant = copy.copy(args)
+            changed_grant.approve_partial = h("changed-partial-grant")
+            with self.assertRaises(CodeSenseiError) as conflict:
+                command(changed_grant)
+            self.assertEqual(conflict.exception.code, "operation_key_conflict")
+            new_attempt = copy.copy(args)
+            new_attempt.key = "fresh-expired-case"
+            with self.assertRaises(CodeSenseiError) as expired:
+                command(new_attempt)
+            self.assertEqual(expired.exception.code, "architecture_retry_evidence_expired")
         self.assertEqual(self.calls.read_text().splitlines(), [item["stage"] for item in inputs])
 
     def test_selected_aligned_unknown_and_missing_peer_are_distinct(self):
@@ -1499,10 +1517,11 @@ class R6RetryAmplificationPilotTests(unittest.TestCase):
                          "operation_key_conflict")
         self.selection(req, rep)
         (repo / "service.py").write_text(SERVICE_FIXED_PY)
-        self.assertEqual(self.cli("run", *run_flags, "--approve", approved["approval_sha256"], ok=False)["code"],
-                         "provider_task_repository_dirty")
+        dirty_replay = self.cli("run", *run_flags, "--approve", approved["approval_sha256"])
+        self.assertEqual(dirty_replay, dict(result, replayed=True, new_model_calls=0))
+        self.assertEqual(self.cli("preview", *run_flags, ok=False)["code"], "provider_task_repository_dirty")
         (repo / "service.py").write_bytes(subprocess.check_output(["git", "-C", str(repo), "show", "HEAD:service.py"]))
-        self.assertEqual(self.cli("read", "--key", "r6-pilot")["new_model_calls"], 0)
+        self.assertEqual(self.cli("read", "--key", "r6-pilot"), dirty_replay)
         self.assertEqual(self.calls.read_text().splitlines(), ["ImplementationPlanner", "Coder", "SelfReviewer"])
 
         # Source repo untouched; candidate repo changed ONLY service.py.
