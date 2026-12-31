@@ -29,6 +29,7 @@ _GAPS = frozenset({
     "fact_limit", "graph_limit", "file_limit", "unavailable_document_target", "unavailable_document",
     "unavailable_scope", "invalid_pin", "invalid_tree", "git_unavailable", "ambiguous_import",
     "unresolved_import", "ambiguous_call", "unresolved_call", "ambiguous_module", "ambiguous_symbol",
+    "dynamic_reference", "missing_peer",
 })
 _SHA = re.compile(r"[0-9a-f]{64}")
 _SYMBOL = re.compile(r"(?:[A-Za-z_]\w*\.)+[A-Za-z_]\w*", re.ASCII)

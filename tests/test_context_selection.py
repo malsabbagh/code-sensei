@@ -155,6 +155,26 @@ class ContextSelectionTests(unittest.TestCase):
                                             signals=self.signals, graph_identity=GRAPH, ranker=self.ranker)
         self.assertFalse(projected.redacted()["hold"])
 
+    def test_native_graph_diagnostics_preserve_scope_and_mandatory_holds(self):
+        def diagnostics(reply):
+            key = reply["required"][0]["id"]
+            reply["gaps"] = [{"code": code, "file": key, "fact": "e" * 64}
+                             for code in ("dynamic_reference", "missing_peer")]
+
+        baseline = self.select()
+        selected = self.select(ranker=FixtureRanker(diagnostics))
+        self.assertEqual(selected.redacted()["gaps"], ["dynamic_reference", "missing_peer"])
+        self.assertFalse(selected.redacted()["hold"])
+        self.assertEqual(selected.required_paths, baseline.required_paths)
+        self.assertEqual(selected.optional_paths, baseline.optional_paths)
+        self.assertNotEqual(selected.identity, baseline.identity)
+
+        def unavailable(reply):
+            diagnostics(reply)
+            reply["gaps"].append({"code": "mandatory_unavailable", "file": "", "fact": ""})
+
+        self.assertTrue(self.select(ranker=FixtureRanker(unavailable)).redacted()["hold"])
+
     def test_invalid_responses_fail_closed(self):
         def omit_required(reply):
             omissions = reply["required"].pop()
@@ -172,6 +192,8 @@ class ContextSelectionTests(unittest.TestCase):
             lambda reply: reply["optional"][0].update(evidence_digest="f" * 64),
             lambda reply: reply["optional"][0].update(reasons=["unknown"]),
             lambda reply: reply["optional"][0]["scores"].update(test=-1),
+            lambda reply: reply.update(gaps=[{"code": "unknown", "file": "", "fact": ""}]),
+            lambda reply: reply.update(gaps=[{"code": "missing_peer", "file": "a" * 64, "fact": ""}]),
             lambda reply: reply.update(ordered_ids=reply["ordered_ids"][::-1]),
         ):
             with self.subTest(attack=attack), self.assertRaises(CodeSenseiError) as error:
