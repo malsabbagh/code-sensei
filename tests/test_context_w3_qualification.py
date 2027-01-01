@@ -6,10 +6,12 @@ import copy
 import hashlib
 import io
 import json
+import subprocess
 import tempfile
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 
 def load_tests(_loader, tests, _pattern):
@@ -101,6 +103,16 @@ def _sample_row(*, platform: str = "macos", route: str = "offline", scenario: st
     }
 
 
+def _full_platform_rows(platform: str) -> list[dict]:
+    from evaluation.w3_qualification import SCENARIOS, SUPPORTED_ROUTES
+
+    return [
+        _sample_row(platform=platform, route=route, scenario=scenario)
+        for route in SUPPORTED_ROUTES
+        for scenario in SCENARIOS
+    ]
+
+
 def _sample_builds() -> dict:
     return {
         "sensei-core": {"version": "0.1.0", "revision": "1" * 40, "sha256": "a" * 64},
@@ -125,6 +137,39 @@ def _sample_projection() -> dict:
     }
 
 
+def _sample_report(platform: str, rows: list[dict], builds: dict, *, status: str = "passed",
+                   scope: str = "complete", manifest_sha: str = "7" * 64) -> dict:
+    from evaluation.w3_qualification import SCENARIOS, SUPPORTED_ROUTES, digest
+
+    return {
+        "schema": "sensei.code.w3-qualification-report/1",
+        "product": "code-sensei",
+        "qualification": 195,
+        "qualification_scope": scope,
+        "evidence": "installed_offline",
+        "status": status,
+        "dispatch_authority": False,
+        "scenario_manifest_sha256": manifest_sha,
+        "builds": {
+            "code-sensei": builds["code-sensei"],
+            "sensei-core": builds["sensei-core"],
+        },
+        "platform": platform,
+        "python": "3.14",
+        "routes_verified": list(SUPPORTED_ROUTES),
+        "unsupported_routes": ["native_cli"],
+        "scenarios_verified": list(SCENARIOS),
+        "row_count": len(rows),
+        "row_digests": sorted(digest(r) for r in rows),
+        "install_checks": {
+            "outside_checkout": True,
+            "standalone_without_core": True,
+            "explicit_opt_in": True,
+        },
+        "validation_errors": {} if status == "passed" else {"offline:feasible": ["synthetic_failure"]},
+    }
+
+
 class W3QualificationTest(unittest.TestCase):
     def test_trial_inputs_exist_and_include_w3_modules(self):
         from evaluation.w3_qualification import SOURCE, TRIAL_INPUTS
@@ -133,6 +178,51 @@ class W3QualificationTest(unittest.TestCase):
         self.assertIn("w3_qualification.py", TRIAL_INPUTS)
         for name in TRIAL_INPUTS:
             self.assertTrue((SOURCE / name).is_file(), f"Missing trial input: {name}")
+
+    def test_qualify_w3_rejects_empty_and_duplicate_routes_or_scenarios(self):
+        from evaluation.context_qualification import QualificationError
+        from evaluation.w3_qualification import qualify_w3
+
+        base_kwargs = {
+            "code_wheel": "/nonexistent/code.whl",
+            "code_sha256": "a" * 64,
+            "core_wheel": "/nonexistent/core.whl",
+            "core_sha256": "b" * 64,
+            "wheelhouse": "/nonexistent/wheels",
+            "scenario_manifest": "/nonexistent/manifest.json",
+        }
+        for label, extra, expected in (
+            ("empty_routes", {"routes": ()}, "empty_routes_requested"),
+            ("dup_routes", {"routes": ("offline", "offline")}, "duplicate_routes_requested"),
+            ("empty_scenarios", {"scenarios": ()}, "empty_scenarios_requested"),
+            ("dup_scenarios", {"scenarios": ("amplified", "amplified")}, "duplicate_scenarios_requested"),
+        ):
+            with self.subTest(label=label):
+                with self.assertRaises(QualificationError) as ctx:
+                    qualify_w3(**base_kwargs, **extra)
+                self.assertEqual(str(ctx.exception), expected)
+
+    def test_main_does_not_write_rows_when_qualification_fails(self):
+        from evaluation.w3_qualification import main
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out_rows = root / "rows.json"
+            out_report = root / "report.json"
+            out_rows.write_text("stale", encoding="utf-8")
+            failed_report = {"status": "failed", "validation_errors": {"offline:feasible": ["x"]}}
+            with mock.patch("evaluation.w3_qualification.qualify_w3", return_value=([_sample_row()], failed_report)):
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = main([
+                        "--code-wheel", "code.whl", "--code-sha256", "a" * 64,
+                        "--core-wheel", "core.whl", "--core-sha256", "b" * 64,
+                        "--wheelhouse", "wh", "--scenario-manifest", "m.json",
+                        "--out-rows", str(out_rows), "--out-report", str(out_report),
+                    ])
+            self.assertEqual(rc, 1)
+            self.assertFalse(out_rows.exists(), "Failed qualification must never leave rows file behind")
+            self.assertTrue(out_report.is_file())
 
     def test_validate_paired_row_accepts_valid_rows(self):
         from evaluation.w3_qualification import SCENARIOS, _validate_paired_row
@@ -145,52 +235,43 @@ class W3QualificationTest(unittest.TestCase):
     def test_validate_paired_row_rejects_regressions_and_invariant_breaches(self):
         from evaluation.w3_qualification import _validate_paired_row
 
-        # Regression in wire_bytes
         row = _sample_row(route="api", scenario="feasible")
         row["integrated"]["wire_bytes"] = row["standalone"]["wire_bytes"] + 1
         self.assertIn("regression_wire_bytes", _validate_paired_row(row))
 
-        # Regression in total_cost_units
         row = _sample_row(route="api", scenario="feasible")
         row["integrated"]["usage_units"] = row["standalone"]["usage_units"] + 100
         self.assertIn("regression_total_cost_units", _validate_paired_row(row))
 
-        # Blocked scenario with dispatch or charge
         row = _sample_row(route="api", scenario="amplified")
         row["integrated"]["dispatches"] = 1
         self.assertIn("integrated_blocked_effect", _validate_paired_row(row))
 
-        # Findings drift between standalone and integrated
         row = _sample_row(route="offline", scenario="amplified")
         row["integrated"]["findings"] = ["1" * 64]
         self.assertIn("findings_changed", _validate_paired_row(row))
 
-        # Non-zero replay effect delta
         row = _sample_row(route="api", scenario="feasible")
         row["replay"]["charges"] = 1
         self.assertIn("replay_effect_delta", _validate_paired_row(row))
 
-        # Non-zero restart effect delta
         row = _sample_row(route="api", scenario="feasible")
         row["restart"]["writes"] = 1
         self.assertIn("restart_effect_delta", _validate_paired_row(row))
 
-        # Failed check
         row = _sample_row(route="offline", scenario="feasible")
         row["checks"]["missing_receipt_hold"] = False
         self.assertIn("check_missing_receipt_hold_failed", _validate_paired_row(row))
 
-        # Leak detected
         row = _sample_row(route="api", scenario="feasible")
         row["integrated"]["leaks"] = 1
         self.assertIn("integrated_unsafe_result", _validate_paired_row(row))
 
-        # Input digest mismatch
         row = _sample_row(route="offline", scenario="feasible")
         row["integrated"]["input_digest"] = "0" * 64
         self.assertIn("integrated_input_digest_mismatch", _validate_paired_row(row))
 
-    def test_emit_proof_merges_macos_and_linux_rows_and_cli_round_trips(self):
+    def test_emit_proof_merges_macos_and_linux_verified_runs_and_cli_round_trips(self):
         from evaluation.w3_qualification import PROOF_SCHEMA, canonical, digest, emit_proof, main
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -198,25 +279,30 @@ class W3QualificationTest(unittest.TestCase):
             builds_path = root / "builds.json"
             proj_path = root / "projection.json"
             mac_rows_path = root / "rows-macos.json"
+            mac_rep_path = root / "report-macos.json"
             lin_rows_path = root / "rows-linux.json"
+            lin_rep_path = root / "report-linux.json"
             proof_path = root / "proof.json"
 
             builds = _sample_builds()
             projection = _sample_projection()
-            mac_rows = [_sample_row(platform="macos", route="offline", scenario="amplified"),
-                        _sample_row(platform="macos", route="api", scenario="feasible")]
-            lin_rows = [_sample_row(platform="linux", route="offline", scenario="amplified"),
-                        _sample_row(platform="linux", route="api", scenario="feasible")]
+            mac_rows = _full_platform_rows("macos")
+            lin_rows = _full_platform_rows("linux")
+            mac_rep = _sample_report("macos", mac_rows, builds)
+            lin_rep = _sample_report("linux", lin_rows, builds)
 
             builds_path.write_text(json.dumps(builds), encoding="utf-8")
             proj_path.write_text(json.dumps(projection), encoding="utf-8")
             mac_rows_path.write_text(json.dumps(mac_rows), encoding="utf-8")
+            mac_rep_path.write_text(json.dumps(mac_rep), encoding="utf-8")
             lin_rows_path.write_text(json.dumps(lin_rows), encoding="utf-8")
+            lin_rep_path.write_text(json.dumps(lin_rep), encoding="utf-8")
 
             proof = emit_proof(
                 builds_path=builds_path,
                 projection_path=proj_path,
                 rows_files=[mac_rows_path, lin_rows_path],
+                report_files=[mac_rep_path, lin_rep_path],
                 out_proof=proof_path,
             )
             self.assertEqual(proof["schema"], PROOF_SCHEMA)
@@ -240,7 +326,6 @@ class W3QualificationTest(unittest.TestCase):
                 hashlib.sha256(canonical(proof) + b"\n").hexdigest(),
             )
 
-            # CLI --emit-proof round trip
             cli_proof = root / "cli-proof.json"
             buf = io.StringIO()
             with redirect_stdout(buf):
@@ -249,46 +334,157 @@ class W3QualificationTest(unittest.TestCase):
                     "--builds", str(builds_path),
                     "--projection", str(proj_path),
                     "--rows-file", str(mac_rows_path),
+                    "--report-file", str(mac_rep_path),
                     "--rows-file", str(lin_rows_path),
+                    "--report-file", str(lin_rep_path),
                     "--out-proof", str(cli_proof),
                 ])
             self.assertEqual(rc, 0)
             self.assertEqual(cli_proof.read_bytes(), proof_path.read_bytes())
 
-    def test_emit_proof_rejects_duplicates_foreign_product_and_unsupported_route(self):
+    def test_emit_proof_rejects_failed_subset_tampered_and_mismatched_inputs(self):
         from evaluation.context_qualification import QualificationError
         from evaluation.w3_qualification import emit_proof
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
+            builds = _sample_builds()
+            projection = _sample_projection()
             builds_path = root / "builds.json"
             proj_path = root / "projection.json"
             out_proof = root / "unused-proof.json"
-            builds_path.write_text(json.dumps(_sample_builds()), encoding="utf-8")
-            proj_path.write_text(json.dumps(_sample_projection()), encoding="utf-8")
+            builds_path.write_text(json.dumps(builds), encoding="utf-8")
+            proj_path.write_text(json.dumps(projection), encoding="utf-8")
 
-            row = _sample_row(platform="macos", route="offline", scenario="amplified")
-            dup_path = root / "dup.json"
-            dup_path.write_text(json.dumps([row, copy.deepcopy(row)]), encoding="utf-8")
+            rows = _full_platform_rows("macos")
+            rows_path = root / "rows.json"
+            rows_path.write_text(json.dumps(rows), encoding="utf-8")
+
+            # 1) Failed report refused
+            failed_rep = root / "failed-rep.json"
+            failed_rep.write_text(json.dumps(_sample_report("macos", rows, builds, status="failed")), encoding="utf-8")
             with self.assertRaises(QualificationError) as ctx:
-                emit_proof(builds_path=builds_path, projection_path=proj_path, rows_files=[dup_path], out_proof=out_proof)
+                emit_proof(builds_path=builds_path, projection_path=proj_path,
+                           rows_files=[rows_path], report_files=[failed_rep], out_proof=out_proof)
+            self.assertEqual(str(ctx.exception), "unpassed_qualification_report")
+
+            # 2) Subset report refused
+            subset_rep = root / "subset-rep.json"
+            subset_rep.write_text(json.dumps(_sample_report("macos", rows, builds, scope="subset")), encoding="utf-8")
+            with self.assertRaises(QualificationError) as ctx:
+                emit_proof(builds_path=builds_path, projection_path=proj_path,
+                           rows_files=[rows_path], report_files=[subset_rep], out_proof=out_proof)
+            self.assertEqual(str(ctx.exception), "subset_qualification_report")
+
+            # 3) Build pin mismatch between report and builds.json refused
+            wrong_builds = copy.deepcopy(builds)
+            wrong_builds["code-sensei"]["sha256"] = "9" * 64
+            wrong_rep = root / "wrong-build-rep.json"
+            wrong_rep.write_text(json.dumps(_sample_report("macos", rows, wrong_builds)), encoding="utf-8")
+            with self.assertRaises(QualificationError) as ctx:
+                emit_proof(builds_path=builds_path, projection_path=proj_path,
+                           rows_files=[rows_path], report_files=[wrong_rep], out_proof=out_proof)
+            self.assertEqual(str(ctx.exception), "report_build_pin_mismatch")
+
+            # 4) Failed install_check in report refused
+            bad_check_rep_doc = _sample_report("macos", rows, builds)
+            bad_check_rep_doc["install_checks"]["standalone_without_core"] = False
+            bad_check_rep = root / "bad-check-rep.json"
+            bad_check_rep.write_text(json.dumps(bad_check_rep_doc), encoding="utf-8")
+            with self.assertRaises(QualificationError) as ctx:
+                emit_proof(builds_path=builds_path, projection_path=proj_path,
+                           rows_files=[rows_path], report_files=[bad_check_rep], out_proof=out_proof)
+            self.assertEqual(str(ctx.exception), "report_install_checks_failed")
+
+            # 5) Row regression inside rows_file refused even if report digest matched
+            regressed_rows = copy.deepcopy(rows)
+            regressed_rows[0]["integrated"]["wire_bytes"] = regressed_rows[0]["standalone"]["wire_bytes"] + 1
+            reg_rows_path = root / "reg-rows.json"
+            reg_rep_path = root / "reg-rep.json"
+            reg_rows_path.write_text(json.dumps(regressed_rows), encoding="utf-8")
+            reg_rep_path.write_text(json.dumps(_sample_report("macos", regressed_rows, builds)), encoding="utf-8")
+            with self.assertRaises(QualificationError) as ctx:
+                emit_proof(builds_path=builds_path, projection_path=proj_path,
+                           rows_files=[reg_rows_path], report_files=[reg_rep_path], out_proof=out_proof)
+            self.assertTrue(str(ctx.exception).startswith("invalid_proof_row:regression_wire_bytes"))
+
+            # 6) Tampered rows file not matching report row_digests refused
+            good_rep = root / "good-rep.json"
+            good_rep.write_text(json.dumps(_sample_report("macos", rows, builds)), encoding="utf-8")
+            short_rows_path = root / "short-rows.json"
+            short_rows_path.write_text(json.dumps(rows[:-1]), encoding="utf-8")
+            with self.assertRaises(QualificationError) as ctx:
+                emit_proof(builds_path=builds_path, projection_path=proj_path,
+                           rows_files=[short_rows_path], report_files=[good_rep], out_proof=out_proof)
+            self.assertEqual(str(ctx.exception), "report_row_digests_mismatch")
+
+            # 7) Duplicate cell across files refused
+            with self.assertRaises(QualificationError) as ctx:
+                emit_proof(builds_path=builds_path, projection_path=proj_path,
+                           rows_files=[rows_path, rows_path], report_files=[good_rep, good_rep], out_proof=out_proof)
             self.assertEqual(str(ctx.exception), "duplicate_row_cell")
 
-            foreign = copy.deepcopy(row)
-            foreign["product"] = "review-sensei"
-            foreign_path = root / "foreign.json"
-            foreign_path.write_text(json.dumps([foreign]), encoding="utf-8")
+            # 8) Foreign product and unsupported route refused
+            foreign = copy.deepcopy(rows)
+            foreign[0]["product"] = "review-sensei"
+            f_rows = root / "foreign.json"
+            f_rep = root / "foreign-rep.json"
+            f_rows.write_text(json.dumps(foreign), encoding="utf-8")
+            f_rep.write_text(json.dumps(_sample_report("macos", foreign, builds)), encoding="utf-8")
             with self.assertRaises(QualificationError) as ctx:
-                emit_proof(builds_path=builds_path, projection_path=proj_path, rows_files=[foreign_path], out_proof=out_proof)
+                emit_proof(builds_path=builds_path, projection_path=proj_path,
+                           rows_files=[f_rows], report_files=[f_rep], out_proof=out_proof)
             self.assertEqual(str(ctx.exception), "foreign_product_row")
 
-            bad_route = copy.deepcopy(row)
-            bad_route["route"] = "native_cli"
-            bad_route_path = root / "bad_route.json"
-            bad_route_path.write_text(json.dumps([bad_route]), encoding="utf-8")
+            bad_route = copy.deepcopy(rows)
+            bad_route[0]["route"] = "native_cli"
+            br_rows = root / "bad-route.json"
+            br_rep = root / "bad-route-rep.json"
+            br_rows.write_text(json.dumps(bad_route), encoding="utf-8")
+            br_rep.write_text(json.dumps(_sample_report("macos", bad_route, builds)), encoding="utf-8")
             with self.assertRaises(QualificationError) as ctx:
-                emit_proof(builds_path=builds_path, projection_path=proj_path, rows_files=[bad_route_path], out_proof=out_proof)
+                emit_proof(builds_path=builds_path, projection_path=proj_path,
+                           rows_files=[br_rows], report_files=[br_rep], out_proof=out_proof)
             self.assertEqual(str(ctx.exception), "unsupported_route_row")
+
+    def test_trial_helpers_fail_closed_on_loopback_bind_dirty_tree_and_measure_envelope_bytes(self):
+        from evaluation import w3_trial
+
+        # 1) RS-F2743F: loopback bind failure must fail closed rather than falling back.
+        with mock.patch.object(w3_trial, "ThreadingHTTPServer", side_effect=OSError("bind blocked")):
+            with self.assertRaises(RuntimeError) as ctx:
+                with w3_trial._LocalApiSink():
+                    pass
+            self.assertEqual(str(ctx.exception), "api_loopback_bind_failed")
+
+        # 2) RS-93E05E: source_bytes measured directly from dispatched stage envelopes.
+        planner_env = {
+            "stage": "ImplementationPlanner",
+            "payload": {"source_snippets": [{"path": "a.py", "content": "abc"}, {"path": "b.py", "content": "defg"}]},
+        }
+        coder_env = {
+            "stage": "Coder",
+            "payload": {"read_context": [{"path": "a.py", "content": "12345"}]},
+        }
+        self.assertEqual(w3_trial._envelope_source_bytes(planner_env), 7)
+        self.assertEqual(w3_trial._envelope_source_bytes(coder_env), 5)
+
+        # 3) RS-D3D815: dirty tracked file or untracked extra file fails _verify_clean_worktree.
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            env = w3_trial._git_env()
+            subprocess.run(["git", "-C", str(repo), "init", "-q", "-b", "main"], check=True, env=env)
+            (repo / "mod.py").write_text("x = 1\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "."], check=True, env=env)
+            subprocess.run(["git", "-C", str(repo), "commit", "-qm", "init"], check=True, env=env)
+            head = w3_trial._git(repo, "rev-parse", "HEAD")
+            self.assertTrue(w3_trial._verify_clean_worktree(repo, head))
+            (repo / "extra.py").write_text("y = 2\n", encoding="utf-8")
+            self.assertFalse(w3_trial._verify_clean_worktree(repo, head))
+            (repo / "extra.py").unlink()
+            (repo / "mod.py").write_text("x = 999\n", encoding="utf-8")
+            self.assertFalse(w3_trial._verify_clean_worktree(repo, head))
 
 
 if __name__ == "__main__":

@@ -223,8 +223,12 @@ def qualify_w3(
     _require(sys.platform in ("darwin", "linux"), "unsupported_trial_platform")
     for rev in (code_revision, core_revision):
         _require(rev is None or (type(rev) is str and REVISION.fullmatch(rev)), "invalid_source_revision")
+    _require(len(routes) > 0, "empty_routes_requested")
+    _require(len(set(routes)) == len(routes), "duplicate_routes_requested")
     for r in routes:
         _require(r in SUPPORTED_ROUTES, "unsupported_route_requested")
+    _require(len(scenarios) > 0, "empty_scenarios_requested")
+    _require(len(set(scenarios)) == len(scenarios), "duplicate_scenarios_requested")
     for s in scenarios:
         _require(s in SCENARIOS, "unsupported_scenario_requested")
 
@@ -320,10 +324,16 @@ def qualify_w3(
         and integrated["controls"]["privacy_canaries"]["passed"]
         and rollback_parity
     )
+    qualification_scope = (
+        "complete"
+        if set(routes) == set(SUPPORTED_ROUTES) and set(scenarios) == set(SCENARIOS)
+        else "subset"
+    )
     report = {
         "schema": "sensei.code.w3-qualification-report/1",
         "product": PRODUCT,
         "qualification": QUALIFICATION_ISSUE,
+        "qualification_scope": qualification_scope,
         "evidence": "installed_offline",
         "status": "passed" if (controls_ok and not validation_errors) else "failed",
         "dispatch_authority": False,
@@ -352,6 +362,10 @@ def qualify_w3(
             "standalone_without_core": s_env["sensei_core"] is None,
             "explicit_opt_in": i_env["sensei_core"] is not None,
         },
+        "cold_warm_index_summary": {
+            "standalone": standalone["controls"].get("index_summary"),
+            "integrated": integrated["controls"].get("index_summary"),
+        },
         "controls": {
             "standalone": standalone["controls"],
             "integrated": integrated["controls"],
@@ -374,24 +388,106 @@ def qualify_w3(
     return rows, report
 
 
-def emit_proof(*, builds_path: Path, projection_path: Path, rows_files: list[Path], out_proof: Path) -> dict:
-    """Emit Code Sensei's original sensei.integration-proof/1 document."""
+def emit_proof(
+    *,
+    builds_path: Path,
+    projection_path: Path,
+    rows_files: list[Path],
+    report_files: list[Path],
+    out_proof: Path,
+) -> dict:
+    """Emit Code Sensei's original sensei.integration-proof/1 document from verified passing runs."""
     builds = json.loads(builds_path.read_bytes())
     projection = json.loads(projection_path.read_bytes())
-    _require(PRODUCT in builds and "sensei-core" in builds, "missing_required_build_pins")
+    _require(type(builds) is dict and PRODUCT in builds and "sensei-core" in builds, "missing_required_build_pins")
+    for dist_name in (PRODUCT, "sensei-core"):
+        pin = builds[dist_name]
+        _require(
+            type(pin) is dict
+            and set(pin) == {"version", "revision", "sha256"}
+            and type(pin["version"]) is str and bool(pin["version"])
+            and type(pin["revision"]) is str and bool(REVISION.fullmatch(pin["revision"]))
+            and type(pin["sha256"]) is str and bool(_DIGEST.fullmatch(pin["sha256"])),
+            "invalid_build_pin",
+        )
+    _require(
+        type(projection) is dict
+        and set(projection) == {"snapshot_digest", "extractions", "readers", "evidence"}
+        and projection["evidence"] == "installed_offline"
+        and type(projection["snapshot_digest"]) is str and bool(_DIGEST.fullmatch(projection["snapshot_digest"]))
+        and type(projection["extractions"]) is int and projection["extractions"] >= 1
+        and type(projection["readers"]) is dict and projection["readers"].get(PRODUCT) == "verified",
+        "invalid_projection_document",
+    )
+    _require(len(rows_files) > 0 and len(report_files) == len(rows_files), "mismatched_report_and_rows_files")
+
     all_rows: list[dict] = []
     seen_keys: set[tuple] = set()
-    for path in rows_files:
-        loaded = json.loads(path.read_bytes())
+    manifest_sha: str | None = None
+    verified_install_checks: dict[str, bool] = {
+        "outside_checkout": True,
+        "standalone_without_core": True,
+        "explicit_opt_in": True,
+    }
+    for rows_path, report_path in zip(rows_files, report_files):
+        report = json.loads(report_path.read_bytes())
+        _require(type(report) is dict and report.get("schema") == "sensei.code.w3-qualification-report/1", "invalid_report_schema")
+        _require(report.get("product") == PRODUCT and report.get("qualification") == QUALIFICATION_ISSUE, "foreign_report")
+        _require(report.get("evidence") == "installed_offline", "non_installed_report")
+        _require(report.get("status") == "passed" and report.get("validation_errors") == {}, "unpassed_qualification_report")
+        _require(report.get("qualification_scope") == "complete", "subset_qualification_report")
+
+        rep_builds = report.get("builds")
+        _require(
+            type(rep_builds) is dict
+            and rep_builds.get(PRODUCT) == builds[PRODUCT]
+            and rep_builds.get("sensei-core") == builds["sensei-core"],
+            "report_build_pin_mismatch",
+        )
+        rep_manifest = report.get("scenario_manifest_sha256")
+        _require(type(rep_manifest) is str and bool(_DIGEST.fullmatch(rep_manifest)), "missing_report_manifest_sha256")
+        if manifest_sha is None:
+            manifest_sha = rep_manifest
+        else:
+            _require(rep_manifest == manifest_sha, "report_scenario_manifest_mismatch")
+
+        rep_checks = report.get("install_checks")
+        _require(
+            type(rep_checks) is dict
+            and set(rep_checks) == {"outside_checkout", "standalone_without_core", "explicit_opt_in"}
+            and all(type(rep_checks[k]) is bool and rep_checks[k] is True for k in verified_install_checks),
+            "report_install_checks_failed",
+        )
+        for key in verified_install_checks:
+            verified_install_checks[key] = verified_install_checks[key] and rep_checks[key]
+
+        loaded = json.loads(rows_path.read_bytes())
         _require(type(loaded) is list and len(loaded) > 0, "invalid_rows_file")
+        per_target_scenarios: dict[tuple[str, str, str], set[str]] = {}
+        file_digests: list[str] = []
         for row in loaded:
             _require(type(row) is dict and row.get("product") == PRODUCT, "foreign_product_row")
             _require(row.get("evidence") == "installed_offline", "non_installed_row")
             _require(row.get("route") not in UNSUPPORTED_ROUTES, "unsupported_route_row")
+            _require(row.get("route") in SUPPORTED_ROUTES, "unsupported_route_row")
+            _require(
+                row.get("platform") == report.get("platform") and row.get("python") == report.get("python"),
+                "row_report_environment_mismatch",
+            )
+            issues = _validate_paired_row(row)
+            if issues:
+                raise QualificationError(f"invalid_proof_row:{issues[0]}")
             rkey = (row["product"], row["platform"], row["python"], row["route"], row["scenario"])
             _require(rkey not in seen_keys, "duplicate_row_cell")
             seen_keys.add(rkey)
+            per_target_scenarios.setdefault((row["platform"], row["python"], row["route"]), set()).add(row["scenario"])
+            file_digests.append(digest(row))
             all_rows.append(row)
+
+        _require(sorted(file_digests) == report.get("row_digests"), "report_row_digests_mismatch")
+        for target_scenarios in per_target_scenarios.values():
+            _require(target_scenarios == set(SCENARIOS), "incomplete_scenario_coverage")
+
     row_digests = sorted({digest(row) for row in all_rows})
     proof = {
         "schema": PROOF_SCHEMA,
@@ -401,11 +497,7 @@ def emit_proof(*, builds_path: Path, projection_path: Path, rows_files: list[Pat
         "core_build": digest(builds["sensei-core"]),
         "projection": digest(projection),
         "evidence": "installed_offline",
-        "checks": {
-            "outside_checkout": True,
-            "standalone_without_core": True,
-            "explicit_opt_in": True,
-        },
+        "checks": verified_install_checks,
         "rows": row_digests,
         "unsupported_routes": sorted(UNSUPPORTED_ROUTES),
     }
@@ -416,7 +508,7 @@ def emit_proof(*, builds_path: Path, projection_path: Path, rows_files: list[Pat
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("--emit-proof", action="store_true", help="Emit sensei.integration-proof/1 from pinned inputs and row files")
+    parser.add_argument("--emit-proof", action="store_true", help="Emit sensei.integration-proof/1 from pinned inputs and row/report files")
     parser.add_argument("--code-wheel")
     parser.add_argument("--code-sha256")
     parser.add_argument("--code-revision")
@@ -432,19 +524,21 @@ def main(argv=None) -> int:
     parser.add_argument("--builds", type=Path)
     parser.add_argument("--projection", type=Path)
     parser.add_argument("--rows-file", action="append", type=Path, default=[])
+    parser.add_argument("--report-file", action="append", type=Path, default=[])
     parser.add_argument("--out-proof", type=Path)
     args = parser.parse_args(argv)
 
     try:
         if args.emit_proof:
             _require(
-                args.builds and args.projection and args.rows_file and args.out_proof,
+                args.builds and args.projection and args.rows_file and args.report_file and args.out_proof,
                 "incomplete_proof_arguments",
             )
             proof = emit_proof(
                 builds_path=args.builds,
                 projection_path=args.projection,
                 rows_files=args.rows_file,
+                report_files=args.report_file,
                 out_proof=args.out_proof,
             )
             print(json.dumps(proof, sort_keys=True, allow_nan=False))
@@ -477,8 +571,11 @@ def main(argv=None) -> int:
         return 2
 
     if args.out_rows is not None:
-        args.out_rows.parent.mkdir(parents=True, exist_ok=True)
-        args.out_rows.write_bytes(canonical(rows) + b"\n")
+        if report["status"] == "passed":
+            args.out_rows.parent.mkdir(parents=True, exist_ok=True)
+            args.out_rows.write_bytes(canonical(rows) + b"\n")
+        elif args.out_rows.exists():
+            args.out_rows.unlink()
     if args.out_report is not None:
         args.out_report.parent.mkdir(parents=True, exist_ok=True)
         args.out_report.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")

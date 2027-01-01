@@ -105,7 +105,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
-      W3_CORE_REVISION: fcd5374f10ec1f0f8bb74adab6b32bd8f7bf789a
+      W3_CORE_REVISION: 5dc1885d93f13eae55bdab28852bc24677586b95
       CODE_REVISION: ${{ github.event.pull_request.head.sha }}
       PYTHONDONTWRITEBYTECODE: '1'
     steps:

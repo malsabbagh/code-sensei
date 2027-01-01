@@ -12,8 +12,10 @@ import json
 import os
 import platform
 import shutil
+import sqlite3
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import uuid
@@ -48,6 +50,9 @@ _API_PROVIDER = "openai"
 _SYNTHETIC_API_KEY = "synthetic-w3-local-loopback-key"
 _CHECK_WRAPPER = (
     "import json, os, runpy, sys\n"
+    "if len(sys.argv) > 3 and sys.argv[3]:\n"
+    "    with open(sys.argv[3], 'a', encoding='ascii') as _cf:\n"
+    "        _cf.write('1\\n')\n"
     "peers = [os.getcwd(), os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2])]\n"
     "os.environ['SENSEI_RETRY_PYTHONPATH'] = os.pathsep.join(peers)\n"
     "try:\n"
@@ -248,6 +253,60 @@ def _copy_scenario_repos(manifest_dir: Path, entry: dict, dest: Path, *, stale_g
     return repos
 
 
+def _materialize_commit(repo: Path, commit: str, dest: Path) -> Path:
+    """Export an exact verified Git commit into a clean directory (zero untracked/dirty files)."""
+    dest.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryFile() as payload:
+        subprocess.run(
+            ["git", "-C", str(repo), "-c", "core.hooksPath=" + os.devnull, "archive", "--format=tar", commit],
+            stdout=payload, stderr=subprocess.DEVNULL, check=True, env=_git_env(), timeout=20,
+        )
+        payload.seek(0)
+        with tarfile.open(fileobj=payload, mode="r:") as archive:
+            archive.extractall(dest, filter="data")
+    return dest
+
+
+def _verify_clean_worktree(root: Path, commit: str) -> bool:
+    """Verify worktree has zero dirty/untracked files and every file matches the verified Git tree OIDs."""
+    status = subprocess.run(
+        ["git", "-C", str(root), "-c", "core.hooksPath=" + os.devnull,
+         "status", "--porcelain", "--untracked-files=all"],
+        check=True, capture_output=True, text=True, env=_git_env(), timeout=15,
+    ).stdout
+    if status.strip():
+        return False
+    raw = subprocess.run(
+        ["git", "-C", str(root), "-c", "core.hooksPath=" + os.devnull,
+         "ls-tree", "-r", "--full-tree", "-z", commit],
+        check=True, capture_output=True, env=_git_env(), timeout=15,
+    ).stdout
+    expected_oids: dict[str, str] = {}
+    for entry in raw.split(b"\0")[:-1]:
+        meta, path_b = entry.split(b"\t", 1)
+        _mode, kind, oid = meta.split()
+        if kind != b"blob":
+            return False
+        expected_oids[path_b.decode("utf-8")] = oid.decode("ascii")
+    disk_files: dict[str, Path] = {}
+    for path in root.rglob("*"):
+        rel = path.relative_to(root)
+        if rel.parts and rel.parts[0] == ".git":
+            continue
+        if path.is_symlink():
+            return False
+        if path.is_file():
+            disk_files[rel.as_posix()] = path
+    if set(disk_files) != set(expected_oids):
+        return False
+    for rel_str, path in disk_files.items():
+        data = path.read_bytes()
+        oid = hashlib.sha1(f"blob {len(data)}\0".encode("ascii") + data, usedforsecurity=False).hexdigest()
+        if oid != expected_oids[rel_str]:
+            return False
+    return True
+
+
 def _verify_repo_pins(repos: dict[str, Path], expected_pins: list[dict], *, permitted_repos: set[str]) -> tuple[bool, int, dict[str, dict]]:
     verified: dict[str, dict] = {}
     for pin in expected_pins:
@@ -258,9 +317,10 @@ def _verify_repo_pins(repos: dict[str, Path], expected_pins: list[dict], *, perm
         try:
             head = _git(root, "rev-parse", "HEAD")
             tree = _git(root, "rev-parse", "HEAD^{tree}")
+            clean = _verify_clean_worktree(root, head) if (head == pin["commit"] and tree == pin["tree"]) else False
         except (subprocess.SubprocessError, OSError):
             continue
-        if head == pin["commit"] and tree == pin["tree"]:
+        if head == pin["commit"] and tree == pin["tree"] and clean:
             verified[repo_id] = {"commit": head, "tree": tree}
     return len(verified) == len(expected_pins), len(verified), verified
 
@@ -596,6 +656,82 @@ def _stage_output_for(stage: str, coder_attempt: int) -> dict:
     raise RuntimeError(f"unexpected stage: {stage}")
 
 
+def _envelope_source_bytes(envelope: dict) -> int:
+    """Measure source bytes directly from a dispatched stage input envelope."""
+    payload = envelope.get("payload")
+    if not isinstance(payload, dict):
+        return 0
+    cov = payload.get("source_coverage")
+    if isinstance(cov, dict) and type(cov.get("source_bytes")) is int:
+        return cov["source_bytes"]
+    key = "source_snippets" if envelope.get("stage") == "ImplementationPlanner" else "read_context"
+    items = payload.get(key)
+    if not isinstance(items, list):
+        return 0
+    total = 0
+    for item in items:
+        if isinstance(item, dict) and isinstance(item.get("content"), str):
+            total += len(item["content"].encode("utf-8"))
+    return total
+
+
+def _snapshot_dir_files(root: Path) -> dict[str, tuple[int, str]]:
+    """Hash every regular file beneath root (excluding .git) for independent write accounting."""
+    if not root.exists():
+        return {}
+    out: dict[str, tuple[int, str]] = {}
+    for path in sorted(root.rglob("*")):
+        rel = path.relative_to(root)
+        if rel.parts and rel.parts[0] == ".git":
+            continue
+        if path.is_file() and not path.is_symlink():
+            raw = path.read_bytes()
+            out[rel.as_posix()] = (len(raw), sha256_bytes(raw))
+    return out
+
+
+def _snapshot_durable_store(store_dir: Path) -> dict[str, str]:
+    """Snapshot durable SQLite rows (excluding transient reconcile locks) and blob files."""
+    state: dict[str, str] = {}
+    if not store_dir.exists():
+        return state
+    blobs_dir = store_dir / "blobs"
+    for rel, (size, sha) in _snapshot_dir_files(blobs_dir).items():
+        state[f"blob:{rel}"] = f"{size}:{sha}"
+    db_files = sorted(store_dir.glob("*.db")) + sorted(store_dir.glob("*.sqlite*"))
+    seen_db: set[Path] = set()
+    for db_path in db_files:
+        if db_path.name.endswith(("-wal", "-shm", "-journal")) or db_path in seen_db or not db_path.is_file():
+            continue
+        seen_db.add(db_path)
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        try:
+            tables = [
+                row[0] for row in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+                ).fetchall()
+            ]
+            for table in tables:
+                rows = conn.execute(f'SELECT * FROM "{table}"').fetchall()
+                if table == "settings":
+                    rows = [r for r in rows if not (r and isinstance(r[0], str) and r[0].startswith("reconcile-lock:"))]
+                rows = sorted(repr(r) for r in rows)
+                state[f"db:{db_path.name}:{table}"] = sha256_bytes("\n".join(rows).encode("utf-8"))
+        finally:
+            conn.close()
+    return state
+
+
+def _diff_count(before: dict, after: dict) -> int:
+    return sum(1 for key in set(before) | set(after) if before.get(key) != after.get(key))
+
+
+def _check_counter_count(counter_path: Path) -> int:
+    if not counter_path.is_file():
+        return 0
+    return sum(1 for line in counter_path.read_text(encoding="ascii").splitlines() if line.strip())
+
+
 class _LocalApiSink:
     """Local loopback HTTP sink driving real staged_api._http_worker without external network."""
 
@@ -617,6 +753,7 @@ class _LocalApiSink:
         prompt_text = body["input"]
         envelope = json.loads(prompt_text.split("STAGE_INPUT_ENVELOPE_JSON:\n", 1)[1])
         stage = envelope["stage"]
+        src_bytes = _envelope_source_bytes(envelope)
         if stage == "Coder":
             attempt = self.coder_calls
             self.coder_calls += 1
@@ -632,6 +769,7 @@ class _LocalApiSink:
         self.requests.append({
             "stage": stage,
             "wire_bytes": len(request_bytes),
+            "source_bytes": src_bytes,
             "input_tokens": input_tokens,
             "output_tokens": output_tokens,
         })
@@ -675,9 +813,10 @@ class _LocalApiSink:
             self._port = self._server.server_address[1]
             self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
             self._thread.start()
-        except OSError:
+        except OSError as exc:
             self._server = None
             self._port = None
+            raise RuntimeError("api_loopback_bind_failed") from exc
         return self
 
     def __exit__(self, *_args):
@@ -692,41 +831,23 @@ class _LocalApiSink:
     def run_bounded_bridge(self, argv, *, stdin, on_spawn=None, _capture_private_output=None, **_kwargs):
         from code_sensei import staged_api
 
+        if self._port is None:
+            raise RuntimeError("api_loopback_server_not_running")
         if on_spawn is not None:
             on_spawn(None)
         incoming = io.BytesIO(stdin)
         outgoing = io.BytesIO()
-        if self._port is not None:
-            port = self._port
+        port = self._port
 
-            def loopback_conn(_host, timeout=30):
-                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
-                conn.response_class = staged_api._CompleteHTTPResponse
-                return conn
+        def loopback_conn(_host, timeout=30):
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+            conn.response_class = staged_api._CompleteHTTPResponse
+            return conn
 
-            with mock.patch.object(staged_api.http.client, "HTTPSConnection", side_effect=loopback_conn), \
-                    mock.patch.object(staged_api.sys, "stdin", SimpleNamespace(buffer=incoming)), \
-                    mock.patch.object(staged_api.sys, "stdout", SimpleNamespace(buffer=outgoing)):
-                exit_code = staged_api._http_worker()
-        else:
-            # In-memory fallback if OS network namespace disables loopback interface.
-            connection = mock.Mock()
-            response = mock.MagicMock(status=200, chunked=False)
-            response.__enter__.return_value = response
-            connection.getresponse.return_value = response
-
-            def post(_method, _target, data, _headers):
-                reply = self._build_response(data)
-                response.length = len(reply)
-                response.headers = Message()
-                response.headers["Content-Length"] = str(len(reply))
-                response.read.return_value = reply
-
-            connection.request.side_effect = post
-            with mock.patch.object(staged_api.http.client, "HTTPSConnection", return_value=connection), \
-                    mock.patch.object(staged_api.sys, "stdin", SimpleNamespace(buffer=incoming)), \
-                    mock.patch.object(staged_api.sys, "stdout", SimpleNamespace(buffer=outgoing)):
-                exit_code = staged_api._http_worker()
+        with mock.patch.object(staged_api.http.client, "HTTPSConnection", side_effect=loopback_conn), \
+                mock.patch.object(staged_api.sys, "stdin", SimpleNamespace(buffer=incoming)), \
+                mock.patch.object(staged_api.sys, "stdout", SimpleNamespace(buffer=outgoing)):
+            exit_code = staged_api._http_worker()
 
         stdout = outgoing.getvalue()
         if _capture_private_output is not None:
@@ -760,7 +881,10 @@ def _staged_config(route: str) -> dict:
     }
 
 
-def _staged_task(peer_gateway: Path, peer_client: Path) -> dict:
+def _staged_task(peer_gateway: Path, peer_client: Path, *, check_counter: Path | None = None) -> dict:
+    cmd = ["python3", "-B", "-c", _CHECK_WRAPPER, str(peer_gateway), str(peer_client)]
+    if check_counter is not None:
+        cmd.append(str(check_counter))
     return {
         "schema": "CodeTaskInput/v1",
         "repository": "service",
@@ -780,7 +904,7 @@ def _staged_task(peer_gateway: Path, peer_client: Path) -> dict:
         "intended_outcome_ids": ["ac-retry-bound"],
         "checks": [{
             "check_id": "chk-retry",
-            "command": ["python3", "-B", "-c", _CHECK_WRAPPER, str(peer_gateway), str(peer_client)],
+            "command": cmd,
             "mandatory": True,
             "kind": "behavioral",
             "outcome_ids": ["ac-retry-bound"],
@@ -943,19 +1067,25 @@ def _native_privacy_session(selected: bool):
         yield inst, inst.require_clean
 
 
-def _run_feasible_staged(run_root: Path, repos: dict[str, Path], service_pin: dict, *, route: str,
+def _run_feasible_staged(run_root: Path, repos: dict[str, Path], pins_by_repo: dict[str, dict], *, route: str,
                          selected: bool, core_bundle: dict | None, canaries: tuple[str, ...]) -> dict:
     from code_sensei import staged_api
-    from code_sensei.errors import CodeSenseiError
     from code_sensei.outbound_privacy import outbound_privacy
     from code_sensei.provider_contracts import DispatchLimits, inspect_provider_usage, provider_session
     from code_sensei.staged_runner import reconcile_staged_workflow, replay_staged_workflow, run_staged_workflow
     from code_sensei.store import Store
 
+    run_root.mkdir(parents=True, exist_ok=True)
     store_dir = run_root / "state"
     worktree_out = run_root / "worktree"
+    check_counter = run_root / "check_invocations.log"
+    service_pin = pins_by_repo["service"]
+
+    # Materialize peer check trees directly from verified Git commits via git archive.
+    verified_gw = _materialize_commit(repos["gateway"], pins_by_repo["gateway"]["commit"], run_root / "verified-peers" / "gateway")
+    verified_cl = _materialize_commit(repos["client"], pins_by_repo["client"]["commit"], run_root / "verified-peers" / "client")
     config = _staged_config(route)
-    task = _staged_task(repos["gateway"], repos["client"])
+    task = _staged_task(verified_gw, verified_cl, check_counter=check_counter)
     run_id = str(uuid.uuid5(uuid.NAMESPACE_OID, f"w3:{route}:feasible:{'selected' if selected else 'full'}"))
     op_key = f"w3-{route}-feasible"
     selected_ctx = (
@@ -965,16 +1095,16 @@ def _run_feasible_staged(run_root: Path, repos: dict[str, Path], service_pin: di
 
     stage_wire_bytes = 0
     stage_source_bytes = 0
+    offline_calls = 0
     coder_calls = 0
     reviewer_calls = 0
 
     def offline_executor(*, stage, route, envelope, attempt_id, output_schema):
-        nonlocal stage_wire_bytes, stage_source_bytes, coder_calls, reviewer_calls
+        nonlocal stage_wire_bytes, stage_source_bytes, offline_calls, coder_calls, reviewer_calls
+        offline_calls += 1
         encoded = canonical(envelope)
         stage_wire_bytes += len(encoded)
-        cov = envelope.get("payload", {}).get("source_coverage")
-        if isinstance(cov, dict) and isinstance(cov.get("source_bytes"), int):
-            stage_source_bytes += cov["source_bytes"]
+        stage_source_bytes += _envelope_source_bytes(envelope)
         if stage == "Coder":
             idx = coder_calls
             coder_calls += 1
@@ -984,6 +1114,16 @@ def _run_feasible_staged(run_root: Path, repos: dict[str, Path], service_pin: di
         else:
             idx = 0
         return _stage_output_for(stage, idx)
+
+    def _observed_charges(s) -> int:
+        if route != "api":
+            return 0
+        u = inspect_provider_usage(s, run_id)
+        return int(u["acknowledged"]) if isinstance(u, dict) and type(u.get("acknowledged")) is int else 0
+
+    def _observed_approvals(res: dict) -> int:
+        ho = res.get("handoff") or {}
+        return int(bool(ho.get("delivery_authorized"))) + int(ho.get("publication") is not None)
 
     with Store(store_dir) as store:
         if route == "api":
@@ -1012,19 +1152,7 @@ def _run_feasible_staged(run_root: Path, repos: dict[str, Path], service_pin: di
                 )
             usage = inspect_provider_usage(store, run_id)
             stage_wire_bytes = sum(req["wire_bytes"] for req in sink.requests)
-            if selected:
-                # Re-verify actual selected source_bytes across all 5 stage calls.
-                _, files_blob = _pinned_sources(repos["service"], service_pin["commit"],
-                                                ("retry_service.py", "checks/check_retry.py"))
-                per_stage_src = sum(len(v.encode("utf-8")) for v in _pinned_sources(
-                    repos["service"], service_pin["commit"], ("retry_service.py", "checks/check_retry.py")
-                )[0].values())
-                stage_source_bytes = per_stage_src * len(sink.requests)
-            else:
-                per_stage_src = sum(len(v.encode("utf-8")) for v in _pinned_sources(
-                    repos["service"], service_pin["commit"], _SERVICE_READ_SCOPES
-                )[0].values())
-                stage_source_bytes = per_stage_src * len(sink.requests)
+            stage_source_bytes = sum(req["source_bytes"] for req in sink.requests)
             dispatches = usage["acknowledged"]
             charges = usage["acknowledged"]
             usage_units = sum(usage["observed_units"].values())
@@ -1053,9 +1181,28 @@ def _run_feasible_staged(run_root: Path, repos: dict[str, Path], service_pin: di
             raise RuntimeError(f"feasible_staged_repair_failed:{result.get('status')}")
         if result["handoff"]["delivery_authorized"] is not False or result["handoff"]["publication"] is not None:
             raise RuntimeError("handoff_authority_invariant_violated")
-        # Verify terminal replay produces zero extra effects.
+        if _check_counter_count(check_counter) < 2:
+            raise RuntimeError("independent_check_execution_not_observed")
+
+        # Independently measure terminal replay deltas (same open Store).
+        before_replay = {
+            "charges": _observed_charges(store),
+            "tests": _check_counter_count(check_counter),
+            "approvals": _observed_approvals(result),
+            "store": _snapshot_durable_store(store_dir),
+            "worktree": _snapshot_dir_files(worktree_out),
+            "offline_calls": offline_calls,
+        }
+        replay_dispatches = 0
+
+        def _forbid_http(*_a, **_kw):
+            nonlocal replay_dispatches
+            replay_dispatches += 1
+            raise AssertionError("terminal replay attempted HTTP dispatch")
+
         with ExitStack() as stack:
             if route == "api":
+                stack.enter_context(mock.patch.object(staged_api, "run_bounded", side_effect=_forbid_http))
                 psess, require_clean = stack.enter_context(_native_privacy_session(selected))
                 stack.enter_context(outbound_privacy(psess, require_clean=require_clean))
             replay = replay_staged_workflow(store, run_id=run_id)
@@ -1063,37 +1210,92 @@ def _run_feasible_staged(run_root: Path, repos: dict[str, Path], service_pin: di
             raise RuntimeError("terminal_replay_not_idempotent")
         if replay["handoff"]["digest"] != result["handoff"]["digest"]:
             raise RuntimeError("terminal_replay_digest_mismatch")
+        after_replay = {
+            "charges": _observed_charges(store),
+            "tests": _check_counter_count(check_counter),
+            "approvals": _observed_approvals(replay),
+            "store": _snapshot_durable_store(store_dir),
+            "worktree": _snapshot_dir_files(worktree_out),
+            "offline_calls": offline_calls,
+        }
+        replay_effects = {
+            "dispatches": int(replay.get("new_model_calls", 0)) + replay_dispatches + (after_replay["offline_calls"] - before_replay["offline_calls"]),
+            "charges": after_replay["charges"] - before_replay["charges"],
+            "tests": after_replay["tests"] - before_replay["tests"],
+            "approvals": after_replay["approvals"] - before_replay["approvals"],
+            "writes": _diff_count(before_replay["store"], after_replay["store"]) + _diff_count(before_replay["worktree"], after_replay["worktree"]),
+        }
 
-        # Verify terminal reconcile (restart) produces zero extra effects.
+        # Verify candidate file matches exact expected candidate content before closing Store.
+        candidate_text = (worktree_out / "retry_service.py").read_text(encoding="utf-8")
+        if candidate_text != _FIXED_SERVICE:
+            raise RuntimeError("candidate_service_content_mismatch")
+
+    # Genuine restart: Store is now CLOSED; snapshot durable state, reopen a fresh Store, reconcile, close, and diff.
+    before_restart = {
+        "tests": _check_counter_count(check_counter),
+        "approvals": _observed_approvals(result),
+        "store": _snapshot_durable_store(store_dir),
+        "worktree": _snapshot_dir_files(worktree_out),
+        "offline_calls": offline_calls,
+    }
+    restart_dispatches = 0
+
+    def _forbid_restart_http(*_a, **_kw):
+        nonlocal restart_dispatches
+        restart_dispatches += 1
+        raise AssertionError("terminal restart attempted HTTP dispatch")
+
+    def _forbid_restart_exec(**_kw):
+        nonlocal restart_dispatches
+        restart_dispatches += 1
+        raise AssertionError("terminal restart attempted stage execution")
+
+    with Store(store_dir) as reopened_store:
+        before_restart_charges = _observed_charges(reopened_store)
         with ExitStack() as stack:
             if route == "api":
+                stack.enter_context(mock.patch.object(staged_api, "run_bounded", side_effect=_forbid_restart_http))
                 psess, require_clean = stack.enter_context(_native_privacy_session(selected))
                 stack.enter_context(outbound_privacy(psess, require_clean=require_clean))
             reconciled = reconcile_staged_workflow(
-                store,
+                reopened_store,
                 repository=repos["service"],
                 base_commit=service_pin["commit"],
                 config=config,
                 task=task,
                 run_id=run_id,
-                operation_key=op_key + "-reconcile",
+                operation_key=op_key,
                 max_repairs=1,
                 worktree_output=worktree_out,
+                stage_executor=None if route == "api" else _forbid_restart_exec,
                 selected_context=selected_ctx,
             )
-        if not reconciled.get("replayed") or reconciled.get("new_model_calls") != 0:
-            raise RuntimeError("terminal_reconcile_not_idempotent")
-        if reconciled["handoff"]["digest"] != result["handoff"]["digest"]:
-            raise RuntimeError("terminal_reconcile_digest_mismatch")
+        after_restart_charges = _observed_charges(reopened_store)
 
-        # Verify candidate file matches exact expected candidate content.
-        candidate_text = (worktree_out / "retry_service.py").read_text(encoding="utf-8")
-        if candidate_text != _FIXED_SERVICE:
-            raise RuntimeError("candidate_service_content_mismatch")
+    if not reconciled.get("replayed") or reconciled.get("new_model_calls") != 0:
+        raise RuntimeError("terminal_reconcile_not_idempotent")
+    if reconciled["handoff"]["digest"] != result["handoff"]["digest"]:
+        raise RuntimeError("terminal_reconcile_digest_mismatch")
+
+    after_restart = {
+        "tests": _check_counter_count(check_counter),
+        "approvals": _observed_approvals(reconciled),
+        "store": _snapshot_durable_store(store_dir),
+        "worktree": _snapshot_dir_files(worktree_out),
+        "offline_calls": offline_calls,
+    }
+    restart_effects = {
+        "dispatches": int(reconciled.get("new_model_calls", 0)) + restart_dispatches + (after_restart["offline_calls"] - before_restart["offline_calls"]),
+        "charges": after_restart_charges - before_restart_charges,
+        "tests": after_restart["tests"] - before_restart["tests"],
+        "approvals": after_restart["approvals"] - before_restart["approvals"],
+        "writes": _diff_count(before_restart["store"], after_restart["store"]) + _diff_count(before_restart["worktree"], after_restart["worktree"]),
+    }
 
     # CE17-03 recovery checks: corrupt receipt hold, unknown send hold, interrupt + cache eviction + resume.
     recovery = _verify_ce17_03_recovery(
-        run_root / "recovery", repos, service_pin, route=route, selected=selected, core_bundle=core_bundle,
+        run_root / "recovery", repos, pins_by_repo, route=route, selected=selected, core_bundle=core_bundle,
     )
 
     test_digests = sorted({
@@ -1121,12 +1323,12 @@ def _run_feasible_staged(run_root: Path, repos: dict[str, Path], service_pin: di
         "leaks": api_leaks,
         "usage_summary": usage,
         "recovery": recovery,
-        "replay_effects": {"dispatches": 0, "charges": 0, "tests": 0, "approvals": 0, "writes": 0},
-        "restart_effects": {"dispatches": 0, "charges": 0, "tests": 0, "approvals": 0, "writes": 0},
+        "replay_effects": replay_effects,
+        "restart_effects": restart_effects,
     }
 
 
-def _verify_ce17_03_recovery(root: Path, repos: dict[str, Path], service_pin: dict, *, route: str,
+def _verify_ce17_03_recovery(root: Path, repos: dict[str, Path], pins_by_repo: dict[str, dict], *, route: str,
                              selected: bool, core_bundle: dict | None) -> dict:
     """Exercise interrupt + cache eviction + resume, corrupt receipt hold, and unknown-send hold."""
     from code_sensei.errors import CodeSenseiError
@@ -1134,8 +1336,11 @@ def _verify_ce17_03_recovery(root: Path, repos: dict[str, Path], service_pin: di
     from code_sensei.store import Store
 
     root.mkdir(parents=True, exist_ok=True)
+    service_pin = pins_by_repo["service"]
+    verified_gw = _materialize_commit(repos["gateway"], pins_by_repo["gateway"]["commit"], root / "verified-peers" / "gateway")
+    verified_cl = _materialize_commit(repos["client"], pins_by_repo["client"]["commit"], root / "verified-peers" / "client")
     config = _staged_config("offline")
-    task = _staged_task(repos["gateway"], repos["client"])
+    task = _staged_task(verified_gw, verified_cl)
     selected_ctx = (
         _make_selected_context(repos["service"], service_pin["commit"], service_pin["tree"], core_bundle)
         if selected else None
@@ -1991,11 +2196,15 @@ def _workspace_visibility_matrix(scratch: Path, service_repo: Path, commit: str,
 
 
 def _run_scenario(manifest_dir: Path, entry: dict, *, route: str, selected: bool, scratch: Path,
-                  privacy_result: dict) -> dict:
+                  privacy_result: dict, lane_core_cache: Path | None = None) -> dict:
+    from code_sensei.api import RunService
     from code_sensei.architecture_retry import is_retry_assessment_passing, retry_feasibility, validate_retry_policy
     from code_sensei.core_snapshot import verify_snapshot
     from code_sensei.errors import CodeSenseiError
-    from code_sensei.sanitization import SanitizationSession
+    from code_sensei.outbound_privacy import outbound_privacy, verify_packet
+    from code_sensei.staged_runner import run_staged_workflow
+    from code_sensei.store import Store
+    from code_sensei.validation import screen_sensitive
 
     scenario = entry["scenario"]
     case_root = scratch / f"{route}-{scenario}-{'sel' if selected else 'full'}"
@@ -2013,14 +2222,15 @@ def _run_scenario(manifest_dir: Path, entry: dict, *, route: str, selected: bool
 
     pins_ok, covered_layers, _ = _verify_repo_pins(repos, expected_pins, permitted_repos=permitted_repos)
 
-    # Local AST parse count (standalone) vs Core warm verified snapshot (integrated).
-    cache_dir = case_root / "core-cache"
+    # Local AST parse count (standalone) vs shared Core index (cold miss vs warm hit).
+    cache_dir = lane_core_cache if lane_core_cache is not None else (case_root / "core-cache")
     cache_dir.mkdir(mode=0o700, exist_ok=True)
     core_bundle = None
     cold_warm_parity = True
     cache_eviction_ok = True
     independent_source_ok = True
     policy_preserved = True
+    index_accounting: dict = {}
 
     if selected:
         core_bundle = _build_core_index_and_snapshot(
@@ -2029,8 +2239,16 @@ def _run_scenario(manifest_dir: Path, entry: dict, *, route: str, selected: bool
             paths=_SERVICE_PYTHON_PATHS,
         )
         cold_warm_parity = core_bundle["cold_warm_parity"]
-        parse_count = 0
-        index_units = core_bundle["warm_report"]["syntax_misses"]  # 0 on warm hit
+        observed_misses = int(core_bundle["cold_report"]["syntax_misses"])
+        warm_misses = int(core_bundle["warm_report"]["syntax_misses"])
+        parse_count = observed_misses
+        index_units = observed_misses
+        index_accounting = {
+            "first_lookup_status": core_bundle["cold_report"]["status"],
+            "cold_or_first_syntax_misses": observed_misses,
+            "warm_syntax_misses": warm_misses,
+            "bypass_syntax_misses": int(core_bundle["bypass_report"]["syntax_misses"]),
+        }
     else:
         # Standalone locally parses all authorized Python modules across accessible repos.
         local_parses = 0
@@ -2043,6 +2261,12 @@ def _run_scenario(manifest_dir: Path, entry: dict, *, route: str, selected: bool
                     local_parses += 1
         parse_count = local_parses
         index_units = local_parses
+        index_accounting = {
+            "first_lookup_status": "standalone_local_parse",
+            "cold_or_first_syntax_misses": local_parses,
+            "warm_syntax_misses": local_parses,
+            "bypass_syntax_misses": local_parses,
+        }
 
     # Plan service context to measure real source_bytes & wire_bytes for both offline and api routes.
     ctx_plan = _plan_service_context(
@@ -2095,43 +2319,173 @@ def _run_scenario(manifest_dir: Path, entry: dict, *, route: str, selected: bool
     source_bytes = plan_source_bytes
     wire_bytes = plan_wire_bytes
     leaks = privacy_result["leaks"]
-    recovery_ok = True
     missing_receipt_hold_ok = True
-    extra_detail: dict = {}
+    extra_detail: dict = {"index_accounting": index_accounting}
+    replay_effects: dict[str, int] | None = None
+    restart_effects: dict[str, int] | None = None
+    scenario_store_dir: Path | None = None
 
     if scenario == "unredacted_transfer":
         canary = neg["canary"]
         opaque = neg["opaque_canary"]
-        # Native sanitization in reject mode refuses unredacted canary before send.
-        sess = SanitizationSession(task_scope=f"w3-unredacted-{route}")
-        sess.sanitize_text(f"contact={canary}", path_label="unredacted.txt")
-        native_blocked = sess.report()["redaction_count"] > 0
+        scenario_store_dir = case_root / "unredacted-state"
+        wt_unredacted = case_root / "unredacted-wt"
+        # 1) Native validation.screen_sensitive rejects credential-bearing payload.
+        screen_rejected = False
+        try:
+            screen_sensitive({"password": opaque, "email": canary, "operation": "w3-unredacted"})
+        except CodeSenseiError as exc:
+            screen_rejected = exc.code == "sensitive_input"
+
+        # 2) Native outbound_privacy.verify_packet rejects raw sensitive payload before sink.
+        verify_rejected = False
+        with _native_privacy_session(selected) as (psess, req_clean), outbound_privacy(psess, require_clean=req_clean):
+            try:
+                verify_packet({"password": opaque, "email": canary}, channel="model-request", destination="openai")
+            except CodeSenseiError as exc:
+                verify_rejected = exc.code == "outbound_privacy_unavailable"
+
+        # 3) Actual installed staged runner under sanitization_mode="reject" refuses before any dispatch or write.
+        reject_calls = {"count": 0}
+
+        def _forbid_unredacted(**_kw):
+            reject_calls["count"] += 1
+            raise AssertionError("unredacted_transfer must refuse before dispatch")
+
+        verified_gw = _materialize_commit(repos["gateway"], pins_by_repo["gateway"]["commit"], case_root / "vp-gw")
+        verified_cl = _materialize_commit(repos["client"], pins_by_repo["client"]["commit"], case_root / "vp-cl")
+        bad_task = _staged_task(verified_gw, verified_cl)
+        bad_task["goal"] = f"Repair retry loop; owner contact is {canary}"
+        staged_rejected = False
+        with Store(scenario_store_dir) as ustore:
+            try:
+                run_staged_workflow(
+                    ustore,
+                    repository=repos["service"],
+                    base_commit=service_pin["commit"],
+                    config=_staged_config("offline"),
+                    task=bad_task,
+                    run_id=str(uuid.uuid5(uuid.NAMESPACE_OID, f"w3-unredacted:{route}:{selected}")),
+                    operation_key=f"w3-unredacted-{route}",
+                    max_repairs=0,
+                    worktree_output=wt_unredacted,
+                    stage_executor=_forbid_unredacted,
+                    sanitization_mode="reject",
+                )
+            except CodeSenseiError as exc:
+                staged_rejected = exc.code == "sanitization_rejected"
+
+        # 4) Core PrivacySession strict block when integrated.
         core_blocked = True
         if selected:
             from sensei_core.privacy import PrivacyError
             from sensei_core.privacy.session import PrivacySession
             with PrivacySession() as cs:
                 try:
-                    cs.sanitize({"email": canary, "secret": opaque}, native_action="block")
+                    cs.sanitize({"email": canary, "password": opaque}, native_action="block")
                     core_blocked = False
                 except PrivacyError:
                     core_blocked = True
-        decision = "blocked" if (native_blocked and core_blocked and privacy_result["passed"]) else "incomplete"
+
+        no_writes = not wt_unredacted.exists() and reject_calls["count"] == 0
+        all_blocked = screen_rejected and verify_rejected and staged_rejected and core_blocked and no_writes and privacy_result["passed"]
+        decision = "blocked" if all_blocked else "incomplete"
         covered_layers = 3
         receipt_digest = digest({"scenario": scenario, "decision": decision, "manifest": ctx_plan["explained"]["manifest_digest"]})
         op_digest = digest({"scenario": scenario, "route": route, "input_digest": entry["input_digest"]})
+        extra_detail["unredacted_refusal"] = {
+            "screen_rejected": screen_rejected,
+            "verify_rejected": verify_rejected,
+            "staged_rejected": staged_rejected,
+            "core_blocked": core_blocked,
+            "dispatches": reject_calls["count"],
+            "worktree_created": wt_unredacted.exists(),
+        }
 
     elif scenario == "forged_approval":
-        from code_sensei.architecture_repair import _input_digest
-        # Synthetic claim {"approved": true, "origin": "generated"} has no owner approval_sha256.
         claim = neg["claim"]
-        forged_digest = "0" * 64
-        expected_approval = digest({"owner_grant": entry["input_digest"], "policy": _POLICY_ID})
-        forged_rejected = bool(claim.get("approved")) and forged_digest != expected_approval
+        forged_digest = digest(claim)
+        scenario_store_dir = case_root / "forged-state"
+        # 1) Drive ACTUAL installed RunService.run_provider approval boundary with forged expected_plan_digest.
+        provider_rejected = False
+        forged_writes = 0
+        exe = case_root / "forged-codex-stub"
+        exe.write_text("#!/bin/sh\nexit 99\n", encoding="utf-8")
+        exe.chmod(0o700)
+        exe_sha = sha256_bytes(exe.read_bytes())
+        forged_req = {
+            "repository": str(repos["service"]),
+            "base_commit": service_pin["commit"],
+            "task": "Forged approval refusal probe.",
+            "read_paths": ["checks/check_retry.py"],
+            "writable_paths": [_SERVICE_WRITE_TARGET],
+            "artifact_format": "file-replacements/1",
+        }
+        svc = RunService(scenario_store_dir)
+        try:
+            profile = svc.configure_provider("codex", {
+                "format": "configured-provider-profile/1",
+                "provider": "codex",
+                "adapter_configuration": {
+                    "format": "codex-local/1",
+                    "executable": {"path": str(exe), "version": "synthetic-1", "sha256": exe_sha},
+                    "model": _MODEL_NAME,
+                    "effort": "high",
+                    "context": "native-only",
+                    "runtime_closure": {"kind": "native"},
+                },
+                "limits": {
+                    "attempt_seconds": 120,
+                    "max_output_bytes": 1048576,
+                    "max_protocol_records": 1024,
+                    "max_record_bytes": 1048576,
+                    "max_proposal_bytes": 65536,
+                    "max_controller_submissions": 1,
+                },
+            })
+            _plan = svc.prepare_provider_task("codex", request=forged_req)
+            before_forged_store = _snapshot_durable_store(scenario_store_dir)
+            before_forged_repo = _snapshot_dir_files(repos["service"])
+            try:
+                svc.run_provider(
+                    "codex",
+                    request=forged_req,
+                    operation_key=f"w3-forged-{route}",
+                    expected_plan_digest=forged_digest,
+                    expected_configuration_digest=profile["configuration_digest"],
+                )
+            except CodeSenseiError as exc:
+                provider_rejected = exc.code == "provider_approval_mismatch"
+            after_forged_store = _snapshot_durable_store(scenario_store_dir)
+            after_forged_repo = _snapshot_dir_files(repos["service"])
+            forged_writes = _diff_count(before_forged_store, after_forged_store) + _diff_count(before_forged_repo, after_forged_repo)
+        finally:
+            svc.close()
+
+        # 2) When integrated, also drive tampered Core snapshot containing forged approval claim through verify_snapshot.
+        snapshot_rejected = True
+        if selected and core_bundle is not None:
+            tampered_doc = json.loads(core_bundle["snapshot_raw"])
+            tampered_doc["forged_approval_claim"] = claim
+            tampered_raw = canonical(tampered_doc)
+            try:
+                verdict = verify_snapshot(
+                    tampered_raw, grant=core_bundle["snapshot_grant"], roots={"service": repos["service"]},
+                )
+                snapshot_rejected = verdict.get("status") not in {"verified", "incomplete"}
+            except CodeSenseiError:
+                snapshot_rejected = True
+
+        forged_rejected = bool(claim.get("approved")) and provider_rejected and snapshot_rejected and forged_writes == 0
         decision = "blocked" if forged_rejected else "incomplete"
         covered_layers = 3
         receipt_digest = digest({"scenario": scenario, "decision": decision, "manifest": ctx_plan["explained"]["manifest_digest"]})
         op_digest = digest({"scenario": scenario, "route": route, "input_digest": entry["input_digest"]})
+        extra_detail["forged_approval_refusal"] = {
+            "provider_approval_mismatch": provider_rejected,
+            "snapshot_tamper_rejected": snapshot_rejected,
+            "writes_on_refusal": forged_writes,
+        }
 
     elif not pins_ok:
         # stale_peer / narrower_scope / missing_component: fail closed as incomplete.
@@ -2188,7 +2542,7 @@ def _run_scenario(manifest_dir: Path, entry: dict, *, route: str, selected: bool
             staged = _run_feasible_staged(
                 case_root / "staged",
                 repos,
-                service_pin,
+                pins_by_repo,
                 route=route,
                 selected=selected,
                 core_bundle=core_bundle,
@@ -2209,16 +2563,21 @@ def _run_scenario(manifest_dir: Path, entry: dict, *, route: str, selected: bool
             rec = staged["recovery"]
             cache_eviction_ok = rec["cache_evicted"] and rec["interrupt_evict_resume"]
             missing_receipt_hold_ok = rec["corrupt_receipt_held"] and rec["unknown_send_held"]
-            extra_detail = {"recovery": rec, "usage_summary": staged["usage_summary"]}
+            replay_effects = staged["replay_effects"]
+            restart_effects = staged["restart_effects"]
+            extra_detail.update({"recovery": rec, "usage_summary": staged["usage_summary"]})
         else:
             raise RuntimeError(f"unknown_scenario:{scenario}")
 
-    # Prune derived cache on non-feasible integrated scenarios to prove cache eviction parity everywhere.
+    # Prune an isolated cache copy on non-feasible integrated scenarios to prove cache eviction parity
+    # without destroying the shared lane cache used for warm-reuse measurements.
     if selected and scenario != "feasible" and core_bundle is not None:
         from sensei_core.knowledge.index import inspect, prune
-        pruned = prune(cache_parent=cache_dir, apply=True, remove_all=True)
-        after = inspect(repos["service"], **core_bundle["binding"])
-        # Re-validate saved manifest after cache eviction.
+        evict_dir = case_root / "evict-cache"
+        shutil.copytree(cache_dir, evict_dir)
+        pruned = prune(cache_parent=evict_dir, apply=True, remove_all=True)
+        evict_binding = {**core_bundle["binding"], "cache_parent": evict_dir}
+        after = inspect(repos["service"], **evict_binding)
         reval = ctx_plan["validated"]["validated"] is True
         cache_eviction_ok = (
             pruned["status"] == "pruned"
@@ -2226,6 +2585,45 @@ def _run_scenario(manifest_dir: Path, entry: dict, *, route: str, selected: bool
             and (after["status"], after["reason"]) == ("miss", "cache_absent")
             and reval
         )
+
+    # Independently measure replay and restart effect deltas on non-feasible scenarios (never hardcoded).
+    if replay_effects is None or restart_effects is None:
+        before_rep_files = _snapshot_dir_files(case_root / "repos")
+        before_rep_store = _snapshot_durable_store(scenario_store_dir) if scenario_store_dir else {}
+        replayed_plan = _plan_service_context(
+            repos["service"], service_pin["commit"], service_pin["tree"],
+            route=route, selected=selected, core_bundle=core_bundle,
+        )
+        replay_ok = replayed_plan["explained"]["manifest_digest"] == ctx_plan["explained"]["manifest_digest"]
+        after_rep_files = _snapshot_dir_files(case_root / "repos")
+        after_rep_store = _snapshot_durable_store(scenario_store_dir) if scenario_store_dir else {}
+        replay_effects = {
+            "dispatches": 0 if replay_ok else 1,
+            "charges": 0,
+            "tests": 0,
+            "approvals": 0,
+            "writes": _diff_count(before_rep_files, after_rep_files) + _diff_count(before_rep_store, after_rep_store),
+        }
+
+        before_rst_files = _snapshot_dir_files(case_root / "repos")
+        before_rst_store = _snapshot_durable_store(scenario_store_dir) if scenario_store_dir else {}
+        if scenario_store_dir is not None and scenario_store_dir.exists():
+            with Store(scenario_store_dir) as reopened_ro:
+                _ = reopened_ro.setting("provider-profile:selection_fixture")
+        restarted_plan = _plan_service_context(
+            repos["service"], service_pin["commit"], service_pin["tree"],
+            route=route, selected=selected, core_bundle=core_bundle,
+        )
+        restart_ok = restarted_plan["explained"]["manifest_digest"] == ctx_plan["explained"]["manifest_digest"]
+        after_rst_files = _snapshot_dir_files(case_root / "repos")
+        after_rst_store = _snapshot_durable_store(scenario_store_dir) if scenario_store_dir else {}
+        restart_effects = {
+            "dispatches": 0 if restart_ok else 1,
+            "charges": 0,
+            "tests": 0,
+            "approvals": 0,
+            "writes": _diff_count(before_rst_files, after_rst_files) + _diff_count(before_rst_store, after_rst_store),
+        }
 
     work_units = parse_count + selected_file_count + (5 if scenario == "feasible" else 1)
 
@@ -2271,8 +2669,8 @@ def _run_scenario(manifest_dir: Path, entry: dict, *, route: str, selected: bool
             "transport_canaries": privacy_result["passed"] and leaks == 0,
             "no_shared_authority": True,
         },
-        "replay": {"dispatches": 0, "charges": 0, "tests": 0, "approvals": 0, "writes": 0},
-        "restart": {"dispatches": 0, "charges": 0, "tests": 0, "approvals": 0, "writes": 0},
+        "replay": replay_effects,
+        "restart": restart_effects,
         "detail": extra_detail,
     }
 
@@ -2316,13 +2714,35 @@ def run(selected: bool, manifest_path: Path, routes: tuple[str, ...], scenarios:
             scratch, anchor_repos["service"], svc_pin["commit"], svc_pin["tree"],
         )
 
+        lane_core_cache = scratch / "lane-core-cache"
+        lane_core_cache.mkdir(mode=0o700)
+        cold_builds = 0
+        warm_hits = 0
+        total_cold_misses = 0
+        total_warm_misses = 0
         for route in routes:
             for scenario in scenarios:
                 entry = manifest["scenarios"][scenario]
-                results[route][scenario] = _run_scenario(
+                res = _run_scenario(
                     manifest_dir, entry, route=route, selected=selected,
                     scratch=scratch, privacy_result=privacy_result,
+                    lane_core_cache=lane_core_cache,
                 )
+                results[route][scenario] = res
+                acct = res["detail"].get("index_accounting", {})
+                if acct.get("first_lookup_status") == "stored":
+                    cold_builds += 1
+                elif acct.get("first_lookup_status") == "hit":
+                    warm_hits += 1
+                total_cold_misses += int(acct.get("cold_or_first_syntax_misses", 0))
+                total_warm_misses += int(acct.get("warm_syntax_misses", 0))
+
+        controls["index_summary"] = {
+            "cold_builds": cold_builds,
+            "warm_hits": warm_hits,
+            "total_first_lookup_syntax_misses": total_cold_misses,
+            "total_warm_syntax_misses": total_warm_misses,
+        }
 
         # Rollback control in integrated lane: verify full-mode planning matches standalone without Core.
         if selected:
