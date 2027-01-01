@@ -673,15 +673,19 @@ def qualify(*, code_wheel, code_sha256, wheelhouse, code_revision=None,
             selected_stage.mkdir(mode=0o700)
             selected_code = _stage_wheel(code_wheel, code_sha256, "code_sensei", selected_stage)
             selected_core = _stage_wheel(core_wheel, core_sha256, "sensei_core", selected_stage)
-        full_dep_digests = {}
-        full_dependencies = _stage_dependency_wheels(wheelhouse, full_stage / "wheels", digests=full_dep_digests)
+        # Snapshot the caller's dependency wheelhouse once so both lanes run against
+        # identical verified wheel bytes even if the caller mutates the directory.
+        dep_digests = {}
+        shared_dependencies = _stage_dependency_wheels(wheelhouse, root / "shared-wheels", digests=dep_digests)
+        full_dep_digests = dict(dep_digests)
+        full_dependencies = _stage_dependency_wheels(shared_dependencies, full_stage / "wheels")
+        _verify_staged_digests((), full_dependencies, dependency_digests=full_dep_digests)
         full_product_digests = {full_code.name: code_sha256}
-        selected_dep_digests = {}
+        selected_dep_digests = dict(dep_digests)
         selected_product_digests = None
         if core_wheel is not None:
-            selected_dependencies = _stage_dependency_wheels(
-                wheelhouse, selected_stage / "wheels", digests=selected_dep_digests,
-            )
+            selected_dependencies = _stage_dependency_wheels(shared_dependencies, selected_stage / "wheels")
+            _verify_staged_digests((), selected_dependencies, dependency_digests=selected_dep_digests)
             selected_stage_inputs = (selected_dependencies, selected_code, selected_core)
             selected_product_digests = {selected_code.name: code_sha256, selected_core.name: core_sha256}
         standalone = _trial(root / "full", full_dependencies, full_code,

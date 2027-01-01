@@ -96,7 +96,12 @@ def _architecture_commands(parser):
             p.add_argument("--approved-baseline", required=True)
 
 
+def _redact_context_error(_message):
+    raise _invalid_cli_syntax()
+
+
 def _context_commands(parser):
+    parser.error = _redact_context_error
     context = parser.add_subparsers(dest="action", required=True, parser_class=_ContextActionParser)
     for action in _CONTEXT_PREVIEW_ACTIONS:
         command = context.add_parser(action, allow_abbrev=False)

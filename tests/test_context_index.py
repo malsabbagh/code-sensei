@@ -467,16 +467,21 @@ class ContextIndexTests(unittest.TestCase):
                         return None
 
                     def build(self, query):
-                        (query.cache.root / "partial.tmp").write_bytes(b"written")
+                        marker = query.cache.parent / "partial.tmp"
+                        marker.write_bytes(b"written")
+                        self.assert_marker = marker.exists()
                         raise exc_type("boom")
 
                 with TemporaryDirectory() as cache_dir:
                     cache = IndexCache(Path(cache_dir).resolve(), "test-domain")
+                    client = FailingBuildClient()
                     with self.assertRaises(CodeSenseiError) as error:
                         context_index_maintenance(
                             "build", grant=self.grant, roots={"app": self.root},
-                            client=FailingBuildClient(), cache=cache,
+                            client=client, cache=cache,
                         )
+                    self.assertTrue(getattr(client, "assert_marker", False))
+                    self.assertTrue((cache.parent / "partial.tmp").exists())
                 self.assertEqual(error.exception.code, "context_index_unavailable")
                 self.assertEqual(error.exception.effect_outcome, "unknown")
 

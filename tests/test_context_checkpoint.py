@@ -419,6 +419,19 @@ class ContextCheckpointTests(unittest.TestCase):
         self.assertEqual(result["context_checkpoints"]["stages"]["plan"], legacy_ref)
         self.assertEqual(replay_staged_workflow(self.store, run_id=self.run_id)["new_model_calls"], 0)
 
+    def test_legacy_receipt_allows_wire_bytes_above_max_input_bytes(self):
+        self.crash("before_launch:ImplementationPlanner")
+        journal = self.store.setting(_ckpt_key(self.run_id))
+        entry = journal["stages"]["plan"]
+        receipt = loads(self.store.get_blob(entry[REF]))
+        receipt["schema"] = "sensei.code.context-checkpoint/1"
+        receipt["selection_digest"] = receipt.pop("selector_digest")
+        receipt["input"]["wire_bytes"] = receipt["request"]["budget"]["max_input_bytes"] + 1
+        legacy_ref = self.store.put_blob(canonical_bytes(receipt))["sha256"]
+        entry[REF] = journal["context_stage_refs"]["plan"] = legacy_ref
+        verify_history(self.store, journal)
+        self.assertEqual(loads(self.store.get_blob(legacy_ref))["schema"], "sensei.code.context-checkpoint/1")
+
     def test_legacy_receipt_rejects_v2_fields_and_invalid_selection_digest(self):
         self.crash("before_launch:ImplementationPlanner")
         journal = self.store.setting(_ckpt_key(self.run_id))

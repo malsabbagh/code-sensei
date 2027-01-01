@@ -110,7 +110,17 @@ def _trial(case, root, commit, tree, files, method, scores):
                 size = wire_bytes([Evidence(source["path"], source["content"]) for source in sources])
             except CodeSenseiError as error:
                 if error.code == "stage_input_capacity" and paths_seen == mandatory_paths:
-                    capacity_refusal = True
+                    details = error.recovery or ()
+                    capacity_refusal = any(
+                        isinstance(item, dict)
+                        and item.get("action") == "review_input_capacity"
+                        and item.get("field") == "max_input_bytes"
+                        and type(item.get("required_bytes")) is int
+                        and type(item.get("allowed_bytes")) is int
+                        and item.get("allowed_bytes") == bench_request.max_input_bytes
+                        and item.get("required_bytes") > bench_request.max_input_bytes
+                        for item in details
+                    )
                 raise
             measured.append((paths_seen, size))
             return size

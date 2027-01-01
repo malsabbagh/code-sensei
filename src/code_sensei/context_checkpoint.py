@@ -248,7 +248,7 @@ def _load(store, journal, stage_key, entry, *, checkout=None, base_tree=None):
             _refuse()
         request = ContextRequest(record["request"])
         subject = request.to_document()
-        if inputs["wire_bytes"] > subject["budget"]["max_input_bytes"]:
+        if schema == _SCHEMA and inputs["wire_bytes"] > subject["budget"]["max_input_bytes"]:
             _refuse()
         _check_subject(subject, journal, stage_key, base_tree or subject["base_tree"])
         manifest = record["manifest"]

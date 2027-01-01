@@ -559,8 +559,6 @@ class Workflow:
 
     def start(self, run_id, *, operation_key, expected_revision, authority_id=None, mode="start",
               expected_step_id=None, predecessor_digest=None, expected_artifact_sha256=None):
-        refuse_opaque_outbound()
-        refuse_unintegrated_provider()
         self._refuse_trial_run(run_id)
         with self.store.guard(run_id, "dispatch"):
             return self._start(run_id, operation_key=operation_key, expected_revision=expected_revision,
@@ -586,6 +584,8 @@ class Workflow:
         prior = self.store.operation(command, run_id, operation_key, request)
         if prior:
             return prior
+        refuse_opaque_outbound()
+        refuse_unintegrated_provider()
         run = self.store.run(run_id)
         if run["revision"] != expected_revision:
             raise CodeSenseiError("revision_conflict", "Inspect the current revision before starting.", exit_code=4)
@@ -1525,7 +1525,6 @@ class Workflow:
         return build_publish_intent(run, spec, acceptance)
 
     def publish(self, run_id, *, intent_digest, operation_key, expected_revision):
-        refuse_opaque_outbound()
         self._refuse_trial_run(run_id)
         if self.store.spec(self.store.run(run_id))["schema_version"] in {"2.7", "2.10"}:
             raise CodeSenseiError("ordered_publication_unsupported", "M10 cannot publish a branch or pull request.", exit_code=3)
@@ -1534,6 +1533,7 @@ class Workflow:
             prior = self.store.operation("publish", run_id, operation_key, request)
             if prior:
                 return self.store.run(run_id)
+            refuse_opaque_outbound()
             run = self.store.run(run_id)
             if run["revision"] != expected_revision:
                 raise CodeSenseiError("revision_conflict", "Inspect the exact accepted candidate before publication.", exit_code=4)

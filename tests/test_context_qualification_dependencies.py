@@ -284,6 +284,36 @@ class ContextQualificationDependencyTests(unittest.TestCase):
                 )
             run.assert_called_once()
 
+            # Restore clean product wheel and verify dependency-specific digest checks.
+            product = self._wheel(root, "code_sensei", "dependency")
+            product_sha = sha256(product.read_bytes()).hexdigest()
+            with patch.object(q, "_run") as run, self.assertRaisesRegex(q.QualificationError, "wheel_digest_mismatch"):
+                q._install_trial_wheels(
+                    root / "python", staged, (product,), cwd=root, env={},
+                    product_digests={product.name: product_sha},
+                    dependency_digests={dep.name: "0" * 64},
+                )
+            run.assert_not_called()
+
+            def tamper_dependency_during_compile(command, **_options):
+                (root / "pylock.toml").write_text(
+                    'lock-version = "1.0"\n[[packages]]\n'
+                    f'archive = {{ path = {json.dumps(str(product))} }}\n[[packages]]\n'
+                    f'wheels = [{{ url = "{(staged / dep.name).as_uri()}" }}]\n', encoding="utf-8",
+                )
+                target = staged / dep.name
+                os.chmod(target, 0o644)
+                self._wheel(staged, "dependency", "tampered")
+
+            import os
+            with patch.object(q, "_run", side_effect=tamper_dependency_during_compile) as run, \
+                    self.assertRaisesRegex(q.QualificationError, "wheel_digest_mismatch"):
+                q._install_trial_wheels(
+                    root / "python", staged, (product,), cwd=root, env={},
+                    product_digests={product.name: product_sha}, dependency_digests=dep_digests,
+                )
+            run.assert_called_once()
+
     @unittest.skipUnless(shutil.which("uv"), "uv is needed for the offline wheel resolver")
     def test_resolved_local_transitive_wheels_install_without_an_index(self):
         from evaluation import context_qualification as q
@@ -443,9 +473,12 @@ class ContextQualificationDependencyTests(unittest.TestCase):
             self.assertEqual(product_digests[code.name], sha256(code.read_bytes()).hexdigest())
             if core is not None:
                 self.assertEqual(product_digests[core.name], sha256(core.read_bytes()).hexdigest())
-            for wheel in wheelhouse.glob("*.whl"):
-                self.assertEqual(dependency_digests[wheel.name], sha256(wheel.read_bytes()).hexdigest())
-            for wheel in (code, core, *wheelhouse.glob("*.whl")):
+            present = sorted(wheelhouse.glob("*.whl"))
+            self.assertEqual({wheel.name for wheel in present}, set(expected_dep_digests))
+            self.assertEqual(dependency_digests, expected_dep_digests)
+            for wheel in present:
+                self.assertEqual(expected_dep_digests[wheel.name], sha256(wheel.read_bytes()).hexdigest())
+            for wheel in (code, core, *present):
                 if wheel is not None:
                     self.assertEqual(stat.S_IMODE(os.stat(wheel).st_mode), 0o444)
             return full if core is None else selected
@@ -456,7 +489,8 @@ class ContextQualificationDependencyTests(unittest.TestCase):
             declared.mkdir()
             code_whl = self._wheel(root, "code_sensei")
             core_whl = self._wheel(root, "sensei_core")
-            self._wheel(declared, "dependency")
+            dep_whl = self._wheel(declared, "dependency")
+            expected_dep_digests = {dep_whl.name: sha256(dep_whl.read_bytes()).hexdigest()}
             with patch.object(q, "_trial", side_effect=fake_trial):
                 report = q.qualify(
                     code_wheel=code_whl, code_sha256=sha256(code_whl.read_bytes()).hexdigest(),

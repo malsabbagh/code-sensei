@@ -1234,3 +1234,40 @@ class CoreProviderTests(unittest.TestCase):
         )
         self.assertEqual(self.store.setting(checkpoint), saved_journal)
         self.assertEqual(self.store.setting(ledger_key(self.run)), saved_ledger)
+
+    def test_completed_probe_against_missing_ledger_row_holds_without_checkpoint_mutation(self):
+        def lose_reply(*args, on_spawn, **kwargs):
+            on_spawn(None)
+            raise ProcessBoundaryError("fixture closed after release", effect_outcome="uncertain")
+
+        with self._scope(), mock.patch.object(staged_api, "run_bounded", side_effect=lose_reply), \
+                self.assertRaises(CodeSenseiError):
+            run_staged_workflow(self.store, **self._run_args())
+
+        checkpoint = _ckpt_key(self.run)
+        journal = self.store.setting(checkpoint)
+        operation = journal["stages"]["plan"]["native_operation_id"]
+        ledger = dict(self.store.setting(ledger_key(self.run)))
+        ledger["attempts"] = []
+        self.store.set_setting(ledger_key(self.run), ledger)
+        saved_journal = self.store.setting(checkpoint)
+        saved_ledger = self.store.setting(ledger_key(self.run))
+        probe = mock.Mock(return_value={
+            "status": "completed", "native_operation_id": operation, "calls": 1,
+            "output": {"summary": "conflicting", "scope_summary": ["src/calc.py"], "risks": [],
+                       "steps": [{"step_id": "fix", "description": "Add", "order": 1,
+                                  "target_paths": ["src/calc.py"], "verification_checks": ["unit-calc"]}]},
+            "usage_cost": {"provider": "openai", "total_cost_usd": "0.125", "usage": {"input_tokens": 12}},
+        })
+
+        with mock.patch.object(staged_api, "run_bounded") as transport:
+            held = reconcile_staged_workflow(self.store, **self._run_args(), original_status_probe=probe)
+            transport.assert_not_called()
+
+        probe.assert_called_once()
+        self.assertEqual(
+            (held["status"], held["reason"], held["reconciled"], held["new_model_calls"]),
+            ("held", "provider_contract_ledger_conflict", False, 0),
+        )
+        self.assertEqual(self.store.setting(checkpoint), saved_journal)
+        self.assertEqual(self.store.setting(ledger_key(self.run)), saved_ledger)

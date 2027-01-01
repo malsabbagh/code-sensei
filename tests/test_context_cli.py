@@ -398,6 +398,8 @@ class ContextCliTests(unittest.TestCase):
             (["--state-dir", "context", "context", "--sensei-dir", "plan", "explain",
               "--manifest", "fixture.json", option], True),
             (["context", "plan", "--stage", "private-stage-fixture"], True),
+            (["context", "--repo", option, "plan"], True),
+            (["context", "--repo", option, "plan", "--json"], True),
         )
         for argv, preview in cases:
             with self.subTest(argv=argv):

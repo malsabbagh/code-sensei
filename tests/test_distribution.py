@@ -720,7 +720,8 @@ class QualificationFormat5Tests(unittest.TestCase):
         self.assertNotIn('tests-19', seen)
 
     def test_pool_late_worker_sees_stop_under_gate_without_calling_execute(self):
-        # Force tests-0 to fail after tests-1 has been submitted but before tests-1 executes.
+        # Force tests-0 to fail after tests-1 has been submitted and started waiting, before tests-1 calls execute.
+        tests1_started = threading.Event()
         tests0_failed = threading.Event()
         real_executor = qualifier.ThreadPoolExecutor
         called = []
@@ -740,6 +741,7 @@ class QualificationFormat5Tests(unittest.TestCase):
             def submit(self, fn, name):
                 def wrapped(phase):
                     if phase == 'tests-1':
+                        tests1_started.set()
                         assert tests0_failed.wait(5), 'tests-0 never failed before delayed worker start'
                     return fn(phase)
                 return self._pool.submit(wrapped, name)
@@ -748,6 +750,7 @@ class QualificationFormat5Tests(unittest.TestCase):
             with lock:
                 called.append(phase)
             if phase == 'tests-0':
+                assert tests1_started.wait(5), 'tests-1 wrapper never started before tests-0 stopped pool'
                 try:
                     raise RuntimeError('primary pool failure')
                 finally:
@@ -758,6 +761,7 @@ class QualificationFormat5Tests(unittest.TestCase):
         with unittest.mock.patch.object(qualifier, 'ThreadPoolExecutor', DelayedSecondSubmit):
             with self.assertRaisesRegex(RuntimeError, 'primary pool failure') as caught:
                 qualifier._run_pool(['tests-0', 'tests-1', 'tests-2'], execute, max_workers=2)
+        self.assertTrue(tests1_started.is_set())
         self.assertEqual(called, ['tests-0'])
         self.assertFalse(hasattr(caught.exception, 'qualification_secondary_errors'))
 

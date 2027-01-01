@@ -5179,9 +5179,10 @@ def _run_staged_workflow(
                         repair_needed = True
                         repair_blocked_reason = repair_decision.reason
                         break
-                    if committed_repair:
+                    if peer_references:
                         # The frozen binding pins receipt identities. Recheck
-                        # that those exact receipts still verify for this candidate.
+                        # that those exact receipts still verify for this candidate,
+                        # including when execution stopped before the next attempt checkpoint.
                         try:
                             for reference in peer_references:
                                 peer_failure(store, repair_subject, reference)
@@ -6295,36 +6296,39 @@ def _reconcile_staged_workflow(
                             validated_cost = "unknown"
                     if integrated_reconciliation and isinstance(exp_op_id, str):
                         ledger = store.setting(ledger_key(run_id))
-                        if ledger is not None:
-                            attempts = ledger.get("attempts") if type(ledger) is dict else None
-                            op_digest = hashlib.sha256(exp_op_id.encode("utf-8")).hexdigest()
-                            ledger_conflict = type(attempts) is not list
-                            if not ledger_conflict:
-                                for row in attempts:
-                                    if type(row) is not dict:
+                        attempts = ledger.get("attempts") if type(ledger) is dict else None
+                        op_digest = hashlib.sha256(exp_op_id.encode("utf-8")).hexdigest()
+                        ledger_conflict = type(attempts) is not list
+                        matched_row = False
+                        if not ledger_conflict:
+                            for row in attempts:
+                                if type(row) is not dict:
+                                    ledger_conflict = True
+                                    break
+                                if row.get("operation") == op_digest:
+                                    matched_row = True
+                                    if row.get("state") not in {"in_flight", "unknown", "acknowledged"}:
                                         ledger_conflict = True
                                         break
-                                    if row.get("operation") == op_digest:
-                                        if row.get("state") not in {"in_flight", "unknown", "acknowledged"}:
-                                            ledger_conflict = True
-                                            break
-                            if ledger_conflict:
-                                return {
-                                    "state": "held",
-                                    "status": "held",
-                                    "run_id": run_id,
-                                    "operation_key": operation_key,
-                                    "held_stage": stage_key,
-                                    "native_operation_id": exp_op_id,
-                                    "acknowledgment_state": entry.get("acknowledgment_state", "unknown"),
-                                    "next_safe_action": "hold",
-                                    "reason": "provider_contract_ledger_conflict",
-                                    "new_model_calls": 0,
-                                    "new_checks": 0,
-                                    "new_builds": 0,
-                                    "new_handoffs": 0,
-                                    "reconciled": False,
-                                }
+                        if not matched_row:
+                            ledger_conflict = True
+                        if ledger_conflict:
+                            return {
+                                "state": "held",
+                                "status": "held",
+                                "run_id": run_id,
+                                "operation_key": operation_key,
+                                "held_stage": stage_key,
+                                "native_operation_id": exp_op_id,
+                                "acknowledgment_state": entry.get("acknowledgment_state", "unknown"),
+                                "next_safe_action": "hold",
+                                "reason": "provider_contract_ledger_conflict",
+                                "new_model_calls": 0,
+                                "new_checks": 0,
+                                "new_builds": 0,
+                                "new_handoffs": 0,
+                                "reconciled": False,
+                            }
                     if settle_without_output:
                         # Keep the confirmed effect and usage without a reusable output.
                         stages[stage_key] = _ckpt_record(

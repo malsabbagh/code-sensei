@@ -517,7 +517,15 @@ class SemanticControls(unittest.TestCase):
         def measure_with_capacity_refusal(role, max_attempts, request, sources):
             if request.task == h09.task and request.max_input_bytes == h09.wire_limit:
                 h09_calls.append(tuple(entry.path for entry in sources))
-                raise CodeSenseiError("stage_input_capacity", "synthetic capacity limit")
+                raise CodeSenseiError(
+                    "stage_input_capacity", "synthetic capacity limit",
+                    recovery=[{
+                        "action": "review_input_capacity",
+                        "field": "max_input_bytes",
+                        "required_bytes": h09.wire_limit + 1,
+                        "allowed_bytes": h09.wire_limit,
+                    }],
+                )
             return original_measure(role, max_attempts, request, sources)
 
         with patch.object(self.evaluation, "measure", side_effect=measure_with_capacity_refusal):
@@ -530,3 +538,19 @@ class SemanticControls(unittest.TestCase):
             self.assertEqual((row["outcome"], row["preflight"]), ("hold", "stage_input_capacity"))
             self.assertEqual((row["preview"]["status"], row["preview"]["reason"]), ("hold", "capacity"))
             self.assertIsNone(row["preview"]["wire_bytes"])
+
+        # A bare stage_input_capacity without matching max_input_bytes proof must keep the hold.
+        h01 = next(case for case in CASES if case.id == "H01-band")
+
+        def measure_with_bare_capacity(role, max_attempts, request, sources):
+            if request.task == h01.task and request.max_input_bytes == h01.wire_limit:
+                raise CodeSenseiError("stage_input_capacity", "bare capacity error")
+            return original_measure(role, max_attempts, request, sources)
+
+        with patch.object(self.evaluation, "measure", side_effect=measure_with_bare_capacity):
+            bare = self.evaluation.replay()
+        for method in ("lexical", "semantic"):
+            cases = {row["case"]: row for row in bare["methods"][method]["cases"]}
+            row = cases["H01-band"]
+            self.assertEqual((row["outcome"], row["preflight"]), ("hold", "selector_hold"))
+            self.assertFalse(row["verified"])
