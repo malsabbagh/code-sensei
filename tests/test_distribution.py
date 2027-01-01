@@ -157,7 +157,7 @@ class QualificationShardTests(unittest.TestCase):
                 'package_snapshot_sha256': 'e' * 64, 'phases': [],
                 'qualification_inputs_sha256': q.harness_digest(producer),
                 'review_wheel_sha256': None if core else qualifier.REVIEW_SHA256,
-                'schedule': None if core else schedule, 'total_budget_seconds': 1500}
+                'schedule': None if core else schedule, 'total_budget_seconds': qualifier.QUALIFICATION_SECONDS}
             for phase in (['sample'] if core else ['inventory', 'sample', 'tests-0', 'tests-1']):
                 identity = {'phase': phase, 'artifact_sha256': 'b' * 64,
                     'harness_sha256': value['qualification_inputs_sha256'], 'lock_sha256': 'a' * 64,

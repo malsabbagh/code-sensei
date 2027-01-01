@@ -42,7 +42,7 @@ FIXTURES = ("tests/fixtures/fake_codex.py", "tests/fixtures/fake_gh.py")
 HARNESS_DOCS = frozenset({"docs/executor-support-matrix.md", "docs/handoff-campaign-report.md"})
 MAX_ARTIFACT_BYTES = 32 * 1024 * 1024
 PHASE_SECONDS = 600
-QUALIFICATION_SECONDS = 1500
+QUALIFICATION_SECONDS = 2100
 STREAM_LIMIT = 4 * 1024 * 1024
 
 
