@@ -218,6 +218,7 @@ def qualify_w3(
     core_revision: str | None = None,
     routes: tuple[str, ...] = SUPPORTED_ROUTES,
     scenarios: tuple[str, ...] = SCENARIOS,
+    projection: str | Path | None = None,
 ) -> tuple[list[dict], dict]:
     """Run paired outside-checkout standalone and Core-integrated W3 qualification."""
     _require(sys.platform in ("darwin", "linux"), "unsupported_trial_platform")
@@ -240,6 +241,20 @@ def qualify_w3(
     manifest_sha256 = hashlib.sha256(manifest_bytes).hexdigest()
     manifest = json.loads(manifest_bytes)
     _require(manifest.get("schema") == "sensei.shared-scenario/1", "invalid_scenario_manifest")
+    projection_doc: dict | None = None
+    if projection is not None:
+        proj_path = Path(projection).resolve()
+        _require(proj_path.is_file(), "projection_document_missing")
+        projection_doc = json.loads(proj_path.read_bytes())
+        _require(
+            type(projection_doc) is dict
+            and set(projection_doc) == {"snapshot_digest", "extractions", "readers", "evidence"}
+            and projection_doc["evidence"] == "installed_offline"
+            and type(projection_doc["snapshot_digest"]) is str and bool(_DIGEST.fullmatch(projection_doc["snapshot_digest"]))
+            and type(projection_doc["extractions"]) is int and projection_doc["extractions"] >= 1
+            and type(projection_doc["readers"]) is dict and projection_doc["readers"].get(PRODUCT) == "verified",
+            "invalid_projection_document",
+        )
 
     with TemporaryDirectory(prefix="code-w3-qualification-") as name:
         root = Path(name).resolve()
@@ -295,6 +310,14 @@ def qualify_w3(
                 for key in CHECKS
             }
             combined_checks["rollback"] = combined_checks["rollback"] and rollback_parity
+            combined_replay = {
+                key: int(s_res["replay"][key]) + int(i_res["replay"][key])
+                for key in EFFECTS
+            }
+            combined_restart = {
+                key: int(s_res["restart"][key]) + int(i_res["restart"][key])
+                for key in EFFECTS
+            }
             row = {
                 "product": PRODUCT,
                 "platform": s_env["platform"],
@@ -306,13 +329,29 @@ def qualify_w3(
                 "standalone": s_res["observation"],
                 "integrated": i_res["observation"],
                 "checks": combined_checks,
-                "replay": i_res["replay"],
-                "restart": i_res["restart"],
+                "replay": combined_replay,
+                "restart": combined_restart,
             }
             issues = _validate_paired_row(row)
+            if any(int(s_res["replay"][k]) != 0 for k in EFFECTS):
+                issues.append("standalone_replay_effect_delta")
+            if any(int(s_res["restart"][k]) != 0 for k in EFFECTS):
+                issues.append("standalone_restart_effect_delta")
             if issues:
                 validation_errors[f"{route}:{scenario}"] = issues
             rows.append(row)
+
+    verified_snapshots = sorted(set(integrated["controls"].get("verified_snapshot_digests", [])))
+    projection_binding = None
+    projection_binding_ok = bool(verified_snapshots)
+    if projection_doc is not None:
+        projection_binding_ok = projection_doc["snapshot_digest"] in verified_snapshots
+        projection_binding = {
+            "digest": digest(projection_doc),
+            "snapshot_digest": projection_doc["snapshot_digest"],
+        }
+        if not projection_binding_ok:
+            validation_errors["projection"] = ["projection_snapshot_not_verified_by_run"]
 
     controls_ok = (
         standalone["controls"]["cli_context"]["passed"]
@@ -323,6 +362,7 @@ def qualify_w3(
         and standalone["controls"]["privacy_canaries"]["passed"]
         and integrated["controls"]["privacy_canaries"]["passed"]
         and rollback_parity
+        and projection_binding_ok
     )
     qualification_scope = (
         "complete"
@@ -338,6 +378,8 @@ def qualify_w3(
         "status": "passed" if (controls_ok and not validation_errors) else "failed",
         "dispatch_authority": False,
         "scenario_manifest_sha256": manifest_sha256,
+        "verified_snapshot_digests": verified_snapshots,
+        "projection": projection_binding,
         "builds": {
             "code-sensei": {
                 "version": s_env["code_sensei"],
@@ -461,8 +503,44 @@ def emit_proof(
         for key in verified_install_checks:
             verified_install_checks[key] = verified_install_checks[key] and rep_checks[key]
 
+        rep_snaps = report.get("verified_snapshot_digests")
+        _require(
+            type(rep_snaps) is list
+            and len(rep_snaps) > 0
+            and all(type(s) is str and bool(_DIGEST.fullmatch(s)) for s in rep_snaps)
+            and projection["snapshot_digest"] in rep_snaps,
+            "report_projection_binding_mismatch",
+        )
+        rep_proj = report.get("projection")
+        if rep_proj is not None:
+            _require(
+                type(rep_proj) is dict
+                and rep_proj == {"digest": digest(projection), "snapshot_digest": projection["snapshot_digest"]},
+                "report_projection_binding_mismatch",
+            )
+
+        rep_routes = report.get("routes_verified")
+        rep_scenarios = report.get("scenarios_verified")
+        _require(
+            type(rep_routes) is list
+            and len(rep_routes) == len(set(rep_routes))
+            and set(rep_routes) == set(SUPPORTED_ROUTES),
+            "incomplete_route_coverage",
+        )
+        _require(
+            type(rep_scenarios) is list
+            and len(rep_scenarios) == len(set(rep_scenarios))
+            and set(rep_scenarios) == set(SCENARIOS),
+            "incomplete_scenario_coverage",
+        )
+
         loaded = json.loads(rows_path.read_bytes())
         _require(type(loaded) is list and len(loaded) > 0, "invalid_rows_file")
+        expected_row_count = len(SUPPORTED_ROUTES) * len(SCENARIOS)
+        _require(
+            report.get("row_count") == len(loaded) == expected_row_count,
+            "report_row_count_mismatch",
+        )
         per_target_scenarios: dict[tuple[str, str, str], set[str]] = {}
         file_digests: list[str] = []
         for row in loaded:
@@ -485,6 +563,8 @@ def emit_proof(
             all_rows.append(row)
 
         _require(sorted(file_digests) == report.get("row_digests"), "report_row_digests_mismatch")
+        expected_targets = {(report["platform"], report["python"], r) for r in SUPPORTED_ROUTES}
+        _require(set(per_target_scenarios.keys()) == expected_targets, "incomplete_route_coverage")
         for target_scenarios in per_target_scenarios.values():
             _require(target_scenarios == set(SCENARIOS), "incomplete_scenario_coverage")
 
@@ -562,6 +642,7 @@ def main(argv=None) -> int:
             scenario_manifest=args.scenario_manifest,
             routes=routes,
             scenarios=scenarios,
+            projection=args.projection,
         )
     except QualificationError as error:
         print(json.dumps({"status": "unverified", "reason": str(error)}), file=sys.stderr)

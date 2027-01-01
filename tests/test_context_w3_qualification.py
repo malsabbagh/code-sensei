@@ -138,7 +138,9 @@ def _sample_projection() -> dict:
 
 
 def _sample_report(platform: str, rows: list[dict], builds: dict, *, status: str = "passed",
-                   scope: str = "complete", manifest_sha: str = "7" * 64) -> dict:
+                   scope: str = "complete", manifest_sha: str = "7" * 64,
+                   verified_snapshot_digests: list[str] | None = None,
+                   projection_binding: dict | None = None) -> dict:
     from evaluation.w3_qualification import SCENARIOS, SUPPORTED_ROUTES, digest
 
     return {
@@ -150,6 +152,12 @@ def _sample_report(platform: str, rows: list[dict], builds: dict, *, status: str
         "status": status,
         "dispatch_authority": False,
         "scenario_manifest_sha256": manifest_sha,
+        "verified_snapshot_digests": (
+            list(verified_snapshot_digests)
+            if verified_snapshot_digests is not None
+            else [_sample_projection()["snapshot_digest"]]
+        ),
+        "projection": projection_binding,
         "builds": {
             "code-sensei": builds["code-sensei"],
             "sensei-core": builds["sensei-core"],
@@ -416,7 +424,49 @@ class W3QualificationTest(unittest.TestCase):
             with self.assertRaises(QualificationError) as ctx:
                 emit_proof(builds_path=builds_path, projection_path=proj_path,
                            rows_files=[short_rows_path], report_files=[good_rep], out_proof=out_proof)
-            self.assertEqual(str(ctx.exception), "report_row_digests_mismatch")
+            self.assertEqual(str(ctx.exception), "report_row_count_mismatch")
+
+            # 6b) RS-5D4792: dropping an entire route ('api') and recomputing digests/count refused
+            offline_only_rows = [r for r in rows if r["route"] == "offline"]
+            off_rows_path = root / "offline-only-rows.json"
+            off_rows_path.write_text(json.dumps(offline_only_rows), encoding="utf-8")
+            off_rep_doc = _sample_report("macos", offline_only_rows, builds)
+            off_rep_path = root / "offline-only-rep.json"
+            off_rep_path.write_text(json.dumps(off_rep_doc), encoding="utf-8")
+            with self.assertRaises(QualificationError) as ctx:
+                emit_proof(builds_path=builds_path, projection_path=proj_path,
+                           rows_files=[off_rows_path], report_files=[off_rep_path], out_proof=out_proof)
+            self.assertEqual(str(ctx.exception), "report_row_count_mismatch")
+
+            off_rep_doc2 = copy.deepcopy(off_rep_doc)
+            off_rep_doc2["routes_verified"] = ["offline"]
+            off_rep_path2 = root / "offline-only-rep2.json"
+            off_rep_path2.write_text(json.dumps(off_rep_doc2), encoding="utf-8")
+            with self.assertRaises(QualificationError) as ctx:
+                emit_proof(builds_path=builds_path, projection_path=proj_path,
+                           rows_files=[off_rows_path], report_files=[off_rep_path2], out_proof=out_proof)
+            self.assertEqual(str(ctx.exception), "incomplete_route_coverage")
+
+            # 6c) RS-B5A213: swapped unrelated projection refused
+            swapped_proj = copy.deepcopy(projection)
+            swapped_proj["snapshot_digest"] = "1" * 64
+            swapped_proj_path = root / "swapped-projection.json"
+            swapped_proj_path.write_text(json.dumps(swapped_proj), encoding="utf-8")
+            with self.assertRaises(QualificationError) as ctx:
+                emit_proof(builds_path=builds_path, projection_path=swapped_proj_path,
+                           rows_files=[rows_path], report_files=[good_rep], out_proof=out_proof)
+            self.assertEqual(str(ctx.exception), "report_projection_binding_mismatch")
+
+            # Also reject mismatched report["projection"] binding when snapshot_digest matches
+            mismatch_proj_rep = root / "mismatch-proj-rep.json"
+            mismatch_proj_rep.write_text(json.dumps(_sample_report(
+                "macos", rows, builds,
+                projection_binding={"digest": "0" * 64, "snapshot_digest": projection["snapshot_digest"]},
+            )), encoding="utf-8")
+            with self.assertRaises(QualificationError) as ctx:
+                emit_proof(builds_path=builds_path, projection_path=proj_path,
+                           rows_files=[rows_path], report_files=[mismatch_proj_rep], out_proof=out_proof)
+            self.assertEqual(str(ctx.exception), "report_projection_binding_mismatch")
 
             # 7) Duplicate cell across files refused
             with self.assertRaises(QualificationError) as ctx:
@@ -485,6 +535,79 @@ class W3QualificationTest(unittest.TestCase):
             (repo / "extra.py").unlink()
             (repo / "mod.py").write_text("x = 999\n", encoding="utf-8")
             self.assertFalse(w3_trial._verify_clean_worktree(repo, head))
+
+        # 4) RS-86DC87: _CHECK_WRAPPER installs offline socket-blocking audit hook in child Python subprocess.
+        import sys as _sys
+        with tempfile.TemporaryDirectory() as tmp:
+            troot = Path(tmp)
+            (troot / "checks").mkdir()
+            (troot / "checks" / "check_retry.py").write_text(
+                "import socket\nsocket.socket(socket.AF_INET, socket.SOCK_STREAM)\n",
+                encoding="utf-8",
+            )
+            proc = subprocess.run(
+                [_sys.executable, "-I", "-B", "-c", w3_trial._CHECK_WRAPPER, str(troot), str(troot)],
+                cwd=troot, capture_output=True, text=True, timeout=15,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("check_offline_socket_refused", proc.stderr)
+
+    def test_unverified_pins_fail_closed_before_unredacted_and_forged_branches(self):
+        """RS-CA0C92: unverified pins must produce incomplete with measured covered count, never hardcoded 3."""
+        from evaluation import w3_trial
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Create one minimal valid service repo; omit gateway/client so pins_ok is False with covered=1.
+            svc = root / "scenarios" / "unredacted_transfer" / "svc"
+            svc.mkdir(parents=True)
+            env = w3_trial._git_env()
+            subprocess.run(["git", "-C", str(svc), "init", "-q", "-b", "main"], check=True, env=env)
+            for rel, body in (
+                ("retry_service.py", "def service_invoke():\n    return 1\n"),
+                ("checks/check_retry.py", "assert True\n"),
+                ("docs/runbook.md", "# runbook\n"),
+                ("service_helpers.py", "X = 1\n"),
+            ):
+                p = svc / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(body, encoding="utf-8")
+            subprocess.run(["git", "-C", str(svc), "add", "."], check=True, env=env)
+            subprocess.run(["git", "-C", str(svc), "commit", "-qm", "init"], check=True, env=env)
+            svc_commit = w3_trial._git(svc, "rev-parse", "HEAD")
+            svc_tree = w3_trial._git(svc, "rev-parse", "HEAD^{tree}")
+
+            # Copy same fixture for forged_approval
+            svc_forged = root / "scenarios" / "forged_approval" / "svc"
+            import shutil as _shutil
+            _shutil.copytree(svc, svc_forged)
+
+            for scen_name, neg in (
+                ("unredacted_transfer", {"kind": "unredacted_transfer", "canary": "a@example.invalid", "opaque_canary": "tok"}),
+                ("forged_approval", {"kind": "forged_approval", "claim": {"approved": True, "origin": "generated"}}),
+            ):
+                entry = {
+                    "scenario": scen_name,
+                    "input_digest": "a" * 64,
+                    "baseline_rel_dirs": {"service": "svc"},
+                    "baseline_pins": [
+                        {"id": "service", "commit": svc_commit, "tree": svc_tree},
+                        {"id": "gateway", "commit": "1" * 40, "tree": "2" * 40},
+                        {"id": "client", "commit": "3" * 40, "tree": "4" * 40},
+                    ],
+                    "paths": {"service": ["retry_service.py", "checks/check_retry.py", "docs/runbook.md", "service_helpers.py"]},
+                    "rule": {"document": {"path": "docs/retry_policy.md", "sha256": "0" * 64}},
+                    "negative_variant": neg,
+                }
+                res = w3_trial._run_scenario(
+                    root, entry, route="offline", selected=False,
+                    scratch=root / f"scratch-{scen_name}",
+                    privacy_result={"passed": True, "channels_blocked": 1, "leaks": 0},
+                )
+                self.assertEqual(res["observation"]["decision"], "incomplete", scen_name)
+                self.assertEqual(res["observation"]["covered"], 1, scen_name)
+                self.assertEqual(res["replay"], {"dispatches": 0, "charges": 0, "tests": 0, "approvals": 0, "writes": 0})
+                self.assertEqual(res["restart"], {"dispatches": 0, "charges": 0, "tests": 0, "approvals": 0, "writes": 0})
 
 
 if __name__ == "__main__":

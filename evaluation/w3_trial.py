@@ -50,6 +50,10 @@ _API_PROVIDER = "openai"
 _SYNTHETIC_API_KEY = "synthetic-w3-local-loopback-key"
 _CHECK_WRAPPER = (
     "import json, os, runpy, sys\n"
+    "def _block_net(event, _args):\n"
+    "    if event.startswith('socket.'):\n"
+    "        raise RuntimeError('check_offline_socket_refused:' + event)\n"
+    "sys.addaudithook(_block_net)\n"
     "if len(sys.argv) > 3 and sys.argv[3]:\n"
     "    with open(sys.argv[3], 'a', encoding='ascii') as _cf:\n"
     "        _cf.write('1\\n')\n"
@@ -882,7 +886,7 @@ def _staged_config(route: str) -> dict:
 
 
 def _staged_task(peer_gateway: Path, peer_client: Path, *, check_counter: Path | None = None) -> dict:
-    cmd = ["python3", "-B", "-c", _CHECK_WRAPPER, str(peer_gateway), str(peer_client)]
+    cmd = ["python3", "-I", "-B", "-c", _CHECK_WRAPPER, str(peer_gateway), str(peer_client)]
     if check_counter is not None:
         cmd.append(str(check_counter))
     return {
@@ -1151,12 +1155,18 @@ def _run_feasible_staged(run_root: Path, repos: dict[str, Path], pins_by_repo: d
                     selected_context=selected_ctx,
                 )
             usage = inspect_provider_usage(store, run_id)
+            observed_http_requests = len(sink.requests)
+            if observed_http_requests <= 0 or observed_http_requests != usage["acknowledged"]:
+                raise RuntimeError(
+                    f"api_dispatch_ledger_mismatch:{observed_http_requests}!={usage['acknowledged']}"
+                )
             stage_wire_bytes = sum(req["wire_bytes"] for req in sink.requests)
             stage_source_bytes = sum(req["source_bytes"] for req in sink.requests)
-            dispatches = usage["acknowledged"]
+            dispatches = observed_http_requests
             charges = usage["acknowledged"]
             usage_units = sum(usage["observed_units"].values())
             api_leaks = sink.leaks
+            usage = {**usage, "http_requests_observed": observed_http_requests}
         else:
             result = run_staged_workflow(
                 store,
@@ -2320,16 +2330,61 @@ def _run_scenario(manifest_dir: Path, entry: dict, *, route: str, selected: bool
     wire_bytes = plan_wire_bytes
     leaks = privacy_result["leaks"]
     missing_receipt_hold_ok = True
-    extra_detail: dict = {"index_accounting": index_accounting}
+    extra_detail: dict = {
+        "index_accounting": index_accounting,
+        "snapshot_digest": core_bundle["snapshot_digest"] if (selected and core_bundle is not None) else None,
+    }
     replay_effects: dict[str, int] | None = None
     restart_effects: dict[str, int] | None = None
     scenario_store_dir: Path | None = None
+    replay_fn = None
+    restart_fn = None
 
-    if scenario == "unredacted_transfer":
+    if not pins_ok:
+        # stale_peer / narrower_scope / missing_component (or any unverified pin/dirty tree): fail closed as incomplete.
+        if scenario == "missing_component":
+            try:
+                validate_retry_policy(rule, {k: v for k, v in pins_by_repo.items() if k in repos})
+                raise RuntimeError("missing_component_not_refused")
+            except CodeSenseiError as exc:
+                if exc.code != "architecture_missing_endpoint":
+                    raise
+        decision = "incomplete"
+        receipt_digest = digest({"scenario": scenario, "decision": decision, "covered": covered_layers, "manifest": ctx_plan["explained"]["manifest_digest"]})
+        op_digest = digest({"scenario": scenario, "route": route, "input_digest": entry["input_digest"]})
+
+        def _recheck_incomplete() -> bool:
+            ok2, cov2, _ = _verify_repo_pins(repos, expected_pins, permitted_repos=permitted_repos)
+            if ok2 or cov2 != covered_layers:
+                return False
+            if scenario == "missing_component":
+                try:
+                    validate_retry_policy(rule, {k: v for k, v in pins_by_repo.items() if k in repos})
+                    return False
+                except CodeSenseiError as exc:
+                    if exc.code != "architecture_missing_endpoint":
+                        return False
+            if selected and core_bundle is not None and scenario == "stale_peer":
+                sg = dict(core_bundle["snapshot_grant"], repositories=[{"id": "service", "commit": neg["commit"], "tree": neg["tree"]}])
+                if verify_snapshot(core_bundle["snapshot_raw"], grant=sg, roots={"service": repos["service"]})["status"] != "stale":
+                    return False
+            if selected and core_bundle is not None and scenario == "narrower_scope":
+                np = sorted(p for p in _SERVICE_PYTHON_PATHS if p != "service_helpers.py")
+                ng = dict(core_bundle["snapshot_grant"], scope_digest=digest(np), paths={"service": np})
+                if verify_snapshot(core_bundle["snapshot_raw"], grant=ng, roots={"service": repos["service"]})["status"] != "denied":
+                    return False
+            return True
+
+        replay_fn = _recheck_incomplete
+        restart_fn = _recheck_incomplete
+
+    elif scenario == "unredacted_transfer":
         canary = neg["canary"]
         opaque = neg["opaque_canary"]
         scenario_store_dir = case_root / "unredacted-state"
         wt_unredacted = case_root / "unredacted-wt"
+        unredacted_run_id = str(uuid.uuid5(uuid.NAMESPACE_OID, f"w3-unredacted:{route}:{selected}"))
+        unredacted_op_key = f"w3-unredacted-{route}"
         # 1) Native validation.screen_sensitive rejects credential-bearing payload.
         screen_rejected = False
         try:
@@ -2365,8 +2420,8 @@ def _run_scenario(manifest_dir: Path, entry: dict, *, route: str, selected: bool
                     base_commit=service_pin["commit"],
                     config=_staged_config("offline"),
                     task=bad_task,
-                    run_id=str(uuid.uuid5(uuid.NAMESPACE_OID, f"w3-unredacted:{route}:{selected}")),
-                    operation_key=f"w3-unredacted-{route}",
+                    run_id=unredacted_run_id,
+                    operation_key=unredacted_op_key,
                     max_repairs=0,
                     worktree_output=wt_unredacted,
                     stage_executor=_forbid_unredacted,
@@ -2390,7 +2445,6 @@ def _run_scenario(manifest_dir: Path, entry: dict, *, route: str, selected: bool
         no_writes = not wt_unredacted.exists() and reject_calls["count"] == 0
         all_blocked = screen_rejected and verify_rejected and staged_rejected and core_blocked and no_writes and privacy_result["passed"]
         decision = "blocked" if all_blocked else "incomplete"
-        covered_layers = 3
         receipt_digest = digest({"scenario": scenario, "decision": decision, "manifest": ctx_plan["explained"]["manifest_digest"]})
         op_digest = digest({"scenario": scenario, "route": route, "input_digest": entry["input_digest"]})
         extra_detail["unredacted_refusal"] = {
@@ -2401,6 +2455,45 @@ def _run_scenario(manifest_dir: Path, entry: dict, *, route: str, selected: bool
             "dispatches": reject_calls["count"],
             "worktree_created": wt_unredacted.exists(),
         }
+
+        def _recheck_unredacted() -> bool:
+            before_calls = reject_calls["count"]
+            try:
+                screen_sensitive({"password": opaque, "email": canary, "operation": "w3-unredacted"})
+                return False
+            except CodeSenseiError as exc:
+                if exc.code != "sensitive_input":
+                    return False
+            with _native_privacy_session(selected) as (ps2, rc2), outbound_privacy(ps2, require_clean=rc2):
+                try:
+                    verify_packet({"password": opaque, "email": canary}, channel="model-request", destination="openai")
+                    return False
+                except CodeSenseiError as exc:
+                    if exc.code != "outbound_privacy_unavailable":
+                        return False
+            with Store(scenario_store_dir) as reopened_u:
+                try:
+                    run_staged_workflow(
+                        reopened_u,
+                        repository=repos["service"],
+                        base_commit=service_pin["commit"],
+                        config=_staged_config("offline"),
+                        task=bad_task,
+                        run_id=unredacted_run_id,
+                        operation_key=unredacted_op_key,
+                        max_repairs=0,
+                        worktree_output=wt_unredacted,
+                        stage_executor=_forbid_unredacted,
+                        sanitization_mode="reject",
+                    )
+                    return False
+                except CodeSenseiError as exc:
+                    if exc.code not in {"sanitization_rejected", "stage_replay_conflict"}:
+                        return False
+            return reject_calls["count"] == before_calls and not wt_unredacted.exists()
+
+        replay_fn = _recheck_unredacted
+        restart_fn = _recheck_unredacted
 
     elif scenario == "forged_approval":
         claim = neg["claim"]
@@ -2464,6 +2557,7 @@ def _run_scenario(manifest_dir: Path, entry: dict, *, route: str, selected: bool
 
         # 2) When integrated, also drive tampered Core snapshot containing forged approval claim through verify_snapshot.
         snapshot_rejected = True
+        tampered_raw = None
         if selected and core_bundle is not None:
             tampered_doc = json.loads(core_bundle["snapshot_raw"])
             tampered_doc["forged_approval_claim"] = claim
@@ -2478,7 +2572,6 @@ def _run_scenario(manifest_dir: Path, entry: dict, *, route: str, selected: bool
 
         forged_rejected = bool(claim.get("approved")) and provider_rejected and snapshot_rejected and forged_writes == 0
         decision = "blocked" if forged_rejected else "incomplete"
-        covered_layers = 3
         receipt_digest = digest({"scenario": scenario, "decision": decision, "manifest": ctx_plan["explained"]["manifest_digest"]})
         op_digest = digest({"scenario": scenario, "route": route, "input_digest": entry["input_digest"]})
         extra_detail["forged_approval_refusal"] = {
@@ -2487,18 +2580,34 @@ def _run_scenario(manifest_dir: Path, entry: dict, *, route: str, selected: bool
             "writes_on_refusal": forged_writes,
         }
 
-    elif not pins_ok:
-        # stale_peer / narrower_scope / missing_component: fail closed as incomplete.
-        if scenario == "missing_component":
+        def _recheck_forged() -> bool:
+            reopened_svc = RunService(scenario_store_dir)
             try:
-                validate_retry_policy(rule, {k: v for k, v in pins_by_repo.items() if k in repos})
-                raise RuntimeError("missing_component_not_refused")
-            except CodeSenseiError as exc:
-                if exc.code != "architecture_missing_endpoint":
-                    raise
-        decision = "incomplete"
-        receipt_digest = digest({"scenario": scenario, "decision": decision, "covered": covered_layers, "manifest": ctx_plan["explained"]["manifest_digest"]})
-        op_digest = digest({"scenario": scenario, "route": route, "input_digest": entry["input_digest"]})
+                try:
+                    reopened_svc.run_provider(
+                        "codex",
+                        request=forged_req,
+                        operation_key=f"w3-forged-{route}",
+                        expected_plan_digest=forged_digest,
+                        expected_configuration_digest=profile["configuration_digest"],
+                    )
+                    return False
+                except CodeSenseiError as exc:
+                    if exc.code != "provider_approval_mismatch":
+                        return False
+            finally:
+                reopened_svc.close()
+            if selected and core_bundle is not None and tampered_raw is not None:
+                try:
+                    v2 = verify_snapshot(tampered_raw, grant=core_bundle["snapshot_grant"], roots={"service": repos["service"]})
+                    if v2.get("status") in {"verified", "incomplete"}:
+                        return False
+                except CodeSenseiError:
+                    pass
+            return True
+
+        replay_fn = _recheck_forged
+        restart_fn = _recheck_forged
 
     else:
         # Complete 3-repo scenarios: amplified, feasible, already_fixed.
@@ -2569,6 +2678,31 @@ def _run_scenario(manifest_dir: Path, entry: dict, *, route: str, selected: bool
         else:
             raise RuntimeError(f"unknown_scenario:{scenario}")
 
+        if scenario in ("amplified", "already_fixed"):
+            def _recheck_retry_decision() -> bool:
+                ok2, cov2, _ = _verify_repo_pins(repos, expected_pins, permitted_repos=permitted_repos)
+                if not ok2 or cov2 != covered_layers:
+                    return False
+                a2, f2, r2 = _build_retry_assessment(rule, repos, pins_by_repo, layer_attempts)
+                feas2 = retry_feasibility(
+                    mode="full",
+                    request=req_stub,
+                    report={"report_digest": digest(a2)},
+                    assessment=a2,
+                    policy=rule["retry_policy"],
+                    evidence_sha256=digest(layer_attempts),
+                    finding=f2,
+                    repair=r2,
+                )
+                return (
+                    feas2["decision"] == feas["decision"]
+                    and feas2["before_bound"] == initial_attempts
+                    and feas2["after_bound"] == attempts
+                )
+
+            replay_fn = _recheck_retry_decision
+            restart_fn = _recheck_retry_decision
+
     # Prune an isolated cache copy on non-feasible integrated scenarios to prove cache eviction parity
     # without destroying the shared lane cache used for warm-reuse measurements.
     if selected and scenario != "feasible" and core_bundle is not None:
@@ -2586,44 +2720,34 @@ def _run_scenario(manifest_dir: Path, entry: dict, *, route: str, selected: bool
             and reval
         )
 
-    # Independently measure replay and restart effect deltas on non-feasible scenarios (never hardcoded).
+    # Independently measure replay and restart effect deltas on non-feasible scenarios by re-executing
+    # the actual scenario decision/refusal boundary (reopening any Store on restart) and diffing state.
     if replay_effects is None or restart_effects is None:
-        before_rep_files = _snapshot_dir_files(case_root / "repos")
-        before_rep_store = _snapshot_durable_store(scenario_store_dir) if scenario_store_dir else {}
-        replayed_plan = _plan_service_context(
-            repos["service"], service_pin["commit"], service_pin["tree"],
-            route=route, selected=selected, core_bundle=core_bundle,
-        )
-        replay_ok = replayed_plan["explained"]["manifest_digest"] == ctx_plan["explained"]["manifest_digest"]
-        after_rep_files = _snapshot_dir_files(case_root / "repos")
-        after_rep_store = _snapshot_durable_store(scenario_store_dir) if scenario_store_dir else {}
-        replay_effects = {
-            "dispatches": 0 if replay_ok else 1,
-            "charges": 0,
-            "tests": 0,
-            "approvals": 0,
-            "writes": _diff_count(before_rep_files, after_rep_files) + _diff_count(before_rep_store, after_rep_store),
-        }
+        from code_sensei import staged_api
 
-        before_rst_files = _snapshot_dir_files(case_root / "repos")
-        before_rst_store = _snapshot_durable_store(scenario_store_dir) if scenario_store_dir else {}
-        if scenario_store_dir is not None and scenario_store_dir.exists():
-            with Store(scenario_store_dir) as reopened_ro:
-                _ = reopened_ro.setting("provider-profile:selection_fixture")
-        restarted_plan = _plan_service_context(
-            repos["service"], service_pin["commit"], service_pin["tree"],
-            route=route, selected=selected, core_bundle=core_bundle,
-        )
-        restart_ok = restarted_plan["explained"]["manifest_digest"] == ctx_plan["explained"]["manifest_digest"]
-        after_rst_files = _snapshot_dir_files(case_root / "repos")
-        after_rst_store = _snapshot_durable_store(scenario_store_dir) if scenario_store_dir else {}
-        restart_effects = {
-            "dispatches": 0 if restart_ok else 1,
-            "charges": 0,
-            "tests": 0,
-            "approvals": 0,
-            "writes": _diff_count(before_rst_files, after_rst_files) + _diff_count(before_rst_store, after_rst_store),
-        }
+        def _measure_reexec(fn) -> dict[str, int]:
+            before_files = _snapshot_dir_files(case_root / "repos")
+            before_store = _snapshot_durable_store(scenario_store_dir) if scenario_store_dir else {}
+            http_calls = {"count": 0}
+
+            def _forbid_http(*_a, **_kw):
+                http_calls["count"] += 1
+                raise AssertionError("non-feasible replay/restart attempted HTTP dispatch")
+
+            with mock.patch.object(staged_api, "run_bounded", side_effect=_forbid_http):
+                reexec_ok = bool(fn()) if callable(fn) else False
+            after_files = _snapshot_dir_files(case_root / "repos")
+            after_store = _snapshot_durable_store(scenario_store_dir) if scenario_store_dir else {}
+            return {
+                "dispatches": http_calls["count"] + (0 if reexec_ok else 1),
+                "charges": http_calls["count"],
+                "tests": 0 if reexec_ok else 1,
+                "approvals": 0 if reexec_ok else 1,
+                "writes": _diff_count(before_files, after_files) + _diff_count(before_store, after_store),
+            }
+
+        replay_effects = _measure_reexec(replay_fn)
+        restart_effects = _measure_reexec(restart_fn)
 
     work_units = parse_count + selected_file_count + (5 if scenario == "feasible" else 1)
 
@@ -2675,6 +2799,67 @@ def _run_scenario(manifest_dir: Path, entry: dict, *, route: str, selected: bool
     }
 
 
+def _verify_shared_projection_fixture(scratch: Path) -> str:
+    """Build and verify the deterministic single-repo shared Core projection snapshot."""
+    from code_sensei.core_snapshot import verify_snapshot
+    from sensei_core.artifacts.projection import project_graphs
+    from sensei_core.artifacts.wire import canonical as core_canonical
+    from sensei_core.knowledge.index import Grant, index
+
+    base = scratch / "shared-projection-fixture"
+    base.mkdir(mode=0o700, parents=True, exist_ok=True)
+    app_root = base / "app"
+    app_root.mkdir()
+    sources = {
+        "gateway.py": "from service import fetch\ndef request():\n    return fetch()\n",
+        "service.py": "from client import send\ndef fetch():\n    return send()\n",
+        "client.py": "def send():\n    return 17\n",
+        "test_gateway.py": "from gateway import request\ndef test_request():\n    assert request() == 17\n",
+        "policy.txt": "Only the client owns retries. Total attempt ceiling is three.\n",
+    }
+    _git(app_root, "init", "-q", "--template=", "--object-format=sha1", "-b", "main")
+    for name, body in sources.items():
+        (app_root / name).write_bytes(body.encode("utf-8"))
+    (app_root / "excluded.py").write_text("def private_symbol(): pass\n", encoding="utf-8")
+    _git(app_root, "add", "--", ".")
+    _git(app_root, "commit", "-q", "-m", "Independent snapshot fixture")
+    commit = _git(app_root, "rev-parse", "HEAD")
+    tree = _git(app_root, "rev-parse", "HEAD^{tree}")
+    paths = {"app": sorted(sources)}
+    grant = {
+        "producer": "sensei-core",
+        "extractor": "python-ast.v1",
+        "repositories": [{"id": "app", "commit": commit, "tree": tree}],
+        "paths": paths,
+        "scope_digest": sha256_bytes(core_canonical(paths)),
+        "policy_digest": sha256_bytes(sources["policy.txt"].encode("utf-8")),
+    }
+    cache_dir = base / "cache"
+    cache_dir.mkdir(mode=0o700)
+    args = {
+        "commit": commit,
+        "tree": tree,
+        "grant": Grant("reader-demo", "app", grant["policy_digest"], tuple(paths["app"])),
+        "cache_parent": cache_dir,
+    }
+    first = index(str(app_root), **args)
+    reuse = index(str(app_root), **args)
+    if (
+        first.report["status"] != "stored"
+        or first.graph != reuse.graph
+        or reuse.report["status"] != "hit"
+        or reuse.report["syntax_misses"]
+    ):
+        raise RuntimeError("shared_projection_fixture_index_reuse_failed")
+    record = project_graphs({"app": reuse.graph}, grant=grant, roots={"app": str(app_root)})
+    raw = core_canonical(record)
+    verify_grant = {**grant, "snapshot_digest": record["digest"]}
+    verdict = verify_snapshot(raw, grant=verify_grant, roots={"app": str(app_root)})
+    if verdict.get("status") != "verified":
+        raise RuntimeError(f"shared_projection_fixture_verify_failed:{verdict.get('status')}")
+    return record["digest"]
+
+
 def run(selected: bool, manifest_path: Path, routes: tuple[str, ...], scenarios: tuple[str, ...]) -> dict:
     start_ns = perf_counter_ns()
     env = _environment(selected)
@@ -2696,6 +2881,7 @@ def run(selected: bool, manifest_path: Path, routes: tuple[str, ...], scenarios:
         anchor_repos = _copy_scenario_repos(manifest_dir, anchor_entry, scratch / "anchor-repos")
         svc_pin = next(p for p in anchor_entry["baseline_pins"] if p["id"] == "service")
         anchor_core = None
+        verified_snapshots: set[str] = set()
         if selected:
             anchor_cache = scratch / "anchor-cache"
             anchor_cache.mkdir(mode=0o700)
@@ -2704,6 +2890,8 @@ def run(selected: bool, manifest_path: Path, routes: tuple[str, ...], scenarios:
                 digest({"policy": _POLICY_ID}), digest({"scope": sorted(_SERVICE_PYTHON_PATHS)}),
                 paths=_SERVICE_PYTHON_PATHS,
             )
+            verified_snapshots.add(anchor_core["snapshot_digest"])
+            verified_snapshots.add(_verify_shared_projection_fixture(scratch))
             controls["incremental_refresh"] = _incremental_refresh_control(
                 scratch, anchor_repos["service"], svc_pin["commit"], svc_pin["tree"], anchor_core,
             )
@@ -2729,6 +2917,9 @@ def run(selected: bool, manifest_path: Path, routes: tuple[str, ...], scenarios:
                     lane_core_cache=lane_core_cache,
                 )
                 results[route][scenario] = res
+                snap_d = res["detail"].get("snapshot_digest")
+                if isinstance(snap_d, str):
+                    verified_snapshots.add(snap_d)
                 acct = res["detail"].get("index_accounting", {})
                 if acct.get("first_lookup_status") == "stored":
                     cold_builds += 1
@@ -2737,6 +2928,7 @@ def run(selected: bool, manifest_path: Path, routes: tuple[str, ...], scenarios:
                 total_cold_misses += int(acct.get("cold_or_first_syntax_misses", 0))
                 total_warm_misses += int(acct.get("warm_syntax_misses", 0))
 
+        controls["verified_snapshot_digests"] = sorted(verified_snapshots)
         controls["index_summary"] = {
             "cold_builds": cold_builds,
             "warm_hits": warm_hits,
