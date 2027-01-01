@@ -82,7 +82,7 @@ def inventory_receipt(binding, producer, ids):
 
 
 def discover_inventory(root: Path):
-    """Independent producer discovery; distribution and standalone-skill tests are not installed."""
+    """Discover tests with corresponding installed harness cases."""
     def flatten(suite):
         for item in suite:
             if isinstance(item, unittest.TestSuite):
@@ -93,11 +93,13 @@ def discover_inventory(root: Path):
     suite = loader.discover(str(root / 'tests'))
     if loader.errors:
         raise ValueError('producer inventory discovery failed')
-    ids = [
-        identifier
-        for identifier in flatten(suite)
-        if not identifier.startswith(('test_distribution.', 'test_skills.'))
-    ]
+    # Source-only evaluator suites run in the producer's behavior test step.
+    # The installed harness copies tests, while evaluation/ stays in the sdist.
+    source_only = (
+        'test_distribution.', 'test_skills.', 'test_context_benchmark.', 'test_context_components.FrozenReplayTests.',
+        'test_context_qualification.', 'test_context_qualification_dependencies.', 'test_context_semantic.',
+    )
+    ids = [identifier for identifier in flatten(suite) if not identifier.startswith(source_only)]
     make_schedule(ids)
     return sorted(ids)
 
@@ -199,7 +201,7 @@ def validate_lane(directory: Path, binding: dict, system: str, python: str, lane
     expected = {'kind': 'qualification_shard', 'format_version': 1, 'lane': lane,
         'os_profile': system, 'python_profile': python, 'binding': binding,
         'files': hashes(directory, files), 'producer_identity_sha256': json_digest(producer)}
-    if format_version in (3, 4):
+    if format_version in (3, 4, 5):
         expected.update(format_version=2, qualification_format_version=format_version)
     path = directory / 'shard.json'
     if seal:
@@ -246,7 +248,7 @@ def aggregate(root: Path, binding: dict, profiles=PROFILES, *, format_version: i
             'qualification_seconds': {m: r['elapsed_seconds'] for m, r in lanes.items()}})
     result = {'kind': 'qualification_aggregate', 'format_version': 1, 'ok': True,
               'binding': binding, 'shards': len(expected), 'profiles': summaries}
-    if format_version in (3, 4):
+    if format_version in (3, 4, 5):
         result.update(format_version=2, qualification_format_version=format_version)
     return result
 

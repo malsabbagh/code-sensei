@@ -1,0 +1,101 @@
+name: Installed Core qualification (Linux)
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: installed-core-linux-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  paired-wheel:
+    name: Code head and installed Core wheels
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      CORE_REVISION: 9f75bff0e8b084426d44ade2e762136c83662c27
+      CODE_REVISION: ${{ github.event.pull_request.head.sha }}
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - name: Check out the pinned public Core revision
+        uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          repository: malsabbagh/sensei-core
+          ref: ${{ env.CORE_REVISION }}
+          path: core
+          persist-credentials: false
+
+      - name: Check out the Code pull request head
+        uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          ref: ${{ env.CODE_REVISION }}
+          path: code
+          persist-credentials: false
+
+      - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
+        with:
+          python-version: '3.14.10'
+
+      - name: Stage checked dependencies and qualify without networking
+        shell: bash
+        run: |
+          [[ "$CORE_REVISION" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$CODE_REVISION" =~ ^[0-9a-f]{40}$ ]]
+          test "$(git -C core rev-parse --verify HEAD)" = "$CORE_REVISION"
+          test "$(git -C code rev-parse --verify HEAD)" = "$CODE_REVISION"
+
+          scratch="$(mktemp -d "$RUNNER_TEMP/installed-code-ci.XXXXXX")"
+          trap 'rm -rf -- "$scratch"' EXIT
+          mkdir "$scratch/wheels"
+          git -C core show "$CORE_REVISION:scripts/installed-ci-tools.lock" > "$scratch/tools.lock"
+          lock_obj="$CODE_REVISION:requirements-dev.lock"
+          test "$(git -C code cat-file -s "$lock_obj")" -le 262144
+          git -C code cat-file blob "$lock_obj" > "$scratch/code.lock"
+          runner_python="$(command -v python)"
+          "$runner_python" -I -B - "$scratch/code.lock" <<'PY'
+          import re
+          import sys
+          from pathlib import Path
+
+          # Only exact numeric pins and their SHA-256 hashes reach pip. Rebuild the
+          # lines to exclude pip directives, URLs and environment expansion.
+          lock = Path(sys.argv[1])
+          pins = []
+          for line in lock.read_text(encoding="ascii").replace("\\\n", " ").splitlines():
+              line = line.strip()
+              if not line or line.startswith("#"):
+                  continue
+              spec, *hashes = line.split("--hash=sha256:")
+              spec = spec.strip()
+              if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*==[0-9]+(?:\.[0-9]+)*(?: ; sys_platform == "win32")?', spec):
+                  raise SystemExit("Expected an exact package pin")
+              if not hashes or any(not re.fullmatch("[0-9a-f]{64}", value.strip()) for value in hashes):
+                  raise SystemExit("Expected wheel hashes")
+              pins.append(" ".join([spec, *("--hash=sha256:" + value.strip() for value in hashes)]))
+          if not pins:
+              raise SystemExit("Empty package lock")
+          lock.write_text("\n".join(pins) + "\n", encoding="ascii")
+          PY
+
+          # Resolve public, hash-locked wheels before starting any project build or probe.
+          # The two locks pin different setuptools versions for separate build environments.
+          for lock in "$scratch/tools.lock" "$scratch/code.lock"; do
+            "$runner_python" -I -B -m pip --isolated --disable-pip-version-check download \
+              --quiet --no-cache-dir --index-url https://pypi.org/simple \
+              --require-hashes --only-binary=:all: --no-deps \
+              --dest "$scratch/wheels" --requirement "$lock"
+          done
+
+          # Only namespace creation is privileged. Drop permissions before invoking repository code.
+          # The caller's shell owns the summary redirection.
+          # shellcheck disable=SC2024
+          sudo -n -- /usr/bin/unshare --net -- /usr/bin/setpriv \
+            --reuid "$(id -u)" --regid "$(id -g)" --clear-groups --no-new-privs -- \
+            /usr/bin/env -i PATH=/usr/bin:/bin "TMPDIR=$scratch" LC_ALL=C.UTF-8 \
+            "$runner_python" -I -B "$GITHUB_WORKSPACE/core/scripts/qualify_code_pair.py" \
+            --core "$GITHUB_WORKSPACE/core" --core-revision "$CORE_REVISION" \
+            --code "$GITHUB_WORKSPACE/code" --code-revision "$CODE_REVISION" \
+            --wheelhouse "$scratch/wheels" >> "$GITHUB_STEP_SUMMARY"

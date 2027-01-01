@@ -14,6 +14,7 @@ import sys
 import tempfile
 import time
 import unittest
+from datetime import datetime, timezone
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
@@ -21,8 +22,9 @@ from unittest.mock import patch
 
 from code_sensei.architecture_evidence import audit, h, sha, validators
 from code_sensei.architecture_observation import _build_receipt, _qa_row, _qa_transition, _review
-from code_sensei.architecture_repair import fingerprint
-from code_sensei.architecture_retry import retry_finding_id
+from code_sensei.architecture_repair import command, fingerprint
+from code_sensei.architecture_retry import RETRY_EVIDENCE_SCHEMA, retry_finding_id
+from code_sensei.cli import parser
 from code_sensei.errors import CodeSenseiError
 from code_sensei.store import Store
 from code_sensei.story_routing import read_story_routing
@@ -496,6 +498,9 @@ payload = json.loads(sys.stdin.read().split("STAGE_INPUT_ENVELOPE_JSON:\n")[1])
 stage = payload["stage"]
 with (root / "calls").open("a") as f:
     f.write(stage + "\n")
+if MODE == "record_inputs":
+    with (root / "stage-inputs.jsonl").open("a") as stream:
+        stream.write(json.dumps(payload) + "\n")
 if MODE == "pause_after_launch":
     import fcntl, time
     with (root / "fixture-active").open("a") as lifetime:
@@ -953,6 +958,206 @@ class R6RetryAmplificationPilotTests(unittest.TestCase):
             args.extend(["--repo", f"{repo_id}={path}"])
         return args
 
+    def selection(self, request, report, *, mode="full", **changes):
+        rule = request["baseline"]["rules"][0]
+        record = dict(
+            schema=RETRY_EVIDENCE_SCHEMA, rule_id=rule["rule_id"], policy_sha256=h(rule["retry_policy"]),
+            report_digest=report["report_digest"], snapshot_sha256=h(request["snapshot"]),
+            expires_at="2099-01-01T00:00:00Z",
+            ordered_attempts=[dict(layer=f["layer"], normalized_attempts=f["normalized_attempts"])
+                              for f in report["retry_assessments"][0]["ordered_factors"]],
+        )
+        record.update(changes)
+        path = write(self.root / "retry-selection.json", record)
+        return ["--retry-mode", mode, "--retry-evidence", str(path)]
+
+    def test_selected_full_holds_before_route_reservation_and_partial_has_own_approval(self):
+        repo, baseline = build_single_repo_fixture(self.root, gateway_retries=2)
+        req = make_retry_request(repo, baseline)
+        report = make_retry_report({"app": repo}, req, {"gateway": 2, "service": 2, "http-client": 2})
+        args = self.flags(req, report, {"app": repo})
+        legacy = self.cli("preview", *args)
+        plan = make_plan(self.root, legacy)
+        run_flags = [*args, "--plan", str(write(self.root / "plan.json", plan)), "--key", plan["key"]]
+        full = self.selection(req, report)
+        preview = self.cli("preview", *run_flags, *full, ok=False, expected_exit=3)
+        facts = preview["retry_feasibility"]
+        self.assertEqual((facts["before_bound"], facts["after_bound"], facts["limit"]), (27, 9, 3))
+        self.assertEqual(facts["decision"], "infeasible")
+        self.assertEqual([r["layer"] for r in facts["remaining_violations"]], ["gateway"])
+        self.assertTrue(facts["separate_authorization_required"])
+        self.assertNotIn("approval_sha256", preview)
+        self.assertNotIn(str(repo), json.dumps(preview))
+        self.assertNotIn("gateway.py", json.dumps(preview))
+        held = self.cli("run", *run_flags, *full, ok=False, expected_exit=3)
+        self.assertEqual(held["retry_feasibility"], facts)
+        self.assertEqual(held["new_model_calls"], 0)
+        self.assertFalse(self.calls.exists())
+        with Store(self.state, _existing_only=True) as store:
+            self.assertFalse(store.has_unexpected_settings(set()))
+
+        blocked_run = parser().parse_args([
+            "--state-dir", str(self.state), "architecture-repair", "run", *run_flags, *full,
+        ])
+        with (patch("code_sensei.architecture_repair.refuse_unintegrated_provider") as provider_guard,
+              patch("code_sensei.architecture_repair.refuse_opaque_outbound") as privacy_guard):
+            self.assertEqual(command(blocked_run), held)
+        provider_guard.assert_not_called()
+        privacy_guard.assert_not_called()
+
+        write_r6_provider(self.root, mode="record_inputs")
+        partial = self.selection(req, report, mode="partial")
+        partial_view = self.cli("preview", *args, *partial)
+        plan["retry_criteria"] = dict(
+            expected_sha256=partial_view["retry_criteria_expected_sha256"], additional=[],
+        )
+        write(self.root / "plan.json", plan)
+        admitted = self.cli("preview", *run_flags, *partial)
+        self.assertEqual(admitted["retry_feasibility"]["decision"], "partial")
+        approval = ["--approve", admitted["approval_sha256"]]
+        for partial_approval in ([], ["--approve-partial", admitted["approval_sha256"]]):
+            refused = self.cli("run", *run_flags, *partial, *approval, *partial_approval, ok=False)
+            self.assertEqual(refused["code"], "architecture_partial_approval_required")
+        self.assertFalse(self.calls.exists())
+        with Store(self.state, _existing_only=True) as store:
+            self.assertFalse(store.has_unexpected_settings(set()))
+
+        approvals = [*approval, "--approve-partial", admitted["partial_intent_sha256"]]
+        partial_run = [*run_flags, *partial, *approvals]
+        rejected = self.cli("run", *partial_run, ok=False)
+        self.assertEqual((rejected["state"], rejected["reason"]), ("held", "rejected"))
+        self.assertEqual(rejected["retry_feasibility"]["remaining_violations"], facts["remaining_violations"])
+        self.assertFalse(rejected["independently_accepted"])
+        self.assertFalse(rejected["delivery_authorized"])
+        self.assertNotIn("portable", rejected)
+        inputs = [json.loads(line) for line in (self.root / "stage-inputs.jsonl").read_text().splitlines()]
+        self.assertEqual([item["stage"] for item in inputs], ["ImplementationPlanner", "Coder", "SelfReviewer"])
+        actual_diff = inputs[-1]["payload"]["actual_diff"]
+        file_headers = [line for line in actual_diff.splitlines() if line.startswith("diff --git ")]
+        self.assertEqual(file_headers, ["diff --git a/service.py b/service.py"])
+        with Store(self.state, _existing_only=True) as store:
+            native = json.loads(store.get_blob(rejected["staged_sha256"]))
+        self.assertEqual([r["status"] for r in native["candidate_checks"]], ["failed"])
+        self.assertEqual(self.calls.read_text().splitlines(), [item["stage"] for item in inputs])
+        for packet in inputs:
+            payload = packet["payload"]
+            self.assertIn("Partial progress only", payload["goal"])
+            self.assertIn("Projected bound 27 to 9", payload["goal"])
+            self.assertIn(
+                "Deferred to separate authorization: total attempt limit, retry layer limit, retry ownership.",
+                payload["goal"],
+            )
+            self.assertEqual(payload["acceptance_criteria"], [
+                "Reduce the target service to one attempt and satisfy the frozen developer checks.",
+                "Preserve successful calls.",
+                "Preserve final error identity.",
+                "Preserve required backoff on layers that still retry.",
+                "Preserve required jitter on layers that still retry.",
+            ])
+            self.assertEqual(payload["permitted_write_scope"], ["service.py"])
+            self.assertNotIn("gateway.py", json.dumps(payload))
+            self.assertNotIn("http_client.py", json.dumps(payload))
+        self.assertEqual(git(repo, "status", "--porcelain"), "")
+        read = self.cli("read", "--key", plan["key"])
+        self.assertEqual(read["retry_feasibility"], rejected["retry_feasibility"])
+        args = parser().parse_args([
+            "--state-dir", str(self.state), "architecture-repair", "run", *partial_run,
+        ])
+        # Advance the admission clock without editing the original evidence bytes.
+        with patch("code_sensei.architecture_retry.datetime") as clock:
+            clock.now.return_value = datetime(2100, 1, 1, tzinfo=timezone.utc)
+            with (patch("code_sensei.architecture_repair.refuse_unintegrated_provider") as provider_guard,
+                  patch("code_sensei.architecture_repair.refuse_opaque_outbound") as privacy_guard):
+                self.assertEqual(command(args), read)
+            provider_guard.assert_not_called()
+            privacy_guard.assert_not_called()
+            changed_grant = copy.copy(args)
+            changed_grant.approve_partial = h("changed-partial-grant")
+            with self.assertRaises(CodeSenseiError) as conflict:
+                command(changed_grant)
+            self.assertEqual(conflict.exception.code, "operation_key_conflict")
+            new_attempt = copy.copy(args)
+            new_attempt.key = "fresh-expired-case"
+            with self.assertRaises(CodeSenseiError) as expired:
+                command(new_attempt)
+            self.assertEqual(expired.exception.code, "architecture_retry_evidence_expired")
+        self.assertEqual(self.calls.read_text().splitlines(), [item["stage"] for item in inputs])
+
+    def test_selected_aligned_unknown_and_missing_peer_are_distinct(self):
+        repo, baseline = build_single_repo_fixture(self.root, service_retries=0)
+        req = make_retry_request(repo, baseline)
+        aligned = make_retry_report({"app": repo}, req, {"gateway": 0, "service": 0, "http-client": 2})
+        args = self.flags(req, aligned, {"app": repo})
+        del args[args.index("--finding"):args.index("--finding") + 2]
+        decision = self.cli("preview", *args, *self.selection(req, aligned))
+        facts = decision["retry_feasibility"]
+        self.assertEqual(decision["state"], "no_change")
+        self.assertEqual((facts["before_bound"], facts["after_bound"]), (3, 3))
+        self.assertEqual(decision["proposed_scope"], [])
+        unused_plan = write(self.root / "unused-plan.json", {})
+        aligned_run = parser().parse_args([
+            "--state-dir", str(self.state), "architecture-repair", "run", "--key", "aligned",
+            "--plan", str(unused_plan),
+            *args, *self.selection(req, aligned),
+        ])
+        with (patch("code_sensei.architecture_repair.refuse_unintegrated_provider") as provider_guard,
+              patch("code_sensei.architecture_repair.refuse_opaque_outbound") as privacy_guard):
+            self.assertEqual(command(aligned_run), decision)
+        provider_guard.assert_not_called()
+        privacy_guard.assert_not_called()
+
+        unknown = make_retry_report({"app": repo}, req, {"gateway": 0, "service": 0, "http-client": 2},
+                                    bound_status="unknown")
+        held = self.cli("preview", *self.flags(req, unknown, {"app": repo}),
+                        *self.selection(req, unknown), ok=False)
+        self.assertEqual(held["retry_feasibility"]["decision"], "clarification_required")
+        self.assertFalse(held["retry_feasibility"]["evidence_complete"])
+
+        repos, _, request = build_multi_repo_fixture(self.root / "multi")
+        report = make_retry_report(repos, request, {"gateway": 2, "service": 2, "client": 2})
+        full = self.selection(request, report)
+        cross = self.cli("preview", *self.flags(request, report, repos), *full, ok=False)
+        self.assertEqual(cross["retry_feasibility"]["decision"], "infeasible")
+        self.assertEqual(cross["retry_feasibility"]["provenance"]["snapshot"], request["snapshot"])
+        self.assertEqual(cross["proposed_scope"][0]["path"], "service/billing.py")
+        self.assertNotIn("client/ledger.py", json.dumps(cross))
+        missing = self.cli("preview", *self.flags(request, report, {k: p for k, p in repos.items() if k != "client"}),
+                           *full, ok=False)
+        self.assertEqual(missing["retry_feasibility"]["decision"], "clarification_required")
+        self.assertFalse(self.calls.exists())
+        with Store(self.state, _existing_only=True) as store:
+            self.assertFalse(store.has_unexpected_settings(set()))
+
+    def test_retry_feasibility_prefers_unresolved_obligations_over_fail(self):
+        from code_sensei.architecture_retry import retry_feasibility
+
+        assessment = {
+            "rule_id": "r1",
+            "operation": "charge",
+            "retry_owner": "http-client",
+            "ordered_factors": [{"layer": "service", "normalized_attempts": 2}],
+            "limit": 3,
+            "proven_bound": 4,
+            "obligations": {"budget": "fail", "backoff": "unknown"},
+        }
+        repair = {
+            "repo_id": "app",
+            "expected_bound_after_repair": 2,
+            "projected_obligations": {"budget": "fail", "backoff": "unknown"},
+            "remaining_violations": [{"layer": "service", "reason": "remaining_retry_layer", "normalized_attempts": 2}],
+        }
+        result = retry_feasibility(
+            mode="full",
+            request={"baseline_digest": "a" * 64, "snapshot": {"app": "b" * 64}},
+            report={"report_digest": "c" * 64},
+            assessment=assessment,
+            policy={"id": "p1"},
+            evidence_sha256="d" * 64,
+            repair=repair,
+        )
+        self.assertEqual(result["decision"], "clarification_required")
+        self.assertFalse(result["evidence_complete"])
+
     def test_aligned_retry_coverage_binds_every_factor(self):
         repo, baseline = build_single_repo_fixture(self.root, service_retries=0)
         # The optional policy unit defaults to attempts_per_request.
@@ -1309,8 +1514,30 @@ class R6RetryAmplificationPilotTests(unittest.TestCase):
         self.assertEqual(self.cli("preview", *self.flags(req, distinct_budget, {"app": repo}))["retry_repair"]["original_bound"], 9)
         self.assertFalse(self.calls.exists())
 
+    def test_legacy_retry_path_freezes_candidate_and_replays(self):
+        repo, baseline = build_single_repo_fixture(self.root)
+        req = make_retry_request(repo, baseline)
+        report = make_retry_report({"app": repo}, req, {"gateway": 0, "service": 2, "http-client": 2})
+        args = self.flags(req, report, {"app": repo})
+        view = self.cli("preview", *args)
+        plan = make_plan(self.root, view)
+        args += ["--plan", str(write(self.root / "legacy-plan.json", plan)), "--key", plan["key"]]
+        approved = self.cli("preview", *args)
+        args += ["--approve", approved["approval_sha256"]]
+        result = self.cli("run", *args)
+        self.assertEqual((result["state"], result["new_model_calls"]), ("candidate_frozen", 3))
+        self.assertNotIn("retry_feasibility", result)
+        candidate = Path(result["portable"]["repository"])
+        self.assertEqual(git(candidate, "diff", "--name-only", "HEAD^", "HEAD"), "service.py")
+        self.assertEqual(git(repo, "status", "--porcelain"), "")
+        self.assertEqual(self.cli("run", *args), dict(result, replayed=True, new_model_calls=0))
+        self.assertEqual(self.calls.read_text().splitlines(), ["ImplementationPlanner", "Coder", "SelfReviewer"])
+
     def test_execute_9_to_3_and_scope_enforcement_153_154_155(self):
         repo, baseline = build_single_repo_fixture(self.root)
+        local_only = "audit-only incident playbook"
+        baseline["rules"][0]["expected"] += f" Consult the {local_only} and retain the error metadata."
+        scoped_criterion = "Preserve the metadata returned with the final dependency error."
         req = make_retry_request(repo, baseline)
         rep = make_retry_report({"app": repo}, req, {"gateway": 0, "service": 2, "http-client": 2})
         base_commit = git(repo, "rev-parse", "HEAD")
@@ -1347,8 +1574,29 @@ class R6RetryAmplificationPilotTests(unittest.TestCase):
             err = self.cli("preview", *args, "--plan", str(bad_file), "--key", "r6-pilot", ok=False)
             self.assertEqual(err["code"], "architecture_scope_mismatch")
 
-        run_flags = [*args, "--plan", str(plan_file), "--key", "r6-pilot"]
+        write_r6_provider(self.root, mode="record_inputs")
+        selected = self.selection(req, rep)
+        run_flags = [*args, "--plan", str(plan_file), "--key", "r6-pilot", *selected]
+        unbound = self.cli("run", *run_flags, ok=False)
+        self.assertEqual(unbound["code"], "architecture_retry_criteria_required")
+        expected = self.cli("preview", *args, *selected)["retry_criteria_expected_sha256"]
+        cases = (
+            dict(expected_sha256=h("another criterion"), additional=[scoped_criterion]),
+            dict(expected_sha256=expected, additional=[baseline["rules"][0]["expected"]]),
+        )
+        for invalid in cases:
+            write(plan_file, dict(plan_obj, retry_criteria=invalid))
+            self.assertEqual(self.cli("run", *run_flags, ok=False)["code"], "architecture_retry_criteria_invalid")
+        self.assertFalse(self.calls.exists())
+        with Store(self.state, _existing_only=True) as store:
+            self.assertFalse(store.has_unexpected_settings(set()))
+        scoped_plan = dict(plan_obj, retry_criteria=dict(expected_sha256=expected, additional=[scoped_criterion]))
+        write(plan_file, scoped_plan)
         approved = self.cli("preview", *run_flags)
+        write(plan_file, dict(scoped_plan, retry_criteria=dict(expected_sha256=expected, additional=[])))
+        self.assertEqual(self.cli("run", *run_flags, "--approve", approved["approval_sha256"], ok=False)["code"],
+                         "architecture_unapproved")
+        write(plan_file, scoped_plan)
         result = self.cli("run", *run_flags, "--approve", approved["approval_sha256"])
         self.assertEqual(result["state"], "candidate_frozen")
         self.assertEqual(result["review"]["policy_digest"], h(baseline["rules"][0]["retry_policy"]))
@@ -1360,6 +1608,46 @@ class R6RetryAmplificationPilotTests(unittest.TestCase):
         self.assertEqual(replay["new_model_calls"], 0)
         self.assertEqual({key: replay[key] for key in ("subject", "portable", "qa", "review")},
                          {key: result[key] for key in ("subject", "portable", "qa", "review")})
+        self.assertEqual(self.calls.read_text().splitlines(), ["ImplementationPlanner", "Coder", "SelfReviewer"])
+
+        self.assertEqual(result["retry_feasibility"]["decision"], "feasible")
+        packets = [json.loads(line) for line in (self.root / "stage-inputs.jsonl").read_text().splitlines()]
+        self.assertEqual([p["stage"] for p in packets], ["ImplementationPlanner", "Coder", "SelfReviewer"])
+        for packet in packets:
+            payload = packet["payload"]
+            self.assertIn("Projected bound 9 to 3", payload["goal"])
+            self.assertIn("The original audit criterion remains local for independent review.", payload["goal"])
+            self.assertNotIn("Deferred to separate authorization", payload["goal"])
+            self.assertEqual(payload["acceptance_criteria"], [
+                "Reduce the target service to one attempt and satisfy the frozen developer checks.",
+                "Preserve successful calls.",
+                "Preserve final error identity.",
+                "Keep the total bound within 3 attempts per request.",
+                "Limit retrying layers to 1.",
+                "Only the approved retry owner may retry.",
+                "Preserve required backoff on layers that still retry.",
+                "Preserve required jitter on layers that still retry.",
+                scoped_criterion,
+            ])
+            self.assertNotIn(local_only, json.dumps(payload))
+            self.assertEqual(payload["permitted_write_scope"], ["service.py"])
+            self.assertNotIn("gateway.py", json.dumps(payload))
+            self.assertNotIn("http_client.py", json.dumps(payload))
+        for edits, code in (({"policy_sha256": h("different")}, "architecture_retry_evidence_mismatch"),
+                            ({"expires_at": "2000-01-01T00:00:00Z"}, "architecture_retry_evidence_expired")):
+            changed_flags = self.selection(req, rep, **edits)
+            self.assertEqual(self.cli("preview", *args, *changed_flags, ok=False)["code"], code)
+        changed = self.selection(req, rep, expires_at="2098-01-01T00:00:00Z")
+        self.assertEqual(self.cli("run", *args, "--plan", str(plan_file), "--key", "r6-pilot",
+                                  *changed, "--approve", approved["approval_sha256"], ok=False)["code"],
+                         "operation_key_conflict")
+        self.selection(req, rep)
+        (repo / "service.py").write_text(SERVICE_FIXED_PY)
+        dirty_replay = self.cli("run", *run_flags, "--approve", approved["approval_sha256"])
+        self.assertEqual(dirty_replay, dict(result, replayed=True, new_model_calls=0))
+        self.assertEqual(self.cli("preview", *run_flags, ok=False)["code"], "provider_task_repository_dirty")
+        (repo / "service.py").write_bytes(subprocess.check_output(["git", "-C", str(repo), "show", "HEAD:service.py"]))
+        self.assertEqual(self.cli("read", "--key", "r6-pilot"), dirty_replay)
         self.assertEqual(self.calls.read_text().splitlines(), ["ImplementationPlanner", "Coder", "SelfReviewer"])
 
         # Source repo untouched; candidate repo changed ONLY service.py.

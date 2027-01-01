@@ -14,6 +14,22 @@ from .errors import CodeSenseiError
 from .validation import canonical_bytes, load_json, load_json_container, load_json_list
 
 
+_CONTEXT_PREVIEW_ACTIONS = ("plan", "explain", "validate")
+
+
+def _invalid_cli_syntax():
+    return CodeSenseiError("invalid_cli", "The command syntax is invalid; use --help.")
+
+
+class _ContextActionParser(argparse.ArgumentParser):
+    redact_errors = False
+
+    def error(self, message):
+        if self.redact_errors:
+            raise _invalid_cli_syntax()
+        super().error(message)
+
+
 def _available_routes(path):
     if path is None:
         return None
@@ -56,13 +72,17 @@ def _architecture_commands(parser):
         p.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
         p.add_argument("--key", required=action != "preview")
         if action in ("preview", "run"):
-            for field in ("request", "report", "finding", "baseline", "approved-baseline", "report-digest"):
+            for field in ("request", "report", "baseline", "approved-baseline", "report-digest"):
                 p.add_argument("--" + field, required=True)
+            p.add_argument("--finding")
+            p.add_argument("--retry-mode", choices=("full", "partial"))
+            p.add_argument("--retry-evidence", metavar="JSON")
             p.add_argument("--repo", action="append", required=True, metavar="ID=DIR")
             p.add_argument("--manager")
             p.add_argument("--plan", required=action == "run")
             if action == "run":
-                p.add_argument("--approve", required=True, metavar="PREVIEW_SHA256")
+                p.add_argument("--approve", metavar="PREVIEW_SHA256")
+                p.add_argument("--approve-partial", metavar="PARTIAL_INTENT_SHA256")
         if action == "read":
             p.add_argument("--observation")
         if action == "reconcile":
@@ -74,6 +94,46 @@ def _architecture_commands(parser):
                 p.add_argument("--" + field)
             p.add_argument("--baseline", required=True)
             p.add_argument("--approved-baseline", required=True)
+
+
+def _redact_context_error(_message):
+    raise _invalid_cli_syntax()
+
+
+def _context_commands(parser):
+    parser.error = _redact_context_error
+    context = parser.add_subparsers(dest="action", required=True, parser_class=_ContextActionParser)
+    for action in _CONTEXT_PREVIEW_ACTIONS:
+        command = context.add_parser(action, allow_abbrev=False)
+        command.redact_errors = True
+        command.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+        if action != "plan":
+            command.add_argument("--manifest", required=True)
+        if action != "explain":
+            command.add_argument("--task", required=True, help="Local context task JSON.")
+            command.add_argument("--repo", required=True)
+            command.add_argument("--base", required=True)
+            command.add_argument("--no-cache", action="store_true")
+            command.add_argument("--snapshot")
+            command.add_argument("--grant")
+        if action == "plan":
+            command.add_argument("--stage", choices=("ImplementationPlanner", "Coder", "SelfReviewer"), required=True)
+            command.add_argument("--output", help="Fresh private manifest file outside the repository.")
+            command.add_argument("--ranking", help="Request-bound local K4 ranking response JSON.")
+    index = context.add_parser("index", allow_abbrev=False)
+    actions = index.add_subparsers(dest="index_action", required=True)
+    for action in ("status", "build", "refresh", "prune"):
+        command = actions.add_parser(action, allow_abbrev=False)
+        command.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+        command.add_argument("--grant")
+        command.add_argument("--roots")
+        command.add_argument("--cache-parent")
+        command.add_argument("--trust-domain")
+        command.add_argument("--no-cache", action="store_true")
+        if action == "status":
+            command.add_argument("--snapshot")
+        else:
+            command.add_argument("--dry-run", action="store_true")
 
 
 def _merge_workspace_cli_flags(args) -> tuple[list[str], str | None]:
@@ -106,6 +166,7 @@ def parser():
     p = command("guide"); p.add_argument("name", nargs="?", default="fixture", choices=("fixture", "operations", "contracts", "qualification", "ordered"))
     _host_commands(command("autofix-host"))
     _architecture_commands(command("architecture-repair"))
+    _context_commands(command("context"))
     p = command("configure-provider"); p.add_argument("provider"); p.add_argument("--config", required=True)
     inspect_help = "Open the explicitly selected existing State read-only, without initialization."
     command("providers").add_argument("--existing-state", action="store_true", help=inspect_help)
@@ -430,20 +491,103 @@ def _stage_invocation(args):
     return {key: getattr(args, key) for key in OPERATION_FIELDS if getattr(args, key) is not None}
 
 
+def _run_context_preview(args):
+    from .api import ContextPlanManifest, ContextTask, context_explain, context_plan, context_validate
+    from .context_index import read_index_input
+    from .context_operations import context_result_error, read_context_document
+    from .context_profiles import RANKING_CAPABILITY
+
+    if args.action == "explain":
+        saved = ContextPlanManifest(read_context_document(args.manifest, manifest=True))
+        return context_explain(saved), None
+    task = ContextTask(read_context_document(args.task))
+    if bool(args.snapshot) != bool(args.grant):
+        raise CodeSenseiError("invalid_cli", "Supply --snapshot and --grant together.")
+    options = {"repo": args.repo, "base": args.base, "no_cache": args.no_cache}
+    if args.snapshot:
+        options["artifact"] = read_index_input(args.snapshot).raw
+        options["grant"] = read_context_document(args.grant, manifest=True)
+    if args.action == "validate":
+        saved = ContextPlanManifest(read_context_document(args.manifest, manifest=True))
+        return context_validate(saved, task, **options), None
+    if args.ranking:
+        document = read_context_document(args.ranking, manifest=True)
+
+        class SavedRanking:
+            capability = RANKING_CAPABILITY
+
+            def rank(self, request):
+                if (set(document) != {"request_digest", "ranking"}
+                        or document["request_digest"] != request.request_digest
+                        or type(document["ranking"]) is not dict):
+                    raise CodeSenseiError("context_ranking_invalid",
+                                          "The saved ranking does not belong to the exact context request.")
+                return document["ranking"]
+
+        options["ranker"] = SavedRanking()
+    planned = context_plan(task, stage=args.stage, **options)
+    if args.output:
+        planned.manifest.save(args.output, repo=Path(args.repo).resolve())
+    result = planned.redacted()
+    return result, context_result_error(result)
+
+
+def _context_preview_text(result):
+    coverage = result["coverage"]
+    sizing = result["sizing"]
+    print(f'{result["stage"]} {result["mode"]} context {result["status"]}')
+    print(f'Base {result["base_commit"]}')
+    print(f'Manifest {result["manifest_digest"]}')
+    print(f'Route projection {result["route"]["provider"]}')
+    print(f'{coverage["selected"]} selected, {coverage["excluded"]} excluded, {coverage["missing"]} missing')
+    print(f'Stage input {sizing["input_bytes"] if sizing["input_bytes"] is not None else "unavailable"} '
+          f'of {sizing["max_input_bytes"]} bytes')
+    if result["reasons"]:
+        print("Reasons " + ", ".join(result["reasons"]))
+    print(f'Next action {result["next_action"]}')
+
+
 def main(argv=None):
     arguments = list(sys.argv[1:] if argv is None else argv)
     json_output = "--json" in arguments or "--jsonl" in arguments
     args = None
     try:
         try:
-            args = parser().parse_args(arguments)
+            cli = parser()
+            parsed, unknown = cli.parse_known_args(arguments)
+            # Argparse reports leftover tokens at the root after selecting the action.
+            if unknown:
+                if parsed.command == "context" and parsed.action in _CONTEXT_PREVIEW_ACTIONS:
+                    raise _invalid_cli_syntax()
+                cli.error("unrecognized arguments: " + " ".join(unknown))
+            args = parsed
         except SystemExit as exc:
             if exc.code and json_output:
-                error = CodeSenseiError("invalid_cli", "The command syntax is invalid; use --help.")
-                print(json.dumps(envelope("unknown", error=error), ensure_ascii=False))
+                print(json.dumps(envelope("unknown", error=_invalid_cli_syntax()), ensure_ascii=False))
             return exc.code
         if args.command == "provider-operation" and args.include_reservation and not json_output:
             raise CodeSenseiError("invalid_cli", "Use --json with --include-reservation.")
+        if args.command == "context" and args.action in _CONTEXT_PREVIEW_ACTIONS:
+            result, error = _run_context_preview(args)
+            if error is not None and not json_output:
+                print(f"{error.code}: {error.message}", file=sys.stderr)
+            if json_output:
+                print(canonical_bytes(envelope("context", data=result, error=error)).decode())
+            else:
+                _context_preview_text(result)
+            return error.exit_code if error is not None else 0
+        if args.command == "context" and args.action == "index":
+            from .context_index import cli_index
+            from .workspace_checkpoint import resolve_sensei_root
+            roots, config = _merge_workspace_cli_flags(args)
+            workspace = resolve_sensei_root(
+                cli_state_dir=args.state_dir, explicit_roots=roots or None, config_path=config,
+            )
+            protected = tuple(path for path in (args.state_dir, workspace["root"]) if path is not None)
+            result = cli_index(args, protected_roots=protected)
+            print(canonical_bytes(envelope("context", data=result)).decode()
+                  if json_output else json.dumps(result, indent=2))
+            return 3 if result["status"] == "incomplete" else 0
         if args.command == "architecture-repair":
             from .architecture_repair import command
             result = command(args)

@@ -11,10 +11,12 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+from .outbound_privacy import refuse_opaque_outbound
 from .errors import CodeSenseiError
 from .muse_wire import native_argv_v1, new_session_id_v1, session_records_v1
 from .process import ProcessBoundaryError, fingerprint, minimal_environment, run_bounded
-from .staged_cli_contract import validate_cli_contract
+from .provider_contracts import integration_enabled, reserve, response_cap, timeout_cap
+from .staged_cli_contract import CLI_PROFILES, validate_cli_contract
 from .validation import MAX_STAGE_WIRE_BYTES, canonical_bytes, loads_stage_wire
 
 # This is the existing prepared experimental schema invocation, not a claim
@@ -159,9 +161,21 @@ def _parse_muse(raw: bytes, session: str, model: str) -> dict[str, Any]:
 
 def dispatch_stage_cli(
     provider: str, model: str, prompt: str, schema: dict[str, Any], *, timeout_seconds: int,
-    max_input_bytes: int, effort: str | None,
+    max_input_bytes: int, effort: str | None, provider_contract: dict | None = None,
 ) -> dict[str, Any]:
+    refuse_opaque_outbound()
     validate_cli_contract(provider, model, effort)
+    integrated = integration_enabled()
+    timeout_seconds = timeout_cap(timeout_seconds)
+    if integrated:
+        expected = {"provider": provider, "model": model, "mode": "cli", "origin": "native",
+                    "target": "owned-executable", "endpoint_profile": CLI_PROFILES[provider],
+                    "options": {"reasoning_effort": effort}}
+        if provider != "gemini-cli" or provider_contract is None or any(
+            provider_contract.get(key) != value for key, value in expected.items()
+        ):
+            _refuse("The selected native fixture cannot use this provider contract.",
+                    code="provider_contract_transport_unsupported", outcome="not_sent")
     pin = native_cli_binding(provider)
     _check_pin(pin)
     usage = "unknown"
@@ -174,6 +188,8 @@ def dispatch_stage_cli(
 
     owner_invoked = False
     owner_outcome = "not_sent"
+    intent = None
+    maximum = response_cap(MAX_STAGE_WIRE_BYTES)
     try:
         with tempfile.TemporaryDirectory(prefix="cs-staged-cli-") as directory:
             root = Path(directory)
@@ -202,13 +218,48 @@ def dispatch_stage_cli(
                 )
             if input_size > max_input_bytes:
                 _refuse("The staged native input exceeds its byte limit.", code="stage_input_capacity", outcome="not_sent")
+            env = minimal_environment()
+
+            def native_launch():
+                return {"argv": launch[1:], "executable_sha256": pin[1], "stdin": stdin.decode("utf-8"),
+                        "workspace_sha256": hashlib.sha256(str(workspace).encode()).hexdigest(),
+                        "environment_sha256": hashlib.sha256(canonical_bytes(env)).hexdigest(),
+                        "timeout_seconds": timeout_seconds, "max_response_bytes": maximum}
+
+            if integrated:
+                original_workspace = workspace.lstat()
+                intent = reserve(native_launch(), descriptor=provider_contract, input_bytes=input_size,
+                                 timeout_seconds=timeout_seconds, response_bytes=maximum)
+
+            def check_integrated_launch():
+                _check_pin(pin)
+                try:
+                    current_workspace = workspace.lstat()
+                    if ((current_workspace.st_dev, current_workspace.st_ino)
+                            == (original_workspace.st_dev, original_workspace.st_ino)
+                            and not any(workspace.iterdir())):
+                        return
+                except OSError:
+                    pass
+                _refuse("The native workspace changed before the release gate.",
+                        code="provider_contract_request_changed", outcome="not_sent")
+
+            def release(_receipt):
+                if intent is None:
+                    _check_pin(pin, after_launch=True)
+                    return
+                check_integrated_launch()
+                intent.begin(native_launch())
+                # The claim can wait for a ledger writer while the gate is closed.
+                check_integrated_launch()
+
             owner_invoked = True
             owner_outcome = "unknown"
             try:
                 proc = run_bounded(
-                    launch, cwd=workspace, stdin=stdin, env=minimal_environment(), timeout_seconds=timeout_seconds,
-                    max_stdin_bytes=max_input_bytes, max_output_bytes=MAX_STAGE_WIRE_BYTES,
-                    on_spawn=lambda _receipt: _check_pin(pin, after_launch=True),
+                    launch, cwd=workspace, stdin=stdin, env=env, timeout_seconds=timeout_seconds,
+                    max_stdin_bytes=max_input_bytes, max_output_bytes=maximum,
+                    on_spawn=release,
                     _capture_private_output=capture_output_integrity,
                 )
             except ProcessBoundaryError as exc:
@@ -228,11 +279,19 @@ def dispatch_stage_cli(
                 usage = {"provider": provider, "usage": observed, "total_cost_usd": "unknown"}
             else:
                 output = _parse_muse(proc.stdout, session, model)
+    except CodeSenseiError as exc:
+        if intent is not None:
+            intent.finish("not_sent" if exc.effect_outcome == "not_sent" else "unknown")
+        raise
     except OSError:
+        if intent is not None:
+            intent.finish(owner_outcome)
         if owner_invoked:
             _refuse("The staged CLI workspace could not be cleaned after invoking the process owner.",
                     code="stage_provider_cleanup_failed", outcome=owner_outcome)
         _refuse("The staged CLI inputs could not be prepared.",
                 code="stage_provider_staging_failed", outcome="not_sent")
+    if intent is not None:
+        intent.finish("acknowledged", usage)
     # One controller launch, not proof of one provider-side request or its cost.
     return {"output": output, "observed_route": "unknown", "usage_cost": usage, "finish_reason": "completed", "calls": 1}

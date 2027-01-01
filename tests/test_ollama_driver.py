@@ -139,16 +139,24 @@ class OllamaLifecycleContract:
 
     def expire_at_dispatch(self, selected_mode):
         from datetime import datetime, timedelta, timezone
+        import hashlib, json
         from test_qualification import policy_for
         from code_sensei.workflow import drive_run
         current = datetime.now(timezone.utc)
         expiry = (current+timedelta(hours=1)).isoformat(timespec="seconds").replace("+00:00", "Z")
         later = (current+timedelta(hours=2)).isoformat(timespec="seconds").replace("+00:00", "Z")
-        receipts = [seal_versioned("qualification-receipt", item | {"valid_until": expiry}, version="2.1")
-                    if item["mode"] == selected_mode else item for item in self.configuration["receipts"]]
+        future = (current+timedelta(hours=3)).isoformat(timespec="seconds").replace("+00:00", "Z")
+        receipts = [seal_versioned("qualification-receipt", item | {"valid_until": expiry if item["mode"] == selected_mode else future}, version="2.1")
+                    for item in self.configuration["receipts"]]
         policy = policy_for(receipts[0])
         for item in receipts[1:]:
             policy["approvals"] += policy_for(item)["approvals"]
+        approvals = []
+        for approval in policy["approvals"]:
+            updated = {k: v for k, v in approval.items() if k != "digest"} | {"valid_until": future}
+            updated["digest"] = hashlib.sha256(json.dumps(updated, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+            approvals.append(updated)
+        policy["approvals"] = approvals
         self.configuration.update(receipts=receipts, trust=policy)
         run = self.configured_task()
         with patch.object(self.service._workflow, "_launch_supervisor"):

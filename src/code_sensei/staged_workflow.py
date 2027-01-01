@@ -243,6 +243,7 @@ _PROJECT_ALLOWED_KWARGS = {
         "candidate_commit",
         "claimed_outcomes",
         "claimed_effects",
+        "read_context",
         "qualified_skills",
         "prompt_version",
         "advice",
@@ -289,6 +290,7 @@ _PAYLOAD_ALLOWED_KEYS = {
         "candidate_commit",
         "claimed_outcomes",
         "claimed_effects",
+        "read_context",
         "advice",
     }),
 }
@@ -1261,6 +1263,7 @@ def _build_envelope(
                     _refuse("stage_projection_invalid", "Projection changed an ordered source identity.", exit_code=2)
             parts, coverage = project_source_batches(
                 projected, stage=stage, max_input_bytes=_packet_budget.max_input_bytes,
+                compact_coverage=_packet_budget.compact_coverage,
             )
             ports[source_port] = parts
             sanitized_payload["source_coverage"] = coverage
@@ -1597,6 +1600,7 @@ def build_self_reviewer_input(
     claimed_outcomes: list[dict[str, str] | str] | tuple[dict[str, str] | str, ...],
     claimed_effects: list[dict[str, str] | str] | tuple[dict[str, str] | str, ...],
     qualified_skills: list[dict[str, Any]] | tuple[dict[str, Any], ...],
+    read_context: list[dict[str, Any]] | None = None,
     prompt_version: str = "1.0",
     advice: list[dict[str, Any]] | None = None,
     sanitizer: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
@@ -1633,6 +1637,10 @@ def build_self_reviewer_input(
         "claimed_outcomes": outcomes,
         "claimed_effects": effects,
     }
+    if read_context is not None:
+        if input_version != 2:
+            _refuse("stage_projection_invalid", "SelfReviewer governing evidence requires input version 2.")
+        payload["read_context"] = _normalize_snippets(read_context, "read_context")
     if advice is not None:
         norm_advice, adv_upstream = _normalize_advice_items(advice, "SelfReviewer.advice")
         upstream.extend(adv_upstream)

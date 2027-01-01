@@ -1,7 +1,7 @@
 """Comprehensive conformance and recovery tests for CodeSensei #139 / Manager #124."""
 from __future__ import annotations
 
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 import hashlib
 import io
 import json
@@ -543,6 +543,21 @@ class CheckpointWorkspaceTests(unittest.TestCase):
 
         repo, base = _init_repo(self.root)
         v1 = explain_staged_workflow(_config(), repository=repo, max_repairs=0, workflow_version=1)
+        def stop_after_checkpoint(store, key, sequence):
+            transaction = store.transaction
+
+            @contextmanager
+            def observed_transaction():
+                with transaction() as db:
+                    yield db
+                # Sequence 0 is committed with the operation claim. Later
+                # checkpoints use set_setting, which also commits here.
+                journal = store.setting(key)
+                if journal is not None and journal["sequence"] == sequence:
+                    raise _InjectedCrash("before planner intent")
+
+            return observed_transaction
+
         for sequence in (0, 1, 2):
             with self.subTest(sequence=sequence), Store(self.root / f"state-{sequence}") as store:
                 calls = []
@@ -551,16 +566,20 @@ class CheckpointWorkspaceTests(unittest.TestCase):
                 args = dict(repository=repo, base_commit=base, config=_config(), task=_task(), run_id=run_id,
                             operation_key=f"legacy-prepare-{sequence}", max_repairs=0, stage_executor=_make_executor(calls))
                 save = store.set_setting
-
-                def stop(name, value):
-                    save(name, value)
-                    if name == key and value["sequence"] == sequence:
-                        raise _InjectedCrash("before planner intent")
-
-                with mock.patch.object(store, "set_setting", side_effect=stop), self.assertRaises(_InjectedCrash):
+                with (
+                    mock.patch.object(store, "transaction", stop_after_checkpoint(store, key, sequence)),
+                    self.assertRaisesRegex(_InjectedCrash, "before planner intent"),
+                ):
                     run_staged_workflow(store, **args)
                 self.assertEqual(calls, [])
                 journal = store.setting(key)
+                self.assertEqual(journal["sequence"], sequence)
+                if sequence == 0:
+                    self.assertEqual(journal["stages"], {})
+                else:
+                    self.assertEqual(set(journal["stages"]), {"prepare"})
+                    self.assertEqual(journal["stages"]["prepare"]["acknowledgment_state"],
+                                     "intent_committed" if sequence == 1 else "acknowledged")
                 journal.pop("completion_bindings")
                 journal["effective_workflow_digest"] = v1["effective_workflow_digest"]
                 save(key, journal)

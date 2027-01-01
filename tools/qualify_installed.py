@@ -7,12 +7,13 @@ real GitHub mutation, auth lookup, or runtime installation is performed.
 
 Format 2 runs two batches serially by default. Explicit formats 3 and 4
 run four or eight whole-module batches in pairs under the same deadlines.
+Format 5 runs twenty whole-module batches on a two-worker pool without pair barriers.
 """
 from __future__ import annotations
 
 import argparse
 from collections.abc import Collection
-from concurrent.futures import ThreadPoolExecutor, wait
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import contextmanager, nullcontext, redirect_stdout
 import hashlib
 import io
@@ -41,7 +42,7 @@ FIXTURES = ("tests/fixtures/fake_codex.py", "tests/fixtures/fake_gh.py")
 HARNESS_DOCS = frozenset({"docs/executor-support-matrix.md", "docs/handoff-campaign-report.md"})
 MAX_ARTIFACT_BYTES = 32 * 1024 * 1024
 PHASE_SECONDS = 600
-QUALIFICATION_SECONDS = 1500
+QUALIFICATION_SECONDS = 2100
 STREAM_LIMIT = 4 * 1024 * 1024
 
 
@@ -53,6 +54,7 @@ BATCH_FORMATS = {
     2: (2, 'whole-modules-count-desc-greedy-two-v2'),
     3: (4, 'whole-modules-count-desc-greedy-four-v3'),
     4: (8, 'whole-modules-count-desc-greedy-eight-v4'),
+    5: (20, 'whole-modules-count-desc-greedy-twenty-v5'),
 }
 
 
@@ -253,12 +255,15 @@ def _pair_results(jobs, first):
     if first is None:
         if not failures:
             return values
-        first = next(iter(failures))
+        first = next((name for name, error in failures.items() if not isinstance(error, _NotStarted)),
+                     next(iter(failures)))
     # A peer can finish cleanup before the phase that stopped admission.
     primary = failures.pop(first, None)
     if primary is None:
         primary = RuntimeError('installed phase stopped without an exception')
     for name, error in failures.items():
+        if isinstance(error, _NotStarted):
+            continue
         if isinstance(error, PhaseFailure):
             if not error.receipt['receipt_persisted']:
                 primary.unpersisted_peer = error.receipt
@@ -266,6 +271,54 @@ def _pair_results(jobs, first):
             # An input check can fail outside run_phase, with no parent receipt.
             primary.qualification_secondary_errors = [error_code(f'peer_{name}', error)]
     raise primary
+
+
+def _run_pool(names, execute, *, max_workers=2):
+    """Run whole-module batches on a bounded pool without lockstep pair barriers."""
+    coordinator = _Pair()
+    pending = iter(names)
+    jobs = {}
+
+    def observe(name):
+        with coordinator.gate:
+            if coordinator.stopped.is_set():
+                raise _NotStarted
+        try:
+            return execute(name, coordinator)
+        except _NotStarted:
+            raise
+        except BaseException:
+            coordinator.stop(name)
+            raise
+
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        try:
+            for name in pending:
+                if coordinator.stopped.is_set():
+                    break
+                jobs[name] = pool.submit(observe, name)
+                if len(jobs) >= max_workers:
+                    break
+            in_flight = set(jobs.values())
+            while in_flight:
+                done, in_flight = wait(in_flight, return_when=FIRST_COMPLETED)
+                for _ in done:
+                    if coordinator.stopped.is_set():
+                        break
+                    try:
+                        name = next(pending)
+                    except StopIteration:
+                        break
+                    future = pool.submit(observe, name)
+                    jobs[name] = future
+                    in_flight.add(future)
+                if coordinator.stopped.is_set() and in_flight:
+                    wait(in_flight)
+                    break
+        except BaseException:
+            coordinator.stop(None)
+            raise
+    return _pair_results(jobs, coordinator.first)
 
 
 def _ordered_phases(execute, *, format_version, core_only):
@@ -278,9 +331,11 @@ def _ordered_phases(execute, *, format_version, core_only):
     if format_version == 2:
         for phase in phases:
             yield phase, execute(phase)
-    else:
+    elif format_version in (3, 4):
         for index in range(0, len(phases), 2):
             yield from _run_pair(phases[index:index + 2], execute)
+    else:
+        yield from _run_pool(phases, execute)
 
 
 class _NotStarted(Exception):
@@ -1060,7 +1115,7 @@ def child_phase(args: argparse.Namespace) -> dict:
         else:
             if schedule != actual:
                 raise ValueError('installed inventory changed between phases')
-            batch = schedule['batches'][int(phase[-1])]
+            batch = schedule['batches'][int(phase.removeprefix('tests-'))]
             by_id = {test.id(): test for test in tests}
             write_json(cwd / 'diagnostics' / f'{phase}.expected.json', {'test_ids': batch, 'schedule_sha256': json_digest(schedule)})
             result = unittest.TextTestRunner(stream=sys.stderr, verbosity=1,
@@ -1251,7 +1306,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--build-source-root", help=argparse.SUPPRESS)
     parser.add_argument('--phase-input', help=argparse.SUPPRESS)
     parser.add_argument('--format-version', type=int, choices=tuple(BATCH_FORMATS), default=2,
-                        help='Use 2 for two serial batches, 3 for four paired batches or 4 for eight paired batches.')
+                        help='Use 2 for two serial batches, 3/4 for paired batches, or 5 for twenty pooled batches.')
     args = parser.parse_args(argv)
     try:
         if args.child:

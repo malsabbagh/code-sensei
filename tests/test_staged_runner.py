@@ -30,7 +30,7 @@ from code_sensei.validation import canonical_bytes
 import io
 import os
 import stat
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
 
 
 def _proc_result(stdout: str, *, exit_code: int = 0, stderr: str = "", timed_out: bool = False) -> ProcessResult:
@@ -1355,6 +1355,303 @@ if stage == "Coder" and (Path(__file__).parent / "exit-nonzero").exists():
                          ("stage_provider_staging_failed", "not_sent"))
         launch.assert_not_called()
 
+    def test_staged_api_privacy_projects_content_and_rebinds_wire_metadata(self):
+        from types import SimpleNamespace
+
+        from code_sensei import staged_api
+        from code_sensei.outbound_privacy import outbound_privacy
+        from code_sensei.staged_evidence import DEFAULT_SOURCE_BYTES, StageInputBudget
+        from code_sensei.staged_runner import _dispatch_api
+        from code_sensei.staged_workflow import _build_envelope
+        from code_sensei.validation import stage_projection_digest
+
+        stage = "ImplementationPlanner"
+        source_path = "src/protocol.py"
+        canary = "fixture-private-content"
+        alias = "[redacted]"
+        proof = "a" * 64
+        output = {
+            "summary": "Plan", "scope_summary": [source_path], "risks": [],
+            "steps": [{"step_id": "edit", "description": "Edit", "order": 1,
+                       "target_paths": [source_path], "verification_checks": []}],
+        }
+
+        def project(value):
+            if isinstance(value, dict):
+                return {key: project(item) for key, item in value.items()}
+            if isinstance(value, list):
+                return [project(item) for item in value]
+            if isinstance(value, str):
+                replacement = value.replace(canary, alias)
+                if value == source_path or value == proof or value.startswith("For each file concatenate"):
+                    return "invalid replacement"
+                return replacement
+            return value
+
+        def sanitize(packet, *, native_action):
+            self.assertEqual(native_action, "continue")
+            return project(packet) if "instruction" in packet else packet
+
+        def require_clean(packet, *, policy, native_action):
+            self.assertNotIn(canary, json.dumps(packet))
+
+        def refuse_path(packet, *, policy, native_action):
+            require_clean(packet, policy=policy, native_action=native_action)
+            if source_path in json.dumps(packet):
+                raise ValueError("synthetic refusal for an immutable path")
+
+        def send(provider, model, request, **kwargs):
+            self.assertIsNotNone(kwargs.get("privacy_seal"))
+            return json.dumps({
+                "object": "response", "status": "completed", "model": model,
+                "output": [{"type": "message", "role": "assistant", "status": "completed",
+                            "content": [{"type": "output_text", "text": json.dumps(output)}]}],
+            }).encode()
+
+        for version in (1, 2):
+            with self.subTest(version=version):
+                line = canary + "\n"
+                content = canary if version == 1 else line * (DEFAULT_SOURCE_BYTES // len(line) + 1)
+                source_sha = hashlib.sha256(content.encode()).hexdigest()
+                envelope = _build_envelope(
+                    stage=stage, input_version=version, sanitizer=None,
+                    _packet_budget=StageInputBudget(compact_coverage=True),
+                    subject={"repo": "fixture/repo", "base": "b" * 40, "head": None},
+                    upstream=[{"artifact_id": "fixture", "artifact_digest": proof, "projection_digest": proof}],
+                    payload={
+                        "goal": canary, "permitted_write_scope": [source_path], "chat_history_included": False,
+                        "qualified_skills": [{"skill_id": "fixture", "version": "1", "sha256": proof}],
+                        "source_snippets": [{"path": source_path, "content": content, "sha256": source_sha}],
+                    },
+                )
+                original = copy.deepcopy(envelope)
+                backend = SimpleNamespace(sanitize=sanitize)
+                with (mock.patch.object(staged_api, "_credential", return_value="fixture-only-token"),
+                      mock.patch.object(staged_api, "_exchange", side_effect=send) as transport,
+                      outbound_privacy(nullcontext(backend), require_clean=require_clean)):
+                    _dispatch_api(provider="openai", stage=stage, model="fixture-model", envelope=envelope,
+                                  timeout_seconds=2)
+                wire = transport.call_args.args[2]["input"]
+                final = json.loads(wire.split("STAGE_INPUT_ENVELOPE_JSON:\n", 1)[1])
+                self.assertEqual(envelope, original)
+                self.assertEqual(final["upstream"], original["upstream"])
+                self.assertEqual(final["subject"], original["subject"])
+                self.assertEqual(final["payload"]["permitted_write_scope"], [source_path])
+                claimed_digest = final.pop("request_digest")
+                self.assertNotEqual(claimed_digest, original["request_digest"])
+                self.assertEqual(claimed_digest, stage_projection_digest(final))
+                payload = final["payload"]
+                self.assertEqual(payload["goal"], alias)
+                self.assertEqual(payload["qualified_skills"], original["payload"]["qualified_skills"])
+                rows = payload["source_snippets"]
+                safe_content = content.replace(canary, alias)
+                self.assertEqual("".join(row["content"] for row in rows), safe_content)
+                for row in rows:
+                    self.assertEqual(row["path"], source_path)
+                    self.assertEqual(row["sha256"], hashlib.sha256(row["content"].encode()).hexdigest())
+                if version == 2:
+                    coverage = payload["source_coverage"]
+                    self.assertEqual(coverage["assembly"], original["payload"]["source_coverage"]["assembly"])
+                    self.assertEqual(coverage["source_bytes"], len(safe_content.encode()))
+                    self.assertEqual(coverage["entries"], [{
+                        "start": 0, "stop": len(rows), "bytes": len(safe_content.encode()), "source_sha256": source_sha,
+                        "projected_sha256": hashlib.sha256(safe_content.encode()).hexdigest(),
+                    }])
+                    self.assertEqual(coverage["batches"], [
+                        {"start": 0, "stop": len(rows), "bytes": len(safe_content.encode())},
+                    ])
+                    self.assertLess(len(rows), len(original["payload"]["source_snippets"]))
+                    self.assertEqual(coverage["digest"], stage_projection_digest(
+                        {key: item for key, item in coverage.items() if key != "digest"}
+                    ))
+
+                with (mock.patch.object(staged_api, "_credential", return_value="fixture-only-token"),
+                      mock.patch.object(staged_api, "_exchange") as transport,
+                      outbound_privacy(nullcontext(backend), require_clean=refuse_path),
+                      self.assertRaises(CodeSenseiError) as caught):
+                    _dispatch_api(provider="openai", stage=stage, model="fixture-model", envelope=envelope,
+                                  timeout_seconds=2)
+                self.assertEqual((caught.exception.code, caught.exception.effect_outcome),
+                                 ("outbound_privacy_unavailable", "not_sent"))
+                transport.assert_not_called()
+
+    def test_plain_api_records_prelaunch_staging_failure_as_not_sent(self):
+        from code_sensei import staged_api
+        from code_sensei.staged_runner import _ckpt_key
+
+        repo, base = _init_repo(self.root)
+        route = {
+            "provider": "openai", "model": "gpt-6.2-sol",
+            "profile_id": staged_api.API_ROUTES["openai"].profile,
+            "qualified": True, "route_mode": "live_provider", "capabilities": ["plan", "edit", "review"],
+        }
+        config = {"schema": STAGE_CONFIG_SCHEMA_V2, "default_route": route}
+        run_id = str(uuid.uuid4())
+        directory = mock.Mock(side_effect=OSError("synthetic staging failure"))
+        with (
+            mock.patch.dict(os.environ, {"OPENAI_API_KEY": "synthetic-fixture-credential"}),
+            mock.patch.object(staged_api, "tempfile", mock.Mock(TemporaryDirectory=directory)),
+            mock.patch.object(staged_api, "run_bounded") as owner,
+            self.assertRaises(CodeSenseiError) as caught,
+        ):
+            run_staged_workflow(self.store, repository=repo, base_commit=base, config=config, task=_task(),
+                                run_id=run_id, operation_key="plain-api-staging")
+
+        directory.assert_called_once()
+        owner.assert_not_called()
+        self.assertEqual((caught.exception.code, caught.exception.effect_outcome),
+                         ("stage_provider_staging_failed", "not_sent"))
+        with Store(self.root / "state") as reopened:
+            journal = reopened.setting(_ckpt_key(run_id))
+        stage = journal["stages"]["plan"]
+        self.assertEqual(
+            (stage["acknowledgment_state"], stage["execution_state"], stage["effect_certainty"],
+             stage["next_safe_action"], stage["dispatched"]),
+            ("not_sent", "not_started", "not_sent", "hold", False),
+        )
+        self.assertEqual(stage["reason"], "stage_provider_staging_failed")
+        self.assertEqual(journal["counters"]["model_calls"], 0)
+
+    def test_standalone_privacy_api_staging_and_cleanup_have_distinct_checkpoints(self):
+        from code_sensei import staged_api
+        from code_sensei.outbound_privacy import outbound_privacy
+        from code_sensei.process import ProcessBoundaryError
+        from code_sensei.staged_runner import _ckpt_key
+
+        repo, base = _init_repo(self.root)
+        route = {
+            "provider": "openai", "model": "gpt-6.2-sol",
+            "profile_id": staged_api.API_ROUTES["openai"].profile,
+            "qualified": True, "route_mode": "live_provider", "capabilities": ["plan", "edit", "review"],
+        }
+        config = {"schema": STAGE_CONFIG_SCHEMA_V2, "default_route": route}
+
+        def complete_owner(*_args, on_spawn, _capture_private_output, **_options):
+            outcome = _proc_result("200\n{}")
+            on_spawn(outcome.receipt)
+            _capture_private_output(outcome.stdout, outcome.stderr)
+            return outcome
+
+        def refuse_release(*_args, on_spawn, **_options):
+            nonlocal grant_current
+            grant_current = False
+            with self.assertRaises(CodeSenseiError) as refused:
+                on_spawn(_proc_result("").receipt)
+            self.assertEqual((refused.exception.code, refused.exception.effect_outcome),
+                             ("outbound_privacy_grant_changed", "not_sent"))
+            raise ProcessBoundaryError(
+                "Synthetic owner kept the release gate closed.",
+                code=refused.exception.code, effect_outcome="not_sent",
+            )
+
+        for cleanup, code, disposition, expected in (
+            ("before_owner", "stage_provider_staging_failed", "not_sent",
+             ("not_sent", "not_started", "not_sent", "hold", False)),
+            ("closed_gate", "stage_provider_cleanup_failed", "not_sent",
+             ("not_sent", "not_started", "not_sent", "hold", False)),
+            ("after_release", "stage_provider_cleanup_failed", "unknown",
+             ("dispatched_unacknowledged", "running", "unknown", "reconcile", True)),
+        ):
+            with self.subTest(cleanup=cleanup):
+                grant_current = True
+                backend = mock.Mock()
+                backend.sanitize.side_effect = lambda packet, *, native_action: packet
+                temporary_directory = mock.MagicMock()
+                if cleanup == "before_owner":
+                    temporary_directory.side_effect = OSError("synthetic staging failure")
+                else:
+                    temporary_directory.return_value.__enter__.return_value = str(self.root)
+                    temporary_directory.return_value.__exit__.side_effect = OSError("synthetic cleanup failure")
+                run = refuse_release if cleanup == "closed_gate" else complete_owner
+                run_id = str(uuid.uuid4())
+
+                with (
+                    mock.patch.dict(os.environ, {"OPENAI_API_KEY": "synthetic-fixture-credential"}),
+                    mock.patch.object(staged_api, "tempfile", mock.Mock(TemporaryDirectory=temporary_directory)),
+                    mock.patch.object(staged_api, "run_bounded", side_effect=run) as owner,
+                    outbound_privacy(nullcontext(backend), require_clean=mock.Mock(return_value=None),
+                                     authorize=lambda _channel, _destination: grant_current),
+                    self.assertRaises(CodeSenseiError) as caught,
+                ):
+                    run_staged_workflow(
+                        self.store, repository=repo, base_commit=base, config=config,
+                        task=_task(), run_id=run_id, operation_key=f"api-staging-{run_id}",
+                    )
+                self.assertEqual((caught.exception.code, caught.exception.effect_outcome), (code, disposition))
+                self.assertEqual(owner.call_count, int(cleanup != "before_owner"))
+                with Store(self.root / "state") as persisted:
+                    stage = persisted.setting(_ckpt_key(run_id))["stages"]["plan"]
+                self.assertEqual(
+                    (stage["acknowledgment_state"], stage["execution_state"], stage["effect_certainty"],
+                     stage["next_safe_action"], stage["dispatched"]),
+                    expected,
+                )
+                if disposition == "not_sent":
+                    self.assertEqual(stage["reason"], code)
+
+    def test_standalone_privacy_api_uses_native_no_send_proof(self):
+        from code_sensei import staged_api, staged_runner
+        from code_sensei.outbound_privacy import outbound_privacy
+        from code_sensei.process import ProcessBoundaryError
+
+        repo, base = _init_repo(self.root)
+        route = {
+            "provider": "openai", "model": "gpt-6.2-sol",
+            "profile_id": staged_api.API_ROUTES["openai"].profile,
+            "qualified": True, "route_mode": "live_provider", "capabilities": ["plan", "edit", "review"],
+        }
+        config = {"schema": STAGE_CONFIG_SCHEMA_V2, "default_route": route}
+        backend = mock.Mock()
+        backend.sanitize.side_effect = lambda packet, *, native_action: packet
+        synthetic_secret = "sk-" + "SyntheticOnly" * 3
+
+        def dispatch_with_rendered_secret(*args, **kwargs):
+            render = kwargs["render_input"]
+            kwargs["render_input"] = lambda packet: render(packet) + "\n" + synthetic_secret
+            return staged_api.dispatch_stage_api(*args, **kwargs)
+
+        for scenario, code, effect, expected in (
+            ("screen", "sensitive_input", "not_sent", ("not_sent", "not_started", "not_sent", "hold", False)),
+            ("closed_gate", "runtime_lifecycle_unsupported", "not_sent",
+             ("not_sent", "not_started", "not_sent", "hold", False)),
+            ("uncertain_gate", "stage_provider_failed", "unknown",
+             ("dispatched_unacknowledged", "running", "unknown", "reconcile", True)),
+        ):
+            with self.subTest(scenario=scenario):
+                def owner_failure(*_args, on_spawn, **_options):
+                    if scenario == "uncertain_gate":
+                        on_spawn(_proc_result("").receipt)
+                    raise ProcessBoundaryError(
+                        "Synthetic owner failed.", code="runtime_lifecycle_unsupported",
+                        effect_outcome="not_sent" if scenario == "closed_gate" else "uncertain",
+                    )
+
+                run_id = str(uuid.uuid4())
+                dispatch = dispatch_with_rendered_secret if scenario == "screen" else staged_api.dispatch_stage_api
+                with (
+                    mock.patch.dict(os.environ, {"OPENAI_API_KEY": "synthetic-fixture-credential"}),
+                    mock.patch.object(staged_runner, "dispatch_stage_api", dispatch),
+                    mock.patch.object(staged_api, "run_bounded", side_effect=owner_failure) as owner,
+                    outbound_privacy(nullcontext(backend), require_clean=mock.Mock(return_value=None)),
+                    self.assertRaises(CodeSenseiError) as failure,
+                ):
+                    run_staged_workflow(
+                        self.store, repository=repo, base_commit=base, config=config,
+                        task=_task(), run_id=run_id, operation_key=f"api-no-send-{run_id}",
+                    )
+                self.assertEqual(owner.call_count, int(scenario != "screen"))
+                self.assertEqual((failure.exception.code, failure.exception.effect_outcome), (code, effect))
+                self.assertNotIn(synthetic_secret, failure.exception.message)
+                with Store(self.root / "state") as persisted:
+                    entry = persisted.setting(staged_runner._ckpt_key(run_id))["stages"]["plan"]
+                self.assertEqual(
+                    (entry["acknowledgment_state"], entry["execution_state"], entry["effect_certainty"],
+                     entry["next_safe_action"], entry["dispatched"]),
+                    expected,
+                )
+                if effect == "not_sent":
+                    self.assertEqual(entry["reason"], code)
+
     def test_native_cli_cleanup_failure_does_not_mask_proven_closed_gate(self):
         from code_sensei.process import ProcessBoundaryError
         from code_sensei.staged_cli import dispatch_stage_cli
@@ -1450,6 +1747,87 @@ if stage == "Coder" and (Path(__file__).parent / "exit-nonzero").exists():
                          ("stage_provider_failed", "unknown"))
         self.assertEqual(check_fp.call_count, 2)
         self.assertFalse(launches.exists())
+
+    @unittest.skipUnless(os.name == "posix", "native stage process ownership requires POSIX")
+    def test_integrated_cli_rechecks_pin_and_workspace_after_claim_before_release(self):
+        import sys
+        from code_sensei import staged_cli
+        from code_sensei.process import fingerprint, run_bounded
+        from code_sensei.provider_contracts import (
+            DispatchLimits, Intent, inspect_provider_usage, ledger_key, preflight_workflow,
+            proven_no_dispatch, provider_session, stage_attempt,
+        )
+
+        model = "fixture-model"
+        stage = "ImplementationPlanner"
+        operation = "first-attempt"
+        descriptor = {"provider": "gemini-cli", "model": model, "mode": "cli", "origin": "native",
+                      "target": "owned-executable", "endpoint_profile": staged_cli.CLI_PROFILES["gemini-cli"],
+                      "options": {"reasoning_effort": None}}
+        adapter = mock.Mock()
+        adapter.resolve.side_effect = lambda request: request
+        adapter.require_clean.return_value = None
+        limits = DispatchLimits(max_calls=1, max_input_bytes=1024, max_response_bytes=4096, timeout_seconds=10)
+        original_begin = Intent.begin
+
+        for change in ("pin", "contents", "replacement"):
+            with self.subTest(change=change):
+                run_id = f"native-claim-{change}"
+                key = ledger_key(run_id)
+                launched = self.root / f"launched-{change}"
+                program = self.root / f"native-fixture-{change}"
+                source = f"#!{sys.executable}\nfrom pathlib import Path\nPath({str(launched)!r}).touch()\n"
+                program.write_text(source, encoding="utf-8")
+                program.chmod(0o700)
+                pin = (str(program), fingerprint(program))
+                workspace = None
+
+                def owner(*args, **kwargs):
+                    nonlocal workspace
+                    workspace = kwargs["cwd"]
+                    return run_bounded(*args, **kwargs)
+
+                def begin_and_change(intent, packet):
+                    original_begin(intent, packet)
+                    self.assertEqual(self.store.setting(key)["attempts"][0]["state"], "in_flight")
+                    if change == "pin":
+                        program.write_text(source + "# changed\n", encoding="utf-8")
+                    elif change == "contents":
+                        (workspace / "unexpected").touch()
+                    else:
+                        workspace.rename(workspace.with_name("original-workspace"))
+                        workspace.mkdir()
+
+                def dispatch():
+                    return staged_cli.dispatch_stage_cli(
+                        "gemini-cli", model, "synthetic", {}, timeout_seconds=10,
+                        max_input_bytes=1024, effort=None, provider_contract=descriptor,
+                    )
+
+                with provider_session(self.store, run_id=run_id, adapter=adapter, limits=limits):
+                    ledger = preflight_workflow(self.store, run_id, [descriptor | {"stage": stage}])
+                    with self.store.transaction() as db:
+                        db.execute("INSERT INTO settings VALUES (?,?)", (key, canonical_bytes(ledger).decode()))
+                    with (mock.patch.object(staged_cli, "native_cli_binding", return_value=pin),
+                          mock.patch.object(staged_cli, "run_bounded", side_effect=owner) as launch,
+                          mock.patch.object(Intent, "begin", begin_and_change),
+                          stage_attempt(stage, operation)):
+                        with self.assertRaises(CodeSenseiError) as caught:
+                            dispatch()
+                        self.assertFalse(launched.exists())
+                        self.assertEqual((caught.exception.code, caught.exception.effect_outcome),
+                                         ("stage_provider_failed", "not_sent"))
+                        self.assertTrue(proven_no_dispatch(self.store, run_id, operation))
+                        usage = inspect_provider_usage(self.store, run_id)
+                        self.assertEqual((usage["not_sent"], usage["held"], usage["acknowledged"]), (1, 0, 0))
+                        self.assertEqual(usage["receipts"], [])
+
+                        program.write_text(source, encoding="utf-8")
+                        with self.assertRaises(CodeSenseiError) as repeated:
+                            dispatch()
+                        self.assertEqual(repeated.exception.code, "provider_contract_already_claimed")
+                        launch.assert_called_once()
+                        self.assertEqual(inspect_provider_usage(self.store, run_id), usage)
 
     @unittest.skipUnless(os.name == "posix", "native stage process ownership requires POSIX")
     def test_native_cli_measures_full_multibyte_input_before_dispatch(self):
@@ -2373,6 +2751,36 @@ runpy.run_module("code_sensei.staged_api", run_name="__main__")
         self.assertEqual(replayed2["new_model_calls"], 0)
         self.assertEqual(replayed2["handoff"]["digest"], result["handoff"]["digest"])
 
+        from code_sensei.outbound_privacy import (
+            bind_privacy_task,
+            outbound_privacy,
+            staged_run_requires_privacy,
+        )
+
+        self.assertFalse(staged_run_requires_privacy(self.store, run_id))
+        projection = mock.Mock(spec=["sanitize"])
+        verified = mock.Mock(return_value=None)
+        authorize = mock.Mock(return_value=True)
+        with outbound_privacy(nullcontext(projection), require_clean=verified, authorize=authorize):
+            screened = replay_staged_workflow(self.store, run_id=run_id)
+        self.assertEqual(screened, replayed2)
+        verified.assert_called_once_with(screened, policy=None, native_action="continue")
+        self.assertEqual(authorize.call_args_list, [mock.call("report", "local-review")] * 3)
+        projection.sanitize.assert_not_called()
+
+        with (outbound_privacy(nullcontext(projection), require_clean=verified, authorize=lambda *_: False),
+              self.assertRaises(CodeSenseiError) as denied):
+            replay_staged_workflow(self.store, run_id=run_id)
+        self.assertEqual((denied.exception.code, denied.exception.effect_outcome),
+                         ("outbound_privacy_grant_changed", "known"))
+        with outbound_privacy(nullcontext(projection), require_clean=verified, authorize=authorize):
+            bind_privacy_task("staged-run", str(uuid.uuid4()))
+            with self.assertRaises(CodeSenseiError) as mismatched:
+                replay_staged_workflow(self.store, run_id=run_id)
+        self.assertEqual(mismatched.exception.code, "outbound_privacy_task_changed")
+        verified.assert_called_once()
+        self.assertEqual(len(calls), 0)
+
         # Changed subject refuses fail-closed with stage_subject_mismatch.
         with self.assertRaises(CodeSenseiError) as ctx_subj:
             run_staged_workflow(
@@ -2727,28 +3135,117 @@ runpy.run_module("code_sensei.staged_api", run_name="__main__")
         self.assertEqual(res["repairs_performed"], 1)
 
     def test_sanitization_reject_mode_blocks_before_model(self) -> None:
+        from code_sensei.staged_runner import _ckpt_key
+
         repo, base = _init_repo(self.root, with_secret=True)
-        invoked = False
+        executor = mock.Mock(side_effect=AssertionError("Reject mode must stop before model execution."))
+        untrusted = mock.Mock(side_effect=CodeSenseiError("sanitization_rejected", "Synthetic executor refusal."))
+        for mode, stage_executor, effect, expected in (
+            ("reject", None, "not_sent", ("not_sent", "not_started", "not_sent", "hold", False)),
+            ("reject", executor, "not_sent", ("not_sent", "not_started", "not_sent", "hold", False)),
+            ("sanitize-and-continue", untrusted, "unknown",
+             ("dispatched_unacknowledged", "running", "unknown", "reconcile", True)),
+        ):
+            with self.subTest(mode=mode, native=stage_executor is None):
+                run_id = str(uuid.uuid4())
+                with (mock.patch("code_sensei.staged_runner._dispatch_claude_code") as native,
+                      self.assertRaises(CodeSenseiError) as caught):
+                    run_staged_workflow(
+                        self.store,
+                        repository=repo,
+                        base_commit=base,
+                        config=_config(),
+                        task=_task(),
+                        run_id=run_id,
+                        operation_key=f"op-neg-sanitize-{run_id}",
+                        sanitization_mode=mode,
+                        stage_executor=stage_executor,
+                    )
+                self.assertEqual((caught.exception.code, caught.exception.effect_outcome),
+                                 ("sanitization_rejected", effect))
+                native.assert_not_called()
+                with Store(self.root / "state") as reopened:
+                    stage = reopened.setting(_ckpt_key(run_id))["stages"]["plan"]
+                self.assertEqual(
+                    (stage["acknowledgment_state"], stage["execution_state"], stage["effect_certainty"],
+                     stage["next_safe_action"], stage["dispatched"]),
+                    expected,
+                )
+                if mode == "reject":
+                    self.assertEqual(stage["reason"], "sanitization_rejected")
+        executor.assert_not_called()
+        untrusted.assert_called_once()
 
-        def executor(**kwargs):
-            nonlocal invoked
-            invoked = True
-            raise AssertionError("Model must not be called under reject mode when PII is present.")
+    def test_integrated_not_sent_reconciliation_preserves_hold_in_checkpoint(self):
+        from code_sensei import staged_api
+        from code_sensei.process import ProcessBoundaryError
+        from code_sensei.provider_contracts import (
+            DispatchLimits,
+            inspect_provider_usage,
+            provider_session,
+        )
+        from code_sensei.staged_runner import _ckpt_key
 
-        with self.assertRaises(CodeSenseiError) as ctx:
-            run_staged_workflow(
-                self.store,
-                repository=repo,
-                base_commit=base,
-                config=_config(),
-                task=_task(),
-                run_id=str(uuid.uuid4()),
-                operation_key="op-neg-sanitize-reject",
-                sanitization_mode="reject",
-                stage_executor=executor,
+        repo, base = _init_repo(self.root)
+        run_id = str(uuid.uuid4())
+        route = {
+            "provider": "openai", "model": "fixture-model", "profile_id": staged_api.API_ROUTES["openai"].profile,
+            "qualified": True, "route_mode": "live_provider", "capabilities": ["plan", "edit", "review"],
+            "max_output_tokens": 128,
+        }
+        args = {"repository": repo, "base_commit": base, "task": _task(), "run_id": run_id,
+                "operation_key": "integrated-not-sent",
+                "config": {"schema": STAGE_CONFIG_SCHEMA_V2, "default_route": route}}
+        adapter = mock.Mock()
+        adapter.resolve.side_effect = lambda request: request
+        adapter.require_clean.return_value = None
+        limits = DispatchLimits(max_calls=3, max_input_bytes=65536, max_response_bytes=65536, timeout_seconds=180)
+
+        def lose_outcome(*_args, on_spawn, **_kwargs):
+            on_spawn(_proc_result("").receipt)
+            raise ProcessBoundaryError("Synthetic response was lost.", effect_outcome="uncertain")
+
+        with (provider_session(self.store, run_id=run_id, adapter=adapter, limits=limits),
+              mock.patch.dict(os.environ, {"OPENAI_API_KEY": "synthetic-fixture-credential"}),
+              mock.patch.object(staged_api, "run_bounded", side_effect=lose_outcome) as owner,
+              self.assertRaises(CodeSenseiError) as caught):
+            run_staged_workflow(self.store, **args)
+        self.assertEqual(caught.exception.effect_outcome, "unknown")
+        owner.assert_called_once()
+        checkpoint = _ckpt_key(run_id)
+        original = self.store.setting(checkpoint)["stages"]["plan"]
+        self.assertEqual(original["acknowledgment_state"], "dispatched_unacknowledged")
+        original_usage = inspect_provider_usage(self.store, run_id)
+        self.assertEqual(original_usage["held"], 1)
+
+        probe = mock.Mock(return_value={"status": "not_sent", "native_operation_id": original["native_operation_id"]})
+        with (Store(self.root / "state") as reopened,
+              mock.patch.object(staged_api, "run_bounded") as dispatch):
+            for _ in range(2):
+                held = reconcile_staged_workflow(reopened, **args)
+                self.assertEqual((held["status"], held["reason"], held["next_safe_action"], held["new_model_calls"]),
+                                 ("held", "original_provider_status_unknown", "hold", 0))
+                self.assertIs(held["reconciled"], False)
+                self.assertEqual((held["acknowledgment_state"], held["native_operation_id"]),
+                                 ("unknown", original["native_operation_id"]))
+                self.assertEqual(inspect_provider_usage(reopened, run_id), original_usage)
+            unresolved = reopened.setting(checkpoint)["stages"]["plan"]
+            self.assertEqual(unresolved["effect_certainty"], "unknown")
+            for _ in range(2):
+                held = reconcile_staged_workflow(reopened, **args, original_status_probe=probe)
+                self.assertEqual((held["status"], held["reason"], held["next_safe_action"], held["new_model_calls"]),
+                                 ("held", "provider_contract_reconcile_original", "hold", 0))
+                self.assertIs(held["reconciled"], True)
+            probe.assert_called_once_with("plan", unresolved)
+            dispatch.assert_not_called()
+            settled = reopened.setting(checkpoint)["stages"]["plan"]
+            self.assertEqual(
+                (settled["acknowledgment_state"], settled["effect_certainty"], settled["next_safe_action"],
+                 settled["dispatched"], settled["native_operation_id"]),
+                ("not_sent", "not_sent", "hold", False, original["native_operation_id"]),
             )
-        self.assertEqual(ctx.exception.code, "sanitization_rejected")
-        self.assertFalse(invoked)
+            report = inspect_provider_usage(reopened, run_id)
+            self.assertEqual((report["held"], report["not_sent"], report["acknowledged"]), (0, 1, 0))
 
     def test_claude_rejects_invalid_utf8_inside_a_successful_terminal(self):
         from dataclasses import replace
@@ -3521,6 +4018,795 @@ runpy.run_module("code_sensei.staged_api", run_name="__main__")
         self.assertTrue(callable(svc.run_staged_workflow))
         self.assertTrue(callable(svc.replay_staged_workflow))
         svc.close()
+
+
+class SelectedStageRunnerTest(unittest.TestCase):
+    def test_custom_route_keeps_resolved_wire_provider(self):
+        from code_sensei.staged_runner import _selected_stage_input
+
+        selection = mock.Mock()
+        selection.project.return_value.wire = b"test"
+        route = {"route_id": "private/plan", "provider": "openai",
+                 "budget": {"max_input_bytes": {"effective": 8192}}}
+        _selected_stage_input(
+            selection, self.store, "ImplementationPlanner", 1, route=route,
+            runtime={"prompt_text": "test"}, builder=mock.Mock(), source_field="source_snippets",
+            source_snippets=[], sanitizer=None,
+        )
+        packet = selection.project.call_args.kwargs["packet"]
+        self.assertEqual((packet.route, packet.wire_provider), ("private/plan", "openai"))
+
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="code-role-fixture-"))).resolve()
+        self.repo, _ = _init_repo(self.root, with_secret=True)
+        (self.repo / "src/architecture.md").write_text("planner-architecture-seal\n", encoding="utf-8")
+        (self.repo / "src/contract.md").write_text("review-governing-seal\n", encoding="utf-8")
+        (self.repo / "src/advice.md").write_text("advisory-interface-seal\n", encoding="utf-8")
+        test_file = self.repo / "tests/test_calc.py"
+        with test_file.open("a", encoding="utf-8") as handle:
+            handle.write("\n# coder-tests-seal\n" + "# fixture padding\n" * 1000)
+        _git(self.repo, "add", ".")
+        _git(self.repo, "commit", "-m", "Role-separated fixture")
+        self.base = _git(self.repo, "rev-parse", "HEAD")
+        self.config = _config()
+        for route in self.config["stage_overrides"].values():
+            route.update(provider="openai", model="gpt-6.2-sol", profile_id="openai.responses.text.v1",
+                         route_mode="live_provider")
+        self.config["schema"] = STAGE_CONFIG_SCHEMA_V2
+        self.config["stage_overrides"]["ImplementationPlanner"]["max_input_bytes"] = 8192
+        self.store = self.enterContext(Store(self.root / "state"))
+        self.wires = {}
+        self.targets = []
+
+    def selection(self, *, bad_stage=None, unavailable=False):
+        from code_sensei.context_checkpoint import ContextAuthority
+        from code_sensei.context_contracts import ContextRequest, PinnedFile, PinnedInventory
+        from code_sensei.context_profiles import TaskSignals, select_context
+        from code_sensei.staged_context import SelectedContext, StageEvidence
+        from test_context_selection import FixtureRanker
+
+        authority = ContextAuthority("5" * 64, "6" * 64)
+        paths_by_stage = {
+            "ImplementationPlanner": ("src/architecture.md",),
+            "Coder": ("src/calc.py", "tests/test_calc.py"),
+            "SelfReviewer": ("src/contract.md",),
+            "interface-audit": ("src/advice.md",),
+        }
+
+        def prepare(target):
+            self.targets.append(target.stage)
+            if unavailable and target.stage == bad_stage:
+                return None
+            paths = paths_by_stage[target.stage]
+            edits = [{"path": "src/calc.py", "operation": "modify"}] if target.stage == "Coder" else []
+            required = list(paths)
+            reads = ["src/", "tests/"]
+            if target.stage == bad_stage:
+                reads.append("outside/")
+            request = ContextRequest.seal({
+                "mode": "selected", "repo": target.repo, "base_commit": target.base_commit,
+                "base_tree": target.base_tree, "task_digest": target.task_digest,
+                "acceptance_digest": target.acceptance_digest, "stage": target.stage, "attempt": target.attempt,
+                "policy": {"digest": authority.policy_digest, "scope_digest": authority.scope_digest},
+                "budget": {"max_source_bytes": target.max_source_bytes, "max_input_bytes": target.max_input_bytes,
+                           "max_evidence_items": 8},
+                "algorithms": {"selection": "k4.v1", "coverage": "code-coverage.v1"},
+                "index": {"interface": "sensei.knowledge/1", "producer": "fixture-extractor",
+                          "extractor": "python-ast.v1", "snapshot_digest": "7" * 64},
+                "read_scopes": reads, "required_reads": required,
+                "write_scopes": ["src/calc.py"] if edits else [], "candidates": list(paths),
+                "edit_targets": edits, "include_hints": [], "input_refs": [], "allow_partial": False,
+            })
+            contents = [(path, (self.repo / path).read_text(encoding="utf-8")) for path in paths]
+            sources = tuple({"path": path, "content": text, "sha256": hashlib.sha256(text.encode()).hexdigest()}
+                            for path, text in contents)
+            inventory = PinnedInventory(target.repo, target.base_commit, target.base_tree, {
+                row["path"]: PinnedFile(row["sha256"], len(row["content"].encode())) for row in sources
+            })
+            selection = select_context(
+                request, inventory, sources=sources, graph_identity="7" * 64, ranker=FixtureRanker(),
+                signals=TaskSignals(
+                    "feature", "Fix addition", ("Add two numbers correctly.",),
+                    advisory_role="review" if target.stage == "interface-audit" else None,
+                ),
+            )
+            return StageEvidence(request, inventory, selection, sources)
+
+        return SelectedContext(authority, prepare)
+
+    def fake(self, *, stage, route, envelope, attempt_id, output_schema):
+        self.assertNotIn(stage, self.wires)
+        self.wires[stage] = envelope
+        if stage == "ImplementationPlanner":
+            return {"summary": "Add numbers.", "steps": [
+                {"step_id": "s1", "order": 1, "description": "Fix the addition implementation.",
+                 "target_paths": ["src/calc.py"], "verification_checks": ["unit-calc"]},
+            ], "scope_summary": ["src/calc.py"], "risks": []}
+        if stage == "Coder":
+            return {"summary": "Fix addition.", "changes": [
+                {"path": "src/calc.py", "content": "def add(a: int, b: int) -> int:\n    return a + b\n"},
+            ], "claimed_steps": ["s1"], "claimed_outcomes": ["ac-add-sum"], "claimed_effects": ["modify"],
+                "claimed_checks": [], "unresolved_work": []}
+        if stage == "interface-audit":
+            return {"summary": "Interface remains stable.", "notes": [], "risks": [],
+                    "constraints": [], "questions": [], "limitations": []}
+        self.assertEqual(stage, "SelfReviewer")
+        return {"clean": True, "summary": "No blocking defects.", "findings": []}
+
+    def args(self, **changes):
+        return {
+            "repository": self.repo, "base_commit": self.base, "config": self.config,
+            "task": _task(), "run_id": str(uuid.uuid4()), "operation_key": "selected-fixture",
+            "max_repairs": 0, "stage_executor": self.fake,
+        } | changes
+
+    def advisory_overlay(self):
+        from code_sensei.persona_workflow import ADVISORY_KIND, DEFAULT_RECIPE_ID, OVERLAY_SCHEMA
+
+        directory = self.root / "overlay"
+        directory.mkdir()
+        (directory / "interface.md").write_text("Review only the declared interface evidence.", encoding="utf-8")
+        self.config["named_routes"] = {"interface": {
+            "provider": "openai", "model": "gpt-6.2-sol", "profile_id": "openai.responses.text.v1",
+            "route_mode": "live_provider", "qualified": True, "capabilities": ["structured_output"],
+        }}
+        return directory, {
+            "schema": OVERLAY_SCHEMA, "recipe": DEFAULT_RECIPE_ID, "overrides": {},
+            "add": [{
+                "id": "interface-audit", "kind": ADVISORY_KIND, "before": "Coder",
+                "reads": ["prepared.acceptance", "source.snippets"], "deliver_to": "Coder.advice",
+                "prompt": "interface.md", "prompt_version": "1.0", "route": "interface", "optional": False,
+            }],
+        }
+
+    def test_selected_roles_keep_complete_source_private_and_replay(self):
+        from code_sensei.staged_api import _encode
+
+        directory, overlay = self.advisory_overlay()
+        actual = {}
+
+        def post(provider, model, request, **_options):
+            self.assertEqual(provider, "openai")
+            envelope = json.loads(request["input"].split("STAGE_INPUT_ENVELOPE_JSON:\n", 1)[1])
+            stage = envelope["stage"]
+            actual[stage] = _encode(request)
+            output = self.fake(stage=stage, route=None, envelope=envelope, attempt_id=None, output_schema=None)
+            return json.dumps({
+                "object": "response", "status": "completed", "model": model,
+                "output": [{"type": "message", "role": "assistant", "status": "completed",
+                            "content": [{"type": "output_text", "text": json.dumps(output)}]}],
+            }).encode()
+
+        args = self.args(stage_executor=None, overlay=overlay, overlay_dir=directory)
+        with (mock.patch.dict(os.environ, {"OPENAI_API_KEY": "synthetic-local-api-key"}),
+              mock.patch("code_sensei.staged_api._exchange", side_effect=post)):
+            result = run_staged_workflow(self.store, **args, selected_context=self.selection())
+        self.assertEqual(set(self.wires), {"ImplementationPlanner", "Coder", "SelfReviewer", "interface-audit"})
+        planner = json.dumps(self.wires["ImplementationPlanner"])
+        coder = json.dumps(self.wires["Coder"])
+        reviewer = json.dumps(self.wires["SelfReviewer"])
+        advisory = json.dumps(self.wires["interface-audit"])
+        self.assertIn("planner-architecture-seal", planner)
+        self.assertEqual(self.wires["ImplementationPlanner"]["payload"]["source_coverage"]["encoding"],
+                         "projection-inherits-source/1")
+        self.assertNotIn("coder-tests-seal", planner)
+        self.assertIn("coder-tests-seal", coder)
+        self.assertIn("<<CS_EMAIL_1>>", coder)
+        self.assertNotIn("owner@example.org", coder)
+        self.assertNotIn("planner-architecture-seal", coder)
+        self.assertIn("review-governing-seal", reviewer)
+        self.assertIn("return a + b", reviewer)
+        self.assertNotIn("coder-tests-seal", reviewer)
+        self.assertIn("advisory-interface-seal", advisory)
+        self.assertNotIn("review-governing-seal", advisory)
+        self.assertEqual(set(self.wires["interface-audit"]["payload"]["projected_reads"]),
+                         {"prepared.acceptance", "source.snippets"})
+        stage_by_receipt = {
+            "plan": "ImplementationPlanner", "attempt:0": "Coder",
+            "self-review:0": "SelfReviewer", "advisory:interface-audit:0": "interface-audit",
+        }
+        observed = {key: hashlib.sha256(actual[stage]).hexdigest() for key, stage in stage_by_receipt.items()}
+        self.assertEqual({key: row["wire_sha256"] for key, row in result["context_selection"].items()}, observed)
+        self.assertEqual(len(set(observed.values())), 4)
+        self.assertLess(result["context_selection"]["plan"]["wire_bytes"], 8192)
+        self.assertGreater(result["context_selection"]["attempt:0"]["wire_bytes"], 8192)
+        self.assertTrue(result["handoff"])
+        replay = replay_staged_workflow(self.store, run_id=args["run_id"])
+        self.assertEqual(replay["context_checkpoints"], result["context_checkpoints"])
+        self.assertEqual(len(self.wires), 4)
+        self.assertEqual(_git(self.repo, "status", "--porcelain"), "")
+
+    def test_selected_api_settles_only_proven_native_no_send(self):
+        from code_sensei import staged_api
+        from code_sensei.process import ProcessBoundaryError
+        from code_sensei.staged_runner import _ckpt_key
+
+        for phase, code, effect in (
+            ("staging", "stage_provider_staging_failed", "not_sent"),
+            ("closed_gate", "process_boundary_failed", "not_sent"),
+            ("uncertain_gate", "stage_provider_failed", "unknown"),
+            ("closed_gate_cleanup", "stage_provider_cleanup_failed", "not_sent"),
+            ("released_cleanup", "stage_provider_cleanup_failed", "unknown"),
+            ("opaque_executor", "stage_provider_staging_failed", "unknown"),
+            ("opaque_invalid_output", "stage_artifact_invalid", "unknown"),
+        ):
+            with self.subTest(phase=phase):
+                directory = mock.MagicMock()
+                if phase == "staging":
+                    directory.side_effect = OSError("synthetic staging failure")
+                else:
+                    directory.return_value.__enter__.return_value = str(self.root)
+                    if phase in {"closed_gate_cleanup", "released_cleanup"}:
+                        directory.return_value.__exit__.side_effect = OSError("synthetic cleanup failure")
+                process = mock.Mock(return_value=_proc_result("200\n{}"))
+                if phase in {"closed_gate", "closed_gate_cleanup"}:
+                    process.side_effect = ProcessBoundaryError("synthetic closed gate", effect_outcome="not_sent")
+                elif phase == "uncertain_gate":
+                    process.side_effect = ProcessBoundaryError("synthetic uncertain gate", effect_outcome="uncertain")
+                executor = None
+                if phase == "opaque_executor":
+                    executor = mock.Mock(side_effect=staged_api.StageApiNotSent(code, "synthetic opaque claim"))
+                elif phase == "opaque_invalid_output":
+                    executor = mock.Mock(return_value=None)
+                args = self.args(stage_executor=executor, operation_key=f"selected-{phase}")
+
+                with (
+                    mock.patch.dict(os.environ, {"OPENAI_API_KEY": "synthetic-local-api-key"}),
+                    mock.patch.object(staged_api, "tempfile", mock.Mock(TemporaryDirectory=directory)),
+                    mock.patch.object(staged_api, "run_bounded", process),
+                    self.assertRaises(CodeSenseiError) as caught,
+                ):
+                    run_staged_workflow(self.store, **args, selected_context=self.selection())
+
+                self.assertEqual((caught.exception.code, caught.exception.effect_outcome), (code, effect))
+                if executor is not None:
+                    executor.assert_called_once()
+                self.assertEqual(process.call_count, int(phase in {
+                    "closed_gate", "uncertain_gate", "closed_gate_cleanup", "released_cleanup",
+                }))
+                with Store(self.root / "state") as persisted:
+                    stage = persisted.setting(_ckpt_key(args["run_id"]))["stages"]["plan"]
+                if effect == "not_sent":
+                    expected = ("not_sent", "not_started", "not_sent", "hold", False)
+                else:
+                    expected = ("dispatched_unacknowledged", "running", "unknown", "reconcile", True)
+                self.assertEqual(
+                    (stage["acknowledgment_state"], stage["execution_state"], stage["effect_certainty"],
+                     stage["next_safe_action"], stage["dispatched"]),
+                    expected,
+                )
+                if effect == "not_sent":
+                    self.assertEqual(stage["reason"], code)
+
+    def test_selected_api_worker_packet_overflow_settles_before_launch(self):
+        from code_sensei import staged_api
+        from code_sensei.staged_runner import _ckpt_key
+
+        args = self.args(stage_executor=None)
+        exchange = staged_api._exchange
+
+        def enforce_worker_cap(provider, model, request, **kwargs):
+            # The approved API request fits. Its credential-bearing worker packet does not.
+            request_bytes = len(staged_api._encode(request))
+            self.assertLessEqual(request_bytes, 8192)
+            with mock.patch.object(staged_api, "_MAX_HTTP_PACKET_BYTES", request_bytes):
+                return exchange(provider, model, request, **kwargs)
+
+        with (
+            mock.patch.dict(os.environ, {"OPENAI_API_KEY": "synthetic-local-api-key"}),
+            mock.patch.object(staged_api, "_exchange", side_effect=enforce_worker_cap) as transport,
+            mock.patch.object(staged_api, "run_bounded") as process,
+            self.assertRaises(CodeSenseiError) as caught,
+        ):
+            run_staged_workflow(self.store, **args, selected_context=self.selection())
+
+        self.assertEqual((caught.exception.code, caught.exception.effect_outcome),
+                         ("stage_input_capacity", "not_sent"))
+        transport.assert_called_once()
+        process.assert_not_called()
+        with Store(self.root / "state") as reopened:
+            journal = reopened.setting(_ckpt_key(args["run_id"]))
+        stage = journal["stages"]["plan"]
+        self.assertEqual(
+            (stage["acknowledgment_state"], stage["effect_certainty"], stage["next_safe_action"], stage["dispatched"]),
+            ("not_sent", "not_sent", "hold", False),
+        )
+        self.assertEqual(stage["reason"], "stage_input_capacity")
+        self.assertEqual(journal["counters"]["model_calls"], 0)
+
+    def test_selected_checkpoint_preserves_explicit_directory_grants(self):
+        from dataclasses import replace
+
+        from code_sensei.context_contracts import ContextRequest
+        from code_sensei.staged_context import SelectedContext
+        from code_sensei.staged_runner import _ckpt_key
+
+        class StopAfterAdmission(Exception):
+            pass
+
+        def stop(event, _entry):
+            if event == "before_launch:Coder":
+                raise StopAfterAdmission
+
+        selected = self.selection()
+
+        def select(target):
+            evidence = selected.select(target)
+            if target.stage != "Coder":
+                return evidence
+            document = evidence.request.to_document()
+            del document["digest"]
+            request = ContextRequest.seal({**document, "write_scopes": ["src/"]})
+            return replace(evidence, request=request, selection=replace(
+                evidence.selection, request_digest=request.to_document()["digest"],
+            ))
+
+        context = SelectedContext(selected.authority, select)
+        task = _task() | {"permitted_write_scope": ["src/"], "writable_outputs": ["src/calc.py"]}
+        for narrower in ({"read_scope": ["src", "tests/"]}, {"permitted_write_scope": ["src"]}):
+            with self.subTest(narrower=narrower), self.assertRaises(CodeSenseiError) as exc:
+                run_staged_workflow(self.store, **self.args(task=task | narrower), selected_context=context)
+            self.assertEqual(exc.exception.code, "selected_context_scope_denied")
+            self.assertEqual(self.wires, {})
+
+        args = self.args(task=task)
+        with self.assertRaises(StopAfterAdmission):
+            run_staged_workflow(self.store, **args, selected_context=context, _checkpoint_hook=stop)
+        self.assertEqual(tuple(self.wires), ("ImplementationPlanner",))
+        stages = self.store.setting(_ckpt_key(args["run_id"]))["stages"]
+        self.assertEqual(stages["attempt:0"]["acknowledgment_state"], "intent_committed")
+        planner = json.loads(self.store.get_blob(stages["plan"]["context_binding_sha256"]))
+        coder = json.loads(self.store.get_blob(stages["attempt:0"]["context_binding_sha256"]))
+        self.assertEqual(planner["request"]["read_scopes"], ["src/", "tests/"])
+        self.assertEqual(coder["request"]["write_scopes"], ["src/"])
+        self.assertEqual(coder["request"]["edit_targets"], [{"path": "src/calc.py", "operation": "modify"}])
+
+    def test_standalone_keeps_explicit_projection_hashes(self):
+        from code_sensei.staged_runner import _ckpt_key
+
+        args = self.args(config=_config())
+        run_staged_workflow(self.store, **args)
+        coverage = self.wires["ImplementationPlanner"]["payload"]["source_coverage"]
+        self.assertNotIn("encoding", coverage)
+        self.assertTrue(coverage["entries"])
+        self.assertTrue(all("projected_sha256" in entry for entry in coverage["entries"]))
+        self.assertTrue(any(entry["projected_sha256"] == entry["source_sha256"]
+                            for entry in coverage["entries"]))
+        journal = self.store.setting(_ckpt_key(args["run_id"]))
+        self.assertNotIn("source_coverage_encoding", journal)
+
+    def test_known_later_stage_uses_approved_context_ceiling_before_first_send(self):
+        from dataclasses import replace
+
+        from code_sensei.context_contracts import ContextRequest
+        from code_sensei.staged_context import SelectedContext
+        from code_sensei.staged_runner import _ckpt_key
+
+        selected = self.selection()
+
+        def select(target):
+            evidence = selected.select(target)
+            if target.stage != "Coder":
+                return evidence
+            self.assertGreater(target.max_input_bytes, 512)
+            document = evidence.request.to_document()
+            del document["digest"]
+            document["budget"]["max_input_bytes"] = 512
+            request = ContextRequest.seal(document)
+            return replace(evidence, request=request, selection=replace(
+                evidence.selection, request_digest=request.to_document()["digest"],
+            ))
+
+        args = self.args()
+        with self.assertRaises(CodeSenseiError) as exc:
+            run_staged_workflow(self.store, **args,
+                                selected_context=SelectedContext(selected.authority, select))
+        self.assertEqual((exc.exception.code, exc.exception.effect_outcome),
+                         ("stage_input_capacity", "not_sent"))
+        recovery, = exc.exception.recovery
+        self.assertEqual((recovery["stage"], recovery["allowed_bytes"], recovery["lower_bound"]),
+                         ("Coder", 512, True))
+        self.assertEqual(self.wires, {})
+        self.assertIsNone(self.store.setting(_ckpt_key(args["run_id"])))
+
+    def test_known_compact_source_bytes_hold_before_first_send(self):
+        from dataclasses import replace
+
+        from code_sensei.context_contracts import ContextRequest
+        from code_sensei.staged_context import SelectedContext
+        from code_sensei.staged_runner import _ckpt_key
+
+        path = "tests/test_calc.py"
+        (self.repo / path).write_text("# clean\n" * 500, encoding="utf-8")
+        _git(self.repo, "add", path)
+        _git(self.repo, "commit", "-m", "Pin clean mandatory source")
+        self.base = _git(self.repo, "rev-parse", "HEAD")
+        approved = 3000
+        selected = self.selection()
+
+        def select(target):
+            evidence = selected.select(target)
+            if target.stage != "Coder":
+                return evidence
+            self.assertGreater(target.max_input_bytes, approved)
+            document = evidence.request.to_document()
+            del document["digest"]
+            document["budget"]["max_input_bytes"] = approved
+            request = ContextRequest.seal(document)
+            return replace(evidence, request=request, selection=replace(
+                evidence.selection, request_digest=request.to_document()["digest"],
+            ))
+
+        args = self.args()
+        with self.assertRaises(CodeSenseiError) as exc:
+            run_staged_workflow(self.store, **args,
+                                selected_context=SelectedContext(selected.authority, select))
+        self.assertEqual((exc.exception.code, exc.exception.effect_outcome),
+                         ("stage_input_capacity", "not_sent"))
+        recovery, = exc.exception.recovery
+        self.assertEqual((recovery["stage"], recovery["allowed_bytes"], recovery["lower_bound"]),
+                         ("Coder", approved, True))
+        self.assertEqual(self.wires, {})
+        self.assertIsNone(self.store.setting(_ckpt_key(args["run_id"])))
+
+    def test_known_compact_sources_do_not_charge_preview_only_projection_hashes(self):
+        from types import SimpleNamespace
+
+        from code_sensei.sanitization import SanitizationSession
+        from code_sensei.staged_context import SelectedExecution
+        from code_sensei.staged_evidence import StageInputBudget
+        from code_sensei.staged_workflow import _build_envelope
+        from code_sensei.validation import MAX_DOCUMENT_BYTES, stage_wire_size
+
+        budget = StageInputBudget(2 * MAX_DOCUMENT_BYTES, lower_bound=True, compact_coverage=True)
+        execution = SelectedExecution(
+            mock.Mock(), repository=self.repo, base_commit=self.base, base_tree="", task_input={},
+            task_digest="", writable_outputs=[], write_scopes=(), specifications={"Coder": {"kind": "framework"}},
+            runtime={"Coder": {"resolved_route": {}}}, packet_budget=mock.Mock(return_value=budget),
+        )
+        short_email_line = "a@b.test\n"
+        cases = [
+            ("omitted projection hashes", "An unchanged short local line.\n", 4, None, True, False),
+            ("expanded projection", short_email_line * (MAX_DOCUMENT_BYTES // len(short_email_line)),
+             1, None, False, True),
+            ("reused substitution", "https://user:fixture@'", 1, "https://user:fixture@'", False, False),
+        ]
+        for label, content, files, known_value, compact_marker, expanded in cases:
+            with self.subTest(case=label):
+                source_sha = hashlib.sha256(content.encode()).hexdigest()
+                rows = [{"path": f"example_{index}.py", "content": content, "sha256": source_sha}
+                        for index in range(files)]
+                live = SanitizationSession(task_scope="source-size-fixture")
+                if known_value:
+                    live.sanitize_text(f'password = "{known_value}"', path_label="earlier-stage")
+                actual = _build_envelope(
+                    stage="Coder", subject={}, upstream=[], input_version=2, _packet_budget=budget,
+                    payload={"chat_history_included": False, "read_context": rows},
+                    sanitizer=live,
+                )
+                coverage = actual["payload"]["source_coverage"]
+                self.assertEqual("encoding" in coverage, compact_marker)
+                self.assertEqual(coverage["source_bytes"] > MAX_DOCUMENT_BYTES, expanded)
+                evidence = SimpleNamespace(request=mock.Mock(
+                    **{"to_document.return_value": {"budget": {"max_input_bytes": stage_wire_size(actual)}}},
+                ))
+                with mock.patch.object(execution, "_evidence", return_value=(evidence, rows)):
+                    execution.verify_known(existing=None, run_id="source-size-fixture")
+
+    def test_selected_coder_wire_overflow_never_sends_coder(self):
+        path = "tests/test_calc.py"
+        source = self.repo / path
+        head, _padding = source.read_text(encoding="utf-8").split("\n# coder-tests-seal\n", 1)
+        source.write_text(head, encoding="utf-8")
+        _git(self.repo, "add", path)
+        _git(self.repo, "commit", "-m", "Pin a small test source for the late Coder overflow")
+        self.base = _git(self.repo, "rev-parse", "HEAD")
+        ceiling = 8192
+        self.config["stage_overrides"]["Coder"]["max_input_bytes"] = ceiling
+
+        def execute(**kwargs):
+            result = self.fake(**kwargs)
+            if kwargs["stage"] == "ImplementationPlanner":
+                result["steps"][0]["description"] = "Update the addition logic and verify the sum. " * 180
+            return result
+
+        with self.assertRaises(CodeSenseiError) as exc:
+            run_staged_workflow(self.store, **self.args(stage_executor=execute), selected_context=self.selection())
+        self.assertEqual(exc.exception.code, "stage_input_capacity")
+        self.assertEqual(exc.exception.effect_outcome, "not_sent")
+        recovery, = exc.exception.recovery
+        self.assertEqual((recovery["stage"], recovery["allowed_bytes"], recovery["lower_bound"]),
+                         ("Coder", ceiling, False))
+        self.assertGreater(recovery["required_bytes"], ceiling)
+        self.assertEqual(tuple(self.wires), ("ImplementationPlanner",))
+
+    def test_selected_final_wire_mismatch_settles_native_checkpoint_as_not_sent(self):
+        from code_sensei import staged_runner
+
+        args = self.args(stage_executor=None)
+        provisional = []
+        real_render = staged_runner._render_context_wire
+
+        def observe_intent(event, entry):
+            if event == "after_launch_intent:ImplementationPlanner":
+                provisional.append(entry)
+
+        def render_with_late_drift(*args, **kwargs):
+            wire = real_render(*args, **kwargs)
+            return wire + b"\n" if provisional else wire
+
+        with (
+            mock.patch.dict(os.environ, {"OPENAI_API_KEY": "synthetic-local-api-key"}),
+            mock.patch.object(staged_runner, "_render_context_wire", side_effect=render_with_late_drift),
+            mock.patch.object(staged_runner, "_dispatch_api") as transport,
+            self.assertRaises(CodeSenseiError) as refused,
+        ):
+            run_staged_workflow(
+                self.store, **args, selected_context=self.selection(), _checkpoint_hook=observe_intent,
+            )
+
+        self.assertEqual((refused.exception.code, refused.exception.effect_outcome),
+                         ("context_projection_mismatch", "not_sent"))
+        transport.assert_not_called()
+        provisional_entry, = provisional
+        self.assertEqual(provisional_entry["acknowledgment_state"], "dispatched_unacknowledged")
+
+        with Store(self.root / "state") as reopened:
+            journal = reopened.setting(staged_runner._ckpt_key(args["run_id"]))
+        entry = journal["stages"]["plan"]
+        self.assertEqual(
+            (entry["acknowledgment_state"], entry["execution_state"], entry["effect_certainty"],
+             entry["next_safe_action"], entry["dispatched"], entry.get("reason")),
+            ("not_sent", "not_started", "not_sent", "hold", False, "context_projection_mismatch"),
+        )
+        self.assertEqual(entry["native_operation_id"], provisional_entry["native_operation_id"])
+        self.assertEqual(entry["context_binding_sha256"], provisional_entry["context_binding_sha256"])
+        self.assertNotIn("wire_blob_sha", entry)
+        self.assertEqual(journal["counters"]["model_calls"], 0)
+
+    def test_selected_context_refuses_privacy_source_rewrite_before_transport(self):
+        from code_sensei import staged_api, staged_runner
+        from code_sensei.outbound_privacy import outbound_privacy
+
+        args = self.args(stage_executor=None)
+        backend = mock.Mock()
+        clean = mock.Mock(return_value=None)
+
+        def rewrite(packet, *, native_action):
+            self.assertEqual(native_action, "continue")
+            self.assertEqual(packet["source"], ["planner-architecture-seal\n"])
+            return {**packet, "source": ["projected fixture source\n"]}
+
+        backend.sanitize.side_effect = rewrite
+        with (
+            mock.patch.dict(os.environ, {"OPENAI_API_KEY": "synthetic-local-api-key"}),
+            outbound_privacy(nullcontext(backend), require_clean=clean),
+            mock.patch.object(staged_api, "_exchange") as exchange,
+            self.assertRaises(CodeSenseiError) as refused,
+        ):
+            run_staged_workflow(self.store, **args, selected_context=self.selection())
+
+        self.assertEqual((refused.exception.code, refused.exception.effect_outcome),
+                         ("outbound_privacy_rejected", "not_sent"))
+        backend.sanitize.assert_called_once()
+        clean.assert_not_called()
+        exchange.assert_not_called()
+        journal = self.store.setting(staged_runner._ckpt_key(args["run_id"]))
+        stage = journal["stages"]["plan"]
+        self.assertEqual((stage["effect_certainty"], stage["dispatched"], stage["next_safe_action"]),
+                         ("not_sent", False, "hold"))
+        self.assertIn("context_binding_sha256", stage)
+        self.assertEqual(journal["counters"]["model_calls"], 0)
+
+    def test_selected_unknown_dispatch_holds_without_new_selection(self):
+        from code_sensei.staged_context import SelectedContext
+
+        picked = self.selection()
+        transport = mock.Mock(side_effect=CodeSenseiError("stage_provider_failed", "Synthetic unknown delivery",
+                                                         effect_outcome="unknown"))
+        args = self.args(stage_executor=transport)
+        with self.assertRaises(CodeSenseiError):
+            run_staged_workflow(self.store, **args, selected_context=picked)
+        transport.assert_called_once()
+        forbidden = mock.Mock(side_effect=AssertionError("must not rerank a frozen request"))
+        result = reconcile_staged_workflow(
+            self.store, **args, selected_context=SelectedContext(picked.authority, forbidden),
+        )
+        self.assertEqual(result["status"], "held")
+        self.assertEqual(result["reason"], "original_provider_status_unknown")
+        forbidden.assert_not_called()
+        transport.assert_called_once()
+
+    def test_selected_reconciliation_holds_without_committed_peer_repair_evidence(self):
+        from dataclasses import replace
+
+        from code_sensei import staged_runner
+        from test_context_repair import _peer_record
+
+        class Interrupted(Exception):
+            pass
+
+        def stop(event, entry):
+            if event == "before_launch:Coder" and entry["native_operation_id"].endswith(":coder:1"):
+                raise Interrupted
+
+        references = []
+
+        def observe_peer(subject):
+            _, reference = _peer_record(subject, path="src/calc.py", store=self.store)
+            references.append(reference)
+            return (reference,)
+
+        for stage in ("Coder", "SelfReviewer"):
+            self.config["stage_overrides"][stage]["max_calls"] = 3
+        execute = mock.Mock(side_effect=self.fake)
+        args = self.args(stage_executor=execute, max_repairs=1)
+        selected = replace(self.selection(), repair_observations=observe_peer)
+        with self.assertRaises(Interrupted):
+            run_staged_workflow(self.store, **args, selected_context=selected, _checkpoint_hook=stop)
+
+        run_id = args["run_id"]
+        key = staged_runner._ckpt_key(run_id)
+        committed = self.store.setting(key)["stages"]["attempt:1"]
+        self.assertEqual(committed["acknowledgment_state"], "intent_committed")
+        self.assertEqual([call.kwargs["stage"] for call in execute.call_args_list],
+                         ["ImplementationPlanner", "Coder", "SelfReviewer"])
+        reference, = references
+
+        def verify_hold(reopened, lookup, reason):
+            result = reconcile_staged_workflow(
+                reopened, **args, selected_context=replace(selected, repair_observations=lookup),
+            )
+            self.assertEqual((result["status"], result["repair_blocked_reason"], result["new_model_calls"]),
+                             ("held", reason, 0))
+            self.assertFalse(result["verified_pass"])
+            self.assertIsNone(result["handoff"])
+            self.assertEqual(reopened.setting(key)["stages"]["attempt:1"], committed)
+            self.assertIsNone(reopened.setting(staged_runner._live_run_key(run_id)))
+
+        for name, lookup in (
+            ("empty", lambda _: ()),
+            ("missing", None),
+            ("changed", lambda _: (replace(reference, observation_digest="a" * 64),)),
+        ):
+            with self.subTest(peer=name), Store(self.root / "state") as reopened:
+                verify_hold(reopened, lookup, "repair_frozen_input_changed")
+
+        with Store(self.root / "state") as reopened:
+            read_blob = reopened.get_blob
+
+            def without_peer_receipt(address, **options):
+                if address == reference.observation_digest:
+                    raise KeyError(address)
+                return read_blob(address, **options)
+
+            with mock.patch.object(reopened, "get_blob", side_effect=without_peer_receipt):
+                verify_hold(reopened, lambda _: (reference,), "repair_receipt_missing")
+        self.assertEqual(execute.call_count, 3)
+
+        self.wires.clear()
+        restored_lookup = mock.Mock(side_effect=[(reference,), ()])
+        with Store(self.root / "state") as reopened:
+            result = reconcile_staged_workflow(
+                reopened, **args, selected_context=replace(selected, repair_observations=restored_lookup),
+            )
+            self.assertTrue(result["verified_pass"])
+            self.assertEqual(result["attempts"], 2)
+            self.assertEqual(result["new_model_calls"], 2)
+            self.assertEqual(replay_staged_workflow(reopened, run_id=run_id)["new_model_calls"], 0)
+        self.assertEqual([call.kwargs["stage"] for call in execute.call_args_list[3:]], ["Coder", "SelfReviewer"])
+
+    def test_selected_reconciliation_rejects_plain_checkpoint_before_first_binding(self):
+        from code_sensei import staged_runner
+        from code_sensei.context_checkpoint import ContextCheckpoint
+
+        class Interrupted(Exception):
+            pass
+
+        selected = self.selection()
+        execute = mock.Mock(side_effect=self.fake)
+        args = self.args(stage_executor=execute)
+        self.config["stage_overrides"]["ImplementationPlanner"]["max_input_bytes"] = 65536
+        key = staged_runner._ckpt_key(args["run_id"])
+        with (mock.patch.object(staged_runner, "prepare_code_task", side_effect=Interrupted),
+              self.assertRaises(Interrupted)):
+            run_staged_workflow(self.store, **args, selected_context=selected)
+
+        journal = self.store.setting(key)
+        self.assertEqual(journal["context_mode"], "selected")
+        self.assertEqual(set(journal["stages"]), {"prepare"})
+        execute.assert_not_called()
+        admit = mock.Mock(side_effect=AssertionError("the full-source admission must not run"))
+        probe = mock.Mock(side_effect=AssertionError("there is no provider operation to probe"))
+        with mock.patch.object(staged_runner, "_read_pinned_source_snippets",
+                               wraps=staged_runner._read_pinned_source_snippets) as full_source:
+            result = reconcile_staged_workflow(
+                self.store, **args, context_checkpoint=ContextCheckpoint(selected.authority, admit),
+                original_status_probe=probe,
+            )
+        self.assertEqual((result["status"], result["reason"], result["new_model_calls"]),
+                         ("held", "context_selection_mode_changed", 0))
+        self.assertEqual(self.store.setting(key), journal)
+        full_source.assert_not_called()
+        admit.assert_not_called()
+        probe.assert_not_called()
+        execute.assert_not_called()
+
+        # Before the wire-encoding marker, a context-bound claim could be either mode.
+        legacy = {k: v for k, v in journal.items() if k != "context_mode"}
+        unrecorded = {k: v for k, v in legacy.items() if k != "source_coverage_encoding"}
+        self.store.set_setting(key, unrecorded)
+        held = reconcile_staged_workflow(self.store, **args, selected_context=selected)
+        self.assertEqual((held["reason"], held["new_model_calls"]), ("context_selection_mode_unrecorded", 0))
+        self.assertEqual(self.store.setting(key), unrecorded)
+        execute.assert_not_called()
+
+        # The compact wire marker identifies a selected claim written before this fix.
+        self.store.set_setting(key, legacy)
+        result = reconcile_staged_workflow(self.store, **args, selected_context=selected)
+        self.assertTrue(result["verified_pass"])
+        self.assertEqual(result["new_model_calls"], 3)
+        self.assertNotIn("coder-tests-seal", json.dumps(self.wires["ImplementationPlanner"]))
+
+    def test_selected_last_attempt_preserves_mandatory_rejection_receipt(self):
+        from code_sensei.staged_runner import _ckpt_key
+
+        def execute(**kwargs):
+            output = self.fake(**kwargs)
+            if kwargs["stage"] == "Coder":
+                output["changes"][0]["content"] = "def add(a, b):\n    return a - b + 0\n"
+            return output
+
+        executor = mock.Mock(side_effect=execute)
+        args = self.args(stage_executor=executor)
+        result = run_staged_workflow(
+            self.store, **args, selected_context=self.selection(),
+        )
+
+        self.assertEqual((result["status"], result["repair_blocked_reason"], result["repairs_performed"]),
+                         ("rejected", "repair_budget_exhausted", 0))
+        self.assertIsNone(result["handoff"])
+        self.assertEqual([call.kwargs["stage"] for call in executor.call_args_list],
+                         ["ImplementationPlanner", "Coder", "SelfReviewer"])
+        receipt = result["integrity_receipt"]
+        self.assertEqual(receipt["status"], "rejected")
+        discrepancies = {item["code"]: item["detail"] for item in receipt["discrepancies"]}
+        self.assertIn("unit-calc", discrepancies["mandatory_check_failed"])
+        self.assertIn("ac-add-sum", discrepancies["missing_required_outcome"])
+        stage = self.store.setting(_ckpt_key(args["run_id"]))["stages"]["handoff"]
+        self.assertEqual(json.loads(self.store.get_blob(stage["integrity_receipt_blob_sha"])), receipt)
+
+    def test_all_known_mandatory_inputs_and_native_visibility_hold_before_launch(self):
+        with self.assertRaises(CodeSenseiError) as exc:
+            run_staged_workflow(
+                self.store, **self.args(),
+                selected_context=self.selection(bad_stage="SelfReviewer", unavailable=True),
+            )
+        self.assertEqual(exc.exception.code, "selected_context_unavailable")
+        self.assertEqual(self.wires, {})
+        with self.assertRaises(CodeSenseiError) as exc:
+            run_staged_workflow(
+                self.store, **self.args(config=_config()), selected_context=self.selection(),
+            )
+        self.assertEqual(exc.exception.code, "selected_context_route_unsupported")
+        self.assertEqual(self.wires, {})
+
+    def test_selected_plan_cannot_expand_concrete_write_targets(self):
+        task = _task() | {"permitted_write_scope": ["src/"], "writable_outputs": ["src/calc.py"]}
+
+        def dishonest(**kwargs):
+            result = self.fake(**kwargs)
+            if kwargs["stage"] == "ImplementationPlanner":
+                result["steps"][0]["target_paths"] = ["src/contract.md"]
+            return result
+
+        with self.assertRaises(CodeSenseiError) as exc:
+            run_staged_workflow(
+                self.store, **self.args(task=task, stage_executor=dishonest),
+                selected_context=self.selection(),
+            )
+        self.assertEqual(exc.exception.code, "stage_scope_violation")
+        self.assertEqual(tuple(self.wires), ("ImplementationPlanner",))
 
 
 if __name__ == "__main__":

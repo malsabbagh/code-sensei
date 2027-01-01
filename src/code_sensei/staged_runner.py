@@ -38,6 +38,7 @@ from typing import Any, Callable, Mapping
 
 from jsonschema import Draft202012Validator
 
+from . import context_checkpoint as context_receipts
 from .build_receipt import record_build_receipt, validate_build_receipt, verify_build_receipt
 from .delivery_integrity import (
     ADMITTED_METHODS,
@@ -50,7 +51,11 @@ from .delivery_integrity import (
     verify_delivery_integrity_receipt,
 )
 from .errors import CodeSenseiError
-from .llm_routing import CodeRouteOverrides
+from .llm_routing import CodeRouteOverrides, provider_resolution_request
+from .outbound_privacy import (
+    bind_privacy_task, privacy_enabled, refuse_opaque_outbound, staged_run_privacy_key,
+    staged_run_requires_privacy, verify_packet,
+)
 from .persona_workflow import (
     ADVISORY_KIND,
     ADVISORY_OUTPUT_WIRE_SCHEMA,
@@ -61,13 +66,28 @@ from .persona_workflow import (
     resolve_effective_workflow_runtime,
 )
 from .process import ProcessBoundaryError, minimal_environment, run_bounded
+from .provider_contracts import (
+    integration_enabled, ledger_key, preflight_workflow, proven_no_dispatch, reconcile_original,
+    refuse_unintegrated_provider, stage_attempt,
+)
 from .sanitization import SANITIZATION_MODES, SanitizationSession
-from .staged_api import API_ROUTES, dispatch_stage_api, preflight_api_route
+from .context_preflight import StagePacket
+from .context_repair import FailureSubject, PeerReference, peer_failure
+from .staged_context import SelectedContext, SelectedExecution
+from .staged_context_repair import (
+    freeze_repair_required_paths,
+    prepare_selected_repair,
+    repair_diagnostic,
+    validate_repair_selection,
+)
+from .staged_api import API_ROUTES, StageApiNotSent, dispatch_stage_api, preflight_api_route
+from .staged_api import _encode as _encode_api_request
+from .staged_api import _request as _build_api_request
 from .staged_cli import dispatch_stage_cli, preflight_cli_route
 from .staged_cli_contract import CLI_PROFILES
 from .staged_evidence import (
-    DEFAULT_CLAUDE_TURNS, DEFAULT_STAGE_TIMEOUT, StageInputBudget, capacity_error, projected_utf8_pages,
-    read_pinned_sources as _read_pinned_source_snippets, source_inventory, wire_digest,
+    COMPACT_SOURCE_COVERAGE, DEFAULT_CLAUDE_TURNS, DEFAULT_STAGE_TIMEOUT, StageInputBudget, capacity_error, projected_utf8_pages,
+    project_source_batches, read_pinned_sources as _read_pinned_source_snippets, source_inventory, wire_digest,
 )
 from .staged_workflow import (
     ASSERTION_JSON_EVIDENCE_SCHEMA,
@@ -88,7 +108,7 @@ from .staged_workflow import (
 from .store import key_check
 from .validation import (
     MAX_DOCUMENT_BYTES, MAX_STAGE_WIRE_BYTES, canonical_bytes, digest, loads, loads_stage_wire,
-    screen_sensitive, stage_wire_bytes, stage_wire_size,
+    screen_sensitive, stage_projection_digest, stage_wire_bytes, stage_wire_size,
 )
 from .workspace import git
 
@@ -434,9 +454,20 @@ def _advisory_checkpoint_spec(
     return spec
 
 
+def _checkpoint_context_mode(journal: dict[str, Any]) -> str | None:
+    # Before an explicit mode was stored, only selected runs used compact coverage.
+    if journal.get("source_coverage_encoding") == COMPACT_SOURCE_COVERAGE:
+        return "selected" if journal.get("context_mode", "selected") == "selected" else None
+    if journal.get("context_mode") == "full":
+        return "full"
+    # Older context-bound claims without a mode cannot authorize continuation.
+    return None if "context_authority" in journal else "full"
+
+
 def _ckpt_init(
-    store: Any,
+    db: Any,
     *,
+    existing: dict[str, Any] | None,
     run_id: str,
     operation_key: str,
     repo: str,
@@ -447,9 +478,13 @@ def _ckpt_init(
     overlay_sha256: str | None,
     authority_digest: str | None,
     max_repairs: int,
+    context_mode: str,
+    context_authority: dict | None = None,
+    compact_coverage: bool = False,
 ) -> dict[str, Any]:
-    existing = store.setting(_ckpt_key(run_id))
+    coverage_encoding = COMPACT_SOURCE_COVERAGE if compact_coverage else None
     if isinstance(existing, dict):
+        context_receipts.require_authority(existing, context_authority)
         if (
             existing.get("operation_key") != operation_key
             or existing.get("repo") != repo
@@ -460,6 +495,8 @@ def _ckpt_init(
             or existing.get("overlay_sha256") != overlay_sha256
             or existing.get("authority_digest") != authority_digest
             or existing.get("max_repairs") != max_repairs
+            or _checkpoint_context_mode(existing) != context_mode
+            or existing.get("source_coverage_encoding") != coverage_encoding
         ):
             _refuse(
                 "stage_replay_conflict",
@@ -491,7 +528,12 @@ def _ckpt_init(
             "handoffs": 0,
         },
     }
-    store.set_setting(_ckpt_key(run_id), journal)
+    if coverage_encoding is not None:
+        journal["source_coverage_encoding"] = coverage_encoding
+    if context_authority is not None:
+        journal["context_authority"] = context_authority
+        journal["context_mode"] = context_mode
+    db.execute("INSERT INTO settings VALUES (?,?)", (_ckpt_key(run_id), canonical_bytes(journal).decode()))
     return journal
 
 
@@ -513,6 +555,8 @@ def _ckpt_record(
     counter_inc: dict[str, int] | None = None,
     drop_keys: tuple[str, ...] = (),
 ) -> dict[str, Any]:
+    if acknowledgment_state == "dispatched_unacknowledged":
+        context_receipts.require_dispatch_intent(store, journal, stage_key)
     journal["sequence"] = int(journal.get("sequence", 0)) + 1
     if counter_inc:
         counters = journal.setdefault("counters", {})
@@ -535,6 +579,7 @@ def _ckpt_record(
     }
     if extra:
         entry.update(extra)
+    context_receipts.record_stage_ref(journal, stage_key, entry)
     journal.setdefault("stages", {})[stage_key] = entry
     store.set_setting(_ckpt_key(journal["run_id"]), journal)
     if hook is not None and hook_event is not None:
@@ -723,6 +768,8 @@ def _save_stage_cache(
     base_commit: str,
     base_verified_pass: bool = False,
 ) -> None:
+    if privacy_enabled():
+        return
     doc = {
         "run_id": run_id,
         "recipe": DEFAULT_RECIPE_ID,
@@ -877,6 +924,12 @@ def _validate_rel_path(raw: Any, field: str, *, reject_root: bool = True) -> str
     if not normalized or (reject_root and normalized == "."):
         _refuse("stage_scope_violation", f"Empty or root path forbidden in {field}: {raw!r}.", exit_code=2)
     return normalized
+
+
+def _checkpoint_scopes(paths: list[str], field: str) -> tuple[str, ...]:
+    """Keep the explicit recursion marker when normalizing native grants."""
+    return tuple(_validate_rel_path(path, field) + ("/" if path.endswith("/") else "")
+                 for path in paths)
 
 
 def _path_in_scope(rel_path: str, scope: list[str]) -> bool:
@@ -1186,13 +1239,76 @@ def _format_stage_prompt(stage: str, envelope: dict[str, Any], *, system_instruc
     )
 
 
+def _render_context_wire(stage, route, envelope, instruction, output_schema=None):
+    prompt = _format_stage_prompt(stage, envelope, system_instruction=instruction)
+    provider = route["provider"]
+    schema = output_schema if output_schema is not None else STAGE_OUTPUT_SCHEMAS[stage]
+    if provider in API_ROUTES:
+        return _encode_api_request(_build_api_request(
+            provider, route["model"], prompt, schema,
+            output_limit=route["budget"].get("max_output_tokens", {}).get("effective"),
+            effort=route.get("native_reasoning_effort"), upstream=route.get("api_upstream"),
+        ))
+    elif provider in {"codex", "claude-code"}:
+        return prompt.encode("utf-8")
+    else:
+        _refuse("context_wire_unsupported", "The selected route has no checkpoint wire renderer.")
+
+
+def _bound_context_input(
+    store, journal, checkpoint, repo_path, base_tree, read_scopes, write_scopes, *, stage_key, operation_id,
+    stage, attempt, route, envelope, fingerprint, instruction, output_schema=None,
+):
+    if checkpoint is None:
+        return {}, None
+    wire = _render_context_wire(stage, route, envelope, instruction, output_schema)
+    schema = output_schema if output_schema is not None else STAGE_OUTPUT_SCHEMAS[stage]
+    inputs = context_receipts.StageContextInput(
+        stage, attempt + 1, journal["task_digest"], base_tree, route["route_id"],
+        digest(schema, exclude_digest=False), read_scopes, write_scopes, copy.deepcopy(envelope), wire,
+    )
+    extra = context_receipts.bind_stage(
+        store, journal, checkpoint, checkout=repo_path, stage_key=stage_key,
+        operation_id=operation_id, fingerprint=fingerprint, stage_input=inputs,
+    )
+    return extra, hashlib.sha256(wire).hexdigest()
+
+
 def _packet_budget(
     stage: str, route: dict[str, Any], runtime: dict[str, Any], *, lower_bound: bool = False,
+    compact_coverage: bool = False,
 ) -> StageInputBudget:
     """Count native instructions and separators using the actual launch renderer."""
     empty = _format_stage_prompt(stage, {}, system_instruction=runtime["prompt_text"])
     return StageInputBudget(route["budget"]["max_input_bytes"]["effective"],
-                            len(empty.encode("utf-8")) - len(b"{}"), lower_bound)
+                            len(empty.encode("utf-8")) - len(b"{}"), lower_bound, compact_coverage)
+
+
+def _selected_stage_input(
+    selection, store, stage, attempt, *, route, runtime, builder, source_field, source_snippets,
+    sanitizer, advisory=False, repair_priority_paths=(), compact_coverage=False,
+):
+    """Build the same native envelope for the default path or the admitted stage view."""
+    budget = _packet_budget(stage, route, runtime, compact_coverage=compact_coverage)
+    if selection is None:
+        return builder(**{source_field: source_snippets}, sanitizer=sanitizer, _packet_budget=budget), None
+
+    def project(rows, _new_targets, session, effective_budget):
+        return builder(**{source_field: rows}, sanitizer=session, _packet_budget=effective_budget)
+
+    def render(envelope):
+        return _render_context_wire(
+            stage, route, envelope, runtime["prompt_text"],
+            ADVISORY_OUTPUT_WIRE_SCHEMA if advisory else None,
+        )
+
+    packet = StagePacket(route["route_id"], budget, project, render, advisory=advisory,
+                         wire_provider=route["provider"])
+    final = selection.project(
+        store, stage, attempt, packet=packet, sanitizer=sanitizer,
+        repair_priority_paths=repair_priority_paths,
+    )
+    return final.envelope, hashlib.sha256(final.wire).hexdigest()
 
 
 def _provider_environment() -> dict[str, str]:
@@ -1229,6 +1345,8 @@ def _dispatch_claude_code(
     max_input_bytes: int = MAX_DOCUMENT_BYTES,
     max_turns: int = DEFAULT_CLAUDE_TURNS,
 ) -> dict[str, Any]:
+    refuse_opaque_outbound()
+    refuse_unintegrated_provider()
     claude_bin = executable_pin[0] if executable_pin is not None else shutil.which("claude")
     if not claude_bin:
         _refuse("stage_route_unavailable", f"claude CLI not found on PATH for stage {stage!r} (no hidden fallback).")
@@ -1410,6 +1528,8 @@ def _dispatch_codex(
     reasoning_effort: str | None = None,
     max_input_bytes: int = MAX_DOCUMENT_BYTES,
 ) -> dict[str, Any]:
+    refuse_opaque_outbound()
+    refuse_unintegrated_provider()
     codex_bin = executable_pin[0] if executable_pin is not None else shutil.which("codex")
     if not codex_bin:
         _refuse("stage_route_unavailable", f"codex CLI not found on PATH for stage {stage!r} (no hidden fallback).")
@@ -1541,20 +1661,178 @@ def _dispatch_codex(
     }
 
 
+def _provider_resolution(route: dict[str, Any]) -> dict:
+    provider, model = route["provider"], route["model"]
+    effort = route.get("native_reasoning_effort")
+    if provider in API_ROUTES:
+        native = API_ROUTES[provider]
+        return provider_resolution_request(
+            route, transport="api", endpoint_profile=native.profile, origin="https://" + native.host,
+            target=native.path.format(model=model), options={"reasoning_effort": effort,
+                "upstream": route.get("api_upstream"),
+                "max_output_tokens": route["budget"].get("max_output_tokens", {}).get("effective")},
+        )
+    if provider == "gemini-cli":
+        return provider_resolution_request(
+            route, transport="cli", endpoint_profile=CLI_PROFILES[provider], origin="native",
+            target="owned-executable", options={"reasoning_effort": effort},
+        )
+    refuse_unintegrated_provider()
+    raise AssertionError("unreachable")
+
+
+# Exact wire locations for prose. Paths, check references, and retained
+# diagnostics are verified on the assembled wire alongside these fields.
+_STAGE_TASK_TEXT = (
+    ("goal",), ("non_goals", "*"), ("constraints", "*"), ("data_restrictions", "*"),
+)
+_STAGE_ACCEPTANCE_TEXT = (("acceptance_criteria", "*"),)
+_STAGE_API_TEXT = (
+    *_STAGE_TASK_TEXT, *_STAGE_ACCEPTANCE_TEXT,
+    ("selected_steps", "*", "description"),
+    ("repair_findings", "findings", "*", "message"),
+    ("claimed_outcomes", "*", "claim"),
+    ("advice", "*", "summary"),
+    *(("advice", "*", field, "*") for field in ("notes", "risks", "constraints", "questions", "limitations")),
+    *(("projected_reads", "prepared.task", *path) for path in _STAGE_TASK_TEXT),
+    *(("projected_reads", "prepared.acceptance", *path) for path in _STAGE_ACCEPTANCE_TEXT),
+    ("projected_reads", "plan.steps", "*", "description"),
+    ("projected_reads", "plan.interface_steps", "*", "description"),
+    ("projected_reads", "plan.checks", "risks", "*"),
+    ("projected_reads", "plan.questions", "risks", "*"),
+    ("projected_reads", "plan.questions", "questions", "*"),
+    ("projected_reads", "coder.proposal", "summary"),
+    ("projected_reads", "coder.claims", "claimed_outcomes", "*", "claim"),
+    ("projected_reads", "coder.claims", "claimed_checks", "*", "claim"),
+)
+
+
+def _stage_text_slots(value, path):
+    key, *rest = path
+    if key == "*" and type(value) is list:
+        items = enumerate(value)
+    elif type(value) is dict and key in value:
+        items = ((key, value[key]),)
+    else:
+        return
+    for index, child in items:
+        if rest:
+            yield from _stage_text_slots(child, rest)
+        elif type(child) is str:
+            yield value, index
+
+
+def _stage_api_privacy_input(stage, envelope, instruction, max_input_bytes):
+    outbound = copy.deepcopy(envelope)
+    payload = outbound["payload"]
+    slots = [slot for path in _STAGE_API_TEXT for slot in _stage_text_slots(payload, path)]
+    text = [parent[key] for parent, key in slots]
+    reads = payload.get("projected_reads", payload)
+    port = "source.snippets" if reads is not payload else (
+        "source_snippets" if stage == "ImplementationPlanner" else "read_context"
+    )
+    rows = reads.get(port, [])
+    coverage = payload.get("source_coverage")
+    source_rows = rows
+    if coverage is not None:
+        # A receiver can concatenate pages. Give privacy the same complete
+        # files, while keeping the source identities from the stage envelope.
+        source_rows = []
+        cursor = 0
+        paths = set()
+        try:
+            for entry in coverage["entries"]:
+                stop = entry["stop"]
+                if entry["start"] != cursor or type(stop) is not int or not cursor < stop <= len(rows):
+                    raise ValueError
+                pages = rows[cursor:stop]
+                path = pages[0]["path"]
+                if path in paths or any(page["path"] != path for page in pages):
+                    raise ValueError
+                source_rows.append({
+                    "path": path, "sha256": entry["source_sha256"],
+                    "content": "".join(page["content"] for page in pages),
+                })
+                cursor = stop
+                paths.add(path)
+            if cursor != len(rows):
+                raise ValueError
+        except (KeyError, TypeError, ValueError):
+            raise StageApiNotSent(
+                "context_projection_mismatch", "The staged API source coverage cannot assemble complete files.",
+            ) from None
+    source = [row["content"] for row in source_rows]
+
+    def render(parts):
+        for (parent, key), value in zip(slots, parts["text"], strict=True):
+            parent[key] = value
+        if parts["source"] != source:
+            if coverage is None:
+                reads[port] = [
+                    {**row, "content": content, "sha256": _sha256_text(content)}
+                    for row, content in zip(rows, parts["source"], strict=True)
+                ]
+            else:
+                # Repack from the pinned inventory. Paths and original source
+                # hashes are provenance. Page hashes and coverage describe the wire.
+                projected_rows = [
+                    {**row, "content": content}
+                    for row, content in zip(source_rows, parts["source"], strict=True)
+                ]
+                reads[port], payload["source_coverage"] = project_source_batches(
+                    projected_rows, stage=stage, max_input_bytes=max_input_bytes,
+                    compact_coverage=coverage.get("encoding") == COMPACT_SOURCE_COVERAGE,
+                )
+        if parts["text"] != text or parts["source"] != source:
+            # The checkpoint and upstream references still identify native
+            # input. The request digest binds this final outbound envelope.
+            outbound["request_digest"] = stage_projection_digest(
+                {key: value for key, value in outbound.items() if key != "request_digest"}
+            )
+        return _format_stage_prompt(stage, outbound, system_instruction=parts["instruction"])
+
+    return {"instruction": instruction, "text": text, "source": source}, render
+
+
 def _dispatch_api(
     *, provider: str, stage: str, model: str, envelope: dict[str, Any], timeout_seconds: int,
     output_schema: dict[str, Any] | None = None, system_instruction: str | None = None,
     reasoning_effort: str | None = None, max_input_bytes: int = MAX_DOCUMENT_BYTES,
     output_limit: int | None = None, upstream: str | None = None,
     executable_pin: tuple[str, str] | None = None,
+    allow_privacy_projection: bool = True,
+    provider_contract: dict | None = None,
+    expected_wire_sha256: str | None = None,
 ) -> dict[str, Any]:
     if executable_pin is not None:
         _refuse("stage_route_unavailable", "An approved CLI executable cannot dispatch a direct API route.")
     wire_schema = output_schema if output_schema is not None else STAGE_OUTPUT_SCHEMAS[stage]
     prompt = _format_stage_prompt(stage, envelope, system_instruction=system_instruction)
-    result = dispatch_stage_api(provider, model, prompt, wire_schema, timeout_seconds=timeout_seconds,
-                                max_input_bytes=max_input_bytes, output_limit=output_limit,
-                                effort=reasoning_effort, upstream=upstream)
+    privacy_options = {}
+    if privacy_enabled():
+        instruction = system_instruction if system_instruction is not None else _STAGE_SYSTEM_INSTRUCTIONS[stage]
+        privacy_input, render_input = _stage_api_privacy_input(stage, envelope, instruction, max_input_bytes)
+        privacy_options = {
+            "privacy_input": privacy_input,
+            "render_input": render_input,
+            "allow_privacy_projection": allow_privacy_projection,
+        }
+    if provider_contract is not None:
+        privacy_options["provider_contract"] = provider_contract
+    if expected_wire_sha256 is not None:
+        privacy_options["expected_wire_sha256"] = expected_wire_sha256
+    try:
+        result = dispatch_stage_api(provider, model, prompt, wire_schema, timeout_seconds=timeout_seconds,
+                                    max_input_bytes=max_input_bytes, output_limit=output_limit,
+                                    effort=reasoning_effort, upstream=upstream, **privacy_options)
+    except CodeSenseiError as exc:
+        # For a bound selected packet, retain the owned API's affirmative
+        # size, staging or closed-gate proof even without optional integrations.
+        if (expected_wire_sha256 is not None and exc.effect_outcome == "not_sent"
+                and exc.code in {"stage_input_capacity", "stage_provider_staging_failed",
+                                 "stage_provider_cleanup_failed"}):
+            raise StageApiNotSent(exc.code, exc.message, exit_code=exc.exit_code) from None
+        raise
     result["output"] = _validate_output_schema(stage, result["output"], output_schema=wire_schema)
     result["observed_route"] = _validate_observed_route(result["observed_route"], stage)
     result["usage_cost"] = _validate_usage_cost(result["usage_cost"], stage)
@@ -1566,13 +1844,15 @@ def _dispatch_cli(
     output_schema: dict[str, Any] | None = None, system_instruction: str | None = None,
     reasoning_effort: str | None = None, max_input_bytes: int = MAX_DOCUMENT_BYTES,
     executable_pin: tuple[str, str] | None = None,
+    provider_contract: dict | None = None,
 ) -> dict[str, Any]:
     if executable_pin is not None:
         _refuse("stage_route_unavailable", "A distinct native CLI requires its own staged admission.")
     wire_schema = output_schema if output_schema is not None else STAGE_OUTPUT_SCHEMAS[stage]
     prompt = _format_stage_prompt(stage, envelope, system_instruction=system_instruction)
+    options = {} if provider_contract is None else {"provider_contract": provider_contract}
     result = dispatch_stage_cli(provider, model, prompt, wire_schema, timeout_seconds=timeout_seconds,
-                                max_input_bytes=max_input_bytes, effort=reasoning_effort)
+                                max_input_bytes=max_input_bytes, effort=reasoning_effort, **options)
     result["output"] = _validate_output_schema(stage, result["output"], output_schema=wire_schema)
     result["usage_cost"] = _validate_usage_cost(result["usage_cost"], stage)
     return result
@@ -1592,6 +1872,10 @@ def _stage_dispatcher(provider: str) -> Callable[..., dict[str, Any]]:
     raise AssertionError("unreachable")
 
 
+class _StageSanitizationRejected(CodeSenseiError):
+    """The runner stopped the stage before entering a dispatcher."""
+
+
 def _invoke_stage(
     *,
     executable_pin: tuple[str, str] | None = None,
@@ -1605,49 +1889,73 @@ def _invoke_stage(
     timeout_seconds: int,
     output_schema: dict[str, Any] | None = None,
     system_instruction: str | None = None,
+    expected_wire_sha256: str | None = None,
+    bound_wire_sha256: str | None = None,
 ) -> dict[str, Any]:
     # Enforce sanitize-mode=reject fail-closed before ANY outbound dispatch.
     if sanitization_mode == "reject":
         report = sanitizer.report()
         if report["redaction_count"] > 0 or report["whole_field_replacements"] > 0:
-            _refuse("sanitization_rejected", f"Outbound payload for stage {stage!r} contained sensitive data under reject mode.", exit_code=3)
+            raise _StageSanitizationRejected(
+                "sanitization_rejected",
+                f"Outbound payload for stage {stage!r} contained sensitive data under reject mode.",
+                exit_code=3,
+            )
 
     wire_schema = output_schema if output_schema is not None else STAGE_OUTPUT_SCHEMAS[stage]
+    if (expected_wire_sha256 is not None and bound_wire_sha256 is not None
+            and expected_wire_sha256 != bound_wire_sha256):
+        raise StageApiNotSent("context_projection_mismatch", "The final API wire differs from the approved stage context.")
+    checked_wire_sha256 = expected_wire_sha256 if expected_wire_sha256 is not None else bound_wire_sha256
+    if checked_wire_sha256 is not None:
+        wire = _render_context_wire(stage, resolved_route, envelope, system_instruction, wire_schema)
+        if hashlib.sha256(wire).hexdigest() != checked_wire_sha256:
+            raise StageApiNotSent("context_projection_mismatch", "The final API wire differs from the approved stage context.")
     if stage_executor is not None:
+        refuse_opaque_outbound()
         # Internal/test seam only (never exposed via CLI). All returned fields
         # are strictly validated and screened before entering receipts or disk.
-        raw_result = stage_executor(
-            stage=stage,
-            route=copy.deepcopy(resolved_route),
-            envelope=copy.deepcopy(envelope),
-            attempt_id=attempt_id,
-            output_schema=copy.deepcopy(wire_schema),
-        )
-        if type(raw_result) is not dict:
-            _refuse("stage_artifact_invalid", f"stage_executor for {stage!r} must return a dict.", exit_code=2)
-        if "output" in raw_result:
-            finish_reason = _finish_reason(raw_result, "completed")
-            output_raw = raw_result["output"]
-            observed_route = _validate_observed_route(raw_result.get("observed_route", "unknown"), stage)
-            usage_cost = _validate_usage_cost(raw_result.get("usage_cost", "unknown"), stage)
-            calls = raw_result.get("calls", 1)
-            if type(calls) is not int or isinstance(calls, bool) or calls < 0:
-                _refuse("stage_artifact_invalid", f"stage_executor calls for {stage!r} must be a non-negative integer.", exit_code=2)
-        else:
-            output_raw = raw_result
-            finish_reason = "completed"
-            observed_route = "unknown"
-            usage_cost = "unknown"
-            calls = 1
-        output = _normalize_and_validate_stage_output(stage, output_raw, output_schema=wire_schema)
-        screen_sensitive(output)
-        return {
-            "output": output,
-            "observed_route": observed_route,
-            "usage_cost": usage_cost,
-            "finish_reason": finish_reason,
-            "calls": calls,
-        }
+        try:
+            raw_result = stage_executor(
+                stage=stage,
+                route=copy.deepcopy(resolved_route),
+                envelope=copy.deepcopy(envelope),
+                attempt_id=attempt_id,
+                output_schema=copy.deepcopy(wire_schema),
+            )
+            if type(raw_result) is not dict:
+                _refuse("stage_artifact_invalid", f"stage_executor for {stage!r} must return a dict.", exit_code=2)
+            if "output" in raw_result:
+                finish_reason = _finish_reason(raw_result, "completed")
+                output_raw = raw_result["output"]
+                observed_route = _validate_observed_route(raw_result.get("observed_route", "unknown"), stage)
+                usage_cost = _validate_usage_cost(raw_result.get("usage_cost", "unknown"), stage)
+                calls = raw_result.get("calls", 1)
+                if type(calls) is not int or isinstance(calls, bool) or calls < 0:
+                    _refuse("stage_artifact_invalid", f"stage_executor calls for {stage!r} must be a non-negative integer.", exit_code=2)
+            else:
+                output_raw = raw_result
+                finish_reason = "completed"
+                observed_route = "unknown"
+                usage_cost = "unknown"
+                calls = 1
+            output = _normalize_and_validate_stage_output(stage, output_raw, output_schema=wire_schema)
+            screen_sensitive(output)
+            return {
+                "output": output,
+                "observed_route": observed_route,
+                "usage_cost": usage_cost,
+                "finish_reason": finish_reason,
+                "calls": calls,
+            }
+        except CodeSenseiError as exc:
+            if exc.effect_outcome == "unknown":
+                raise
+            # The invocation and any output validation follow the dispatch
+            # checkpoint. Only the owned transport can prove non-dispatch.
+            raise CodeSenseiError(
+                exc.code, exc.message, exit_code=exc.exit_code, effect_outcome="unknown",
+            ) from None
 
     provider = resolved_route["provider"]
     model = resolved_route["model"]
@@ -1671,11 +1979,61 @@ def _invoke_stage(
         if limits["max_input_bytes"]["effective"] != MAX_DOCUMENT_BYTES:
             extra_kwargs["max_input_bytes"] = limits["max_input_bytes"]["effective"]
     if provider in API_ROUTES:
+        allow_projection = sanitization_mode != "reject" and expected_wire_sha256 is None
+        if privacy_enabled():
+            extra_kwargs["allow_privacy_projection"] = allow_projection
+        if expected_wire_sha256 is not None or (
+            bound_wire_sha256 is not None and not (privacy_enabled() and allow_projection)
+        ):
+            extra_kwargs["expected_wire_sha256"] = expected_wire_sha256 or bound_wire_sha256
         extra_kwargs["upstream"] = resolved_route.get("api_upstream")
         extra_kwargs["output_limit"] = resolved_route.get("budget", {}).get("max_output_tokens", {}).get("effective")
-    result = dispatch(stage=stage, model=model, envelope=envelope, timeout_seconds=timeout_seconds, **extra_kwargs)
+    if integration_enabled():
+        extra_kwargs["provider_contract"] = _provider_resolution(resolved_route)
+        with stage_attempt(stage, attempt_id):
+            result = dispatch(stage=stage, model=model, envelope=envelope, timeout_seconds=timeout_seconds, **extra_kwargs)
+    else:
+        result = dispatch(stage=stage, model=model, envelope=envelope, timeout_seconds=timeout_seconds, **extra_kwargs)
     result["finish_reason"] = _finish_reason(result, "completed", allowed=_RECORDED_TERMINALS)
     return result
+
+
+def _proven_stage_not_sent(
+    store: Any, run_id: str, attempt_id: str, exc: CodeSenseiError, *,
+    native_dispatch: bool, standalone_codes: tuple[str, ...] = (),
+) -> bool:
+    runner_rejected = isinstance(exc, _StageSanitizationRejected)
+    if exc.effect_outcome != "not_sent" or (not native_dispatch and not runner_rejected):
+        return False
+    if integration_enabled():
+        return proven_no_dispatch(store, run_id, attempt_id)
+    if runner_rejected or isinstance(exc, StageApiNotSent):
+        return True
+    # The native API reports these failures as not_sent only before
+    # dispatch or when the process owner proves the gate stayed closed.
+    if privacy_enabled() and exc.code in {
+        "outbound_privacy_capacity", "outbound_privacy_changed", "outbound_privacy_grant_changed",
+        "outbound_privacy_rejected", "outbound_privacy_unavailable", "sanitization_rejected",
+        "stage_input_capacity", "stage_provider_staging_failed",
+        "stage_provider_cleanup_failed",
+    }:
+        return True
+    return exc.code in standalone_codes
+
+
+def _invoke_committed_stage(store: Any, journal: dict, checkpoint: str, **kwargs: Any) -> dict:
+    try:
+        return _invoke_stage(**kwargs)
+    except CodeSenseiError as exc:
+        if _proven_stage_not_sent(store, journal["run_id"], kwargs["attempt_id"], exc,
+                                  native_dispatch=kwargs["stage_executor"] is None):
+            current = journal["stages"][checkpoint]
+            _ckpt_record(store, journal, checkpoint, workspace_stage_id=current["workspace_stage_id"],
+                         acknowledgment_state="not_sent", execution_state="not_started", effect_certainty="not_sent",
+                         next_safe_action="hold", dispatched=False, extra={"reason": exc.code})
+        elif exc.effect_outcome == "not_sent":
+            raise CodeSenseiError(exc.code, exc.message, exit_code=exc.exit_code, effect_outcome="unknown") from None
+        raise
 
 
 def _normalize_and_validate_stage_output(
@@ -2668,6 +3026,8 @@ def _load_frozen_run_blob(store: Any, record: Any, run_id: str) -> dict[str, Any
             if _completion(fp, sha, entry["finish_reason"])["completion_digest"] != entry["completion_digest"]:
                 _refuse("staged_workflow_corrupt", "Frozen completion binding is inconsistent.", exit_code=70)
             store.get_blob(sha)
+    journal = store.setting(_ckpt_key(run_id)) or {}
+    context_receipts.verify_frozen(store, journal, frozen)
     return frozen
 
 
@@ -2694,6 +3054,7 @@ def _check_replay(
     overlay_sha256: str | None = None,
     effective_workflow_digest: str | None = None,
     authority_digest: str | None = None,
+    context_authority: dict | None = None,
 ) -> dict[str, Any] | None:
     # Enforce operation_key uniqueness across run_ids.
     existing_op = store.setting(_live_op_key(operation_key))
@@ -2705,7 +3066,11 @@ def _check_replay(
                 exit_code=4,
             )
 
+        context_receipts.require_authority(existing_op, context_authority)
+
     journal = store.setting(_ckpt_key(run_id))
+    if isinstance(journal, dict):
+        context_receipts.require_authority(journal, context_authority)
     if isinstance(journal, dict) and journal.get("authority_digest") != authority_digest:
         _refuse(
             "stage_replay_conflict",
@@ -2759,6 +3124,27 @@ def _check_replay(
     return frozen
 
 
+def _confirm_staged_report(seal, report: dict[str, Any]) -> None:
+    if seal is not None:
+        try:
+            seal.confirm(report)
+        except CodeSenseiError as exc:
+            # Withholding the report does not undo the recorded provider effects.
+            raise CodeSenseiError(exc.code, exc.message, exit_code=exc.exit_code, effect_outcome="known") from None
+
+
+def _release_staged_replay(store: Any, run_id: str, report: dict[str, Any]) -> dict[str, Any]:
+    scoped = privacy_enabled()
+    if staged_run_requires_privacy(store, run_id) and not scoped:
+        _refuse("outbound_privacy_recovery_required", "Protected replay requires current report authorization.",
+                effect_outcome="known")
+    if scoped:
+        bind_privacy_task("staged-run", run_id)
+        seal = verify_packet(report, channel="report", destination="local-review", outcome="known")
+        _confirm_staged_report(seal, report)
+    return report
+
+
 def replay_staged_workflow(store: Any, *, run_id: str) -> dict[str, Any]:
     """Return a frozen staged workflow run and CandidateHandoff/v1 with zero new calls."""
     run_id = _uuid_str(run_id, "run_id")
@@ -2774,7 +3160,7 @@ def replay_staged_workflow(store: Any, *, run_id: str) -> dict[str, Any]:
     frozen["stage_receipts"] = inspect_staged_workflow(store, run_id=run_id)["stages"]
     frozen["replayed"] = True
     frozen["new_model_calls"] = 0
-    return frozen
+    return _release_staged_replay(store, run_id, frozen)
 
 
 def _execute_advisory_stage(
@@ -2810,6 +3196,8 @@ def _execute_advisory_stage(
     cache_stages: dict[str, dict[str, Any]],
     reused_stages: list[str],
     executed_stages: list[str],
+    bind_context_stage: Callable[..., dict] | None = None,
+    selected_execution: SelectedExecution | None = None,
 ) -> tuple[dict[str, Any], int]:
     """Execute or reuse one read-only ``advisory/1`` specialist stage."""
     sid = stage_spec["id"]
@@ -2849,20 +3237,29 @@ def _execute_advisory_stage(
         })
         pred_digests.append(worker_proposal["digest"])
 
-    adv_envelope = build_advisory_input(
-        input_version=2, _packet_budget=_packet_budget(sid, adv_route, runtime_info),
+    advisory_input = partial(
+        build_advisory_input, input_version=2,
         specialist_id=sid,
         role=stage_spec["role"],
         before=stage_spec["before"],
         deliver_to=stage_spec["deliver_to"],
         reads=stage_spec["reads"],
-        projected_reads=projected_reads,
         prepared_task=prepared_task,
         qualified_skills=adv_route["qualified_skills"],
         upstream_artifacts=upstream_refs,
         candidate_commit=candidate_commit if "Coder" in stage_spec["depends_on"] else None,
         prompt_version=runtime_info["prompt_version"],
-        sanitizer=sanitizer,
+    )
+
+    def advisory_builder(*, source, sanitizer, _packet_budget):
+        ports = {**projected_reads, "source.snippets": source} if "source.snippets" in projected_reads else projected_reads
+        return advisory_input(projected_reads=ports, sanitizer=sanitizer, _packet_budget=_packet_budget)
+
+    adv_envelope, adv_wire_sha = _selected_stage_input(
+        selected_execution, store, sid, attempt, route=adv_route, runtime=runtime_info,
+        builder=advisory_builder, source_field="source", source_snippets=source_snippets,
+        sanitizer=sanitizer, advisory=True,
+        compact_coverage=journal.get("source_coverage_encoding") == COMPACT_SOURCE_COVERAGE,
     )
     fp = _stage_input_fingerprint(
         stage_id=sid,
@@ -2883,6 +3280,11 @@ def _execute_advisory_stage(
         "request_digest": adv_envelope["request_digest"],
         "predecessor_digests": pred_digests,
     }
+    context_extra, adv_bound_wire_sha = ({}, None) if bind_context_stage is None else bind_context_stage(
+        stage_key=stage_key, operation_id=attempt_id, stage=sid, attempt=attempt,
+        route=adv_route, envelope=adv_envelope, fingerprint=fp,
+        instruction=runtime_info["prompt_text"], output_schema=ADVISORY_OUTPUT_WIRE_SCHEMA,
+    )
     prior = journal["stages"].get(stage_key)
     if prior is not None and (
         prior.get("advisory_binding") != binding
@@ -2904,7 +3306,7 @@ def _execute_advisory_stage(
             next_safe_action=action,
             native_operation_id=attempt_id,
             dispatched=dispatched,
-            extra={"advisory_binding": binding, "input_fingerprint": fp, **(extra or {})},
+            extra={"advisory_binding": binding, "input_fingerprint": fp, **context_extra, **(extra or {})},
             counter_inc={"model_calls": new_calls} if new_calls else None,
             hook=checkpoint_hook,
             hook_event=f"{event}:{sid}" if event else None,
@@ -2978,6 +3380,8 @@ def _execute_advisory_stage(
                 timeout_seconds=timeout_seconds,
                 output_schema=ADVISORY_OUTPUT_WIRE_SCHEMA,
                 system_instruction=runtime_info["prompt_text"],
+                expected_wire_sha256=adv_wire_sha,
+                bound_wire_sha256=adv_bound_wire_sha,
             )
             adv_wire = adv_res["output"]
             adv_finish = adv_res["finish_reason"]
@@ -2988,13 +3392,9 @@ def _execute_advisory_stage(
             extra_lims = []
             was_dispatched = True
         except CodeSenseiError as exc:
-            # Admit only the built-in pre-dispatch refusal contract. A generic
-            # provider failure or callback error is not native no-send evidence,
-            # even if the exception carries the default not_sent disposition.
-            proven_not_sent = (
-                stage_executor is None
-                and exc.effect_outcome == "not_sent"
-                and exc.code in {"stage_route_unavailable", "sanitization_rejected"}
+            proven_not_sent = _proven_stage_not_sent(
+                store, journal["run_id"], attempt_id, exc, native_dispatch=stage_executor is None,
+                standalone_codes=("stage_route_unavailable", "sanitization_rejected"),
             )
             if proven_not_sent and stage_spec["optional"] and exc.code == "stage_route_unavailable":
                 adv_wire = {
@@ -3014,7 +3414,8 @@ def _execute_advisory_stage(
                 was_dispatched = False
             else:
                 if proven_not_sent:
-                    checkpoint("not_sent", "not_started", "not_sent", "resume", dispatched=False)
+                    action = "hold" if integration_enabled() or privacy_enabled() else "resume"
+                    checkpoint("not_sent", "not_started", "not_sent", action, dispatched=False)
                 elif exc.effect_outcome == "not_sent":
                     raise CodeSenseiError(
                         exc.code, exc.message, exit_code=exc.exit_code, effect_outcome="unknown",
@@ -3174,6 +3575,8 @@ def _run_staged_workflow(
     exact_modify_path: str | None = None,
     executable_pin: tuple[str, str] | None = None,
     _resolved_workflow: tuple[dict[str, Any], dict[str, dict[str, Any]]] | None = None,
+    context_checkpoint: context_receipts.ContextCheckpoint | None = None,
+    selected_context: SelectedContext | None = None,
 ) -> dict[str, Any]:
     """Execute the full live staged workflow with optional overlay, stage reuse, bounded repair, and #138 reconciliation."""
     run_id = _uuid_str(run_id, "run_id")
@@ -3182,8 +3585,29 @@ def _run_staged_workflow(
         reusing=base_run_id is not None or _reconcile_ctx is not None or resume_interrupted,
         before_dispatch=before_dispatch, exact_modify_path=exact_modify_path, executable_pin=executable_pin,
     )
+    selected_execution = None
+    if selected_context is not None:
+        if type(selected_context) is not SelectedContext or context_checkpoint is not None:
+            _refuse("selected_context_invalid", "Select one explicit native context admission.")
+
+        def admit_selected(stage_input):
+            return selected_execution.admit(stage_input)
+
+        context_checkpoint = context_receipts.ContextCheckpoint(selected_context.authority, admit_selected)
+    context_authority = context_receipts.authority_document(context_checkpoint)
+    if context_checkpoint is not None:
+        if base_run_id is not None:
+            _refuse("context_reuse_unsupported", "A context checkpoint requires its own original stage intent.")
+        if resume_interrupted and _reconcile_ctx is None:
+            _refuse("context_reconcile_required", "Resume frozen context through native reconciliation.")
     if base_run_id is not None:
         base_run_id = _uuid_str(base_run_id, "base_run_id")
+    if privacy_enabled() and (stage_executor is not None or base_run_id is not None or executable_pin is not None
+                              or _reconcile_ctx is not None or resume_interrupted
+                              or (context_checkpoint is not None and selected_context is None)
+                              or sensei_dir is not None or workspace_run_namespace is not None):
+        refuse_opaque_outbound()
+    bind_privacy_task("staged-run", run_id)
     if before_dispatch is not None:
         before_dispatch()
     if type(max_repairs) is not int or isinstance(max_repairs, bool) or max_repairs < 0:
@@ -3192,6 +3616,14 @@ def _run_staged_workflow(
         _refuse("stage_projection_invalid", f"Unsupported sanitization_mode {sanitization_mode!r}.", exit_code=2)
     invocation = _invocation_limits(invocation, timeout_seconds)
     timeout_seconds = invocation.get("timeout_seconds", DEFAULT_STAGE_TIMEOUT)
+
+    protected_run = staged_run_requires_privacy(store, run_id)
+    if protected_run and store.setting(_live_run_key(run_id)) is None:
+        _refuse("outbound_privacy_recovery_required", "Protected run cannot redispatch without its original privacy session.")
+    if privacy_enabled() and not protected_run and (
+        store.setting(_ckpt_key(run_id)) is not None or store.setting(_live_op_key(operation_key)) is not None
+    ):
+        _refuse("outbound_privacy_recovery_required", "An admitted run cannot change its outbound privacy mode.")
 
     norm_config = validate_stage_config(config)
     config_digest = _stage_config_digest(norm_config)
@@ -3218,6 +3650,18 @@ def _run_staged_workflow(
     resolved_routes: dict[str, dict[str, Any]] = {
         s["id"]: runtime_map[s["id"]]["resolved_route"] for s in effective_wf["stages"]
     }
+
+    usage_record = store.setting(ledger_key(run_id))
+    if usage_record is not None and store.setting(_live_run_key(run_id)) is None:
+        _refuse("provider_contract_reconcile_original", "Original integrated provider effects require native reconciliation.",
+                effect_outcome="unknown")
+    if integration_enabled() and (stage_executor is not None or base_run_id is not None or resume_interrupted
+                                  or _reconcile_ctx is not None or executable_pin is not None):
+        refuse_unintegrated_provider()
+    if selected_context is not None and any(route["provider"] not in API_ROUTES for route in resolved_routes.values()):
+        _refuse("selected_context_route_unsupported", "The selected route cannot enforce a complete stage-only source view.")
+    if privacy_enabled() and any(route["provider"] not in API_ROUTES for route in resolved_routes.values()):
+        refuse_opaque_outbound()
 
     repo_str = str(repository)
     task_input, contract, checks, task_digest_payload, writable_outputs, run_base_checks, build_spec = _normalize_task(
@@ -3249,6 +3693,7 @@ def _run_staged_workflow(
             overlay_sha256=overlay_sha256,
             effective_workflow_digest=effective_workflow_digest,
             authority_digest=authority_digest,
+            context_authority=context_authority,
         )
         if replayed is not None:
             return replayed
@@ -3267,9 +3712,17 @@ def _run_staged_workflow(
                 overlay_sha256=overlay_sha256,
                 effective_workflow_digest=effective_workflow_digest,
                 authority_digest=authority_digest,
+                context_authority=context_authority,
             )
             if replayed is not None:
                 return replayed
+    provider_ledger = None
+    if integration_enabled():
+        if store.setting(_live_op_key(operation_key)) is not None or store.setting(_ckpt_key(run_id)) is not None:
+            _refuse("provider_contract_reconcile_original", "An admitted run cannot switch its provider contract.")
+        resolutions = [_provider_resolution(route) for route in resolved_routes.values()]
+        provider_ledger = preflight_workflow(store, run_id, resolutions)
+
     # A fresh live workflow checks every mandatory adapter before any stage
     # can incur a call. Receipt-only recovery needs only retained evidence.
     # Before a new call, reconciliation checks every mandatory stage that
@@ -3287,7 +3740,10 @@ def _run_staged_workflow(
                 provider = resolved_routes[spec["id"]]["provider"]
                 _stage_dispatcher(provider)
                 if provider in API_ROUTES:
-                    preflight_api_route(provider)
+                    if integration_enabled():
+                        preflight_api_route(provider, check_credential=False)
+                    else:
+                        preflight_api_route(provider)
                 if provider in CLI_PROFILES:
                     preflight_cli_route(provider)
         dispatchers_checked = True
@@ -3302,6 +3758,11 @@ def _run_staged_workflow(
     base_cache: dict[str, dict[str, Any]] = {}
     base_verified_pass = False
     if base_run_id is not None:
+        if staged_run_requires_privacy(store, base_run_id):
+            _refuse("outbound_privacy_unsupported", "Protected runs cannot seed reusable stage caches.")
+        base_journal = store.setting(_ckpt_key(base_run_id)) or {}
+        if "context_authority" in base_journal:
+            _refuse("context_reuse_unsupported", "A frozen context cannot seed an unrelated stage cache.")
         base_record = store.setting(_live_run_key(base_run_id))
         cache_record = store.setting(_live_cache_key(base_run_id))
         if base_record is None and cache_record is None:
@@ -3335,6 +3796,16 @@ def _run_staged_workflow(
 
     # Validate any existing checkpoint journal pins BEFORE mutating _live_op_key or journal.
     existing_ckpt = store.setting(_ckpt_key(run_id))
+    context_mode = "selected" if selected_context is not None else "full"
+    if isinstance(existing_ckpt, dict) and _checkpoint_context_mode(existing_ckpt) != context_mode:
+        _refuse("context_selection_mode_changed", "The staged run requires its original context selection mode.")
+    # An admitted run keeps its original wire format. New runs opt into compact
+    # coverage through selected context. Stage reuse still requires an exact fingerprint.
+    compact_coverage = (
+        existing_ckpt.get("source_coverage_encoding") == COMPACT_SOURCE_COVERAGE
+        if isinstance(existing_ckpt, dict) else selected_context is not None
+    )
+    packet_budget = partial(_packet_budget, compact_coverage=compact_coverage)
     checkpoint_digest = effective_workflow_digest
     legacy_intent = _reconcile_ctx is not None and isinstance(existing_ckpt, dict) and _legacy_prelaunch(
         existing_ckpt, run_id, effective_wf, base_checks=bool(run_base_checks and checks),
@@ -3373,56 +3844,112 @@ def _run_staged_workflow(
         if s["id"] in ("Coder", "SelfReviewer") or s.get("before") == "SelfReviewer"
     ])
     allow_read = sorted(set(reads) | set(task_input["permitted_write_scope"]))
-    source_snippets = _read_pinned_source_snippets(
-        repo_path, resolved_base, allow_read, required_reads=reads,
-        max_source_bytes=min(resolved_routes[s]["budget"]["max_source_bytes"]["effective"] for s in source_stages),
-    )
-    # No preview may advance the session used by the actual outbound calls.
-    for spec in specs:
-        stage_id = spec["id"]
-        budget = _packet_budget(stage_id, resolved_routes[stage_id], runtime_map[stage_id], lower_bound=True)
-        if stage_id in source_stages:
-            preflight_source_input(
-                stage_id, source_snippets, is_advisory=spec["kind"] == ADVISORY_KIND,
-                sanitizer=SanitizationSession(task_scope=f"staged-run:{run_id}:preview:{stage_id}"),
-                budget=budget,
-            )
-        else:
-            budget.require(stage_id, {})
+    checkpoint_reads = checkpoint_writes = ()
+    if context_checkpoint is not None:
+        checkpoint_writes = _checkpoint_scopes(task["permitted_write_scope"], "task.permitted_write_scope")
+        checkpoint_reads = (
+            *_checkpoint_scopes(task_input.get("read_scope", []), "task.read_scope"), *checkpoint_writes,
+        )
+    if selected_context is None:
+        source_snippets = _read_pinned_source_snippets(
+            repo_path, resolved_base, allow_read, required_reads=reads,
+            max_source_bytes=min(resolved_routes[s]["budget"]["max_source_bytes"]["effective"] for s in source_stages),
+        )
+        # No preview may advance the session used by the actual outbound calls.
+        for spec in specs:
+            stage_id = spec["id"]
+            budget = packet_budget(stage_id, resolved_routes[stage_id], runtime_map[stage_id], lower_bound=True)
+            if stage_id in source_stages:
+                preflight_source_input(
+                    stage_id, source_snippets, is_advisory=spec["kind"] == ADVISORY_KIND,
+                    sanitizer=SanitizationSession(task_scope=f"staged-run:{run_id}:preview:{stage_id}"),
+                    budget=budget,
+                )
+            else:
+                budget.require(stage_id, {})
+    else:
+        selected_execution = SelectedExecution(
+            selected_context, repository=repo_path, base_commit=resolved_base, base_tree=base_tree,
+            task_input=task_input, task_digest=task_digest, writable_outputs=writable_outputs,
+            write_scopes=tuple(task["permitted_write_scope"]), specifications=stage_spec_by_id,
+            runtime=runtime_map, packet_budget=packet_budget,
+        )
+        selected_execution.verify_known(existing=existing_ckpt, run_id=run_id)
+        source_snippets = []
     inventory = source_inventory(source_snippets)
     source_coverage = {k: v for k, v in inventory.items() if k != "entries"}
     source_coverage["manifest_sha256"] = store.put_blob(canonical_bytes(inventory))["sha256"]
 
-    # Claim operation_key -> run_id binding durably so concurrent/cross-run reuse refuses.
+    # The run checkpoint, operation claim and mode markers share one SQLite snapshot.
+    # A contender may have passed all preflight reads before the first claim committed.
     with store.transaction() as db:
-        prior_op = db.execute("SELECT document FROM settings WHERE name=?", (_live_op_key(operation_key),)).fetchone()
+        prior_op = store.setting(_live_op_key(operation_key))
         if prior_op is not None:
-            prior_op_doc = loads(prior_op[0])
-            if prior_op_doc.get("run_id") != run_id:
+            context_receipts.require_authority(prior_op, context_authority)
+            if prior_op.get("run_id") != run_id:
                 _refuse(
                     "stage_replay_conflict",
                     f"Operation key {operation_key!r} is already bound to a different run_id.",
                     exit_code=4,
                 )
-        else:
+        prior_ckpt = store.setting(_ckpt_key(run_id))
+        required_privacy = staged_run_requires_privacy(store, run_id)
+        required_provider = store.setting(ledger_key(run_id)) is not None
+        protected = privacy_enabled()
+        integrated = provider_ledger is not None
+        if prior_op is not None or prior_ckpt is not None or required_privacy or required_provider:
+            if protected != required_privacy:
+                _refuse("outbound_privacy_recovery_required", "An admitted run cannot change its outbound privacy mode.")
+            if integrated or required_provider:
+                _refuse(
+                    "provider_contract_reconcile_original", "An admitted run cannot switch its provider contract.",
+                    effect_outcome="unknown" if required_provider else "not_sent",
+                )
+            # The checkpoint is the dispatch claim. Only native reconciliation may resume it.
+            if prior_ckpt is not None and not (resume_interrupted and _reconcile_ctx is not None):
+                _refuse(
+                    "stage_replay_conflict",
+                    "The staged run is already claimed. Use native reconciliation to continue the original run.",
+                    exit_code=4,
+                )
+
+        if prior_op is None:
             db.execute(
                 "INSERT INTO settings VALUES (?,?)",
-                (_live_op_key(operation_key), canonical_bytes({"run_id": run_id, "operation_key": operation_key}).decode("utf-8")),
+                (_live_op_key(operation_key), canonical_bytes({
+                    "run_id": run_id, "operation_key": operation_key,
+                    **({"context_authority": context_authority} if context_authority is not None else {}),
+                }).decode("utf-8")),
             )
+        if protected and not required_privacy:
+            db.execute("INSERT INTO settings VALUES (?,?)",
+                       (staged_run_privacy_key(run_id), canonical_bytes({"mode": "required"}).decode()))
+        if provider_ledger is not None:
+            db.execute("INSERT INTO settings VALUES (?,?)",
+                       (ledger_key(run_id), canonical_bytes(provider_ledger).decode()))
 
-    # Claim durable checkpoint journal before any dispatch.
-    ckpt_journal = _ckpt_init(
-        store,
-        run_id=run_id,
-        operation_key=operation_key,
-        repo=repo_label,
-        base_commit=resolved_base,
-        config_digest=config_digest,
-        task_digest=task_digest,
-        effective_workflow_digest=checkpoint_digest,
-        overlay_sha256=overlay_sha256,
-        authority_digest=authority_digest,
-        max_repairs=max_repairs,
+        ckpt_journal = _ckpt_init(
+            db,
+            existing=prior_ckpt,
+            run_id=run_id,
+            operation_key=operation_key,
+            repo=repo_label,
+            base_commit=resolved_base,
+            config_digest=config_digest,
+            task_digest=task_digest,
+            effective_workflow_digest=checkpoint_digest,
+            overlay_sha256=overlay_sha256,
+            authority_digest=authority_digest,
+            max_repairs=max_repairs,
+            context_authority=context_authority,
+            context_mode=context_mode,
+            compact_coverage=compact_coverage,
+        )
+    if selected_execution is not None:
+        selected_execution.journal = ckpt_journal
+    bind_context_stage = partial(
+        _bound_context_input, store, ckpt_journal, context_checkpoint, repo_path, base_tree,
+        checkpoint_reads, checkpoint_writes,
     )
     if legacy_intent and ckpt_journal != existing_ckpt:
         _refuse("stage_replay_conflict", "Legacy prelaunch checkpoint changed during recovery.", exit_code=4)
@@ -3557,6 +4084,8 @@ def _run_staged_workflow(
             cache_stages=cache_stages,
             reused_stages=reused_stages,
             executed_stages=executed_stages,
+            bind_context_stage=bind_context_stage,
+            selected_execution=selected_execution,
         )
         finished_dispatch_stages.add(adv_spec["id"])
         total_calls += adv_calls
@@ -3581,14 +4110,16 @@ def _run_staged_workflow(
         if has_advisory_for_consumer["ImplementationPlanner.advice"]
         else None
     )
-    planner_envelope = build_planner_input(
-        input_version=2, _packet_budget=_packet_budget("ImplementationPlanner", planner_route, planner_runtime),
-        prepared_task=prepared_task,
-        source_snippets=source_snippets,
+    planner_input = partial(
+        build_planner_input, input_version=2, prepared_task=prepared_task,
         qualified_skills=planner_route["qualified_skills"],
         prompt_version=planner_runtime["prompt_version"],
         advice=planner_advice,
-        sanitizer=sanitizer,
+    )
+    planner_envelope, planner_wire_sha = _selected_stage_input(
+        selected_execution, store, "ImplementationPlanner", 0, route=planner_route, runtime=planner_runtime,
+        builder=planner_input, source_field="source_snippets", source_snippets=source_snippets,
+        sanitizer=sanitizer, compact_coverage=compact_coverage,
     )
     planner_fp = _stage_input_fingerprint(
         stage_id="ImplementationPlanner",
@@ -3597,6 +4128,11 @@ def _run_staged_workflow(
         resolved_route=planner_route,
         qualified_skills=planner_route["qualified_skills"],
         envelope=planner_envelope,
+    )
+    planner_context, planner_bound_wire_sha = bind_context_stage(
+        stage_key="plan", operation_id=f"{operation_key}:plan:0", stage="ImplementationPlanner",
+        attempt=0, route=planner_route, envelope=planner_envelope, fingerprint=planner_fp,
+        instruction=planner_runtime["prompt_text"],
     )
     planner_can_reuse = (
         "ImplementationPlanner" in base_cache
@@ -3633,6 +4169,7 @@ def _run_staged_workflow(
             dispatched=False,
             hook=_checkpoint_hook,
             hook_event="before_launch:ImplementationPlanner",
+            extra=planner_context,
         )
         check_mandatory_dispatchers()
         if before_dispatch is not None:
@@ -3652,7 +4189,7 @@ def _run_staged_workflow(
             extra={"input_fingerprint": planner_fp},
             hook_event="after_launch_intent:ImplementationPlanner",
         )
-        planner_res = _invoke_stage(
+        planner_res = _invoke_committed_stage(store, ckpt_journal, "plan",
             executable_pin=executable_pin,
             stage="ImplementationPlanner",
             resolved_route=planner_route,
@@ -3663,6 +4200,8 @@ def _run_staged_workflow(
             attempt_id=f"{operation_key}:plan:0",
             timeout_seconds=timeout_seconds,
             system_instruction=planner_runtime["prompt_text"],
+            expected_wire_sha256=planner_wire_sha,
+            bound_wire_sha256=planner_bound_wire_sha,
         )
         planner_calls = planner_res["calls"]
         total_calls += planner_calls
@@ -3699,6 +4238,12 @@ def _run_staged_workflow(
             rel = _validate_rel_path(tp, "ImplementationPlan.steps.target_paths", reject_root=True)
             if not _path_in_scope(rel, permitted_scope):
                 _refuse("stage_scope_violation", f"Planner step {step['step_id']!r} targets path {rel!r} outside permitted_write_scope.")
+    if selected_execution is not None:
+        planned = set(plan_wire["scope_summary"]) | {
+            path for step in plan_wire["steps"] for path in step["target_paths"]
+        }
+        if not planned <= set(writable_outputs):
+            _refuse("stage_scope_violation", "The selected plan requests writes outside the original concrete outputs.")
     for sp in plan_wire["scope_summary"]:
         rel = _validate_rel_path(sp, "ImplementationPlan.scope_summary", reject_root=True)
         if not _path_in_scope(rel, permitted_scope):
@@ -3801,6 +4346,8 @@ def _run_staged_workflow(
             cache_stages=cache_stages,
             reused_stages=reused_stages,
             executed_stages=executed_stages,
+            bind_context_stage=bind_context_stage,
+            selected_execution=selected_execution,
         )
         finished_dispatch_stages.add(adv_spec["id"])
         total_calls += adv_calls
@@ -3826,6 +4373,10 @@ def _run_staged_workflow(
     coder_method_refs = _select_stage_method_refs(coder_route, contract["admitted_methods"])
 
     prior_repair_findings: dict[str, Any] | None = None
+    repair_priority_paths: tuple[str, ...] = ()
+    repair_decision = None
+    repair_subject = None
+    repair_signature = None
     targeted_diagnostic: dict[str, Any] | None = None
     blocked_check_labels: set[str] = set()
     final_wt: Path | None = None
@@ -3859,12 +4410,11 @@ def _run_staged_workflow(
                 if has_advisory_for_consumer["Coder.advice"]
                 else None
             )
-            coder_envelope = build_coder_input(
-                input_version=2, _packet_budget=_packet_budget("Coder", coder_route, coder_runtime),
+            coder_input = partial(
+                build_coder_input, input_version=2,
                 prepared_task=prepared_task,
                 implementation_plan=plan_artifact,
                 selected_step_ids=selected_step_ids,
-                read_context=source_snippets,
                 writable_outputs=writable_outputs,
                 qualified_skills=coder_route["qualified_skills"],
                 attempt_id=coder_attempt_id,
@@ -3878,8 +4428,16 @@ def _run_staged_workflow(
                 method_refs=coder_method_refs,
                 prompt_version=coder_runtime["prompt_version"],
                 advice=coder_advice,
-                sanitizer=sanitizer,
             )
+            coder_envelope, coder_wire_sha = _selected_stage_input(
+                selected_execution, store, "Coder", attempt, route=coder_route, runtime=coder_runtime,
+                builder=coder_input, source_field="read_context", source_snippets=source_snippets,
+                sanitizer=sanitizer, repair_priority_paths=repair_priority_paths,
+                compact_coverage=compact_coverage,
+            )
+            if repair_decision is not None:
+                delta = validate_repair_selection(store, selected_execution, repair_subject, attempt, repair_decision)
+                selected_execution.metrics[f"attempt:{attempt}"]["repair_delta"] = delta
             coder_fp = _stage_input_fingerprint(
                 stage_id="Coder",
                 prompt_sha256=coder_runtime["prompt_sha256"],
@@ -3887,6 +4445,11 @@ def _run_staged_workflow(
                 resolved_route=coder_route,
                 qualified_skills=coder_route["qualified_skills"],
                 envelope=coder_envelope,
+            )
+            coder_context, coder_bound_wire_sha = bind_context_stage(
+                stage_key=f"attempt:{attempt}", operation_id=coder_attempt_id, stage="Coder",
+                attempt=attempt, route=coder_route, envelope=coder_envelope, fingerprint=coder_fp,
+                instruction=coder_runtime["prompt_text"],
             )
             coder_can_reuse = (
                 attempt == 0
@@ -3915,6 +4478,10 @@ def _run_staged_workflow(
                 if "Coder" not in reused_stages:
                     reused_stages.append("Coder")
             else:
+                if selected_execution is not None and f"attempt:{attempt}" not in ckpt_journal["stages"]:
+                    coder_context.update(freeze_repair_required_paths(
+                        store, selected_execution, attempt, coder_context["context_binding_sha256"],
+                    ))
                 _ckpt_record(
                     store,
                     ckpt_journal,
@@ -3928,6 +4495,7 @@ def _run_staged_workflow(
                     dispatched=False,
                     hook=_checkpoint_hook,
                     hook_event="before_launch:Coder",
+                    extra=coder_context,
                 )
                 check_mandatory_dispatchers()
                 if before_dispatch is not None:
@@ -3947,7 +4515,7 @@ def _run_staged_workflow(
                     extra={"input_fingerprint": coder_fp},
                     hook_event="after_launch_intent:Coder",
                 )
-                coder_res = _invoke_stage(
+                coder_res = _invoke_committed_stage(store, ckpt_journal, f"attempt:{attempt}",
                     executable_pin=executable_pin,
                     stage="Coder",
                     resolved_route=coder_route,
@@ -3958,6 +4526,8 @@ def _run_staged_workflow(
                     attempt_id=coder_attempt_id,
                     timeout_seconds=timeout_seconds,
                     system_instruction=coder_runtime["prompt_text"],
+                    expected_wire_sha256=coder_wire_sha,
+                    bound_wire_sha256=coder_bound_wire_sha,
                 )
                 coder_calls = coder_res["calls"]
                 total_calls += coder_calls
@@ -4295,6 +4865,8 @@ def _run_staged_workflow(
                     cache_stages=cache_stages,
                     reused_stages=reused_stages,
                     executed_stages=executed_stages,
+                    bind_context_stage=bind_context_stage,
+                    selected_execution=selected_execution,
                 )
                 if attempt == repair_limit:
                     finished_dispatch_stages.add(adv_spec["id"])
@@ -4318,8 +4890,8 @@ def _run_staged_workflow(
                 if has_advisory_for_consumer["SelfReviewer.advice"]
                 else None
             )
-            sr_envelope = build_self_reviewer_input(
-                input_version=2, _packet_budget=_packet_budget("SelfReviewer", reviewer_route, reviewer_runtime),
+            reviewer_input = partial(
+                build_self_reviewer_input, input_version=2,
                 prepared_task=prepared_task,
                 actual_diff=actual_diff_text,
                 candidate_commit=candidate_commit,
@@ -4328,7 +4900,11 @@ def _run_staged_workflow(
                 qualified_skills=reviewer_route["qualified_skills"],
                 prompt_version=reviewer_runtime["prompt_version"],
                 advice=sr_advice,
-                sanitizer=sanitizer,
+            )
+            sr_envelope, reviewer_wire_sha = _selected_stage_input(
+                selected_execution, store, "SelfReviewer", attempt, route=reviewer_route, runtime=reviewer_runtime,
+                builder=reviewer_input, source_field="read_context", source_snippets=None,
+                sanitizer=sanitizer, compact_coverage=compact_coverage,
             )
             sr_fp = _stage_input_fingerprint(
                 stage_id="SelfReviewer",
@@ -4337,6 +4913,11 @@ def _run_staged_workflow(
                 resolved_route=reviewer_route,
                 qualified_skills=reviewer_route["qualified_skills"],
                 envelope=sr_envelope,
+            )
+            reviewer_context, reviewer_bound_wire_sha = bind_context_stage(
+                stage_key=f"self-review:{attempt}", operation_id=sr_attempt_id, stage="SelfReviewer",
+                attempt=attempt, route=reviewer_route, envelope=sr_envelope, fingerprint=sr_fp,
+                instruction=reviewer_runtime["prompt_text"],
             )
             sr_can_reuse = (
                 attempt == 0
@@ -4377,6 +4958,7 @@ def _run_staged_workflow(
                     dispatched=False,
                     hook=_checkpoint_hook,
                     hook_event="before_launch:SelfReviewer",
+                    extra=reviewer_context,
                 )
                 check_mandatory_dispatchers()
                 if before_dispatch is not None:
@@ -4396,7 +4978,7 @@ def _run_staged_workflow(
                     extra={"input_fingerprint": sr_fp},
                     hook_event="after_launch_intent:SelfReviewer",
                 )
-                sr_res = _invoke_stage(
+                sr_res = _invoke_committed_stage(store, ckpt_journal, f"self-review:{attempt}",
                     executable_pin=executable_pin,
                     stage="SelfReviewer",
                     resolved_route=reviewer_route,
@@ -4407,6 +4989,8 @@ def _run_staged_workflow(
                     attempt_id=sr_attempt_id,
                     timeout_seconds=timeout_seconds,
                     system_instruction=reviewer_runtime["prompt_text"],
+                    expected_wire_sha256=reviewer_wire_sha,
+                    bound_wire_sha256=reviewer_bound_wire_sha,
                 )
                 sr_calls = sr_res["calls"]
                 total_calls += sr_calls
@@ -4528,14 +5112,47 @@ def _run_staged_workflow(
                 repair_blocked_reason = "nonrepairable_check_failure"
                 break
 
-            if sr_repair_needed or repairable_mandatory_failures:
+            peer_references = ()
+            if selected_execution is not None:
+                repair_subject = FailureSubject(run_id, repo_label, candidate_commit, candidate_tree)
+                lookup = selected_context.repair_observations
+                if lookup is not None:
+                    try:
+                        peer_references = lookup(repair_subject)
+                    except (KeyError, OSError, CodeSenseiError):
+                        peer_references = None
+                    if (type(peer_references) is not tuple or len(peer_references) > 32
+                            or any(type(reference) is not PeerReference for reference in peer_references)):
+                        repair_needed = True
+                        repair_blocked_reason = "repair_peer_unavailable"
+                        break
+
+            repair_triggered = sr_repair_needed or bool(repairable_mandatory_failures or peer_references)
+            committed_repair = (
+                selected_execution is not None
+                and f"attempt:{attempt + 1}" in (rec_ctx.get("stages") or {})
+            )
+            if committed_repair and (not repair_triggered or attempt >= repair_limit):
+                # A changed lookup cannot clear a repair already in the journal.
+                repair_needed = True
+                repair_blocked_reason = "repair_frozen_input_changed"
+                break
+
+            if repair_triggered:
                 repair_blocked_reason = "stage_call_capacity" if attempt >= repair_limit and repair_limit < max_repairs else None
                 if sr_repair_needed and repairable_mandatory_failures:
                     last_repair_trigger = "self_review_and_check_failure"
                 elif repairable_mandatory_failures:
                     last_repair_trigger = "independent_check_failure"
-                else:
+                elif sr_repair_needed:
                     last_repair_trigger = "self_review_findings"
+                else:
+                    last_repair_trigger = None
+                if selected_execution is not None and attempt >= repair_limit:
+                    repair_blocked_reason = repair_blocked_reason or "repair_budget_exhausted"
+                    if sr_repair_needed or not repairable_mandatory_failures:
+                        repair_needed = True
+                        break
                 # If SelfReviewer is clean and no repair attempts remain, fall through
                 # to deterministic #138 reconciliation so the rejected integrity receipt
                 # records mandatory_check_failed / missing_required_outcome discrepancies.
@@ -4550,6 +5167,41 @@ def _run_staged_workflow(
 
             if attempt < repair_limit:
                 prior_repair_findings = self_review_artifact
+                if selected_execution is not None:
+                    effect = ckpt_journal["stages"][f"self-review:{attempt}"]["effect_certainty"]
+                    repair_decision = prepare_selected_repair(
+                        store, selected_execution, repair_subject, attempt=attempt,
+                        observations=repairable_mandatory_failures, check_meta=candidate_check_meta,
+                        checks=checks, remaining=repair_limit - attempt, effect_certainty=effect,
+                        previous_signature=repair_signature, peer_references=peer_references,
+                    )
+                    if repair_decision.status != "ready":
+                        repair_needed = True
+                        repair_blocked_reason = repair_decision.reason
+                        break
+                    if peer_references:
+                        # The frozen binding pins receipt identities. Recheck
+                        # that those exact receipts still verify for this candidate,
+                        # including when execution stopped before the next attempt checkpoint.
+                        try:
+                            for reference in peer_references:
+                                peer_failure(store, repair_subject, reference)
+                        except CodeSenseiError as failure:
+                            repair_needed = True
+                            repair_blocked_reason = (
+                                failure.code if failure.code.startswith("repair_") else "repair_evidence_unavailable"
+                            )
+                            break
+                    if peer_references and not repairable_mandatory_failures:
+                        last_repair_trigger = "verified_peer_failure"
+                    repair_signature = repair_decision.signature
+                    repair_priority_paths = repair_decision.priority_paths
+                    native_diagnostic = _repair_diagnostic(
+                        store, attempt, repairable_mandatory_failures, candidate_check_meta,
+                        blocked_labels=blocked_check_labels,
+                    ) if repairable_mandatory_failures else None
+                    targeted_diagnostic = repair_diagnostic(repair_decision, native_diagnostic, candidate_check_meta)
+                    continue
                 if repairable_mandatory_failures:
                     targeted_diagnostic = _repair_diagnostic(
                         store, attempt, repairable_mandatory_failures, candidate_check_meta,
@@ -4876,6 +5528,12 @@ def _run_staged_workflow(
                     exit_code=70,
                 )
         else:
+            if privacy_enabled():
+                verify_packet(
+                    {"candidate": candidate_spec, "checks": all_checks, "claims": claims,
+                     "build": reconcile_build_receipt, "contract": contract},
+                    channel="report", destination="local-review", outcome="unknown",
+                )
             integrity_receipt = reconcile_delivery_integrity(
                 store,
                 contract=contract,
@@ -5005,7 +5663,14 @@ def _run_staged_workflow(
                 "fallback_used": False,
             },
         }
+        if selected_execution is not None:
+            result["context_selection"] = selected_execution.metrics
+        if context_authority is not None:
+            result["context_checkpoints"] = {
+                "authority": context_authority, "stages": context_receipts.stage_refs(ckpt_journal),
+            }
         screen_sensitive(result)
+        report_seal = verify_packet(result, channel="report", destination="local-review", outcome="unknown")
 
         # RS-088B48: Remove temporary worktrees BEFORE committing the durable
         # replay index so a cleanup failure can never leave a verified_pass
@@ -5075,6 +5740,7 @@ def _run_staged_workflow(
                 rebuild_status=True,
             )
 
+        _confirm_staged_report(report_seal, result)
         completed_normally = True
         return result
     finally:
@@ -5104,13 +5770,17 @@ def run_staged_workflow(store: Any, *, run_id: str, operation_key: str, **kwargs
         exact_modify_path=kwargs.get("exact_modify_path"),
         executable_pin=kwargs.get("executable_pin"),
     )
-    if os.name != "posix":
-        return _run_staged_workflow(store, run_id=run_id, operation_key=operation_key, **kwargs)
-    with store.guard(run_id, "dispatch"):
-        return _run_staged_workflow(store, run_id=run_id, operation_key=operation_key, **kwargs)
+    if os.name == "posix":
+        with store.guard(run_id, "dispatch"):
+            result = _run_staged_workflow(store, run_id=run_id, operation_key=operation_key, **kwargs)
+    else:
+        result = _run_staged_workflow(store, run_id=run_id, operation_key=operation_key, **kwargs)
+    if result.get("replayed"):
+        return _release_staged_replay(store, run_id, result)
+    return result
 
 
-def reconcile_staged_workflow(
+def _reconcile_staged_workflow(
     store: Any,
     *,
     run_id: str,
@@ -5134,6 +5804,8 @@ def reconcile_staged_workflow(
     sensei_dir: str | Path | None = None,
     workspace_run_namespace: str | None = None,
     reconcile_lock_ttl_seconds: int = 3600,
+    context_checkpoint: context_receipts.ContextCheckpoint | None = None,
+    selected_context: SelectedContext | None = None,
     _checkpoint_hook: Callable[[str, dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Reconcile an interrupted staged workflow from its original durable checkpoints.
@@ -5144,11 +5816,24 @@ def reconcile_staged_workflow(
     - Reuses verified ``receipt_staged`` / ``acknowledged`` stage outputs,
       candidate commits, independent check observations, build receipts, and
       handoffs with zero duplicate calls, commits, checks, builds, or handoffs.
+    - For unfinished protected or integrated runs, settles original provider
+      outcomes and holds workflow continuation even when all effects are known.
     - Holds without mutation on changed subject/config/task/overlay/authority
       or missing/corrupt blobs.
     """
     run_id = _uuid_str(run_id, "run_id")
     key_check(operation_key)
+
+    if selected_context is not None:
+        if type(selected_context) is not SelectedContext or context_checkpoint is not None:
+            _refuse("selected_context_invalid", "Select one explicit native context admission.")
+        context_checkpoint = context_receipts.ContextCheckpoint(selected_context.authority)
+    context_authority = context_receipts.authority_document(context_checkpoint)
+    if staged_run_requires_privacy(store, run_id):
+        bind_privacy_task("staged-run", run_id)
+    else:
+        refuse_opaque_outbound()
+    refuse_unintegrated_provider()
 
     norm_config = validate_stage_config(config)
     config_digest = _stage_config_digest(norm_config)
@@ -5194,6 +5879,7 @@ def reconcile_staged_workflow(
             overlay_sha256=overlay_sha256,
             effective_workflow_digest=effective_workflow_digest,
             authority_digest=authority_digest,
+            context_authority=context_authority,
         )
         if replayed is not None:
             replayed["reconciled"] = True
@@ -5294,6 +5980,7 @@ def reconcile_staged_workflow(
                     overlay_sha256=overlay_sha256,
                     effective_workflow_digest=effective_workflow_digest,
                     authority_digest=authority_digest,
+                    context_authority=context_authority,
                 )
                 if replayed is not None:
                     replayed["reconciled"] = True
@@ -5302,6 +5989,9 @@ def reconcile_staged_workflow(
                     replayed["new_handoffs"] = 0
                     return replayed
 
+            integrated_reconciliation = store.setting(ledger_key(run_id)) is not None
+            protected_reconciliation = staged_run_requires_privacy(store, run_id)
+            stage_providers = {spec["id"]: spec["route"]["provider"] for spec in effective_wf["stages"]}
             journal = store.setting(_ckpt_key(run_id))
             if not isinstance(journal, dict):
                 _refuse("staged_checkpoint_not_found", f"No checkpoint journal found for run {run_id!r}.", exit_code=3)
@@ -5328,6 +6018,23 @@ def reconcile_staged_workflow(
                 or (journal.get("authority_digest") is None and authority_digest is not None)
             ):
                 return held_checkpoint("subject_or_authority_changed")
+
+            try:
+                context_receipts.require_authority(journal, context_authority)
+                context_receipts.require_authority(store.setting(_live_op_key(operation_key)) or {}, context_authority)
+                original_context_mode = _checkpoint_context_mode(journal)
+                context_mode = "selected" if selected_context is not None else "full"
+                if original_context_mode is not None and original_context_mode != context_mode:
+                    return held_checkpoint("context_selection_mode_changed")
+                if context_authority is not None:
+                    root, _, tree = _reobserve_git_repo(repository, base_commit)
+                    context_receipts.verify_history(
+                        store, journal, checkout=root, base_tree=tree, checkpoint=context_checkpoint,
+                    )
+                else:
+                    context_receipts.verify_history(store, journal)
+            except CodeSenseiError as exc:
+                return held_checkpoint(exc.code)
 
             # Pre-budget workflow digests also differ. Identify an unbound
             # receipt before reporting that generic mismatch. Never replay it.
@@ -5385,13 +6092,14 @@ def reconcile_staged_workflow(
                                 "reconciled": False,
                             }
 
-            # Resolve any dispatched_unacknowledged stage strictly via original_status_probe.
+            # Resolve possible sends only through the original native operation probe.
+            settlement_only = integrated_reconciliation or protected_reconciliation
             for stage_key, entry in list(stages.items()):
                 advisory_spec = _advisory_checkpoint_spec(
                     stage_key, entry, advisory_specs, operation_key, max_repairs,
                 )
                 if entry.get("acknowledgment_state") != "dispatched_unacknowledged" and not (
-                    advisory_spec is not None
+                    (advisory_spec is not None or settlement_only)
                     and entry.get("acknowledgment_state") == "unknown"
                     and original_status_probe is not None
                 ):
@@ -5406,11 +6114,18 @@ def reconcile_staged_workflow(
                 if type(probe_res) is not dict:
                     probe_res = None
                 probe_status = (probe_res or {}).get("status", "unknown")
+                native_operation = entry.get("native_operation_id")
+                original_binding_invalid = settlement_only and (
+                    not isinstance(native_operation, str) or not native_operation
+                    or (probe_res or {}).get("native_operation_id") != native_operation
+                )
                 if probe_status == "not_sent":
                     if (
                         stage_name is None
                         or entry.get("dispatched") is not True
-                        or (advisory_spec is not None and (probe_res or {}).get("native_operation_id") != entry.get("native_operation_id"))
+                        or original_binding_invalid
+                        or (advisory_spec is not None
+                            and (probe_res or {}).get("native_operation_id") != native_operation)
                     ):
                         _ckpt_record(
                             store,
@@ -5441,6 +6156,42 @@ def reconcile_staged_workflow(
                             "new_handoffs": 0,
                             "reconciled": False,
                         }
+                    if integrated_reconciliation and isinstance(native_operation, str):
+                        ledger = store.setting(ledger_key(run_id))
+                        if ledger is not None:
+                            attempts = ledger.get("attempts") if type(ledger) is dict else None
+                            op_digest = hashlib.sha256(native_operation.encode("utf-8")).hexdigest()
+                            ledger_conflict = type(attempts) is not list
+                            if not ledger_conflict:
+                                for row in attempts:
+                                    if type(row) is not dict:
+                                        ledger_conflict = True
+                                        break
+                                    if row.get("operation") == op_digest:
+                                        receipt = row.get("receipt")
+                                        if (
+                                            row.get("state") not in {"not_sent", "reserved", "in_flight", "unknown"}
+                                            or (type(receipt) is dict and receipt.get("outcome") == "confirmed")
+                                        ):
+                                            ledger_conflict = True
+                                            break
+                            if ledger_conflict:
+                                return {
+                                    "state": "held",
+                                    "status": "held",
+                                    "run_id": run_id,
+                                    "operation_key": operation_key,
+                                    "held_stage": stage_key,
+                                    "native_operation_id": native_operation,
+                                    "acknowledgment_state": entry.get("acknowledgment_state", "unknown"),
+                                    "next_safe_action": "hold",
+                                    "reason": "provider_contract_ledger_conflict",
+                                    "new_model_calls": 0,
+                                    "new_checks": 0,
+                                    "new_builds": 0,
+                                    "new_handoffs": 0,
+                                    "reconciled": False,
+                                }
                     entry = _ckpt_record(
                         store,
                         journal,
@@ -5449,16 +6200,21 @@ def reconcile_staged_workflow(
                         acknowledgment_state="not_sent",
                         execution_state="not_started",
                         effect_certainty="not_sent",
-                        next_safe_action="resume",
+                        next_safe_action="hold" if settlement_only else "resume",
                         native_operation_id=entry.get("native_operation_id"),
                         dispatched=False,
                         drop_keys=("wire_blob_sha", "finish_reason", "completion_digest", "observed_route", "usage_cost", "calls", "reason"),
                     )
                     stages[stage_key] = entry
-                elif probe_status == "completed" and isinstance((probe_res or {}).get("output"), dict):
-                    raw_calls = probe_res.get("calls") if isinstance(probe_res, dict) else None
-                    exp_op_id = entry.get("native_operation_id")
-                    got_op_id = probe_res.get("native_operation_id") if isinstance(probe_res, dict) else None
+                    if integrated_reconciliation and isinstance(entry.get("native_operation_id"), str):
+                        reconcile_original(store, run_id, entry["native_operation_id"], not_sent=True)
+                elif probe_status == "completed" and probe_res is not None and (
+                    settlement_only or isinstance(probe_res.get("output"), dict)
+                ):
+                    raw_calls = probe_res.get("calls")
+                    exp_op_id = native_operation
+                    got_op_id = probe_res.get("native_operation_id")
+                    settle_without_output = settlement_only
                     if (
                         stage_name is None
                         or entry.get("dispatched") is not True
@@ -5466,23 +6222,34 @@ def reconcile_staged_workflow(
                         or type(raw_calls) is not int
                         or isinstance(raw_calls, bool)
                         or raw_calls < 1
+                        or original_binding_invalid
+                        or (settlement_only and raw_calls != 1)
                         or (exp_op_id is not None and got_op_id != exp_op_id)
                     ):
                         probe_err = "probe_output_invalid"
                     else:
                         probe_err = None
                         try:
+                            validated_cost = _validate_usage_cost(probe_res.get("usage_cost", "unknown"), stage_name)
+                        except CodeSenseiError:
+                            probe_err = "probe_output_invalid"
+                    if probe_err is None and not settlement_only:
+                        try:
                             probe_finish = _finish_reason(probe_res, "completed", allowed=_RECORDED_TERMINALS)
                             validated_out = _normalize_and_validate_stage_output(
-                                stage_name, probe_res["output"],
+                                stage_name, probe_res.get("output"),
                                 output_schema=ADVISORY_OUTPUT_WIRE_SCHEMA if advisory_spec is not None else None,
                             )
                             if advisory_spec is not None:
                                 screen_sensitive(validated_out)
-                            validated_route = _validate_observed_route(probe_res.get("observed_route", "unknown"), stage_name)
-                            validated_cost = _validate_usage_cost(probe_res.get("usage_cost", "unknown"), stage_name)
+                            validated_route = _validate_observed_route(
+                                probe_res.get("observed_route", "unknown"), stage_name,
+                            )
                         except CodeSenseiError:
-                            probe_err = "probe_output_invalid"
+                            if integrated_reconciliation:
+                                settle_without_output = True
+                            else:
+                                probe_err = "probe_output_invalid"
                     if probe_err is not None:
                         _ckpt_record(
                             store,
@@ -5513,6 +6280,70 @@ def reconcile_staged_workflow(
                             "new_handoffs": 0,
                             "reconciled": False,
                         }
+                    if protected_reconciliation:
+                        provider = stage_providers[stage_name]
+                        if type(validated_cost) is dict and validated_cost.get("provider") == provider:
+                            counts = validated_cost.get("usage", {})
+                            validated_cost = {
+                                "provider": provider,
+                                "total_cost_usd": validated_cost.get("total_cost_usd", "unknown"),
+                                "usage": {key: counts[key] for key in (
+                                    "input_tokens", "output_tokens", "total_tokens",
+                                    "cached_input_tokens", "reasoning_tokens",
+                                ) if key in counts},
+                            }
+                        else:
+                            validated_cost = "unknown"
+                    if integrated_reconciliation and isinstance(exp_op_id, str):
+                        ledger = store.setting(ledger_key(run_id))
+                        attempts = ledger.get("attempts") if type(ledger) is dict else None
+                        op_digest = hashlib.sha256(exp_op_id.encode("utf-8")).hexdigest()
+                        ledger_conflict = type(attempts) is not list
+                        matched_row = False
+                        if not ledger_conflict:
+                            for row in attempts:
+                                if type(row) is not dict:
+                                    ledger_conflict = True
+                                    break
+                                if row.get("operation") == op_digest:
+                                    matched_row = True
+                                    if row.get("state") not in {"in_flight", "unknown", "acknowledged"}:
+                                        ledger_conflict = True
+                                        break
+                        if not matched_row:
+                            ledger_conflict = True
+                        if ledger_conflict:
+                            return {
+                                "state": "held",
+                                "status": "held",
+                                "run_id": run_id,
+                                "operation_key": operation_key,
+                                "held_stage": stage_key,
+                                "native_operation_id": exp_op_id,
+                                "acknowledgment_state": entry.get("acknowledgment_state", "unknown"),
+                                "next_safe_action": "hold",
+                                "reason": "provider_contract_ledger_conflict",
+                                "new_model_calls": 0,
+                                "new_checks": 0,
+                                "new_builds": 0,
+                                "new_handoffs": 0,
+                                "reconciled": False,
+                            }
+                    if settle_without_output:
+                        # Keep the confirmed effect and usage without a reusable output.
+                        stages[stage_key] = _ckpt_record(
+                            store, journal, stage_key,
+                            workspace_stage_id=entry.get("workspace_stage_id", f"code:{stage_key}"),
+                            acknowledgment_state="acknowledged", execution_state="completed",
+                            effect_certainty="confirmed", next_safe_action="hold",
+                            native_operation_id=exp_op_id, dispatched=True,
+                            counter_inc={"model_calls": raw_calls},
+                            extra={"calls": raw_calls, "usage_cost": validated_cost},
+                            drop_keys=("reason", "wire_blob_sha", "completion_digest", "finish_reason", "observed_route"),
+                        )
+                        if not protected_reconciliation and isinstance(exp_op_id, str):
+                            reconcile_original(store, run_id, exp_op_id, not_sent=False, usage=validated_cost)
+                        continue
                     wire_sha = store.put_blob(stage_wire_bytes(validated_out), media_type="application/json")["sha256"]
                     entry = _ckpt_record(
                         store,
@@ -5540,6 +6371,8 @@ def reconcile_staged_workflow(
                         drop_keys=("reason",),
                     )
                     stages[stage_key] = entry
+                    if integrated_reconciliation and isinstance(exp_op_id, str):
+                        reconcile_original(store, run_id, exp_op_id, not_sent=False, usage=validated_cost)
                 else:
                     _ckpt_record(
                         store,
@@ -5554,7 +6387,7 @@ def reconcile_staged_workflow(
                         dispatched=True,
                         extra={"reason": "original_provider_status_unknown"},
                     )
-                    if sensei_dir is not None and workspace_run_namespace is not None:
+                    if not protected_reconciliation and sensei_dir is not None and workspace_run_namespace is not None:
                         from .workspace_checkpoint import export_code_run_to_workspace
                         export_code_run_to_workspace(
                             sensei_dir,
@@ -5599,6 +6432,30 @@ def reconcile_staged_workflow(
                         "reconciled": False,
                     }
 
+            if integrated_reconciliation:
+                # Reapply already validated native observations if the original
+                # reconciler stopped between its checkpoint and usage write.
+                for entry in stages.values():
+                    operation = entry.get("native_operation_id")
+                    if not isinstance(operation, str):
+                        continue
+                    if entry["acknowledgment_state"] == "not_sent":
+                        reconcile_original(store, run_id, operation, not_sent=True)
+                    elif entry["acknowledgment_state"] in {"receipt_staged", "acknowledged"} and entry.get("calls") == 1:
+                        reconcile_original(store, run_id, operation, not_sent=False, usage=entry.get("usage_cost", "unknown"))
+            if settlement_only:
+                return {
+                    "state": "held", "status": "held", "run_id": run_id, "operation_key": operation_key,
+                    "next_safe_action": "hold",
+                    "reason": ("outbound_privacy_recovery_required" if protected_reconciliation
+                               else "provider_contract_reconcile_original"),
+                    "new_model_calls": 0, "new_checks": 0, "new_builds": 0, "new_handoffs": 0,
+                    "reconciled": True,
+                }
+
+            if original_context_mode is None:
+                return held_checkpoint("context_selection_mode_unrecorded")
+
             before_counters = dict(journal.get("counters") or {})
             res = _run_staged_workflow(
                 store,
@@ -5624,6 +6481,8 @@ def reconcile_staged_workflow(
                 _checkpoint_hook=_checkpoint_hook,
                 _reconcile_ctx={"stages": stages},
                 _resolved_workflow=resolved_workflow,
+                context_checkpoint=context_checkpoint if selected_context is None else None,
+                selected_context=selected_context,
             )
             after_counters = dict((store.setting(_ckpt_key(run_id)) or {}).get("counters") or {})
             res["reconciled"] = True
@@ -5636,3 +6495,12 @@ def reconcile_staged_workflow(
             if reconcile_lock_doc is not None:
                 with store.transaction() as db:
                     db.execute("DELETE FROM settings WHERE name=? AND document=?", (reconcile_lock_key, reconcile_lock_doc))
+
+
+@wraps(_reconcile_staged_workflow)
+def reconcile_staged_workflow(store: Any, *, run_id: str, **kwargs: Any) -> dict[str, Any]:
+    run_id = _uuid_str(run_id, "run_id")
+    result = _reconcile_staged_workflow(store, run_id=run_id, **kwargs)
+    if result.get("replayed"):
+        return _release_staged_replay(store, run_id, result)
+    return result

@@ -6,6 +6,7 @@ descendant cessation, independent acceptance or permission to retry.
 """
 from __future__ import annotations
 
+from contextlib import closing
 import hashlib
 import json
 import os
@@ -16,13 +17,17 @@ import time
 import uuid
 
 from .artifact_io import read_regular, _parent, _unchanged_directories
+from . import configured_selection
 from .errors import CodeSenseiError
-from .local_provider_artifacts import _blob, proposal_shapes, validate_response
+from .local_provider_artifacts import _projected_git_objects, proposal_shapes, validate_response
 from .local_sanitizer import privacy_task
+from .outbound_privacy import refuse_opaque_outbound
+from .provider_contracts import refuse_unintegrated_provider
 from .local_provider_capture import PrivateCapture
 from .local_provider_contract import ProviderLimits
-from .local_provider_tasks import (MAX_WRITABLE_PATHS, TASK_DEFAULTS, codex_git_entry_floor,
-                                   prepare_task, render_prompt, task_limits_for, verify_task)
+from .local_provider_tasks import (MAX_WRITABLE_PATHS, TASK_DEFAULTS, _selected_intent, codex_git_entry_floor,
+                                   cross_mode_intent, prepare_task, render_prompt, task_limits_for,
+                                   validate_plan, verify_task)
 from .process import ProcessBoundaryError, fingerprint, minimal_environment, run_bounded
 from .sanitization import SANITIZATION_MODES, SanitizationSession
 from .store import identifier, key_check, now
@@ -185,11 +190,13 @@ def _observe_request(config, request, *, session, mode, measurements=None):
     if type(request) is not dict:
         _fail("provider_task_invalid", "Supply a scoped repository task request.")
     required = {"repository", "base_commit", "task", "writable_paths"}
-    optional = {"read_paths", "artifact_format", "sanitization_mode", "task_limits"}
+    optional = {"read_paths", "artifact_format", "sanitization_mode", "task_limits", "context_selection"}
     if not required <= set(request) or set(request) - required - optional:
         _fail("provider_task_invalid", "Declare repository, base, task and writable paths; reference paths remain read-only.")
     if "task_limits" in request:
         task_limits_for(request)
+    if "context_selection" in request and type(request["context_selection"]) is not dict:
+        _fail("provider_selection_invalid", "Select a versioned context request and manifest or omit selection.")
     sanitization_mode = _resolve_sanitization_mode(request, mode)
     inner = config["adapter_configuration"]
     return prepare_task(request["repository"], base_commit=request["base_commit"], task=request["task"],
@@ -198,41 +205,7 @@ def _observe_request(config, request, *, session, mode, measurements=None):
         writable_paths=request["writable_paths"], read_paths=request.get("read_paths", []),
         artifact_format=request.get("artifact_format", "file-replacements/1"),
         sanitization_mode=sanitization_mode, sanitization_session=session, task_limits=request.get("task_limits"),
-        _measurements=measurements)
-
-
-def _projected_git_objects(files):
-    """Return distinct (blob_oids, tree_oids) for the projected Git snapshot."""
-    entries = {"": []}
-    subdirs = {"": set()}
-    blobs = set()
-    for path, snapshot in files.items():
-        oid = _blob(snapshot["content"].encode("utf-8"))
-        blobs.add(oid)
-        parent, _, name = path.rpartition("/")
-        raw_name = name.encode("utf-8")
-        entries.setdefault(parent, []).append(
-            (raw_name, snapshot["git_mode"].encode("ascii"), raw_name, oid)
-        )
-        while parent:
-            grandparent, _, dirname = parent.rpartition("/")
-            entries.setdefault(parent, [])
-            subdirs.setdefault(parent, set())
-            subdirs.setdefault(grandparent, set()).add((dirname, parent))
-            parent = grandparent
-    tree_oid_by_dir = {}
-    trees = set()
-    for directory in sorted(entries, key=lambda item: (bool(item), item.count("/")), reverse=True):
-        children = entries[directory]
-        for dirname, child_path in subdirs.get(directory, ()):
-            raw_name = dirname.encode("utf-8")
-            children.append((raw_name + b"/", b"40000", raw_name, tree_oid_by_dir[child_path]))
-        body = b"".join(mode + b" " + name + b"\0" + bytes.fromhex(oid)
-                        for _, mode, name, oid in sorted(children))
-        oid = hashlib.sha1(b"tree " + str(len(body)).encode("ascii") + b"\0" + body).hexdigest()
-        tree_oid_by_dir[directory] = oid
-        trees.add(oid)
-    return blobs, trees
+        context_selection=request.get("context_selection"), _measurements=measurements)
 
 
 def _workspace_entry_floor(plan, *, limit=None):
@@ -428,6 +401,8 @@ def budget(store, provider, *, request):
             "effective_timeout_ceiling_seconds": min(limits.attempt_seconds, native_timeout or limits.attempt_seconds),
             "plan_digest": plan["digest"], "intent_digest": plan["intent_digest"],
             "prompt_bytes": len(prompt), "limits": limits.to_dict(),
+            **({"selection": {"digest": plan["selection"]["selection_digest"], "native_dispatch": "unsupported"}}
+               if plan["format"] == configured_selection.PLAN_FORMAT else {}),
             "response_fit_guaranteed": False, "input_echo_contract": "unknown",
             "sanitization": session.report()}
 
@@ -448,17 +423,99 @@ def _event(store, record, root, state, **values):
     return value
 
 
-def _claim(store, record, plan):
+def _require_available_claim(store, plan, *, task):
     key = "configured-provider-claim:" + plan["intent_digest"]
+    mode = "selected" if plan["format"] == configured_selection.PLAN_FORMAT else "legacy"
+    task_digest = digest({"task": task})
+    mode_key = "configured-provider-mode-claim:" + cross_mode_intent(plan, task_digest)
+    prior = store.setting(mode_key)
+    if (store.setting(key) is not None
+            or prior is not None and (type(prior) is not dict or prior.get("mode") != mode
+                                     or prior.get("format") != "configured-provider-mode-claim/1")
+            or mode == "legacy" and store.setting(
+                "configured-provider-claim:" + _selected_intent(plan, task_digest)) is not None):
+        _fail("provider_already_submitted", "This logical task has a consumed or uncertain claim; inspect it without redispatch.")
+    return key, mode_key, mode, prior
+
+
+def _check_retained_legacy_claims(store, plan, *, deadline_ms):
+    """Match older claims from their checked plan without reading excluded Git inputs."""
+    task_digests = {plan["selection"]["task_digest"], digest({"task": plan["task"]})}
+    intents = {cross_mode_intent(plan, task_digest) for task_digest in task_digests}
+    mode_by_intent: dict[str, set[str]] = {}
+    mode_rows = store.db.execute(
+        "SELECT name, document FROM settings WHERE name >= 'configured-provider-mode-claim:' "
+        "AND name < 'configured-provider-mode-claim;'"
+    )
+    with closing(mode_rows):
+        for name, document in mode_rows:
+            entry = loads(document)
+            if (type(entry) is dict and entry.get("format") == "configured-provider-mode-claim/1"
+                    and entry.get("mode") in {"legacy", "selected"}
+                    and type(entry.get("intent_digest")) is str):
+                mode_key = name.removeprefix("configured-provider-mode-claim:")
+                mode_by_intent.setdefault(entry["intent_digest"], set()).add(mode_key)
+    rows = store.db.execute(
+        "SELECT document FROM settings WHERE name >= 'configured-provider-claim:' "
+        "AND name < 'configured-provider-claim;'"
+    )
+    with closing(rows):
+        for (document,) in rows:
+            if time.time() * 1000 >= deadline_ms:
+                _fail("provider_deadline_expired", "The reserved deadline expired while checking retained claims.")
+            claim = loads(document)
+            if claim["remote_usage"] != "unknown":
+                continue
+            record = store.setting("provider-run:" + claim["run_id"])
+            if type(record) is not dict or record.get("run_id") != claim["run_id"] or record.get("digest") != digest(record):
+                _fail("provider_history_conflict", "A retained native claim has no owner record.")
+            if (record.get("provider"), record.get("backend")) != (plan["provider"], plan["backend"]):
+                continue
+            if (claim["plan_digest"], claim["intent_digest"]) != (record.get("request_digest"), record.get("intent_digest")):
+                _fail("provider_history_conflict", "The retained native owner and claim disagree.")
+            try:
+                raw = read_regular(record["control_root"], "plan.json", max_bytes=MAX_DOCUMENT_BYTES,
+                                   private=True, expected_mode=0o400)
+            except CodeSenseiError:
+                control = Path(record["control_root"])
+                try:
+                    os.lstat(control)
+                    os.lstat(control / "plan.json")
+                except FileNotFoundError:
+                    recorded_intents = mode_by_intent.get(claim["intent_digest"])
+                    if recorded_intents:
+                        if recorded_intents & intents:
+                            _fail("provider_already_submitted",
+                                  "This logical task already has a retained native claim.")
+                        continue
+                raise
+            historical = validate_plan(loads(raw))
+            if canonical_bytes(historical) != raw or (historical["digest"], historical["intent_digest"]) != (
+                claim["plan_digest"], claim["intent_digest"]
+            ):
+                _fail("provider_history_conflict", "The retained native plan and claim disagree.")
+            observed = cross_mode_intent(historical, digest({"task": historical["task"]}))
+            if observed in intents:
+                _fail("provider_already_submitted", "This logical task already has a retained native claim.")
+    if time.time() * 1000 >= deadline_ms:
+        _fail("provider_deadline_expired", "The reserved deadline expired while checking retained claims.")
+
+
+def _claim(store, record, plan, *, task):
     with store.transaction() as db:
-        if store.setting(key) is not None:
-            _fail("provider_already_submitted", "This logical task has a consumed or uncertain claim; inspect it without redispatch.")
+        key, mode_key, mode, prior = _require_available_claim(store, plan, task=task)
         db.execute("INSERT INTO settings VALUES (?,?)", (key, canonical_bytes({
             "format": "configured-provider-claim/1", "run_id": record["run_id"],
             "plan_digest": plan["digest"], "intent_digest": plan["intent_digest"],
             "configuration_digest": record["configuration_digest"],
-            "reserved_controller_submissions": 1, "remote_usage": "unknown",
+            "reserved_controller_submissions": 1,
+            "remote_usage": "not_sent" if record.get("fixture_only") is True else "unknown",
             "automatic_retry_allowed": False}).decode()))
+        if prior is None:
+            db.execute("INSERT INTO settings VALUES (?,?)", (mode_key, canonical_bytes({
+                "format": "configured-provider-mode-claim/1", "mode": mode,
+                "intent_digest": plan["intent_digest"],
+            }).decode()))
 
 
 def _cancelled(store, record, control):
@@ -536,6 +593,8 @@ def run(store, provider, *, request, output=None, _run_id=None, _admit=None, _de
         _sanitization_backend=None, _sanitization_session=None, _sanitization_mode=None, _restriction_hook=None,
         _route_configuration_digest=None):
     """Internal reserved runs supply a UUID, an idempotent gate and a UTC epoch-ms deadline together."""
+    refuse_unintegrated_provider()
+    refuse_opaque_outbound()
     if any(value is not None for value in (_run_id, _admit, _deadline_ms)):
         try:
             valid = str(uuid.UUID(_run_id, version=4)) == _run_id
@@ -578,11 +637,12 @@ def run(store, provider, *, request, output=None, _run_id=None, _admit=None, _de
         _admit(config, plan)
     # Dispatch the exact bytes measured during this fresh preparation.
     prompt, = rendered
+    if plan["format"] == configured_selection.PLAN_FORMAT:
+        _fail("provider_selection_transport_unsupported", "Selected native dispatch requires proven tool visibility.")
     limits = ProviderLimits.from_dict(config["limits"])
     _check_executables(config)
     # Budget or artifact-format changes do not create fresh dispatch authority.
-    if store.setting("configured-provider-claim:" + plan["intent_digest"]) is not None:
-        _fail("provider_already_submitted", "This logical task already has a claim; inspect the prior run.")
+    _require_available_claim(store, plan, task=request["task"])
     if output is None:
         parent = store.root / "provider-output"
         parent.mkdir(mode=0o700, exist_ok=True)
@@ -663,7 +723,7 @@ def run(store, provider, *, request, output=None, _run_id=None, _admit=None, _de
             _fail("provider_deadline_expired", "The local deadline expired during preparation; no provider submission was claimed.")
         if _admit is not None:
             _admit(config, plan)
-        _claim(store, record, plan)
+        _claim(store, record, plan, task=request["task"])
         claimed = True
         record = _event(store, record, root, "starting", controller_submissions=1, remote_usage="unknown",
                         sanitization=sanitization_session.report(), **workspace_observation)
@@ -878,8 +938,12 @@ def _reserved_result(store, reservation, key, payload, provider, *, retain, expe
         if (result.get("provider") != provider or result["configuration_digest"] != reservation["configuration_digest"]
                 or result.get("request_digest") != reservation["plan_digest"]):
             _fail("provider_history_conflict", "The reserved run and native event disagree.", uncertain=True)
-        if result["state"] in {"proposal_ready", "failed", "blocked"}:
+        if result["state"] in {"proposal_ready", "fixture_proposal_ready", "failed", "blocked"}:
             result.pop("runtime_observation")
+            if result.get("fixture_only") is True and any(item is None for item in expected):
+                _fail("provider_approval_mismatch", "Use both original digests to read the selected fixture.")
+            if result["state"] == "fixture_proposal_ready":
+                configured_selection.verify_fixture_result(store, result)
             if result["state"] == "proposal_ready":
                 from .provider_evidence import retained_proposal, validated_proposal
                 read = retained_proposal if retain else validated_proposal
@@ -939,6 +1003,8 @@ def run_once(store, provider, *, request, output, key,
     if previous is not None:
         return _reserved_result(store, previous, key, payload, provider, retain=_autofix is None,
                                 expected=expected, handoff_digest=handoff_digest, autofix_digest=subject)
+    refuse_unintegrated_provider()
+    refuse_opaque_outbound()
     sanitization_mode = _resolve_sanitization_mode(request, _sanitization_mode)
     config = _configuration(store, provider)
     if _route_configuration_digest is not None and config["digest"] != _route_configuration_digest:
@@ -950,6 +1016,7 @@ def run_once(store, provider, *, request, output, key,
             backend=_sanitization_backend,
             restriction_hook=_restriction_hook,
         )
+    rendered = [] if type(request) is dict and "context_selection" in request else None
     plan = prepare(
         store,
         provider,
@@ -958,15 +1025,28 @@ def run_once(store, provider, *, request, output, key,
         _sanitization_session=sanitization_session if sanitization_mode == "sanitize-and-continue" else None,
         _sanitization_mode=sanitization_mode,
         _route_configuration_digest=_route_configuration_digest,
+        _prompt_out=rendered,
     )
+    exchange = None
+    fixture_deadline = None
+    if plan["format"] == configured_selection.PLAN_FORMAT:
+        exchange = configured_selection.require_fixture(config, plan, independent=_autofix is None and handoff_digest is None)
+        if any(item is None for item in expected):
+            _fail("provider_approval_mismatch", "A selected fixture requires both prepared and configured digests.")
+        _check_approval(expected, plan["digest"], config["digest"], reserved=False)
+        fixture_deadline = int(time.time() * 1000) + 1000 * config["limits"]["attempt_seconds"]
+
     with store.transaction() as db:
         previous = store.setting(name)
         if previous is None:
             _check_handoff(handoff_digest, expected, None)
             _check_approval(expected, plan["digest"], config["digest"], reserved=False)
+            _require_available_claim(store, plan, task=request["task"])
+            if exchange is not None:
+                _check_retained_legacy_claims(store, plan, deadline_ms=fixture_deadline)
             reservation = {"operation_key": key, "payload_digest": payload, "run_id": identifier(),
                            "configuration_digest": config["digest"], "plan_digest": plan["digest"],
-                           "deadline_ms": int(time.time() * 1000) + 1000 * config["limits"]["attempt_seconds"]}
+                           "deadline_ms": fixture_deadline or int(time.time() * 1000) + 1000 * config["limits"]["attempt_seconds"]}
             if handoff_digest is not None:
                 reservation["handoff_digest"] = handoff_digest
             if _autofix is not None:
@@ -989,6 +1069,12 @@ def run_once(store, provider, *, request, output, key,
         if _autofix is not None:
             _autofix.admit(store, reservation, current_plan)
 
+    if exchange is not None:
+        prompt, = rendered
+        return configured_selection.run_fixture(
+            store, config, plan, prompt, request=request, output=output, run_id=reservation["run_id"],
+            deadline_ms=reservation["deadline_ms"], admit=admit, mode=sanitization_mode, exchange=exchange,
+        )
     return run(store, provider, request=request, output=output, _run_id=reservation["run_id"],
                _deadline_ms=reservation["deadline_ms"], _admit=admit,
                _sanitization_backend=_sanitization_backend,

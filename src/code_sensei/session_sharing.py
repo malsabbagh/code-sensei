@@ -26,7 +26,7 @@ import json
 import os
 from pathlib import Path
 import re
-from typing import Any, Iterator, Literal, Mapping, Sequence
+from typing import Any, Callable, Iterator, Literal, Mapping, Sequence
 import uuid
 
 try:
@@ -36,11 +36,21 @@ except ImportError:  # pragma: no cover - Windows fallback
 
 from .execution_modes import base_disclosure, redact_secrets, refuse
 from .paths import safe_relative
+from .errors import CodeSenseiError
+from .outbound_privacy import (
+    VerifiedPacket,
+    bind_privacy_task,
+    privacy_enabled,
+    project_packet,
+    refuse_opaque_outbound,
+    verify_packet,
+)
 from .sanitization import SanitizationSession, sanitize_outbound_call
-from .validation import digest, screen_sensitive
+from .validation import MAX_DOCUMENT_BYTES, canonical_bytes, digest, loads_stage_wire, screen_sensitive, stage_wire_bytes
 
 ShareMode = Literal["native-continuation", "sanitized-handoff"]
 ContentKind = Literal["artifact", "summary", "sanitized_context", "native_session"]
+_MAX_EXPORT_AUTHORIZATION_CHECKS = 3
 
 RETRACTION_DISCLOSURE = (
     "Revocation prevents subsequent authorized access; it does not retract copies already delivered to an authorized destination."
@@ -57,6 +67,13 @@ def _parse_utc(value: str, field_name: str) -> datetime:
     if parsed.utcoffset() is None or parsed.utcoffset().total_seconds() != 0:
         refuse("execution_sharing_unauthorized", f"{field_name} must use UTC offset zero.")
     return parsed
+
+
+def _require_export_unexpired(expires_at: datetime | None, now_utc: datetime | None) -> None:
+    if expires_at is not None:
+        current = datetime.now(timezone.utc) if now_utc is None else now_utc
+        if current >= expires_at:
+            refuse("execution_sharing_unauthorized", "Session sharing grant has expired.")
 
 
 @dataclass(frozen=True, slots=True)
@@ -196,14 +213,13 @@ class SharingLedger:
         self._ledger_path = Path(ledger_path) if ledger_path is not None else None
         self._entries: list[LedgerEntry] = []
         self._revoked: dict[str, dict[str, str]] = {}
-        if self._ledger_path is not None and self._ledger_path.exists():
-            self._load()
+        self._refresh()
 
-    def _load(self) -> None:
-        assert self._ledger_path is not None
+    def _load(self) -> tuple[list[LedgerEntry], dict[str, dict[str, str]]]:
+        if self._ledger_path is None or not self._ledger_path.exists():
+            return self._entries, self._revoked
         raw = json.loads(self._ledger_path.read_text(encoding="utf-8"))
-        self._revoked = dict(raw.get("revoked", {}))
-        self._entries = [
+        entries = [
             LedgerEntry(
                 entry_id=item["entry_id"],
                 event=item["event"],
@@ -219,6 +235,7 @@ class SharingLedger:
             )
             for item in raw.get("entries", [])
         ]
+        return entries, dict(raw.get("revoked", {}))
 
     def _persist(self) -> None:
         if self._ledger_path is None:
@@ -240,25 +257,63 @@ class SharingLedger:
         os.replace(tmp_path, self._ledger_path)
 
     def _refresh(self) -> None:
-        if self._ledger_path is not None and self._ledger_path.exists():
-            self._load()
+        self._entries, self._revoked = self._load()
+
+    def _generation(self) -> tuple[int, int, int, int, int] | None:
+        if self._ledger_path is None:
+            return None
+        try:
+            info = self._ledger_path.stat()
+        except FileNotFoundError:
+            return None
+        return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
     @contextmanager
-    def _locked(self) -> Iterator[None]:
+    def _locked(self, *, blocking: bool = True) -> Iterator[bool]:
         if self._ledger_path is None or _fcntl is None:
-            yield
+            yield True
             return
         self._ledger_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         lock_path = self._ledger_path.with_suffix(self._ledger_path.suffix + ".lock")
         fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
         try:
-            _fcntl.flock(fd, _fcntl.LOCK_EX)
+            operation = _fcntl.LOCK_EX if blocking else _fcntl.LOCK_EX | _fcntl.LOCK_NB
             try:
-                yield
+                _fcntl.flock(fd, operation)
+            except BlockingIOError:
+                if blocking:
+                    raise
+                yield False
+                return
+            try:
+                yield True
             finally:
                 _fcntl.flock(fd, _fcntl.LOCK_UN)
         finally:
             os.close(fd)
+
+    @contextmanager
+    def _lock_for_export(
+        self, grant_id: str, verified: VerifiedPacket, packet: dict[str, Any],
+        *, expires_at: datetime | None, now_utc: datetime | None,
+    ) -> Iterator[None]:
+        for _ in range(_MAX_EXPORT_AUTHORIZATION_CHECKS):
+            with self._locked():
+                self._refresh()
+                if grant_id in self._revoked:
+                    refuse("execution_sharing_unauthorized", "Session sharing grant has been revoked.")
+                _require_export_unexpired(expires_at, now_utc)
+                generation = self._generation()
+            # The authorizer can write to this ledger. Confirm outside the lock
+            # and retry any wait or change before using the refreshed state.
+            verified.confirm(packet)
+            with self._locked(blocking=False) as acquired:
+                if acquired and self._generation() == generation:
+                    verified.require_open()
+                    yield
+                    return
+            _require_export_unexpired(expires_at, now_utc)
+        refuse("execution_sharing_unauthorized", "Session sharing ledger could not be stabilized for export.")
 
     def record(
         self,
@@ -273,36 +328,55 @@ class SharingLedger:
         reason: str | None = None,
         retraction_note: str | None = None,
         _refresh_first: bool = True,
+        _export_expires_at: datetime | None = None,
+        _now_utc: datetime | None = None,
+        _prepare_export: Callable[[LedgerEntry], tuple[VerifiedPacket, dict[str, Any]] | None] | None = None,
     ) -> LedgerEntry:
-        with self._locked():
-            if _refresh_first:
+        entry_id = str(uuid.uuid4())
+        selected_digests = tuple(content_digests)
+        body = {
+            "entry_id": entry_id,
+            "event": event,
+            "grant_id": grant_id,
+            "source_session_id": source_session_id,
+            "destination": destination,
+            "owner": owner,
+            "content_digests": list(selected_digests),
+            "timestamp": timestamp,
+            "reason": reason,
+            "retraction_note": retraction_note,
+        }
+        entry = LedgerEntry(
+            entry_id=entry_id,
+            event=event,
+            grant_id=grant_id,
+            source_session_id=source_session_id,
+            destination=destination,
+            owner=owner,
+            content_digests=selected_digests,
+            timestamp=timestamp,
+            reason=reason,
+            retraction_note=retraction_note,
+            entry_digest=digest(body),
+        )
+        # Screen the candidate receipt before taking the writer lock.
+        prepared = (
+            _prepare_export(entry) if event == "exported" and _prepare_export is not None else None
+        )
+        lock = self._locked() if prepared is None else self._lock_for_export(
+            grant_id, *prepared, expires_at=_export_expires_at, now_utc=_now_utc,
+        )
+        with lock:
+            if prepared is None and (_refresh_first or event == "exported"):
                 self._refresh()
-            entry_id = str(uuid.uuid4())
-            body = {
-                "entry_id": entry_id,
-                "event": event,
-                "grant_id": grant_id,
-                "source_session_id": source_session_id,
-                "destination": destination,
-                "owner": owner,
-                "content_digests": list(content_digests),
-                "timestamp": timestamp,
-                "reason": reason,
-                "retraction_note": retraction_note,
-            }
-            entry = LedgerEntry(
-                entry_id=entry_id,
-                event=event,
-                grant_id=grant_id,
-                source_session_id=source_session_id,
-                destination=destination,
-                owner=owner,
-                content_digests=tuple(content_digests),
-                timestamp=timestamp,
-                reason=reason,
-                retraction_note=retraction_note,
-                entry_digest=digest(body),
-            )
+            if event == "exported":
+                if grant_id in self._revoked:
+                    refuse("execution_sharing_unauthorized", "Session sharing grant has been revoked.")
+                if prepared is not None:
+                    verified, packet = prepared
+                    if stage_wire_bytes(packet) != verified.wire:
+                        refuse("outbound_privacy_changed", "Outbound privacy verification refused the operation.")
+                _require_export_unexpired(_export_expires_at, _now_utc)
             self._entries.append(entry)
             self._persist()
             return entry
@@ -351,16 +425,16 @@ class SharingLedger:
             return entry
 
     def is_revoked(self, grant_id: str) -> bool:
-        self._refresh()
-        return grant_id in self._revoked
+        _, revoked = self._load()
+        return grant_id in revoked
 
     @property
     def durable(self) -> bool:
         return self._ledger_path is not None and _fcntl is not None
 
     def entries(self) -> tuple[LedgerEntry, ...]:
-        self._refresh()
-        return tuple(self._entries)
+        entries, _ = self._load()
+        return tuple(entries)
 
 
 class SessionOwnershipRegistry:
@@ -501,6 +575,7 @@ def export_selected(
 
     # Strict separation: same-CLI native continuation vs sanitized cross-CLI handoff.
     if grant.mode == "native-continuation":
+        refuse_opaque_outbound()
         if sanitize_and_continue:
             refuse(
                 "execution_native_continuation_unsupported",
@@ -518,6 +593,8 @@ def export_selected(
                 "Sanitized cross-CLI handoff forbids native_session payloads; select sanitized artifacts/context only.",
             )
 
+    bind_privacy_task("session-handoff", grant.grant_id)
+    privacy_required = privacy_enabled()
     active_sanitizer: SanitizationSession | None = None
     if sanitize_and_continue:
         active_sanitizer = sanitization_session or SanitizationSession(
@@ -552,7 +629,12 @@ def export_selected(
             actual_sha = hashlib.sha256(raw).hexdigest()
             if actual_sha != item.sha256:
                 refuse("execution_sharing_unauthorized", "Selected artifact SHA-256 digest does not match the grant.")
-            text = raw.decode("utf-8", "strict")
+            try:
+                text = raw.decode("utf-8", "strict")
+            except UnicodeDecodeError:
+                if not privacy_enabled():
+                    raise
+                refuse("outbound_privacy_unavailable", "Selected attachment is not UTF-8 text.")
             if active_sanitizer is not None:
                 sanitized = active_sanitizer.sanitize_text(
                     text,
@@ -574,44 +656,84 @@ def export_selected(
                 "size_bytes": len(raw),
                 "content": sanitized,
             })
+
+        result = {
+            "kind": "authorized_session_export",
+            "grant_id": grant.grant_id,
+            "mode": grant.mode,
+            "source_identity": asdict(grant.source_identity),
+            "target_cli": {"cli_name": target_cli_name, "cli_version": target_cli_version},
+            "destination": grant.destination,
+            "owner": grant.owner,
+            "retention_policy": grant.retention_policy,
+            "expires_at": grant.expires_at,
+            "consumer_starts_fresh_session": grant.mode == "sanitized-handoff",
+            "ownership_release_required": grant.mode == "native-continuation",
+            "content_sensitive": grant.mode == "native-continuation",
+            "ledger_durable": ledger.durable,
+            "credential_sharing": False,
+            "tool_approval": False,
+            "publication_authority": False,
+            "retraction_disclosure": RETRACTION_DISCLOSURE,
+            "items": exported_items,
+            **base_disclosure(),
+        }
+        if active_sanitizer is not None:
+            result["sanitization"] = active_sanitizer.report()
+        def prepare_export(entry: LedgerEntry) -> tuple[VerifiedPacket, dict[str, Any]] | None:
+            result.update(ledger_entry_id=entry.entry_id, ledger_entry_digest=entry.entry_digest)
+            if not privacy_required:
+                return None
+            sealed = _screen_export(result, secrets=secrets, allow_changes=sanitize_and_continue)
+            return sealed, result
+
+        ledger.record(
+            event="exported",
+            grant_id=grant.grant_id,
+            source_session_id=grant.source_identity.session_id,
+            destination=grant.destination,
+            owner=grant.owner,
+            content_digests=[item.sha256 for item in grant.selected_content],
+            timestamp=now_iso,
+            _export_expires_at=expires,
+            _now_utc=now_utc,
+            _prepare_export=prepare_export,
+        )
     except BaseException:
         if grant.mode == "native-continuation" and not already_owned_by_caller:
             ownership.release(grant.source_identity.session_id, worker_id)
         raise
 
-    entry = ledger.record(
-        event="exported",
-        grant_id=grant.grant_id,
-        source_session_id=grant.source_identity.session_id,
-        destination=grant.destination,
-        owner=grant.owner,
-        content_digests=[item.sha256 for item in grant.selected_content],
-        timestamp=now_iso,
-    )
-
-    result = {
-        "kind": "authorized_session_export",
-        "grant_id": grant.grant_id,
-        "mode": grant.mode,
-        "source_identity": asdict(grant.source_identity),
-        "target_cli": {"cli_name": target_cli_name, "cli_version": target_cli_version},
-        "destination": grant.destination,
-        "owner": grant.owner,
-        "retention_policy": grant.retention_policy,
-        "expires_at": grant.expires_at,
-        "consumer_starts_fresh_session": grant.mode == "sanitized-handoff",
-        "ownership_release_required": grant.mode == "native-continuation",
-        "content_sensitive": grant.mode == "native-continuation",
-        "ledger_durable": ledger.durable,
-        "credential_sharing": False,
-        "tool_approval": False,
-        "publication_authority": False,
-        "ledger_entry_id": entry.entry_id,
-        "ledger_entry_digest": entry.entry_digest,
-        "retraction_disclosure": RETRACTION_DISCLOSURE,
-        "items": exported_items,
-        **base_disclosure(),
-    }
-    if active_sanitizer is not None:
-        result["sanitization"] = active_sanitizer.report()
     return result
+
+
+def _screen_export(result: dict, *, secrets: Sequence[str | bytes], allow_changes: bool) -> VerifiedPacket:
+    destination = result["destination"]
+    items = result["items"]
+    contents = []
+    for item in items:
+        content = item["content"]
+        if item["kind"] == "sanitized_context" and content.lstrip().startswith(("{", "[")):
+            try:
+                wrapped = loads_stage_wire(b'{"content":' + content.encode("utf-8") + b"}")
+            except CodeSenseiError:
+                wrapped = {}
+            # The object-only loader also validates arrays through this wrapper.
+            # Any additional member means the attachment was not one JSON value.
+            if wrapped.keys() != {"content"}:
+                refuse("outbound_privacy_unavailable", "Selected attachment is not a bounded JSON document.")
+            content = wrapped["content"]
+        contents.append(content)
+    projected = project_packet({"contents": contents}, channel="session-handoff", destination=destination,
+                               allow_changes=allow_changes, max_bytes=MAX_DOCUMENT_BYTES)
+    verify_packet(projected, channel="session-handoff", destination=destination, max_bytes=MAX_DOCUMENT_BYTES)
+    for item, before, after in zip(items, contents, projected["contents"]):
+        if before != after:
+            item["content"] = after if type(after) is str else canonical_bytes(after).decode("utf-8")
+        if secrets and redact_secrets(item["content"], secrets=secrets) != item["content"]:
+            refuse("outbound_privacy_rejected", "The projected attachment still contains restricted text.")
+    screen_sensitive(result)
+    sealed = verify_packet(result, channel="session-handoff", destination=destination, max_bytes=MAX_DOCUMENT_BYTES)
+    if sealed is None:
+        refuse("outbound_privacy_unavailable", "Outbound privacy verification refused the operation.")
+    return sealed

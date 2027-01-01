@@ -52,6 +52,39 @@ class ReviewArchiveTests(unittest.TestCase):
 class QualificationShardTests(unittest.TestCase):
     """The final gate must fail closed when a shard result is incomplete."""
 
+    def test_component_checks_survive_installed_discovery_without_the_evaluator(self):
+        import test_context_components as component
+
+        root = Path(__file__).resolve().parents[1]
+        loader = unittest.TestLoader()
+        tests = loader.loadTestsFromModule(component)
+        native = sorted(case.id() for case in loader.loadTestsFromTestCase(component.OptionalComponentTests))
+        self.assertIn("test_context_components.OptionalComponentTests.test_required_directory_covers_all_pinned_files",
+                      native)
+        self.assertGreater(tests.countTestCases(), len(native))
+        with mock.patch.object(unittest.TestLoader, 'discover', return_value=tests):
+            self.assertEqual(self.shards.discover_inventory(root), native)
+        installed = root / 'installed-tests' / Path(component.__file__).name
+        with mock.patch.object(component, '__file__', str(installed)):
+            self.assertEqual(sorted(case.id() for case in loader.loadTestsFromModule(component)), native)
+
+    def test_dependency_comparison_runs_only_in_the_producer(self):
+        root = Path(__file__).resolve().parents[1]
+        name = 'test_context_qualification_dependencies'
+        path = root / 'tests' / (name + '.py')
+        spec = importlib.util.spec_from_file_location(name, path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        loader = unittest.TestLoader()
+        producer = loader.loadTestsFromModule(module)
+        self.assertGreater(producer.countTestCases(), 0)
+        with mock.patch.object(module, '__file__', str(root / 'installed-tests' / path.name)):
+            self.assertEqual(loader.loadTestsFromModule(module).countTestCases(), 0)
+        installed = 'test_example.InstalledTests.test_reader'
+        suite = unittest.TestSuite([producer, mock.Mock(**{'id.return_value': installed})])
+        with mock.patch.object(unittest.TestLoader, 'discover', return_value=suite):
+            self.assertEqual(self.shards.discover_inventory(root), [installed])
+
     def test_all_repository_behavior_tests_are_packaged_in_harness(self):
         root = Path(__file__).resolve().parents[1]
         inventory = auditor.load_inventory(root)
@@ -124,7 +157,7 @@ class QualificationShardTests(unittest.TestCase):
                 'package_snapshot_sha256': 'e' * 64, 'phases': [],
                 'qualification_inputs_sha256': q.harness_digest(producer),
                 'review_wheel_sha256': None if core else qualifier.REVIEW_SHA256,
-                'schedule': None if core else schedule, 'total_budget_seconds': 1500}
+                'schedule': None if core else schedule, 'total_budget_seconds': qualifier.QUALIFICATION_SECONDS}
             for phase in (['sample'] if core else ['inventory', 'sample', 'tests-0', 'tests-1']):
                 identity = {'phase': phase, 'artifact_sha256': 'b' * 64,
                     'harness_sha256': value['qualification_inputs_sha256'], 'lock_sha256': 'a' * 64,
@@ -153,7 +186,7 @@ class QualificationShardTests(unittest.TestCase):
             q.validate_lane(directory, binding, system, python, lane, seal=True, format_version=format_version)
 
     def paired_fixture(self, system='ubuntu-24.04', python='3.11', *, version=3):
-        names = ['inventory', 'sample'] + [f'tests-{i}' for i in range({3: 4, 4: 8}[version])]
+        names = ['inventory', 'sample'] + [f'tests-{i}' for i in range({3: 4, 4: 8, 5: 20}[version])]
         binding, producer, receipts = self.fixture(system, python)
         for mode, value in receipts.items():
             value['format_version'] = version
@@ -475,7 +508,7 @@ class QualificationFormat3Tests(unittest.TestCase):
     def test_four_batch_closed_schedule_and_version_faults_fail(self):
         ids = [f'test_{name}.C.test_x' for name in 'abcdefgh']
         schedule = qualifier.make_schedule(ids, format_version=3)
-        for version in (True, False, 1, 5, 3.0, 4.0, '3', '4', None):
+        for version in (True, False, 1, 6, 3.0, 4.0, 5.0, '3', '4', '5', None):
             with self.subTest(version=version), self.assertRaises(ValueError):
                 qualifier.make_schedule(ids, format_version=version)
         for fault in ('version', 'boolean', 'rule', 'missing', 'duplicate', 'order', 'digest', 'extra'):
@@ -612,6 +645,146 @@ class QualificationFormat4Tests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'third pair failed'):
             list(qualifier._ordered_phases(execute, format_version=4, core_only=False))
         self.assertCountEqual(seen, ['inventory', 'sample', *(f'tests-{i}' for i in range(6))])
+
+
+class QualificationFormat5Tests(unittest.TestCase):
+    def test_twenty_whole_modules_schedule_and_accounting(self):
+        names = [f'm{i:02d}' for i in range(40)]
+        groups = {name: [f'test_{name}.Cases.test_{i:02d}' for i in range(count)]
+                  for name, count in zip(names, range(40, 0, -1))}
+        ids = sum(groups.values(), [])
+        schedule = qualifier.make_schedule(list(reversed(ids)), format_version=5)
+        self.assertEqual(schedule['format_version'], 5)
+        self.assertEqual(schedule['rule'], 'whole-modules-count-desc-greedy-twenty-v5')
+        self.assertEqual(len(schedule['batches']), 20)
+        self.assertEqual(schedule['batches'], [groups[names[i]] + groups[names[-1 - i]] for i in range(20)])
+        qualifier.check_schedule(schedule, format_version=5)
+        for version in (2, 3, 4):
+            with self.assertRaises(ValueError):
+                qualifier.check_schedule(schedule, format_version=version)
+            old = qualifier.make_schedule(ids, format_version=version)
+            self.assertEqual(old['inventory_sha256'], schedule['inventory_sha256'])
+            with self.assertRaises(ValueError):
+                qualifier.check_schedule(old, format_version=5)
+        good = [{'test_ids': batch, 'outcomes': {i: 'passed' for i in batch},
+                 'skipped_platform_cases': []} for batch in schedule['batches']]
+        self.assertEqual(qualifier.validate_test_accounting(schedule, good, 'darwin'), (len(ids), []))
+        for bad in (good[:19], good + good[:1]):
+            with self.assertRaises(ValueError):
+                qualifier.validate_test_accounting(schedule, bad, 'darwin')
+
+    def test_pool_runs_without_lockstep_and_stops_admissions_on_failure(self):
+        # Verify batch 2 starts as soon as batch 1 finishes while batch 0 is still running.
+        batch0_release = threading.Event()
+        batch2_started = threading.Event()
+        started, active, lock = [], 0, threading.Lock()
+        peak = 0
+
+        def execute(phase, pair=None):
+            nonlocal active, peak
+            if phase in ('inventory', 'sample'):
+                return phase
+            with lock:
+                started.append(phase)
+                active += 1
+                peak = max(peak, active)
+            try:
+                if phase == 'tests-0':
+                    assert batch2_started.wait(5), 'pool blocked behind slow tests-0'
+                    batch0_release.set()
+                elif phase == 'tests-2':
+                    batch2_started.set()
+                    assert batch0_release.wait(5)
+                return phase
+            finally:
+                with lock:
+                    active -= 1
+
+        results = list(qualifier._ordered_phases(execute, format_version=5, core_only=False))
+        expected_phases = ['inventory', 'sample', *(f'tests-{i}' for i in range(20))]
+        self.assertEqual([name for name, _ in results], expected_phases)
+        self.assertEqual(peak, 2)
+        self.assertIn('tests-2', started)
+
+        seen, lock = [], threading.Lock()
+        def fail_on_10(phase, pair=None):
+            with lock:
+                seen.append(phase)
+            if phase == 'tests-10':
+                raise RuntimeError('batch 10 failed')
+            return phase
+
+        with self.assertRaisesRegex(RuntimeError, 'batch 10 failed'):
+            list(qualifier._ordered_phases(fail_on_10, format_version=5, core_only=False))
+        self.assertIn('tests-10', seen)
+        self.assertNotIn('tests-19', seen)
+
+    def test_pool_late_worker_sees_stop_under_gate_without_calling_execute(self):
+        # Force tests-0 to fail after tests-1 has been submitted and started waiting, before tests-1 calls execute.
+        tests1_started = threading.Event()
+        tests0_failed = threading.Event()
+        real_executor = qualifier.ThreadPoolExecutor
+        called = []
+        lock = threading.Lock()
+
+        class DelayedSecondSubmit:
+            def __init__(self, *args, **kwargs):
+                self._pool = real_executor(*args, **kwargs)
+
+            def __enter__(self):
+                self._pool.__enter__()
+                return self
+
+            def __exit__(self, *args):
+                return self._pool.__exit__(*args)
+
+            def submit(self, fn, name):
+                def wrapped(phase):
+                    if phase == 'tests-1':
+                        tests1_started.set()
+                        assert tests0_failed.wait(5), 'tests-0 never failed before delayed worker start'
+                    return fn(phase)
+                return self._pool.submit(wrapped, name)
+
+        def execute(phase, pair):
+            with lock:
+                called.append(phase)
+            if phase == 'tests-0':
+                assert tests1_started.wait(5), 'tests-1 wrapper never started before tests-0 stopped pool'
+                try:
+                    raise RuntimeError('primary pool failure')
+                finally:
+                    pair.stop(phase)
+                    tests0_failed.set()
+            return phase
+
+        with unittest.mock.patch.object(qualifier, 'ThreadPoolExecutor', DelayedSecondSubmit):
+            with self.assertRaisesRegex(RuntimeError, 'primary pool failure') as caught:
+                qualifier._run_pool(['tests-0', 'tests-1', 'tests-2'], execute, max_workers=2)
+        self.assertTrue(tests1_started.is_set())
+        self.assertEqual(called, ['tests-0'])
+        self.assertFalse(hasattr(caught.exception, 'qualification_secondary_errors'))
+
+    def test_format5_seal_and_aggregate_require_all_twenty_phases(self):
+        fixtures = QualificationShardTests()
+        fixtures.setUpClass()
+        q = fixtures.shards
+        profile = [('ubuntu-24.04', '3.11')]
+        binding, producer, receipts = fixtures.paired_fixture(version=5)
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            fixtures.write_lanes(root, binding, producer, receipts, format_version=5)
+            agg = q.aggregate(root, binding, profile, format_version=5)
+            self.assertEqual((agg['format_version'], agg['qualification_format_version']), (2, 5))
+            with self.assertRaises(ValueError):
+                q.aggregate(root, binding, profile, format_version=4)
+            lane = root / q.result_name(binding, *profile[0], 'sdist')
+            envelope = json.loads((lane / 'shard.json').read_text())
+            self.assertEqual((envelope['format_version'], envelope['qualification_format_version']), (2, 5))
+        bad = copy.deepcopy(receipts['wheel'])
+        bad['phases'].pop()
+        with self.assertRaises(ValueError):
+            q.validate_receipt(bad, producer, 'wheel', format_version=5)
 
 
 class QualificationPairTests(unittest.TestCase):

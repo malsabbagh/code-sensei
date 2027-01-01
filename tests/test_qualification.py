@@ -56,7 +56,7 @@ def example_receipt():
     raw = canonical_bytes(observation)
     ref = reference(raw)
     document = seal_versioned("qualification-receipt", {"receipt_id": "fixture-receipt", "producer_id": "fixture-qa", "subject": subject(),
-        "mode": "start", "evidence_level": "offline_fixture", "valid_from": "2026-01-01T00:00:00Z", "valid_until": "2027-01-01T00:00:00Z",
+        "mode": "start", "evidence_level": "offline_fixture", "valid_from": "2026-01-01T00:00:00Z", "valid_until": "2030-01-01T00:00:00Z",
         "results": [{"capability": "start", "outcome": "supported", "evidence_refs": [ref]}],
         "usage": {"input_tokens": None, "output_tokens": None, "cost_micro_usd": None}, "limitations": ["Synthetic fixture; no provider proof."]}, version="2.1")
     return document, {ref["sha256"]: raw, raw_ref["sha256"]: capture}
@@ -64,7 +64,7 @@ def example_receipt():
 
 def policy_for(receipt):
     approval = {"producer_id": receipt["producer_id"], "receipt_digest": receipt["digest"],
-                "valid_from": "2026-01-01T00:00:00Z", "valid_until": "2027-01-01T00:00:00Z"}
+                "valid_from": "2026-01-01T00:00:00Z", "valid_until": "2030-01-01T00:00:00Z"}
     approval["digest"] = hashlib.sha256(json.dumps(approval, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     return {"producers": [{"producer_id": receipt["producer_id"], "allowed_evidence_levels": ["offline_fixture"]}],
             "approvals": [approval], "revoked_receipt_digests": [], "revoked_approval_digests": [], "revoked_evidence_digests": []}
@@ -258,7 +258,7 @@ class QualificationTests(unittest.TestCase):
                 self.assertEqual(result["rejected_receipts"][0]["reason_code"], code)
         forged = reseal(receipt | {"receipt_id": "forged-under-known-producer"})
         self.assertEqual(run_case(forged, blobs, policy=policy).decision.to_dict()["rejected_receipts"][0]["reason_code"], "approval_missing")
-        for now in ("2025-12-31T23:59:59Z", "2027-01-01T00:00:00Z"):
+        for now in ("2025-12-31T23:59:59Z", "2030-01-01T00:00:00Z"):
             self.assertEqual(run_case(receipt, blobs, now=now).decision.to_dict()["rejected_receipts"][0]["reason_code"], "receipt_not_current")
 
     def test_missing_tampered_or_mismatched_raw_evidence_never_qualifies(self):

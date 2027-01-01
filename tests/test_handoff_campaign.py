@@ -64,7 +64,7 @@ def fixture():
             ref = {key:value for key,value in ref.items() if key!='path'}
             receipts.append(seal_versioned('qualification-receipt',{
                 'receipt_id':name+'-'+mode,'producer_id':'synthetic-qa','subject':subject,'mode':mode,
-                'evidence_level':'offline_fixture','valid_from':'2026-01-01T00:00:00Z','valid_until':'2027-01-01T00:00:00Z',
+                'evidence_level':'offline_fixture','valid_from':'2026-01-01T00:00:00Z','valid_until':'2030-01-01T00:00:00Z',
                 'results':[{'capability':'start','outcome':'supported','evidence_refs':[ref]}],
                 'usage':{'input_tokens':None,'output_tokens':None,'cost_micro_usd':None},
                 'limitations':['Synthetic data is not actual provider evidence.']}, version='2.1'))

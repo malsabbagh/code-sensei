@@ -15,11 +15,13 @@ import sys
 import tempfile
 from dataclasses import dataclass
 from decimal import Decimal
-from typing import Any
+from typing import Any, Callable
 
 from .errors import CodeSenseiError
+from .outbound_privacy import VerifiedPacket, privacy_enabled, project_packet, verify_packet
 from .process import ProcessBoundaryError, minimal_environment, run_bounded
-from .validation import MAX_STAGE_WIRE_BYTES, canonical_bytes, loads_stage_wire
+from .provider_contracts import Intent, integration_enabled, reserve, response_cap, timeout_cap
+from .validation import MAX_STAGE_WIRE_BYTES, canonical_bytes, loads_stage_wire, screen_sensitive_text
 
 
 @dataclass(frozen=True)
@@ -75,6 +77,13 @@ _JSON_ESCAPES = {"\\": "\\", '"': '"', "/": "/", "b": "\b", "f": "\f",
 _MAX_HTTP_PACKET_BYTES = MAX_STAGE_WIRE_BYTES
 
 
+class StageApiNotSent(CodeSenseiError):
+    """The native API boundary proved that no provider request was sent."""
+
+    def __init__(self, code: str, message: str, *, exit_code: int = 3) -> None:
+        super().__init__(code, message, exit_code=exit_code, effect_outcome="not_sent")
+
+
 def _not_sent(code: str, message: str) -> None:
     raise CodeSenseiError(code, message, exit_code=3, effect_outcome="not_sent")
 
@@ -115,11 +124,12 @@ def _credential(provider: str) -> str:
     return value
 
 
-def preflight_api_route(provider: str) -> None:
+def preflight_api_route(provider: str, *, check_credential: bool = True) -> None:
     """Check runtime requirements without sending a request."""
     if os.name != "posix":
         _not_sent("stage_route_unavailable", "Direct staged APIs require the owned POSIX process runtime.")
-    _credential(provider)
+    if check_credential:
+        _credential(provider)
 
 
 def _request(
@@ -209,6 +219,9 @@ def _http_worker() -> int:
         packet = json.loads(sys.stdin.buffer.read(_MAX_HTTP_PACKET_BYTES + 1))
         provider = packet["provider"]
         adapter = API_ROUTES[provider]
+        maximum = packet.get("max_response_bytes", MAX_STAGE_WIRE_BYTES)
+        if type(maximum) is not int or not 0 < maximum <= MAX_STAGE_WIRE_BYTES:
+            return 1
         connection = http.client.HTTPSConnection(adapter.host, timeout=packet["timeout_seconds"])
         connection.response_class = _CompleteHTTPResponse
         headers = {"Content-Type": "application/json", "Accept": "application/json"}
@@ -237,15 +250,15 @@ def _http_worker() -> int:
                     if not lengths and not transfers:
                         return 1
                     if lengths and (len(lengths) != 1 or re.fullmatch(r"[0-9]+", lengths[0].strip(" \t")) is None
-                                    or declared_length is None or declared_length > MAX_STAGE_WIRE_BYTES):
+                                    or declared_length is None or declared_length > maximum):
                         return 1
                     if transfers and (lengths or len(transfers) != 1 or transfers[0].strip(" \t").lower() != "chunked"
                                       or not response.chunked):
                         return 1
-                    body = response.read(MAX_STAGE_WIRE_BYTES + 1)
+                    body = response.read(maximum + 1)
                     # A bounded read can return early without an IncompleteRead
                     # even when the peer declared additional bytes.
-                    if (len(body) > MAX_STAGE_WIRE_BYTES
+                    if (len(body) > maximum
                             or (declared_length is not None and len(body) != declared_length)):
                         return 1
                 sys.stdout.buffer.write(f"{response.status}\n".encode("ascii"))
@@ -258,11 +271,27 @@ def _http_worker() -> int:
     return 0
 
 
+def _request_surface(provider: str, model: str, request: dict[str, Any]) -> dict[str, Any]:
+    adapter = API_ROUTES[provider]
+    return {"url": "https://" + adapter.host + adapter.path.format(model=model), "method": "POST",
+            "headers": {"Content-Type": "application/json", "Accept": "application/json"}, "body": request}
+
+
+def _api_launch(provider: str, model: str, request: dict, timeout: int, maximum: int) -> dict:
+    return {"request": _request_surface(provider, model, request),
+            "timeout_seconds": timeout, "max_response_bytes": maximum}
+
+
 def _exchange(
     provider: str, model: str, request: dict[str, Any], *, credential: str, timeout_seconds: int,
+    privacy_seal: VerifiedPacket | None = None, intent: Intent | None = None,
 ) -> bytes:
-    packet = _encode(dict(provider=provider, model=model, request=request,
-                          credential=credential, timeout_seconds=timeout_seconds))
+    maximum = MAX_STAGE_WIRE_BYTES if intent is None else response_cap(MAX_STAGE_WIRE_BYTES)
+    worker = dict(provider=provider, model=model, request=request, credential=credential,
+                  timeout_seconds=timeout_seconds)
+    if intent is not None:
+        worker["max_response_bytes"] = maximum
+    packet = _encode(worker)
     if len(packet) > _MAX_HTTP_PACKET_BYTES:
         _not_sent("stage_input_capacity", "The staged API transport packet exceeds the owned process input limit.")
     original_stdout_digest: bytes | None = None
@@ -273,16 +302,69 @@ def _exchange(
         nonlocal original_stdout_digest
         original_stdout_digest = hashlib.sha256(stdout).digest()
 
-    with tempfile.TemporaryDirectory(prefix="cs-staged-api-") as directory:
-        try:
-            outcome = run_bounded(
-                [sys.executable, "-I", "-B", "-m", "code_sensei.staged_api"], cwd=directory, stdin=packet,
-                env=minimal_environment(), timeout_seconds=timeout_seconds, max_stdin_bytes=_MAX_HTTP_PACKET_BYTES,
-                max_output_bytes=MAX_STAGE_WIRE_BYTES + 4, secrets=(credential,),
-                _capture_private_output=capture_output_integrity,
+    launch_options = {}
+
+    def confirm_privacy() -> None:
+        if privacy_seal is not None:
+            privacy_seal.confirm(_request_surface(provider, model, request))
+
+    confirm_privacy()
+
+    def release(_receipt):
+        confirm_privacy()
+        if intent is not None:
+            intent.begin(
+                _api_launch(provider, model, request, timeout_seconds, maximum),
+                after_claim=confirm_privacy if privacy_seal is not None else None,
             )
-        except (ProcessBoundaryError, OSError):
-            _held("The staged API request could not be settled.", code="stage_provider_failed")
+            if privacy_seal is not None:
+                # The provider resolver can close the privacy scope or revoke
+                # the destination grant. Recheck once, then re-verify route
+                # approval and both lifetimes without looping.
+                privacy_seal.confirm(_request_surface(provider, model, request))
+                intent.attempt.require_open(intent.scope)
+                intent.scope.approve(intent.route)
+                intent.attempt.require_open(intent.scope)
+                privacy_seal.require_open()
+
+    if privacy_seal is not None or intent is not None:
+        launch_options["on_spawn"] = release
+
+    owner_outcome = None
+    try:
+        with tempfile.TemporaryDirectory(prefix="cs-staged-api-") as directory:
+            env = minimal_environment()
+            owner_outcome = "unknown"
+            try:
+                outcome = run_bounded(
+                    [sys.executable, "-I", "-B", "-m", "code_sensei.staged_api"], cwd=directory, stdin=packet,
+                    env=env, timeout_seconds=timeout_seconds, max_stdin_bytes=_MAX_HTTP_PACKET_BYTES,
+                    max_output_bytes=maximum + 4, secrets=(credential,),
+                    _capture_private_output=capture_output_integrity, **launch_options,
+                )
+            except ProcessBoundaryError as exc:
+                if exc.effect_outcome == "not_sent":
+                    owner_outcome = "not_sent"
+                    if intent is not None:
+                        _not_sent(exc.code, "The integrated API request did not pass the owned process gate.")
+                    # The process owner can prove a closed gate even for a
+                    # standalone request with no optional privacy binding.
+                    message = ("Outbound privacy verification refused the operation."
+                               if exc.code.startswith("outbound_privacy_") else
+                               "The staged API request did not pass the owned process gate.")
+                    raise StageApiNotSent(exc.code, message) from None
+                _held("The staged API request could not be settled.", code="stage_provider_failed")
+            except OSError:
+                _held("The staged API request could not be settled.", code="stage_provider_failed")
+    except OSError:
+        if owner_outcome is None:
+            raise StageApiNotSent(
+                "stage_provider_staging_failed", "The staged API workspace could not be prepared.",
+            ) from None
+        raise CodeSenseiError(
+            "stage_provider_cleanup_failed", "The staged API workspace could not be cleaned after invoking the process owner.",
+            exit_code=3, effect_outcome=owner_outcome,
+        ) from None
     if (outcome.timed_out or outcome.cancelled or outcome.output_limited
             or not outcome.termination_confirmed or not outcome.group_termination_confirmed):
         _held("The staged API request did not return a bounded complete response.", code="stage_provider_failed")
@@ -479,6 +561,16 @@ def _decode(
             count = raw_usage.get(source)
             if type(count) is int and 0 <= count <= 2**53 - 1:
                 usage[target] = count
+    if integration_enabled() and provider in {"openai", "openrouter"}:
+        details = (("input_tokens_details", "cached_tokens", "cached_input_tokens"),
+                   ("output_tokens_details", "reasoning_tokens", "reasoning_tokens")) if provider == "openai" else (
+                   ("prompt_tokens_details", "cached_tokens", "cached_input_tokens"),
+                   ("completion_tokens_details", "reasoning_tokens", "reasoning_tokens"))
+        for field, source, target in details:
+            nested = raw_usage.get(field)
+            value = nested.get(source) if type(nested) is dict else None
+            if type(value) is int and 0 <= value < 2**53:
+                usage[target] = value
     cost: str = "unknown"
     amount = raw_usage.get("cost") if provider == "openrouter" else None
     if type(amount) in (int, Decimal):
@@ -495,17 +587,113 @@ def _decode(
 def dispatch_stage_api(
     provider: str, model: str, prompt: str, schema: dict[str, Any], *, timeout_seconds: int, max_input_bytes: int,
     output_limit: int | None = None, effort: str | None = None, upstream: str | None = None,
+    privacy_input: dict[str, Any] | None = None, render_input: Callable[[dict], str] | None = None,
+    allow_privacy_projection: bool = True, provider_contract: dict | None = None,
+    expected_wire_sha256: str | None = None,
 ) -> dict[str, Any]:
     validate_api_route(provider, model, {"upstream": upstream} if upstream is not None else {})
-    credential = _credential(provider)
+    integrated = integration_enabled()
+    timeout_seconds = timeout_cap(timeout_seconds)
+    credential = None if integrated else _credential(provider)
     request = _request(provider, model, prompt, schema, output_limit=output_limit, effort=effort, upstream=upstream)
-    target = API_ROUTES[provider].path.format(model=model)
-    if _contains_credential(request, credential) or _contains_credential(target, credential):
+    original_request = request
+    native = API_ROUTES[provider]
+    target = native.path.format(model=model)
+    if credential is not None and (_contains_credential(request, credential) or _contains_credential(target, credential)):
         _not_sent("sanitization_rejected", "The staged API request cannot be screened safely.")
-    if len(_encode(request)) > max_input_bytes:
+    launch_options = {}
+    if privacy_enabled():
+        if (privacy_input is None) != (render_input is None):
+            _not_sent("outbound_privacy_unavailable", "The staged API requires a complete structured input and renderer.")
+        surface = _request_surface(provider, model, request)
+        destination = surface["url"]
+        controls = _encode(_request(provider, model, "", schema, output_limit=output_limit, effort=effort,
+                                    upstream=upstream))
+        projected = project_packet(
+            {"prompt": prompt} if privacy_input is None else privacy_input,
+            channel="model-request", destination=destination, allow_changes=allow_privacy_projection,
+        )
+        verify_packet(projected, channel="model-request", destination=destination)
+        projected_prompt = projected["prompt"] if render_input is None else render_input(projected)
+        if controls != _encode(_request(provider, model, "", schema, output_limit=output_limit, effort=effort,
+                                        upstream=upstream)):
+            _not_sent("outbound_privacy_changed", "The staged API control fields changed during screening.")
+        try:
+            screen_sensitive_text(projected_prompt)
+        except CodeSenseiError as exc:
+            raise StageApiNotSent(exc.code, exc.message, exit_code=exc.exit_code) from None
+        request = _request(provider, model, projected_prompt, schema, output_limit=output_limit,
+                           effort=effort, upstream=upstream)
+        if credential is not None and _contains_credential(request, credential):
+            _not_sent("sanitization_rejected", "The staged API request cannot be screened safely.")
+    wire = _encode(request)
+    # Detach caller-owned mutable structures (such as schema) before any
+    # callback in privacy verification or provider reservation can mutate them.
+    request = json.loads(wire.decode("utf-8"))
+    if expected_wire_sha256 is not None and hashlib.sha256(wire).hexdigest() != expected_wire_sha256:
+        _not_sent("context_projection_mismatch", "The final API wire differs from the admitted context packet.")
+    if len(wire) > max_input_bytes:
         _not_sent("stage_input_capacity", "The complete staged API request exceeds max_input_bytes. No request was sent.")
-    response = _exchange(provider, model, request, credential=credential, timeout_seconds=timeout_seconds)
-    return _decode(provider, response, model=model, credential=credential, upstream=upstream)
+    if privacy_enabled():
+        surface = _request_surface(provider, model, request)
+        if surface["url"] != destination:
+            _not_sent("outbound_privacy_changed", "The staged API destination changed during screening.")
+        launch_options["privacy_seal"] = verify_packet(surface, channel="model-request", destination=destination)
+    intent = None
+    if integrated:
+        expected = {"provider": provider, "model": model, "mode": "api", "origin": "https://" + native.host,
+                    "target": target, "endpoint_profile": native.profile,
+                    "options": {"reasoning_effort": effort, "upstream": upstream, "max_output_tokens": output_limit}}
+        if provider_contract is None or any(provider_contract.get(key) != value for key, value in expected.items()):
+            _not_sent("provider_contract_route_changed", "The integrated API request differs from its approved route.")
+        maximum = response_cap(MAX_STAGE_WIRE_BYTES)
+        # Credential lookup is deferred. Account for the largest permitted
+        # credential and its JSON escaping in the complete supervisor packet.
+        worst_case = dict(provider=provider, model=model, request=request, credential='"' * 4096,
+                          timeout_seconds=timeout_seconds, max_response_bytes=maximum)
+        if len(_encode(worst_case)) > _MAX_HTTP_PACKET_BYTES:
+            _not_sent("stage_input_capacity", "The integrated staged API packet exceeds the owned process input limit.")
+        intent = reserve(_api_launch(provider, model, request, timeout_seconds, maximum), descriptor=provider_contract,
+                         input_bytes=len(_encode(request)), timeout_seconds=timeout_seconds, response_bytes=maximum)
+        launch_options["intent"] = intent
+
+    try:
+        if credential is None:
+            credential = _credential(provider)
+            if any(_contains_credential(value, credential) for value in (original_request, request, target)):
+                _not_sent("sanitization_rejected", "The staged API request cannot be screened safely.")
+        response = _exchange(provider, model, request, credential=credential,
+                             timeout_seconds=timeout_seconds, **launch_options)
+        result = _decode(provider, response, model=model, credential=credential, upstream=upstream)
+    except CodeSenseiError as exc:
+        if intent is not None:
+            intent.finish("not_sent" if exc.effect_outcome == "not_sent" else "unknown")
+        raise
+
+    response_seal = None
+    if privacy_enabled():
+        try:
+            project_packet(result, channel="model-response", destination=destination,
+                           allow_changes=False, outcome="unknown")
+            response_seal = verify_packet(result, channel="model-response", destination=destination, outcome="unknown")
+        except CodeSenseiError as exc:
+            if intent is not None:
+                # The decoded response confirms delivery. Withhold the result
+                # and any usage reported inside it that did not pass screening.
+                intent.finish("acknowledged")
+                raise CodeSenseiError(
+                    exc.code, exc.message, exit_code=exc.exit_code, effect_outcome="known",
+                ) from None
+            raise
+    if intent is not None:
+        intent.finish("acknowledged", result["usage_cost"])
+        if response_seal is not None:
+            try:
+                response_seal.confirm(result)
+            except CodeSenseiError as exc:
+                # Withholding the response does not undo the acknowledged delivery.
+                raise CodeSenseiError(exc.code, exc.message, exit_code=exc.exit_code, effect_outcome="known") from None
+    return result
 
 
 if __name__ == "__main__":

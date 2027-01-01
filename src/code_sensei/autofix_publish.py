@@ -7,6 +7,7 @@ import sqlite3
 import subprocess
 import time
 
+from .outbound_privacy import refuse_opaque_outbound
 from .artifact_io import read_regular
 from .autofix_publish_contract import (
     INTENT_DOMAIN, RECEIPT, RECEIPT_DOMAIN, authenticated, delegated, exact, identity, require, seal, subject,
@@ -164,8 +165,12 @@ def publish(owner, *, authorization, proposal, apply=False, push=False):
     try:
         if journal.get("claim") is not None:
             return _reconcile(selected, owner, journal)
-        if not apply:
-            return _result(auth, "held", "autofix_publication_unobserved")
+    except _FAILURES:
+        return _result(auth, "held", "autofix_write_unresolved")
+    if not apply:
+        return _result(auth, "held", "autofix_publication_unobserved")
+    refuse_opaque_outbound()
+    try:
         if selected.invalid_confirmation():
             return _result(auth, "refused", "autofix_grant_revoked")
         if not journal.insert("claim", {"authorization_sha256": selected.authorization_sha256}):

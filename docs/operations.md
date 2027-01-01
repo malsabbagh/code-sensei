@@ -177,6 +177,120 @@ version; use the exact hashed qualification lock when replaying evidence.
 See [contracts](contracts.md), [provenance](provenance.json) and
 [qualification](qualification.md) for exact boundaries and evidence.
 
+## Optional outbound privacy for in-process hosts
+
+The installed CLI uses standalone privacy and admission rules. A Python host can
+explicitly require an additional local projection and verifier for one task:
+
+```python
+from code_sensei.outbound_privacy import outbound_privacy
+
+with outbound_privacy(session, require_clean=verify, policy=policy,
+                      authorize=grant_is_current):
+    service.run_staged_workflow(**admitted_run)
+```
+
+Supply a fresh context-managed session implementing
+`sanitize(packet, *, native_action="continue")`. The separate verifier implements
+`verify(packet, *, policy=None, native_action="continue")`, returning `None` on
+success and raising on refusal. Supply the same policy to the session and
+verifier. The optional `authorize(channel, destination)` callback must return
+`True` for a current grant. The host rechecks it at the sink. The privacy
+session closes at scope exit. The context yields counts of projected, changed
+and verified packets without retaining their content. No package discovery, install, credential lookup
+by the privacy adapter, or background service is required.
+
+Staged OpenAI, Gemini, OpenRouter and Ollama Cloud HTTP routes screen the
+assembled instruction and model payload, then verify the final request including
+the exact URL, fixed headers and schema. The transport adds authentication
+through its existing credential binding. Input limits apply to the final
+request and process packet. Native reject mode requires unchanged content.
+Model responses must pass an unchanged-content check before they enter staged
+receipts or become candidate changes. The planner, coder, self-review,
+advisory API stages and repair calls use the same boundary. The staged APIs
+accept text and JSON and have no tool callbacks or opaque attachment channel.
+
+A grant-bound `sanitized-handoff` screens selected attachment content and verifies
+the returned metadata and content before recording an export. The selected
+attachment identities still refer to the original evidence. A missing,
+inaccessible or unsupported attachment holds the export. A same-CLI native
+session is opaque to this mode.
+
+Native staged Codex, Claude Code, Gemini CLI and Muse hold in this mode. The
+configured-provider workspaces, native tool loops and their repair, Autofix
+and configured handoff callers also hold. Code Sensei cannot verify all
+implicitly loaded files, runtime context and provider-internal requests on
+those routes. Exact Git workspace exports and Autofix patch publication require
+their existing separate workflows. Protected staged runs retain local evidence
+and skip reusable stage caches. Shared workspace export and interrupted
+redispatch are unavailable for a protected run. A completed, screened result
+can still be replayed locally.
+
+Leave the scope to disable the extra integration for new jobs. An admitted
+protected run retains its requirement even if the caller leaves the scope.
+If the selected implementation cannot verify a projection, including its
+emitted pseudonyms, the affected send or export holds. Standalone privacy and
+independent Review, QA and manual acceptance still apply. Offline doubles
+exercise this boundary without qualifying any installed adapter or live route.
+
+
+## Optional provider contracts for staged jobs
+
+A Python host can select a local resolver and a separate clean-packet verifier
+for one new staged run. The CLI continues to use its standalone route policy.
+
+```python
+from code_sensei.provider_contracts import DispatchLimits, inspect_provider_usage, provider_session
+from code_sensei.staged_runner import run_staged_workflow
+
+limits = DispatchLimits(max_calls=5, max_input_bytes=65536,
+                        max_response_bytes=65536, timeout_seconds=180)
+with provider_session(store, run_id=run_id, adapter=adapter, limits=limits):
+    run_staged_workflow(store, run_id=run_id, **admitted_run)
+
+usage = inspect_provider_usage(store, run_id)
+```
+
+The adapter's `resolve(request)` must approve the exact version 1 object it
+receives or raise. Code Sensei supplies the provider, model, transport, profile,
+origin, target, options, structured-output requirements and native limits.
+The adapter sees no credentials and cannot select a substitute route. Its
+`require_clean(packet, *, policy=None, native_action="continue")` checks the
+assembled packet locally. A host can also enter the outbound privacy scope
+for projection before verification. No adapter is discovered or activated
+automatically.
+
+OpenAI, Gemini, OpenRouter and Ollama Cloud retain their owned staged HTTP
+transports. Provide an explicit native output token limit. Code Sensei checks
+the final request and authorizes its one-use intent before reading the API key.
+The process owner consumes that intent at release after checking the request
+digest and route again. For Gemini CLI the same accounting path can be exercised
+by an offline executable fixture. The native live gate remains held. Configured
+provider workspaces and other opaque native routes require separate qualification.
+
+When both optional integrations are active, the HTTP release gate rechecks
+privacy after the ledger claim and then rechecks the provider route, packet and
+scope lifetimes. The two host callbacks run synchronously and do not share an
+atomic authorization decision. Keep the privacy grant current while the
+provider resolver runs, then keep both grants current until process release.
+Closing a privacy, provider or stage scope before its final lifetime check
+stops release.
+
+Limits bound controller calls, request and response bytes, and the deadline of
+each exchange. A requested hard total token or dollar cap holds because these
+routes cannot guarantee that ceiling. A proven no-send releases capacity but
+cannot reuse the consumed intent. An unknown delivery keeps its reservation.
+Native reconciliation can record the original outcome with zero new calls.
+Closing the provider scope applies to new jobs. Admitted attempts keep their
+original route and usage identities, and an interrupted integrated run cannot
+redispatch in standalone mode.
+
+Usage inspection reads local receipts without transmitting or charging anything.
+It deduplicates the original request and separates reported tokens, inclusive
+cached and reasoning counters, measured charges, and optional rate-versioned
+estimates. Missing prices remain unknown. Recorded usage never grants review,
+QA, publication, or patch application authority.
+
 ## Archive work from before the direct cutover
 
 The last TaskAlong source before the rename was
@@ -685,10 +799,11 @@ See [ADR0019](adr/0019-mac-model-free-connection-probe.md).
 
 ## Supervised patch proposal development
 
-This separate POSIX workflow prepares and stages local text proposals. It does not
-call a provider, inspect a real repository, apply a patch, run tests or grant live
-admission. Source snapshots and the supplied base commit are operator claims.
-Provider/model fields are intent for future adapters, not observed account context.
+### Offline preparation and staging
+
+Prepare and stage local text proposals on POSIX without calling a provider.
+Source snapshots and the supplied base commit are operator claims. The provider
+and model fields declare your intended route.
 
 Create a strict JSON request, for example:
 
@@ -715,14 +830,10 @@ A change value is complete new file text, or `null` for deletion. Then stage it:
 
 ```text
 code-sensei --json supervised-pilot-stage --bundle /private/new-bundle --response /private/response.json --output /private/new-review
-code-sensei --json supervised-pilot-run --bundle /private/new-bundle
 ```
 
 Staging emits `proposed.patch`, the unverified `response.json`, and a final
-`review.json`. The run command uses the normally configured local Muse provider. There is no
-separate production activation gate for this experimental route. Provider context
-selection, local limits, retained one-use claims and manual review apply. Existing
-production-qualification contracts remain separate.
+`review.json`.
 
 Review the exact patch and its snapshot binding. Independently verify the actual
 repository/base and run patch checks and tests in a disposable checkout before
@@ -736,6 +847,18 @@ file and 256 KiB total snapshot/replacement text. Protected, traversal, case-ali
 and ancestor-conflicting paths refuse. Binary/non-LF data, symlinks, renames, mode
 changes and empty-file creation/deletion are unsupported. These artifacts are not
 production execution, test, independent acceptance or remote-usage settlement receipts.
+
+### Live provider run
+
+Use a prepared bundle that has not been staged or submitted. On macOS, this
+command can send the bundle prompt, including the declared source text, to the
+configured Muse provider. It reserves the bundle's one-use submission before launching Muse.
+Check the snapshot and provider context selection before proceeding. Configured
+limits and manual review apply on this experimental route.
+
+```text
+code-sensei --json supervised-pilot-run --bundle /private/live-bundle
+```
 
 
 ## Supervised Muse runner component development

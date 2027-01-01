@@ -285,7 +285,7 @@ class OllamaCaptureBindingTests(unittest.TestCase):
                 start, lookup = self.assert_unqualified(case)
                 self.assertTrue(start.decision.to_dict()["requirements_satisfied"])
                 self.assertFalse(lookup.decision.to_dict()["requirements_satisfied"])
-        start, lookup = self.assert_unqualified(captured_route_inputs(), when="2028-01-01T00:00:00Z")
+        start, lookup = self.assert_unqualified(captured_route_inputs(), when="2031-01-01T00:00:00Z")
         self.assertFalse(start.decision.to_dict()["requirements_satisfied"])
         self.assertFalse(lookup.decision.to_dict()["requirements_satisfied"])
 

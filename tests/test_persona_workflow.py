@@ -912,6 +912,22 @@ class PersonaWorkflowRunnerTests(unittest.TestCase):
         ov_file.write_text(json.dumps(ov_doc), encoding="utf-8")
         return ov_file
 
+    def test_selected_advisory_source_without_candidate_ports(self):
+        from code_sensei.staged_workflow import PREPARED_TASK_SCHEMA
+
+        prepared = {
+            "schema": PREPARED_TASK_SCHEMA, "story_id": "role-source-test", "story_revision": 1,
+            "goal": "Check the declared interface.", "acceptance_criteria": ["Source is scoped."],
+        }
+        selected = [{"path": "docs/api.md", "content": "advisory-only evidence"}]
+        ports = project_advisory_reads(
+            ["source.snippets"], prepared_task=prepared, source_snippets=selected,
+            actual_diff="unpermitted candidate diff", claimed_outcomes=["unpermitted worker claim"],
+        )
+        self.assertEqual(set(ports), {"source.snippets"})
+        self.assertEqual(ports["source.snippets"][0]["content"], "advisory-only evidence")
+        self.assertNotIn("unpermitted", repr(ports))
+
     def test_custom_advisor_model_override_does_not_change_prompt_only_persona(self):
         repo, _ = _init_repo(self.root)
         overlay = self._write_overlay("Compare public routes.", "Read the candidate diff.")

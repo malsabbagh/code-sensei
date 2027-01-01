@@ -367,7 +367,8 @@ class Architecture(unittest.TestCase):
         self.assertEqual(git(self.repo, "rev-parse", "HEAD"), result["subject"]["base_commit"])
         candidate = Path(result["portable"]["repository"])
         self.assertEqual(git(candidate, "diff", "--name-only", "HEAD^", "HEAD"), SCOPE)
-        self.assertEqual(self.cli("run", *args)["new_model_calls"], 0)
+        historical = self.cli("run", *args)
+        self.assertEqual(historical["new_model_calls"], 0)
         self.assertEqual(self.cli("read", "--key", "pilot")["qa"], result["qa"])
         proof = self.cessation(result)
         refusal = self.cli("reconcile", "--key", "pilot", "--cessation", proof, "--confirm",
@@ -376,6 +377,46 @@ class Architecture(unittest.TestCase):
         self.assertEqual(self.cli("read", "--key", "pilot")["subject"], result["subject"])
         self.assertEqual(self.cli("run", *args[:-1], "0"*64, ok=False)["code"], "operation_key_conflict")
         self.assertEqual(len(self.calls.read_text().splitlines()), 3)
+
+        from unittest.mock import patch
+
+        from code_sensei.architecture_repair import command
+        from code_sensei.cli import parser
+
+        invocation = parser().parse_args(
+            ["--state-dir", str(self.state), "architecture-repair", "run", *map(str, args)],
+        )
+        for guard, code in (
+            ("refuse_unintegrated_provider", "provider_contract_transport_unsupported"),
+            ("refuse_opaque_outbound", "outbound_privacy_unsupported"),
+        ):
+            with (self.subTest(guard=guard),
+                  patch(f"code_sensei.architecture_repair.{guard}",
+                        side_effect=CodeSenseiError(code, "Fixture disallows new dispatch.")) as refusal,
+                  patch("code_sensei.architecture_repair.run_staged_workflow") as runner):
+                self.assertEqual(command(invocation), historical)
+                changed = copy.copy(invocation)
+                changed.approve = "0" * 64
+                with self.assertRaises(CodeSenseiError) as conflict:
+                    command(changed)
+                self.assertEqual(conflict.exception.code, "operation_key_conflict")
+                refusal.assert_not_called()
+
+                fresh = copy.copy(invocation)
+                fresh.key = "blocked-new-attempt"
+                with self.assertRaises(CodeSenseiError) as blocked:
+                    command(fresh)
+                self.assertEqual(blocked.exception.code, code)
+                refusal.assert_called_once_with()
+                runner.assert_not_called()
+
+    def test_requested_retry_capability_refuses_without_evidence_before_reservation(self):
+        args = self.prepare()
+        refusal = self.cli("run", *args, "--retry-mode", "full", ok=False)
+        self.assertEqual(refusal["code"], "architecture_retry_evidence_required")
+        self.assertFalse(self.calls.exists())
+        with Store(self.state, _existing_only=True) as store:
+            self.assertFalse(store.has_unexpected_settings(set()))
 
     def test_unknown_dispatch(self):
         args = self.prepare(manager=True)

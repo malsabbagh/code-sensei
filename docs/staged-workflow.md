@@ -36,6 +36,11 @@ All JSON payloads are strict (no Python floats, NaN, or Infinity), content-addre
 and screened for recognizable credentials. Persistence reuses `Store.put_blob` and
 `settings` without altering SQLite `user_version=13`.
 
+For explicit offline snapshot inspection, see the
+[optional W1 reader](context-snapshots.md).
+Use the [offline context commands](context-cli.md) to save, explain and
+revalidate an exact source preview before ordinary stage admission.
+
 ## Common Outbound Stage Envelope
 
 Every stage projection (`build_planner_input`, `build_coder_input`,
@@ -208,7 +213,12 @@ separately configured live stages inside isolated detached Git worktrees:
   preserve every UTF-8 character and newline. `source_coverage.entries` and
   `batches` refer to half-open `[start, stop)` ranges in the stage's ordered
   snippet list. Join each file's pieces in order. Every page travels in the
-  same request. A capacity error identifies the required and allowed bytes
+  same request. New native runs can mark coverage with
+  `projection-inherits-source/1`. In that encoding an omitted
+  `projected_sha256` inherits `source_sha256`. Changed projections still
+  carry both hashes. Validation checks the concatenated bytes, individual
+  pages and original pins. Runs that already have a checkpoint retain
+  their original encoding. A capacity error identifies the required and allowed bytes
   so the operator can choose an explicit budget or a narrower task.
   For v2 advisory `source.snippets`, supply the path and complete content
   for each file. As with Planner and Coder, the projector computes a missing
@@ -712,3 +722,105 @@ stage reuse (Epic #146: #147–#150), and durable keyed stage receipts. It does
   Environments and only `OLLAMA_API_KEY` configured).
 - Independent `ReviewSensei` and `QASensei` acceptance gates, which remain
   mandatory after `SelfReviewer`.
+
+## Selected context for staged Python hosts
+
+A Python host can explicitly supply a `SelectedContext` to
+`RunService.run_staged_workflow`. The normal staged entry point uses the
+original complete-source policy when no selection is supplied.
+
+```python
+from code_sensei.context_checkpoint import ContextAuthority
+from code_sensei.staged_context import SelectedContext
+
+authority = ContextAuthority(
+    policy_digest=approved_policy_digest,
+    scope_digest=approved_scope_digest,
+)
+selection = SelectedContext(authority, select=select_approved_stage)
+result = service.run_staged_workflow(**run_arguments, selected_context=selection)
+```
+
+The local selector receives a `StageTarget` with the pinned repository,
+commit, tree, task, stage, attempt, route and route ceilings. Return
+`StageEvidence` containing a selected `ContextRequest`, its observed
+`PinnedInventory`, a K4-compatible local `SelectionPlan`, complete
+source rows and any independently verified `Obligation` records. The
+[offline context preflight](context-preflight.md) uses the same coverage
+and packing logic. Predictions for stages that depend on unfinished
+upstream work remain provisional until those inputs are available.
+
+The runner checks known mandatory evidence for every configured stage
+before the first call. It builds and measures the complete packet again
+when the stage's actual inputs become available.
+
+- ImplementationPlanner gets its approved planning reads and prepared
+  requirements.
+- Coder gets the accepted plan, complete writable baselines and approved
+  implementation reads. Planner output cannot expand the original
+  concrete write targets.
+- Advisory stages get only their declared ports. A source port can carry
+  the advisory's own selected files.
+- SelfReviewer gets approved base governing evidence together with the
+  actual candidate diff, commit and claims. Independent checks and manual
+  patch review still control acceptance.
+
+The API adapter verifies its final encoded body against the admitted
+wire digest before transmission. When optional outbound privacy is
+required, the API also runs that verifier over its complete request.
+Further transformations that alter the sealed body hold the stage.
+Selected mode currently supports the direct text-only API routes.
+Native clients with unverified implicit source access hold before any
+stage dispatch.
+
+The native checkpoint retains the selection reference and exact packet
+identity. Freeze independent of the selector allows acknowledged stages
+to replay locally. Reconciliation checks the original selected request
+and does not rerank a possibly dispatched attempt. An unknown provider
+effect stays with its original operation. The local `context_selection`
+report records stage counts, wire sizes and digests.
+
+To roll back for a new task, omit `selected_context`. Resume or reconcile
+an admitted selected run under its original authority. Offline fixtures
+exercise the adapter protocol and exact wire without requiring an
+installed external selector or qualifying a live route.
+
+### Bounded repair with selected context
+
+Selected staging can use a retained mandatory check failure to prioritize the
+failed source, its pinned test and caller relationships, and verified contract
+alternatives for the next Coder attempt. The next attempt edits the original
+base. The failed candidate commit and tree identify the observation. Original
+acceptance criteria, mandatory whole files, writable outputs and route ceilings
+still govern packing and dispatch. A host can associate a verified `Obligation`
+with an existing outcome using `repair_outcome_evidence_id(outcome_id)`.
+Raw console excerpts are omitted from the
+selected repair packet. Structured assertion data passes through existing local
+sanitization and the exact-wire privacy boundary.
+
+The local Python runner can also accept an explicitly supplied lookup of
+`PeerReference` values for the exact `FailureSubject` using the optional
+`SelectedContext.repair_observations` callback. Each reference addresses
+an already verified Code architecture observation and retained producer record.
+The runner executes no peer CLI from this lookup. Missing, stale, unsupported or
+outside-grant evidence yields a hold. Final Review and QA decisions remain with
+their own verification paths. A local repair attempt cannot resolve an external
+finding.
+
+Each ready repair stores a private immutable admission binding the failed
+candidate, authority, evidence receipts and prior repair signature. The next
+Coder input binds that admission through its diagnostic identity. Replay uses
+its frozen selection. Unknown effects, repeated equivalent failures on unchanged
+evidence, exhausted attempts and missing failure anchors cannot schedule another
+call. Enable this behavior only with selected staging. New tasks using ordinary
+full-scope staging continue to use the existing repair flow.
+
+In the offline addition fixture, the initial Coder packet holds the edit base,
+a test and unrelated logging notes. On the next allowed attempt, the test and
+edit base remain, the caller and governing contract are added, and the logging
+notes are omitted. The redacted delta is two retained, two added and one removed.
+The fixture uses local test execution and a stage transport double.
+
+```sh
+python -m unittest discover -s tests -p 'test_context_repair.py'
+```

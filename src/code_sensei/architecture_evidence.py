@@ -320,7 +320,7 @@ def manager_binding(wrapper, request, finding, request_sha, report_sha, *, targe
                 and approval["proposal_sha256"] == h(prop), "architecture_manager_mismatch")
 
 
-def preview(args):
+def preview(args, *, retry_selection=None):
     request, req_sha = document(args.request)
     require(request.get("baseline") is not None and request.get("baseline_digest") is not None,
             "architecture_not_confirmed")
@@ -334,7 +334,30 @@ def preview(args):
         roots[repo] = Path(path)
     identities, entries, rules, coverage, findings = audit(
         request, report, baseline, args.approved_baseline, args.report_digest, roots)
+    assessments = unique(report.get("retry_assessments") or [], lambda a: (a["repo_id"], a["rule_id"]))
     finding = findings.get(args.finding)
+    if retry_selection is not None:
+        from .architecture_retry import is_retry_assessment_passing, retry_feasibility, verify_selected_evidence
+
+        mode, evidence, evidence_sha = retry_selection
+        rule_id = evidence["rule_id"]
+        selected_rule = rules.get(rule_id)
+        selected_assessment = assessments.get((request["repo_id"], rule_id))
+        require(selected_rule is not None and selected_rule["kind"] == "retry_amplification"
+                and selected_assessment is not None, "architecture_retry_evidence_mismatch")
+        verify_selected_evidence(evidence, request, report, selected_rule, selected_assessment)
+        if not args.finding:
+            require(not args.manager and is_retry_assessment_passing(selected_assessment, selected_rule),
+                    "architecture_not_confirmed")
+            return dict(
+                schema="sensei.code.architecture-preview/1.0", state="no_change", proposed_scope=[],
+                retry_feasibility=retry_feasibility(
+                    mode=mode, request=request, report=report, assessment=selected_assessment,
+                    policy=selected_rule["retry_policy"], evidence_sha256=evidence_sha,
+                ),
+                delivery_authorized=False, independently_accepted=False, publication=None, new_model_calls=0,
+            )
+        require(finding is not None and finding["rule_id"] == rule_id, "architecture_retry_evidence_mismatch")
     require(finding and finding["disposition"] == "confirmed_drift", "architecture_not_confirmed")
     rule = rules[finding["rule_id"]]
     repo, scope = request["repo_id"], safe_relative(finding["scope"])
@@ -343,7 +366,6 @@ def preview(args):
     sibling_findings = None
     if rule["kind"] == "retry_amplification":
         from .architecture_retry import select_retry_repair
-        assessments = unique(report.get("retry_assessments") or [], lambda a: (a["repo_id"], a["rule_id"]))
         retry_repair = select_retry_repair(finding, rule, assessments[(repo, rule["rule_id"])], entries, repo)
         target_repo, target_path = retry_repair["repo_id"], retry_repair["path"]
         literal = roots[target_repo] / target_path
@@ -388,4 +410,9 @@ def preview(args):
     if retry_repair is not None:
         result["retry_repair"] = retry_repair
         result["sibling_findings"] = sibling_findings
+    if retry_selection is not None:
+        result["retry_feasibility"] = retry_feasibility(
+            mode=mode, request=request, report=report, assessment=selected_assessment,
+            policy=selected_rule["retry_policy"], evidence_sha256=evidence_sha, finding=finding, repair=retry_repair,
+        )
     return result

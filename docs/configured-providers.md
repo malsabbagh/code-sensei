@@ -413,6 +413,79 @@ A completed native stream is validated independently before `proposed.patch` and
 independently accepted, or production qualified. Before manual application, verify
 the actual repository/base again and review and test the proposed change.
 
+### Select a narrower configured-provider task
+
+Add `context_selection` to the existing task request to prepare
+`configured-provider-task-plan/3`. The field is a closed object with three
+keys:
+
+- `format` is `configured-provider-selection/1`.
+- `context_request` is a sealed `sensei.code.context-request/1` document.
+- `selection_manifest` is its sealed `sensei.code.selection-manifest/1`
+  document with complete selected coverage.
+
+Use a first-attempt `selected` request at stage `proposal`. Set `repo` to the
+local `repository_identity` from an ordinary prepared plan for that checkout,
+and use its `base_commit` and `base_tree`. Set `task_digest` to the
+[canonical digest](contracts.md) of `{"task": task_text}` and
+`policy.scope_digest` to the canonical digest of the original
+`{"read_paths": [...], "writable_paths": [...]}` with both lists sorted.
+Declare mandatory reads as literal files. Every existing output needs its
+complete original baseline and every new output needs a `create` target and
+an absent baseline. A candidate can only narrow the request's existing read
+and write authorization. Referenced stage inputs, directory-wide mandatory
+reads, and partial coverage are held by this workflow.
+
+Prepare and measure without launching inference:
+
+```sh
+code-sensei --state-dir /absolute/private/state --json prepare-provider-task codex   --existing-state --request /absolute/private/selected-task.json
+code-sensei --state-dir /absolute/private/state --json provider-budget codex   --request /absolute/private/selected-task.json
+```
+
+The plan binds the approved manifest digest to the independently observed base
+and selected snapshots. Excluded inputs are read authorizations only. Their
+names and contents are absent from the plan, prompt, disposable files, Git
+objects and proposal. A response must still target the exact declared writable
+paths. If filtering would change a writable baseline or cause the prompt and
+workspace bytes to disagree, the selected attempt holds. The assembled prompt
+must fit both the selected input allowance and the native byte ceiling.
+
+| Route and context policy | Plan /3 preparation | Plan /3 submission |
+| --- | --- | --- |
+| Codex with `include` | Offline validation and sizing | Held. Native tool visibility and configured context have not been independently bounded. |
+| Codex with `native-only` | Offline validation and sizing | Native dispatch held. A keyed, digest-bound in-process fixture using the Codex profile /1 native descriptor can exercise one local exchange. |
+| Antigravity with `include`, Claude Code with `include` or supported `native-only` | Offline validation and sizing | Held. Native tool visibility has not been independently bounded. |
+| Any `exclude`, or Antigravity with `native-only` | Rejected by the existing native policy | Unavailable. |
+| Muse, staged workflows, Manager handoffs and direct autofix | Outside this configured proposal contract | Unavailable. |
+
+The Python `configured_selection.selection_fixture` context is an offline
+conformance seam for trusted test code. It binds the exact prepared plan and
+configuration digests. It supplies the callback with only the verified prompt
+bytes and the response ceiling. Code Sensei independently stages and verifies
+a private Git repository containing only the selected blobs, trees and fresh
+root commit, with no source history, then removes the disposable repository.
+There is no subprocess provider, tool inventory, or credential handoff. The
+fixture result has its own `fixture_proposal_ready` state and retains the
+manual file replacement or unified diff proposal. A retained key and both
+original digests allow inspection without another exchange. Fixture evidence
+does not qualify any installed provider or prove confinement of an arbitrary
+process under the operator account.
+
+The exchange runs synchronously in the caller's process. Fixture authors must
+bound any local waits to the absolute Unix-millisecond cutoff returned by
+`configured_selection.fixture_deadline_ms()` during the callback. The owner
+checks that cutoff before and after the exchange and discards any late response.
+After a return or ordinary exception, Code Sensei removes the disposable
+repository and records the outcome. If the callback never returns, the caller
+and disposable repository stay active. The retained one-use claim prevents
+another exchange for that logical task, including under a new operation key.
+
+For new jobs, omit `context_selection` to use the native task preparation
+and dispatch rules. Existing plans /1 and /2 keep their format, identity,
+defaults and rejection rules. An admitted selected job retains its original
+selection and one-use claim.
+
 ### Require a prepared task and configuration
 
 A keyed configured run can require both previously approved SHA-256

@@ -2372,8 +2372,10 @@ def export_code_run_to_workspace(
     _finalize_operation_key: str | None = None,
 ) -> dict[str, Any]:
     """Export redacted immutable checkpoints, artifacts, and events from Code's native Store."""
+    from .outbound_privacy import refuse_opaque_outbound, staged_run_requires_privacy
     from .store import Store
 
+    refuse_opaque_outbound()
     rdir = run_directory(sensei_root, PRODUCT, run_namespace)
     if _allow_held_manifest or _finalize_operation_key is not None:
         manifest = validate_run_manifest(_load_json_no_symlink(rdir / RUN_MANIFEST_FILENAME))
@@ -2395,6 +2397,8 @@ def export_code_run_to_workspace(
         own_store = Store(state_dir, _lookup_only=True)
         store = own_store
     try:
+        if staged_run_requires_privacy(store, native_run_id):
+            _refuse("outbound_privacy_unsupported", "Protected runs cannot export through this workspace route.", exit_code=3)
         # RS-B0ECEB: Refuse unrelated exports while any reconciliation finalization is pending.
         pending_op = _pending_reconcile_operation_key(store, native_run_id, allow_operation_key=_finalize_operation_key)
         if pending_op is not None:

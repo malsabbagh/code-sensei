@@ -11,6 +11,8 @@ import subprocess
 import sys
 import time
 
+from .outbound_privacy import refuse_opaque_outbound
+from .provider_contracts import refuse_unintegrated_provider
 from .errors import CodeSenseiError
 from .integrations.review_install import RELEASE, installed_review, require_current_review
 from .executors.registry import capture_for_version
@@ -582,6 +584,8 @@ class Workflow:
         prior = self.store.operation(command, run_id, operation_key, request)
         if prior:
             return prior
+        refuse_opaque_outbound()
+        refuse_unintegrated_provider()
         run = self.store.run(run_id)
         if run["revision"] != expected_revision:
             raise CodeSenseiError("revision_conflict", "Inspect the current revision before starting.", exit_code=4)
@@ -1529,6 +1533,7 @@ class Workflow:
             prior = self.store.operation("publish", run_id, operation_key, request)
             if prior:
                 return self.store.run(run_id)
+            refuse_opaque_outbound()
             run = self.store.run(run_id)
             if run["revision"] != expected_revision:
                 raise CodeSenseiError("revision_conflict", "Inspect the exact accepted candidate before publication.", exit_code=4)

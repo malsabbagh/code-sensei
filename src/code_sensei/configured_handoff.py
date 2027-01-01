@@ -4,6 +4,8 @@ from pathlib import Path
 import re
 import time
 
+from .outbound_privacy import privacy_enabled, refuse_opaque_outbound
+from .provider_contracts import integration_enabled, refuse_unintegrated_provider
 from . import handoff_admission, local_provider_runtime as owner
 from .provider_evidence import refuse, retained_proposal
 from .store import identifier, key_check, now
@@ -29,14 +31,12 @@ def _insert(db, name, value):
     return value
 
 
-def _reserve(store, campaign, selection, phase, key, plan, artifact_sha256, proof):
+def _reserve(store, campaign, selection, intent, proof):
     # The intent and native handle commit together before the owner can start.
     # A crash in the gap before native registration leaves one held intent.
+    phase = intent["phase"]
     name = _slot(campaign["campaign_id"], phase)
     campaign_name = _slot(campaign["campaign_id"], "selection")
-    intent = {"phase": phase, "operation_key": key, "selection_digest": digest(selection),
-              "campaign_digest": selection["campaign_sha256"],
-              "artifact_sha256": artifact_sha256, "plan_digest": plan["digest"]}
     manifest = store.put_blob(canonical_bytes(campaign))
     with store.transaction() as db:
         header = _get(store, campaign_name)
@@ -206,15 +206,39 @@ def execute(store, *, phase, key, artifact_sha256=None, **options):
                  ("trust_policy", "producer_context", "consumer_context", "source", "dist")}
     selection.update(campaign_sha256=options["campaign_sha256"], producer=options["producer"],
                      consumer=options["consumer"], destinations=sorted(set(options["destinations"])))
-    header = _get(store, _slot(campaign["campaign_id"], "selection"))
+    campaign_id = campaign["campaign_id"]
+    header = _get(store, _slot(campaign_id, "selection"))
     if header and header["selection"] != selection:
         refuse("campaign_selection_conflict")
+    intent = {"phase": phase, "operation_key": key, "selection_digest": digest(selection),
+              "campaign_digest": selection["campaign_sha256"], "artifact_sha256": artifact_sha256}
+
+    if integration_enabled() or privacy_enabled():
+        previous = _get(store, _slot(campaign_id, phase))
+        if previous is not None:
+            saved = previous.get("intent")
+            plan_digest = saved.get("plan_digest") if type(saved) is dict else None
+            if header is None or type(plan_digest) is not str or not re.fullmatch("[a-f0-9]{64}", plan_digest):
+                refuse("campaign_history_changed", uncertain=True)
+            if saved != {**intent, "plan_digest": plan_digest}:
+                refuse("operation_key_conflict")
+            # Reopen native evidence without rendering a prompt or finalizing
+            # a missing campaign checkpoint in a mode that holds this route.
+            retained = status(store, campaign_id)["phases"][phase]
+            if retained["receipt"] is not None:
+                return retained["receipt"]
+            native_state = retained["native_state"]
+            return _held(retained["run_id"], phase, "campaign_native_result_unresolved",
+                         None if native_state == "unknown" else native_state)
+
+    refuse_unintegrated_provider()
+    refuse_opaque_outbound()
     artifact = None if index == 0 else _producer_bytes(store, campaign, configs[0], artifact_sha256)
     request = _request(store, campaign, phase, artifact)
     provider = options[phase]
     plan = owner.prepare(store, provider, request=request)
     _snapshot_matches(plan, fixture)
-    reservation, dispatch = _reserve(store, campaign, selection, phase, key, plan, artifact_sha256, proof)
+    reservation, dispatch = _reserve(store, campaign, selection, {**intent, "plan_digest": plan["digest"]}, proof)
 
     def admit_native(config, current_plan):
         if index and _producer_bytes(store, campaign, configs[0], artifact_sha256) != artifact:
@@ -252,8 +276,11 @@ def status(store, campaign_id):
                             or receipt.get("artifact") != producer.get("artifact")):
                         refuse("campaign_history_changed", uncertain=True)
                 store.get_blob(receipt["artifact"]["sha256"])
-                record, plan, _, native = retained_proposal(store, intent["run_id"],
-                    native_event=receipt["native"]["native_event"])
+                native = receipt.get("native")
+                native_event = native.get("native_event") if type(native) is dict else None
+                if type(native_event) is not dict:
+                    refuse("campaign_history_changed", uncertain=True)
+                record, plan, _, native = retained_proposal(store, intent["run_id"], native_event=native_event)
                 if (receipt["reservation_digest"] != intent["digest"] or native != receipt["native"]
                         or plan["digest"] != intent["intent"]["plan_digest"]):
                     refuse("campaign_history_changed", uncertain=True)

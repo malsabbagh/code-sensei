@@ -17,6 +17,8 @@ from .autofix_contract import RESULT, request_digest, require_fresh, validate_re
 from .autofix_source import check_plan, repository_path, source, task
 from .errors import CodeSenseiError
 from .local_provider_tasks import render_prompt, verify_task
+from .outbound_privacy import refuse_opaque_outbound
+from .provider_contracts import refuse_unintegrated_provider
 from .provider_evidence import lifetime_observation, validated_proposal
 from .sanitization import SanitizationSession, sanitize_outbound_call
 from .validation import canonical_bytes, digest, screen_sensitive
@@ -251,6 +253,7 @@ def _result(request, state, reason, *, reservation=None, record=None, config=Non
 
 
 def _export(store, repository, request, record, plan, output):
+    refuse_opaque_outbound()
     target = Path(output)
     if not target.is_absolute() or ".." in target.parts or not target.name:
         _fail("autofix_export_unsafe")
@@ -326,11 +329,20 @@ def propose(store, request, *, repository):
     validate_request(request)
     key = request["operation_key"]
     repository = repository_path(repository)
-    preflight = False
     try:
-        if store.setting(_OPERATION + key) is not None or store.setting(_SUBJECT + key) is not None:
-            return read(store, request, repository=repository)
-        preflight = True
+        recorded = store.setting(_OPERATION + key) is not None or store.setting(_SUBJECT + key) is not None
+    except CodeSenseiError:
+        return read(store, request, repository=repository)
+    except _STORAGE_ERRORS:
+        return _result(request, "held", "autofix_evidence_unavailable")
+    except _DOCUMENT_ERRORS:
+        return _result(request, "held", "autofix_history_conflict")
+    if recorded:
+        return read(store, request, repository=repository)
+    refuse_unintegrated_provider()
+    refuse_opaque_outbound()
+    preflight = True
+    try:
         require_fresh(request)
         provider = request["provider"]
         config = owner._configuration(store, provider)
