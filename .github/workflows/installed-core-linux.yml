@@ -99,3 +99,258 @@ jobs:
             --core "$GITHUB_WORKSPACE/core" --core-revision "$CORE_REVISION" \
             --code "$GITHUB_WORKSPACE/code" --code-revision "$CODE_REVISION" \
             --wheelhouse "$scratch/wheels" >> "$GITHUB_STEP_SUMMARY"
+
+  w3-qualification-linux:
+    name: W3 installed Core qualification (Linux)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      W3_CORE_REVISION: fcd5374f10ec1f0f8bb74adab6b32bd8f7bf789a
+      CODE_REVISION: ${{ github.event.pull_request.head.sha }}
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - name: Check out the pinned public W3 Core revision
+        uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          repository: malsabbagh/sensei-core
+          ref: ${{ env.W3_CORE_REVISION }}
+          path: core
+          persist-credentials: false
+
+      - name: Check out the Code pull request head
+        uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          ref: ${{ env.CODE_REVISION }}
+          path: code
+          persist-credentials: false
+
+      - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
+        with:
+          python-version: '3.14.10'
+
+      - name: Stage checked dependencies and run W3 qualification without external networking
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$W3_CORE_REVISION" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$CODE_REVISION" =~ ^[0-9a-f]{40}$ ]]
+          test "$(git -C core rev-parse --verify HEAD)" = "$W3_CORE_REVISION"
+          test "$(git -C code rev-parse --verify HEAD)" = "$CODE_REVISION"
+
+          scratch="$(mktemp -d "$RUNNER_TEMP/w3-code-ci.XXXXXX")"
+          trap 'rm -rf -- "$scratch"' EXIT
+          out="$RUNNER_TEMP/w3-linux-evidence"
+          rm -rf -- "$out"
+          mkdir -p "$scratch/wheels" "$scratch/tmp" "$out"
+          chmod 0700 "$scratch/tmp"
+
+          git -C core show "$W3_CORE_REVISION:scripts/installed-ci-tools.lock" > "$scratch/tools.lock"
+          lock_obj="$CODE_REVISION:requirements-dev.lock"
+          test "$(git -C code cat-file -s "$lock_obj")" -le 262144
+          git -C code cat-file blob "$lock_obj" > "$scratch/code.lock"
+          runner_python="$(command -v python)"
+          "$runner_python" -I -B - "$scratch/code.lock" <<'PY'
+          import re
+          import sys
+          from pathlib import Path
+
+          lock = Path(sys.argv[1])
+          pins = []
+          for line in lock.read_text(encoding="ascii").replace("\\\n", " ").splitlines():
+              line = line.strip()
+              if not line or line.startswith("#"):
+                  continue
+              spec, *hashes = line.split("--hash=sha256:")
+              spec = spec.strip()
+              if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*==[0-9]+(?:\.[0-9]+)*(?: ; sys_platform == "win32")?', spec):
+                  raise SystemExit("Expected an exact package pin")
+              if not hashes or any(not re.fullmatch("[0-9a-f]{64}", value.strip()) for value in hashes):
+                  raise SystemExit("Expected wheel hashes")
+              pins.append(" ".join([spec, *("--hash=sha256:" + value.strip() for value in hashes)]))
+          if not pins:
+              raise SystemExit("Empty package lock")
+          lock.write_text("\n".join(pins) + "\n", encoding="ascii")
+          PY
+
+          for lock in "$scratch/tools.lock" "$scratch/code.lock"; do
+            "$runner_python" -I -B -m pip --isolated --disable-pip-version-check download \
+              --quiet --no-cache-dir --index-url https://pypi.org/simple \
+              --require-hashes --only-binary=:all: --no-deps \
+              --dest "$scratch/wheels" --requirement "$lock"
+          done
+
+          cat > "$scratch/run_w3_linux.py" <<'PY'
+          import hashlib
+          import json
+          import os
+          import shutil
+          import subprocess
+          import sys
+          import tarfile
+          import zipfile
+          from pathlib import Path
+          from tempfile import TemporaryFile
+
+          _BUILD_WHEEL = "from setuptools.build_meta import build_wheel; import sys; build_wheel(sys.argv[1])"
+
+
+          def _run(args, *, env, cwd, timeout):
+              res = subprocess.run(args, env=env, cwd=cwd, check=False, timeout=timeout, stdout=sys.stderr, stderr=sys.stderr)
+              if res.returncode != 0:
+                  raise SystemExit(f"command failed ({res.returncode}): {args}")
+
+
+          def _archive(checkout: Path, revision: str, target: Path, env: dict):
+              target.mkdir(parents=True)
+              with TemporaryFile() as payload:
+                  subprocess.run(
+                      ["git", "archive", "--format=tar", revision],
+                      stdout=payload, stderr=subprocess.DEVNULL, cwd=checkout, env=env, check=True, timeout=30,
+                  )
+                  payload.seek(0)
+                  with tarfile.open(fileobj=payload, mode="r:") as archive:
+                      archive.extractall(target, filter="data")
+
+
+          def _make_env(root: Path, lock: Path, wheelhouse: Path, env: dict) -> Path:
+              _run([sys.executable, "-I", "-B", "-m", "venv", str(root)], env=env, cwd=root.parent, timeout=60)
+              py = root / "bin" / "python"
+              _run(
+                  [str(py), "-I", "-B", "-m", "pip", "--isolated", "--disable-pip-version-check", "install",
+                   "--no-index", "--no-cache-dir", "--only-binary=:all:", "--no-deps", "--require-hashes",
+                   "--find-links", str(wheelhouse), "--requirement", str(lock)],
+                  env=env, cwd=root, timeout=90,
+              )
+              return py
+
+
+          def _build_wheel(py: Path, source: Path, out_dir: Path, prefix: str, env: dict) -> Path:
+              out_dir.mkdir(parents=True)
+              _run([str(py), "-I", "-B", "-c", _BUILD_WHEEL, str(out_dir)], env=env, cwd=source, timeout=120)
+              wheels = [p for p in out_dir.iterdir() if p.is_file() and p.name.startswith(prefix + "-") and p.suffix == ".whl"]
+              if len(wheels) != 1:
+                  raise SystemExit(f"unexpected wheels for {prefix}: {wheels}")
+              return wheels[0]
+
+
+          def _wheel_meta(whl: Path) -> tuple[str, str]:
+              sha = hashlib.sha256(whl.read_bytes()).hexdigest()
+              version = None
+              with zipfile.ZipFile(whl) as zf:
+                  for name in zf.namelist():
+                      if name.endswith(".dist-info/METADATA"):
+                          for line in zf.read(name).decode("utf-8").splitlines():
+                              if line.startswith("Version: "):
+                                  version = line.split(": ", 1)[1].strip()
+                                  break
+                          break
+              if not version:
+                  raise SystemExit(f"missing Version in {whl.name}")
+              return version, sha
+
+
+          def main() -> None:
+              core_checkout = Path(sys.argv[1]).resolve()
+              core_rev = sys.argv[2]
+              code_checkout = Path(sys.argv[3]).resolve()
+              code_rev = sys.argv[4]
+              scratch = Path(sys.argv[5]).resolve()
+              out_dir = Path(sys.argv[6]).resolve()
+              wheelhouse = scratch / "wheels"
+              tmp_dir = scratch / "tmp"
+
+              env = {
+                  "PATH": "/usr/bin:/bin",
+                  "LC_ALL": "C.UTF-8",
+                  "TZ": "UTC",
+                  "TMPDIR": str(tmp_dir),
+                  "PYTHONDONTWRITEBYTECODE": "1",
+                  "UV_NO_CONFIG": "1",
+                  "UV_NO_CACHE": "1",
+                  "UV_OFFLINE": "1",
+                  "UV_PYTHON_DOWNLOADS": "never",
+                  "GIT_CONFIG_GLOBAL": os.devnull,
+                  "GIT_CONFIG_NOSYSTEM": "1",
+                  "GIT_ALLOW_PROTOCOL": "",
+                  "GIT_NO_LAZY_FETCH": "1",
+                  "GIT_TERMINAL_PROMPT": "0",
+                  "SOURCE_DATE_EPOCH": "1700000000",
+              }
+
+              core_src = scratch / "core-source"
+              code_src = scratch / "code-source"
+              _archive(core_checkout, core_rev, core_src, env)
+              _archive(code_checkout, code_rev, code_src, env)
+
+              core_py = _make_env(scratch / "core-env", core_src / "scripts/installed-ci-tools.lock", wheelhouse, env)
+              code_py = _make_env(scratch / "code-env", code_src / "requirements-dev.lock", wheelhouse, env)
+              env["PATH"] = str(core_py.parent) + os.pathsep + env["PATH"]
+
+              core_whl = _build_wheel(core_py, core_src, scratch / "core-wheel", "sensei_core", env)
+              code_whl = _build_wheel(code_py, code_src, scratch / "code-wheel", "code_sensei", env)
+              core_ver, core_sha = _wheel_meta(core_whl)
+              code_ver, code_sha = _wheel_meta(code_whl)
+
+              _run(
+                  [str(core_py), "-I", "-B", "-m", "pip", "--isolated", "--disable-pip-version-check", "install",
+                   "--no-index", "--no-cache-dir", "--no-deps", str(core_whl)],
+                  env=env, cwd=core_src, timeout=45,
+              )
+              scenario_dir = scratch / "scenario"
+              _run(
+                  [str(core_py), "-B", "-m", "evaluation.integration.scenario", "--out", str(scenario_dir)],
+                  env=env, cwd=core_src, timeout=60,
+              )
+
+              rows_out = out_dir / "code-rows-linux.json"
+              report_out = out_dir / "code-report-linux.json"
+              _run(
+                  [str(code_py), "-B", str(code_src / "evaluation/w3_qualification.py"),
+                   "--scenario-manifest", str(scenario_dir / "manifest.json"),
+                   "--code-wheel", str(code_whl), "--code-sha256", code_sha, "--code-revision", code_rev,
+                   "--core-wheel", str(core_whl), "--core-sha256", core_sha, "--core-revision", core_rev,
+                   "--wheelhouse", str(wheelhouse),
+                   "--routes", "offline,api",
+                   "--out-rows", str(rows_out),
+                   "--out-report", str(report_out)],
+                  env=env, cwd=code_src, timeout=600,
+              )
+
+              shutil.copyfile(core_whl, out_dir / core_whl.name)
+              shutil.copyfile(code_whl, out_dir / code_whl.name)
+              pins = {
+                  "sensei-core": {"version": core_ver, "revision": core_rev, "sha256": core_sha, "filename": core_whl.name},
+                  "code-sensei": {"version": code_ver, "revision": code_rev, "sha256": code_sha, "filename": code_whl.name},
+              }
+              (out_dir / "linux-wheel-pins.json").write_text(
+                  json.dumps(pins, indent=2, sort_keys=True) + "\n", encoding="utf-8",
+              )
+              report = json.loads(report_out.read_text(encoding="utf-8"))
+              print("## W3 Installed Core Qualification (Linux)")
+              print()
+              print(f"- Status: `{report['status']}` (`{report['row_count']}` rows across `{','.join(report['routes_verified'])}`)")
+              print(f"- Core revision `{core_rev}` wheel `{core_whl.name}` SHA-256 `{core_sha}`")
+              print(f"- Code revision `{code_rev}` wheel `{code_whl.name}` SHA-256 `{code_sha}`")
+              print(f"- Scenario manifest SHA-256 `{report['scenario_manifest_sha256']}`")
+
+
+          if __name__ == "__main__":
+              main()
+          PY
+
+          # Only network namespace creation and loopback bring-up are privileged.
+          # Drop privileges before executing repository code or qualification.
+          # shellcheck disable=SC2024
+          sudo -n -- /usr/bin/unshare --net -- /bin/bash -c \
+            'ip link set lo up && exec /usr/bin/setpriv --reuid "$1" --regid "$2" --clear-groups --no-new-privs -- /usr/bin/env -i PATH=/usr/bin:/bin "TMPDIR=$3/tmp" LC_ALL=C.UTF-8 TZ=UTC PYTHONDONTWRITEBYTECODE=1 SOURCE_DATE_EPOCH=1700000000 "$4" -I -B "$3/run_w3_linux.py" "$5" "$6" "$7" "$8" "$3" "$9"' \
+            _ "$(id -u)" "$(id -g)" "$scratch" "$runner_python" \
+            "$GITHUB_WORKSPACE/core" "$W3_CORE_REVISION" \
+            "$GITHUB_WORKSPACE/code" "$CODE_REVISION" \
+            "$out" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload W3 Linux evidence and built wheels
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: w3-linux-evidence
+          path: ${{ runner.temp }}/w3-linux-evidence
+          retention-days: 7
