@@ -158,7 +158,7 @@ def _invoke(client: ContextIndexClient | None, operation: str, query: IndexQuery
         outcome = exc.effect_outcome if exc.effect_outcome in {"not_sent", "unknown", "confirmed"} else "unknown"
         raise _error("unavailable", f"The local index {operation} could not complete.",
                      effect_outcome=outcome) from None
-    except (AttributeError, OSError, TypeError, ValueError):
+    except Exception:
         outcome = "unknown" if started and operation == "build" else "not_sent"
         raise _error("unavailable", f"The local index {operation} could not complete.",
                      effect_outcome=outcome) from None

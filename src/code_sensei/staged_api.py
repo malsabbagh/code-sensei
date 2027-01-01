@@ -627,6 +627,9 @@ def dispatch_stage_api(
         if credential is not None and _contains_credential(request, credential):
             _not_sent("sanitization_rejected", "The staged API request cannot be screened safely.")
     wire = _encode(request)
+    # Detach caller-owned mutable structures (such as schema) before any
+    # callback in privacy verification or provider reservation can mutate them.
+    request = json.loads(wire.decode("utf-8"))
     if expected_wire_sha256 is not None and hashlib.sha256(wire).hexdigest() != expected_wire_sha256:
         _not_sent("context_projection_mismatch", "The final API wire differs from the admitted context packet.")
     if len(wire) > max_input_bytes:

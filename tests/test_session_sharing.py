@@ -334,6 +334,48 @@ class SessionSharingTests(unittest.TestCase):
         self.assertEqual(SharingLedger(ledger_path=ledger._ledger_path).entries(), ())
 
     @unittest.skipUnless(os.name == "posix", "Requires POSIX file locking")
+    def test_privacy_session_closed_after_confirm_refuses_export_under_lock(self):
+        from code_sensei.outbound_privacy import VerifiedPacket
+
+        data = b"clean handoff text"
+        ledger = self._durable_ledger()
+        backend = Mock()
+        backend.sanitize.side_effect = lambda packet, *, native_action: packet
+        ctx = outbound_privacy(nullcontext(backend), require_clean=lambda *a, **kw: None)
+        closed = False
+        orig_confirm = VerifiedPacket.confirm
+
+        def confirm_then_close(self_packet, packet):
+            nonlocal closed
+            orig_confirm(self_packet, packet)
+            if packet.get("kind") == "authorized_session_export":
+                # Simulate the owning context closing the privacy session
+                # right after confirm() returns and before the export lock
+                # is reacquired, without changing the sharing ledger.
+                closed = True
+                ctx.__exit__(None, None, None)
+
+        ctx.__enter__()
+        try:
+            with (
+                patch.object(VerifiedPacket, "confirm", confirm_then_close),
+                self.assertRaises(CodeSenseiError) as refused,
+            ):
+                export_selected(
+                    policy=SharingPolicy(enabled=True, approved_destinations=frozenset({"dest-alpha"})),
+                    grant=_grant(data), payloads={"art-1": data}, target_cli_name="claude-code",
+                    target_cli_version="2.0.0", requested_destination="dest-alpha", requested_owner="owner-alice",
+                    worker_id="worker-1", ownership=SessionOwnershipRegistry(), ledger=ledger, now_utc=_NOW,
+                )
+        finally:
+            if not closed:
+                ctx.__exit__(None, None, None)
+
+        self.assertTrue(closed)
+        self.assertEqual(refused.exception.effect_outcome, "not_sent")
+        self.assertEqual(SharingLedger(ledger_path=ledger._ledger_path).entries(), ())
+
+    @unittest.skipUnless(os.name == "posix", "Requires POSIX file locking")
     def test_final_privacy_authorization_can_revoke_the_ledger_grant(self):
         data = b"clean handoff text"
         grant = _grant(data)

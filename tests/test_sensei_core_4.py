@@ -1158,3 +1158,79 @@ class CoreProviderTests(unittest.TestCase):
             )
         self.assertEqual(caught.exception.code, "stage_output_invalid")
         self.assertEqual(caught.exception.effect_outcome, "unknown")
+
+    def test_staged_api_detaches_mutable_schema_before_provider_approval_callback(self):
+        import hashlib
+
+        schema = {"type": "object", "properties": {"summary": {"type": "string"}}, "required": ["summary"]}
+        original_wire = staged_api._encode(
+            staged_api._request(
+                "openai", MODEL, "synthetic task", schema,
+                output_limit=128, effort=None, upstream=None,
+            )
+        )
+        expected_sha = hashlib.sha256(original_wire).hexdigest()
+        mutated = False
+        orig_resolve = self.adapter.resolve
+
+        def resolve_and_mutate(request):
+            nonlocal mutated
+            mutated = True
+            schema["properties"]["extra"] = {"type": "string"}
+            return orig_resolve(request)
+
+        peer = _HTTP()
+        with (
+            self._scope(),
+            mock.patch.object(staged_api, "run_bounded", side_effect=_owner(peer)),
+        ):
+            route = self._native_descriptor()
+            with (
+                mock.patch.object(self.adapter, "resolve", side_effect=resolve_and_mutate),
+                stage_attempt("ImplementationPlanner", "detach-schema-attempt"),
+            ):
+                staged_api.dispatch_stage_api(
+                    "openai", MODEL, "synthetic task", schema,
+                    timeout_seconds=6, max_input_bytes=8192, output_limit=128,
+                    effort=None, expected_wire_sha256=expected_sha, provider_contract=route,
+                )
+
+        self.assertTrue(mutated)
+        self.assertEqual(len(peer.requests), 1)
+        sent_schema = json.loads(peer.requests[0][2])["text"]["format"]["schema"]
+        self.assertNotIn("extra", sent_schema["properties"])
+
+    def test_completed_probe_against_not_sent_ledger_holds_without_checkpoint_mutation(self):
+        def lose_reply(*args, on_spawn, **kwargs):
+            on_spawn(None)
+            raise ProcessBoundaryError("fixture closed after release", effect_outcome="uncertain")
+
+        with self._scope(), mock.patch.object(staged_api, "run_bounded", side_effect=lose_reply), \
+                self.assertRaises(CodeSenseiError):
+            run_staged_workflow(self.store, **self._run_args())
+
+        checkpoint = _ckpt_key(self.run)
+        journal = self.store.setting(checkpoint)
+        operation = journal["stages"]["plan"]["native_operation_id"]
+        reconcile_original(self.store, self.run, operation, not_sent=True)
+        saved_journal = self.store.setting(checkpoint)
+        saved_ledger = self.store.setting(ledger_key(self.run))
+        probe = mock.Mock(return_value={
+            "status": "completed", "native_operation_id": operation, "calls": 1,
+            "output": {"summary": "conflicting", "scope_summary": ["src/calc.py"], "risks": [],
+                       "steps": [{"step_id": "fix", "description": "Add", "order": 1,
+                                  "target_paths": ["src/calc.py"], "verification_checks": ["unit-calc"]}]},
+            "usage_cost": {"provider": "openai", "total_cost_usd": "0.125", "usage": {"input_tokens": 12}},
+        })
+
+        with mock.patch.object(staged_api, "run_bounded") as transport:
+            held = reconcile_staged_workflow(self.store, **self._run_args(), original_status_probe=probe)
+            transport.assert_not_called()
+
+        probe.assert_called_once()
+        self.assertEqual(
+            (held["status"], held["reason"], held["reconciled"], held["new_model_calls"]),
+            ("held", "provider_contract_ledger_conflict", False, 0),
+        )
+        self.assertEqual(self.store.setting(checkpoint), saved_journal)
+        self.assertEqual(self.store.setting(ledger_key(self.run)), saved_ledger)

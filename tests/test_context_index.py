@@ -458,7 +458,7 @@ class ContextIndexTests(unittest.TestCase):
 
         from code_sensei.context_index import IndexArtifact
 
-        for exc_type in (OSError, AttributeError, TypeError, ValueError):
+        for exc_type in (OSError, AttributeError, TypeError, ValueError, RuntimeError):
             with self.subTest(exception=exc_type.__name__):
                 class FailingBuildClient:
                     capabilities = frozenset({LOOKUP, BUILD})
@@ -467,6 +467,7 @@ class ContextIndexTests(unittest.TestCase):
                         return None
 
                     def build(self, query):
+                        (query.cache.root / "partial.tmp").write_bytes(b"written")
                         raise exc_type("boom")
 
                 with TemporaryDirectory() as cache_dir:

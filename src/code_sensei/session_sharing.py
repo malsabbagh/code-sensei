@@ -309,6 +309,7 @@ class SharingLedger:
             verified.confirm(packet)
             with self._locked(blocking=False) as acquired:
                 if acquired and self._generation() == generation:
+                    verified.require_open()
                     yield
                     return
             _require_export_unexpired(expires_at, now_utc)
