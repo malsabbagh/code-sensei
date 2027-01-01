@@ -681,9 +681,10 @@ def dispatch_stage_api(
                 # The decoded response confirms delivery. Withhold the result
                 # and any usage reported inside it that did not pass screening.
                 intent.finish("acknowledged")
-            raise CodeSenseiError(
-                exc.code, exc.message, exit_code=exc.exit_code, effect_outcome="known",
-            ) from None
+                raise CodeSenseiError(
+                    exc.code, exc.message, exit_code=exc.exit_code, effect_outcome="known",
+                ) from None
+            raise
     if intent is not None:
         intent.finish("acknowledged", result["usage_cost"])
         if response_seal is not None:
