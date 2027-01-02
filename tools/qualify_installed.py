@@ -8,6 +8,8 @@ real GitHub mutation, auth lookup, or runtime installation is performed.
 Format 2 runs two batches serially by default. Explicit formats 3 and 4
 run four or eight whole-module batches in pairs under the same deadlines.
 Format 5 runs twenty whole-module batches on a two-worker pool without pair barriers.
+Format 6 runs twenty whole-module batches across two local workers and
+supports deterministic ``--batch-shard INDEX/TOTAL`` splits across CI runners.
 """
 from __future__ import annotations
 
@@ -43,6 +45,7 @@ HARNESS_DOCS = frozenset({"docs/executor-support-matrix.md", "docs/handoff-campa
 MAX_ARTIFACT_BYTES = 32 * 1024 * 1024
 PHASE_SECONDS = 600
 QUALIFICATION_SECONDS = 2100
+CORE_ONLY_SECONDS = 300
 STREAM_LIMIT = 4 * 1024 * 1024
 
 
@@ -55,7 +58,38 @@ BATCH_FORMATS = {
     3: (4, 'whole-modules-count-desc-greedy-four-v3'),
     4: (8, 'whole-modules-count-desc-greedy-eight-v4'),
     5: (20, 'whole-modules-count-desc-greedy-twenty-v5'),
+    6: (20, 'whole-modules-count-desc-greedy-twenty-v6'),
 }
+
+
+def parse_batch_shard(raw: str) -> tuple[int, int]:
+    """Parse a 1-based ``INDEX/TOTAL`` batch shard specification."""
+    if not isinstance(raw, str):
+        raise ValueError('invalid batch shard specification')
+    parts = raw.strip().split('/')
+    if len(parts) != 2 or not all(part.isascii() and part.isdigit() for part in parts):
+        raise ValueError('batch shard must be INDEX/TOTAL positive integers')
+    index, total = int(parts[0]), int(parts[1])
+    if index < 1 or total < 1 or index > total:
+        raise ValueError('batch shard index must satisfy 1 <= INDEX <= TOTAL')
+    return index, total
+
+
+def shard_phase_indices(phase_count: int, batch_shard: tuple[int, int] | None) -> list[int]:
+    """Select deterministic alternating batch indices for a shard."""
+    if batch_shard is None:
+        return list(range(phase_count))
+    index, total = batch_shard
+    if type(index) is not int or type(total) is not int or not 1 <= index <= total:
+        raise ValueError('invalid batch shard bounds')
+    if total > phase_count:
+        raise ValueError('batch shard count exceeds total batches')
+    return [pos for pos in range(phase_count) if pos % total == index - 1]
+
+
+def format6_max_workers() -> int:
+    """Keep two local workers per runner to avoid CPU contention on timing tests."""
+    return 2
 
 
 def batch_count(format_version: int) -> int:
@@ -321,21 +355,25 @@ def _run_pool(names, execute, *, max_workers=2):
     return _pair_results(jobs, coordinator.first)
 
 
-def _ordered_phases(execute, *, format_version, core_only):
+def _ordered_phases(execute, *, format_version, core_only, batch_shard=None, max_workers=None):
     phases = test_phases(format_version)
     if not core_only:
         yield 'inventory', execute('inventory')
     yield 'sample', execute('sample')
     if core_only:
         return
+    selected = [phases[i] for i in shard_phase_indices(len(phases), batch_shard)]
     if format_version == 2:
-        for phase in phases:
+        for phase in selected:
             yield phase, execute(phase)
     elif format_version in (3, 4):
-        for index in range(0, len(phases), 2):
-            yield from _run_pair(phases[index:index + 2], execute)
+        for index in range(0, len(selected), 2):
+            yield from _run_pair(selected[index:index + 2], execute)
+    elif format_version == 5:
+        yield from _run_pool(selected, execute, max_workers=2)
     else:
-        yield from _run_pool(phases, execute)
+        workers = format6_max_workers() if max_workers is None else max_workers
+        yield from _run_pool(selected, execute, max_workers=workers)
 
 
 class _NotStarted(Exception):
@@ -519,24 +557,8 @@ def finalize_export(work: Path, output: Path, schedule: dict | None, *, reservat
             raise PhaseFailure(receipt) from None
 
 
-def validate_test_accounting(schedule: dict, results: list[dict], system: str) -> tuple[int, list[dict]]:
-    check_schedule(schedule, format_version=schedule.get('format_version'))
-    expected = sorted(sum(schedule['batches'], []))
-    if len(results) != batch_count(schedule['format_version']):
-        raise ValueError('incomplete installed schedule')
-    executed, skipped = [], []
-    for batch, result in zip(schedule['batches'], results):
-        ids, outcomes = result['test_ids'], result['outcomes']
-        if ids != batch or set(outcomes) != set(batch) or any(v not in {'passed', 'skipped'} for v in outcomes.values()):
-            raise ValueError('installed test identity/outcome mismatch')
-        cases = result['skipped_platform_cases']
-        if {r['test'] for r in cases} != {i for i, v in outcomes.items() if v == 'skipped'}:
-            raise ValueError('installed skip accounting mismatch')
-        executed.extend(ids)
-        skipped.extend(cases)
-    if len(executed) != len(set(executed)) or sorted(executed) != expected:
-        raise ValueError('installed test union differs from inventory')
-    required = {i for i in expected if system == 'darwin' and i.startswith('test_linux_lifetime.LinuxLifetimeTests.')}
+def _platform_skip_contract(expected_ids: set[str], skipped: list[dict], system: str) -> tuple[set[str], dict[str, str]]:
+    required = {i for i in expected_ids if system == 'darwin' and i.startswith('test_linux_lifetime.LinuxLifetimeTests.')}
     reasons = {i: 'Linux prctl/subreaper kernel qualification' for i in required}
     if system == 'linux':
         reasons = {'test_linux_lifetime.UnsupportedLifetimeTests.test_non_linux_helper_never_releases_target': 'non-Linux refusal',
@@ -560,11 +582,46 @@ def validate_test_accounting(schedule: dict, results: list[dict], system: str) -
                    'test_muse_native_stop_process.NativeStopProcessTests.test_valid_one_task_child_exits_normally': 'Real foreground owner is Darwin-only',
                    'test_muse_native_stop_process.NativeStopProcessTests.test_malformed_row_requests_owned_stop_without_callback_exception': 'Real foreground owner is Darwin-only',
                    'test_muse_native_stop_process.NativeStopProcessTests.test_record_budget_failure_retains_receipt_and_raw_capture': 'Real foreground owner is Darwin-only'}
-        required = set(reasons) & set(expected)
+        required = set(reasons) & expected_ids
         alias = 'test_store_migration.StoreMigrationTests.test_system_alias_and_directory_identity_cannot_hide_overlapping_targets'
-        if any(r['test'] == alias for r in skipped):
+        if alias in expected_ids and any(r['test'] == alias for r in skipped):
             reasons[alias] = 'No trusted OS directory alias contains this fixture root'
             required.add(alias)
+    return required, reasons
+
+
+def validate_test_accounting(schedule: dict, results: list[dict], system: str) -> tuple[int, list[dict]]:
+    check_schedule(schedule, format_version=schedule.get('format_version'))
+    expected = sorted(sum(schedule['batches'], []))
+    if len(results) != batch_count(schedule['format_version']):
+        raise ValueError('incomplete installed schedule')
+    return _validate_batch_results(schedule, list(range(len(schedule['batches']))), results, system, expect_full=True)
+
+
+def validate_batch_shard_accounting(schedule: dict, selected_indices: list[int], results: list[dict], system: str) -> tuple[int, list[dict]]:
+    check_schedule(schedule, format_version=schedule.get('format_version'))
+    return _validate_batch_results(schedule, selected_indices, results, system, expect_full=False)
+
+
+def _validate_batch_results(schedule: dict, selected_indices: list[int], results: list[dict], system: str, *, expect_full: bool) -> tuple[int, list[dict]]:
+    if len(results) != len(selected_indices):
+        raise ValueError('incomplete installed schedule')
+    expected_full = sorted(sum(schedule['batches'], []))
+    expected_selected = sorted(sum((schedule['batches'][i] for i in selected_indices), []))
+    executed, skipped = [], []
+    for batch_index, result in zip(selected_indices, results):
+        batch = schedule['batches'][batch_index]
+        ids, outcomes = result['test_ids'], result['outcomes']
+        if ids != batch or set(outcomes) != set(batch) or any(v not in {'passed', 'skipped'} for v in outcomes.values()):
+            raise ValueError('installed test identity/outcome mismatch')
+        cases = result['skipped_platform_cases']
+        if {r['test'] for r in cases} != {i for i, v in outcomes.items() if v == 'skipped'}:
+            raise ValueError('installed skip accounting mismatch')
+        executed.extend(ids)
+        skipped.extend(cases)
+    if len(executed) != len(set(executed)) or sorted(executed) != (expected_full if expect_full else expected_selected):
+        raise ValueError('installed test union differs from inventory')
+    required, reasons = _platform_skip_contract(set(expected_selected), skipped, system)
     if len(skipped) != len({r['test'] for r in skipped}) or {r['test'] for r in skipped} != required:
         raise ValueError('unexpected platform skip inventory')
     if any(set(r) != {'test', 'reason', 'required_platform'} or r['reason'] != reasons.get(r['test'])
@@ -747,6 +804,21 @@ def freeze_runtime_inventory(wheel: Path, work: Path, *, source_digest: str, sou
         output.flush()
         os.fsync(output.fileno())
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def installed_payload_digest(wheel: Path) -> str:
+    """Digest wheel package bytes and METADATA deterministically across temp venvs."""
+    from check_dist import read_wheel, DIST_INFO
+
+    files = read_wheel(wheel)
+    return json_digest({
+        'payloads': {
+            name: hashlib.sha256(raw).hexdigest()
+            for name, raw in sorted(files.items())
+            if name.startswith('code_sensei/')
+        },
+        'metadata_sha256': hashlib.sha256(files[f'{DIST_INFO}/METADATA']).hexdigest(),
+    })
 
 
 def verify_harness(work: Path, expected_sha256: str):
@@ -1163,10 +1235,19 @@ def acquire_review(path: Path | None, target: Path, *, timeout: float = 30) -> P
 
 def qualify(args: argparse.Namespace) -> dict:
     format_version = getattr(args, 'format_version', 2)
+    raw_batch_shard = getattr(args, 'batch_shard', None)
+    batch_shard = None
+    if raw_batch_shard is not None:
+        if format_version != 6 or args.core_only:
+            raise ValueError('--batch-shard requires --format-version 6 without --core-only')
+        batch_shard = parse_batch_shard(raw_batch_shard)
     behavior_phases = test_phases(format_version)
+    selected_indices = shard_phase_indices(len(behavior_phases), batch_shard)
+    selected_phases = [behavior_phases[i] for i in selected_indices]
     started = time.monotonic()
+    total_ceiling = CORE_ONLY_SECONDS if (getattr(args, 'core_only', False) and format_version == 6) else QUALIFICATION_SECONDS
     def budget(limit: float = 60) -> float:
-        remaining = QUALIFICATION_SECONDS - (time.monotonic() - started)
+        remaining = total_ceiling - (time.monotonic() - started)
         if remaining <= 0:
             raise RuntimeError('total installed qualification budget exhausted')
         return min(limit, remaining)
@@ -1220,6 +1301,7 @@ def qualify(args: argparse.Namespace) -> dict:
         command(install + ["--no-deps", str(install_artifact)], cwd=work, env=env, timeout=budget())
         runtime_inventory_sha = freeze_runtime_inventory(install_artifact, work,
             source_digest=artifact_sha256, source_kind=args.artifact)
+        installed_payload_sha = installed_payload_digest(install_artifact) if format_version == 6 else None
         if not args.core_only:
             review = acquire_review(args.review_wheel, base / "review_sensei-0.9.5-py3-none-any.whl", timeout=budget(30))
             command(install + ["--no-deps", str(review)], cwd=work, env=env, timeout=budget())
@@ -1250,7 +1332,7 @@ def qualify(args: argparse.Namespace) -> dict:
             check_inputs()
             payload, receipt = run_phase(child_args + ['--phase-input', str(phase_input)], cwd=work,
                 env=env, identity=identity, timeout=budget(60 if phase == 'inventory' else PHASE_SECONDS),
-                format_version=format_version, pair=pair, deadline=started + QUALIFICATION_SECONDS)
+                format_version=format_version, pair=pair, deadline=started + total_ceiling)
             check_inputs()
             if package_sha is not None and payload['package_snapshot_sha256'] != package_sha:
                 raise ValueError('package changed between installed phases')
@@ -1259,7 +1341,8 @@ def qualify(args: argparse.Namespace) -> dict:
         primary = None
         try:
             for phase, (payload, receipt) in _ordered_phases(
-                    execute, format_version=format_version, core_only=args.core_only):
+                    execute, format_version=format_version, core_only=args.core_only,
+                    batch_shard=batch_shard):
                 phases[phase] = payload
                 phase_receipts.append(receipt)
                 package_sha = payload['package_snapshot_sha256']
@@ -1277,13 +1360,27 @@ def qualify(args: argparse.Namespace) -> dict:
                                 completed=phase_receipts[-1] if phase_receipts else None,
                                 format_version=format_version)
         result = phases['sample']['journey']
-        count, skipped = (0, []) if args.core_only else validate_test_accounting(
-            schedule, [phases[phase] for phase in behavior_phases], sys.platform)
+        if args.core_only:
+            count, skipped = 0, []
+        elif batch_shard is not None:
+            count, skipped = validate_batch_shard_accounting(
+                schedule, selected_indices, [phases[phase] for phase in selected_phases], sys.platform)
+        else:
+            count, skipped = validate_test_accounting(
+                schedule, [phases[phase] for phase in behavior_phases], sys.platform)
         budget()
+        selected_behavior_ids = (
+            [] if args.core_only else sorted(sum((schedule['batches'][i] for i in selected_indices), []))
+        )
         result.update(format_version=format_version, installed_behavior_tests=count, skipped_platform_cases=skipped,
                       schedule=schedule, phases=phase_receipts, package_snapshot_sha256=package_sha,
-                      elapsed_seconds=round(time.monotonic() - started, 6), total_budget_seconds=QUALIFICATION_SECONDS,
-                      behavior_test_ids=[] if args.core_only else sorted(sum(schedule['batches'], [])))
+                      elapsed_seconds=round(time.monotonic() - started, 6), total_budget_seconds=total_ceiling,
+                      behavior_test_ids=selected_behavior_ids)
+        if format_version == 6:
+            result['batch_shard'] = (
+                None if batch_shard is None else {'index': batch_shard[0], 'total': batch_shard[1]}
+            )
+            result['installed_payload_sha256'] = installed_payload_sha
         result.update(artifact=args.artifact, artifact_sha256=artifact_sha256,
                       review_wheel_sha256=None if args.core_only else REVIEW_SHA256,
                       dependency_lock_sha256=lock_sha,
@@ -1306,7 +1403,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--build-source-root", help=argparse.SUPPRESS)
     parser.add_argument('--phase-input', help=argparse.SUPPRESS)
     parser.add_argument('--format-version', type=int, choices=tuple(BATCH_FORMATS), default=2,
-                        help='Use 2 for two serial batches, 3/4 for paired batches, or 5 for twenty pooled batches.')
+                        help='Use 2 for two serial batches, 3/4 for paired batches, 5 for twenty pooled batches, or 6 for multi-worker/sharded batches.')
+    parser.add_argument('--batch-shard', default=None,
+                        help='Optional 1-based INDEX/TOTAL batch shard (requires --format-version 6).')
     args = parser.parse_args(argv)
     try:
         if args.child:

@@ -508,7 +508,7 @@ class QualificationFormat3Tests(unittest.TestCase):
     def test_four_batch_closed_schedule_and_version_faults_fail(self):
         ids = [f'test_{name}.C.test_x' for name in 'abcdefgh']
         schedule = qualifier.make_schedule(ids, format_version=3)
-        for version in (True, False, 1, 6, 3.0, 4.0, 5.0, '3', '4', '5', None):
+        for version in (True, False, 1, 7, 3.0, 4.0, 5.0, 6.0, '3', '4', '5', '6', None):
             with self.subTest(version=version), self.assertRaises(ValueError):
                 qualifier.make_schedule(ids, format_version=version)
         for fault in ('version', 'boolean', 'rule', 'missing', 'duplicate', 'order', 'digest', 'extra'):
@@ -785,6 +785,327 @@ class QualificationFormat5Tests(unittest.TestCase):
         bad['phases'].pop()
         with self.assertRaises(ValueError):
             q.validate_receipt(bad, producer, 'wheel', format_version=5)
+
+    def test_format6_sharded_seal_aggregate_and_validation(self):
+        self.assertEqual(qualifier.parse_batch_shard('1/2'), (1, 2))
+        self.assertEqual(qualifier.parse_batch_shard('2/2'), (2, 2))
+        for raw in ('0/2', '3/2', '1/0', '-1/2', 'abc', '1/2/3'):
+            with self.subTest(raw=raw), self.assertRaises(ValueError):
+                qualifier.parse_batch_shard(raw)
+        s1 = qualifier.shard_phase_indices(20, (1, 2))
+        s2 = qualifier.shard_phase_indices(20, (2, 2))
+        self.assertEqual(sorted(s1 + s2), list(range(20)))
+        self.assertFalse(set(s1) & set(s2))
+
+        fixtures = QualificationShardTests()
+        fixtures.setUpClass()
+        q = fixtures.shards
+        profile = [('ubuntu-24.04', '3.14')]
+        binding, producer, base = fixtures.fixture('ubuntu-24.04', '3.14')
+        ids = base['wheel']['behavior_test_ids']
+        schedule = qualifier.make_schedule(ids, format_version=6)
+
+        def build_sharded_receipt(mode, shard_spec):
+            value = copy.deepcopy(base[mode])
+            value['format_version'] = 6
+            core = mode == 'core-only'
+            value['batch_shard'] = None if core else {'index': shard_spec[0], 'total': shard_spec[1]}
+            value['installed_payload_sha256'] = 'e' * 64
+            if not core:
+                # Per-venv package_snapshot_sha256 differs across runners (e.g. direct_url.json paths).
+                value['package_snapshot_sha256'] = ('1' if shard_spec == (1, 2) else '2') * 64
+            if core:
+                value['total_budget_seconds'] = qualifier.CORE_ONLY_SECONDS
+                return value
+            indices = qualifier.shard_phase_indices(20, shard_spec)
+            selected_ids = sum((schedule['batches'][idx] for idx in indices), [])
+            value['schedule'] = schedule
+            value['behavior_test_ids'] = sorted(selected_ids)
+            value['installed_behavior_tests'] = len(selected_ids)
+            template = base[mode]['phases'][2]
+            sample = copy.deepcopy(base[mode]['phases'][1])
+            sample['identity']['schedule_sha256'] = qualifier.json_digest(schedule)
+            phases = [copy.deepcopy(base[mode]['phases'][0]), sample]
+            for idx in indices:
+                p = copy.deepcopy(template)
+                name = f'tests-{idx}'
+                p['identity'].update(phase=name, schedule_sha256=qualifier.json_digest(schedule))
+                for stream in ('stdout', 'stderr'):
+                    p[stream]['file'] = f'diagnostics/{name}.{stream}'
+                phases.append(p)
+            value['phases'] = phases
+            return value
+
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            for lane, specs in q.SHARDED_LANES.items():
+                directory = root / q.result_name(binding, 'ubuntu-24.04', '3.14', lane)
+                directory.mkdir()
+                (directory / 'producer-identity.json').write_text(json.dumps(producer))
+                canonical = q.inventory_receipt(binding, producer, ids)
+                (directory / 'installed-inventory.json').write_text(json.dumps(canonical))
+                for mode, shard_spec in specs:
+                    rec = build_sharded_receipt(mode, shard_spec)
+                    (directory / f'installed-{mode}.json').write_text(json.dumps(rec))
+                q.validate_lane(directory, binding, 'ubuntu-24.04', '3.14', lane, seal=True, format_version=6)
+            agg = q.aggregate(root, binding, profile, format_version=6)
+            self.assertEqual((agg['format_version'], agg['qualification_format_version']), (2, 6))
+            self.assertEqual(agg['shards'], 4)
+            self.assertEqual(agg['profiles'][0]['passed_per_artifact'], len(ids))
+            # Reject format-6 core-only receipt reporting full qualification budget
+            bad_core_budget = build_sharded_receipt('core-only', None)
+            bad_core_budget['total_budget_seconds'] = qualifier.QUALIFICATION_SECONDS
+            with self.assertRaises(ValueError):
+                q.validate_receipt(bad_core_budget, producer, 'core-only', format_version=6)
+            # Reject non-int batch_shard values (bool/float compare equal to int in Python)
+            for bad_shard in ({'index': True, 'total': 2}, {'index': 1, 'total': 2.0}):
+                bad_type = build_sharded_receipt('wheel', (1, 2))
+                bad_type['batch_shard'] = bad_shard
+                with self.subTest(bad_shard=bad_shard), self.assertRaises(ValueError):
+                    q.validate_receipt(bad_type, producer, 'wheel', format_version=6, batch_shard=(1, 2))
+            # Reject format-6 sharded receipt reporting unsharded full behavior_test_ids
+            full_ids_bad = build_sharded_receipt('wheel', (1, 2))
+            full_ids_bad['behavior_test_ids'] = sorted(ids)
+            with self.assertRaises(ValueError):
+                q.validate_receipt(full_ids_bad, producer, 'wheel', format_version=6, batch_shard=(1, 2))
+            # Reject mismatched batch_shard on receipt validation
+            bad = build_sharded_receipt('wheel', (2, 2))
+            with self.assertRaises(ValueError):
+                q.validate_receipt(bad, producer, 'wheel', format_version=6, batch_shard=(1, 2))
+            # Reject stray skip record outside selected shard batches
+            stray_skip = build_sharded_receipt('wheel', (1, 2))
+            stray_skip['skipped_platform_cases'] = [
+                {'test': 'test_missing.Case.test_ghost', 'reason': 'non-Linux refusal', 'required_platform': 'Darwin'}
+            ]
+            with self.assertRaisesRegex(ValueError, 'skip outside selected shard batches'):
+                q.validate_receipt(stray_skip, producer, 'wheel', format_version=6, batch_shard=(1, 2))
+            # Reject stray skip record on unsharded format-6 receipt as well
+            unsharded = copy.deepcopy(base['wheel'])
+            unsharded['format_version'] = 6
+            unsharded['batch_shard'] = None
+            unsharded['installed_payload_sha256'] = 'e' * 64
+            unsharded['schedule'] = schedule
+            unsharded['behavior_test_ids'] = sorted(ids)
+            unsharded['installed_behavior_tests'] = len(ids)
+            sample_u = copy.deepcopy(base['wheel']['phases'][1])
+            sample_u['identity']['schedule_sha256'] = qualifier.json_digest(schedule)
+            tpl_u = base['wheel']['phases'][2]
+            unsharded_phases = [copy.deepcopy(base['wheel']['phases'][0]), sample_u]
+            for idx in range(20):
+                p = copy.deepcopy(tpl_u)
+                name = f'tests-{idx}'
+                p['identity'].update(phase=name, schedule_sha256=qualifier.json_digest(schedule))
+                for stream in ('stdout', 'stderr'):
+                    p[stream]['file'] = f'diagnostics/{name}.{stream}'
+                unsharded_phases.append(p)
+            unsharded['phases'] = unsharded_phases
+            unsharded['skipped_platform_cases'] = [
+                {'test': 'test_missing.Case.test_ghost', 'reason': 'non-Linux refusal', 'required_platform': 'Darwin'}
+            ]
+            with self.assertRaisesRegex(ValueError, 'skip outside selected shard batches'):
+                q.validate_receipt(unsharded, producer, 'wheel', format_version=6, batch_shard=None)
+            # Reject mismatched installed package payload digest across sdist shards
+            sdist2_dir = root / q.result_name(binding, 'ubuntu-24.04', '3.14', 'sdist-2')
+            sdist2_rec = build_sharded_receipt('sdist', (2, 2))
+            sdist2_rec['installed_payload_sha256'] = '9' * 64
+            (sdist2_dir / 'installed-sdist.json').write_text(json.dumps(sdist2_rec))
+            (sdist2_dir / 'shard.json').unlink()
+            q.validate_lane(sdist2_dir, binding, 'ubuntu-24.04', '3.14', 'sdist-2', seal=True, format_version=6)
+            with self.assertRaisesRegex(ValueError, 'installed payload'):
+                q.aggregate(root, binding, profile, format_version=6)
+            # Reject missing shard directory
+            shutil.rmtree(sdist2_dir)
+            with self.assertRaises(ValueError):
+                q.aggregate(root, binding, profile, format_version=6)
+
+    def test_run_producer_tests_parallel_files_orphan_fd_and_package_fallback(self):
+        fixtures = QualificationShardTests()
+        fixtures.setUpClass()
+        q = fixtures.shards
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            (root / 'test_one.py').write_text(
+                'import unittest\nclass One(unittest.TestCase):\n    def test_ok(self):\n        self.assertTrue(True)\n',
+                encoding='utf-8',
+            )
+            (root / 'test_orphan_fd.py').write_text(
+                'import subprocess, sys, unittest\n'
+                'class OrphanFd(unittest.TestCase):\n'
+                '    def test_spawns_background_holder(self):\n'
+                '        subprocess.Popen([sys.executable, "-c", "import time; time.sleep(2)"])\n'
+                '        self.assertTrue(True)\n',
+                encoding='utf-8',
+            )
+            (root / 'test_empty_hook.py').write_text(
+                'import unittest\n'
+                'def load_tests(loader, suite, pattern):\n'
+                '    return unittest.TestSuite()\n',
+                encoding='utf-8',
+            )
+            started = time.monotonic()
+            with redirect_stdout(io.StringIO()):
+                summary = q.run_producer_tests(root, workers=2)
+            self.assertTrue(summary['ok'])
+            self.assertEqual(summary['mode'], 'parallel-files')
+            self.assertEqual(summary['files'], 3)
+            self.assertEqual(summary['tests'], 2)
+            self.assertLess(time.monotonic() - started, 1.8)
+            # Directory containing only empty alias modules fails closed
+            with tempfile.TemporaryDirectory() as empty_scratch:
+                empty_root = Path(empty_scratch)
+                (empty_root / 'test_only_empty.py').write_text(
+                    'import unittest\n'
+                    'def load_tests(loader, suite, pattern):\n'
+                    '    return unittest.TestSuite()\n',
+                    encoding='utf-8',
+                )
+                with redirect_stdout(io.StringIO()):
+                    empty_summary = q.run_producer_tests(empty_root, workers=2)
+                self.assertFalse(empty_summary['ok'])
+                self.assertEqual(empty_summary['tests'], 0)
+            # Failing test file fails the summary
+            (root / 'test_fail.py').write_text(
+                'import unittest\nclass Bad(unittest.TestCase):\n    def test_boom(self):\n        self.fail("boom")\n',
+                encoding='utf-8',
+            )
+            with redirect_stdout(io.StringIO()):
+                failed = q.run_producer_tests(root, workers=2)
+            self.assertFalse(failed['ok'])
+            self.assertEqual([f['file'] for f in failed['failures']], ['test_fail.py'])
+            # Nested package triggers clean serial unittest discover fallback
+            (root / 'test_fail.py').unlink()
+            pkg = root / 'nested_pkg'
+            pkg.mkdir()
+            (pkg / '__init__.py').write_text('', encoding='utf-8')
+            (pkg / 'test_nested.py').write_text(
+                'import unittest\nclass Nested(unittest.TestCase):\n    def test_ok(self):\n        self.assertTrue(True)\n',
+                encoding='utf-8',
+            )
+            with redirect_stdout(io.StringIO()):
+                fallback = q.run_producer_tests(root, workers=2)
+            self.assertTrue(fallback['ok'])
+            self.assertEqual(fallback['mode'], 'serial-package-fallback')
+
+    def test_format6_qualify_sharded_and_core_only_end_to_end(self):
+        import argparse
+        import types
+        names = [f'm{i:02d}' for i in range(40)]
+        ids = sorted(f'test_{name}.Case.test_0' for name in names)
+        schedule = qualifier.make_schedule(ids, format_version=6)
+        package_sha = 'd' * 64
+        lock_sha = hashlib.sha256(b'lock').hexdigest()
+        harness_sha = 'b' * 64
+        review_sha = qualifier.REVIEW_SHA256
+
+        def run_case(*, core_only: bool, batch_shard: str | None):
+            invoked = []
+            with tempfile.TemporaryDirectory() as scratch:
+                dist_dir = Path(scratch)
+                wheel_path = dist_dir / 'code_sensei-0.1.0a1-py3-none-any.whl'
+                wheel_path.write_bytes(b'synthetic-wheel')
+                artifact_sha = hashlib.sha256(b'synthetic-wheel').hexdigest()
+
+                def fake_snapshot_harness(_src, work):
+                    (work / 'requirements-dev.lock').write_bytes(b'lock')
+                    (work / 'runtime-artifact-inventory.json').write_bytes(b'{}')
+                    return harness_sha
+
+                def fake_freeze(_artifact, _work, **_kw):
+                    return hashlib.sha256(b'{}').hexdigest()
+
+                def fake_run_phase(_argv, *, identity, **_kw):
+                    phase = identity['phase']
+                    invoked.append(phase)
+                    if phase == 'inventory':
+                        payload = {'schedule': schedule, 'package_snapshot_sha256': package_sha}
+                    elif phase == 'sample':
+                        payload = {
+                            'journey': {
+                                'kind': 'installed_journey', 'format_version': 1, 'ok': True,
+                                'state': 'blocked' if core_only else 'draft_published',
+                                'qualification': 'synthetic',
+                                'review': 'missing-blocks' if core_only else 'released-fixture-full-diff',
+                                'publication': 'review-blocked' if core_only else 'fixture-lost-response-reconciled-one-create',
+                                'python': '3.14.10', 'platform': 'Linux', 'machine': 'x86_64',
+                                'package_version': '0.1.0a1', 'attempts': 1, 'events': 1,
+                                'source_import': False, 'real_sandbox_claim': False,
+                                'installed_behavior_tests': 0, 'skipped_platform_cases': [],
+                                'dependencies': {'jsonschema': '4.0.0', 'setuptools': '75.0.0', 'certifi': '2025.0.0'},
+                            },
+                            'package_snapshot_sha256': package_sha,
+                        }
+                    else:
+                        idx = int(phase.split('-')[1])
+                        batch = schedule['batches'][idx]
+                        payload = {
+                            'test_ids': batch,
+                            'outcomes': {i: 'passed' for i in batch},
+                            'skipped_platform_cases': [],
+                            'package_snapshot_sha256': package_sha,
+                        }
+                    receipt = {
+                        'identity': identity, 'ok': True, 'failure': None,
+                        'budget_seconds': 60 if phase == 'inventory' else qualifier.PHASE_SECONDS,
+                        'elapsed_seconds': 0.1, 'direct_child_exit': 0, 'direct_child_reaped': True,
+                        'descendant_cleanup_confirmed': False,
+                        'stdout': {'file': f'diagnostics/{phase}.stdout', 'bytes': 0, 'truncated': False, 'sha256': '0' * 64},
+                        'stderr': {'file': f'diagnostics/{phase}.stderr', 'bytes': 0, 'truncated': False, 'sha256': '0' * 64},
+                        'secondary_errors': [], 'receipt_persisted': True,
+                    }
+                    return payload, receipt
+
+                args = argparse.Namespace(
+                    dist_dir=dist_dir, artifact='wheel', mode='fixture',
+                    review_wheel=None, wheelhouse=None, core_only=core_only,
+                    evidence_dir=None, format_version=6, batch_shard=batch_shard,
+                )
+                with (mock.patch.dict(sys.modules, {'check_dist': types.SimpleNamespace(audit=lambda *_a, **_kw: None)}),
+                      mock.patch.object(qualifier, 'snapshot_harness', side_effect=fake_snapshot_harness),
+                      mock.patch.object(qualifier, 'create_environment', return_value=sys.executable),
+                      mock.patch.object(qualifier, 'command', return_value=''),
+                      mock.patch.object(qualifier, 'freeze_runtime_inventory', side_effect=fake_freeze),
+                      mock.patch.object(qualifier, 'installed_payload_digest', return_value='e' * 64),
+                      mock.patch.object(qualifier, 'acquire_review', return_value=wheel_path),
+                      mock.patch.object(qualifier, 'verify_harness'),
+                      mock.patch.object(qualifier, 'run_phase', side_effect=fake_run_phase),
+                      mock.patch.object(qualifier, 'REVIEW_SHA256', review_sha)):
+                    result = qualifier.qualify(args)
+                self.assertEqual(result['artifact_sha256'], artifact_sha)
+                self.assertEqual(result['dependency_lock_sha256'], lock_sha)
+                return result, invoked
+
+        r1, phases1 = run_case(core_only=False, batch_shard='1/2')
+        r2, phases2 = run_case(core_only=False, batch_shard='2/2')
+        idx1 = qualifier.shard_phase_indices(20, (1, 2))
+        idx2 = qualifier.shard_phase_indices(20, (2, 2))
+        self.assertEqual(phases1[:2], ['inventory', 'sample'])
+        self.assertEqual(phases2[:2], ['inventory', 'sample'])
+        self.assertCountEqual(phases1[2:], [f'tests-{i}' for i in idx1])
+        self.assertCountEqual(phases2[2:], [f'tests-{i}' for i in idx2])
+        expected1 = sorted(sum((schedule['batches'][i] for i in idx1), []))
+        expected2 = sorted(sum((schedule['batches'][i] for i in idx2), []))
+        self.assertEqual(r1['behavior_test_ids'], expected1)
+        self.assertEqual(r2['behavior_test_ids'], expected2)
+        self.assertEqual(r1['installed_behavior_tests'], len(expected1))
+        self.assertEqual(r2['installed_behavior_tests'], len(expected2))
+        self.assertEqual(r1['total_budget_seconds'], qualifier.QUALIFICATION_SECONDS)
+        self.assertEqual(r2['total_budget_seconds'], qualifier.QUALIFICATION_SECONDS)
+        self.assertEqual(r1['installed_payload_sha256'], 'e' * 64)
+        self.assertEqual(r2['installed_payload_sha256'], 'e' * 64)
+        self.assertFalse(set(r1['behavior_test_ids']) & set(r2['behavior_test_ids']))
+        self.assertEqual(sorted(r1['behavior_test_ids'] + r2['behavior_test_ids']), ids)
+        # Missing selected-batch result must be rejected
+        partial = [{'test_ids': schedule['batches'][i], 'outcomes': {t: 'passed' for t in schedule['batches'][i]},
+                    'skipped_platform_cases': []} for i in idx1[:-1]]
+        with self.assertRaises(ValueError):
+            qualifier.validate_batch_shard_accounting(schedule, idx1, partial, 'linux')
+        # Core-only format-6 receipt reports 300s ceiling and no behavior tests
+        rc, phases_c = run_case(core_only=True, batch_shard=None)
+        self.assertEqual(phases_c, ['sample'])
+        self.assertEqual(rc['total_budget_seconds'], qualifier.CORE_ONLY_SECONDS)
+        self.assertEqual(rc['installed_payload_sha256'], 'e' * 64)
+        self.assertEqual(rc['behavior_test_ids'], [])
+        self.assertIsNone(rc['batch_shard'])
 
 
 class QualificationPairTests(unittest.TestCase):

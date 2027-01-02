@@ -178,7 +178,7 @@ class T(unittest.TestCase):
         self.assertEqual((r['format'],r['repository'],r['publication_allowed'],r['tag_creation_allowed']),('code-sensei-source-qualification/1',REPO,False,False))
         body=dict(r);d=body.pop('digest');self.assertEqual(d,hashlib.sha256(rr.canonical_bytes(body)).hexdigest())
         client.routes[rurl(10)][0].update(head_sha='c'*40);self.assertEqual(r['source_sha'],SHA)
-        r['core']['jobs'].clear();r2,_st=runq(combined());self.assertEqual(len(r2['core']['jobs']),8)
+        r['core']['jobs'].clear();r2,_st=runq(combined());self.assertEqual(len(r2['core']['jobs']),14)
         self.assertTrue(all(a[0] in ('rev-parse','status') for a in st['calls']))
         with self.assertRaises(GE): runq(combined(),{'status':b' M x'})
         with self.assertRaises(GE): runq(combined(),{'change':True,'sha2':'c'*40})
