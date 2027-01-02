@@ -7,8 +7,10 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -43,8 +45,18 @@ TRIAL_INPUTS = (
 PRODUCT = "code-sensei"
 QUALIFICATION_ISSUE = 195
 PROOF_SCHEMA = "sensei.integration-proof/1"
+REQUIRED_PLATFORMS = ("linux", "macos")
 SUPPORTED_ROUTES = ("offline", "api")
 UNSUPPORTED_ROUTES = ("native_cli",)
+SHARED_EXPORT_SCHEMA = "sensei.shared-projection-export/1"
+SHARED_BASELINE_SCHEMA = "architecture-baseline/v1"
+SHARED_EXPORT_FILES = (
+    "baseline.json",
+    "grant.json",
+    "projection.json",
+    "roots.json",
+    "snapshot.json",
+)
 SCENARIOS = (
     "amplified",
     "feasible",
@@ -81,6 +93,9 @@ CHECKS = (
 )
 EFFECTS = ("dispatches", "charges", "tests", "approvals", "writes")
 _DIGEST = re.compile(r"[0-9a-f]{64}")
+_SAFE_REPO_ID = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
+_ALL_READERS = ("code-sensei", "manager-sensei", "qa-sensei", "review-sensei")
+_VALID_READER_STATUSES = frozenset({"verified", "unverified", "incomplete", "denied"})
 
 
 def canonical(value) -> bytes:
@@ -91,6 +106,90 @@ def canonical(value) -> bytes:
 
 def digest(value) -> str:
     return hashlib.sha256(canonical(value)).hexdigest()
+
+
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            dir=path.parent, prefix=f".{path.name}.tmp-", delete=False,
+        ) as handle:
+            tmp_path = Path(handle.name)
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+
+
+def _atomic_write_pair(outputs: list[tuple[Path, bytes]]) -> None:
+    """Stage all output files to sibling temp files, fsync, and promote atomically."""
+    staged: list[tuple[Path, Path]] = []
+    promoted: list[Path] = []
+    try:
+        for dest, data in outputs:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(
+                dir=dest.parent, prefix=f".{dest.name}.tmp-", delete=False,
+            ) as handle:
+                tmp_path = Path(handle.name)
+                staged.append((tmp_path, dest))
+                handle.write(data)
+                handle.flush()
+                os.fsync(handle.fileno())
+        for tmp_path, dest in staged:
+            os.replace(tmp_path, dest)
+            promoted.append(dest)
+    except BaseException:
+        for tmp_path, _ in staged:
+            tmp_path.unlink(missing_ok=True)
+        for dest in promoted:
+            _unlink_stale_output(dest)
+        raise
+
+
+def _copy_regular_tree(src: Path, dst: Path) -> None:
+    """Copy a directory tree strictly via lstat + O_NOFOLLOW, rejecting symlinks and special files."""
+    src_stat = os.lstat(src)
+    _require(not stat.S_ISLNK(src_stat.st_mode) and stat.S_ISDIR(src_stat.st_mode), "shared_export_symlink_refused")
+    dst.mkdir(mode=0o700, parents=True, exist_ok=False)
+    with os.scandir(src) as entries:
+        for entry in entries:
+            entry_path = Path(entry.path)
+            st = os.lstat(entry_path)
+            if stat.S_ISLNK(st.st_mode):
+                raise QualificationError("shared_export_symlink_refused")
+            if stat.S_ISDIR(st.st_mode):
+                _copy_regular_tree(entry_path, dst / entry.name)
+            elif stat.S_ISREG(st.st_mode):
+                flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | os.O_NONBLOCK | os.O_NOCTTY
+                try:
+                    fd = os.open(entry_path, flags)
+                except OSError:
+                    raise QualificationError("shared_export_unreadable") from None
+                with os.fdopen(fd, "rb") as stream:
+                    fst = os.fstat(stream.fileno())
+                    _require(stat.S_ISREG(fst.st_mode), "shared_export_special_file_refused")
+                    data = stream.read()
+                target = dst / entry.name
+                target.write_bytes(data)
+                os.chmod(target, stat.S_IMODE(fst.st_mode) & 0o700)
+            else:
+                raise QualificationError("shared_export_special_file_refused")
+
+
+def _unlink_stale_output(path: Path | None) -> None:
+    if path is None:
+        return
+    try:
+        if path.is_symlink() or path.is_file():
+            path.unlink(missing_ok=True)
+    except OSError:
+        pass
 
 
 def _run_installed_trial(
@@ -104,6 +203,7 @@ def _run_installed_trial(
     scenarios: tuple[str, ...],
     product_digests: dict[str, str],
     dependency_digests: dict[str, str],
+    shared_export_dir: Path | None = None,
 ) -> dict:
     root.mkdir(mode=0o700)
     scratch = root / "temp"
@@ -130,17 +230,17 @@ def _run_installed_trial(
     )
     child_env = dict(env)
     child_env["PATH"] = str(python.parent) + os.pathsep + env["PATH"]
-    stdout = _run(
-        [
-            str(python), "-I", "-B", "-c",
-            "import sys; sys.path.insert(0, '.'); from evaluation.w3_trial import main; main()",
-            "selected" if core_wheel is not None else "full",
-            str(manifest_path),
-            ",".join(routes),
-            ",".join(scenarios),
-        ],
-        cwd=operator, env=child_env, timeout=600, failure="installed_w3_trial_failed",
-    )
+    cmd = [
+        str(python), "-I", "-B", "-c",
+        "import sys; sys.path.insert(0, '.'); from evaluation.w3_trial import main; main()",
+        "selected" if core_wheel is not None else "full",
+        str(manifest_path),
+        ",".join(routes),
+        ",".join(scenarios),
+    ]
+    if core_wheel is not None and shared_export_dir is not None:
+        cmd.extend(["--shared-export-dir", str(shared_export_dir)])
+    stdout = _run(cmd, cwd=operator, env=child_env, timeout=600, failure="installed_w3_trial_failed")
     try:
         result = json.loads(stdout, parse_float=_finite_float, parse_constant=_finite_float)
         version = result["environment"]["code_sensei"]
@@ -175,11 +275,27 @@ def _validate_paired_row(row: dict) -> list[str]:
             issues.append(f"{name}_mandatory_evidence_missing")
         if scenario == "amplified" and not mode["findings"]:
             issues.append(f"{name}_retry_finding_missing")
+        if scenario == "feasible":
+            if mode["repair_count"] != 1:
+                issues.append(f"{name}_feasible_repair_count_mismatch")
+            if not mode["tests"]:
+                issues.append(f"{name}_feasible_tests_missing")
+            if row.get("route") == "api" and (mode["dispatches"] <= 0 or mode["charges"] != mode["dispatches"]):
+                issues.append(f"{name}_feasible_api_effects_mismatch")
+        if scenario == "already_fixed":
+            if mode["dispatches"] != 0 or mode["charges"] != 0 or mode["repair_count"] != 0 or mode["findings"]:
+                issues.append(f"{name}_already_fixed_unexpected_effect")
         blocked = scenario not in EXPECTED_ATTEMPTS or scenario == "amplified"
         if blocked and (mode["dispatches"] != 0 or mode["charges"] != 0):
             issues.append(f"{name}_blocked_effect")
-        if mode["receipt"] is None or mode["operation"] is None:
+        if (
+            type(mode["receipt"]) is not str or not _DIGEST.fullmatch(mode["receipt"])
+            or type(mode["operation"]) is not str or not _DIGEST.fullmatch(mode["operation"])
+        ):
             issues.append(f"{name}_receipt_binding_missing")
+        for s8 in ("wall_ms", "peak_bytes", "disk_bytes"):
+            if mode[s8] is not None and (type(mode[s8]) is not int or mode[s8] < 0):
+                issues.append(f"{name}_invalid_{s8}")
     before, after = row["standalone"], row["integrated"]
     for key in ("findings", "tests", "required", "covered"):
         if before[key] != after[key]:
@@ -274,6 +390,191 @@ def _stage_immutable_scenario(manifest_path: Path, manifest_bytes: bytes, manife
     return staged_manifest
 
 
+def _resolve_contained_export(root: Path, rel_path: str, *, expect_dir: bool = False) -> Path:
+    _require(type(rel_path) is str and bool(rel_path) and "\\" not in rel_path and "\x00" not in rel_path, "shared_export_unsafe_path")
+    rel = Path(rel_path)
+    _require(not rel.is_absolute() and all(part not in ("", ".", "..") for part in rel.parts), "shared_export_unsafe_path")
+    _require(not (rel.parts and ":" in rel.parts[0]), "shared_export_unsafe_path")
+    current = root
+    for part in rel.parts:
+        current = current / part
+        _require(not current.is_symlink(), "shared_export_symlink_refused")
+    try:
+        resolved = current.resolve(strict=True)
+    except OSError:
+        raise QualificationError("shared_export_missing_entry") from None
+    _require(resolved.is_relative_to(root), "shared_export_path_escape")
+    if expect_dir:
+        _require(resolved.is_dir(), "shared_export_not_directory")
+    else:
+        _require(resolved.is_file(), "shared_export_not_regular_file")
+    return resolved
+
+
+def _read_contained_export_file(root: Path, rel_path: str, *, limit: int = 2 * 1024 * 1024) -> bytes:
+    path = _resolve_contained_export(root, rel_path, expect_dir=False)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | os.O_NONBLOCK | os.O_NOCTTY
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        raise QualificationError("shared_export_unreadable") from None
+    with os.fdopen(fd, "rb") as stream:
+        before = os.fstat(stream.fileno())
+        _require(stat.S_ISREG(before.st_mode) and before.st_size <= limit, "shared_export_file_invalid")
+        raw = stream.read(limit + 1)
+        _require(len(raw) <= limit, "shared_export_file_invalid")
+        after = os.fstat(stream.fileno())
+        _require(
+            (before.st_size, before.st_mtime_ns, before.st_ctime_ns)
+            == (after.st_size, after.st_mtime_ns, after.st_ctime_ns),
+            "shared_export_file_changed",
+        )
+    return raw
+
+
+def _validate_shared_export_dir(shared_export_dir: str | Path | None) -> dict:
+    """Validate Core's exported shared projection bundle fail-closed before staging."""
+    _require(shared_export_dir is not None, "shared_export_dir_missing")
+    target = Path(shared_export_dir)
+    _require(not target.is_symlink(), "shared_export_symlink_refused")
+    try:
+        root = target.resolve(strict=True)
+    except OSError:
+        raise QualificationError("shared_export_dir_missing") from None
+    _require(root.is_dir(), "shared_export_not_directory")
+
+    manifest_raw = _read_contained_export_file(root, "manifest.json")
+    manifest = json.loads(manifest_raw.decode("utf-8"))
+    expected_keys = {
+        "schema", "snapshot_digest", "policy_digest", "raw_policy_digest",
+        "scope_digest", "repositories", "files", "repos_relpath",
+    }
+    _require(
+        type(manifest) is dict
+        and manifest.keys() == expected_keys
+        and manifest["schema"] == SHARED_EXPORT_SCHEMA
+        and manifest["repos_relpath"] == "repos",
+        "shared_export_invalid_manifest",
+    )
+    for field in ("snapshot_digest", "policy_digest", "raw_policy_digest", "scope_digest"):
+        _require(type(manifest[field]) is str and bool(_DIGEST.fullmatch(manifest[field])), "shared_export_invalid_manifest")
+    _require(manifest["policy_digest"] != manifest["raw_policy_digest"], "shared_export_mixed_policy_digest")
+    files_map = manifest["files"]
+    _require(
+        type(files_map) is dict
+        and set(files_map) == set(SHARED_EXPORT_FILES)
+        and all(type(v) is str and bool(_DIGEST.fullmatch(v)) for v in files_map.values()),
+        "shared_export_invalid_manifest",
+    )
+
+    raw_files: dict[str, bytes] = {}
+    for rel in SHARED_EXPORT_FILES:
+        raw = _read_contained_export_file(root, rel)
+        _require(hashlib.sha256(raw).hexdigest() == files_map[rel], "shared_export_digest_mismatch")
+        raw_files[rel] = raw
+
+    baseline = json.loads(raw_files["baseline.json"].decode("utf-8"))
+    _require(type(baseline) is dict and baseline.get("schema") == SHARED_BASELINE_SCHEMA, "shared_export_invalid_baseline")
+    computed_policy = digest(baseline)
+    _require(
+        computed_policy == manifest["policy_digest"] and computed_policy != manifest["raw_policy_digest"],
+        "shared_export_policy_digest_mismatch",
+    )
+
+    grant = json.loads(raw_files["grant.json"].decode("utf-8"))
+    _require(
+        type(grant) is dict
+        and grant.keys() == {"producer", "extractor", "repositories", "paths", "scope_digest", "policy_digest", "snapshot_digest"}
+        and grant["policy_digest"] == computed_policy
+        and grant["snapshot_digest"] == manifest["snapshot_digest"]
+        and grant["scope_digest"] == manifest["scope_digest"] == digest(grant["paths"])
+        and grant["repositories"] == manifest["repositories"],
+        "shared_export_invalid_grant",
+    )
+
+    projection = json.loads(raw_files["projection.json"].decode("utf-8"))
+    _require(
+        type(projection) is dict
+        and projection.keys() == {"evidence", "extractions", "readers", "snapshot_digest"}
+        and projection["evidence"] == "installed_offline"
+        and projection["extractions"] == 1
+        and projection["snapshot_digest"] == grant["snapshot_digest"]
+        and type(projection["readers"]) is dict
+        and projection["readers"].get(PRODUCT) == "verified"
+        and all(type(v) is str and v in _VALID_READER_STATUSES for v in projection["readers"].values()),
+        "shared_export_invalid_projection",
+    )
+    all_readers_verified = (
+        set(projection["readers"]) == set(_ALL_READERS)
+        and all(projection["readers"][p] == "verified" for p in _ALL_READERS)
+    )
+
+    repo_pins = grant["repositories"]
+    _require(type(repo_pins) is list and len(repo_pins) > 0, "shared_export_invalid_grant")
+    seen_repo_ids: set[str] = set()
+    for pin in repo_pins:
+        _require(type(pin) is dict and "id" in pin, "shared_export_invalid_grant")
+        rid = pin["id"]
+        _require(
+            type(rid) is str
+            and rid not in (".", "..")
+            and bool(_SAFE_REPO_ID.fullmatch(rid))
+            and rid not in seen_repo_ids,
+            "shared_export_unsafe_repo_id",
+        )
+        seen_repo_ids.add(rid)
+
+    roots_rel = json.loads(raw_files["roots.json"].decode("utf-8"))
+    _require(type(roots_rel) is dict and set(roots_rel) == seen_repo_ids and "app" in seen_repo_ids, "shared_export_invalid_roots")
+    repos_root = _resolve_contained_export(root, manifest["repos_relpath"], expect_dir=True)
+    declared_repo_dirs: dict[str, tuple[str, Path]] = {}
+    for pin in repo_pins:
+        rid = pin["id"]
+        rel = roots_rel[rid]
+        repo_dir = _resolve_contained_export(root, rel, expect_dir=True)
+        _require(repo_dir.is_relative_to(repos_root) and repo_dir != repos_root, "shared_export_unsafe_repo_root")
+        for item in repo_dir.rglob("*"):
+            st = os.lstat(item)
+            _require(not stat.S_ISLNK(st.st_mode), "shared_export_symlink_refused")
+            _require(stat.S_ISREG(st.st_mode) or stat.S_ISDIR(st.st_mode), "shared_export_special_file_refused")
+        declared_repo_dirs[rid] = (rel, repo_dir)
+
+    return {
+        "root": root,
+        "manifest": manifest,
+        "manifest_raw": manifest_raw,
+        "manifest_sha256": hashlib.sha256(manifest_raw).hexdigest(),
+        "raw_files": raw_files,
+        "grant": grant,
+        "projection": projection,
+        "all_readers_verified": all_readers_verified,
+        "roots_rel": roots_rel,
+        "declared_repo_dirs": declared_repo_dirs,
+    }
+
+
+def _stage_immutable_shared_export(validated: dict, dest: Path) -> Path:
+    """Stage ONLY declared repository roots via regular-file-only copy + immutable metadata."""
+    dest.mkdir(mode=0o700, parents=True)
+    repos_dir = dest / validated["manifest"]["repos_relpath"]
+    repos_dir.mkdir(mode=0o700, parents=True)
+    for _rid, (rel, src_repo) in sorted(validated["declared_repo_dirs"].items()):
+        rel_path = Path(rel)
+        _require(not rel_path.is_absolute() and all(p not in ("", ".", "..") for p in rel_path.parts), "shared_export_unsafe_path")
+        target_repo = dest / rel_path
+        _require(target_repo.resolve(strict=False).is_relative_to(repos_dir.resolve()), "shared_export_unsafe_repo_root")
+        _copy_regular_tree(src_repo, target_repo)
+    for rel, raw in validated["raw_files"].items():
+        target = dest / rel
+        target.write_bytes(raw)
+        target.chmod(0o400)
+    manifest_target = dest / "manifest.json"
+    manifest_target.write_bytes(validated["manifest_raw"])
+    manifest_target.chmod(0o400)
+    _validate_shared_export_dir(dest)
+    return dest
+
+
 def qualify_w3(
     *,
     code_wheel: str | Path,
@@ -287,6 +588,7 @@ def qualify_w3(
     routes: tuple[str, ...] = SUPPORTED_ROUTES,
     scenarios: tuple[str, ...] = SCENARIOS,
     projection: str | Path | None = None,
+    shared_export_dir: str | Path | None = None,
 ) -> tuple[list[dict], dict]:
     """Run paired outside-checkout standalone and Core-integrated W3 qualification."""
     _require(sys.platform in ("darwin", "linux"), "unsupported_trial_platform")
@@ -309,20 +611,27 @@ def qualify_w3(
     manifest_sha256 = hashlib.sha256(manifest_bytes).hexdigest()
     manifest = json.loads(manifest_bytes)
     _validate_scenario_manifest(manifest, scenarios)
-    projection_doc: dict | None = None
+
+    validated_export = _validate_shared_export_dir(shared_export_dir)
+    exported_projection = validated_export["projection"]
+    projection_doc: dict | None = exported_projection if validated_export["all_readers_verified"] else None
     if projection is not None:
         proj_path = Path(projection).resolve()
         _require(proj_path.is_file(), "projection_document_missing")
-        projection_doc = json.loads(proj_path.read_bytes())
+        explicit_projection = json.loads(proj_path.read_bytes())
         _require(
-            type(projection_doc) is dict
-            and set(projection_doc) == {"snapshot_digest", "extractions", "readers", "evidence"}
-            and projection_doc["evidence"] == "installed_offline"
-            and type(projection_doc["snapshot_digest"]) is str and bool(_DIGEST.fullmatch(projection_doc["snapshot_digest"]))
-            and type(projection_doc["extractions"]) is int and projection_doc["extractions"] >= 1
-            and type(projection_doc["readers"]) is dict and projection_doc["readers"].get(PRODUCT) == "verified",
+            type(explicit_projection) is dict
+            and set(explicit_projection) == {"snapshot_digest", "extractions", "readers", "evidence"}
+            and explicit_projection["evidence"] == "installed_offline"
+            and type(explicit_projection["snapshot_digest"]) is str and bool(_DIGEST.fullmatch(explicit_projection["snapshot_digest"]))
+            and type(explicit_projection["extractions"]) is int and explicit_projection["extractions"] >= 1
+            and type(explicit_projection["readers"]) is dict
+            and set(explicit_projection["readers"]) == set(_ALL_READERS)
+            and all(explicit_projection["readers"][p] == "verified" for p in _ALL_READERS),
             "invalid_projection_document",
         )
+        _require(explicit_projection == exported_projection, "shared_export_projection_mismatch")
+        projection_doc = explicit_projection
 
     with TemporaryDirectory(prefix="code-w3-qualification-") as name:
         root = Path(name).resolve()
@@ -334,6 +643,7 @@ def qualify_w3(
         staged_manifest = _stage_immutable_scenario(
             manifest_path, manifest_bytes, manifest_sha256, root / "staged-scenario",
         )
+        staged_export = _stage_immutable_shared_export(validated_export, root / "staged-shared-export")
 
         full_code = _stage_wheel(code_wheel, code_sha256, "code_sensei", full_stage)
         selected_code = _stage_wheel(code_wheel, code_sha256, "code_sensei", selected_stage)
@@ -356,6 +666,7 @@ def qualify_w3(
             manifest_path=staged_manifest, routes=routes, scenarios=scenarios,
             product_digests={selected_code.name: code_sha256, selected_core.name: core_sha256},
             dependency_digests=dep_digests,
+            shared_export_dir=staged_export,
         )
 
     s_env = standalone["environment"]
@@ -414,16 +725,23 @@ def qualify_w3(
             rows.append(row)
 
     verified_snapshots = sorted(set(integrated["controls"].get("verified_snapshot_digests", [])))
-    projection_binding = None
-    projection_binding_ok = bool(verified_snapshots)
-    if projection_doc is not None:
-        projection_binding_ok = projection_doc["snapshot_digest"] in verified_snapshots
-        projection_binding = {
-            "digest": digest(projection_doc),
-            "snapshot_digest": projection_doc["snapshot_digest"],
-        }
-        if not projection_binding_ok:
-            validation_errors["projection"] = ["projection_snapshot_not_verified_by_run"]
+    export_snap_digest = exported_projection["snapshot_digest"]
+    projection_binding_ok = export_snap_digest in verified_snapshots
+    projection_binding = (
+        {"digest": digest(projection_doc), "snapshot_digest": projection_doc["snapshot_digest"]}
+        if projection_doc is not None
+        else None
+    )
+    if not projection_binding_ok:
+        validation_errors["projection"] = ["projection_snapshot_not_verified_by_run"]
+    shared_export_ctrl = integrated["controls"].get("shared_projection_export") or {}
+    if (
+        shared_export_ctrl.get("verified") is not True
+        or shared_export_ctrl.get("snapshot_digest") != export_snap_digest
+        or shared_export_ctrl.get("manifest_sha256") != validated_export["manifest_sha256"]
+    ):
+        validation_errors["shared_export"] = ["shared_export_not_verified_by_run"]
+        projection_binding_ok = False
 
     controls_ok = (
         standalone["controls"]["cli_context"]["passed"]
@@ -450,6 +768,7 @@ def qualify_w3(
         "status": "passed" if (controls_ok and not validation_errors) else "failed",
         "dispatch_authority": False,
         "scenario_manifest_sha256": manifest_sha256,
+        "shared_export_manifest_sha256": validated_export["manifest_sha256"],
         "verified_snapshot_digests": verified_snapshots,
         "projection": projection_binding,
         "builds": {
@@ -529,20 +848,23 @@ def emit_proof(
         and set(projection) == {"snapshot_digest", "extractions", "readers", "evidence"}
         and projection["evidence"] == "installed_offline"
         and type(projection["snapshot_digest"]) is str and bool(_DIGEST.fullmatch(projection["snapshot_digest"]))
-        and type(projection["extractions"]) is int and projection["extractions"] >= 1
-        and type(projection["readers"]) is dict and projection["readers"].get(PRODUCT) == "verified",
+        and type(projection["extractions"]) is int and projection["extractions"] == 1
+        and type(projection["readers"]) is dict
+        and set(projection["readers"]) == set(_ALL_READERS)
+        and all(projection["readers"][p] == "verified" for p in _ALL_READERS),
         "invalid_projection_document",
     )
     _require(len(rows_files) > 0 and len(report_files) == len(rows_files), "mismatched_report_and_rows_files")
 
     all_rows: list[dict] = []
     seen_keys: set[tuple] = set()
+    seen_platforms: set[str] = set()
     manifest_sha: str | None = None
+    shared_export_sha: str | None = None
     expected_projection_binding = {
         "digest": digest(projection),
         "snapshot_digest": projection["snapshot_digest"],
     }
-    full_projection_bound = False
     verified_install_checks: dict[str, bool] = {
         "outside_checkout": True,
         "standalone_without_core": True,
@@ -555,6 +877,11 @@ def emit_proof(
         _require(report.get("evidence") == "installed_offline", "non_installed_report")
         _require(report.get("status") == "passed" and report.get("validation_errors") == {}, "unpassed_qualification_report")
         _require(report.get("qualification_scope") == "complete", "subset_qualification_report")
+
+        rep_platform = report.get("platform")
+        _require(type(rep_platform) is str and rep_platform in REQUIRED_PLATFORMS, "unsupported_report_platform")
+        _require(rep_platform not in seen_platforms, "duplicate_platform_report")
+        seen_platforms.add(rep_platform)
 
         rep_builds = report.get("builds")
         _require(
@@ -569,6 +896,14 @@ def emit_proof(
             manifest_sha = rep_manifest
         else:
             _require(rep_manifest == manifest_sha, "report_scenario_manifest_mismatch")
+
+        # RS-10CC16: Require every contributing platform report to carry and match shared_export_manifest_sha256.
+        rep_export_sha = report.get("shared_export_manifest_sha256")
+        _require(type(rep_export_sha) is str and bool(_DIGEST.fullmatch(rep_export_sha)), "missing_report_shared_export_sha256")
+        if shared_export_sha is None:
+            shared_export_sha = rep_export_sha
+        else:
+            _require(rep_export_sha == shared_export_sha, "report_shared_export_mismatch")
 
         rep_checks = report.get("install_checks")
         _require(
@@ -589,12 +924,10 @@ def emit_proof(
             "report_projection_binding_mismatch",
         )
         rep_proj = report.get("projection")
-        if rep_proj is not None:
-            _require(
-                type(rep_proj) is dict and rep_proj == expected_projection_binding,
-                "report_projection_binding_mismatch",
-            )
-            full_projection_bound = True
+        _require(
+            type(rep_proj) is dict and rep_proj == expected_projection_binding,
+            "report_projection_binding_mismatch",
+        )
 
         rep_routes = report.get("routes_verified")
         rep_scenarios = report.get("scenarios_verified")
@@ -626,7 +959,7 @@ def emit_proof(
             _require(row.get("route") not in UNSUPPORTED_ROUTES, "unsupported_route_row")
             _require(row.get("route") in SUPPORTED_ROUTES, "unsupported_route_row")
             _require(
-                row.get("platform") == report.get("platform") and row.get("python") == report.get("python"),
+                row.get("platform") == rep_platform and row.get("python") == report.get("python"),
                 "row_report_environment_mismatch",
             )
             issues = _validate_paired_row(row)
@@ -640,13 +973,17 @@ def emit_proof(
             all_rows.append(row)
 
         _require(sorted(file_digests) == report.get("row_digests"), "report_row_digests_mismatch")
-        expected_targets = {(report["platform"], report["python"], r) for r in SUPPORTED_ROUTES}
+        expected_targets = {(rep_platform, report["python"], r) for r in SUPPORTED_ROUTES}
         _require(set(per_target_scenarios.keys()) == expected_targets, "incomplete_route_coverage")
         for target_scenarios in per_target_scenarios.values():
             _require(target_scenarios == set(SCENARIOS), "incomplete_scenario_coverage")
 
-    _require(full_projection_bound, "missing_full_projection_binding")
+    # Final CE17 proof emission requires the complete Linux + macOS pair (32 rows across 4 targets).
+    _require(seen_platforms == set(REQUIRED_PLATFORMS), "incomplete_platform_coverage")
+    expected_total_rows = len(REQUIRED_PLATFORMS) * len(SUPPORTED_ROUTES) * len(SCENARIOS)
+    _require(len(all_rows) == expected_total_rows, "incomplete_proof_row_count")
     row_digests = sorted({digest(row) for row in all_rows})
+    _require(len(row_digests) == expected_total_rows, "duplicate_row_digest")
     proof = {
         "schema": PROOF_SCHEMA,
         "product": PRODUCT,
@@ -659,8 +996,7 @@ def emit_proof(
         "rows": row_digests,
         "unsupported_routes": sorted(UNSUPPORTED_ROUTES),
     }
-    out_proof.parent.mkdir(parents=True, exist_ok=True)
-    out_proof.write_bytes(canonical(proof) + b"\n")
+    _atomic_write_bytes(out_proof, canonical(proof) + b"\n")
     return proof
 
 
@@ -675,6 +1011,7 @@ def main(argv=None) -> int:
     parser.add_argument("--core-revision")
     parser.add_argument("--wheelhouse")
     parser.add_argument("--scenario-manifest")
+    parser.add_argument("--shared-export-dir", type=Path)
     parser.add_argument("--routes", default=",".join(SUPPORTED_ROUTES))
     parser.add_argument("--scenarios", default=",".join(SCENARIOS))
     parser.add_argument("--out-rows", type=Path)
@@ -704,7 +1041,7 @@ def main(argv=None) -> int:
 
         _require(
             all((args.code_wheel, args.code_sha256, args.core_wheel, args.core_sha256,
-                 args.wheelhouse, args.scenario_manifest)),
+                 args.wheelhouse, args.scenario_manifest, args.shared_export_dir)),
             "incomplete_qualification_arguments",
         )
         routes = tuple(r.strip() for r in args.routes.split(",") if r.strip())
@@ -721,23 +1058,43 @@ def main(argv=None) -> int:
             routes=routes,
             scenarios=scenarios,
             projection=args.projection,
+            shared_export_dir=args.shared_export_dir,
         )
     except QualificationError as error:
+        if args.emit_proof:
+            _unlink_stale_output(args.out_proof)
+        else:
+            _unlink_stale_output(args.out_rows)
+            _unlink_stale_output(args.out_report)
         print(json.dumps({"status": "unverified", "reason": str(error)}), file=sys.stderr)
         return 2
     except (KeyError, OSError, TypeError, ValueError) as error:
+        if args.emit_proof:
+            _unlink_stale_output(args.out_proof)
+        else:
+            _unlink_stale_output(args.out_rows)
+            _unlink_stale_output(args.out_report)
         print(json.dumps({"status": "unverified", "reason": "qualification_failed", "detail": type(error).__name__}), file=sys.stderr)
         return 2
 
-    if args.out_rows is not None:
+    try:
         if report["status"] == "passed":
-            args.out_rows.parent.mkdir(parents=True, exist_ok=True)
-            args.out_rows.write_bytes(canonical(rows) + b"\n")
-        elif args.out_rows.exists():
-            args.out_rows.unlink()
-    if args.out_report is not None:
-        args.out_report.parent.mkdir(parents=True, exist_ok=True)
-        args.out_report.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            outputs: list[tuple[Path, bytes]] = []
+            if args.out_rows is not None:
+                outputs.append((args.out_rows, canonical(rows) + b"\n"))
+            if args.out_report is not None:
+                outputs.append((args.out_report, (json.dumps(report, indent=2, sort_keys=True) + "\n").encode("utf-8")))
+            if outputs:
+                _atomic_write_pair(outputs)
+        else:
+            _unlink_stale_output(args.out_rows)
+            if args.out_report is not None:
+                _atomic_write_bytes(args.out_report, (json.dumps(report, indent=2, sort_keys=True) + "\n").encode("utf-8"))
+    except OSError as error:
+        _unlink_stale_output(args.out_rows)
+        _unlink_stale_output(args.out_report)
+        print(json.dumps({"status": "unverified", "reason": "output_write_failed", "detail": type(error).__name__}), file=sys.stderr)
+        return 2
     print(json.dumps(report, sort_keys=True, allow_nan=False))
     return 0 if report["status"] == "passed" else 1
 

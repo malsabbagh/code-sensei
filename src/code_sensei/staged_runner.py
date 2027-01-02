@@ -70,7 +70,7 @@ from .provider_contracts import (
     integration_enabled, ledger_key, preflight_workflow, proven_no_dispatch, reconcile_original,
     refuse_unintegrated_provider, stage_attempt,
 )
-from .sanitization import SANITIZATION_MODES, SanitizationSession
+from .sanitization import SANITIZATION_MODES, SanitizationSession, validate_sanitization_report
 from .context_preflight import StagePacket
 from .context_repair import FailureSubject, PeerReference, peer_failure
 from .staged_context import SelectedContext, SelectedExecution
@@ -2986,14 +2986,72 @@ def _remove_worktree(repo_path: Path, wt_path: Path | None) -> None:
         )
 
 
-def _sanitizer_meta(session: SanitizationSession) -> dict[str, Any]:
+def _sanitizer_meta(store: Any, session: SanitizationSession) -> dict[str, Any]:
     report = session.report()
+    screen_sensitive(report)
+    if privacy_enabled():
+        verify_packet(report, channel="report", destination="local-review", outcome="unknown")
+    report_sha = store.put_blob(canonical_bytes(report), media_type="application/json")["sha256"]
     return {
         "applied": True,
         "id": report["backend"],
         "version": report["sanitizer_version"],
-        "report": report,
+        "status": report["status"],
+        "redaction_count": report["redaction_count"],
+        "whole_field_replacements": report["whole_field_replacements"],
+        "categories_detected": list(report["categories_detected"]),
+        "covered_path_count": len(report["covered_paths"]),
+        "report_sha256": report_sha,
     }
+
+
+def _verify_stage_receipt_sanitizer_refs(store: Any, stages: Any) -> None:
+    """Verify every digest-referenced stage sanitization report blob in Store."""
+    if not isinstance(stages, dict):
+        return
+    for stage_info in stages.values():
+        if not isinstance(stage_info, dict):
+            continue
+        receipts: list[Any] = []
+        active = stage_info.get("active_receipt")
+        if isinstance(active, dict):
+            receipts.append(active)
+        if isinstance(stage_info.get("receipts"), list):
+            receipts.extend(stage_info["receipts"])
+        for receipt in receipts:
+            if not isinstance(receipt, dict):
+                continue
+            meta = receipt.get("sanitizer")
+            if not isinstance(meta, dict) or "report_sha256" not in meta:
+                continue
+            report_sha = meta.get("report_sha256")
+            if type(report_sha) is not str or not _HEX64.fullmatch(report_sha):
+                _refuse("staged_workflow_corrupt", "Stage receipt has an invalid sanitizer report_sha256.", exit_code=70)
+            try:
+                raw = store.get_blob(report_sha)
+                doc = loads(raw)
+                validate_sanitization_report(doc)
+                screen_sensitive(doc)
+            except (CodeSenseiError, KeyError, OSError, ValueError):
+                _refuse(
+                    "staged_workflow_corrupt",
+                    "Referenced stage sanitization report blob is missing, altered, or invalid.",
+                    exit_code=70,
+                )
+            if (
+                meta.get("id") != doc["backend"]
+                or meta.get("version") != doc["sanitizer_version"]
+                or meta.get("status") != doc["status"]
+                or meta.get("redaction_count") != doc["redaction_count"]
+                or meta.get("whole_field_replacements") != doc["whole_field_replacements"]
+                or meta.get("categories_detected") != doc["categories_detected"]
+                or meta.get("covered_path_count") != len(doc["covered_paths"])
+            ):
+                _refuse(
+                    "staged_workflow_corrupt",
+                    "Stage receipt sanitizer summary disagrees with referenced report blob.",
+                    exit_code=70,
+                )
 
 
 def _load_frozen_run_blob(store: Any, record: Any, run_id: str) -> dict[str, Any]:
@@ -3028,6 +3086,7 @@ def _load_frozen_run_blob(store: Any, record: Any, run_id: str) -> dict[str, Any
             store.get_blob(sha)
     journal = store.setting(_ckpt_key(run_id)) or {}
     context_receipts.verify_frozen(store, journal, frozen)
+    _verify_stage_receipt_sanitizer_refs(store, frozen.get("stage_receipts"))
     return frozen
 
 
@@ -3158,6 +3217,7 @@ def replay_staged_workflow(store: Any, *, run_id: str) -> dict[str, Any]:
     verified_handoff = inspect_candidate_handoff(store, handoff_digest=handoff["digest"])
     frozen["handoff"] = verified_handoff
     frozen["stage_receipts"] = inspect_staged_workflow(store, run_id=run_id)["stages"]
+    _verify_stage_receipt_sanitizer_refs(store, frozen["stage_receipts"])
     frozen["replayed"] = True
     frozen["new_model_calls"] = 0
     return _release_staged_replay(store, run_id, frozen)
@@ -3490,7 +3550,7 @@ def _execute_advisory_stage(
         input_digest=adv_envelope["request_digest"],
         predecessor_digests=pred_digests,
         depends_on=stage_spec["depends_on"],
-        sanitizer=_sanitizer_meta(sanitizer),
+        sanitizer=_sanitizer_meta(store, sanitizer),
         calls=adv_calls,
         usage_cost=usage_cost,
         limitations=extra_lims,
@@ -4273,7 +4333,7 @@ def _run_staged_workflow(
         prompt_sha256=planner_runtime["prompt_sha256"],
         qualified_skills=planner_route["qualified_skills"],
         input_digest=planner_envelope["request_digest"],
-        sanitizer=_sanitizer_meta(sanitizer),
+        sanitizer=_sanitizer_meta(store, sanitizer),
         calls=planner_calls,
         usage_cost=planner_cost,
         limitations=planner_lims,
@@ -4784,7 +4844,7 @@ def _run_staged_workflow(
                 qualified_skills=coder_route["qualified_skills"],
                 input_digest=coder_envelope["request_digest"],
                 predecessor_digests=preds,
-                sanitizer=_sanitizer_meta(sanitizer),
+                sanitizer=_sanitizer_meta(store, sanitizer),
                 calls=coder_calls,
                 usage_cost=coder_cost,
                 limitations=coder_lims,
@@ -5054,7 +5114,7 @@ def _run_staged_workflow(
                 qualified_skills=reviewer_route["qualified_skills"],
                 input_digest=sr_envelope["request_digest"],
                 predecessor_digests=[prep_digest, proposal_artifact["digest"]],
-                sanitizer=_sanitizer_meta(sanitizer),
+                sanitizer=_sanitizer_meta(store, sanitizer),
                 calls=sr_calls,
                 usage_cost=sr_cost,
                 limitations=sr_lims,
@@ -5669,6 +5729,7 @@ def _run_staged_workflow(
             result["context_checkpoints"] = {
                 "authority": context_authority, "stages": context_receipts.stage_refs(ckpt_journal),
             }
+        _verify_stage_receipt_sanitizer_refs(store, result["stage_receipts"])
         screen_sensitive(result)
         report_seal = verify_packet(result, channel="report", destination="local-review", outcome="unknown")
 

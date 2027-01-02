@@ -746,3 +746,4 @@ include tests/test_context_qualification_dependencies.py
 include tests/test_context_w3_qualification.py
 include tests/fixtures/context-v1/explicit-coverage-plan.json
 include tests/test_selected_stage_capacity.py
+include tests/test_outbound_privacy.py

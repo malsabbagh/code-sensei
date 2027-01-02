@@ -216,6 +216,10 @@ class VerifiedPacket:
             _refuse("outbound_privacy_changed")
 
 
+def _is_input_capacity_error(exc: Exception) -> bool:
+    return type(exc).__name__ == "PrivacyError" and str(exc) == "input_capacity"
+
+
 def verify_packet(
     packet: dict, *, channel: str, destination: str, max_bytes: int = MAX_STAGE_WIRE_BYTES,
     outcome: str = "not_sent",
@@ -230,7 +234,9 @@ def verify_packet(
     policy = None if active.policy is None else loads_stage_wire(active.policy)
     try:
         result = active.require_clean(supplied, policy=policy, native_action="continue")
-    except Exception:
+    except Exception as exc:
+        if _is_input_capacity_error(exc):
+            _refuse("outbound_privacy_capacity", outcome=outcome)
         _refuse("outbound_privacy_unavailable", outcome=outcome)
     if result is not None:
         _refuse("outbound_privacy_unavailable", outcome=outcome)
