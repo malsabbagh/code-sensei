@@ -168,7 +168,7 @@ export destination is reserved before setup begins.
 
 Inventory has a 60-second ceiling. The sample and each behavior batch have
 a 600-second ceiling. All phases share the same artifact deadline. The whole run has
-a 1,500-second budget across setup and phases, with at most nine seconds of owned
+a 2,100-second budget across setup and phases (300 seconds for format-6 core-only lanes), with at most nine seconds of owned
 child finalization outside an execution deadline. Finalization permits only
 termination, reaping and evidence retention. These are finite harness bounds;
 product, individual test, SQLite, cancellation and process deadlines are
@@ -417,8 +417,9 @@ America/Toronto target is a target, never permission to waive these gates.
 
 ## CI coverage and Windows boundary
 
-Core qualification runs eight jobs on standard CPython 3.14.10: two Ubuntu/macOS
-source producers, four installed wheel/core-only/sdist lanes, one Windows portable
+Core qualification runs 14 jobs on standard CPython 3.14.10: two Ubuntu/macOS
+`producer-build` jobs, two `producer` test jobs, eight installed
+wheel/core-only/sdist shards, one Windows portable
 package job, and one Complete qualification gate. Feature branch pushes do not run
 Core; PRs, main pushes and tags do. The final gate rejects missing or failed jobs
 and validates the complete same-run/attempt artifact receipts. Pip download caches

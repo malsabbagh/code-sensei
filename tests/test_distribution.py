@@ -852,6 +852,12 @@ class QualificationFormat5Tests(unittest.TestCase):
             bad_core_budget['total_budget_seconds'] = qualifier.QUALIFICATION_SECONDS
             with self.assertRaises(ValueError):
                 q.validate_receipt(bad_core_budget, producer, 'core-only', format_version=6)
+            # Reject non-int batch_shard values (bool/float compare equal to int in Python)
+            for bad_shard in ({'index': True, 'total': 2}, {'index': 1, 'total': 2.0}):
+                bad_type = build_sharded_receipt('wheel', (1, 2))
+                bad_type['batch_shard'] = bad_shard
+                with self.subTest(bad_shard=bad_shard), self.assertRaises(ValueError):
+                    q.validate_receipt(bad_type, producer, 'wheel', format_version=6, batch_shard=(1, 2))
             # Reject mismatched batch_shard on receipt validation
             bad = build_sharded_receipt('wheel', (2, 2))
             with self.assertRaises(ValueError):
@@ -969,6 +975,45 @@ class QualificationFormat5Tests(unittest.TestCase):
                 wrapper_failed = q.run_tests(root, workers=2)
             self.assertFalse(wrapper_failed['ok'])
             self.assertEqual([f['module'] for f in wrapper_failed['failures']], ['test_custom_suite'])
+
+            # Package-level load_tests returning one custom TestSuite across two modules must run once atomically
+            (root / 'test_custom_suite.py').unlink()
+            pkg = root / 'spanning_pkg'
+            pkg.mkdir()
+            marker = root / 'spanning_runs.txt'
+            (pkg / '__init__.py').write_text(
+                'from pathlib import Path\n'
+                'import unittest\n'
+                'class SpanningSuite(unittest.TestSuite):\n'
+                '    def run(self, result, debug=False):\n'
+                f'        marker = Path({str(marker)!r})\n'
+                '        with marker.open("a", encoding="utf-8") as handle:\n'
+                '            handle.write(f"{self.countTestCases()}\\n")\n'
+                '        assert self.countTestCases() == 2, f"expected 2 tests, got {self.countTestCases()}"\n'
+                '        return super().run(result, debug=debug)\n'
+                'def load_tests(loader, standard_tests, pattern):\n'
+                '    from spanning_pkg import test_a, test_b\n'
+                '    suite = SpanningSuite()\n'
+                '    suite.addTests(loader.loadTestsFromModule(test_a))\n'
+                '    suite.addTests(loader.loadTestsFromModule(test_b))\n'
+                '    return suite\n',
+                encoding='utf-8',
+            )
+            (pkg / 'test_a.py').write_text(
+                'import unittest\nclass A(unittest.TestCase):\n    def test_a(self):\n        self.assertTrue(True)\n',
+                encoding='utf-8',
+            )
+            (pkg / 'test_b.py').write_text(
+                'import unittest\nclass B(unittest.TestCase):\n    def test_b(self):\n        self.assertTrue(True)\n',
+                encoding='utf-8',
+            )
+            with redirect_stdout(io.StringIO()):
+                spanning_summary = q.run_tests(root, workers=2)
+            self.assertTrue(spanning_summary['ok'])
+            self.assertTrue(spanning_summary['ids_verified'])
+            self.assertEqual(spanning_summary['tests'], 4)
+            self.assertEqual(spanning_summary['executed_tests'], 4)
+            self.assertEqual(marker.read_text(encoding='utf-8').splitlines(), ['2'])
 
 
 class QualificationPairTests(unittest.TestCase):

@@ -141,10 +141,15 @@ def validate_receipt(value: dict, producer: dict, mode: str, *, format_version: 
     system = {'ubuntu-24.04': 'Linux', 'macos-15': 'Darwin'}[producer['os_profile']]
     phase_count = batch_count(format_version)
     if format_version == 6:
-        expected_shard_obj = (
-            None if batch_shard is None else {'index': batch_shard[0], 'total': batch_shard[1]}
-        )
-        if value['batch_shard'] != expected_shard_obj:
+        shard_value = value['batch_shard']
+        if batch_shard is None:
+            if shard_value is not None:
+                raise ValueError('installed receipt batch shard mismatch')
+        elif (not isinstance(shard_value, dict)
+              or set(shard_value) != {'index', 'total'}
+              or type(shard_value['index']) is not int
+              or type(shard_value['total']) is not int
+              or (shard_value['index'], shard_value['total']) != batch_shard):
             raise ValueError('installed receipt batch shard mismatch')
     elif batch_shard is not None:
         raise ValueError('batch shard requires qualification format 6')
@@ -370,7 +375,11 @@ def aggregate(root: Path, binding: dict, profiles=PROFILES, *, format_version: i
 
 
 def discover_modules(directory: Path, pattern: str = 'test*.py') -> list[tuple[str, list[str]]]:
-    """Discover test modules and exact test IDs matching ``unittest discover``."""
+    """Discover test modules and exact test IDs matching ``unittest discover``.
+
+    Custom ``unittest.TestSuite`` subclasses returned by ``load_tests`` hooks are
+    kept atomic so wrapper setup/assertions see their complete child suite.
+    """
     def flatten(suite):
         for item in suite:
             if isinstance(item, unittest.TestSuite):
@@ -378,29 +387,71 @@ def discover_modules(directory: Path, pattern: str = 'test*.py') -> list[tuple[s
             else:
                 yield item
 
+    def defining_module(item, identifier: str) -> str:
+        module = type(item).__module__
+        if not module or module == 'builtins':
+            module = '.'.join(identifier.split('.')[:-2]) or identifier.split('.')[0]
+        return module
+
     loader = unittest.TestLoader()
     suite = loader.discover(str(directory), pattern=pattern)
     if loader.errors:
         raise ValueError('test discovery failed:\n' + '\n'.join(loader.errors))
-    by_module: dict[str, list[str]] = {}
+    plain_by_module: dict[str, list[str]] = {}
+    custom_groups: list[tuple[list[str], set[str]]] = []
     seen_ids: set[str] = set()
-    for item in flatten(suite):
+    force_serial = False
+
+    def record_leaf(item) -> tuple[str, str]:
         identifier = item.id()
         if '._FailedTest.' in identifier:
             raise ValueError(f'failed test discovery for {identifier}')
         if identifier in seen_ids:
             raise ValueError(f'duplicate test id discovered: {identifier}')
         seen_ids.add(identifier)
-        module = type(item).__module__
-        if not module or module == 'builtins':
-            module = '.'.join(identifier.split('.')[:-2]) or identifier.split('.')[0]
-        by_module.setdefault(module, []).append(identifier)
-    if not by_module:
+        return identifier, defining_module(item, identifier)
+
+    def walk(node):
+        nonlocal force_serial
+        if isinstance(node, unittest.TestSuite) and type(node) is not unittest.TestSuite:
+            leaves = list(flatten(node))
+            if not leaves:
+                force_serial = True
+                return
+            leaf_ids: list[str] = []
+            leaf_mods: set[str] = set()
+            for leaf in leaves:
+                identifier, module = record_leaf(leaf)
+                leaf_ids.append(identifier)
+                leaf_mods.add(module)
+            custom_groups.append((leaf_ids, leaf_mods))
+            return
+        if isinstance(node, unittest.TestSuite):
+            for child in node:
+                walk(child)
+            return
+        identifier, module = record_leaf(node)
+        plain_by_module.setdefault(module, []).append(identifier)
+
+    walk(suite)
+    if not seen_ids:
         raise ValueError(f'no test modules discovered in {directory} with pattern {pattern}')
-    return sorted(
-        ((module, sorted(ids)) for module, ids in by_module.items()),
-        key=lambda item: (-len(item[1]), item[0]),
-    )
+    overlap = force_serial
+    used_modules = set(plain_by_module)
+    for _leaf_ids, leaf_mods in custom_groups:
+        if leaf_mods & used_modules:
+            overlap = True
+            break
+        used_modules.update(leaf_mods)
+    if overlap:
+        return [('<serial>', sorted(seen_ids))]
+    groups: list[tuple[str, list[str]]] = [
+        (module, sorted(ids)) for module, ids in plain_by_module.items()
+    ]
+    for leaf_ids, leaf_mods in custom_groups:
+        label = next(iter(leaf_mods)) if len(leaf_mods) == 1 else '+'.join(sorted(leaf_mods))
+        groups.append((label, sorted(leaf_ids)))
+    return sorted(groups, key=lambda item: (-len(item[1]), item[0]))
 
 
 def _run_module(
@@ -413,7 +464,7 @@ def _run_module(
     started = time.monotonic()
     runner_code = (
         "import json, sys, unittest\n"
-        "root, pattern, targets = sys.argv[1], sys.argv[2], sys.argv[3:]\n"
+        "root, pattern, serial_flag, targets = sys.argv[1], sys.argv[2], sys.argv[3] == '1', sys.argv[4:]\n"
         "class RecordingResult(unittest.TextTestResult):\n"
         "    def __init__(self, *args, **kwargs):\n"
         "        super().__init__(*args, **kwargs)\n"
@@ -435,13 +486,33 @@ def _run_module(
         "        elif tid not in self._started and tid not in self.fixture_skipped_ids:\n"
         "            self.fixture_skipped_ids.append(tid)\n"
         "        super().addSkip(test, reason)\n"
+        "def flatten(suite):\n"
+        "    for item in suite:\n"
+        "        if isinstance(item, unittest.TestSuite):\n"
+        "            yield from flatten(item)\n"
+        "        else:\n"
+        "            yield item\n"
         "target_set = set(targets)\n"
         "seen_ids = set()\n"
         "duplicates = []\n"
+        "partial_custom = []\n"
         "def prune(suite):\n"
         "    kept = []\n"
         "    for item in suite:\n"
-        "        if isinstance(item, unittest.TestSuite):\n"
+        "        if isinstance(item, unittest.TestSuite) and type(item) is not unittest.TestSuite:\n"
+        "            leaf_ids = []\n"
+        "            for leaf in flatten(item):\n"
+        "                tid = leaf.id()\n"
+        "                if tid in seen_ids:\n"
+        "                    duplicates.append(tid)\n"
+        "                else:\n"
+        "                    seen_ids.add(tid)\n"
+        "                leaf_ids.append(tid)\n"
+        "            if leaf_ids and all(tid in target_set for tid in leaf_ids):\n"
+        "                kept.append(item)\n"
+        "            elif any(tid in target_set for tid in leaf_ids):\n"
+        "                partial_custom.append(type(item).__name__)\n"
+        "        elif isinstance(item, unittest.TestSuite):\n"
         "            if prune(item):\n"
         "                kept.append(item)\n"
         "        else:\n"
@@ -460,7 +531,19 @@ def _run_module(
         "    sys.stderr.write('\\n'.join(loader.errors) + '\\n')\n"
         "    print(json.dumps({'ok': False, 'executed_ids': [], 'fixture_skipped_ids': []}))\n"
         "    raise SystemExit(2)\n"
-        "prune(discovered)\n"
+        "if serial_flag:\n"
+        "    for leaf in flatten(discovered):\n"
+        "        tid = leaf.id()\n"
+        "        if tid in seen_ids:\n"
+        "            duplicates.append(tid)\n"
+        "        else:\n"
+        "            seen_ids.add(tid)\n"
+        "else:\n"
+        "    prune(discovered)\n"
+        "if partial_custom:\n"
+        "    sys.stderr.write(f'Custom TestSuite partially matched target ids: {partial_custom}\\n')\n"
+        "    print(json.dumps({'ok': False, 'executed_ids': [], 'fixture_skipped_ids': []}))\n"
+        "    raise SystemExit(2)\n"
         "if duplicates:\n"
         "    sys.stderr.write(f'Duplicate discovered test id: {duplicates[0]}\\n')\n"
         "    print(json.dumps({'ok': False, 'executed_ids': [], 'fixture_skipped_ids': []}))\n"
@@ -475,7 +558,8 @@ def _run_module(
         "'fixture_skipped_ids': result.fixture_skipped_ids}))\n"
         "raise SystemExit(0 if result.wasSuccessful() else 1)\n"
     )
-    cmd = [sys.executable, '-c', runner_code, str(directory.resolve()), pattern, *expected_ids]
+    serial_flag = '1' if module == '<serial>' else '0'
+    cmd = [sys.executable, '-c', runner_code, str(directory.resolve()), pattern, serial_flag, *expected_ids]
     proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     elapsed = time.monotonic() - started
     executed_ids: list[str] = []
