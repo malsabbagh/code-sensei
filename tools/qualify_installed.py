@@ -8,7 +8,7 @@ real GitHub mutation, auth lookup, or runtime installation is performed.
 Format 2 runs two batches serially by default. Explicit formats 3 and 4
 run four or eight whole-module batches in pairs under the same deadlines.
 Format 5 runs twenty whole-module batches on a two-worker pool without pair barriers.
-Format 6 runs twenty whole-module batches across up to four local workers and
+Format 6 runs twenty whole-module batches across two local workers and
 supports deterministic ``--batch-shard INDEX/TOTAL`` splits across CI runners.
 """
 from __future__ import annotations
@@ -88,8 +88,8 @@ def shard_phase_indices(phase_count: int, batch_shard: tuple[int, int] | None) -
 
 
 def format6_max_workers() -> int:
-    """Use available runner vCPUs safely bounded between 2 and 4."""
-    return min(max(os.cpu_count() or 2, 2), 4)
+    """Keep two local workers per runner to avoid CPU contention on timing tests."""
+    return 2
 
 
 def batch_count(format_version: int) -> int:
