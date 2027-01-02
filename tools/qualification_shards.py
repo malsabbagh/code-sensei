@@ -126,6 +126,7 @@ def discover_inventory(root: Path):
     source_only = (
         'test_distribution.', 'test_skills.', 'test_context_benchmark.', 'test_context_components.FrozenReplayTests.',
         'test_context_qualification.', 'test_context_qualification_dependencies.', 'test_context_semantic.',
+        'test_context_w3_qualification.',
     )
     ids = [identifier for identifier in flatten(suite) if not identifier.startswith(source_only)]
     make_schedule(ids)

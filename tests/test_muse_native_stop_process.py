@@ -77,9 +77,11 @@ class NativeStopProcessTests(unittest.TestCase):
             guard.observe(line)
 
         with patch.object(process.subprocess, "Popen", side_effect=spawn):
+            # Match the production 0.5s SIGINT grace window so busy macOS runners
+            # do not escalate a cooperative SIGINT handler to SIGTERM before exit 130.
             result = run_foreground_experiment([sys.executable, "-I", "-S", "-c", code],
                 cwd=root, mode=FOREGROUND_EXPERIMENT, timeout_seconds=3,
-                max_output_bytes=65536, max_line_bytes=65536, signal_grace_seconds=.05,
+                max_output_bytes=65536, max_line_bytes=65536, signal_grace_seconds=.5,
                 on_spawn=lambda receipt: observed_receipts.append(receipt.to_dict()),
                 on_stdout_line=observe, cancel_requested=lambda: guard.stop_requested,
                 _on_output_chunk=sink.write, _retain_output=False)
