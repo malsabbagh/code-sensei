@@ -402,52 +402,104 @@ def discover_modules(directory: Path, pattern: str = 'test*.py') -> list[tuple[s
     )
 
 
-def _run_module(directory: Path, module: str, expected_ids: list[str]) -> tuple[str, int, float, str, list[str], bool]:
+def _run_module(
+    directory: Path,
+    module: str,
+    expected_ids: list[str],
+    *,
+    pattern: str = 'test*.py',
+) -> tuple[str, int, float, str, list[str], bool]:
     started = time.monotonic()
     runner_code = (
         "import json, sys, unittest\n"
-        "root, targets = sys.argv[1], sys.argv[2:]\n"
-        "sys.path.insert(0, root)\n"
+        "root, pattern, targets = sys.argv[1], sys.argv[2], sys.argv[3:]\n"
         "class RecordingResult(unittest.TextTestResult):\n"
         "    def __init__(self, *args, **kwargs):\n"
         "        super().__init__(*args, **kwargs)\n"
         "        self.executed_ids = []\n"
+        "        self.fixture_skipped_ids = []\n"
+        "        self._started = set()\n"
         "    def startTest(self, test):\n"
-        "        self.executed_ids.append(test.id())\n"
+        "        tid = test.id()\n"
+        "        self._started.add(tid)\n"
+        "        self.executed_ids.append(tid)\n"
         "        super().startTest(test)\n"
+        "    def addSkip(self, test, reason):\n"
+        "        tid = test.id()\n"
+        "        if tid.startswith(('setUpClass (', 'setUpModule (')) and tid.endswith(')'):\n"
+        "            scope = tid.split('(', 1)[1][:-1] + '.'\n"
+        "            for candidate in targets:\n"
+        "                if candidate.startswith(scope) and candidate not in self._started and candidate not in self.fixture_skipped_ids:\n"
+        "                    self.fixture_skipped_ids.append(candidate)\n"
+        "        elif tid not in self._started and tid not in self.fixture_skipped_ids:\n"
+        "            self.fixture_skipped_ids.append(tid)\n"
+        "        super().addSkip(test, reason)\n"
+        "def flatten(suite):\n"
+        "    for item in suite:\n"
+        "        if isinstance(item, unittest.TestSuite):\n"
+        "            yield from flatten(item)\n"
+        "        else:\n"
+        "            yield item\n"
         "loader = unittest.TestLoader()\n"
-        "suite = loader.loadTestsFromNames(targets)\n"
+        "discovered = loader.discover(root, pattern=pattern)\n"
         "if loader.errors:\n"
         "    sys.stderr.write('\\n'.join(loader.errors) + '\\n')\n"
-        "    print(json.dumps({'ok': False, 'executed_ids': []}))\n"
+        "    print(json.dumps({'ok': False, 'executed_ids': [], 'fixture_skipped_ids': []}))\n"
         "    raise SystemExit(2)\n"
+        "by_id = {}\n"
+        "for item in flatten(discovered):\n"
+        "    tid = item.id()\n"
+        "    if tid in by_id:\n"
+        "        sys.stderr.write(f'Duplicate discovered test id: {tid}\\n')\n"
+        "        print(json.dumps({'ok': False, 'executed_ids': [], 'fixture_skipped_ids': []}))\n"
+        "        raise SystemExit(2)\n"
+        "    by_id[tid] = item\n"
+        "missing = [tid for tid in targets if tid not in by_id]\n"
+        "if missing:\n"
+        "    sys.stderr.write(f'Missing discovered tests: {missing}\\n')\n"
+        "    print(json.dumps({'ok': False, 'executed_ids': [], 'fixture_skipped_ids': []}))\n"
+        "    raise SystemExit(2)\n"
+        "suite = unittest.TestSuite([by_id[tid] for tid in targets])\n"
         "result = unittest.TextTestRunner(stream=sys.stderr, verbosity=2, resultclass=RecordingResult).run(suite)\n"
-        "print(json.dumps({'ok': result.wasSuccessful(), 'executed_ids': result.executed_ids}))\n"
+        "print(json.dumps({'ok': result.wasSuccessful(), 'executed_ids': result.executed_ids, "
+        "'fixture_skipped_ids': result.fixture_skipped_ids}))\n"
         "raise SystemExit(0 if result.wasSuccessful() else 1)\n"
     )
-    cmd = [sys.executable, '-c', runner_code, str(directory.resolve()), *expected_ids]
+    cmd = [sys.executable, '-c', runner_code, str(directory.resolve()), pattern, *expected_ids]
     proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     elapsed = time.monotonic() - started
     executed_ids: list[str] = []
+    fixture_skipped_ids: list[str] = []
     payload_ok = False
     lines = [line for line in proc.stdout.splitlines() if line.strip()]
     if lines:
         try:
             payload = json.loads(lines[-1])
-            if isinstance(payload, dict) and isinstance(payload.get('executed_ids'), list):
+            if (isinstance(payload, dict)
+                    and isinstance(payload.get('executed_ids'), list)
+                    and isinstance(payload.get('fixture_skipped_ids'), list)):
                 executed_ids = payload['executed_ids']
+                fixture_skipped_ids = payload['fixture_skipped_ids']
                 payload_ok = payload.get('ok') is True
         except json.JSONDecodeError:
             payload_ok = False
+    accounted_ids = executed_ids + fixture_skipped_ids
     exact_match = (
-        len(executed_ids) == len(expected_ids)
-        and sorted(executed_ids) == sorted(expected_ids)
-        and all('._FailedTest.' not in tid for tid in executed_ids)
+        len(accounted_ids) == len(expected_ids)
+        and sorted(accounted_ids) == sorted(expected_ids)
+        and not (set(executed_ids) & set(fixture_skipped_ids))
+        and all('._FailedTest.' not in tid for tid in accounted_ids)
     )
     ok = proc.returncode == 0 and payload_ok and exact_match
-    combined = proc.stderr + ('' if exact_match else f'\n[ERROR] executed_ids mismatch for {module}: got={len(executed_ids)} expected={len(expected_ids)}\n')
+    combined = proc.stderr + (
+        ''
+        if exact_match
+        else f'\n[ERROR] accounted test IDs mismatch for {module}: '
+             f'executed={len(executed_ids)} fixture_skipped={len(fixture_skipped_ids)} '
+             f'expected={len(expected_ids)}\n'
+    )
     code = 0 if ok else (proc.returncode if proc.returncode != 0 else 1)
-    return module, code, elapsed, combined, executed_ids, exact_match
+    return module, code, elapsed, combined, accounted_ids, exact_match
 
 
 def run_tests(directory: Path, *, pattern: str = 'test*.py', workers: int | None = None) -> dict:
@@ -458,7 +510,7 @@ def run_tests(directory: Path, *, pattern: str = 'test*.py', workers: int | None
     results: list[tuple[str, int, float, str, list[str], bool]] = []
     with ThreadPoolExecutor(max_workers=pool_size) as pool:
         futures = {
-            pool.submit(_run_module, directory, module, expected_ids): (module, expected_ids)
+            pool.submit(_run_module, directory, module, expected_ids, pattern=pattern): (module, expected_ids)
             for module, expected_ids in modules
         }
         for future in as_completed(futures):

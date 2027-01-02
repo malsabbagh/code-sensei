@@ -906,6 +906,41 @@ class QualificationFormat5Tests(unittest.TestCase):
             self.assertFalse(failed['ok'])
             self.assertEqual([f['module'] for f in failed['failures']], ['pkg.test_nested'])
 
+    def test_qualification_shards_run_tests_preserves_load_tests_and_class_skips(self):
+        fixtures = QualificationShardTests()
+        fixtures.setUpClass()
+        q = fixtures.shards
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            (root / 'test_hook.py').write_text(
+                'import unittest\n'
+                'class Hooked(unittest.TestCase):\n'
+                '    def __init__(self, methodName="runTest", injected=None):\n'
+                '        super().__init__(methodName)\n'
+                '        self.injected = injected\n'
+                '    def test_injected_value(self):\n'
+                '        self.assertEqual(self.injected, "from-load-tests")\n'
+                'def load_tests(loader, tests, pattern):\n'
+                '    return unittest.TestSuite([Hooked("test_injected_value", injected="from-load-tests")])\n',
+                encoding='utf-8',
+            )
+            (root / 'test_class_skip.py').write_text(
+                'import unittest\n'
+                'class SkippedFixture(unittest.TestCase):\n'
+                '    @classmethod\n'
+                '    def setUpClass(cls):\n'
+                '        raise unittest.SkipTest("fixture unavailable")\n'
+                '    def test_a(self):\n'
+                '        self.fail("must not run")\n',
+                encoding='utf-8',
+            )
+            with redirect_stdout(io.StringIO()):
+                summary = q.run_tests(root, workers=2)
+            self.assertTrue(summary['ok'])
+            self.assertTrue(summary['ids_verified'])
+            self.assertEqual(summary['tests'], 2)
+            self.assertEqual(summary['executed_tests'], 2)
+
 
 class QualificationPairTests(unittest.TestCase):
     def test_format3_pairs_overlap_but_receipts_keep_schedule_order(self):

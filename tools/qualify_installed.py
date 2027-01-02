@@ -45,6 +45,7 @@ HARNESS_DOCS = frozenset({"docs/executor-support-matrix.md", "docs/handoff-campa
 MAX_ARTIFACT_BYTES = 32 * 1024 * 1024
 PHASE_SECONDS = 600
 QUALIFICATION_SECONDS = 2100
+CORE_ONLY_SECONDS = 300
 STREAM_LIMIT = 4 * 1024 * 1024
 
 
@@ -1229,8 +1230,9 @@ def qualify(args: argparse.Namespace) -> dict:
     selected_indices = shard_phase_indices(len(behavior_phases), batch_shard)
     selected_phases = [behavior_phases[i] for i in selected_indices]
     started = time.monotonic()
+    total_ceiling = CORE_ONLY_SECONDS if args.core_only else QUALIFICATION_SECONDS
     def budget(limit: float = 60) -> float:
-        remaining = QUALIFICATION_SECONDS - (time.monotonic() - started)
+        remaining = total_ceiling - (time.monotonic() - started)
         if remaining <= 0:
             raise RuntimeError('total installed qualification budget exhausted')
         return min(limit, remaining)
@@ -1314,7 +1316,7 @@ def qualify(args: argparse.Namespace) -> dict:
             check_inputs()
             payload, receipt = run_phase(child_args + ['--phase-input', str(phase_input)], cwd=work,
                 env=env, identity=identity, timeout=budget(60 if phase == 'inventory' else PHASE_SECONDS),
-                format_version=format_version, pair=pair, deadline=started + QUALIFICATION_SECONDS)
+                format_version=format_version, pair=pair, deadline=started + total_ceiling)
             check_inputs()
             if package_sha is not None and payload['package_snapshot_sha256'] != package_sha:
                 raise ValueError('package changed between installed phases')
