@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import fnmatch
 import json
 import math
 import os
@@ -391,8 +392,8 @@ def _discover_work_units(directory: Path, pattern: str = 'test*.py') -> list[tup
     """Discover test work units, exact IDs, and safe worker load mode.
 
     Ordinary modules use ``direct`` loading so each worker avoids repeating full
-    discovery. Custom ``unittest.TestSuite`` subclasses returned by ``load_tests``
-    hooks stay atomic and use ``discover`` (or ``serial`` when overlapping).
+    discovery. Package ``load_tests`` hooks, multi-module custom suites, or
+    interleaved discovery orders fall back to a single unpruned ``serial`` run.
     """
     def flatten(suite):
         for item in suite:
@@ -407,12 +408,25 @@ def _discover_work_units(directory: Path, pattern: str = 'test*.py') -> list[tup
             module = '.'.join(identifier.split('.')[:-2]) or identifier.split('.')[0]
         return module
 
-    loader = unittest.TestLoader()
-    suite = loader.discover(str(directory), pattern=pattern)
-    if loader.errors:
-        raise ValueError('test discovery failed:\n' + '\n'.join(loader.errors))
+    cwd = str(Path.cwd().resolve())
+    resolved_dir = directory.resolve()
+    inserted_cwd = cwd not in sys.path
+    if inserted_cwd:
+        sys.path.insert(0, cwd)
+    try:
+        loader = unittest.TestLoader()
+        suite = loader.discover(str(directory), pattern=pattern)
+        if loader.errors:
+            raise ValueError('test discovery failed:\n' + '\n'.join(loader.errors))
+    finally:
+        if inserted_cwd:
+            try:
+                sys.path.remove(cwd)
+            except ValueError:
+                pass
     plain_by_module: dict[str, list[str]] = {}
     custom_groups: list[tuple[list[str], set[str]]] = []
+    flat_leaf_modules: list[str] = []
     seen_ids: set[str] = set()
     force_serial = False
 
@@ -423,7 +437,9 @@ def _discover_work_units(directory: Path, pattern: str = 'test*.py') -> list[tup
         if identifier in seen_ids:
             raise ValueError(f'duplicate test id discovered: {identifier}')
         seen_ids.add(identifier)
-        return identifier, defining_module(item, identifier)
+        module = defining_module(item, identifier)
+        flat_leaf_modules.append(module)
+        return identifier, module
 
     def walk(node):
         nonlocal force_serial
@@ -438,6 +454,8 @@ def _discover_work_units(directory: Path, pattern: str = 'test*.py') -> list[tup
                 identifier, module = record_leaf(leaf)
                 leaf_ids.append(identifier)
                 leaf_mods.add(module)
+            if len(leaf_mods) > 1:
+                force_serial = True
             custom_groups.append((leaf_ids, leaf_mods))
             return
         if isinstance(node, unittest.TestSuite):
@@ -450,42 +468,54 @@ def _discover_work_units(directory: Path, pattern: str = 'test*.py') -> list[tup
     walk(suite)
     if not seen_ids:
         raise ValueError(f'no test modules discovered in {directory} with pattern {pattern}')
-    overlap = force_serial
+    # Reject interleaved module ordering (e.g. A, B, A from a load_tests hook).
+    seen_blocks: set[str] = set()
+    prev_mod: str | None = None
+    for mod_name in flat_leaf_modules:
+        if mod_name != prev_mod:
+            if mod_name in seen_blocks:
+                force_serial = True
+                break
+            seen_blocks.add(mod_name)
+            prev_mod = mod_name
+    pkg_hooks = {
+        name for name, mod in list(sys.modules.items())
+        if mod is not None
+        and hasattr(mod, '__path__')
+        and getattr(mod, 'load_tests', None) is not None
+        and any(Path(entry).resolve().is_relative_to(resolved_dir) for entry in mod.__path__)
+    }
+    if pkg_hooks:
+        force_serial = True
     used_modules = set(plain_by_module)
     for _leaf_ids, leaf_mods in custom_groups:
         if leaf_mods & used_modules:
-            overlap = True
+            force_serial = True
             break
         used_modules.update(leaf_mods)
-    if overlap:
-        return [('<serial>', sorted(seen_ids), 'serial')]
     groups: list[tuple[str, list[str]]] = [
         (module, sorted(ids)) for module, ids in plain_by_module.items()
     ]
     for leaf_ids, leaf_mods in custom_groups:
         label = next(iter(leaf_mods)) if len(leaf_mods) == 1 else '+'.join(sorted(leaf_mods))
         groups.append((label, sorted(leaf_ids)))
-    pkg_hooks = {
-        name for name, mod in list(sys.modules.items())
-        if mod is not None and hasattr(mod, '__path__') and getattr(mod, 'load_tests', None) is not None
-    }
-
-    def has_pkg_hook(label: str) -> bool:
-        parts = label.split('.')
-        return any('.'.join(parts[:idx]) in pkg_hooks for idx in range(1, len(parts)))
-
-    work_units: list[tuple[str, list[str], str]] = []
-    for label, ids in sorted(groups, key=lambda item: (-len(item[1]), item[0])):
-        mode = 'discover'
-        if '+' not in label and label not in pkg_hooks and not has_pkg_hook(label):
+    if not force_serial:
+        for label, _ids in groups:
             mod = sys.modules.get(label)
-            if mod is not None:
-                check_loader = unittest.TestLoader()
-                loaded = check_loader.loadTestsFromModule(mod, pattern=pattern)
-                if not check_loader.errors and sorted(leaf.id() for leaf in flatten(loaded)) == ids:
-                    mode = 'direct'
-        work_units.append((label, ids, mode))
-    return work_units
+            mod_file = getattr(mod, '__file__', None) if mod is not None else None
+            if (mod is None
+                    or hasattr(mod, '__path__')
+                    or not mod_file
+                    or not Path(mod_file).resolve().is_relative_to(resolved_dir)
+                    or not fnmatch.fnmatch(Path(mod_file).name, pattern)):
+                force_serial = True
+                break
+    if force_serial:
+        return [('<serial>', sorted(seen_ids), 'serial')]
+    return sorted(
+        ((label, ids, 'direct') for label, ids in groups),
+        key=lambda item: (-len(item[1]), item[0]),
+    )
 
 
 def discover_modules(directory: Path, pattern: str = 'test*.py') -> list[tuple[str, list[str]]]:
@@ -499,12 +529,16 @@ def _run_module(
     expected_ids: list[str],
     *,
     pattern: str = 'test*.py',
-    mode: str = 'discover',
+    mode: str = 'serial',
 ) -> tuple[str, int, float, str, list[str], bool]:
     started = time.monotonic()
     runner_code = (
         "import importlib, json, sys, unittest\n"
-        "root, pattern, mode, module_name, targets = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5:]\n"
+        "cwd, root, pattern, mode, module_name, targets = (\n"
+        "    sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5], sys.argv[6:]\n"
+        ")\n"
+        "if cwd not in sys.path:\n"
+        "    sys.path.insert(0, cwd)\n"
         "module_tests = {}\n"
         "class_tests = {}\n"
         "class RecordingResult(unittest.TextTestResult):\n"
@@ -520,6 +554,9 @@ def _run_module(
         "        super().startTest(test)\n"
         "    def addSkip(self, test, reason):\n"
         "        tid = test.id()\n"
+        "        if tid.startswith(('tearDownClass (', 'tearDownModule (')) and tid.endswith(')'):\n"
+        "            super().addSkip(test, reason)\n"
+        "            return\n"
         "        if tid.startswith('setUpModule (') and tid.endswith(')'):\n"
         "            affected = module_tests.get(tid[len('setUpModule ('):-1], ())\n"
         "            for candidate in affected:\n"
@@ -542,36 +579,6 @@ def _run_module(
         "target_set = set(targets)\n"
         "seen_ids = set()\n"
         "duplicates = []\n"
-        "partial_custom = []\n"
-        "def prune(suite):\n"
-        "    kept = []\n"
-        "    for item in suite:\n"
-        "        if isinstance(item, unittest.TestSuite) and type(item) is not unittest.TestSuite:\n"
-        "            leaf_ids = []\n"
-        "            for leaf in flatten(item):\n"
-        "                tid = leaf.id()\n"
-        "                if tid in seen_ids:\n"
-        "                    duplicates.append(tid)\n"
-        "                else:\n"
-        "                    seen_ids.add(tid)\n"
-        "                leaf_ids.append(tid)\n"
-        "            if leaf_ids and all(tid in target_set for tid in leaf_ids):\n"
-        "                kept.append(item)\n"
-        "            elif any(tid in target_set for tid in leaf_ids):\n"
-        "                partial_custom.append(type(item).__name__)\n"
-        "        elif isinstance(item, unittest.TestSuite):\n"
-        "            if prune(item):\n"
-        "                kept.append(item)\n"
-        "        else:\n"
-        "            tid = item.id()\n"
-        "            if tid in seen_ids:\n"
-        "                duplicates.append(tid)\n"
-        "                continue\n"
-        "            seen_ids.add(tid)\n"
-        "            if tid in target_set:\n"
-        "                kept.append(item)\n"
-        "    suite._tests = kept\n"
-        "    return bool(kept)\n"
         "loader = unittest.TestLoader()\n"
         "if mode == 'direct':\n"
         "    if root not in sys.path:\n"
@@ -590,32 +597,20 @@ def _run_module(
         "    sys.stderr.write('\\n'.join(loader.errors) + '\\n')\n"
         "    print(json.dumps({'ok': False, 'executed_ids': [], 'fixture_skipped_ids': []}))\n"
         "    raise SystemExit(2)\n"
-        "if mode in ('direct', 'serial'):\n"
-        "    for leaf in flatten(discovered):\n"
-        "        tid = leaf.id()\n"
-        "        if tid in seen_ids:\n"
-        "            duplicates.append(tid)\n"
-        "        else:\n"
-        "            seen_ids.add(tid)\n"
-        "else:\n"
-        "    prune(discovered)\n"
-        "if partial_custom:\n"
-        "    sys.stderr.write(f'Custom TestSuite partially matched target ids: {partial_custom}\\n')\n"
-        "    print(json.dumps({'ok': False, 'executed_ids': [], 'fixture_skipped_ids': []}))\n"
-        "    raise SystemExit(2)\n"
+        "for leaf in flatten(discovered):\n"
+        "    tid = leaf.id()\n"
+        "    if tid in seen_ids:\n"
+        "        duplicates.append(tid)\n"
+        "    else:\n"
+        "        seen_ids.add(tid)\n"
         "if duplicates:\n"
         "    sys.stderr.write(f'Duplicate discovered test id: {duplicates[0]}\\n')\n"
         "    print(json.dumps({'ok': False, 'executed_ids': [], 'fixture_skipped_ids': []}))\n"
         "    raise SystemExit(2)\n"
-        "if mode == 'direct' and seen_ids != target_set:\n"
+        "if seen_ids != target_set:\n"
         "    missing = sorted(target_set - seen_ids)\n"
         "    extra = sorted(seen_ids - target_set)\n"
-        "    sys.stderr.write(f'Direct load test mismatch: missing={missing} extra={extra}\\n')\n"
-        "    print(json.dumps({'ok': False, 'executed_ids': [], 'fixture_skipped_ids': []}))\n"
-        "    raise SystemExit(2)\n"
-        "missing = [tid for tid in targets if tid not in seen_ids]\n"
-        "if missing:\n"
-        "    sys.stderr.write(f'Missing discovered tests: {missing}\\n')\n"
+        "    sys.stderr.write(f'Test id mismatch: missing={missing} extra={extra}\\n')\n"
         "    print(json.dumps({'ok': False, 'executed_ids': [], 'fixture_skipped_ids': []}))\n"
         "    raise SystemExit(2)\n"
         "for leaf in flatten(discovered):\n"
@@ -629,7 +624,8 @@ def _run_module(
         "'fixture_skipped_ids': result.fixture_skipped_ids}))\n"
         "raise SystemExit(0 if result.wasSuccessful() else 1)\n"
     )
-    cmd = [sys.executable, '-c', runner_code, str(directory.resolve()), pattern, mode, module, *expected_ids]
+    cwd = str(Path.cwd().resolve())
+    cmd = [sys.executable, '-c', runner_code, cwd, str(directory.resolve()), pattern, mode, module, *expected_ids]
     proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     elapsed = time.monotonic() - started
     executed_ids: list[str] = []
