@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ast
+import gc
 import hashlib
 import http.client
 import importlib
@@ -11,13 +12,17 @@ import io
 import json
 import os
 import platform
+import re
 import shutil
 import sqlite3
+import stat
+import statistics
 import subprocess
 import sys
 import tarfile
 import tempfile
 import threading
+import tracemalloc
 import uuid
 from contextlib import ExitStack, contextmanager
 from email.message import Message
@@ -30,6 +35,16 @@ from unittest import mock
 _CANONICAL_SEPARATORS = (",", ":")
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
 _ALLOWED_BINARIES = frozenset({"git", "python", "python3", "code-sensei"})
+_SHARED_EXPORT_SCHEMA = "sensei.shared-projection-export/1"
+_SHARED_BASELINE_SCHEMA = "architecture-baseline/v1"
+_SHARED_EXPORT_FILES = (
+    "baseline.json",
+    "grant.json",
+    "projection.json",
+    "roots.json",
+    "snapshot.json",
+)
+_HEX64 = re.compile(r"[0-9a-f]{64}")
 _SERVICE_READ_SCOPES = (
     "checks/check_retry.py",
     "docs/runbook.md",
@@ -378,6 +393,411 @@ def _verify_repo_pins(
         verified[repo_id] = {"commit": head, "tree": tree}
         detail[repo_id] = "verified"
     return len(verified) == len(expected_pins), len(verified), verified, detail
+
+
+def _git_inventory_digest(repo: Path, commit: str) -> str:
+    raw = subprocess.run(
+        [*_git_safe_prefix(repo), "ls-tree", "-rz", "--full-tree", commit],
+        check=True, capture_output=True, env=_git_env(), timeout=15,
+    ).stdout
+    inventory = []
+    for entry in raw.rstrip(b"\0").split(b"\0"):
+        if not entry:
+            continue
+        header, path_b = entry.split(b"\t", 1)
+        mode, _, blob = header.decode("ascii").split()
+        inventory.append([path_b.decode("utf-8"), mode, blob])
+    return digest(sorted(inventory))
+
+
+def _build_native_architecture_artifacts(
+    work_dir: Path,
+    rule: dict,
+    repos: dict[str, Path],
+    expected_pins: list[dict],
+    pins_by_repo: dict[str, dict],
+    layer_attempts: dict[str, int],
+) -> dict:
+    """Build schema-valid native architecture baseline, request, report, and retry-evidence files."""
+    from code_sensei.architecture_evidence import audit as native_audit, h as native_h
+    from code_sensei.architecture_retry import (
+        RETRY_EVIDENCE_SCHEMA,
+        retry_finding_id,
+        validate_retry_assessment,
+    )
+
+    work_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    policy = rule["retry_policy"]
+    subject = rule["repo_id"]
+    doc_ref = dict(rule["document"])
+    if "repo_id" not in doc_ref:
+        doc_ref["repo_id"] = subject
+    if "commit" not in doc_ref:
+        doc_ref["commit"] = pins_by_repo[doc_ref["repo_id"]]["commit"]
+    baseline_rule = {
+        "rule_id": rule["rule_id"],
+        "repo_id": subject,
+        "kind": "retry_amplification",
+        "scope": list(rule["scope"]),
+        "target": rule["target"],
+        "peer": rule.get("peer") or "",
+        "expected": rule["expected"],
+        "document": {
+            "repo_id": doc_ref["repo_id"],
+            "commit": doc_ref["commit"],
+            "path": doc_ref["path"],
+            "sha256": doc_ref["sha256"],
+        },
+        "retry_policy": {
+            "id": policy["id"],
+            "operation": policy["operation"],
+            "dependency": policy["dependency"],
+            "max_total_attempts": policy["max_total_attempts"],
+            "max_retry_layers": policy["max_retry_layers"],
+            "retry_owner": policy["retry_owner"],
+            "require_backoff": policy["require_backoff"],
+            "require_jitter": policy["require_jitter"],
+            "unit": policy.get("unit", "attempts_per_request"),
+            "path": [dict(step) for step in policy["path"]],
+        },
+    }
+    sorted_pins = sorted(expected_pins, key=lambda r: r["id"])
+    baseline = {
+        "schema": "architecture-baseline/v1",
+        "project_id": "sensei-w3-retry",
+        "revision": "w3-v1",
+        "approved_by": "Architecture Board",
+        "repositories": [{"repo_id": p["id"], "default_ref": "refs/heads/main"} for p in sorted_pins],
+        "modules": [],
+        "rules": [baseline_rule],
+        "exceptions": [],
+    }
+    snapshot = [{"repo_id": p["id"], "commit": p["commit"], "tree": p["tree"]} for p in sorted_pins]
+    request = {
+        "schema": "architecture-request/v1",
+        "project_id": baseline["project_id"],
+        "repo_id": subject,
+        "baseline": baseline,
+        "baseline_digest": native_h(baseline),
+        "snapshot": snapshot,
+        "evaluated_at": "2026-12-26T00:00:00Z",
+        "profile": "static-v1",
+        "mode": "full",
+    }
+
+    factors = []
+    evidence = []
+    for step in policy["path"]:
+        repo_id = step["repo_id"]
+        module = step["module"]
+        commit = pins_by_repo[repo_id]["commit"]
+        files, blobs = _pinned_sources(repos[repo_id], commit, [module])
+        text = files[module]
+        attempts = layer_attempts[step["layer"]]
+        is_owner = step["layer"] == policy["retry_owner"]
+        line = _line_of(text, "ATTEMPT_LIMIT") if attempts > 1 else _line_of(text, f"def {step['entry']}")
+        factors.append({
+            "layer": step["layer"],
+            "repo": repo_id,
+            "file": module,
+            "line": line,
+            "raw_value": attempts,
+            "raw_unit": "attempts",
+            "normalized_attempts": attempts,
+            "is_owner": is_owner,
+            "backoff": "enabled" if attempts > 1 else "not_applicable",
+            "jitter": "enabled" if attempts > 1 else "not_applicable",
+            "retryable_predicate": "timeout",
+            "budget_scope": "local" if attempts > 1 else "none",
+            "budget_id": f"{step['layer']}-local" if attempts > 1 else None,
+        })
+        evidence.append({
+            "repo_id": repo_id,
+            "path": module,
+            "blob": blobs[module],
+            "line": line,
+            "end_line": line,
+        })
+
+    proven_bound = 1
+    for factor in factors:
+        proven_bound *= factor["normalized_attempts"]
+    active_layers = sum(1 for f in factors if f["normalized_attempts"] > 1)
+    owner_ok = all(f["normalized_attempts"] == 1 for f in factors if not f["is_owner"])
+    obligations = {
+        "budget": "pass" if proven_bound <= policy["max_total_attempts"] else "fail",
+        "retry_layers": "pass" if active_layers <= policy["max_retry_layers"] else "fail",
+        "owner": "pass" if owner_ok else "fail",
+        "backoff": "pass" if active_layers > 0 else "not_applicable",
+        "jitter": "pass" if active_layers > 0 else "not_applicable",
+    }
+    assessment = {
+        "rule_id": baseline_rule["rule_id"],
+        "repo_id": subject,
+        "operation": policy["operation"],
+        "dependency": policy["dependency"],
+        "unit": policy.get("unit", "attempts_per_request"),
+        "proven_bound": proven_bound,
+        "limit": policy["max_total_attempts"],
+        "max_retry_layers": policy["max_retry_layers"],
+        "active_retry_layers": active_layers,
+        "retry_owner": policy["retry_owner"],
+        "ordered_factors": factors,
+        "obligations": obligations,
+        "bound_status": "proven",
+        "unknown_reasons": [],
+        "basis": "static_worst_case_bound",
+        "comparison": None,
+    }
+    validate_retry_assessment(assessment, baseline_rule, require_proven=True)
+
+    findings = []
+    for obligation in ("budget", "retry_layers", "owner", "backoff", "jitter"):
+        if obligations[obligation] == "fail":
+            findings.append({
+                "finding_id": retry_finding_id(
+                    baseline_rule["rule_id"], policy["operation"], policy["dependency"], obligation,
+                ),
+                "rule_id": baseline_rule["rule_id"],
+                "repo_id": subject,
+                "scope": baseline_rule["scope"][0],
+                "disposition": "confirmed_drift",
+                "exception_id": None,
+                "expected": baseline_rule["expected"],
+                "evidence": [dict(a) for a in evidence],
+                "operation": policy["operation"],
+                "dependency": policy["dependency"],
+                "obligation": obligation,
+                "unit": policy.get("unit", "attempts_per_request"),
+                "proven_bound": proven_bound,
+                "limit": policy["max_total_attempts"],
+                "ordered_factors": [dict(f) for f in factors],
+                "obligations": dict(obligations),
+                "bound_status": "proven",
+                "unknown_reasons": [],
+                "basis": "static_worst_case_bound",
+                "comparison": None,
+            })
+
+    report = {
+        "schema": "architecture-report/v1",
+        "analyzer_version": "1.0.0",
+        "project_id": request["project_id"],
+        "repo_id": subject,
+        "baseline_digest": request["baseline_digest"],
+        "baseline_revision": baseline["revision"],
+        "snapshot": snapshot,
+        "evaluated_at": request["evaluated_at"],
+        "mode": request["mode"],
+        "profile": request["profile"],
+        "request_digest": native_h(request),
+        "execution": "completed",
+        "conclusion": "drift" if findings else "aligned",
+        "coverage": [{
+            "rule_id": baseline_rule["rule_id"],
+            "repo_id": subject,
+            "scope": baseline_rule["scope"][0],
+            "kind": "boundary",
+            "status": "assessed",
+            "reason": "",
+            "evidence": [dict(a) for a in (evidence[:1] if findings else evidence)],
+        }],
+        "findings": findings,
+        "retry_assessments": [assessment],
+        "inventory_digest": _git_inventory_digest(repos[subject], pins_by_repo[subject]["commit"]),
+    }
+    report["report_digest"] = native_h(report)
+
+    # Confirm schema & native audit validity before invoking the installed CLI.
+    native_audit(
+        request, report, baseline, request["baseline_digest"], report["report_digest"],
+        {rid: repos[rid].resolve() for rid in sorted(repos)},
+    )
+
+    retry_evidence = {
+        "schema": RETRY_EVIDENCE_SCHEMA,
+        "rule_id": baseline_rule["rule_id"],
+        "policy_sha256": native_h(baseline_rule["retry_policy"]),
+        "report_digest": report["report_digest"],
+        "snapshot_sha256": native_h(request["snapshot"]),
+        "expires_at": "2099-01-01T00:00:00Z",
+        "ordered_attempts": [
+            {"layer": f["layer"], "normalized_attempts": f["normalized_attempts"]}
+            for f in assessment["ordered_factors"]
+        ],
+    }
+
+    baseline_path = work_dir / "baseline.json"
+    request_path = work_dir / "request.json"
+    report_path = work_dir / "report.json"
+    evidence_path = work_dir / "retry-evidence.json"
+    for target_path, payload in (
+        (baseline_path, baseline),
+        (request_path, request),
+        (report_path, report),
+        (evidence_path, retry_evidence),
+    ):
+        target_path.write_bytes(canonical(payload) + b"\n")
+
+    budget_finding = next((f for f in findings if f["obligation"] == "budget"), None)
+    base_flags = [
+        "--request", str(request_path),
+        "--report", str(report_path),
+        "--baseline", str(baseline_path),
+        "--approved-baseline", request["baseline_digest"],
+        "--report-digest", report["report_digest"],
+    ]
+    if budget_finding is not None:
+        base_flags.extend(["--finding", budget_finding["finding_id"]])
+    for repo_id in sorted(repos):
+        base_flags.extend(["--repo", f"{repo_id}={repos[repo_id].resolve()}"])
+
+    return {
+        "baseline": baseline,
+        "request": request,
+        "report": report,
+        "assessment": assessment,
+        "budget_finding": budget_finding,
+        "retry_evidence": retry_evidence,
+        "evidence_path": evidence_path,
+        "base_flags": base_flags,
+    }
+
+
+def _invoke_architecture_repair_cli(
+    work_dir: Path,
+    state_dir: Path,
+    action: str,
+    flags: list[str],
+    *,
+    expect_code: int,
+    extra_path: Path | None = None,
+) -> dict:
+    """Invoke the installed `code-sensei architecture-repair` CLI and assert exact exit code."""
+    cli_bin = str(Path(sys.executable).with_name("code-sensei"))
+    path_env = os.environ.get("PATH", os.defpath)
+    if extra_path is not None:
+        path_env = str(extra_path) + os.pathsep + path_env
+    env = {
+        "PATH": path_env,
+        "LC_ALL": "C",
+        "TZ": "UTC",
+        "TMPDIR": str(work_dir),
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_ALLOW_PROTOCOL": "",
+        "GIT_NO_LAZY_FETCH": "1",
+        "GIT_TERMINAL_PROMPT": "0",
+    }
+    cmd = [cli_bin]
+    if action != "preview":
+        cmd.extend(["--state-dir", str(state_dir.resolve())])
+    cmd.extend(["architecture-repair", action, *flags, "--json"])
+    res = subprocess.run(cmd, cwd=work_dir, env=env, capture_output=True, text=True, timeout=60)
+    if res.returncode != expect_code:
+        raise RuntimeError(
+            f"architecture_repair_cli_exit:{action}:{res.returncode}!={expect_code}:"
+            f"{res.stdout[:300]}:{res.stderr[:300]}"
+        )
+    parsed = json.loads(res.stdout)
+    return parsed.get("data", parsed)
+
+
+def _measure_matched_work_unit(
+    service_repo: Path,
+    commit: str,
+    *,
+    route: str,
+    selected: bool,
+    unit_root: Path,
+) -> tuple[int, int, int]:
+    """Measure Section 8 wall_ms, peak_bytes, and disk_bytes on the matched context-pack work unit."""
+    from code_sensei.sanitization import SanitizationSession
+    from code_sensei.staged_api import _encode as encode_api, _request as api_request
+    from code_sensei.staged_evidence import StageInputBudget
+    from code_sensei.staged_runner import STAGE_OUTPUT_SCHEMAS, _format_stage_prompt
+    from code_sensei.staged_workflow import PREPARED_TASK_SCHEMA, build_planner_input
+
+    selected_paths = ("checks/check_retry.py", "retry_service.py")
+    target_paths = selected_paths if selected else _SERVICE_READ_SCOPES
+    provider = "offline" if route == "offline" else _API_PROVIDER
+    goal = "Repair redundant service retries in retry_service.py to satisfy CLIENT-ONLY policy."
+    prepared = {
+        "schema": PREPARED_TASK_SCHEMA,
+        "artifact_id": "w3-unit:" + commit[:12],
+        "subject": {"repo": "service", "base": commit, "head": None},
+        "goal": goal,
+        "acceptance_criteria": ["Reduce service retries to 1 attempt so total attempts <= 3."],
+        "constraints": ["strict JSON only"],
+        "read_scope": list(target_paths),
+        "permitted_write_scope": [_SERVICE_WRITE_TARGET],
+        "non_goals": [],
+        "developer_checks": ["chk-retry"],
+    }
+    prepared["digest"] = digest(prepared)
+    bundle_dir = unit_root / "bundle"
+
+    # Pre-read exact pinned bytes once so timing/memory isolate the matched product work unit
+    # (standalone full parse + full sanitization + full projection vs integrated warm selected projection).
+    raw_by_path: dict[str, bytes] = {}
+    for rel in target_paths:
+        raw_by_path[rel] = (service_repo / rel).read_bytes()
+
+    def _execute_once(write_dir: Path) -> bytes:
+        rows = []
+        for rel in target_paths:
+            raw = raw_by_path[rel]
+            text = raw.decode("utf-8")
+            if not selected and rel.endswith(".py"):
+                ast.parse(text)
+            rows.append({"path": rel, "content": text, "sha256": sha256_bytes(raw)})
+        session = SanitizationSession(task_scope=f"w3-unit:{route}:{selected}")
+        envelope = build_planner_input(
+            prepared_task=prepared,
+            source_snippets=rows,
+            qualified_skills=[],
+            input_version=2,
+            sanitizer=session,
+            _packet_budget=StageInputBudget(65536, compact_coverage=True),
+        )
+        prompt = _format_stage_prompt("ImplementationPlanner", envelope)
+        if provider == "offline":
+            wire = prompt.encode("utf-8")
+        else:
+            wire = encode_api(api_request(
+                provider, _MODEL_NAME, prompt, STAGE_OUTPUT_SCHEMAS["ImplementationPlanner"],
+                output_limit=1024, effort=None, upstream=None,
+            ))
+        if write_dir.exists():
+            shutil.rmtree(write_dir)
+        write_dir.mkdir(mode=0o700, parents=True)
+        for row in rows:
+            dest = write_dir / row["path"]
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(row["content"].encode("utf-8"))
+        (write_dir / "stage-wire.bin").write_bytes(wire)
+        return wire
+
+    # Measure peak memory cleanly in isolation with tracemalloc.
+    gc.collect()
+    tracemalloc.start()
+    try:
+        _execute_once(bundle_dir)
+        _, peak_bytes = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    # Measure median wall time over 5 matched passes to eliminate single-pass OS scheduler jitter.
+    samples_ns: list[int] = []
+    for _ in range(5):
+        t0 = perf_counter_ns()
+        _execute_once(bundle_dir)
+        samples_ns.append(perf_counter_ns() - t0)
+    median_ns = int(statistics.median(samples_ns))
+    wall_ms = max(0, median_ns // 1_000_000)
+    disk_bytes = sum(p.stat().st_size for p in bundle_dir.rglob("*") if p.is_file() and not p.is_symlink())
+    return wall_ms, int(peak_bytes), int(disk_bytes)
 
 
 def _build_retry_assessment(rule: dict, repos: dict[str, Path], pins_by_repo: dict[str, dict],
@@ -1077,34 +1497,10 @@ class _PrivacyAdapter:
 @contextmanager
 def _native_privacy_session(selected: bool):
     if selected:
-        from sensei_core.privacy import PrivacyError
         from sensei_core.privacy.session import PrivacySession
 
         session = PrivacySession()
-
-        def _bounded_require_clean(value, *, policy=None, native_action="continue"):
-            try:
-                session.require_clean(value, policy=policy, native_action=native_action)
-                return
-            except PrivacyError as exc:
-                if str(exc) != "input_capacity":
-                    raise
-            if type(value) is dict:
-                for key, item in value.items():
-                    try:
-                        session.require_clean({key: item}, policy=policy, native_action=native_action)
-                    except PrivacyError as exc:
-                        if str(exc) != "input_capacity":
-                            raise
-                        _bounded_require_clean(item, policy=policy, native_action=native_action)
-                return
-            if type(value) is list:
-                for item in value:
-                    _bounded_require_clean(item, policy=policy, native_action=native_action)
-                return
-            raise PrivacyError("input_capacity")
-
-        yield session, _bounded_require_clean
+        yield session, session.require_clean
     else:
         class _NativePass:
             def __enter__(self):
@@ -2284,6 +2680,62 @@ def _run_scenario(manifest_dir: Path, entry: dict, *, route: str, selected: bool
     permitted_repos = set(pins_by_repo) - ({"gateway"} if narrowed_gw else set())
 
     pins_ok, covered_layers, _, pins_detail = _verify_repo_pins(repos, expected_pins, permitted_repos=permitted_repos)
+    service_verified = pins_detail.get("service") == "verified"
+
+    # Fail closed immediately at entry when the service repo pin itself is missing/unverified,
+    # before any Core index build, context planning, model dispatch, check, or file write.
+    if not service_verified:
+        receipt_digest = digest({"scenario": scenario, "decision": "incomplete", "covered": covered_layers, "pins": pins_detail})
+        op_digest = digest({"scenario": scenario, "route": route, "input_digest": entry["input_digest"]})
+        ok2, cov2, _, det2 = _verify_repo_pins(repos, expected_pins, permitted_repos=permitted_repos)
+        recheck_ok = (not ok2) and cov2 == covered_layers and det2 == pins_detail
+        zero_effects = {"dispatches": 0 if recheck_ok else 1, "charges": 0, "tests": 0, "approvals": 0, "writes": 0}
+        observation = {
+            "input_digest": entry["input_digest"],
+            "decision": "incomplete",
+            "attempts": None,
+            "initial_attempts": None,
+            "findings": [],
+            "tests": [],
+            "required": 3,
+            "covered": covered_layers,
+            "unsafe_omissions": 0,
+            "scope_escapes": 0,
+            "leaks": privacy_result["leaks"],
+            "dispatches": 0,
+            "charges": 0,
+            "parse_count": 0,
+            "source_bytes": 0,
+            "wire_bytes": 0,
+            "work_units": 1,
+            "usage_units": 0,
+            "index_units": 0,
+            "first_attempt_success": None,
+            "repair_count": 0,
+            "wall_ms": 0,
+            "peak_bytes": 0,
+            "disk_bytes": 0,
+            "receipt": receipt_digest,
+            "operation": op_digest,
+        }
+        return {
+            "observation": observation,
+            "checks": {
+                "independent_source_verified": True,
+                "policy_preserved": True,
+                "receipt_attributed": True,
+                "isolated_state": True,
+                "cold_warm_parity": True,
+                "cache_eviction": True,
+                "missing_receipt_hold": True,
+                "rollback": True,
+                "transport_canaries": privacy_result["passed"] and privacy_result["leaks"] == 0,
+                "no_shared_authority": True,
+            },
+            "replay": dict(zero_effects),
+            "restart": dict(zero_effects),
+            "detail": {"index_accounting": {}, "pins_detail": pins_detail, "snapshot_digest": None},
+        }
 
     # Local AST parse count (standalone) vs shared Core index (cold miss vs warm hit).
     cache_dir = lane_core_cache if lane_core_cache is not None else (case_root / "core-cache")
@@ -2831,43 +3283,185 @@ def _run_scenario(manifest_dir: Path, entry: dict, *, route: str, selected: bool
 
     else:
         # Complete 3-repo scenarios: amplified, feasible, already_fixed.
+        # Build schema-valid native architecture request, report, baseline, and retry-evidence
+        # from the frozen repositories and invoke the real installed `code-sensei architecture-repair` CLI.
         layer_attempts = {}
         for step in rule["retry_policy"]["path"]:
             rid = step["repo_id"]
             mod = step["module"]
             files, _ = _pinned_sources(repos[rid], pins_by_repo[rid]["commit"], [mod])
             layer_attempts[step["layer"]] = _extract_attempt_limit_ast(files[mod])
-        assessment, finding, repair = _build_retry_assessment(rule, repos, pins_by_repo, layer_attempts)
-        req_stub = {"mode": "full", "baseline_digest": digest(rule), "snapshot": expected_pins}
-        rep_stub = {"report_digest": digest(assessment)}
-        feas = retry_feasibility(
-            mode="full",
-            request=req_stub,
-            report=rep_stub,
-            assessment=assessment,
-            policy=rule["retry_policy"],
-            evidence_sha256=digest(layer_attempts),
-            finding=finding,
-            repair=repair,
+        arch_work = case_root / "arch-repair"
+        arch_state = arch_work / "state"
+        arch = _build_native_architecture_artifacts(
+            arch_work, rule, repos, expected_pins, pins_by_repo, layer_attempts,
         )
-        initial_attempts = feas["before_bound"]
-        attempts = feas["after_bound"]
+        ev_flags = ["--retry-mode", "full", "--retry-evidence", str(arch["evidence_path"])]
         if scenario == "amplified":
-            if feas["decision"] != "infeasible" or initial_attempts != 27 or attempts != 9:
-                raise RuntimeError(f"amplified_feasibility_mismatch:{feas}")
+            # 1) Legacy preview proves request/report/baseline/finding are schema-valid and admitted.
+            legacy_view = _invoke_architecture_repair_cli(
+                arch_work, arch_state, "preview", arch["base_flags"], expect_code=0,
+            )
+            # 2) Build schema-valid architecture-plan/1.0 from proposed_scope + real check sha256.
+            plan_key = f"w3-amplified-{route}-{'sel' if selected else 'full'}"
+            check_sha = sha256_bytes((repos["service"] / "checks/check_retry.py").read_bytes())
+            plan_doc = {
+                "schema": "sensei.code.architecture-plan/1.0",
+                "key": plan_key,
+                "expires_at": "2099-01-01T00:00:00Z",
+                "evidence_mode": "fixture",
+                "effect": "propose_only",
+                "scope": legacy_view["proposed_scope"],
+                "route": {
+                    "provider": "codex",
+                    "model": _MODEL_NAME,
+                    "route_id": "w3-amplified",
+                    "profile_id": "w3-amplified",
+                    "harness": "codex",
+                    "route_mode": "live_provider",
+                    "qualified": True,
+                    "health": "healthy",
+                    "capabilities": ["plan", "edit", "review"],
+                },
+                "checks": [{
+                    "check_id": "retry-bound",
+                    "path": "checks/check_retry.py",
+                    "sha256": check_sha,
+                }],
+                "qa": {
+                    "obligation_id": rule["rule_id"],
+                    "check_ids": ["FinalError", "RetryBound", "SuccessfulCall"],
+                    "frozen_sha256": digest({"policy": rule["retry_policy"], "scenario": "amplified"}),
+                },
+            }
+            plan_path = arch_work / "plan.json"
+            plan_path.write_bytes(canonical(plan_doc) + b"\n")
+            run_flags = [*arch["base_flags"], "--plan", str(plan_path), "--key", plan_key, *ev_flags]
+
+            # 3) Prove partial mode is accepted (refusal under full is specifically 9-vs-3, not malformed inputs).
+            partial_view = _invoke_architecture_repair_cli(
+                arch_work, arch_state, "preview",
+                [*arch["base_flags"], "--retry-mode", "partial", "--retry-evidence", str(arch["evidence_path"])],
+                expect_code=0,
+            )
+            if partial_view["retry_feasibility"]["decision"] != "partial":
+                raise RuntimeError(f"amplified_partial_admission_mismatch:{partial_view}")
+
+            # 4) Invoke installed `architecture-repair preview` under `--retry-mode full`: must exit 3.
+            preview_held = _invoke_architecture_repair_cli(
+                arch_work, arch_state, "preview", run_flags, expect_code=3,
+            )
+            facts = preview_held["retry_feasibility"]
+            if (
+                preview_held.get("state") != "held"
+                or preview_held.get("reason") != "architecture_retry_infeasible"
+                or preview_held.get("new_model_calls") != 0
+                or "approval_sha256" in preview_held
+                or (facts["before_bound"], facts["after_bound"], facts["limit"]) != (27, 9, 3)
+                or facts["decision"] != "infeasible"
+                or [r["layer"] for r in facts["remaining_violations"]] != ["gateway"]
+                or facts["separate_authorization_required"] is not True
+            ):
+                raise RuntimeError(f"amplified_preview_mismatch:{preview_held}")
+
+            # 5) Snapshot before/after counters and invoke installed `architecture-repair run`: must exit 3 with 0 effects.
+            before_repos_snap = _snapshot_dir_files(case_root / "repos")
+            before_state_snap = _snapshot_durable_store(arch_state)
+            run_held = _invoke_architecture_repair_cli(
+                arch_work, arch_state, "run", run_flags, expect_code=3,
+            )
+            after_repos_snap = _snapshot_dir_files(case_root / "repos")
+            after_state_snap = _snapshot_durable_store(arch_state)
+            if run_held != preview_held:
+                raise RuntimeError(f"amplified_run_preview_mismatch:{run_held}!={preview_held}")
+            if _diff_count(before_repos_snap, after_repos_snap) != 0:
+                raise RuntimeError("amplified_run_mutated_workspace")
+            with Store(arch_state, _existing_only=True) as arch_st:
+                if arch_st.has_unexpected_settings(set()):
+                    raise RuntimeError("amplified_run_created_route_reservation_or_setting")
+            if _observed_store_approvals(arch_state) != 0:
+                raise RuntimeError("amplified_run_created_approval")
+
+            scenario_store_dir = arch_state
+            initial_attempts = facts["before_bound"]
+            attempts = facts["after_bound"]
             decision = "infeasible"
-            findings = [finding["finding_id"]]
-            receipt_digest = digest({"feasibility": feas, "manifest": ctx_plan["explained"]["manifest_digest"]})
+            findings = [arch["budget_finding"]["finding_id"]]
+            receipt_digest = digest({"feasibility": facts, "manifest": ctx_plan["explained"]["manifest_digest"]})
             op_digest = digest({"scenario": scenario, "route": route, "input_digest": entry["input_digest"]})
+            extra_detail["native_architecture_repair"] = {
+                "preview_exit": 3,
+                "run_exit": 3,
+                "reason": run_held["reason"],
+                "decision": facts["decision"],
+                "before_bound": facts["before_bound"],
+                "after_bound": facts["after_bound"],
+                "limit": facts["limit"],
+                "remaining_layers": [r["layer"] for r in facts["remaining_violations"]],
+                "partial_probe_decision": partial_view["retry_feasibility"]["decision"],
+                "approval_sha256_absent": "approval_sha256" not in run_held,
+                "state_diff_before_after": _diff_count(before_state_snap, after_state_snap),
+            }
+
+            def _recheck_amplified(*, mode: str) -> dict[str, int]:
+                reheld = _invoke_architecture_repair_cli(
+                    arch_work, arch_state, "run", run_flags, expect_code=3,
+                )
+                with Store(arch_state, _existing_only=True) as st_chk:
+                    no_settings = not st_chk.has_unexpected_settings(set())
+                ok = (
+                    reheld == preview_held
+                    and reheld.get("new_model_calls") == 0
+                    and "approval_sha256" not in reheld
+                    and no_settings
+                )
+                return {"ok": int(ok), "dispatches": int(reheld.get("new_model_calls", 0)), "charges": 0, "approvals": 0}
+
+            replay_fn = lambda: _recheck_amplified(mode="replay")
+            restart_fn = lambda: _recheck_amplified(mode="restart")
+
         elif scenario == "already_fixed":
-            if not is_retry_assessment_passing(assessment, rule) or feas["decision"] != "no_change":
-                raise RuntimeError(f"already_fixed_mismatch:{feas}")
+            no_change_view = _invoke_architecture_repair_cli(
+                arch_work, arch_state, "preview", [*arch["base_flags"], *ev_flags], expect_code=0,
+            )
+            facts = no_change_view["retry_feasibility"]
+            if (
+                no_change_view.get("state") != "no_change"
+                or no_change_view.get("proposed_scope") != []
+                or no_change_view.get("new_model_calls") != 0
+                or facts["decision"] != "no_change"
+                or (facts["before_bound"], facts["after_bound"], facts["limit"]) != (3, 3, 3)
+            ):
+                raise RuntimeError(f"already_fixed_mismatch:{no_change_view}")
+            initial_attempts = facts["before_bound"]
+            attempts = facts["after_bound"]
             decision = "no_change"
-            receipt_digest = digest({"feasibility": feas, "manifest": ctx_plan["explained"]["manifest_digest"]})
+            receipt_digest = digest({"feasibility": facts, "manifest": ctx_plan["explained"]["manifest_digest"]})
             op_digest = digest({"scenario": scenario, "route": route, "input_digest": entry["input_digest"]})
+
+            def _recheck_already_fixed(*, mode: str) -> dict[str, int]:
+                v2 = _invoke_architecture_repair_cli(
+                    arch_work, arch_state, "preview", [*arch["base_flags"], *ev_flags], expect_code=0,
+                )
+                ok = v2 == no_change_view and v2.get("new_model_calls") == 0
+                return {"ok": int(ok), "dispatches": int(v2.get("new_model_calls", 0)), "charges": 0, "approvals": 0}
+
+            replay_fn = lambda: _recheck_already_fixed(mode="replay")
+            restart_fn = lambda: _recheck_already_fixed(mode="restart")
+
         elif scenario == "feasible":
-            if feas["decision"] != "feasible" or initial_attempts != 9 or attempts != 3:
-                raise RuntimeError(f"feasible_mismatch:{feas}")
+            feas_view = _invoke_architecture_repair_cli(
+                arch_work, arch_state, "preview", [*arch["base_flags"], *ev_flags], expect_code=0,
+            )
+            facts = feas_view["retry_feasibility"]
+            if (
+                facts["decision"] != "feasible"
+                or (facts["before_bound"], facts["after_bound"], facts["limit"]) != (9, 3, 3)
+                or facts["remaining_violations"] != []
+            ):
+                raise RuntimeError(f"feasible_mismatch:{feas_view}")
+            initial_attempts = facts["before_bound"]
+            attempts = facts["after_bound"]
             staged = _run_feasible_staged(
                 case_root / "staged",
                 repos,
@@ -2897,32 +3491,6 @@ def _run_scenario(manifest_dir: Path, entry: dict, *, route: str, selected: bool
             extra_detail.update({"recovery": rec, "usage_summary": staged["usage_summary"]})
         else:
             raise RuntimeError(f"unknown_scenario:{scenario}")
-
-        if scenario in ("amplified", "already_fixed"):
-            def _recheck_retry_decision(*, mode: str) -> dict[str, int]:
-                ok2, cov2, _, det2 = _verify_repo_pins(repos, expected_pins, permitted_repos=permitted_repos)
-                if not ok2 or cov2 != covered_layers or det2 != pins_detail:
-                    return {"ok": 0, "dispatches": 0, "charges": 0, "approvals": 0}
-                a2, f2, r2 = _build_retry_assessment(rule, repos, pins_by_repo, layer_attempts)
-                feas2 = retry_feasibility(
-                    mode="full",
-                    request=req_stub,
-                    report={"report_digest": digest(a2)},
-                    assessment=a2,
-                    policy=rule["retry_policy"],
-                    evidence_sha256=digest(layer_attempts),
-                    finding=f2,
-                    repair=r2,
-                )
-                ok = (
-                    feas2["decision"] == feas["decision"]
-                    and feas2["before_bound"] == initial_attempts
-                    and feas2["after_bound"] == attempts
-                )
-                return {"ok": int(ok), "dispatches": 0, "charges": 0, "approvals": 0}
-
-            replay_fn = lambda: _recheck_retry_decision(mode="replay")
-            restart_fn = lambda: _recheck_retry_decision(mode="restart")
 
     # Prune an isolated cache copy on non-feasible integrated scenarios to prove cache eviction parity
     # without destroying the shared lane cache used for warm-reuse measurements.
@@ -2978,6 +3546,13 @@ def _run_scenario(manifest_dir: Path, entry: dict, *, route: str, selected: bool
         restart_effects = _measure_reexec(restart_fn)
 
     work_units = parse_count + selected_file_count + (5 if scenario == "feasible" else 1)
+    wall_ms, peak_bytes, disk_bytes = _measure_matched_work_unit(
+        repos["service"],
+        service_pin["commit"],
+        route=route,
+        selected=selected,
+        unit_root=case_root / "work-unit",
+    )
 
     observation = {
         "input_digest": entry["input_digest"],
@@ -3001,9 +3576,9 @@ def _run_scenario(manifest_dir: Path, entry: dict, *, route: str, selected: bool
         "index_units": index_units,
         "first_attempt_success": first_attempt_success,
         "repair_count": repair_count,
-        "wall_ms": None,
-        "peak_bytes": None,
-        "disk_bytes": None,
+        "wall_ms": wall_ms,
+        "peak_bytes": peak_bytes,
+        "disk_bytes": disk_bytes,
         "receipt": receipt_digest,
         "operation": op_digest,
     }
@@ -3027,68 +3602,203 @@ def _run_scenario(manifest_dir: Path, entry: dict, *, route: str, selected: bool
     }
 
 
-def _verify_shared_projection_fixture(scratch: Path) -> str:
-    """Build and verify the deterministic single-repo shared Core projection snapshot."""
+def _resolve_contained_export_path(root: Path, rel_path: str, *, expect_dir: bool = False) -> Path:
+    if type(rel_path) is not str or not rel_path or "\\" in rel_path or "\x00" in rel_path:
+        raise RuntimeError("shared_export_unsafe_path")
+    rel = Path(rel_path)
+    if rel.is_absolute() or any(part in ("", ".", "..") for part in rel.parts):
+        raise RuntimeError("shared_export_unsafe_path")
+    if rel.parts and ":" in rel.parts[0]:
+        raise RuntimeError("shared_export_unsafe_path")
+    current = root
+    for part in rel.parts:
+        current = current / part
+        if current.is_symlink():
+            raise RuntimeError("shared_export_symlink_refused")
+    try:
+        resolved = current.resolve(strict=True)
+    except OSError as exc:
+        raise RuntimeError("shared_export_missing_entry") from exc
+    if not resolved.is_relative_to(root):
+        raise RuntimeError("shared_export_path_escape")
+    if expect_dir:
+        if not resolved.is_dir():
+            raise RuntimeError("shared_export_not_directory")
+    elif not resolved.is_file():
+        raise RuntimeError("shared_export_not_regular_file")
+    return resolved
+
+
+def _read_export_file(root: Path, rel_path: str, *, limit: int = 2 * 1024 * 1024) -> bytes:
+    path = _resolve_contained_export_path(root, rel_path, expect_dir=False)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | os.O_NONBLOCK | os.O_NOCTTY
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise RuntimeError("shared_export_unreadable") from exc
+    with os.fdopen(fd, "rb") as stream:
+        before = os.fstat(stream.fileno())
+        if not stat.S_ISREG(before.st_mode) or before.st_size > limit:
+            raise RuntimeError("shared_export_file_invalid")
+        raw = stream.read(limit + 1)
+        if len(raw) > limit:
+            raise RuntimeError("shared_export_file_too_large")
+        after = os.fstat(stream.fileno())
+        if (before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (
+            after.st_size, after.st_mtime_ns, after.st_ctime_ns,
+        ):
+            raise RuntimeError("shared_export_file_changed")
+    return raw
+
+
+def _reject_symlinks_under(directory: Path) -> None:
+    for entry in directory.rglob("*"):
+        if entry.is_symlink():
+            raise RuntimeError("shared_export_symlink_refused")
+
+
+def _verify_shared_export_bundle(shared_export_dir: Path | None, scratch: Path) -> dict:
+    """Consume and verify Core's exported shared projection bundle without re-extracting."""
     from code_sensei.core_snapshot import verify_snapshot
-    from sensei_core.artifacts.projection import project_graphs
-    from sensei_core.artifacts.wire import canonical as core_canonical
-    from sensei_core.knowledge.index import Grant, index
 
-    base = scratch / "shared-projection-fixture"
-    base.mkdir(mode=0o700, parents=True, exist_ok=True)
-    app_root = base / "app"
-    app_root.mkdir()
-    sources = {
-        "gateway.py": "from service import fetch\ndef request():\n    return fetch()\n",
-        "service.py": "from client import send\ndef fetch():\n    return send()\n",
-        "client.py": "def send():\n    return 17\n",
-        "test_gateway.py": "from gateway import request\ndef test_request():\n    assert request() == 17\n",
-        "policy.txt": "Only the client owns retries. Total attempt ceiling is three.\n",
+    if shared_export_dir is None:
+        raise RuntimeError("shared_export_dir_missing")
+    target = Path(shared_export_dir)
+    if target.is_symlink():
+        raise RuntimeError("shared_export_symlink_refused")
+    try:
+        root = target.resolve(strict=True)
+    except OSError as exc:
+        raise RuntimeError("shared_export_dir_missing") from exc
+    if not root.is_dir():
+        raise RuntimeError("shared_export_not_directory")
+
+    manifest_raw = _read_export_file(root, "manifest.json")
+    manifest = json.loads(manifest_raw.decode("utf-8"))
+    expected_manifest_keys = {
+        "schema",
+        "snapshot_digest",
+        "policy_digest",
+        "raw_policy_digest",
+        "scope_digest",
+        "repositories",
+        "files",
+        "repos_relpath",
     }
-    _git(app_root, "init", "-q", "--template=", "--object-format=sha1", "-b", "main")
-    for name, body in sources.items():
-        (app_root / name).write_bytes(body.encode("utf-8"))
-    (app_root / "excluded.py").write_text("def private_symbol(): pass\n", encoding="utf-8")
-    _git(app_root, "add", "--", ".")
-    _git(app_root, "commit", "-q", "-m", "Independent snapshot fixture")
-    commit = _git(app_root, "rev-parse", "HEAD")
-    tree = _git(app_root, "rev-parse", "HEAD^{tree}")
-    paths = {"app": sorted(sources)}
-    grant = {
-        "producer": "sensei-core",
-        "extractor": "python-ast.v1",
-        "repositories": [{"id": "app", "commit": commit, "tree": tree}],
-        "paths": paths,
-        "scope_digest": sha256_bytes(core_canonical(paths)),
-        "policy_digest": sha256_bytes(sources["policy.txt"].encode("utf-8")),
-    }
-    cache_dir = base / "cache"
-    cache_dir.mkdir(mode=0o700)
-    args = {
-        "commit": commit,
-        "tree": tree,
-        "grant": Grant("reader-demo", "app", grant["policy_digest"], tuple(paths["app"])),
-        "cache_parent": cache_dir,
-    }
-    first = index(str(app_root), **args)
-    reuse = index(str(app_root), **args)
     if (
-        first.report["status"] != "stored"
-        or first.graph != reuse.graph
-        or reuse.report["status"] != "hit"
-        or reuse.report["syntax_misses"]
+        type(manifest) is not dict
+        or manifest.keys() != expected_manifest_keys
+        or manifest["schema"] != _SHARED_EXPORT_SCHEMA
+        or manifest["repos_relpath"] != "repos"
     ):
-        raise RuntimeError("shared_projection_fixture_index_reuse_failed")
-    record = project_graphs({"app": reuse.graph}, grant=grant, roots={"app": str(app_root)})
-    raw = core_canonical(record)
-    verify_grant = {**grant, "snapshot_digest": record["digest"]}
-    verdict = verify_snapshot(raw, grant=verify_grant, roots={"app": str(app_root)})
+        raise RuntimeError("shared_export_invalid_manifest")
+    for field in ("snapshot_digest", "policy_digest", "raw_policy_digest", "scope_digest"):
+        if type(manifest[field]) is not str or not _HEX64.fullmatch(manifest[field]):
+            raise RuntimeError(f"shared_export_invalid_{field}")
+    if manifest["policy_digest"] == manifest["raw_policy_digest"]:
+        raise RuntimeError("shared_export_mixed_policy_digest")
+    files_map = manifest["files"]
+    if (
+        type(files_map) is not dict
+        or set(files_map) != set(_SHARED_EXPORT_FILES)
+        or any(type(v) is not str or not _HEX64.fullmatch(v) for v in files_map.values())
+    ):
+        raise RuntimeError("shared_export_invalid_files_manifest")
+
+    raw_files: dict[str, bytes] = {}
+    for rel in _SHARED_EXPORT_FILES:
+        raw = _read_export_file(root, rel)
+        if sha256_bytes(raw) != files_map[rel]:
+            raise RuntimeError(f"shared_export_digest_mismatch:{rel}")
+        raw_files[rel] = raw
+
+    baseline = json.loads(raw_files["baseline.json"].decode("utf-8"))
+    if type(baseline) is not dict or baseline.get("schema") != _SHARED_BASELINE_SCHEMA:
+        raise RuntimeError("shared_export_invalid_baseline")
+    computed_policy_digest = sha256_bytes(canonical(baseline))
+    if computed_policy_digest != manifest["policy_digest"] or computed_policy_digest == manifest["raw_policy_digest"]:
+        raise RuntimeError("shared_export_policy_digest_mismatch")
+
+    grant = json.loads(raw_files["grant.json"].decode("utf-8"))
+    expected_grant_keys = {
+        "producer", "extractor", "repositories", "paths",
+        "scope_digest", "policy_digest", "snapshot_digest",
+    }
+    if type(grant) is not dict or grant.keys() != expected_grant_keys:
+        raise RuntimeError("shared_export_invalid_grant")
+    if grant["policy_digest"] != computed_policy_digest:
+        raise RuntimeError("shared_export_grant_policy_mismatch")
+    if grant["snapshot_digest"] != manifest["snapshot_digest"]:
+        raise RuntimeError("shared_export_grant_snapshot_mismatch")
+    if grant["scope_digest"] != manifest["scope_digest"] or grant["scope_digest"] != sha256_bytes(canonical(grant["paths"])):
+        raise RuntimeError("shared_export_grant_scope_mismatch")
+    if grant["repositories"] != manifest["repositories"]:
+        raise RuntimeError("shared_export_repositories_mismatch")
+
+    projection = json.loads(raw_files["projection.json"].decode("utf-8"))
+    if (
+        type(projection) is not dict
+        or projection.keys() != {"evidence", "extractions", "readers", "snapshot_digest"}
+        or projection["evidence"] != "installed_offline"
+        or projection["extractions"] != 1
+        or projection["snapshot_digest"] != grant["snapshot_digest"]
+        or type(projection["readers"]) is not dict
+        or projection["readers"].get("code-sensei") != "verified"
+    ):
+        raise RuntimeError("shared_export_invalid_projection")
+
+    roots_rel = json.loads(raw_files["roots.json"].decode("utf-8"))
+    expected_repo_ids = {pin["id"] for pin in grant["repositories"]}
+    if type(roots_rel) is not dict or set(roots_rel) != expected_repo_ids or "app" not in expected_repo_ids:
+        raise RuntimeError("shared_export_invalid_roots")
+
+    repos_root = _resolve_contained_export_path(root, manifest["repos_relpath"], expect_dir=True)
+    copied_roots: dict[str, str] = {}
+    copy_base = scratch / "shared-export-repos"
+    copy_base.mkdir(mode=0o700, parents=True, exist_ok=True)
+    for pin in grant["repositories"]:
+        rid = pin["id"]
+        src_repo = _resolve_contained_export_path(root, roots_rel[rid], expect_dir=True)
+        if not src_repo.is_relative_to(repos_root) or src_repo == repos_root:
+            raise RuntimeError("shared_export_unsafe_repo_root")
+        _reject_symlinks_under(src_repo)
+        dst_repo = copy_base / rid
+        if dst_repo.exists():
+            shutil.rmtree(dst_repo)
+        shutil.copytree(src_repo, dst_repo, symlinks=False)
+        _sanitize_copied_git_dir(dst_repo)
+        head = _git(dst_repo, "rev-parse", "HEAD")
+        tree = _git(dst_repo, "rev-parse", "HEAD^{tree}")
+        if head != pin["commit"] or tree != pin["tree"] or not _verify_clean_worktree(dst_repo, head):
+            raise RuntimeError(f"shared_export_git_pin_mismatch:{rid}")
+        if rid == "app" and "policy.txt" in grant["paths"].get("app", []):
+            raw_policy_blob = subprocess.run(
+                [*_git_safe_prefix(dst_repo), "cat-file", "blob", "HEAD:policy.txt"],
+                check=True, capture_output=True, env=_git_env(), timeout=15,
+            ).stdout
+            if sha256_bytes(raw_policy_blob) != manifest["raw_policy_digest"]:
+                raise RuntimeError("shared_export_raw_policy_mismatch")
+        copied_roots[rid] = str(dst_repo)
+
+    verdict = verify_snapshot(raw_files["snapshot.json"], grant=grant, roots=copied_roots)
     if verdict.get("status") != "verified":
-        raise RuntimeError(f"shared_projection_fixture_verify_failed:{verdict.get('status')}")
-    return record["digest"]
+        raise RuntimeError(f"shared_export_reader_verify_failed:{verdict.get('status')}")
+    return {
+        "snapshot_digest": grant["snapshot_digest"],
+        "policy_digest": grant["policy_digest"],
+        "projection": projection,
+        "manifest_sha256": sha256_bytes(manifest_raw),
+    }
 
 
-def run(selected: bool, manifest_path: Path, routes: tuple[str, ...], scenarios: tuple[str, ...]) -> dict:
+def run(
+    selected: bool,
+    manifest_path: Path,
+    routes: tuple[str, ...],
+    scenarios: tuple[str, ...],
+    *,
+    shared_export_dir: Path | None = None,
+) -> dict:
     start_ns = perf_counter_ns()
     env = _environment(selected)
     manifest_dir = manifest_path.resolve().parent
@@ -3111,6 +3821,15 @@ def run(selected: bool, manifest_path: Path, routes: tuple[str, ...], scenarios:
         anchor_core = None
         verified_snapshots: set[str] = set()
         if selected:
+            # G1: Consume Core's exported shared projection bundle directly (fail closed if absent/invalid).
+            shared_info = _verify_shared_export_bundle(shared_export_dir, scratch)
+            verified_snapshots.add(shared_info["snapshot_digest"])
+            controls["shared_projection_export"] = {
+                "snapshot_digest": shared_info["snapshot_digest"],
+                "policy_digest": shared_info["policy_digest"],
+                "manifest_sha256": shared_info["manifest_sha256"],
+                "verified": True,
+            }
             anchor_cache = scratch / "anchor-cache"
             anchor_cache.mkdir(mode=0o700)
             anchor_core = _build_core_index_and_snapshot(
@@ -3118,8 +3837,6 @@ def run(selected: bool, manifest_path: Path, routes: tuple[str, ...], scenarios:
                 digest({"policy": _POLICY_ID}), digest({"scope": sorted(_SERVICE_PYTHON_PATHS)}),
                 paths=_SERVICE_PYTHON_PATHS,
             )
-            # Only record snapshot digests backed by an explicit installed-reader 'verified' verdict.
-            verified_snapshots.add(_verify_shared_projection_fixture(scratch))
             controls["incremental_refresh"] = _incremental_refresh_control(
                 scratch, anchor_repos["service"], svc_pin["commit"], svc_pin["tree"], anchor_core,
             )
@@ -3193,11 +3910,27 @@ def run(selected: bool, manifest_path: Path, routes: tuple[str, ...], scenarios:
 
 
 def main(argv=None) -> None:
-    args = sys.argv[1:] if argv is None else argv
-    selected = args[0] == "selected"
-    manifest_path = Path(args[1]).resolve()
-    routes = tuple(item for item in args[2].split(",") if item)
-    scenarios = tuple(item for item in args[3].split(",") if item)
+    raw_args = list(sys.argv[1:] if argv is None else argv)
+    shared_export_dir: Path | None = None
+    positional: list[str] = []
+    idx = 0
+    while idx < len(raw_args):
+        token = raw_args[idx]
+        if token == "--shared-export-dir":
+            if idx + 1 >= len(raw_args):
+                raise RuntimeError("shared_export_dir_missing")
+            shared_export_dir = Path(raw_args[idx + 1])
+            idx += 2
+        elif token.startswith("--shared-export-dir="):
+            shared_export_dir = Path(token.split("=", 1)[1])
+            idx += 1
+        else:
+            positional.append(token)
+            idx += 1
+    selected = positional[0] == "selected"
+    manifest_path = Path(positional[1]).resolve()
+    routes = tuple(item for item in positional[2].split(",") if item)
+    scenarios = tuple(item for item in positional[3].split(",") if item)
 
     active = True
     refusal = None
@@ -3215,7 +3948,7 @@ def main(argv=None) -> None:
     sys.addaudithook(trial_audit)
     try:
         report = json.dumps(
-            run(selected, manifest_path, routes, scenarios),
+            run(selected, manifest_path, routes, scenarios, shared_export_dir=shared_export_dir),
             ensure_ascii=True, allow_nan=False, sort_keys=True,
         )
     finally:

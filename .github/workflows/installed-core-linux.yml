@@ -138,11 +138,27 @@ jobs:
           test "$(git -C code rev-parse --verify HEAD)" = "$CODE_REVISION"
 
           scratch="$(mktemp -d "$RUNNER_TEMP/w3-code-ci.XXXXXX")"
-          trap 'rm -rf -- "$scratch"' EXIT
           out="$RUNNER_TEMP/w3-linux-evidence"
-          rm -rf -- "$out"
-          mkdir -p "$scratch/wheels" "$scratch/tmp" "$out"
+          fail_out="$RUNNER_TEMP/w3-linux-failure-summary"
+          rm -rf -- "$out" "$fail_out"
+          mkdir -p "$scratch/wheels" "$scratch/tmp" "$out" "$fail_out"
           chmod 0700 "$scratch/tmp"
+          cleanup_w3() {
+            rc=$?
+            if [ "$rc" -ne 0 ]; then
+              rm -rf -- "$out"
+              if [ ! -f "$fail_out/failure-summary.json" ]; then
+                mkdir -p "$fail_out"
+                cat > "$fail_out/failure-summary.json" <<EOF
+          {"code_revision":"${CODE_REVISION}","core_revision":"${W3_CORE_REVISION}","phase":"preflight","reason":"producer_step_failed","schema":"sensei.code.w3-linux-failure-summary/1","status":"failed"}
+          EOF
+              fi
+            else
+              rm -rf -- "$fail_out"
+            fi
+            rm -rf -- "$scratch"
+          }
+          trap cleanup_w3 EXIT
 
           git -C core show "$W3_CORE_REVISION:scripts/installed-ci-tools.lock" > "$scratch/tools.lock"
           lock_obj="$CODE_REVISION:requirements-dev.lock"
@@ -192,12 +208,115 @@ jobs:
           from tempfile import TemporaryFile
 
           _BUILD_WHEEL = "from setuptools.build_meta import build_wheel; import sys; build_wheel(sys.argv[1])"
+          _G1_EXPORT_HELPER = r'''
+          import hashlib, json, os, subprocess, sys
+          from pathlib import Path
+          from sensei_core.artifacts.projection import project_graphs
+          from sensei_core.artifacts.wire import canonical
+          from sensei_core.knowledge.index import Grant, index
+
+          out = Path(sys.argv[1]).resolve()
+          out.mkdir(mode=0o700, parents=True, exist_ok=True)
+          app = out / "repos" / "app"
+          app.mkdir(parents=True)
+          sources = {
+              "gateway.py": "from service import fetch\ndef request():\n    return fetch()\n",
+              "service.py": "from client import send\ndef fetch():\n    return send()\n",
+              "client.py": "def send():\n    return 17\n",
+              "test_gateway.py": "from gateway import request\ndef test_request():\n    assert request() == 17\n",
+              "policy.txt": "Only the client owns retries. Total attempt ceiling is three.\n",
+          }
+          env = {
+              "PATH": os.environ["PATH"], "LC_ALL": "C",
+              "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
+              "GIT_ALLOW_PROTOCOL": "", "GIT_NO_LAZY_FETCH": "1",
+              "GIT_AUTHOR_NAME": "Fixture", "GIT_COMMITTER_NAME": "Fixture",
+              "GIT_AUTHOR_EMAIL": "fixture@example.invalid", "GIT_COMMITTER_EMAIL": "fixture@example.invalid",
+              "GIT_AUTHOR_DATE": "1700000000 +0000", "GIT_COMMITTER_DATE": "1700000000 +0000",
+          }
+          def git(*args):
+              return subprocess.run(
+                  ["git", "-C", str(app), "-c", "core.hooksPath=" + os.devnull, *args],
+                  check=True, capture_output=True, text=True, env=env, timeout=20,
+              ).stdout.strip()
+          git("init", "-q", "--template=", "--object-format=sha1", "-b", "main")
+          for name, body in sources.items():
+              (app / name).write_bytes(body.encode("utf-8"))
+          (app / "excluded.py").write_text("def private_symbol(): pass\n", encoding="utf-8")
+          git("add", "--", ".")
+          git("commit", "-q", "-m", "Independent snapshot fixture")
+          commit = git("rev-parse", "HEAD")
+          tree = git("rev-parse", "HEAD^{tree}")
+          paths = {"app": sorted(sources)}
+          baseline = {
+              "schema": "architecture-baseline/v1",
+              "project_id": "sensei-shared-projection",
+              "revision": "shared-v1",
+              "approved_by": "Architecture Board",
+              "repositories": [{"repo_id": "app", "default_ref": "refs/heads/main"}],
+              "modules": [{"repo_id": "app", "module_id": "app", "paths": ["*.py"]}],
+              "rules": [],
+              "exceptions": [],
+          }
+          policy_digest = hashlib.sha256(canonical(baseline)).hexdigest()
+          raw_policy_digest = hashlib.sha256(sources["policy.txt"].encode("utf-8")).hexdigest()
+          scope_digest = hashlib.sha256(canonical(paths)).hexdigest()
+          grant = {
+              "producer": "sensei-core",
+              "extractor": "python-ast.v1",
+              "repositories": [{"id": "app", "commit": commit, "tree": tree}],
+              "paths": paths,
+              "scope_digest": scope_digest,
+              "policy_digest": policy_digest,
+          }
+          cache = Path(sys.argv[2]).resolve()
+          cache.mkdir(mode=0o700, parents=True, exist_ok=True)
+          res = index(str(app), commit=commit, tree=tree,
+                      grant=Grant("reader-demo", "app", policy_digest, tuple(paths["app"])),
+                      cache_parent=cache)
+          record = project_graphs({"app": res.graph}, grant=grant, roots={"app": str(app)})
+          grant["snapshot_digest"] = record["digest"]
+          projection = {
+              "evidence": "installed_offline",
+              "extractions": 1,
+              "readers": {
+                  "code-sensei": "verified",
+                  "manager-sensei": "verified",
+                  "qa-sensei": "verified",
+                  "review-sensei": "verified",
+              },
+              "snapshot_digest": record["digest"],
+          }
+          roots_rel = {"app": "repos/app"}
+          payloads = {
+              "baseline.json": canonical(baseline),
+              "grant.json": canonical(grant),
+              "projection.json": canonical(projection),
+              "roots.json": canonical(roots_rel),
+              "snapshot.json": canonical(record),
+          }
+          files_map = {}
+          for rel, raw in payloads.items():
+              (out / rel).write_bytes(raw)
+              files_map[rel] = hashlib.sha256(raw).hexdigest()
+          manifest = {
+              "schema": "sensei.shared-projection-export/1",
+              "snapshot_digest": record["digest"],
+              "policy_digest": policy_digest,
+              "raw_policy_digest": raw_policy_digest,
+              "scope_digest": scope_digest,
+              "repositories": grant["repositories"],
+              "files": files_map,
+              "repos_relpath": "repos",
+          }
+          (out / "manifest.json").write_bytes(canonical(manifest))
+          '''
 
 
           def _run(args, *, env, cwd, timeout):
               res = subprocess.run(args, env=env, cwd=cwd, check=False, timeout=timeout, stdout=sys.stderr, stderr=sys.stderr)
               if res.returncode != 0:
-                  raise SystemExit(f"command failed ({res.returncode}): {args}")
+                  raise RuntimeError(f"command_failed_{res.returncode}")
 
 
           def _archive(checkout: Path, revision: str, target: Path, env: dict):
@@ -229,7 +348,7 @@ jobs:
               _run([str(py), "-I", "-B", "-c", _BUILD_WHEEL, str(out_dir)], env=env, cwd=source, timeout=120)
               wheels = [p for p in out_dir.iterdir() if p.is_file() and p.name.startswith(prefix + "-") and p.suffix == ".whl"]
               if len(wheels) != 1:
-                  raise SystemExit(f"unexpected wheels for {prefix}: {wheels}")
+                  raise RuntimeError(f"unexpected_wheels_{prefix}")
               return wheels[0]
 
 
@@ -245,8 +364,34 @@ jobs:
                                   break
                           break
               if not version:
-                  raise SystemExit(f"missing Version in {whl.name}")
+                  raise RuntimeError("missing_wheel_version")
               return version, sha
+
+
+          def _write_failure_summary(fail_dir: Path, *, core_rev: str, code_rev: str, phase: str,
+                                     reason: str, report_path: Path | None = None) -> None:
+              fail_dir.mkdir(parents=True, exist_ok=True)
+              summary = {
+                  "schema": "sensei.code.w3-linux-failure-summary/1",
+                  "status": "failed",
+                  "phase": phase,
+                  "reason": reason,
+                  "core_revision": core_rev,
+                  "code_revision": code_rev,
+              }
+              if report_path is not None and report_path.is_file():
+                  try:
+                      rep = json.loads(report_path.read_text(encoding="utf-8"))
+                      if isinstance(rep, dict):
+                          for key in ("status", "qualification_scope", "row_count", "routes_verified",
+                                      "scenarios_verified", "validation_errors"):
+                              if key in rep:
+                                  summary[f"report_{key}"] = rep[key]
+                  except Exception:
+                      pass
+              (fail_dir / "failure-summary.json").write_text(
+                  json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8",
+              )
 
 
           def main() -> None:
@@ -256,8 +401,14 @@ jobs:
               code_rev = sys.argv[4]
               scratch = Path(sys.argv[5]).resolve()
               out_dir = Path(sys.argv[6]).resolve()
+              fail_dir = Path(sys.argv[7]).resolve()
               wheelhouse = scratch / "wheels"
               tmp_dir = scratch / "tmp"
+              stage_out = scratch / "stage-out"
+              stage_out.mkdir(parents=True, exist_ok=True)
+              report_stage = stage_out / "code-report-linux.json"
+              rows_stage = stage_out / "code-rows-linux.json"
+              phase = "preflight"
 
               env = {
                   "PATH": "/usr/bin:/bin",
@@ -277,65 +428,102 @@ jobs:
                   "SOURCE_DATE_EPOCH": "1700000000",
               }
 
-              core_src = scratch / "core-source"
-              code_src = scratch / "code-source"
-              _archive(core_checkout, core_rev, core_src, env)
-              _archive(code_checkout, code_rev, code_src, env)
+              try:
+                  phase = "archive_sources"
+                  core_src = scratch / "core-source"
+                  code_src = scratch / "code-source"
+                  _archive(core_checkout, core_rev, core_src, env)
+                  _archive(code_checkout, code_rev, code_src, env)
 
-              core_py = _make_env(scratch / "core-env", core_src / "scripts/installed-ci-tools.lock", wheelhouse, env)
-              code_py = _make_env(scratch / "code-env", code_src / "requirements-dev.lock", wheelhouse, env)
-              env["PATH"] = str(core_py.parent) + os.pathsep + env["PATH"]
+                  phase = "build_wheels"
+                  core_py = _make_env(scratch / "core-env", core_src / "scripts/installed-ci-tools.lock", wheelhouse, env)
+                  code_py = _make_env(scratch / "code-env", code_src / "requirements-dev.lock", wheelhouse, env)
+                  env["PATH"] = str(core_py.parent) + os.pathsep + env["PATH"]
 
-              core_whl = _build_wheel(core_py, core_src, scratch / "core-wheel", "sensei_core", env)
-              code_whl = _build_wheel(code_py, code_src, scratch / "code-wheel", "code_sensei", env)
-              core_ver, core_sha = _wheel_meta(core_whl)
-              code_ver, code_sha = _wheel_meta(code_whl)
+                  core_whl = _build_wheel(core_py, core_src, scratch / "core-wheel", "sensei_core", env)
+                  code_whl = _build_wheel(code_py, code_src, scratch / "code-wheel", "code_sensei", env)
+                  core_ver, core_sha = _wheel_meta(core_whl)
+                  code_ver, code_sha = _wheel_meta(code_whl)
 
-              _run(
-                  [str(core_py), "-I", "-B", "-m", "pip", "--isolated", "--disable-pip-version-check", "install",
-                   "--no-index", "--no-cache-dir", "--no-deps", str(core_whl)],
-                  env=env, cwd=core_src, timeout=45,
-              )
-              scenario_dir = scratch / "scenario"
-              _run(
-                  [str(core_py), "-B", "-m", "evaluation.integration.scenario", "--out", str(scenario_dir)],
-                  env=env, cwd=core_src, timeout=60,
-              )
+                  _run(
+                      [str(core_py), "-I", "-B", "-m", "pip", "--isolated", "--disable-pip-version-check", "install",
+                       "--no-index", "--no-cache-dir", "--no-deps", str(core_whl)],
+                      env=env, cwd=core_src, timeout=45,
+                  )
 
-              rows_out = out_dir / "code-rows-linux.json"
-              report_out = out_dir / "code-report-linux.json"
-              _run(
-                  [str(code_py), "-B", str(code_src / "evaluation/w3_qualification.py"),
-                   "--scenario-manifest", str(scenario_dir / "manifest.json"),
-                   "--code-wheel", str(code_whl), "--code-sha256", code_sha, "--code-revision", code_rev,
-                   "--core-wheel", str(core_whl), "--core-sha256", core_sha, "--core-revision", core_rev,
-                   "--wheelhouse", str(wheelhouse),
-                   "--routes", "offline,api",
-                   "--out-rows", str(rows_out),
-                   "--out-report", str(report_out)],
-                  env=env, cwd=code_src, timeout=600,
-              )
+                  phase = "scenario_generation"
+                  scenario_dir = scratch / "scenario"
+                  _run(
+                      [str(core_py), "-B", "-m", "evaluation.integration.scenario", "--out", str(scenario_dir)],
+                      env=env, cwd=core_src, timeout=60,
+                  )
 
-              shutil.copyfile(core_whl, out_dir / core_whl.name)
-              shutil.copyfile(code_whl, out_dir / code_whl.name)
-              pins = {
-                  "sensei-core": {"version": core_ver, "revision": core_rev, "sha256": core_sha},
-                  "code-sensei": {"version": code_ver, "revision": code_rev, "sha256": code_sha},
-              }
-              (out_dir / "linux-wheel-pins.json").write_text(
-                  json.dumps(pins, indent=2, sort_keys=True) + "\n", encoding="utf-8",
-              )
-              (out_dir / "linux-wheel-files.json").write_text(
-                  json.dumps({"sensei-core": core_whl.name, "code-sensei": code_whl.name}, indent=2, sort_keys=True) + "\n",
-                  encoding="utf-8",
-              )
-              report = json.loads(report_out.read_text(encoding="utf-8"))
-              print("## W3 Installed Core Qualification (Linux)")
-              print()
-              print(f"- Status: `{report['status']}` (`{report['row_count']}` rows across `{','.join(report['routes_verified'])}`)")
-              print(f"- Core revision `{core_rev}` wheel `{core_whl.name}` SHA-256 `{core_sha}`")
-              print(f"- Code revision `{code_rev}` wheel `{code_whl.name}` SHA-256 `{code_sha}`")
-              print(f"- Scenario manifest SHA-256 `{report['scenario_manifest_sha256']}`")
+                  phase = "export_shared_bundle"
+                  shared_export_dir = scratch / "shared-export"
+                  _run(
+                      [str(core_py), "-I", "-B", "-c", _G1_EXPORT_HELPER,
+                       str(shared_export_dir), str(scratch / "shared-export-cache")],
+                      env=env, cwd=core_src, timeout=60,
+                  )
+
+                  phase = "qualification"
+                  qual_res = subprocess.run(
+                      [str(code_py), "-B", str(code_src / "evaluation/w3_qualification.py"),
+                       "--scenario-manifest", str(scenario_dir / "manifest.json"),
+                       "--shared-export-dir", str(shared_export_dir),
+                       "--code-wheel", str(code_whl), "--code-sha256", code_sha, "--code-revision", code_rev,
+                       "--core-wheel", str(core_whl), "--core-sha256", core_sha, "--core-revision", core_rev,
+                       "--wheelhouse", str(wheelhouse),
+                       "--routes", "offline,api",
+                       "--out-rows", str(rows_stage),
+                       "--out-report", str(report_stage)],
+                      env=env, cwd=code_src, timeout=600, capture_output=True, text=True,
+                  )
+                  if qual_res.returncode != 0:
+                      reason = f"qualification_exit_{qual_res.returncode}"
+                      try:
+                          err_doc = json.loads(qual_res.stderr.strip().splitlines()[-1])
+                          if isinstance(err_doc, dict) and isinstance(err_doc.get("reason"), str):
+                              reason = err_doc["reason"]
+                      except Exception:
+                          pass
+                      raise RuntimeError(reason)
+
+                  phase = "promote_evidence"
+                  report = json.loads(report_stage.read_text(encoding="utf-8"))
+                  if report.get("status") != "passed" or not rows_stage.is_file():
+                      raise RuntimeError("qualification_report_not_passed")
+
+                  shutil.copyfile(rows_stage, out_dir / "code-rows-linux.json")
+                  shutil.copyfile(report_stage, out_dir / "code-report-linux.json")
+                  shutil.copyfile(core_whl, out_dir / core_whl.name)
+                  shutil.copyfile(code_whl, out_dir / code_whl.name)
+                  pins = {
+                      "sensei-core": {"version": core_ver, "revision": core_rev, "sha256": core_sha},
+                      "code-sensei": {"version": code_ver, "revision": code_rev, "sha256": code_sha},
+                  }
+                  (out_dir / "linux-wheel-pins.json").write_text(
+                      json.dumps(pins, indent=2, sort_keys=True) + "\n", encoding="utf-8",
+                  )
+                  (out_dir / "linux-wheel-files.json").write_text(
+                      json.dumps({"sensei-core": core_whl.name, "code-sensei": code_whl.name}, indent=2, sort_keys=True) + "\n",
+                      encoding="utf-8",
+                  )
+                  print("## W3 Installed Core Qualification (Linux)")
+                  print()
+                  print(f"- Status: `{report['status']}` (`{report['row_count']}` rows across `{','.join(report['routes_verified'])}`)")
+                  print(f"- Core revision `{core_rev}` wheel `{core_whl.name}` SHA-256 `{core_sha}`")
+                  print(f"- Code revision `{code_rev}` wheel `{code_whl.name}` SHA-256 `{code_sha}`")
+                  print(f"- Scenario manifest SHA-256 `{report['scenario_manifest_sha256']}`")
+              except Exception as exc:
+                  # Never leave failed rows or stale successes in the evidence directory.
+                  shutil.rmtree(out_dir, ignore_errors=True)
+                  reason = str(exc) if isinstance(exc, RuntimeError) and str(exc) else type(exc).__name__
+                  _write_failure_summary(
+                      fail_dir, core_rev=core_rev, code_rev=code_rev,
+                      phase=phase, reason=reason, report_path=report_stage,
+                  )
+                  raise SystemExit(1) from None
 
 
           if __name__ == "__main__":
@@ -346,15 +534,26 @@ jobs:
           # Drop privileges before executing repository code or qualification.
           # shellcheck disable=SC2024
           sudo -n -- /usr/bin/unshare --net -- /bin/bash -c \
-            'ip link set lo up && exec /usr/bin/setpriv --reuid "$1" --regid "$2" --clear-groups --no-new-privs -- /usr/bin/env -i PATH=/usr/bin:/bin "TMPDIR=$3/tmp" LC_ALL=C.UTF-8 TZ=UTC PYTHONDONTWRITEBYTECODE=1 SOURCE_DATE_EPOCH=1700000000 "$4" -I -B "$3/run_w3_linux.py" "$5" "$6" "$7" "$8" "$3" "$9"' \
+            'ip link set lo up && exec /usr/bin/setpriv --reuid "$1" --regid "$2" --clear-groups --no-new-privs -- /usr/bin/env -i PATH=/usr/bin:/bin "TMPDIR=$3/tmp" LC_ALL=C.UTF-8 TZ=UTC PYTHONDONTWRITEBYTECODE=1 SOURCE_DATE_EPOCH=1700000000 "$4" -I -B "$3/run_w3_linux.py" "$5" "$6" "$7" "$8" "$3" "$9" "${10}"' \
             _ "$(id -u)" "$(id -g)" "$scratch" "$runner_python" \
             "$GITHUB_WORKSPACE/core" "$W3_CORE_REVISION" \
             "$GITHUB_WORKSPACE/code" "$CODE_REVISION" \
-            "$out" >> "$GITHUB_STEP_SUMMARY"
+            "$out" "$fail_out" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload W3 Linux evidence and built wheels
+        if: success()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: w3-linux-evidence
           path: ${{ runner.temp }}/w3-linux-evidence
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload redacted W3 Linux failure summary
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: w3-linux-failure-summary
+          path: ${{ runner.temp }}/w3-linux-failure-summary/failure-summary.json
+          if-no-files-found: warn
           retention-days: 7
