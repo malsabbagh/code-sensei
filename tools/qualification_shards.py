@@ -195,22 +195,21 @@ def validate_receipt(value: dict, producer: dict, mode: str, *, format_version: 
         skipped = {r['test'] for r in skips}
         if len(skipped) != len(skips):
             raise ValueError('duplicate skip record in receipt')
+        if not skipped.issubset(set(expected_ids)):
+            raise ValueError('skip outside selected shard batches')
         if batch_shard is None:
             results = [{'test_ids': batch, 'outcomes': {i: 'skipped' if i in skipped else 'passed' for i in batch},
                         'skipped_platform_cases': [r for r in skips if r['test'] in batch]}
                        for batch in schedule['batches']]
-            count, _ = validate_test_accounting(schedule, results, system.lower())
+            count, validated_skips = validate_test_accounting(schedule, results, system.lower())
         else:
-            selected_set = set(sum((schedule['batches'][idx] for idx in selected_indices), []))
-            if not skipped.issubset(selected_set):
-                raise ValueError('skip outside selected shard batches')
             results = [{'test_ids': schedule['batches'][idx],
                         'outcomes': {i: 'skipped' if i in skipped else 'passed' for i in schedule['batches'][idx]},
                         'skipped_platform_cases': [r for r in skips if r['test'] in schedule['batches'][idx]]}
                        for idx in selected_indices]
             count, validated_skips = validate_batch_shard_accounting(schedule, selected_indices, results, system.lower())
-            if sorted(skips, key=lambda r: r['test']) != sorted(validated_skips, key=lambda r: r['test']):
-                raise ValueError('skip inventory differs from validated shard skips')
+        if sorted(skips, key=lambda r: r['test']) != sorted(validated_skips, key=lambda r: r['test']):
+            raise ValueError('skip inventory differs from validated shard skips')
         if type(value['installed_behavior_tests']) is not int or value['installed_behavior_tests'] != count:
             raise ValueError('behavior count differs from exact test accounting')
     phases = ['sample'] if core else ['inventory', 'sample', *(f'tests-{i}' for i in selected_indices)]
@@ -408,13 +407,22 @@ def _discover_work_units(directory: Path, pattern: str = 'test*.py') -> list[tup
             module = '.'.join(identifier.split('.')[:-2]) or identifier.split('.')[0]
         return module
 
+    origins: dict[str, str] = {}
+
+    class _OriginLoader(unittest.TestLoader):
+        def loadTestsFromModule(self, module, *, pattern=None):
+            loaded = super().loadTestsFromModule(module, pattern=pattern)
+            for leaf in flatten(loaded):
+                origins[leaf.id()] = module.__name__
+            return loaded
+
     cwd = str(Path.cwd().resolve())
     resolved_dir = directory.resolve()
     inserted_cwd = cwd not in sys.path
     if inserted_cwd:
         sys.path.insert(0, cwd)
     try:
-        loader = unittest.TestLoader()
+        loader = _OriginLoader()
         suite = loader.discover(str(directory), pattern=pattern)
         if loader.errors:
             raise ValueError('test discovery failed:\n' + '\n'.join(loader.errors))
@@ -431,6 +439,7 @@ def _discover_work_units(directory: Path, pattern: str = 'test*.py') -> list[tup
     force_serial = False
 
     def record_leaf(item) -> tuple[str, str]:
+        nonlocal force_serial
         identifier = item.id()
         if '._FailedTest.' in identifier:
             raise ValueError(f'failed test discovery for {identifier}')
@@ -438,6 +447,8 @@ def _discover_work_units(directory: Path, pattern: str = 'test*.py') -> list[tup
             raise ValueError(f'duplicate test id discovered: {identifier}')
         seen_ids.add(identifier)
         module = defining_module(item, identifier)
+        if origins.get(identifier) != module:
+            force_serial = True
         flat_leaf_modules.append(module)
         return identifier, module
 
@@ -534,9 +545,8 @@ def _run_module(
     started = time.monotonic()
     runner_code = (
         "import importlib, json, sys, unittest\n"
-        "cwd, root, pattern, mode, module_name, targets = (\n"
-        "    sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5], sys.argv[6:]\n"
-        ")\n"
+        "cwd, root, pattern, mode, module_name = sys.argv[1:6]\n"
+        "targets = json.loads(sys.stdin.read())\n"
         "if cwd not in sys.path:\n"
         "    sys.path.insert(0, cwd)\n"
         "module_tests = {}\n"
@@ -625,8 +635,8 @@ def _run_module(
         "raise SystemExit(0 if result.wasSuccessful() else 1)\n"
     )
     cwd = str(Path.cwd().resolve())
-    cmd = [sys.executable, '-c', runner_code, cwd, str(directory.resolve()), pattern, mode, module, *expected_ids]
-    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    cmd = [sys.executable, '-c', runner_code, cwd, str(directory.resolve()), pattern, mode, module]
+    proc = subprocess.run(cmd, input=json.dumps(expected_ids), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     elapsed = time.monotonic() - started
     executed_ids: list[str] = []
     fixture_skipped_ids: list[str] = []

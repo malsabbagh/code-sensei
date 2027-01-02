@@ -875,6 +875,30 @@ class QualificationFormat5Tests(unittest.TestCase):
             ]
             with self.assertRaisesRegex(ValueError, 'skip outside selected shard batches'):
                 q.validate_receipt(stray_skip, producer, 'wheel', format_version=6, batch_shard=(1, 2))
+            # Reject stray skip record on unsharded format-6 receipt as well
+            unsharded = copy.deepcopy(base['wheel'])
+            unsharded['format_version'] = 6
+            unsharded['batch_shard'] = None
+            unsharded['schedule'] = schedule
+            unsharded['behavior_test_ids'] = sorted(ids)
+            unsharded['installed_behavior_tests'] = len(ids)
+            sample_u = copy.deepcopy(base['wheel']['phases'][1])
+            sample_u['identity']['schedule_sha256'] = qualifier.json_digest(schedule)
+            tpl_u = base['wheel']['phases'][2]
+            unsharded_phases = [copy.deepcopy(base['wheel']['phases'][0]), sample_u]
+            for idx in range(20):
+                p = copy.deepcopy(tpl_u)
+                name = f'tests-{idx}'
+                p['identity'].update(phase=name, schedule_sha256=qualifier.json_digest(schedule))
+                for stream in ('stdout', 'stderr'):
+                    p[stream]['file'] = f'diagnostics/{name}.{stream}'
+                unsharded_phases.append(p)
+            unsharded['phases'] = unsharded_phases
+            unsharded['skipped_platform_cases'] = [
+                {'test': 'test_missing.Case.test_ghost', 'reason': 'non-Linux refusal', 'required_platform': 'Darwin'}
+            ]
+            with self.assertRaisesRegex(ValueError, 'skip outside selected shard batches'):
+                q.validate_receipt(unsharded, producer, 'wheel', format_version=6, batch_shard=None)
             # Reject mismatched installed package payload digest across sdist shards
             sdist2_dir = root / q.result_name(binding, 'ubuntu-24.04', '3.14', 'sdist-2')
             sdist2_rec = build_sharded_receipt('sdist', (2, 2))
@@ -1177,6 +1201,34 @@ class QualificationFormat5Tests(unittest.TestCase):
             payload = json.loads([line for line in proc.stdout.splitlines() if line.strip()][-1])
             self.assertTrue(payload['ok'])
             self.assertEqual(payload['tests'], 1)
+
+        # RS-8A2DD7: cross-module load_tests hook origin falls back to unpruned serial discovery
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            (root / 'test_origin_b.py').write_text(
+                'import unittest\n'
+                'class CaseB(unittest.TestCase):\n'
+                '    def test_from_b(self):\n'
+                '        self.assertTrue(True)\n'
+                'def load_tests(loader, tests, pattern):\n'
+                '    return unittest.TestSuite()\n',
+                encoding='utf-8',
+            )
+            (root / 'test_origin_a.py').write_text(
+                'import unittest\n'
+                'from test_origin_b import CaseB\n'
+                'def load_tests(loader, tests, pattern):\n'
+                '    return unittest.TestSuite([CaseB("test_from_b")])\n',
+                encoding='utf-8',
+            )
+            origin_units = q._discover_work_units(root)
+            self.assertEqual([(label, mode) for label, _ids, mode in origin_units], [('<serial>', 'serial')])
+            with redirect_stdout(io.StringIO()):
+                origin_summary = q.run_tests(root, workers=2)
+            self.assertTrue(origin_summary['ok'])
+            self.assertTrue(origin_summary['ids_verified'])
+            self.assertEqual(origin_summary['tests'], 1)
+            self.assertEqual(origin_summary['executed_tests'], 1)
 
     def test_format6_qualify_sharded_and_core_only_end_to_end(self):
         import argparse
