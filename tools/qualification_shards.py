@@ -14,8 +14,8 @@ import time
 import unittest
 
 from qualification_bundle import hashes, CI_PYTHON_PROFILE, CI_PYTHON_VERSION
-from qualify_installed import (BATCH_FORMATS, PHASE_SECONDS, QUALIFICATION_SECONDS, REVIEW_SHA256,
-                               batch_count, format6_max_workers, harness_inputs, is_sha,
+from qualify_installed import (BATCH_FORMATS, CORE_ONLY_SECONDS, PHASE_SECONDS, QUALIFICATION_SECONDS,
+                               REVIEW_SHA256, batch_count, format6_max_workers, harness_inputs, is_sha,
                                json_digest, make_schedule, shard_phase_indices,
                                validate_batch_shard_accounting, validate_journey,
                                validate_test_accounting)
@@ -148,17 +148,18 @@ def validate_receipt(value: dict, producer: dict, mode: str, *, format_version: 
             raise ValueError('installed receipt batch shard mismatch')
     elif batch_shard is not None:
         raise ValueError('batch shard requires qualification format 6')
+    expected_budget = CORE_ONLY_SECONDS if (core and format_version == 6) else QUALIFICATION_SECONDS
     fixed = {'format_version': format_version, 'artifact': artifact,
         'artifact_sha256': producer['artifacts'][ARTIFACTS[artifact]],
         'dependency_lock_sha256': producer['source_files']['requirements-dev.lock'],
         'review_wheel_sha256': None if core else REVIEW_SHA256,
         'environment': 'fresh-venv-external-cwd', 'editable': False, 'source_import': False,
-        'total_budget_seconds': QUALIFICATION_SECONDS, 'platform': system, 'ok': True}
+        'total_budget_seconds': expected_budget, 'platform': system, 'ok': True}
     if any(type(value[k]) is not type(v) or value[k] != v for k, v in fixed.items()):
         raise ValueError('installed receipt identity or limits mismatch')
     if (not value['python'].startswith(producer['python_profile'] + '.')
             or (producer['python_profile'] == CI_PYTHON_PROFILE and value['python'] != CI_PYTHON_VERSION)
-            or not seconds(value['elapsed_seconds'], QUALIFICATION_SECONDS)
+            or not seconds(value['elapsed_seconds'], expected_budget)
             or value['qualification_inputs_sha256'] != harness_digest(producer)
             or not is_sha(value['package_snapshot_sha256'])):
         raise ValueError('invalid installed environment or elapsed budget')
@@ -434,33 +435,42 @@ def _run_module(
         "        elif tid not in self._started and tid not in self.fixture_skipped_ids:\n"
         "            self.fixture_skipped_ids.append(tid)\n"
         "        super().addSkip(test, reason)\n"
-        "def flatten(suite):\n"
+        "target_set = set(targets)\n"
+        "seen_ids = set()\n"
+        "duplicates = []\n"
+        "def prune(suite):\n"
+        "    kept = []\n"
         "    for item in suite:\n"
         "        if isinstance(item, unittest.TestSuite):\n"
-        "            yield from flatten(item)\n"
+        "            if prune(item):\n"
+        "                kept.append(item)\n"
         "        else:\n"
-        "            yield item\n"
+        "            tid = item.id()\n"
+        "            if tid in seen_ids:\n"
+        "                duplicates.append(tid)\n"
+        "                continue\n"
+        "            seen_ids.add(tid)\n"
+        "            if tid in target_set:\n"
+        "                kept.append(item)\n"
+        "    suite._tests = kept\n"
+        "    return bool(kept)\n"
         "loader = unittest.TestLoader()\n"
         "discovered = loader.discover(root, pattern=pattern)\n"
         "if loader.errors:\n"
         "    sys.stderr.write('\\n'.join(loader.errors) + '\\n')\n"
         "    print(json.dumps({'ok': False, 'executed_ids': [], 'fixture_skipped_ids': []}))\n"
         "    raise SystemExit(2)\n"
-        "by_id = {}\n"
-        "for item in flatten(discovered):\n"
-        "    tid = item.id()\n"
-        "    if tid in by_id:\n"
-        "        sys.stderr.write(f'Duplicate discovered test id: {tid}\\n')\n"
-        "        print(json.dumps({'ok': False, 'executed_ids': [], 'fixture_skipped_ids': []}))\n"
-        "        raise SystemExit(2)\n"
-        "    by_id[tid] = item\n"
-        "missing = [tid for tid in targets if tid not in by_id]\n"
+        "prune(discovered)\n"
+        "if duplicates:\n"
+        "    sys.stderr.write(f'Duplicate discovered test id: {duplicates[0]}\\n')\n"
+        "    print(json.dumps({'ok': False, 'executed_ids': [], 'fixture_skipped_ids': []}))\n"
+        "    raise SystemExit(2)\n"
+        "missing = [tid for tid in targets if tid not in seen_ids]\n"
         "if missing:\n"
         "    sys.stderr.write(f'Missing discovered tests: {missing}\\n')\n"
         "    print(json.dumps({'ok': False, 'executed_ids': [], 'fixture_skipped_ids': []}))\n"
         "    raise SystemExit(2)\n"
-        "suite = unittest.TestSuite([by_id[tid] for tid in targets])\n"
-        "result = unittest.TextTestRunner(stream=sys.stderr, verbosity=2, resultclass=RecordingResult).run(suite)\n"
+        "result = unittest.TextTestRunner(stream=sys.stderr, verbosity=2, resultclass=RecordingResult).run(discovered)\n"
         "print(json.dumps({'ok': result.wasSuccessful(), 'executed_ids': result.executed_ids, "
         "'fixture_skipped_ids': result.fixture_skipped_ids}))\n"
         "raise SystemExit(0 if result.wasSuccessful() else 1)\n"

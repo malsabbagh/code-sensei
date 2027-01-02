@@ -1230,7 +1230,7 @@ def qualify(args: argparse.Namespace) -> dict:
     selected_indices = shard_phase_indices(len(behavior_phases), batch_shard)
     selected_phases = [behavior_phases[i] for i in selected_indices]
     started = time.monotonic()
-    total_ceiling = CORE_ONLY_SECONDS if args.core_only else QUALIFICATION_SECONDS
+    total_ceiling = CORE_ONLY_SECONDS if (args.core_only and format_version == 6) else QUALIFICATION_SECONDS
     def budget(limit: float = 60) -> float:
         remaining = total_ceiling - (time.monotonic() - started)
         if remaining <= 0:
@@ -1355,7 +1355,7 @@ def qualify(args: argparse.Namespace) -> dict:
         budget()
         result.update(format_version=format_version, installed_behavior_tests=count, skipped_platform_cases=skipped,
                       schedule=schedule, phases=phase_receipts, package_snapshot_sha256=package_sha,
-                      elapsed_seconds=round(time.monotonic() - started, 6), total_budget_seconds=QUALIFICATION_SECONDS,
+                      elapsed_seconds=round(time.monotonic() - started, 6), total_budget_seconds=total_ceiling,
                       behavior_test_ids=[] if args.core_only else sorted(sum(schedule['batches'], [])))
         if format_version == 6:
             result['batch_shard'] = (

@@ -811,6 +811,7 @@ class QualificationFormat5Tests(unittest.TestCase):
             core = mode == 'core-only'
             value['batch_shard'] = None if core else {'index': shard_spec[0], 'total': shard_spec[1]}
             if core:
+                value['total_budget_seconds'] = qualifier.CORE_ONLY_SECONDS
                 return value
             indices = qualifier.shard_phase_indices(20, shard_spec)
             selected_ids = sum((schedule['batches'][idx] for idx in indices), [])
@@ -846,6 +847,11 @@ class QualificationFormat5Tests(unittest.TestCase):
             self.assertEqual((agg['format_version'], agg['qualification_format_version']), (2, 6))
             self.assertEqual(agg['shards'], 4)
             self.assertEqual(agg['profiles'][0]['passed_per_artifact'], len(ids))
+            # Reject format-6 core-only receipt reporting full qualification budget
+            bad_core_budget = build_sharded_receipt('core-only', None)
+            bad_core_budget['total_budget_seconds'] = qualifier.QUALIFICATION_SECONDS
+            with self.assertRaises(ValueError):
+                q.validate_receipt(bad_core_budget, producer, 'core-only', format_version=6)
             # Reject mismatched batch_shard on receipt validation
             bad = build_sharded_receipt('wheel', (2, 2))
             with self.assertRaises(ValueError):
@@ -940,6 +946,29 @@ class QualificationFormat5Tests(unittest.TestCase):
             self.assertTrue(summary['ids_verified'])
             self.assertEqual(summary['tests'], 2)
             self.assertEqual(summary['executed_tests'], 2)
+
+            # Custom TestSuite wrapper returned by load_tests must still execute its run()
+            (root / 'test_custom_suite.py').write_text(
+                'import sys, unittest\n'
+                'class FailingSuite(unittest.TestSuite):\n'
+                '    def run(self, result, debug=False):\n'
+                '        result = super().run(result, debug=debug)\n'
+                '        try:\n'
+                '            raise AssertionError("custom suite wrapper ran")\n'
+                '        except AssertionError:\n'
+                '            result.addFailure(self, sys.exc_info())\n'
+                '        return result\n'
+                'class Inner(unittest.TestCase):\n'
+                '    def test_inner(self):\n'
+                '        self.assertTrue(True)\n'
+                'def load_tests(loader, tests, pattern):\n'
+                '    return FailingSuite([loader.loadTestsFromTestCase(Inner)])\n',
+                encoding='utf-8',
+            )
+            with redirect_stdout(io.StringIO()):
+                wrapper_failed = q.run_tests(root, workers=2)
+            self.assertFalse(wrapper_failed['ok'])
+            self.assertEqual([f['module'] for f in wrapper_failed['failures']], ['test_custom_suite'])
 
 
 class QualificationPairTests(unittest.TestCase):
