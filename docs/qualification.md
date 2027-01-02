@@ -103,8 +103,8 @@ under `whole-modules-count-desc-greedy-four-v3`. Explicit format 4 retains
 eight batches in four pairs under `whole-modules-count-desc-greedy-eight-v4`.
 Format 5 uses `whole-modules-count-desc-greedy-twenty-v5`. Twenty smaller
 batches reduce the chance that several slow modules share one phase. Format 6
-uses `whole-modules-count-desc-greedy-twenty-v6`, scales the bounded local
-worker pool to available runner vCPUs (2–4 workers), and supports deterministic
+uses `whole-modules-count-desc-greedy-twenty-v6`, keeps a bounded two-worker
+local pool per runner (`format6_max_workers() == 2`), and supports deterministic
 `--batch-shard INDEX/TOTAL` splits across CI runners. A module still runs in
 a single child.
 
@@ -113,11 +113,11 @@ parent runs consecutive pairs in schedule order. Format 5 schedules the twenty
 batches on a bounded two-worker pool without lockstep pair barriers: as soon
 as one child finishes successfully and checks pass, the next batch starts
 under the same shared artifact deadline. Format 6 uses the same barrier-free
-pool with 2–4 local workers (3 on `macos-15`, 4 on `ubuntu-24.04`), and hosted
-CI splits the twenty batches across two alternating runner shards per artifact
-(`wheel-core-1`/`wheel-core-2` and `sdist-1`/`sdist-2`) with `core-only`
-running alongside `wheel-core-1`. At most two children run concurrently in
-format 5, and at most four in format 6, and any failure stops further
+two-worker local pool, and hosted CI splits the twenty batches across two
+alternating runner shards per artifact (`wheel-core-1`/`wheel-core-2` and
+`sdist-1`/`sdist-2`) with `core-only` running alongside `wheel-core-1` (4×
+combined parallelism across two runners). At most two children run concurrently
+per runner in format 5 and format 6, and any failure stops further
 admissions while awaiting the in-flight peers. The extra child startups and
 repeated checks count against that deadline. Each child has separate inputs,
 streams, progress and receipts. Core-only runs only the sample.

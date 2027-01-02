@@ -86,7 +86,7 @@ jobs:
     name: producer / ${{ matrix.os }} / Python ${{ matrix.python }}
     needs: producer-build
     runs-on: ${{ matrix.os }}
-    timeout-minutes: ${{ matrix.os == 'macos-15' && 35 || 20 }}
+    timeout-minutes: ${{ matrix.os == 'macos-15' && 60 || 30 }}
     strategy:
       fail-fast: false
       matrix:
