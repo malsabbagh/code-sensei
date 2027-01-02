@@ -137,12 +137,18 @@ def _sample_projection() -> dict:
     }
 
 
+_UNSET = object()
+
+
 def _sample_report(platform: str, rows: list[dict], builds: dict, *, status: str = "passed",
                    scope: str = "complete", manifest_sha: str = "7" * 64,
                    verified_snapshot_digests: list[str] | None = None,
-                   projection_binding: dict | None = None) -> dict:
+                   projection_binding: object = _UNSET) -> dict:
     from evaluation.w3_qualification import SCENARIOS, SUPPORTED_ROUTES, digest
 
+    sample_proj = _sample_projection()
+    if projection_binding is _UNSET:
+        projection_binding = {"digest": digest(sample_proj), "snapshot_digest": sample_proj["snapshot_digest"]}
     return {
         "schema": "sensei.code.w3-qualification-report/1",
         "product": "code-sensei",
@@ -155,7 +161,7 @@ def _sample_report(platform: str, rows: list[dict], builds: dict, *, status: str
         "verified_snapshot_digests": (
             list(verified_snapshot_digests)
             if verified_snapshot_digests is not None
-            else [_sample_projection()["snapshot_digest"]]
+            else [sample_proj["snapshot_digest"]]
         ),
         "projection": projection_binding,
         "builds": {
@@ -468,6 +474,16 @@ class W3QualificationTest(unittest.TestCase):
                            rows_files=[rows_path], report_files=[mismatch_proj_rep], out_proof=out_proof)
             self.assertEqual(str(ctx.exception), "report_projection_binding_mismatch")
 
+            # RS-3EF94E: reject export when NO report carries a full verified projection binding
+            unbound_proj_rep = root / "unbound-proj-rep.json"
+            unbound_proj_rep.write_text(json.dumps(_sample_report(
+                "macos", rows, builds, projection_binding=None,
+            )), encoding="utf-8")
+            with self.assertRaises(QualificationError) as ctx:
+                emit_proof(builds_path=builds_path, projection_path=proj_path,
+                           rows_files=[rows_path], report_files=[unbound_proj_rep], out_proof=out_proof)
+            self.assertEqual(str(ctx.exception), "missing_full_projection_binding")
+
             # 7) Duplicate cell across files refused
             with self.assertRaises(QualificationError) as ctx:
                 emit_proof(builds_path=builds_path, projection_path=proj_path,
@@ -496,6 +512,58 @@ class W3QualificationTest(unittest.TestCase):
                 emit_proof(builds_path=builds_path, projection_path=proj_path,
                            rows_files=[br_rows], report_files=[br_rep], out_proof=out_proof)
             self.assertEqual(str(ctx.exception), "unsupported_route_row")
+
+    def test_validate_scenario_manifest_rejects_mismatched_inputs_pins_and_variants(self):
+        """RS-33C260: scenario manifest entries must match entry['inputs'] before attribution."""
+        from evaluation.context_qualification import QualificationError
+        from evaluation.w3_qualification import _validate_scenario_manifest, digest
+
+        inputs = _sample_inputs()
+        policy_sha = "9" * 64
+        base_entry = {
+            "scenario": "amplified",
+            "inputs": inputs,
+            "input_digest": digest(inputs),
+            "baseline_pins": copy.deepcopy(inputs["repositories"]),
+            "paths": {"client": ["retry_client.py"], "gateway": ["retry_gateway.py"], "service": ["retry_service.py"]},
+            "baseline_rel_dirs": {"client": "client", "gateway": "gateway", "service": "service"},
+            "rule": {"document": {"path": "docs/retry_policy.md", "sha256": policy_sha}},
+            "negative_variant": None,
+        }
+        good_manifest = {
+            "schema": "sensei.shared-scenario/1",
+            "policy_sha256": policy_sha,
+            "scenarios": {"amplified": base_entry},
+        }
+        _validate_scenario_manifest(good_manifest, ("amplified",))
+
+        # 1) Mismatched input_digest
+        bad1 = copy.deepcopy(good_manifest)
+        bad1["scenarios"]["amplified"]["input_digest"] = "0" * 64
+        with self.assertRaises(QualificationError) as ctx:
+            _validate_scenario_manifest(bad1, ("amplified",))
+        self.assertEqual(str(ctx.exception), "scenario_input_digest_mismatch")
+
+        # 2) baseline_pins disagrees with inputs['repositories']
+        bad2 = copy.deepcopy(good_manifest)
+        bad2["scenarios"]["amplified"]["baseline_pins"][0]["commit"] = "f" * 40
+        with self.assertRaises(QualificationError) as ctx:
+            _validate_scenario_manifest(bad2, ("amplified",))
+        self.assertEqual(str(ctx.exception), "scenario_pins_inputs_mismatch")
+
+        # 3) rule policy sha disagrees with manifest policy_sha256
+        bad3 = copy.deepcopy(good_manifest)
+        bad3["scenarios"]["amplified"]["rule"]["document"]["sha256"] = "1" * 64
+        with self.assertRaises(QualificationError) as ctx:
+            _validate_scenario_manifest(bad3, ("amplified",))
+        self.assertEqual(str(ctx.exception), "scenario_rule_policy_mismatch")
+
+        # 4) Unexpected negative_variant on positive scenario
+        bad4 = copy.deepcopy(good_manifest)
+        bad4["scenarios"]["amplified"]["negative_variant"] = {"kind": "stale_peer"}
+        with self.assertRaises(QualificationError) as ctx:
+            _validate_scenario_manifest(bad4, ("amplified",))
+        self.assertEqual(str(ctx.exception), "scenario_negative_variant_mismatch")
 
     def test_trial_helpers_fail_closed_on_loopback_bind_dirty_tree_and_measure_envelope_bytes(self):
         from evaluation import w3_trial
@@ -551,6 +619,18 @@ class W3QualificationTest(unittest.TestCase):
             )
             self.assertNotEqual(proc.returncode, 0)
             self.assertIn("check_offline_socket_refused", proc.stderr)
+
+        # 5) RS-98C447: _sanitize_copied_git_dir strips .git/hooks and untrusted .git/config directives.
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "untrusted"
+            (repo / ".git" / "hooks").mkdir(parents=True)
+            (repo / ".git" / "hooks" / "post-checkout").write_text("#!/bin/sh\necho evil\n", encoding="utf-8")
+            (repo / ".git" / "config").write_text("[core]\n\tfsmonitor = /bin/evil\n", encoding="utf-8")
+            w3_trial._sanitize_copied_git_dir(repo)
+            self.assertFalse((repo / ".git" / "hooks").exists())
+            cfg = (repo / ".git" / "config").read_text(encoding="ascii")
+            self.assertNotIn("/bin/evil", cfg)
+            self.assertIn("fsmonitor = false", cfg)
 
     def test_unverified_pins_fail_closed_before_unredacted_and_forged_branches(self):
         """RS-CA0C92: unverified pins must produce incomplete with measured covered count, never hardcoded 3."""

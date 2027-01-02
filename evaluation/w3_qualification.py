@@ -206,6 +206,74 @@ def _validate_paired_row(row: dict) -> list[str]:
     return issues
 
 
+_EXPECTED_NEG_KIND = {
+    "amplified": None,
+    "feasible": None,
+    "already_fixed": None,
+    "stale_peer": "stale_peer",
+    "narrower_scope": "narrower_scope",
+    "missing_component": "missing_component",
+    "unredacted_transfer": "unredacted_transfer",
+    "forged_approval": "forged_approval",
+}
+_INPUT_KEYS = frozenset({"repositories", "policy", "scope", "task", "candidate", "oracle", "budget", "toolchain"})
+
+
+def _validate_scenario_manifest(manifest: dict, scenarios: tuple[str, ...]) -> None:
+    """Verify scenario manifest pins, rules, paths, and negative variants match entry['inputs']."""
+    _require(type(manifest) is dict and manifest.get("schema") == "sensei.shared-scenario/1", "invalid_scenario_manifest")
+    all_scenarios = manifest.get("scenarios")
+    _require(type(all_scenarios) is dict, "invalid_scenario_manifest")
+    top_policy_sha = manifest.get("policy_sha256")
+    for scenario in scenarios:
+        entry = all_scenarios.get(scenario)
+        _require(type(entry) is dict and entry.get("scenario") == scenario, "invalid_scenario_entry")
+        inputs = entry.get("inputs")
+        _require(type(inputs) is dict and _INPUT_KEYS <= set(inputs), "invalid_scenario_inputs")
+        _require(entry.get("input_digest") == digest(inputs), "scenario_input_digest_mismatch")
+        pins = entry.get("baseline_pins")
+        input_repos = inputs.get("repositories")
+        _require(
+            type(pins) is list and len(pins) > 0 and type(input_repos) is list and len(input_repos) == len(pins)
+            and all(type(p) is dict and {"id", "commit", "tree"} <= set(p) for p in pins)
+            and sorted(pins, key=lambda r: r["id"]) == sorted(input_repos, key=lambda r: r["id"]),
+            "scenario_pins_inputs_mismatch",
+        )
+        repo_ids = {p["id"] for p in pins}
+        paths = entry.get("paths")
+        rel_dirs = entry.get("baseline_rel_dirs")
+        _require(
+            type(paths) is dict and set(paths) == repo_ids
+            and type(rel_dirs) is dict and set(rel_dirs) == repo_ids,
+            "scenario_paths_mismatch",
+        )
+        rule = entry.get("rule")
+        _require(type(rule) is dict and type(rule.get("document")) is dict, "scenario_rule_invalid")
+        doc_sha = rule["document"].get("sha256")
+        _require(type(doc_sha) is str and bool(_DIGEST.fullmatch(doc_sha)), "scenario_rule_policy_mismatch")
+        if top_policy_sha is not None:
+            _require(doc_sha == top_policy_sha, "scenario_rule_policy_mismatch")
+        expected_neg = _EXPECTED_NEG_KIND[scenario]
+        neg = entry.get("negative_variant")
+        if expected_neg is None:
+            _require(neg is None, "scenario_negative_variant_mismatch")
+        else:
+            _require(type(neg) is dict and neg.get("kind") == expected_neg, "scenario_negative_variant_mismatch")
+
+
+def _stage_immutable_scenario(manifest_path: Path, manifest_bytes: bytes, manifest_sha256: str, dest: Path) -> Path:
+    """Stage one immutable scenario manifest + fixture directory inside the run temp root."""
+    dest.mkdir(mode=0o700, parents=True)
+    src_scenarios = manifest_path.parent / "scenarios"
+    _require(src_scenarios.is_dir(), "scenario_fixtures_missing")
+    shutil.copytree(src_scenarios, dest / "scenarios")
+    staged_manifest = dest / "manifest.json"
+    staged_manifest.write_bytes(manifest_bytes)
+    staged_manifest.chmod(0o400)
+    _require(hashlib.sha256(staged_manifest.read_bytes()).hexdigest() == manifest_sha256, "staged_manifest_mismatch")
+    return staged_manifest
+
+
 def qualify_w3(
     *,
     code_wheel: str | Path,
@@ -240,7 +308,7 @@ def qualify_w3(
     manifest_bytes = manifest_path.read_bytes()
     manifest_sha256 = hashlib.sha256(manifest_bytes).hexdigest()
     manifest = json.loads(manifest_bytes)
-    _require(manifest.get("schema") == "sensei.shared-scenario/1", "invalid_scenario_manifest")
+    _validate_scenario_manifest(manifest, scenarios)
     projection_doc: dict | None = None
     if projection is not None:
         proj_path = Path(projection).resolve()
@@ -263,6 +331,10 @@ def qualify_w3(
         full_stage.mkdir(mode=0o700)
         selected_stage.mkdir(mode=0o700)
 
+        staged_manifest = _stage_immutable_scenario(
+            manifest_path, manifest_bytes, manifest_sha256, root / "staged-scenario",
+        )
+
         full_code = _stage_wheel(code_wheel, code_sha256, "code_sensei", full_stage)
         selected_code = _stage_wheel(code_wheel, code_sha256, "code_sensei", selected_stage)
         selected_core = _stage_wheel(core_wheel, core_sha256, "sensei_core", selected_stage)
@@ -276,12 +348,12 @@ def qualify_w3(
 
         standalone = _run_installed_trial(
             root / "standalone", full_deps, full_code, None,
-            manifest_path=manifest_path, routes=routes, scenarios=scenarios,
+            manifest_path=staged_manifest, routes=routes, scenarios=scenarios,
             product_digests={full_code.name: code_sha256}, dependency_digests=dep_digests,
         )
         integrated = _run_installed_trial(
             root / "integrated", selected_deps, selected_code, selected_core,
-            manifest_path=manifest_path, routes=routes, scenarios=scenarios,
+            manifest_path=staged_manifest, routes=routes, scenarios=scenarios,
             product_digests={selected_code.name: code_sha256, selected_core.name: core_sha256},
             dependency_digests=dep_digests,
         )
@@ -466,6 +538,11 @@ def emit_proof(
     all_rows: list[dict] = []
     seen_keys: set[tuple] = set()
     manifest_sha: str | None = None
+    expected_projection_binding = {
+        "digest": digest(projection),
+        "snapshot_digest": projection["snapshot_digest"],
+    }
+    full_projection_bound = False
     verified_install_checks: dict[str, bool] = {
         "outside_checkout": True,
         "standalone_without_core": True,
@@ -514,10 +591,10 @@ def emit_proof(
         rep_proj = report.get("projection")
         if rep_proj is not None:
             _require(
-                type(rep_proj) is dict
-                and rep_proj == {"digest": digest(projection), "snapshot_digest": projection["snapshot_digest"]},
+                type(rep_proj) is dict and rep_proj == expected_projection_binding,
                 "report_projection_binding_mismatch",
             )
+            full_projection_bound = True
 
         rep_routes = report.get("routes_verified")
         rep_scenarios = report.get("scenarios_verified")
@@ -568,6 +645,7 @@ def emit_proof(
         for target_scenarios in per_target_scenarios.values():
             _require(target_scenarios == set(SCENARIOS), "incomplete_scenario_coverage")
 
+    _require(full_projection_bound, "missing_full_projection_binding")
     row_digests = sorted({digest(row) for row in all_rows})
     proof = {
         "schema": PROOF_SCHEMA,

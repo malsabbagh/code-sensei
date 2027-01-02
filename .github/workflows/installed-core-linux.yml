@@ -319,11 +319,15 @@ jobs:
               shutil.copyfile(core_whl, out_dir / core_whl.name)
               shutil.copyfile(code_whl, out_dir / code_whl.name)
               pins = {
-                  "sensei-core": {"version": core_ver, "revision": core_rev, "sha256": core_sha, "filename": core_whl.name},
-                  "code-sensei": {"version": code_ver, "revision": code_rev, "sha256": code_sha, "filename": code_whl.name},
+                  "sensei-core": {"version": core_ver, "revision": core_rev, "sha256": core_sha},
+                  "code-sensei": {"version": code_ver, "revision": code_rev, "sha256": code_sha},
               }
               (out_dir / "linux-wheel-pins.json").write_text(
                   json.dumps(pins, indent=2, sort_keys=True) + "\n", encoding="utf-8",
+              )
+              (out_dir / "linux-wheel-files.json").write_text(
+                  json.dumps({"sensei-core": core_whl.name, "code-sensei": code_whl.name}, indent=2, sort_keys=True) + "\n",
+                  encoding="utf-8",
               )
               report = json.loads(report_out.read_text(encoding="utf-8"))
               print("## W3 Installed Core Qualification (Linux)")
