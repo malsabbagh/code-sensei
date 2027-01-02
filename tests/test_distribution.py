@@ -850,8 +850,24 @@ class QualificationFormat5Tests(unittest.TestCase):
             bad = build_sharded_receipt('wheel', (2, 2))
             with self.assertRaises(ValueError):
                 q.validate_receipt(bad, producer, 'wheel', format_version=6, batch_shard=(1, 2))
+            # Reject stray skip record outside selected shard batches
+            stray_skip = build_sharded_receipt('wheel', (1, 2))
+            stray_skip['skipped_platform_cases'] = [
+                {'test': 'test_missing.Case.test_ghost', 'reason': 'non-Linux refusal', 'required_platform': 'Darwin'}
+            ]
+            with self.assertRaisesRegex(ValueError, 'skip outside selected shard batches'):
+                q.validate_receipt(stray_skip, producer, 'wheel', format_version=6, batch_shard=(1, 2))
+            # Reject mismatched installed package payload digest across sdist shards
+            sdist2_dir = root / q.result_name(binding, 'ubuntu-24.04', '3.14', 'sdist-2')
+            sdist2_rec = build_sharded_receipt('sdist', (2, 2))
+            sdist2_rec['package_snapshot_sha256'] = '9' * 64
+            (sdist2_dir / 'installed-sdist.json').write_text(json.dumps(sdist2_rec))
+            (sdist2_dir / 'shard.json').unlink()
+            q.validate_lane(sdist2_dir, binding, 'ubuntu-24.04', '3.14', 'sdist-2', seal=True, format_version=6)
+            with self.assertRaisesRegex(ValueError, 'installed payload'):
+                q.aggregate(root, binding, profile, format_version=6)
             # Reject missing shard directory
-            shutil.rmtree(root / q.result_name(binding, 'ubuntu-24.04', '3.14', 'sdist-2'))
+            shutil.rmtree(sdist2_dir)
             with self.assertRaises(ValueError):
                 q.aggregate(root, binding, profile, format_version=6)
 
@@ -873,16 +889,22 @@ class QualificationFormat5Tests(unittest.TestCase):
             with redirect_stdout(io.StringIO()):
                 summary = q.run_tests(root, workers=2)
             self.assertTrue(summary['ok'])
+            self.assertTrue(summary['ids_verified'])
             self.assertEqual(summary['modules'], 2)
             self.assertEqual(summary['tests'], 3)
-            (root / 'test_fail.py').write_text(
-                'import unittest\nclass Fail(unittest.TestCase):\n    def test_bad(self):\n        self.fail("boom")\n',
+            self.assertEqual(summary['executed_tests'], 3)
+            # Nested package failing test must execute and fail the run
+            pkg = root / 'pkg'
+            pkg.mkdir()
+            (pkg / '__init__.py').write_text('', encoding='utf-8')
+            (pkg / 'test_nested.py').write_text(
+                'import unittest\nclass Nested(unittest.TestCase):\n    def test_boom(self):\n        self.fail("nested boom")\n',
                 encoding='utf-8',
             )
             with redirect_stdout(io.StringIO()):
                 failed = q.run_tests(root, workers=2)
             self.assertFalse(failed['ok'])
-            self.assertEqual([f['module'] for f in failed['failures']], ['test_fail'])
+            self.assertEqual([f['module'] for f in failed['failures']], ['pkg.test_nested'])
 
 
 class QualificationPairTests(unittest.TestCase):

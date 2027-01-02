@@ -48,6 +48,8 @@ jobs:
       - name: Audit exact distribution contents
         id: audit
         run: python tools/check_dist.py --dist-dir dist > distribution-audit.json
+      - name: Install candidate wheel for inventory discovery
+        run: python -m pip --isolated install --no-deps dist/*.whl
       - name: Bind qualified producer artifacts to this run and checkout
         run: |
           python tools/qualification_bundle.py write --os-profile '${{ matrix.os }}' --python-profile '${{ matrix.python }}'
@@ -161,7 +163,7 @@ jobs:
     name: installed shard / ${{ matrix.os }} / Python ${{ matrix.python }} / ${{ matrix.lane }}
     needs: producer-build
     runs-on: ${{ matrix.os }}
-    timeout-minutes: ${{ matrix.os == 'macos-15' && 30 || 20 }}
+    timeout-minutes: ${{ matrix.os == 'macos-15' && 45 || 40 }}
     strategy:
       fail-fast: false
       max-parallel: 8

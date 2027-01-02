@@ -179,17 +179,24 @@ def validate_receipt(value: dict, producer: dict, mode: str, *, format_version: 
         if not isinstance(skips, list) or any(not isinstance(r, dict) or set(r) != {'test', 'reason', 'required_platform'} for r in skips):
             raise ValueError('invalid skip inventory')
         skipped = {r['test'] for r in skips}
+        if len(skipped) != len(skips):
+            raise ValueError('duplicate skip record in receipt')
         if batch_shard is None:
             results = [{'test_ids': batch, 'outcomes': {i: 'skipped' if i in skipped else 'passed' for i in batch},
                         'skipped_platform_cases': [r for r in skips if r['test'] in batch]}
                        for batch in schedule['batches']]
             count, _ = validate_test_accounting(schedule, results, system.lower())
         else:
+            selected_set = set(sum((schedule['batches'][idx] for idx in selected_indices), []))
+            if not skipped.issubset(selected_set):
+                raise ValueError('skip outside selected shard batches')
             results = [{'test_ids': schedule['batches'][idx],
                         'outcomes': {i: 'skipped' if i in skipped else 'passed' for i in schedule['batches'][idx]},
                         'skipped_platform_cases': [r for r in skips if r['test'] in schedule['batches'][idx]]}
                        for idx in selected_indices]
-            count, _ = validate_batch_shard_accounting(schedule, selected_indices, results, system.lower())
+            count, validated_skips = validate_batch_shard_accounting(schedule, selected_indices, results, system.lower())
+            if sorted(skips, key=lambda r: r['test']) != sorted(validated_skips, key=lambda r: r['test']):
+                raise ValueError('skip inventory differs from validated shard skips')
         if type(value['installed_behavior_tests']) is not int or value['installed_behavior_tests'] != count:
             raise ValueError('behavior count differs from exact test accounting')
     phases = ['sample'] if core else ['inventory', 'sample', *(f'tests-{i}' for i in selected_indices)]
@@ -301,9 +308,10 @@ def aggregate(root: Path, binding: dict, profiles=PROFILES, *, format_version: i
                 if len(parts) != 2:
                     raise ValueError('missing shard for artifact')
                 first_receipt = parts[0][1]
-                for field in ('schedule', 'behavior_test_ids', 'qualification_inputs_sha256', 'dependency_lock_sha256'):
+                for field in ('schedule', 'behavior_test_ids', 'qualification_inputs_sha256',
+                              'dependency_lock_sha256', 'package_snapshot_sha256'):
                     if any(r[field] != first_receipt[field] for _s, r in parts[1:]):
-                        raise ValueError('artifact shards disagree on schedule or harness')
+                        raise ValueError('artifact shards disagree on schedule, harness or installed payload')
                 schedule = first_receipt['schedule']
                 phase_map = {}
                 skipped_all = []
@@ -360,35 +368,86 @@ def aggregate(root: Path, binding: dict, profiles=PROFILES, *, format_version: i
     return result
 
 
-def discover_modules(directory: Path, pattern: str = 'test*.py') -> list[tuple[str, int]]:
-    """Discover test modules and test counts matching ``unittest discover``."""
+def discover_modules(directory: Path, pattern: str = 'test*.py') -> list[tuple[str, list[str]]]:
+    """Discover test modules and exact test IDs matching ``unittest discover``."""
     def flatten(suite):
         for item in suite:
             if isinstance(item, unittest.TestSuite):
                 yield from flatten(item)
             else:
-                yield item.id()
+                yield item
 
     loader = unittest.TestLoader()
     suite = loader.discover(str(directory), pattern=pattern)
     if loader.errors:
         raise ValueError('test discovery failed:\n' + '\n'.join(loader.errors))
-    counts: dict[str, int] = {}
-    for identifier in flatten(suite):
+    by_module: dict[str, list[str]] = {}
+    seen_ids: set[str] = set()
+    for item in flatten(suite):
+        identifier = item.id()
         if '._FailedTest.' in identifier:
             raise ValueError(f'failed test discovery for {identifier}')
-        module = identifier.split('.')[0]
-        counts[module] = counts.get(module, 0) + 1
-    if not counts:
+        if identifier in seen_ids:
+            raise ValueError(f'duplicate test id discovered: {identifier}')
+        seen_ids.add(identifier)
+        module = type(item).__module__
+        if not module or module == 'builtins':
+            module = '.'.join(identifier.split('.')[:-2]) or identifier.split('.')[0]
+        by_module.setdefault(module, []).append(identifier)
+    if not by_module:
         raise ValueError(f'no test modules discovered in {directory} with pattern {pattern}')
-    return sorted(counts.items(), key=lambda item: (-item[1], item[0]))
+    return sorted(
+        ((module, sorted(ids)) for module, ids in by_module.items()),
+        key=lambda item: (-len(item[1]), item[0]),
+    )
 
 
-def _run_module(directory: Path, module: str) -> tuple[str, int, float, str]:
+def _run_module(directory: Path, module: str, expected_ids: list[str]) -> tuple[str, int, float, str, list[str], bool]:
     started = time.monotonic()
-    cmd = [sys.executable, '-m', 'unittest', 'discover', '-s', str(directory), '-p', f'{module}.py', '-v']
-    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-    return module, proc.returncode, time.monotonic() - started, proc.stdout
+    runner_code = (
+        "import json, sys, unittest\n"
+        "root, targets = sys.argv[1], sys.argv[2:]\n"
+        "sys.path.insert(0, root)\n"
+        "class RecordingResult(unittest.TextTestResult):\n"
+        "    def __init__(self, *args, **kwargs):\n"
+        "        super().__init__(*args, **kwargs)\n"
+        "        self.executed_ids = []\n"
+        "    def startTest(self, test):\n"
+        "        self.executed_ids.append(test.id())\n"
+        "        super().startTest(test)\n"
+        "loader = unittest.TestLoader()\n"
+        "suite = loader.loadTestsFromNames(targets)\n"
+        "if loader.errors:\n"
+        "    sys.stderr.write('\\n'.join(loader.errors) + '\\n')\n"
+        "    print(json.dumps({'ok': False, 'executed_ids': []}))\n"
+        "    raise SystemExit(2)\n"
+        "result = unittest.TextTestRunner(stream=sys.stderr, verbosity=2, resultclass=RecordingResult).run(suite)\n"
+        "print(json.dumps({'ok': result.wasSuccessful(), 'executed_ids': result.executed_ids}))\n"
+        "raise SystemExit(0 if result.wasSuccessful() else 1)\n"
+    )
+    cmd = [sys.executable, '-c', runner_code, str(directory.resolve()), *expected_ids]
+    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    elapsed = time.monotonic() - started
+    executed_ids: list[str] = []
+    payload_ok = False
+    lines = [line for line in proc.stdout.splitlines() if line.strip()]
+    if lines:
+        try:
+            payload = json.loads(lines[-1])
+            if isinstance(payload, dict) and isinstance(payload.get('executed_ids'), list):
+                executed_ids = payload['executed_ids']
+                payload_ok = payload.get('ok') is True
+        except json.JSONDecodeError:
+            payload_ok = False
+    exact_match = (
+        len(executed_ids) == len(expected_ids)
+        and sorted(executed_ids) == sorted(expected_ids)
+        and all('._FailedTest.' not in tid for tid in executed_ids)
+    )
+    ok = proc.returncode == 0 and payload_ok and exact_match
+    combined = proc.stderr + ('' if exact_match else f'\n[ERROR] executed_ids mismatch for {module}: got={len(executed_ids)} expected={len(expected_ids)}\n')
+    code = 0 if ok else (proc.returncode if proc.returncode != 0 else 1)
+    return module, code, elapsed, combined, executed_ids, exact_match
 
 
 def run_tests(directory: Path, *, pattern: str = 'test*.py', workers: int | None = None) -> dict:
@@ -396,34 +455,46 @@ def run_tests(directory: Path, *, pattern: str = 'test*.py', workers: int | None
     modules = discover_modules(directory, pattern=pattern)
     pool_size = format6_max_workers() if workers is None else max(1, workers)
     started = time.monotonic()
-    results: list[tuple[str, int, float, str]] = []
+    results: list[tuple[str, int, float, str, list[str], bool]] = []
     with ThreadPoolExecutor(max_workers=pool_size) as pool:
-        futures = {pool.submit(_run_module, directory, module): (module, count) for module, count in modules}
+        futures = {
+            pool.submit(_run_module, directory, module, expected_ids): (module, expected_ids)
+            for module, expected_ids in modules
+        }
         for future in as_completed(futures):
-            module, code, elapsed, output = future.result()
-            results.append((module, code, elapsed, output))
+            row = future.result()
+            module, code, elapsed, output, _executed, _matched = row
+            results.append(row)
             status = 'ok' if code == 0 else f'FAIL(exit={code})'
             print(f'[{status}] {module} ({elapsed:.1f}s)', flush=True)
             if code != 0:
                 print(output, flush=True)
-    executed = {module for module, _code, _elapsed, _output in results}
-    expected = {module for module, _count in modules}
-    if executed != expected:
+    executed_modules = {row[0] for row in results}
+    expected_modules = {module for module, _ids in modules}
+    if executed_modules != expected_modules:
         raise ValueError('executed module set differs from discovered modules')
-    failures = sorted((module, code, elapsed) for module, code, elapsed, _output in results if code != 0)
+    all_expected_ids = sorted(tid for _m, ids in modules for tid in ids)
+    all_executed_ids = sorted(tid for row in results for tid in row[4])
+    ids_verified = (
+        len(all_executed_ids) == len(all_expected_ids)
+        and all_executed_ids == all_expected_ids
+    )
+    failures = sorted((row[0], row[1], row[2]) for row in results if row[1] != 0)
     total_elapsed = time.monotonic() - started
-    total_tests = sum(count for _module, count in modules)
+    total_tests = len(all_expected_ids)
     summary = {
         'kind': 'parallel_unittest_run',
-        'ok': not failures,
+        'ok': not failures and ids_verified,
         'workers': pool_size,
         'modules': len(modules),
         'tests': total_tests,
+        'executed_tests': len(all_executed_ids),
+        'ids_verified': ids_verified,
         'elapsed_seconds': round(total_elapsed, 3),
         'failures': [{'module': m, 'returncode': c, 'elapsed_seconds': round(e, 3)} for m, c, e in failures],
         'slowest': [
-            {'module': m, 'elapsed_seconds': round(e, 3)}
-            for m, _c, e, _o in sorted(results, key=lambda r: -r[2])[:10]
+            {'module': row[0], 'elapsed_seconds': round(row[2], 3)}
+            for row in sorted(results, key=lambda r: -r[2])[:10]
         ],
     }
     print(json.dumps(summary, sort_keys=True), flush=True)
