@@ -180,7 +180,9 @@ Hosted qualification splits build from test execution so `producer` tests and
 the eight installed shards start immediately after `producer-build` uploads the
 immutable matching OS/Python bundle. Two `producer-build` jobs build/audit the
 wheel and sdist and retain the bundle and inventory. Two `producer` jobs run
-the ordinary test suite, plus standalone skill and
+the ordinary test suite across three concurrent per-file `unittest discover`
+workers (`tools/qualification_shards.py run-tests --workers 3`, falling back to
+serial discovery if nested packages exist), plus standalone skill and
 documentation checks. Eight `installed-shards` jobs (`wheel-core-1`,
 `wheel-core-2`, `sdist-1`, `sdist-2` on both `ubuntu-24.04` and `macos-15`)
 verify the bundle identities before running fresh wheel, rebuilt sdist and

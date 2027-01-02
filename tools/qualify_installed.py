@@ -806,6 +806,21 @@ def freeze_runtime_inventory(wheel: Path, work: Path, *, source_digest: str, sou
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def installed_payload_digest(wheel: Path) -> str:
+    """Digest wheel package bytes and METADATA deterministically across temp venvs."""
+    from check_dist import read_wheel, DIST_INFO
+
+    files = read_wheel(wheel)
+    return json_digest({
+        'payloads': {
+            name: hashlib.sha256(raw).hexdigest()
+            for name, raw in sorted(files.items())
+            if name.startswith('code_sensei/')
+        },
+        'metadata_sha256': hashlib.sha256(files[f'{DIST_INFO}/METADATA']).hexdigest(),
+    })
+
+
 def verify_harness(work: Path, expected_sha256: str):
     manifest = json.loads((work / 'harness-manifest.json').read_text())
     if not isinstance(manifest, list) or json_digest(manifest) != expected_sha256:
@@ -1286,6 +1301,7 @@ def qualify(args: argparse.Namespace) -> dict:
         command(install + ["--no-deps", str(install_artifact)], cwd=work, env=env, timeout=budget())
         runtime_inventory_sha = freeze_runtime_inventory(install_artifact, work,
             source_digest=artifact_sha256, source_kind=args.artifact)
+        installed_payload_sha = installed_payload_digest(install_artifact) if format_version == 6 else None
         if not args.core_only:
             review = acquire_review(args.review_wheel, base / "review_sensei-0.9.5-py3-none-any.whl", timeout=budget(30))
             command(install + ["--no-deps", str(review)], cwd=work, env=env, timeout=budget())
@@ -1364,6 +1380,7 @@ def qualify(args: argparse.Namespace) -> dict:
             result['batch_shard'] = (
                 None if batch_shard is None else {'index': batch_shard[0], 'total': batch_shard[1]}
             )
+            result['installed_payload_sha256'] = installed_payload_sha
         result.update(artifact=args.artifact, artifact_sha256=artifact_sha256,
                       review_wheel_sha256=None if args.core_only else REVIEW_SHA256,
                       dependency_lock_sha256=lock_sha,

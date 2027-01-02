@@ -146,7 +146,7 @@ jobs:
       - name: Run behavior, process, store, and boundary tests
         env:
           CODE_SENSEI_STANDALONE_BIN: ${{ runner.temp }}/code-only/bin
-        run: python -m unittest discover -s tests -v
+        run: python tools/qualification_shards.py run-tests --directory tests --workers 3
       - name: Run standalone skill isolation and contract tests
         env:
           CODE_SENSEI_STANDALONE_BIN: ${{ runner.temp }}/code-only/bin

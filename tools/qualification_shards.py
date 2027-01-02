@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import math
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
+import tempfile
+import time
 import unittest
 
 from qualification_bundle import hashes, CI_PYTHON_PROFILE, CI_PYTHON_VERSION
@@ -131,7 +135,9 @@ def discover_inventory(root: Path):
 def validate_receipt(value: dict, producer: dict, mode: str, *, format_version: int = 2,
                      batch_shard: tuple[int, int] | None = None):
     """Recheck closed terminal receipts, phases and the complete skip inventory."""
-    expected_fields = JOURNEY_FIELDS | EXTRA_FIELDS | ({'batch_shard'} if format_version == 6 else set())
+    expected_fields = JOURNEY_FIELDS | EXTRA_FIELDS | (
+        {'batch_shard', 'installed_payload_sha256'} if format_version == 6 else set()
+    )
     if not isinstance(value, dict) or set(value) != expected_fields:
         raise ValueError('invalid closed installed receipt')
     core = mode == 'core-only'
@@ -164,7 +170,8 @@ def validate_receipt(value: dict, producer: dict, mode: str, *, format_version: 
             or (producer['python_profile'] == CI_PYTHON_PROFILE and value['python'] != CI_PYTHON_VERSION)
             or not seconds(value['elapsed_seconds'], expected_budget)
             or value['qualification_inputs_sha256'] != harness_digest(producer)
-            or not is_sha(value['package_snapshot_sha256'])):
+            or not is_sha(value['package_snapshot_sha256'])
+            or (format_version == 6 and not is_sha(value['installed_payload_sha256']))):
         raise ValueError('invalid installed environment or elapsed budget')
     journey = {k: value[k] for k in JOURNEY_FIELDS}
     journey.update(format_version=1, installed_behavior_tests=0, skipped_platform_cases=[])
@@ -319,7 +326,7 @@ def aggregate(root: Path, binding: dict, profiles=PROFILES, *, format_version: i
                     raise ValueError('missing shard for artifact')
                 first_receipt = parts[0][1]
                 for field in ('schedule', 'qualification_inputs_sha256',
-                              'dependency_lock_sha256', 'package_snapshot_sha256'):
+                              'dependency_lock_sha256', 'installed_payload_sha256'):
                     if any(r[field] != first_receipt[field] for _s, r in parts[1:]):
                         raise ValueError('artifact shards disagree on schedule, harness or installed payload')
                 schedule = first_receipt['schedule']
@@ -384,9 +391,91 @@ def aggregate(root: Path, binding: dict, profiles=PROFILES, *, format_version: i
     return result
 
 
+def _run_test_file(directory: Path, filename: str) -> tuple[str, int, float, int, str]:
+    """Run one top-level test module via standard ``unittest discover`` into a temp file.
+
+    Writing combined output to a regular temporary file (never ``subprocess.PIPE``)
+    prevents detached child processes that inherit stdout/stderr from stalling exit.
+    """
+    started = time.monotonic()
+    argv = [sys.executable, '-m', 'unittest', 'discover', '-s', str(directory), '-p', filename, '-v']
+    with tempfile.TemporaryFile(mode='w+b') as log:
+        proc = subprocess.Popen(argv, stdout=log, stderr=subprocess.STDOUT)
+        code = proc.wait()
+        log.seek(0)
+        output = log.read().decode('utf-8', errors='replace')
+    elapsed = time.monotonic() - started
+    counts = re.findall(r'^Ran (\d+) tests? in ', output, flags=re.MULTILINE)
+    test_count = int(counts[-1]) if counts else 0
+    if code == 0 and not counts:
+        code = 1
+        output += f'\n[ERROR] missing unittest summary count for {filename}\n'
+    return filename, code, elapsed, test_count, output
+
+
+def run_producer_tests(directory: Path, *, workers: int = 3) -> dict:
+    """Run flat top-level ``test*.py`` files concurrently across isolated subprocesses."""
+    resolved = directory.resolve()
+    if not resolved.is_dir():
+        raise ValueError(f'test directory does not exist: {directory}')
+    if (resolved / '__init__.py').is_file() or any(p.is_file() for p in resolved.rglob('__init__.py')):
+        started = time.monotonic()
+        completed = subprocess.run([sys.executable, '-m', 'unittest', 'discover', '-s', str(directory), '-v'])
+        return {
+            'kind': 'parallel_producer_run',
+            'mode': 'serial-package-fallback',
+            'ok': completed.returncode == 0,
+            'workers': 1,
+            'files': 0,
+            'tests': None,
+            'elapsed_seconds': round(time.monotonic() - started, 3),
+            'failures': [] if completed.returncode == 0 else [{'file': '<discover>', 'returncode': completed.returncode}],
+            'slowest': [],
+        }
+    files = sorted(
+        (p.name for p in resolved.glob('test*.py') if p.is_file()),
+        key=lambda name: (-(resolved / name).stat().st_size, name),
+    )
+    if not files:
+        raise ValueError(f'no test*.py files found in {directory}')
+    pool_size = max(1, workers)
+    started = time.monotonic()
+    results: list[tuple[str, int, float, int, str]] = []
+    with ThreadPoolExecutor(max_workers=pool_size) as pool:
+        futures = [pool.submit(_run_test_file, directory, name) for name in files]
+        for future in as_completed(futures):
+            row = future.result()
+            filename, code, elapsed, count, output = row
+            results.append(row)
+            status = 'ok' if code == 0 else f'FAIL(exit={code})'
+            print(f'[{status}] {filename} ({count} tests, {elapsed:.1f}s)', flush=True)
+            if code != 0:
+                print(output, flush=True)
+    executed = {row[0] for row in results}
+    if executed != set(files):
+        raise ValueError('executed test file set differs from discovered files')
+    failures = sorted((row[0], row[1], row[2]) for row in results if row[1] != 0)
+    summary = {
+        'kind': 'parallel_producer_run',
+        'mode': 'parallel-files',
+        'ok': not failures,
+        'workers': pool_size,
+        'files': len(files),
+        'tests': sum(row[3] for row in results),
+        'elapsed_seconds': round(time.monotonic() - started, 3),
+        'failures': [{'file': f, 'returncode': c, 'elapsed_seconds': round(e, 3)} for f, c, e in failures],
+        'slowest': [
+            {'file': row[0], 'tests': row[3], 'elapsed_seconds': round(row[2], 3)}
+            for row in sorted(results, key=lambda r: -r[2])[:10]
+        ],
+    }
+    print(json.dumps(summary, sort_keys=True), flush=True)
+    return summary
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('operation', choices=('inventory', 'seal', 'aggregate'))
+    parser.add_argument('operation', choices=('inventory', 'seal', 'aggregate', 'run-tests'))
     parser.add_argument('--directory', type=Path, required=True)
     parser.add_argument('--os-profile', choices=sorted({s for s, _ in PROFILES}))
     parser.add_argument('--python-profile', choices=sorted({p for _, p in PROFILES}))
@@ -394,7 +483,11 @@ def main():
     parser.add_argument('--lane', choices=sorted(set(LANES) | set(SHARDED_LANES)))
     parser.add_argument('--format-version', type=int, choices=tuple(BATCH_FORMATS), default=2,
                         help='Explicit qualification format expected by seal/aggregate')
+    parser.add_argument('--workers', type=int, default=3, help='Concurrent test file workers for run-tests')
     args = parser.parse_args()
+    if args.operation == 'run-tests':
+        summary = run_producer_tests(args.directory, workers=args.workers)
+        raise SystemExit(0 if summary['ok'] else 1)
     binding = source_binding(Path(__file__).resolve().parents[1])
     if args.operation == 'inventory':
         if not all((args.os_profile, args.python_profile)) or args.lane:

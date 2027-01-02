@@ -810,6 +810,10 @@ class QualificationFormat5Tests(unittest.TestCase):
             value['format_version'] = 6
             core = mode == 'core-only'
             value['batch_shard'] = None if core else {'index': shard_spec[0], 'total': shard_spec[1]}
+            value['installed_payload_sha256'] = 'e' * 64
+            if not core:
+                # Per-venv package_snapshot_sha256 differs across runners (e.g. direct_url.json paths).
+                value['package_snapshot_sha256'] = ('1' if shard_spec == (1, 2) else '2') * 64
             if core:
                 value['total_budget_seconds'] = qualifier.CORE_ONLY_SECONDS
                 return value
@@ -879,6 +883,7 @@ class QualificationFormat5Tests(unittest.TestCase):
             unsharded = copy.deepcopy(base['wheel'])
             unsharded['format_version'] = 6
             unsharded['batch_shard'] = None
+            unsharded['installed_payload_sha256'] = 'e' * 64
             unsharded['schedule'] = schedule
             unsharded['behavior_test_ids'] = sorted(ids)
             unsharded['installed_behavior_tests'] = len(ids)
@@ -902,7 +907,7 @@ class QualificationFormat5Tests(unittest.TestCase):
             # Reject mismatched installed package payload digest across sdist shards
             sdist2_dir = root / q.result_name(binding, 'ubuntu-24.04', '3.14', 'sdist-2')
             sdist2_rec = build_sharded_receipt('sdist', (2, 2))
-            sdist2_rec['package_snapshot_sha256'] = '9' * 64
+            sdist2_rec['installed_payload_sha256'] = '9' * 64
             (sdist2_dir / 'installed-sdist.json').write_text(json.dumps(sdist2_rec))
             (sdist2_dir / 'shard.json').unlink()
             q.validate_lane(sdist2_dir, binding, 'ubuntu-24.04', '3.14', 'sdist-2', seal=True, format_version=6)
@@ -912,6 +917,55 @@ class QualificationFormat5Tests(unittest.TestCase):
             shutil.rmtree(sdist2_dir)
             with self.assertRaises(ValueError):
                 q.aggregate(root, binding, profile, format_version=6)
+
+    def test_run_producer_tests_parallel_files_orphan_fd_and_package_fallback(self):
+        fixtures = QualificationShardTests()
+        fixtures.setUpClass()
+        q = fixtures.shards
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            (root / 'test_one.py').write_text(
+                'import unittest\nclass One(unittest.TestCase):\n    def test_ok(self):\n        self.assertTrue(True)\n',
+                encoding='utf-8',
+            )
+            (root / 'test_orphan_fd.py').write_text(
+                'import subprocess, sys, unittest\n'
+                'class OrphanFd(unittest.TestCase):\n'
+                '    def test_spawns_background_holder(self):\n'
+                '        subprocess.Popen([sys.executable, "-c", "import time; time.sleep(2)"])\n'
+                '        self.assertTrue(True)\n',
+                encoding='utf-8',
+            )
+            started = time.monotonic()
+            with redirect_stdout(io.StringIO()):
+                summary = q.run_producer_tests(root, workers=2)
+            self.assertTrue(summary['ok'])
+            self.assertEqual(summary['mode'], 'parallel-files')
+            self.assertEqual(summary['files'], 2)
+            self.assertEqual(summary['tests'], 2)
+            self.assertLess(time.monotonic() - started, 1.8)
+            # Failing test file fails the summary
+            (root / 'test_fail.py').write_text(
+                'import unittest\nclass Bad(unittest.TestCase):\n    def test_boom(self):\n        self.fail("boom")\n',
+                encoding='utf-8',
+            )
+            with redirect_stdout(io.StringIO()):
+                failed = q.run_producer_tests(root, workers=2)
+            self.assertFalse(failed['ok'])
+            self.assertEqual([f['file'] for f in failed['failures']], ['test_fail.py'])
+            # Nested package triggers clean serial unittest discover fallback
+            (root / 'test_fail.py').unlink()
+            pkg = root / 'nested_pkg'
+            pkg.mkdir()
+            (pkg / '__init__.py').write_text('', encoding='utf-8')
+            (pkg / 'test_nested.py').write_text(
+                'import unittest\nclass Nested(unittest.TestCase):\n    def test_ok(self):\n        self.assertTrue(True)\n',
+                encoding='utf-8',
+            )
+            with redirect_stdout(io.StringIO()):
+                fallback = q.run_producer_tests(root, workers=2)
+            self.assertTrue(fallback['ok'])
+            self.assertEqual(fallback['mode'], 'serial-package-fallback')
 
     def test_format6_qualify_sharded_and_core_only_end_to_end(self):
         import argparse
@@ -991,6 +1045,7 @@ class QualificationFormat5Tests(unittest.TestCase):
                       mock.patch.object(qualifier, 'create_environment', return_value=sys.executable),
                       mock.patch.object(qualifier, 'command', return_value=''),
                       mock.patch.object(qualifier, 'freeze_runtime_inventory', side_effect=fake_freeze),
+                      mock.patch.object(qualifier, 'installed_payload_digest', return_value='e' * 64),
                       mock.patch.object(qualifier, 'acquire_review', return_value=wheel_path),
                       mock.patch.object(qualifier, 'verify_harness'),
                       mock.patch.object(qualifier, 'run_phase', side_effect=fake_run_phase),
@@ -1016,6 +1071,8 @@ class QualificationFormat5Tests(unittest.TestCase):
         self.assertEqual(r2['installed_behavior_tests'], len(expected2))
         self.assertEqual(r1['total_budget_seconds'], qualifier.QUALIFICATION_SECONDS)
         self.assertEqual(r2['total_budget_seconds'], qualifier.QUALIFICATION_SECONDS)
+        self.assertEqual(r1['installed_payload_sha256'], 'e' * 64)
+        self.assertEqual(r2['installed_payload_sha256'], 'e' * 64)
         self.assertFalse(set(r1['behavior_test_ids']) & set(r2['behavior_test_ids']))
         self.assertEqual(sorted(r1['behavior_test_ids'] + r2['behavior_test_ids']), ids)
         # Missing selected-batch result must be rejected
@@ -1027,6 +1084,7 @@ class QualificationFormat5Tests(unittest.TestCase):
         rc, phases_c = run_case(core_only=True, batch_shard=None)
         self.assertEqual(phases_c, ['sample'])
         self.assertEqual(rc['total_budget_seconds'], qualifier.CORE_ONLY_SECONDS)
+        self.assertEqual(rc['installed_payload_sha256'], 'e' * 64)
         self.assertEqual(rc['behavior_test_ids'], [])
         self.assertIsNone(rc['batch_shard'])
 
