@@ -173,6 +173,7 @@ _UNSET = object()
 
 def _sample_report(platform: str, rows: list[dict], builds: dict, *, status: str = "passed",
                    scope: str = "complete", manifest_sha: str = "7" * 64,
+                   shared_export_sha: object = _UNSET,
                    verified_snapshot_digests: list[str] | None = None,
                    projection_binding: object = _UNSET) -> dict:
     from evaluation.w3_qualification import digest
@@ -180,7 +181,7 @@ def _sample_report(platform: str, rows: list[dict], builds: dict, *, status: str
     sample_proj = _sample_projection()
     if projection_binding is _UNSET:
         projection_binding = {"digest": digest(sample_proj), "snapshot_digest": sample_proj["snapshot_digest"]}
-    return {
+    report = {
         "schema": "sensei.code.w3-qualification-report/1",
         "product": "code-sensei",
         "qualification": 195,
@@ -213,6 +214,11 @@ def _sample_report(platform: str, rows: list[dict], builds: dict, *, status: str
         },
         "validation_errors": {} if status == "passed" else {"offline:feasible": ["synthetic_failure"]},
     }
+    if shared_export_sha is _UNSET:
+        report["shared_export_manifest_sha256"] = "6" * 64
+    elif shared_export_sha is not None:
+        report["shared_export_manifest_sha256"] = shared_export_sha
+    return report
 
 
 def _build_valid_shared_export_bundle(export_dir: Path) -> dict:
@@ -517,21 +523,23 @@ class W3QualificationTest(unittest.TestCase):
             self.assertFalse(out_rows.exists(), "Failed qualification must never leave rows file behind")
             self.assertTrue(out_report.is_file())
 
-    def test_cli_preflight_error_unlinks_stale_rows_and_proof_while_preserving_unrelated_evidence(self):
-        """discussion_r5120089859: preflight QualificationError unlinks stale targets, keeps unrelated files."""
-        from evaluation.w3_qualification import main
+    def test_cli_preflight_error_unlinks_stale_rows_report_and_proof_while_preserving_unrelated_evidence(self):
+        """discussion_r5120089859 + RS-835747: preflight failure unlinks stale rows/report/proof, keeps unrelated files."""
+        from evaluation.w3_qualification import _atomic_write_pair, main
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             stale_rows = root / "rows.json"
+            stale_report = root / "report.json"
             stale_proof = root / "proof.json"
             unrelated = root / "unrelated-immutable.json"
             stale_rows.write_text('[{"stale":true}]\n', encoding="utf-8")
+            stale_report.write_text('{"stale":true}\n', encoding="utf-8")
             stale_proof.write_text('{"stale":true}\n', encoding="utf-8")
             unrelated.write_text('{"immutable":true}\n', encoding="utf-8")
             unrelated.chmod(0o400)
 
-            # 1) Qualification preflight failure (duplicate routes) unlinks stale rows.json
+            # 1) Qualification preflight failure unlinks BOTH stale rows.json AND stale report.json
             err1 = io.StringIO()
             with redirect_stderr(err1):
                 rc1 = main([
@@ -541,13 +549,15 @@ class W3QualificationTest(unittest.TestCase):
                     "--shared-export-dir", str(root / "missing-export"),
                     "--routes", "offline,offline",
                     "--out-rows", str(stale_rows),
+                    "--out-report", str(stale_report),
                 ])
             self.assertEqual(rc1, 2)
             self.assertFalse(stale_rows.exists(), "Stale rows.json must be unlinked on preflight failure")
+            self.assertFalse(stale_report.exists(), "Stale report.json must be unlinked on preflight failure")
             self.assertTrue(stale_proof.is_file(), "Unrelated proof.json must not be touched by qualify preflight")
             self.assertEqual(unrelated.read_text(encoding="utf-8"), '{"immutable":true}\n')
 
-            # 2) --emit-proof preflight failure (missing required arguments / invalid builds) unlinks stale proof.json
+            # 2) --emit-proof preflight failure unlinks stale proof.json
             err2 = io.StringIO()
             with redirect_stderr(err2):
                 rc2 = main([
@@ -557,6 +567,24 @@ class W3QualificationTest(unittest.TestCase):
             self.assertEqual(rc2, 2)
             self.assertFalse(stale_proof.exists(), "Stale proof.json must be unlinked on emit-proof preflight failure")
             self.assertEqual(unrelated.read_text(encoding="utf-8"), '{"immutable":true}\n')
+
+            # 3) Atomic pair promotion rolls back the first target if the second os.replace fails
+            pair_a = root / "pair-a.json"
+            pair_b = root / "pair-b.json"
+            real_replace = os.replace
+            calls = {"n": 0}
+
+            def fail_second(src, dst):
+                calls["n"] += 1
+                if calls["n"] == 2:
+                    raise OSError("simulated disk error on second replace")
+                return real_replace(src, dst)
+
+            with mock.patch("evaluation.w3_qualification.os.replace", side_effect=fail_second):
+                with self.assertRaises(OSError):
+                    _atomic_write_pair([(pair_a, b"a"), (pair_b, b"b")])
+            self.assertFalse(pair_a.exists(), "Rolled-back first pair file must not survive failed second promotion")
+            self.assertFalse(pair_b.exists())
             unrelated.chmod(0o600)
 
     def test_validate_paired_row_accepts_valid_rows(self):
@@ -776,6 +804,36 @@ class W3QualificationTest(unittest.TestCase):
                            report_files=[mac_rep_path, null_proj_lin], out_proof=out_proof)
             self.assertEqual(str(ctx.exception), "report_projection_binding_mismatch")
 
+            # RS-10CC16: Missing or mismatched shared_export_manifest_sha256 across platform reports refused
+            missing_exp_lin = root / "lin-no-exp.json"
+            missing_exp_lin.write_text(json.dumps(_sample_report("linux", lin_rows, builds, shared_export_sha=None)), encoding="utf-8")
+            with self.assertRaises(QualificationError) as ctx:
+                emit_proof(builds_path=builds_path, projection_path=proj_path,
+                           rows_files=[mac_rows_path, lin_rows_path],
+                           report_files=[mac_rep_path, missing_exp_lin], out_proof=out_proof)
+            self.assertEqual(str(ctx.exception), "missing_report_shared_export_sha256")
+            self.assertFalse(out_proof.exists())
+
+            mismatch_exp_lin = root / "lin-diff-exp.json"
+            mismatch_exp_lin.write_text(json.dumps(_sample_report("linux", lin_rows, builds, shared_export_sha="5" * 64)), encoding="utf-8")
+            with self.assertRaises(QualificationError) as ctx:
+                emit_proof(builds_path=builds_path, projection_path=proj_path,
+                           rows_files=[mac_rows_path, lin_rows_path],
+                           report_files=[mac_rep_path, mismatch_exp_lin], out_proof=out_proof)
+            self.assertEqual(str(ctx.exception), "report_shared_export_mismatch")
+            self.assertFalse(out_proof.exists())
+
+            # RS-C480EB: Diagnostic single-reader projection (other readers unverified) refused by emit_proof
+            diag_proj = copy.deepcopy(projection)
+            diag_proj["readers"]["review-sensei"] = "unverified"
+            diag_proj_path = root / "diag-projection.json"
+            diag_proj_path.write_text(json.dumps(diag_proj), encoding="utf-8")
+            with self.assertRaises(QualificationError) as ctx:
+                emit_proof(builds_path=builds_path, projection_path=diag_proj_path,
+                           rows_files=[mac_rows_path, lin_rows_path],
+                           report_files=[mac_rep_path, lin_rep_path], out_proof=out_proof)
+            self.assertEqual(str(ctx.exception), "invalid_projection_document")
+
             # G4: Swapped platform labels between report and rows refused
             swapped_rep = root / "swapped-plat-rep.json"
             swapped_rep.write_text(json.dumps(_sample_report("linux", mac_rows, builds)), encoding="utf-8")
@@ -983,6 +1041,78 @@ class W3QualificationTest(unittest.TestCase):
                 w3_trial._verify_shared_export_bundle(raw_pol_dir, root / "scratch-rp")
             self.assertEqual(str(rp.exception), "shared_export_mixed_policy_digest")
 
+            # 6) RS-F9F658: Unsafe repository IDs (path traversal / slash / dotdot) refused BEFORE any copy/delete
+            for bad_id in ("../outside", "a/b", ".."):
+                with self.subTest(bad_repo_id=bad_id):
+                    unsafe_id_dir = root / f"unsafe-id-{abs(hash(bad_id))}"
+                    shutil.copytree(export_dir, unsafe_id_dir)
+                    g = json.loads((unsafe_id_dir / "grant.json").read_bytes())
+                    g["repositories"].append({"id": bad_id, "commit": "1" * 40, "tree": "2" * 40})
+                    raw_g2 = w3_trial.canonical(g)
+                    (unsafe_id_dir / "grant.json").write_bytes(raw_g2)
+                    r = json.loads((unsafe_id_dir / "roots.json").read_bytes())
+                    r[bad_id] = "repos/app"
+                    raw_r2 = w3_trial.canonical(r)
+                    (unsafe_id_dir / "roots.json").write_bytes(raw_r2)
+                    m = json.loads((unsafe_id_dir / "manifest.json").read_bytes())
+                    m["repositories"] = g["repositories"]
+                    m["files"]["grant.json"] = w3_trial.sha256_bytes(raw_g2)
+                    m["files"]["roots.json"] = w3_trial.sha256_bytes(raw_r2)
+                    (unsafe_id_dir / "manifest.json").write_bytes(w3_trial.canonical(m))
+                    with (
+                        mock.patch.object(shutil, "copytree", side_effect=AssertionError("must not copy")),
+                        mock.patch.object(shutil, "rmtree", side_effect=AssertionError("must not delete")),
+                    ):
+                        with self.assertRaises(QualificationError) as qexc:
+                            w3_qualification._validate_shared_export_dir(unsafe_id_dir)
+                        self.assertEqual(str(qexc.exception), "shared_export_unsafe_repo_id")
+                        with self.assertRaises(RuntimeError) as texc:
+                            w3_trial._verify_shared_export_bundle(unsafe_id_dir, root / "scratch-unsafe-id")
+                        self.assertEqual(str(texc.exception), "shared_export_unsafe_repo_id")
+
+            # 7) RS-D1B0A0: Undeclared sibling symlink in repos/ is NEVER copied or dereferenced during staging;
+            #    symlink or FIFO inside a declared repo root is rejected during _copy_regular_tree walk!
+            sib_dir = root / "sibling-symlink-bundle"
+            shutil.copytree(export_dir, sib_dir)
+            (sib_dir / "repos" / "undeclared_evil_link").symlink_to(root / "nonexistent-target")
+            val_sib = w3_qualification._validate_shared_export_dir(sib_dir)
+            staged_sib = w3_qualification._stage_immutable_shared_export(val_sib, root / "staged-sib")
+            self.assertEqual({p.name for p in (staged_sib / "repos").iterdir()}, {"app"})
+            self.assertFalse((staged_sib / "repos" / "undeclared_evil_link").exists())
+
+            sym_in_repo = root / "sym-in-repo"
+            shutil.copytree(export_dir / "repos" / "app", sym_in_repo)
+            (sym_in_repo / "escape.py").symlink_to(root / "nonexistent-target")
+            with self.assertRaises(QualificationError) as ce:
+                w3_qualification._copy_regular_tree(sym_in_repo, root / "dst-sym")
+            self.assertEqual(str(ce.exception), "shared_export_symlink_refused")
+
+            fifo_in_repo = root / "fifo-in-repo"
+            shutil.copytree(export_dir / "repos" / "app", fifo_in_repo)
+            os.mkfifo(fifo_in_repo / "pipe.fifo")
+            with self.assertRaises(QualificationError) as fe:
+                w3_qualification._copy_regular_tree(fifo_in_repo, root / "dst-fifo")
+            self.assertEqual(str(fe.exception), "shared_export_special_file_refused")
+
+            # 8) RS-C480EB: Single-product diagnostic export (only code-sensei verified) accepted by
+            #    _validate_shared_export_dir with all_readers_verified=False
+            diag_dir = root / "diag-export"
+            shutil.copytree(export_dir, diag_dir)
+            diag_p = json.loads((diag_dir / "projection.json").read_bytes())
+            diag_p["readers"] = {
+                "code-sensei": "verified", "manager-sensei": "unverified",
+                "qa-sensei": "unverified", "review-sensei": "unverified",
+            }
+            raw_dp = w3_trial.canonical(diag_p)
+            (diag_dir / "projection.json").write_bytes(raw_dp)
+            mf_dp = json.loads((diag_dir / "manifest.json").read_bytes())
+            mf_dp["files"]["projection.json"] = w3_trial.sha256_bytes(raw_dp)
+            (diag_dir / "manifest.json").write_bytes(w3_trial.canonical(mf_dp))
+            diag_val = w3_qualification._validate_shared_export_dir(diag_dir)
+            self.assertFalse(diag_val["all_readers_verified"])
+            diag_ver = w3_trial._verify_shared_export_bundle(diag_dir, root / "scratch-diag")
+            self.assertFalse(diag_ver["all_readers_verified"])
+
     def test_g4_native_architecture_repair_artifacts_and_section8_matched_work_unit(self):
         """G4: native architecture request/report/evidence bind to architecture_repair.prepare (9 vs 3 held) + Section 8."""
         from code_sensei.architecture_repair import prepare as native_prepare
@@ -1025,23 +1155,20 @@ class W3QualificationTest(unittest.TestCase):
             partial_view = native_prepare(partial_args, dispatch=False)
             self.assertEqual(partial_view["retry_feasibility"]["decision"], "partial")
 
-            # Section 8 matched work unit measurements: real non-negative ints, zero regressions!
+            # RS-EBCBD1: Section 8 metrics come directly from real _plan_service_context execution (no synthetic microbenchmark).
+            self.assertFalse(hasattr(w3_trial, "_measure_matched_work_unit"))
             svc_commit = pins_by_repo["service"]["commit"]
-            for route in ("offline", "api"):
-                st_wall, st_peak, st_disk = w3_trial._measure_matched_work_unit(
-                    repos["service"], svc_commit, route=route, selected=False, unit_root=root / f"u-st-{route}",
-                )
-                in_wall, in_peak, in_disk = w3_trial._measure_matched_work_unit(
-                    repos["service"], svc_commit, route=route, selected=True, unit_root=root / f"u-in-{route}",
-                )
-                for val in (st_wall, st_peak, st_disk, in_wall, in_peak, in_disk):
-                    self.assertIs(type(val), int)
-                    self.assertGreaterEqual(val, 0)
-                self.assertGreater(st_peak, 0)
-                self.assertGreater(st_disk, 0)
-                self.assertLessEqual(in_disk, st_disk)
-                self.assertLessEqual(in_peak, st_peak)
-                self.assertLessEqual(in_wall, st_wall)
+            svc_tree = pins_by_repo["service"]["tree"]
+            bundle_dir = root / "real-ctx-bundle"
+            plan_res = w3_trial._plan_service_context(
+                repos["service"], svc_commit, svc_tree,
+                route="offline", selected=False, core_bundle=None,
+                verify_core_snapshot=False, materialize_dir=bundle_dir,
+            )
+            self.assertEqual(plan_res["explained"]["status"], "ready")
+            self.assertTrue((bundle_dir / "manifest.json").is_file())
+            self.assertTrue((bundle_dir / "stage-wire.bin").is_file())
+            self.assertGreater(sum(p.stat().st_size for p in bundle_dir.rglob("*") if p.is_file()), 0)
 
     def test_dropping_each_required_pin_refuses_before_first_effect_on_offline_and_api(self):
         """discussion_r5120089861: dropping any single pin refuses from entry BEFORE first call/test/write/send."""
@@ -1087,10 +1214,11 @@ class W3QualificationTest(unittest.TestCase):
                         self.assertEqual(res["restart"], {"dispatches": 0, "charges": 0, "tests": 0, "approvals": 0, "writes": 0})
 
     def test_installed_core_linux_workflow_preserves_redacted_failure_summary_only_on_failure(self):
-        """discussion_r5119819557: keep job red, upload redacted failure summary on failure, never upload failed evidence."""
+        """discussion_r5119819557 + RS-C480EB + RS-04C2EB: closed enums only, real compare.py export, bumped Core SHA."""
         workflow_path = Path(__file__).resolve().parents[1] / ".github" / "workflows" / "installed-core-linux.yml"
         workflow = yaml.safe_load(workflow_path.read_text(encoding="utf-8"))
         job = workflow["jobs"]["w3-qualification-linux"]
+        self.assertEqual(job["env"]["W3_CORE_REVISION"], "29ac51b45f10df0bb85e85c0f60afc1d04f3a034")
         steps = job["steps"]
 
         evidence_steps = [s for s in steps if s.get("with", {}).get("name") == "w3-linux-evidence"]
@@ -1109,6 +1237,12 @@ class W3QualificationTest(unittest.TestCase):
         run_step = next(s for s in steps if "run_w3_linux.py" in s.get("run", ""))
         script = run_step["run"]
         self.assertIn("--shared-export-dir", script)
+        self.assertIn("evaluation/snapshots/compare.py", script)
+        self.assertIn('"unverified"', script)
+        self.assertNotIn('"manager-sensei": "verified"', script)
+        self.assertIn("_ALLOWED_PHASES", script)
+        self.assertIn("_ALLOWED_REASONS", script)
+        self.assertIn("report_validation_error_count", script)
         self.assertIn("failure-summary.json", script)
         self.assertIn("shutil.rmtree(out_dir, ignore_errors=True)", script)
         self.assertIn("raise SystemExit(1)", script)

@@ -105,7 +105,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
-      W3_CORE_REVISION: b088ae6fc8b23775e56530b80e08aa206ad2cb01
+      W3_CORE_REVISION: 29ac51b45f10df0bb85e85c0f60afc1d04f3a034
       CODE_REVISION: ${{ github.event.pull_request.head.sha }}
       PYTHONDONTWRITEBYTECODE: '1'
     steps:
@@ -208,147 +208,125 @@ jobs:
           from tempfile import TemporaryFile
 
           _BUILD_WHEEL = "from setuptools.build_meta import build_wheel; import sys; build_wheel(sys.argv[1])"
-          _G1_EXPORT_HELPER = r'''
-          import hashlib, json, os, subprocess, sys
+          _G1_DIAGNOSTIC_EXPORT = r'''
+          import hashlib, importlib.util, json, os, sys
           from pathlib import Path
-          from sensei_core.artifacts.projection import project_graphs
+          from tempfile import TemporaryDirectory
+          from code_sensei.core_snapshot import verify_snapshot as code_verify
           from sensei_core.artifacts.wire import canonical
-          from sensei_core.knowledge.index import Grant, index
 
-          out = Path(sys.argv[1]).resolve()
+          compare_path = Path(sys.argv[1]).resolve()
+          out = Path(sys.argv[2]).resolve()
           out.mkdir(mode=0o700, parents=True, exist_ok=True)
-          app = out / "repos" / "app"
-          app.mkdir(parents=True)
-          sources = {
-              "gateway.py": "from service import fetch\ndef request():\n    return fetch()\n",
-              "service.py": "from client import send\ndef fetch():\n    return send()\n",
-              "client.py": "def send():\n    return 17\n",
-              "test_gateway.py": "from gateway import request\ndef test_request():\n    assert request() == 17\n",
-              "policy.txt": "Only the client owns retries. Total attempt ceiling is three.\n",
-          }
-          env = {
-              "PATH": os.environ["PATH"], "LC_ALL": "C",
-              "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
-              "GIT_ALLOW_PROTOCOL": "", "GIT_NO_LAZY_FETCH": "1",
-              "GIT_AUTHOR_NAME": "Fixture", "GIT_COMMITTER_NAME": "Fixture",
-              "GIT_AUTHOR_EMAIL": "fixture@example.invalid", "GIT_COMMITTER_EMAIL": "fixture@example.invalid",
-              "GIT_AUTHOR_DATE": "1700000000 +0000", "GIT_COMMITTER_DATE": "1700000000 +0000",
-          }
-          def git(*args):
-              return subprocess.run(
-                  ["git", "-C", str(app), "-c", "core.hooksPath=" + os.devnull, *args],
-                  check=True, capture_output=True, text=True, env=env, timeout=20,
-              ).stdout.strip()
-          git("init", "-q", "--template=", "--object-format=sha1", "-b", "main")
-          for name, body in sources.items():
-              (app / name).write_bytes(body.encode("utf-8"))
-          (app / "excluded.py").write_text("def private_symbol(): pass\n", encoding="utf-8")
-          git("add", "--", ".")
-          git("commit", "-q", "-m", "Independent snapshot fixture")
-          commit = git("rev-parse", "HEAD")
-          tree = git("rev-parse", "HEAD^{tree}")
-          paths = {"app": sorted(sources)}
-          baseline = {
-              "schema": "architecture-baseline/v1",
-              "project_id": "sensei-shared-projection",
-              "revision": "shared-v1",
-              "approved_by": "Architecture Board",
-              "repositories": [{"repo_id": "app", "default_ref": "refs/heads/main"}],
-              "modules": [{"repo_id": "app", "module_id": "app", "paths": ["*.py"]}],
-              "rules": [],
-              "exceptions": [],
-          }
-          policy_digest = hashlib.sha256(canonical(baseline)).hexdigest()
-          raw_policy_digest = hashlib.sha256(sources["policy.txt"].encode("utf-8")).hexdigest()
-          scope_digest = hashlib.sha256(canonical(paths)).hexdigest()
-          grant = {
-              "producer": "sensei-core",
-              "extractor": "python-ast.v1",
-              "repositories": [{"id": "app", "commit": commit, "tree": tree}],
-              "paths": paths,
-              "scope_digest": scope_digest,
-              "policy_digest": policy_digest,
-          }
-          cache = Path(sys.argv[2]).resolve()
-          cache.mkdir(mode=0o700, parents=True, exist_ok=True)
-          res = index(str(app), commit=commit, tree=tree,
-                      grant=Grant("reader-demo", "app", policy_digest, tuple(paths["app"])),
-                      cache_parent=cache)
-          record = project_graphs({"app": res.graph}, grant=grant, roots={"app": str(app)})
-          grant["snapshot_digest"] = record["digest"]
-          projection = {
-              "evidence": "installed_offline",
-              "extractions": 1,
-              "readers": {
-                  "code-sensei": "verified",
-                  "manager-sensei": "verified",
-                  "qa-sensei": "verified",
-                  "review-sensei": "verified",
-              },
-              "snapshot_digest": record["digest"],
-          }
-          roots_rel = {"app": "repos/app"}
-          payloads = {
-              "baseline.json": canonical(baseline),
-              "grant.json": canonical(grant),
-              "projection.json": canonical(projection),
-              "roots.json": canonical(roots_rel),
-              "snapshot.json": canonical(record),
-          }
-          files_map = {}
-          for rel, raw in payloads.items():
-              (out / rel).write_bytes(raw)
-              files_map[rel] = hashlib.sha256(raw).hexdigest()
-          manifest = {
-              "schema": "sensei.shared-projection-export/1",
-              "snapshot_digest": record["digest"],
-              "policy_digest": policy_digest,
-              "raw_policy_digest": raw_policy_digest,
-              "scope_digest": scope_digest,
-              "repositories": grant["repositories"],
-              "files": files_map,
-              "repos_relpath": "repos",
-          }
-          (out / "manifest.json").write_bytes(canonical(manifest))
+          repos_dir = out / "repos"
+          repos_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+
+          spec = importlib.util.spec_from_file_location("_core_compare", compare_path)
+          mod = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(mod)
+
+          with TemporaryDirectory(prefix="w3-ci-export-work-") as wd:
+              work_root = Path(wd).resolve()
+              record, grant, roots, _graphs, baseline = mod.fixture(
+                  work_root,
+                  single_repository=True,
+                  repos_dir=repos_dir,
+                  cache_parent=work_root / "cache",
+                  include_baseline=True,
+              )
+              code_res = mod.exercise(code_verify, record, grant, roots)
+              if not code_res.get("passed") or code_res["results"].get("allowed") != "verified":
+                  raise SystemExit("code_reader_failed")
+              # Single-product Linux CI only installs Code + Core; never fabricate verified status for other products.
+              readers = {name: ("verified" if name == "code-sensei" else "unverified") for name in sorted(mod.READERS)}
+              projection = {
+                  "evidence": "installed_offline",
+                  "extractions": 1,
+                  "readers": readers,
+                  "snapshot_digest": record["digest"],
+              }
+              roots_rel = {rid: f"repos/{rid}" for rid in sorted(roots)}
+              payloads = {
+                  "baseline.json": canonical(baseline),
+                  "grant.json": canonical(grant),
+                  "projection.json": canonical(projection),
+                  "roots.json": canonical(roots_rel),
+                  "snapshot.json": canonical(record),
+              }
+              files_map = {}
+              for rel, raw in payloads.items():
+                  (out / rel).write_bytes(raw)
+                  files_map[rel] = hashlib.sha256(raw).hexdigest()
+              manifest = {
+                  "schema": mod.EXPORT_SCHEMA,
+                  "snapshot_digest": record["digest"],
+                  "policy_digest": grant["policy_digest"],
+                  "raw_policy_digest": mod.RAW_POLICY_DIGEST,
+                  "scope_digest": grant["scope_digest"],
+                  "repositories": grant["repositories"],
+                  "files": files_map,
+                  "repos_relpath": "repos",
+              }
+              (out / "manifest.json").write_bytes(canonical(manifest))
           '''
+          _ALLOWED_PHASES = frozenset({
+              "preflight", "archive_sources", "build_wheels", "scenario_generation",
+              "export_shared_bundle", "qualification", "promote_evidence",
+          })
+          _ALLOWED_REASONS = frozenset({
+              "archive_failed", "wheel_build_failed", "wheel_metadata_failed",
+              "scenario_generation_failed", "shared_export_failed", "qualification_failed",
+              "qualification_preflight_failed", "qualification_report_not_passed",
+              "evidence_promotion_failed", "unexpected_error",
+          })
+          _ALLOWED_REPORT_STATUSES = frozenset({"passed", "failed", "unverified"})
+          _ALLOWED_REPORT_SCOPES = frozenset({"complete", "subset"})
 
 
-          def _run(args, *, env, cwd, timeout):
+          class _StepFailure(RuntimeError):
+              def __init__(self, reason_code: str):
+                  super().__init__(reason_code)
+                  self.reason_code = reason_code if reason_code in _ALLOWED_REASONS else "unexpected_error"
+
+
+          def _run(args, *, env, cwd, timeout, reason_code: str):
               res = subprocess.run(args, env=env, cwd=cwd, check=False, timeout=timeout, stdout=sys.stderr, stderr=sys.stderr)
               if res.returncode != 0:
-                  raise RuntimeError(f"command_failed_{res.returncode}")
+                  raise _StepFailure(reason_code)
 
 
           def _archive(checkout: Path, revision: str, target: Path, env: dict):
               target.mkdir(parents=True)
               with TemporaryFile() as payload:
-                  subprocess.run(
+                  res = subprocess.run(
                       ["git", "archive", "--format=tar", revision],
-                      stdout=payload, stderr=subprocess.DEVNULL, cwd=checkout, env=env, check=True, timeout=30,
+                      stdout=payload, stderr=subprocess.DEVNULL, cwd=checkout, env=env, check=False, timeout=30,
                   )
+                  if res.returncode != 0:
+                      raise _StepFailure("archive_failed")
                   payload.seek(0)
                   with tarfile.open(fileobj=payload, mode="r:") as archive:
                       archive.extractall(target, filter="data")
 
 
           def _make_env(root: Path, lock: Path, wheelhouse: Path, env: dict) -> Path:
-              _run([sys.executable, "-I", "-B", "-m", "venv", str(root)], env=env, cwd=root.parent, timeout=60)
+              _run([sys.executable, "-I", "-B", "-m", "venv", str(root)], env=env, cwd=root.parent, timeout=60, reason_code="wheel_build_failed")
               py = root / "bin" / "python"
               _run(
                   [str(py), "-I", "-B", "-m", "pip", "--isolated", "--disable-pip-version-check", "install",
                    "--no-index", "--no-cache-dir", "--only-binary=:all:", "--no-deps", "--require-hashes",
                    "--find-links", str(wheelhouse), "--requirement", str(lock)],
-                  env=env, cwd=root, timeout=90,
+                  env=env, cwd=root, timeout=90, reason_code="wheel_build_failed",
               )
               return py
 
 
           def _build_wheel(py: Path, source: Path, out_dir: Path, prefix: str, env: dict) -> Path:
               out_dir.mkdir(parents=True)
-              _run([str(py), "-I", "-B", "-c", _BUILD_WHEEL, str(out_dir)], env=env, cwd=source, timeout=120)
+              _run([str(py), "-I", "-B", "-c", _BUILD_WHEEL, str(out_dir)], env=env, cwd=source, timeout=120, reason_code="wheel_build_failed")
               wheels = [p for p in out_dir.iterdir() if p.is_file() and p.name.startswith(prefix + "-") and p.suffix == ".whl"]
               if len(wheels) != 1:
-                  raise RuntimeError(f"unexpected_wheels_{prefix}")
+                  raise _StepFailure("wheel_build_failed")
               return wheels[0]
 
 
@@ -364,18 +342,21 @@ jobs:
                                   break
                           break
               if not version:
-                  raise RuntimeError("missing_wheel_version")
+                  raise _StepFailure("wheel_metadata_failed")
               return version, sha
 
 
           def _write_failure_summary(fail_dir: Path, *, core_rev: str, code_rev: str, phase: str,
                                      reason: str, report_path: Path | None = None) -> None:
+              """RS-04C2EB: Emit strictly closed enums and bounded integer counts only."""
               fail_dir.mkdir(parents=True, exist_ok=True)
+              safe_phase = phase if phase in _ALLOWED_PHASES else "preflight"
+              safe_reason = reason if reason in _ALLOWED_REASONS else "unexpected_error"
               summary = {
                   "schema": "sensei.code.w3-linux-failure-summary/1",
                   "status": "failed",
-                  "phase": phase,
-                  "reason": reason,
+                  "phase": safe_phase,
+                  "reason": safe_reason,
                   "core_revision": core_rev,
                   "code_revision": code_rev,
               }
@@ -383,10 +364,18 @@ jobs:
                   try:
                       rep = json.loads(report_path.read_text(encoding="utf-8"))
                       if isinstance(rep, dict):
-                          for key in ("status", "qualification_scope", "row_count", "routes_verified",
-                                      "scenarios_verified", "validation_errors"):
-                              if key in rep:
-                                  summary[f"report_{key}"] = rep[key]
+                          rep_status = rep.get("status")
+                          if isinstance(rep_status, str) and rep_status in _ALLOWED_REPORT_STATUSES:
+                              summary["report_status"] = rep_status
+                          rep_scope = rep.get("qualification_scope")
+                          if isinstance(rep_scope, str) and rep_scope in _ALLOWED_REPORT_SCOPES:
+                              summary["report_qualification_scope"] = rep_scope
+                          row_count = rep.get("row_count")
+                          if type(row_count) is int and 0 <= row_count <= 512:
+                              summary["report_row_count"] = row_count
+                          val_errors = rep.get("validation_errors")
+                          if isinstance(val_errors, dict):
+                              summary["report_validation_error_count"] = min(len(val_errors), 512)
                   except Exception:
                       pass
               (fail_dir / "failure-summary.json").write_text(
@@ -448,22 +437,29 @@ jobs:
                   _run(
                       [str(core_py), "-I", "-B", "-m", "pip", "--isolated", "--disable-pip-version-check", "install",
                        "--no-index", "--no-cache-dir", "--no-deps", str(core_whl)],
-                      env=env, cwd=core_src, timeout=45,
+                      env=env, cwd=core_src, timeout=45, reason_code="wheel_build_failed",
                   )
 
                   phase = "scenario_generation"
                   scenario_dir = scratch / "scenario"
                   _run(
                       [str(core_py), "-B", "-m", "evaluation.integration.scenario", "--out", str(scenario_dir)],
-                      env=env, cwd=core_src, timeout=60,
+                      env=env, cwd=core_src, timeout=60, reason_code="scenario_generation_failed",
                   )
 
                   phase = "export_shared_bundle"
+                  export_py = _make_env(scratch / "export-env", code_src / "requirements-dev.lock", wheelhouse, env)
+                  _run(
+                      [str(export_py), "-I", "-B", "-m", "pip", "--isolated", "--disable-pip-version-check", "install",
+                       "--no-index", "--no-cache-dir", "--no-deps", str(core_whl), str(code_whl)],
+                      env=env, cwd=core_src, timeout=45, reason_code="shared_export_failed",
+                  )
                   shared_export_dir = scratch / "shared-export"
                   _run(
-                      [str(core_py), "-I", "-B", "-c", _G1_EXPORT_HELPER,
-                       str(shared_export_dir), str(scratch / "shared-export-cache")],
-                      env=env, cwd=core_src, timeout=60,
+                      [str(export_py), "-I", "-B", "-c", _G1_DIAGNOSTIC_EXPORT,
+                       str(core_src / "evaluation/snapshots/compare.py"),
+                       str(shared_export_dir)],
+                      env=env, cwd=core_src, timeout=60, reason_code="shared_export_failed",
                   )
 
                   phase = "qualification"
@@ -477,22 +473,17 @@ jobs:
                        "--routes", "offline,api",
                        "--out-rows", str(rows_stage),
                        "--out-report", str(report_stage)],
-                      env=env, cwd=code_src, timeout=600, capture_output=True, text=True,
+                      env=env, cwd=code_src, timeout=600, stdout=sys.stderr, stderr=sys.stderr,
                   )
+                  if qual_res.returncode == 2:
+                      raise _StepFailure("qualification_preflight_failed")
                   if qual_res.returncode != 0:
-                      reason = f"qualification_exit_{qual_res.returncode}"
-                      try:
-                          err_doc = json.loads(qual_res.stderr.strip().splitlines()[-1])
-                          if isinstance(err_doc, dict) and isinstance(err_doc.get("reason"), str):
-                              reason = err_doc["reason"]
-                      except Exception:
-                          pass
-                      raise RuntimeError(reason)
+                      raise _StepFailure("qualification_failed")
 
                   phase = "promote_evidence"
                   report = json.loads(report_stage.read_text(encoding="utf-8"))
                   if report.get("status") != "passed" or not rows_stage.is_file():
-                      raise RuntimeError("qualification_report_not_passed")
+                      raise _StepFailure("qualification_report_not_passed")
 
                   shutil.copyfile(rows_stage, out_dir / "code-rows-linux.json")
                   shutil.copyfile(report_stage, out_dir / "code-report-linux.json")
@@ -518,10 +509,10 @@ jobs:
               except Exception as exc:
                   # Never leave failed rows or stale successes in the evidence directory.
                   shutil.rmtree(out_dir, ignore_errors=True)
-                  reason = str(exc) if isinstance(exc, RuntimeError) and str(exc) else type(exc).__name__
+                  reason_code = exc.reason_code if isinstance(exc, _StepFailure) else "unexpected_error"
                   _write_failure_summary(
                       fail_dir, core_rev=core_rev, code_rev=code_rev,
-                      phase=phase, reason=reason, report_path=report_stage,
+                      phase=phase, reason=reason_code, report_path=report_stage,
                   )
                   raise SystemExit(1) from None
 

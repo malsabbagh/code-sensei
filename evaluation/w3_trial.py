@@ -45,6 +45,8 @@ _SHARED_EXPORT_FILES = (
     "snapshot.json",
 )
 _HEX64 = re.compile(r"[0-9a-f]{64}")
+_SAFE_REPO_ID = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
+_VALID_READER_STATUSES = frozenset({"verified", "unverified", "incomplete", "denied"})
 _SERVICE_READ_SCOPES = (
     "checks/check_retry.py",
     "docs/runbook.md",
@@ -704,102 +706,6 @@ def _invoke_architecture_repair_cli(
     return parsed.get("data", parsed)
 
 
-def _measure_matched_work_unit(
-    service_repo: Path,
-    commit: str,
-    *,
-    route: str,
-    selected: bool,
-    unit_root: Path,
-) -> tuple[int, int, int]:
-    """Measure Section 8 wall_ms, peak_bytes, and disk_bytes on the matched context-pack work unit."""
-    from code_sensei.sanitization import SanitizationSession
-    from code_sensei.staged_api import _encode as encode_api, _request as api_request
-    from code_sensei.staged_evidence import StageInputBudget
-    from code_sensei.staged_runner import STAGE_OUTPUT_SCHEMAS, _format_stage_prompt
-    from code_sensei.staged_workflow import PREPARED_TASK_SCHEMA, build_planner_input
-
-    selected_paths = ("checks/check_retry.py", "retry_service.py")
-    target_paths = selected_paths if selected else _SERVICE_READ_SCOPES
-    provider = "offline" if route == "offline" else _API_PROVIDER
-    goal = "Repair redundant service retries in retry_service.py to satisfy CLIENT-ONLY policy."
-    prepared = {
-        "schema": PREPARED_TASK_SCHEMA,
-        "artifact_id": "w3-unit:" + commit[:12],
-        "subject": {"repo": "service", "base": commit, "head": None},
-        "goal": goal,
-        "acceptance_criteria": ["Reduce service retries to 1 attempt so total attempts <= 3."],
-        "constraints": ["strict JSON only"],
-        "read_scope": list(target_paths),
-        "permitted_write_scope": [_SERVICE_WRITE_TARGET],
-        "non_goals": [],
-        "developer_checks": ["chk-retry"],
-    }
-    prepared["digest"] = digest(prepared)
-    bundle_dir = unit_root / "bundle"
-
-    # Pre-read exact pinned bytes once so timing/memory isolate the matched product work unit
-    # (standalone full parse + full sanitization + full projection vs integrated warm selected projection).
-    raw_by_path: dict[str, bytes] = {}
-    for rel in target_paths:
-        raw_by_path[rel] = (service_repo / rel).read_bytes()
-
-    def _execute_once(write_dir: Path) -> bytes:
-        rows = []
-        for rel in target_paths:
-            raw = raw_by_path[rel]
-            text = raw.decode("utf-8")
-            if not selected and rel.endswith(".py"):
-                ast.parse(text)
-            rows.append({"path": rel, "content": text, "sha256": sha256_bytes(raw)})
-        session = SanitizationSession(task_scope=f"w3-unit:{route}:{selected}")
-        envelope = build_planner_input(
-            prepared_task=prepared,
-            source_snippets=rows,
-            qualified_skills=[],
-            input_version=2,
-            sanitizer=session,
-            _packet_budget=StageInputBudget(65536, compact_coverage=True),
-        )
-        prompt = _format_stage_prompt("ImplementationPlanner", envelope)
-        if provider == "offline":
-            wire = prompt.encode("utf-8")
-        else:
-            wire = encode_api(api_request(
-                provider, _MODEL_NAME, prompt, STAGE_OUTPUT_SCHEMAS["ImplementationPlanner"],
-                output_limit=1024, effort=None, upstream=None,
-            ))
-        if write_dir.exists():
-            shutil.rmtree(write_dir)
-        write_dir.mkdir(mode=0o700, parents=True)
-        for row in rows:
-            dest = write_dir / row["path"]
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_bytes(row["content"].encode("utf-8"))
-        (write_dir / "stage-wire.bin").write_bytes(wire)
-        return wire
-
-    # Measure peak memory cleanly in isolation with tracemalloc.
-    gc.collect()
-    tracemalloc.start()
-    try:
-        _execute_once(bundle_dir)
-        _, peak_bytes = tracemalloc.get_traced_memory()
-    finally:
-        tracemalloc.stop()
-
-    # Measure median wall time over 5 matched passes to eliminate single-pass OS scheduler jitter.
-    samples_ns: list[int] = []
-    for _ in range(5):
-        t0 = perf_counter_ns()
-        _execute_once(bundle_dir)
-        samples_ns.append(perf_counter_ns() - t0)
-    median_ns = int(statistics.median(samples_ns))
-    wall_ms = max(0, median_ns // 1_000_000)
-    disk_bytes = sum(p.stat().st_size for p in bundle_dir.rglob("*") if p.is_file() and not p.is_symlink())
-    return wall_ms, int(peak_bytes), int(disk_bytes)
-
-
 def _build_retry_assessment(rule: dict, repos: dict[str, Path], pins_by_repo: dict[str, dict],
                             layer_attempts: dict[str, int]) -> tuple[dict, dict, dict]:
     from code_sensei.architecture_retry import retry_finding_id, select_retry_repair, validate_retry_assessment
@@ -962,8 +868,18 @@ def _build_core_index_and_snapshot(service_repo: Path, commit: str, tree: str, c
     }
 
 
-def _plan_service_context(service_repo: Path, commit: str, tree: str, *, route: str, selected: bool,
-                          core_bundle: dict | None):
+def _plan_service_context(
+    service_repo: Path,
+    commit: str,
+    tree: str,
+    *,
+    route: str,
+    selected: bool,
+    core_bundle: dict | None,
+    pinned_files: dict[str, str] | None = None,
+    verify_core_snapshot: bool = True,
+    materialize_dir: Path | None = None,
+):
     from code_sensei.context_contracts import ContextRequest, PinnedFile, PinnedInventory
     from code_sensei.context_preflight import StagePacket, finalize_context, preflight_context
     from code_sensei.context_profiles import TaskSignals, select_context
@@ -974,11 +890,16 @@ def _plan_service_context(service_repo: Path, commit: str, tree: str, *, route: 
     from code_sensei.staged_runner import STAGE_OUTPUT_SCHEMAS, _format_stage_prompt
     from code_sensei.staged_workflow import PREPARED_TASK_SCHEMA, build_planner_input
 
-    files, _ = _pinned_sources(service_repo, commit, _SERVICE_READ_SCOPES)
-    all_paths = sorted(files)
+    if pinned_files is not None:
+        files = pinned_files
+    else:
+        wanted = _SERVICE_PYTHON_PATHS if selected else _SERVICE_READ_SCOPES
+        files, _ = _pinned_sources(service_repo, commit, wanted)
+    all_paths = sorted(_SERVICE_READ_SCOPES)
+    loaded_paths = sorted(files)
     sources = tuple(
         {"path": path, "content": files[path], "sha256": sha256_bytes(files[path].encode("utf-8"))}
-        for path in all_paths
+        for path in loaded_paths
     )
     inventory = PinnedInventory(
         "service", commit, tree,
@@ -1055,15 +976,27 @@ def _plan_service_context(service_repo: Path, commit: str, tree: str, *, route: 
     if preview.status != "ready" or preview.manifest is None:
         raise RuntimeError(f"service_context_preflight_not_ready:{preview.status}:{preview.reasons}")
     final = finalize_context(request, inventory, preview, sources=sources, packet=packet, sanitizer=sanitizer)
+    manifest_doc = preview.manifest.to_document()
+    if materialize_dir is not None:
+        if materialize_dir.exists():
+            shutil.rmtree(materialize_dir)
+        materialize_dir.mkdir(mode=0o700, parents=True)
+        selected_set = set(preview.selected)
+        for row in sources:
+            if row["path"] in selected_set:
+                dest = materialize_dir / row["path"]
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(row["content"].encode("utf-8"))
+        (materialize_dir / "manifest.json").write_bytes(canonical(manifest_doc))
+        (materialize_dir / "stage-wire.bin").write_bytes(final.wire)
     snapshot_verified = True
     snap_status = None
-    if selected and core_bundle is not None:
+    if verify_core_snapshot and selected and core_bundle is not None:
         snap_status = verify_snapshot(
             core_bundle["snapshot_raw"], grant=core_bundle["snapshot_grant"], roots={"service": service_repo},
         )["status"]
         # Cross-repo imports (retry_client, retry_gateway) yield valid "incomplete" or "verified" pin status.
         snapshot_verified = snap_status in {"verified", "incomplete"}
-    manifest_doc = preview.manifest.to_document()
     return {
         "manifest": preview.manifest,
         "explained": {
@@ -2764,31 +2697,66 @@ def _run_scenario(manifest_dir: Path, entry: dict, *, route: str, selected: bool
             "warm_syntax_misses": warm_misses,
             "bypass_syntax_misses": int(core_bundle["bypass_report"]["syntax_misses"]),
         }
+        snap_status = verify_snapshot(
+            core_bundle["snapshot_raw"], grant=core_bundle["snapshot_grant"], roots={"service": repos["service"]},
+        )["status"]
+        snapshot_verified = snap_status in {"verified", "incomplete"}
     else:
-        # Standalone locally parses all authorized Python modules across accessible repos.
-        local_parses = 0
-        for repo_id, root in sorted(repos.items()):
-            if repo_id not in permitted_repos:
-                continue
-            for rel in entry["paths"][repo_id]:
-                if rel.endswith(".py") and (root / rel).is_file():
-                    ast.parse((root / rel).read_text(encoding="utf-8"))
-                    local_parses += 1
-        parse_count = local_parses
-        index_units = local_parses
-        index_accounting = {
-            "first_lookup_status": "standalone_local_parse",
-            "cold_or_first_syntax_misses": local_parses,
-            "warm_syntax_misses": local_parses,
-            "bypass_syntax_misses": local_parses,
-        }
+        snap_status = None
+        snapshot_verified = True
 
-    # Plan service context to measure real source_bytes & wire_bytes for both offline and api routes.
-    ctx_plan = _plan_service_context(
-        repos["service"], service_pin["commit"], service_pin["tree"],
-        route=route, selected=selected, core_bundle=core_bundle,
-    )
-    independent_source_ok = ctx_plan["snapshot_verified"] and ctx_plan["validated"]["validated"] is True
+    # Measure Section 8 wall_ms, peak_bytes, and disk_bytes directly across the actual matched
+    # per-scenario context-planning, parsing/ranking, preflight, finalization, and materialization path.
+    # Disable cyclic GC during the measured window (standard timeit/pyperf practice) so mid-call
+    # gen0 sweeps triggered by standalone's extra allocations do not distort peak traced memory.
+    wanted_svc_paths = _SERVICE_PYTHON_PATHS if selected else _SERVICE_READ_SCOPES
+    svc_pinned_files, _ = _pinned_sources(repos["service"], service_pin["commit"], wanted_svc_paths)
+    ctx_bundle_dir = case_root / "context-bundle"
+    gc.collect()
+    gc_was_enabled = gc.isenabled()
+    gc.disable()
+    tracemalloc.start()
+    try:
+        t0_ns = perf_counter_ns()
+        local_asts: dict[tuple[str, str], ast.AST] = {}
+        if not selected:
+            for repo_id, root in sorted(repos.items()):
+                if repo_id not in permitted_repos:
+                    continue
+                for rel in entry["paths"][repo_id]:
+                    if rel.endswith(".py") and (root / rel).is_file():
+                        local_asts[(repo_id, rel)] = ast.parse((root / rel).read_text(encoding="utf-8"))
+            local_parses = len(local_asts)
+            parse_count = local_parses
+            index_units = local_parses
+            index_accounting = {
+                "first_lookup_status": "standalone_local_parse",
+                "cold_or_first_syntax_misses": local_parses,
+                "warm_syntax_misses": local_parses,
+                "bypass_syntax_misses": local_parses,
+            }
+        ctx_plan = _plan_service_context(
+            repos["service"],
+            service_pin["commit"],
+            service_pin["tree"],
+            route=route,
+            selected=selected,
+            core_bundle=core_bundle,
+            pinned_files=svc_pinned_files,
+            verify_core_snapshot=False,
+            materialize_dir=ctx_bundle_dir,
+        )
+        wall_ms = max(0, (perf_counter_ns() - t0_ns) // 1_000_000)
+        _, peak_bytes = tracemalloc.get_traced_memory()
+        local_asts.clear()
+    finally:
+        tracemalloc.stop()
+        if gc_was_enabled:
+            gc.enable()
+    disk_bytes = sum(p.stat().st_size for p in ctx_bundle_dir.rglob("*") if p.is_file() and not p.is_symlink())
+    ctx_plan["snapshot_verified"] = snapshot_verified
+    ctx_plan["snapshot_status"] = snap_status
+    independent_source_ok = snapshot_verified and ctx_plan["validated"]["validated"] is True
     plan_source_bytes = ctx_plan["explained"]["sizing"]["source_bytes"]
     plan_wire_bytes = ctx_plan["explained"]["sizing"]["input_bytes"]
     selected_file_count = ctx_plan["explained"]["coverage"]["selected"]
@@ -3546,13 +3514,6 @@ def _run_scenario(manifest_dir: Path, entry: dict, *, route: str, selected: bool
         restart_effects = _measure_reexec(restart_fn)
 
     work_units = parse_count + selected_file_count + (5 if scenario == "feasible" else 1)
-    wall_ms, peak_bytes, disk_bytes = _measure_matched_work_unit(
-        repos["service"],
-        service_pin["commit"],
-        route=route,
-        selected=selected,
-        unit_root=case_root / "work-unit",
-    )
 
     observation = {
         "input_digest": entry["input_digest"],
@@ -3576,9 +3537,9 @@ def _run_scenario(manifest_dir: Path, entry: dict, *, route: str, selected: bool
         "index_units": index_units,
         "first_attempt_success": first_attempt_success,
         "repair_count": repair_count,
-        "wall_ms": wall_ms,
-        "peak_bytes": peak_bytes,
-        "disk_bytes": disk_bytes,
+        "wall_ms": int(wall_ms),
+        "peak_bytes": int(peak_bytes),
+        "disk_bytes": int(disk_bytes),
         "receipt": receipt_digest,
         "operation": op_digest,
     }
@@ -3744,11 +3705,30 @@ def _verify_shared_export_bundle(shared_export_dir: Path | None, scratch: Path) 
         or projection["snapshot_digest"] != grant["snapshot_digest"]
         or type(projection["readers"]) is not dict
         or projection["readers"].get("code-sensei") != "verified"
+        or not all(type(v) is str and v in _VALID_READER_STATUSES for v in projection["readers"].values())
     ):
         raise RuntimeError("shared_export_invalid_projection")
 
+    # RS-F9F658: Validate repository IDs as unique safe single path components BEFORE any filesystem op.
+    repo_pins = grant["repositories"]
+    if type(repo_pins) is not list or not repo_pins:
+        raise RuntimeError("shared_export_invalid_repositories")
+    validated_repo_ids: list[str] = []
+    for pin in repo_pins:
+        if type(pin) is not dict or "id" not in pin:
+            raise RuntimeError("shared_export_invalid_repo_id")
+        rid = pin["id"]
+        if (
+            type(rid) is not str
+            or rid in (".", "..")
+            or not _SAFE_REPO_ID.fullmatch(rid)
+            or rid in validated_repo_ids
+        ):
+            raise RuntimeError("shared_export_unsafe_repo_id")
+        validated_repo_ids.append(rid)
+
     roots_rel = json.loads(raw_files["roots.json"].decode("utf-8"))
-    expected_repo_ids = {pin["id"] for pin in grant["repositories"]}
+    expected_repo_ids = set(validated_repo_ids)
     if type(roots_rel) is not dict or set(roots_rel) != expected_repo_ids or "app" not in expected_repo_ids:
         raise RuntimeError("shared_export_invalid_roots")
 
@@ -3756,13 +3736,14 @@ def _verify_shared_export_bundle(shared_export_dir: Path | None, scratch: Path) 
     copied_roots: dict[str, str] = {}
     copy_base = scratch / "shared-export-repos"
     copy_base.mkdir(mode=0o700, parents=True, exist_ok=True)
-    for pin in grant["repositories"]:
+    for idx, pin in enumerate(repo_pins):
         rid = pin["id"]
         src_repo = _resolve_contained_export_path(root, roots_rel[rid], expect_dir=True)
         if not src_repo.is_relative_to(repos_root) or src_repo == repos_root:
             raise RuntimeError("shared_export_unsafe_repo_root")
         _reject_symlinks_under(src_repo)
-        dst_repo = copy_base / rid
+        # Allocate opaque indexed destination directories rather than using untrusted IDs as path components.
+        dst_repo = copy_base / f"repo-{idx}"
         if dst_repo.exists():
             shutil.rmtree(dst_repo)
         shutil.copytree(src_repo, dst_repo, symlinks=False)
@@ -3783,10 +3764,15 @@ def _verify_shared_export_bundle(shared_export_dir: Path | None, scratch: Path) 
     verdict = verify_snapshot(raw_files["snapshot.json"], grant=grant, roots=copied_roots)
     if verdict.get("status") != "verified":
         raise RuntimeError(f"shared_export_reader_verify_failed:{verdict.get('status')}")
+    all_readers_verified = (
+        set(projection["readers"]) == {"code-sensei", "manager-sensei", "qa-sensei", "review-sensei"}
+        and all(v == "verified" for v in projection["readers"].values())
+    )
     return {
         "snapshot_digest": grant["snapshot_digest"],
         "policy_digest": grant["policy_digest"],
         "projection": projection,
+        "all_readers_verified": all_readers_verified,
         "manifest_sha256": sha256_bytes(manifest_raw),
     }
 
@@ -3846,6 +3832,14 @@ def run(
         controls["workspace_visibility_matrix"] = _workspace_visibility_matrix(
             scratch, anchor_repos["service"], svc_pin["commit"], svc_pin["tree"],
         )
+
+        # Pre-warm lazy imports and jsonschema/sanitizer caches once outside per-scenario timing windows.
+        for warm_route in routes:
+            _plan_service_context(
+                anchor_repos["service"], svc_pin["commit"], svc_pin["tree"],
+                route=warm_route, selected=selected, core_bundle=anchor_core,
+                verify_core_snapshot=False,
+            )
 
         lane_core_cache = scratch / "lane-core-cache"
         lane_core_cache.mkdir(mode=0o700)

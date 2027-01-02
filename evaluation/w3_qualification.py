@@ -93,6 +93,9 @@ CHECKS = (
 )
 EFFECTS = ("dispatches", "charges", "tests", "approvals", "writes")
 _DIGEST = re.compile(r"[0-9a-f]{64}")
+_SAFE_REPO_ID = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
+_ALL_READERS = ("code-sensei", "manager-sensei", "qa-sensei", "review-sensei")
+_VALID_READER_STATUSES = frozenset({"verified", "unverified", "incomplete", "denied"})
 
 
 def canonical(value) -> bytes:
@@ -121,6 +124,62 @@ def _atomic_write_bytes(path: Path, data: bytes) -> None:
     finally:
         if tmp_path is not None:
             tmp_path.unlink(missing_ok=True)
+
+
+def _atomic_write_pair(outputs: list[tuple[Path, bytes]]) -> None:
+    """Stage all output files to sibling temp files, fsync, and promote atomically."""
+    staged: list[tuple[Path, Path]] = []
+    promoted: list[Path] = []
+    try:
+        for dest, data in outputs:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(
+                dir=dest.parent, prefix=f".{dest.name}.tmp-", delete=False,
+            ) as handle:
+                tmp_path = Path(handle.name)
+                staged.append((tmp_path, dest))
+                handle.write(data)
+                handle.flush()
+                os.fsync(handle.fileno())
+        for tmp_path, dest in staged:
+            os.replace(tmp_path, dest)
+            promoted.append(dest)
+    except BaseException:
+        for tmp_path, _ in staged:
+            tmp_path.unlink(missing_ok=True)
+        for dest in promoted:
+            _unlink_stale_output(dest)
+        raise
+
+
+def _copy_regular_tree(src: Path, dst: Path) -> None:
+    """Copy a directory tree strictly via lstat + O_NOFOLLOW, rejecting symlinks and special files."""
+    src_stat = os.lstat(src)
+    _require(not stat.S_ISLNK(src_stat.st_mode) and stat.S_ISDIR(src_stat.st_mode), "shared_export_symlink_refused")
+    dst.mkdir(mode=0o700, parents=True, exist_ok=False)
+    with os.scandir(src) as entries:
+        for entry in entries:
+            entry_path = Path(entry.path)
+            st = os.lstat(entry_path)
+            if stat.S_ISLNK(st.st_mode):
+                raise QualificationError("shared_export_symlink_refused")
+            if stat.S_ISDIR(st.st_mode):
+                _copy_regular_tree(entry_path, dst / entry.name)
+            elif stat.S_ISREG(st.st_mode):
+                flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | os.O_NONBLOCK | os.O_NOCTTY
+                try:
+                    fd = os.open(entry_path, flags)
+                except OSError:
+                    raise QualificationError("shared_export_unreadable") from None
+                with os.fdopen(fd, "rb") as stream:
+                    fst = os.fstat(stream.fileno())
+                    _require(stat.S_ISREG(fst.st_mode), "shared_export_special_file_refused")
+                    data = stream.read()
+                target = dst / entry.name
+                target.write_bytes(data)
+                os.chmod(target, stat.S_IMODE(fst.st_mode) & 0o700)
+            else:
+                raise QualificationError("shared_export_special_file_refused")
 
 
 def _unlink_stale_output(path: Path | None) -> None:
@@ -441,19 +500,44 @@ def _validate_shared_export_dir(shared_export_dir: str | Path | None) -> dict:
         and projection["extractions"] == 1
         and projection["snapshot_digest"] == grant["snapshot_digest"]
         and type(projection["readers"]) is dict
-        and projection["readers"].get(PRODUCT) == "verified",
+        and projection["readers"].get(PRODUCT) == "verified"
+        and all(type(v) is str and v in _VALID_READER_STATUSES for v in projection["readers"].values()),
         "shared_export_invalid_projection",
     )
+    all_readers_verified = (
+        set(projection["readers"]) == set(_ALL_READERS)
+        and all(projection["readers"][p] == "verified" for p in _ALL_READERS)
+    )
+
+    repo_pins = grant["repositories"]
+    _require(type(repo_pins) is list and len(repo_pins) > 0, "shared_export_invalid_grant")
+    seen_repo_ids: set[str] = set()
+    for pin in repo_pins:
+        _require(type(pin) is dict and "id" in pin, "shared_export_invalid_grant")
+        rid = pin["id"]
+        _require(
+            type(rid) is str
+            and rid not in (".", "..")
+            and bool(_SAFE_REPO_ID.fullmatch(rid))
+            and rid not in seen_repo_ids,
+            "shared_export_unsafe_repo_id",
+        )
+        seen_repo_ids.add(rid)
 
     roots_rel = json.loads(raw_files["roots.json"].decode("utf-8"))
-    expected_repo_ids = {pin["id"] for pin in grant["repositories"]}
-    _require(type(roots_rel) is dict and set(roots_rel) == expected_repo_ids and "app" in expected_repo_ids, "shared_export_invalid_roots")
+    _require(type(roots_rel) is dict and set(roots_rel) == seen_repo_ids and "app" in seen_repo_ids, "shared_export_invalid_roots")
     repos_root = _resolve_contained_export(root, manifest["repos_relpath"], expect_dir=True)
-    for pin in grant["repositories"]:
-        repo_dir = _resolve_contained_export(root, roots_rel[pin["id"]], expect_dir=True)
+    declared_repo_dirs: dict[str, tuple[str, Path]] = {}
+    for pin in repo_pins:
+        rid = pin["id"]
+        rel = roots_rel[rid]
+        repo_dir = _resolve_contained_export(root, rel, expect_dir=True)
         _require(repo_dir.is_relative_to(repos_root) and repo_dir != repos_root, "shared_export_unsafe_repo_root")
         for item in repo_dir.rglob("*"):
-            _require(not item.is_symlink(), "shared_export_symlink_refused")
+            st = os.lstat(item)
+            _require(not stat.S_ISLNK(st.st_mode), "shared_export_symlink_refused")
+            _require(stat.S_ISREG(st.st_mode) or stat.S_ISDIR(st.st_mode), "shared_export_special_file_refused")
+        declared_repo_dirs[rid] = (rel, repo_dir)
 
     return {
         "root": root,
@@ -463,16 +547,23 @@ def _validate_shared_export_dir(shared_export_dir: str | Path | None) -> dict:
         "raw_files": raw_files,
         "grant": grant,
         "projection": projection,
+        "all_readers_verified": all_readers_verified,
         "roots_rel": roots_rel,
+        "declared_repo_dirs": declared_repo_dirs,
     }
 
 
 def _stage_immutable_shared_export(validated: dict, dest: Path) -> Path:
-    """Stage an immutable copy of the validated shared export bundle inside the run temp root."""
+    """Stage ONLY declared repository roots via regular-file-only copy + immutable metadata."""
     dest.mkdir(mode=0o700, parents=True)
-    src_root = validated["root"]
-    src_repos = src_root / validated["manifest"]["repos_relpath"]
-    shutil.copytree(src_repos, dest / validated["manifest"]["repos_relpath"], symlinks=False)
+    repos_dir = dest / validated["manifest"]["repos_relpath"]
+    repos_dir.mkdir(mode=0o700, parents=True)
+    for _rid, (rel, src_repo) in sorted(validated["declared_repo_dirs"].items()):
+        rel_path = Path(rel)
+        _require(not rel_path.is_absolute() and all(p not in ("", ".", "..") for p in rel_path.parts), "shared_export_unsafe_path")
+        target_repo = dest / rel_path
+        _require(target_repo.resolve(strict=False).is_relative_to(repos_dir.resolve()), "shared_export_unsafe_repo_root")
+        _copy_regular_tree(src_repo, target_repo)
     for rel, raw in validated["raw_files"].items():
         target = dest / rel
         target.write_bytes(raw)
@@ -523,7 +614,7 @@ def qualify_w3(
 
     validated_export = _validate_shared_export_dir(shared_export_dir)
     exported_projection = validated_export["projection"]
-    projection_doc: dict = exported_projection
+    projection_doc: dict | None = exported_projection if validated_export["all_readers_verified"] else None
     if projection is not None:
         proj_path = Path(projection).resolve()
         _require(proj_path.is_file(), "projection_document_missing")
@@ -534,7 +625,9 @@ def qualify_w3(
             and explicit_projection["evidence"] == "installed_offline"
             and type(explicit_projection["snapshot_digest"]) is str and bool(_DIGEST.fullmatch(explicit_projection["snapshot_digest"]))
             and type(explicit_projection["extractions"]) is int and explicit_projection["extractions"] >= 1
-            and type(explicit_projection["readers"]) is dict and explicit_projection["readers"].get(PRODUCT) == "verified",
+            and type(explicit_projection["readers"]) is dict
+            and set(explicit_projection["readers"]) == set(_ALL_READERS)
+            and all(explicit_projection["readers"][p] == "verified" for p in _ALL_READERS),
             "invalid_projection_document",
         )
         _require(explicit_projection == exported_projection, "shared_export_projection_mismatch")
@@ -632,17 +725,19 @@ def qualify_w3(
             rows.append(row)
 
     verified_snapshots = sorted(set(integrated["controls"].get("verified_snapshot_digests", [])))
-    projection_binding_ok = projection_doc["snapshot_digest"] in verified_snapshots
-    projection_binding = {
-        "digest": digest(projection_doc),
-        "snapshot_digest": projection_doc["snapshot_digest"],
-    }
+    export_snap_digest = exported_projection["snapshot_digest"]
+    projection_binding_ok = export_snap_digest in verified_snapshots
+    projection_binding = (
+        {"digest": digest(projection_doc), "snapshot_digest": projection_doc["snapshot_digest"]}
+        if projection_doc is not None
+        else None
+    )
     if not projection_binding_ok:
         validation_errors["projection"] = ["projection_snapshot_not_verified_by_run"]
     shared_export_ctrl = integrated["controls"].get("shared_projection_export") or {}
     if (
         shared_export_ctrl.get("verified") is not True
-        or shared_export_ctrl.get("snapshot_digest") != projection_doc["snapshot_digest"]
+        or shared_export_ctrl.get("snapshot_digest") != export_snap_digest
         or shared_export_ctrl.get("manifest_sha256") != validated_export["manifest_sha256"]
     ):
         validation_errors["shared_export"] = ["shared_export_not_verified_by_run"]
@@ -753,8 +848,10 @@ def emit_proof(
         and set(projection) == {"snapshot_digest", "extractions", "readers", "evidence"}
         and projection["evidence"] == "installed_offline"
         and type(projection["snapshot_digest"]) is str and bool(_DIGEST.fullmatch(projection["snapshot_digest"]))
-        and type(projection["extractions"]) is int and projection["extractions"] >= 1
-        and type(projection["readers"]) is dict and projection["readers"].get(PRODUCT) == "verified",
+        and type(projection["extractions"]) is int and projection["extractions"] == 1
+        and type(projection["readers"]) is dict
+        and set(projection["readers"]) == set(_ALL_READERS)
+        and all(projection["readers"][p] == "verified" for p in _ALL_READERS),
         "invalid_projection_document",
     )
     _require(len(rows_files) > 0 and len(report_files) == len(rows_files), "mismatched_report_and_rows_files")
@@ -763,6 +860,7 @@ def emit_proof(
     seen_keys: set[tuple] = set()
     seen_platforms: set[str] = set()
     manifest_sha: str | None = None
+    shared_export_sha: str | None = None
     expected_projection_binding = {
         "digest": digest(projection),
         "snapshot_digest": projection["snapshot_digest"],
@@ -798,6 +896,14 @@ def emit_proof(
             manifest_sha = rep_manifest
         else:
             _require(rep_manifest == manifest_sha, "report_scenario_manifest_mismatch")
+
+        # RS-10CC16: Require every contributing platform report to carry and match shared_export_manifest_sha256.
+        rep_export_sha = report.get("shared_export_manifest_sha256")
+        _require(type(rep_export_sha) is str and bool(_DIGEST.fullmatch(rep_export_sha)), "missing_report_shared_export_sha256")
+        if shared_export_sha is None:
+            shared_export_sha = rep_export_sha
+        else:
+            _require(rep_export_sha == shared_export_sha, "report_shared_export_mismatch")
 
         rep_checks = report.get("install_checks")
         _require(
@@ -959,6 +1065,7 @@ def main(argv=None) -> int:
             _unlink_stale_output(args.out_proof)
         else:
             _unlink_stale_output(args.out_rows)
+            _unlink_stale_output(args.out_report)
         print(json.dumps({"status": "unverified", "reason": str(error)}), file=sys.stderr)
         return 2
     except (KeyError, OSError, TypeError, ValueError) as error:
@@ -966,16 +1073,28 @@ def main(argv=None) -> int:
             _unlink_stale_output(args.out_proof)
         else:
             _unlink_stale_output(args.out_rows)
+            _unlink_stale_output(args.out_report)
         print(json.dumps({"status": "unverified", "reason": "qualification_failed", "detail": type(error).__name__}), file=sys.stderr)
         return 2
 
-    if args.out_rows is not None:
+    try:
         if report["status"] == "passed":
-            _atomic_write_bytes(args.out_rows, canonical(rows) + b"\n")
+            outputs: list[tuple[Path, bytes]] = []
+            if args.out_rows is not None:
+                outputs.append((args.out_rows, canonical(rows) + b"\n"))
+            if args.out_report is not None:
+                outputs.append((args.out_report, (json.dumps(report, indent=2, sort_keys=True) + "\n").encode("utf-8")))
+            if outputs:
+                _atomic_write_pair(outputs)
         else:
             _unlink_stale_output(args.out_rows)
-    if args.out_report is not None:
-        _atomic_write_bytes(args.out_report, (json.dumps(report, indent=2, sort_keys=True) + "\n").encode("utf-8"))
+            if args.out_report is not None:
+                _atomic_write_bytes(args.out_report, (json.dumps(report, indent=2, sort_keys=True) + "\n").encode("utf-8"))
+    except OSError as error:
+        _unlink_stale_output(args.out_rows)
+        _unlink_stale_output(args.out_report)
+        print(json.dumps({"status": "unverified", "reason": "output_write_failed", "detail": type(error).__name__}), file=sys.stderr)
+        return 2
     print(json.dumps(report, sort_keys=True, allow_nan=False))
     return 0 if report["status"] == "passed" else 1
 

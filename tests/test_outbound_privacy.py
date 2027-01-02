@@ -299,40 +299,34 @@ class OutboundPrivacyG3Tests(unittest.TestCase):
                         verify_packet({"text": oversized}, channel="report", destination="local-review")
                 self.assertEqual(caught.exception.code, "outbound_privacy_capacity")
 
-    def test_large_structured_envelope_catches_canaries_at_boundaries_and_unavailable_verifier(self):
-        # Clean multi-field structured object exceeding 65,536 total chars (each string <= 25,000 chars).
-        clean_large = {
+    def test_over_limit_packet_fails_closed_without_fragment_splitting_and_catches_canaries(self):
+        # RS-303005: Any packet exceeding Core's 65,536-char limit MUST fail closed with
+        # outbound_privacy_capacity in ONE call (never split/re-seal fragments).
+        over_limit_structured = {
             "part_a": "a" * 25000,
             "part_b": "b" * 25000,
             "part_c": "c" * 25000,
-            "nested": {"x": "d" * 20000, "y": "e" * 20000},
         }
         sess = _CoreCompatiblePrivacySession()
         with outbound_privacy(sess, require_clean=sess.require_clean):
-            seal = verify_packet(clean_large, channel="report", destination="local-review")
-            self.assertIsNotNone(seal)
-            seal.confirm(clean_large)
+            with self.assertRaises(CodeSenseiError) as caught:
+                verify_packet(over_limit_structured, channel="report", destination="local-review")
+        self.assertEqual(caught.exception.code, "outbound_privacy_capacity")
+        self.assertEqual(len(sess.calls), 1, "Must fail closed on first input_capacity without fragment retries")
 
-        # 1) Split email across sibling keys inside oversized dict -> CAUGHT!
-        split_email_large = {**clean_large, **SPLIT}
+        # 1) Split email across sibling keys inside bounded dict -> CAUGHT!
         with outbound_privacy(_CoreCompatiblePrivacySession(), require_clean=_CoreCompatiblePrivacySession().require_clean):
             with self.assertRaises(CodeSenseiError) as caught:
-                verify_packet(split_email_large, channel="report", destination="local-review")
+                verify_packet({"note": "ok", **SPLIT}, channel="report", destination="local-review")
         self.assertEqual(caught.exception.code, "outbound_privacy_unavailable")
 
-        # 2) Sensitive structured key wrapping oversized container -> CAUGHT!
-        sensitive_key_large = {**clean_large, "password": {"sub1": "a" * 40000, "sub2": "b" * 40000}}
+        # 2) Sensitive structured key inside bounded dict -> CAUGHT!
         with outbound_privacy(_CoreCompatiblePrivacySession(), require_clean=_CoreCompatiblePrivacySession().require_clean):
             with self.assertRaises(CodeSenseiError) as caught:
-                verify_packet(sensitive_key_large, channel="report", destination="local-review")
+                verify_packet({"note": "ok", "password": {"sub": "value"}}, channel="report", destination="local-review")
         self.assertEqual(caught.exception.code, "outbound_privacy_unavailable")
 
-        # 3) Canary at adjacent sibling field boundary (detected by cross-field verifier) -> CAUGHT!
-        boundary_large = {
-            "k1": "a" * 35000,
-            "k2": "b" * 35000 + "BOUNDARY_LEFT",
-            "k3": "BOUNDARY_RIGHT" + "c" * 35000,
-        }
+        # 3) Canary at adjacent sibling field boundary inside bounded dict -> CAUGHT in one whole-packet check!
         base_sess = _CoreCompatiblePrivacySession()
 
         def boundary_aware_clean(packet, *, policy=None, native_action="continue"):
@@ -343,8 +337,12 @@ class OutboundPrivacyG3Tests(unittest.TestCase):
 
         with outbound_privacy(base_sess, require_clean=boundary_aware_clean):
             with self.assertRaises(CodeSenseiError) as caught:
-                verify_packet(boundary_large, channel="report", destination="local-review")
+                verify_packet(
+                    {"k1": "abcBOUNDARY_LEFT", "k2": "BOUNDARY_RIGHTxyz"},
+                    channel="report", destination="local-review",
+                )
         self.assertEqual(caught.exception.code, "outbound_privacy_unavailable")
+        self.assertEqual(len(base_sess.calls), 1)
 
         # 4) Unavailable verifier -> refuses fail-closed.
         def broken(_packet, *, policy=None, native_action="continue"):
@@ -367,7 +365,7 @@ class OutboundPrivacyG3Tests(unittest.TestCase):
         self.assertTrue(result["verified_pass"])
         self.assertTrue(replayed["replayed"])
 
-        # Multibyte chars <= 65,536 chars pass real Core PrivacySession!
+        # Multibyte chars <= 65,536 chars pass real Core PrivacySession; >65,536 chars fails closed!
         check_session = PrivacySession()
         with outbound_privacy(check_session, require_clean=check_session.require_clean):
             seal = verify_packet({"text": "日" * 30000}, channel="report", destination="local-review")
@@ -375,11 +373,11 @@ class OutboundPrivacyG3Tests(unittest.TestCase):
             with self.assertRaises(CodeSenseiError) as over:
                 verify_packet({"text": "a" * 65537}, channel="report", destination="local-review")
             self.assertEqual(over.exception.code, "outbound_privacy_capacity")
+            with self.assertRaises(CodeSenseiError) as over_struct:
+                verify_packet({"a": "x" * 35000, "b": "y" * 35000}, channel="report", destination="local-review")
+            self.assertEqual(over_struct.exception.code, "outbound_privacy_capacity")
             with self.assertRaises(CodeSenseiError) as split_caught:
-                verify_packet(
-                    {"a": "x" * 35000, "b": "y" * 35000, **SPLIT},
-                    channel="report", destination="local-review",
-                )
+                verify_packet({"note": "ok", **SPLIT}, channel="report", destination="local-review")
             self.assertEqual(split_caught.exception.code, "outbound_privacy_unavailable")
 
 
