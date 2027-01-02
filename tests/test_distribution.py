@@ -816,6 +816,7 @@ class QualificationFormat5Tests(unittest.TestCase):
             indices = qualifier.shard_phase_indices(20, shard_spec)
             selected_ids = sum((schedule['batches'][idx] for idx in indices), [])
             value['schedule'] = schedule
+            value['behavior_test_ids'] = sorted(selected_ids)
             value['installed_behavior_tests'] = len(selected_ids)
             template = base[mode]['phases'][2]
             sample = copy.deepcopy(base[mode]['phases'][1])
@@ -858,6 +859,11 @@ class QualificationFormat5Tests(unittest.TestCase):
                 bad_type['batch_shard'] = bad_shard
                 with self.subTest(bad_shard=bad_shard), self.assertRaises(ValueError):
                     q.validate_receipt(bad_type, producer, 'wheel', format_version=6, batch_shard=(1, 2))
+            # Reject format-6 sharded receipt reporting unsharded full behavior_test_ids
+            full_ids_bad = build_sharded_receipt('wheel', (1, 2))
+            full_ids_bad['behavior_test_ids'] = sorted(ids)
+            with self.assertRaises(ValueError):
+                q.validate_receipt(full_ids_bad, producer, 'wheel', format_version=6, batch_shard=(1, 2))
             # Reject mismatched batch_shard on receipt validation
             bad = build_sharded_receipt('wheel', (2, 2))
             with self.assertRaises(ValueError):
@@ -1014,6 +1020,43 @@ class QualificationFormat5Tests(unittest.TestCase):
             self.assertEqual(spanning_summary['tests'], 4)
             self.assertEqual(spanning_summary['executed_tests'], 4)
             self.assertEqual(marker.read_text(encoding='utf-8').splitlines(), ['2'])
+
+            # Direct loading mode is used for ordinary modules, discover for package hooks
+            units = {label: mode for label, _ids, mode in q._discover_work_units(root)}
+            self.assertEqual(units['test_hook'], 'direct')
+            self.assertEqual(units['spanning_pkg.test_a+spanning_pkg.test_b'], 'discover')
+
+            # setUpModule skip in parent package must not falsely attribute child module tests
+            nested = root / 'nested_skip_pkg'
+            nested.mkdir()
+            (nested / '__init__.py').write_text(
+                'import unittest\n'
+                'def setUpModule():\n'
+                '    raise unittest.SkipTest("parent module skipped")\n'
+                'class ParentCase(unittest.TestCase):\n'
+                '    def test_parent(self):\n'
+                '        self.fail("must be skipped")\n'
+                'def load_tests(loader, standard_tests, pattern):\n'
+                '    from nested_skip_pkg import test_child\n'
+                '    suite = unittest.TestSuite()\n'
+                '    suite.addTests(loader.loadTestsFromTestCase(ParentCase))\n'
+                '    suite.addTests(loader.loadTestsFromModule(test_child))\n'
+                '    return suite\n',
+                encoding='utf-8',
+            )
+            (nested / 'test_child.py').write_text(
+                'import unittest\n'
+                'class ChildCase(unittest.TestCase):\n'
+                '    def test_child_runs(self):\n'
+                '        self.assertTrue(True)\n',
+                encoding='utf-8',
+            )
+            with redirect_stdout(io.StringIO()):
+                nested_summary = q.run_tests(root, workers=2)
+            self.assertTrue(nested_summary['ok'])
+            self.assertTrue(nested_summary['ids_verified'])
+            self.assertEqual(nested_summary['tests'], 6)
+            self.assertEqual(nested_summary['executed_tests'], 6)
 
 
 class QualificationPairTests(unittest.TestCase):

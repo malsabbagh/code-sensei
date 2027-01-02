@@ -1353,10 +1353,13 @@ def qualify(args: argparse.Namespace) -> dict:
             count, skipped = validate_test_accounting(
                 schedule, [phases[phase] for phase in behavior_phases], sys.platform)
         budget()
+        selected_behavior_ids = (
+            [] if args.core_only else sorted(sum((schedule['batches'][i] for i in selected_indices), []))
+        )
         result.update(format_version=format_version, installed_behavior_tests=count, skipped_platform_cases=skipped,
                       schedule=schedule, phases=phase_receipts, package_snapshot_sha256=package_sha,
                       elapsed_seconds=round(time.monotonic() - started, 6), total_budget_seconds=total_ceiling,
-                      behavior_test_ids=[] if args.core_only else sorted(sum(schedule['batches'], [])))
+                      behavior_test_ids=selected_behavior_ids)
         if format_version == 6:
             result['batch_shard'] = (
                 None if batch_shard is None else {'index': batch_shard[0], 'total': batch_shard[1]}

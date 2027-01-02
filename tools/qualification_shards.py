@@ -177,9 +177,16 @@ def validate_receipt(value: dict, producer: dict, mode: str, *, format_version: 
         if ids != [] or schedule is not None or value['installed_behavior_tests'] != 0 or value['skipped_platform_cases'] != []:
             raise ValueError('core-only lane cannot substitute behavior coverage')
     else:
-        if (not isinstance(ids, list) or ids != sorted(ids)
-                or schedule != make_schedule(ids, format_version=format_version)
-                or type(schedule['format_version']) is not int):
+        if (not isinstance(schedule, dict)
+                or not isinstance(schedule.get('batches'), list)
+                or any(not isinstance(b, list) for b in schedule['batches'])
+                or type(schedule.get('format_version')) is not int):
+            raise ValueError('behavior inventory differs from the declared schedule format')
+        full_ids = sorted(sum(schedule['batches'], []))
+        if schedule != make_schedule(full_ids, format_version=format_version):
+            raise ValueError('behavior inventory differs from the declared schedule format')
+        expected_ids = sorted(sum((schedule['batches'][idx] for idx in selected_indices), []))
+        if not isinstance(ids, list) or ids != expected_ids:
             raise ValueError('behavior inventory differs from the declared schedule format')
         skips = value['skipped_platform_cases']
         if not isinstance(skips, list) or any(not isinstance(r, dict) or set(r) != {'test', 'reason', 'required_platform'} for r in skips):
@@ -254,7 +261,7 @@ def validate_lane(directory: Path, binding: dict, system: str, python: str, lane
     for mode, value in receipts.items():
         validate_receipt(value, producer, mode, format_version=format_version,
                          batch_shard=expected_batch_shard(format_version, lane, mode))
-        if mode != 'core-only' and value['behavior_test_ids'] != canonical['test_ids']:
+        if mode != 'core-only' and sorted(sum(value['schedule']['batches'], [])) != canonical['test_ids']:
             raise ValueError('installed behavior differs from independent producer inventory')
     # All modes in this lane use the same immutable source harness and lock.
     if len({r['qualification_inputs_sha256'] for r in receipts.values()}) != 1:
@@ -314,11 +321,13 @@ def aggregate(root: Path, binding: dict, profiles=PROFILES, *, format_version: i
                 if len(parts) != 2:
                     raise ValueError('missing shard for artifact')
                 first_receipt = parts[0][1]
-                for field in ('schedule', 'behavior_test_ids', 'qualification_inputs_sha256',
+                for field in ('schedule', 'qualification_inputs_sha256',
                               'dependency_lock_sha256', 'package_snapshot_sha256'):
                     if any(r[field] != first_receipt[field] for _s, r in parts[1:]):
                         raise ValueError('artifact shards disagree on schedule, harness or installed payload')
                 schedule = first_receipt['schedule']
+                full_ids = sorted(sum(schedule['batches'], []))
+                seen_behavior_ids: list[str] = []
                 phase_map = {}
                 skipped_all = []
                 for shard_spec, receipt in parts:
@@ -327,7 +336,10 @@ def aggregate(root: Path, binding: dict, profiles=PROFILES, *, format_version: i
                         if pname in phase_map:
                             raise ValueError('duplicate batch across shards')
                         phase_map[pname] = idx
+                    seen_behavior_ids.extend(receipt['behavior_test_ids'])
                     skipped_all.extend(receipt['skipped_platform_cases'])
+                if len(seen_behavior_ids) != len(set(seen_behavior_ids)) or sorted(seen_behavior_ids) != full_ids:
+                    raise ValueError('shard behavior_test_ids do not partition schedule inventory')
                 if set(phase_map.values()) != set(range(batch_count(format_version))):
                     raise ValueError('shards do not cover every batch')
                 skipped_ids = {r['test'] for r in skipped_all}
@@ -342,7 +354,8 @@ def aggregate(root: Path, binding: dict, profiles=PROFILES, *, format_version: i
                 count, canonical_skips = validate_test_accounting(schedule, full_results, system_name)
                 if sum(r['installed_behavior_tests'] for _s, r in parts) != count:
                     raise ValueError('merged shard pass count mismatch')
-                merged[mode] = dict(first_receipt, skipped_platform_cases=canonical_skips, installed_behavior_tests=count)
+                merged[mode] = dict(first_receipt, behavior_test_ids=full_ids,
+                                    skipped_platform_cases=canonical_skips, installed_behavior_tests=count)
                 elapsed[mode] = max(r['elapsed_seconds'] for _s, r in parts)
             wheel, sdist = merged['wheel'], merged['sdist']
             for field in ('schedule', 'behavior_test_ids', 'skipped_platform_cases', 'installed_behavior_tests',
@@ -374,11 +387,12 @@ def aggregate(root: Path, binding: dict, profiles=PROFILES, *, format_version: i
     return result
 
 
-def discover_modules(directory: Path, pattern: str = 'test*.py') -> list[tuple[str, list[str]]]:
-    """Discover test modules and exact test IDs matching ``unittest discover``.
+def _discover_work_units(directory: Path, pattern: str = 'test*.py') -> list[tuple[str, list[str], str]]:
+    """Discover test work units, exact IDs, and safe worker load mode.
 
-    Custom ``unittest.TestSuite`` subclasses returned by ``load_tests`` hooks are
-    kept atomic so wrapper setup/assertions see their complete child suite.
+    Ordinary modules use ``direct`` loading so each worker avoids repeating full
+    discovery. Custom ``unittest.TestSuite`` subclasses returned by ``load_tests``
+    hooks stay atomic and use ``discover`` (or ``serial`` when overlapping).
     """
     def flatten(suite):
         for item in suite:
@@ -444,14 +458,39 @@ def discover_modules(directory: Path, pattern: str = 'test*.py') -> list[tuple[s
             break
         used_modules.update(leaf_mods)
     if overlap:
-        return [('<serial>', sorted(seen_ids))]
+        return [('<serial>', sorted(seen_ids), 'serial')]
     groups: list[tuple[str, list[str]]] = [
         (module, sorted(ids)) for module, ids in plain_by_module.items()
     ]
     for leaf_ids, leaf_mods in custom_groups:
         label = next(iter(leaf_mods)) if len(leaf_mods) == 1 else '+'.join(sorted(leaf_mods))
         groups.append((label, sorted(leaf_ids)))
-    return sorted(groups, key=lambda item: (-len(item[1]), item[0]))
+    pkg_hooks = {
+        name for name, mod in list(sys.modules.items())
+        if mod is not None and hasattr(mod, '__path__') and getattr(mod, 'load_tests', None) is not None
+    }
+
+    def has_pkg_hook(label: str) -> bool:
+        parts = label.split('.')
+        return any('.'.join(parts[:idx]) in pkg_hooks for idx in range(1, len(parts)))
+
+    work_units: list[tuple[str, list[str], str]] = []
+    for label, ids in sorted(groups, key=lambda item: (-len(item[1]), item[0])):
+        mode = 'discover'
+        if '+' not in label and label not in pkg_hooks and not has_pkg_hook(label):
+            mod = sys.modules.get(label)
+            if mod is not None:
+                check_loader = unittest.TestLoader()
+                loaded = check_loader.loadTestsFromModule(mod, pattern=pattern)
+                if not check_loader.errors and sorted(leaf.id() for leaf in flatten(loaded)) == ids:
+                    mode = 'direct'
+        work_units.append((label, ids, mode))
+    return work_units
+
+
+def discover_modules(directory: Path, pattern: str = 'test*.py') -> list[tuple[str, list[str]]]:
+    """Discover test modules and exact test IDs matching ``unittest discover``."""
+    return [(module, ids) for module, ids, _mode in _discover_work_units(directory, pattern=pattern)]
 
 
 def _run_module(
@@ -460,11 +499,14 @@ def _run_module(
     expected_ids: list[str],
     *,
     pattern: str = 'test*.py',
+    mode: str = 'discover',
 ) -> tuple[str, int, float, str, list[str], bool]:
     started = time.monotonic()
     runner_code = (
-        "import json, sys, unittest\n"
-        "root, pattern, serial_flag, targets = sys.argv[1], sys.argv[2], sys.argv[3] == '1', sys.argv[4:]\n"
+        "import importlib, json, sys, unittest\n"
+        "root, pattern, mode, module_name, targets = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5:]\n"
+        "module_tests = {}\n"
+        "class_tests = {}\n"
         "class RecordingResult(unittest.TextTestResult):\n"
         "    def __init__(self, *args, **kwargs):\n"
         "        super().__init__(*args, **kwargs)\n"
@@ -478,10 +520,15 @@ def _run_module(
         "        super().startTest(test)\n"
         "    def addSkip(self, test, reason):\n"
         "        tid = test.id()\n"
-        "        if tid.startswith(('setUpClass (', 'setUpModule (')) and tid.endswith(')'):\n"
-        "            scope = tid.split('(', 1)[1][:-1] + '.'\n"
-        "            for candidate in targets:\n"
-        "                if candidate.startswith(scope) and candidate not in self._started and candidate not in self.fixture_skipped_ids:\n"
+        "        if tid.startswith('setUpModule (') and tid.endswith(')'):\n"
+        "            affected = module_tests.get(tid[len('setUpModule ('):-1], ())\n"
+        "            for candidate in affected:\n"
+        "                if candidate not in self._started and candidate not in self.fixture_skipped_ids:\n"
+        "                    self.fixture_skipped_ids.append(candidate)\n"
+        "        elif tid.startswith('setUpClass (') and tid.endswith(')'):\n"
+        "            affected = class_tests.get(tid[len('setUpClass ('):-1], ())\n"
+        "            for candidate in affected:\n"
+        "                if candidate not in self._started and candidate not in self.fixture_skipped_ids:\n"
         "                    self.fixture_skipped_ids.append(candidate)\n"
         "        elif tid not in self._started and tid not in self.fixture_skipped_ids:\n"
         "            self.fixture_skipped_ids.append(tid)\n"
@@ -526,12 +573,24 @@ def _run_module(
         "    suite._tests = kept\n"
         "    return bool(kept)\n"
         "loader = unittest.TestLoader()\n"
-        "discovered = loader.discover(root, pattern=pattern)\n"
+        "if mode == 'direct':\n"
+        "    if root not in sys.path:\n"
+        "        sys.path.insert(0, root)\n"
+        "    try:\n"
+        "        mod = importlib.import_module(module_name)\n"
+        "        discovered = loader.loadTestsFromModule(mod, pattern=pattern)\n"
+        "    except Exception:\n"
+        "        import traceback\n"
+        "        traceback.print_exc(file=sys.stderr)\n"
+        "        print(json.dumps({'ok': False, 'executed_ids': [], 'fixture_skipped_ids': []}))\n"
+        "        raise SystemExit(2)\n"
+        "else:\n"
+        "    discovered = loader.discover(root, pattern=pattern)\n"
         "if loader.errors:\n"
         "    sys.stderr.write('\\n'.join(loader.errors) + '\\n')\n"
         "    print(json.dumps({'ok': False, 'executed_ids': [], 'fixture_skipped_ids': []}))\n"
         "    raise SystemExit(2)\n"
-        "if serial_flag:\n"
+        "if mode in ('direct', 'serial'):\n"
         "    for leaf in flatten(discovered):\n"
         "        tid = leaf.id()\n"
         "        if tid in seen_ids:\n"
@@ -548,18 +607,29 @@ def _run_module(
         "    sys.stderr.write(f'Duplicate discovered test id: {duplicates[0]}\\n')\n"
         "    print(json.dumps({'ok': False, 'executed_ids': [], 'fixture_skipped_ids': []}))\n"
         "    raise SystemExit(2)\n"
+        "if mode == 'direct' and seen_ids != target_set:\n"
+        "    missing = sorted(target_set - seen_ids)\n"
+        "    extra = sorted(seen_ids - target_set)\n"
+        "    sys.stderr.write(f'Direct load test mismatch: missing={missing} extra={extra}\\n')\n"
+        "    print(json.dumps({'ok': False, 'executed_ids': [], 'fixture_skipped_ids': []}))\n"
+        "    raise SystemExit(2)\n"
         "missing = [tid for tid in targets if tid not in seen_ids]\n"
         "if missing:\n"
         "    sys.stderr.write(f'Missing discovered tests: {missing}\\n')\n"
         "    print(json.dumps({'ok': False, 'executed_ids': [], 'fixture_skipped_ids': []}))\n"
         "    raise SystemExit(2)\n"
+        "for leaf in flatten(discovered):\n"
+        "    tid = leaf.id()\n"
+        "    if tid in target_set:\n"
+        "        cls = type(leaf)\n"
+        "        module_tests.setdefault(cls.__module__, []).append(tid)\n"
+        "        class_tests.setdefault(f'{cls.__module__}.{cls.__qualname__}', []).append(tid)\n"
         "result = unittest.TextTestRunner(stream=sys.stderr, verbosity=2, resultclass=RecordingResult).run(discovered)\n"
         "print(json.dumps({'ok': result.wasSuccessful(), 'executed_ids': result.executed_ids, "
         "'fixture_skipped_ids': result.fixture_skipped_ids}))\n"
         "raise SystemExit(0 if result.wasSuccessful() else 1)\n"
     )
-    serial_flag = '1' if module == '<serial>' else '0'
-    cmd = [sys.executable, '-c', runner_code, str(directory.resolve()), pattern, serial_flag, *expected_ids]
+    cmd = [sys.executable, '-c', runner_code, str(directory.resolve()), pattern, mode, module, *expected_ids]
     proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     elapsed = time.monotonic() - started
     executed_ids: list[str] = []
@@ -598,14 +668,14 @@ def _run_module(
 
 def run_tests(directory: Path, *, pattern: str = 'test*.py', workers: int | None = None) -> dict:
     """Run discovered unittest modules concurrently in isolated subprocesses."""
-    modules = discover_modules(directory, pattern=pattern)
+    modules = _discover_work_units(directory, pattern=pattern)
     pool_size = format6_max_workers() if workers is None else max(1, workers)
     started = time.monotonic()
     results: list[tuple[str, int, float, str, list[str], bool]] = []
     with ThreadPoolExecutor(max_workers=pool_size) as pool:
         futures = {
-            pool.submit(_run_module, directory, module, expected_ids, pattern=pattern): (module, expected_ids)
-            for module, expected_ids in modules
+            pool.submit(_run_module, directory, module, expected_ids, pattern=pattern, mode=mode): (module, expected_ids)
+            for module, expected_ids, mode in modules
         }
         for future in as_completed(futures):
             row = future.result()
@@ -616,10 +686,10 @@ def run_tests(directory: Path, *, pattern: str = 'test*.py', workers: int | None
             if code != 0:
                 print(output, flush=True)
     executed_modules = {row[0] for row in results}
-    expected_modules = {module for module, _ids in modules}
+    expected_modules = {module for module, _ids, _mode in modules}
     if executed_modules != expected_modules:
         raise ValueError('executed module set differs from discovered modules')
-    all_expected_ids = sorted(tid for _m, ids in modules for tid in ids)
+    all_expected_ids = sorted(tid for _m, ids, _mode in modules for tid in ids)
     all_executed_ids = sorted(tid for row in results for tid in row[4])
     ids_verified = (
         len(all_executed_ids) == len(all_expected_ids)
