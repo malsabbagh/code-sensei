@@ -408,7 +408,10 @@ def _run_test_file(directory: Path, filename: str) -> tuple[str, int, float, int
     elapsed = time.monotonic() - started
     counts = re.findall(r'^Ran (\d+) tests? in ', output, flags=re.MULTILINE)
     test_count = int(counts[-1]) if counts else 0
-    if code == 0 and not counts:
+    if code == 5 and counts and test_count == 0 and 'NO TESTS RAN' in output and 'FAILED' not in output:
+        # Python 3.12+ exits 5 for alias modules (e.g. test_steps.py) that return an empty suite during discover.
+        code = 0
+    elif code == 0 and not counts:
         code = 1
         output += f'\n[ERROR] missing unittest summary count for {filename}\n'
     return filename, code, elapsed, test_count, output
@@ -456,15 +459,20 @@ def run_producer_tests(directory: Path, *, workers: int = 3) -> dict:
     if executed != set(files):
         raise ValueError('executed test file set differs from discovered files')
     failures = sorted((row[0], row[1], row[2]) for row in results if row[1] != 0)
+    total_tests = sum(row[3] for row in results)
+    total_elapsed = time.monotonic() - started
+    failure_records = [{'file': f, 'returncode': c, 'elapsed_seconds': round(e, 3)} for f, c, e in failures]
+    if total_tests == 0 and not failure_records:
+        failure_records.append({'file': '<discover>', 'returncode': 5, 'elapsed_seconds': round(total_elapsed, 3)})
     summary = {
         'kind': 'parallel_producer_run',
         'mode': 'parallel-files',
-        'ok': not failures,
+        'ok': not failure_records and total_tests > 0,
         'workers': pool_size,
         'files': len(files),
-        'tests': sum(row[3] for row in results),
-        'elapsed_seconds': round(time.monotonic() - started, 3),
-        'failures': [{'file': f, 'returncode': c, 'elapsed_seconds': round(e, 3)} for f, c, e in failures],
+        'tests': total_tests,
+        'elapsed_seconds': round(total_elapsed, 3),
+        'failures': failure_records,
         'slowest': [
             {'file': row[0], 'tests': row[3], 'elapsed_seconds': round(row[2], 3)}
             for row in sorted(results, key=lambda r: -r[2])[:10]

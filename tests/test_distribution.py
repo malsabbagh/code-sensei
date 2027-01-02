@@ -936,14 +936,33 @@ class QualificationFormat5Tests(unittest.TestCase):
                 '        self.assertTrue(True)\n',
                 encoding='utf-8',
             )
+            (root / 'test_empty_hook.py').write_text(
+                'import unittest\n'
+                'def load_tests(loader, suite, pattern):\n'
+                '    return unittest.TestSuite()\n',
+                encoding='utf-8',
+            )
             started = time.monotonic()
             with redirect_stdout(io.StringIO()):
                 summary = q.run_producer_tests(root, workers=2)
             self.assertTrue(summary['ok'])
             self.assertEqual(summary['mode'], 'parallel-files')
-            self.assertEqual(summary['files'], 2)
+            self.assertEqual(summary['files'], 3)
             self.assertEqual(summary['tests'], 2)
             self.assertLess(time.monotonic() - started, 1.8)
+            # Directory containing only empty alias modules fails closed
+            with tempfile.TemporaryDirectory() as empty_scratch:
+                empty_root = Path(empty_scratch)
+                (empty_root / 'test_only_empty.py').write_text(
+                    'import unittest\n'
+                    'def load_tests(loader, suite, pattern):\n'
+                    '    return unittest.TestSuite()\n',
+                    encoding='utf-8',
+                )
+                with redirect_stdout(io.StringIO()):
+                    empty_summary = q.run_producer_tests(empty_root, workers=2)
+                self.assertFalse(empty_summary['ok'])
+                self.assertEqual(empty_summary['tests'], 0)
             # Failing test file fails the summary
             (root / 'test_fail.py').write_text(
                 'import unittest\nclass Bad(unittest.TestCase):\n    def test_boom(self):\n        self.fail("boom")\n',
