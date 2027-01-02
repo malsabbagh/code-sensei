@@ -11,15 +11,13 @@ permissions:
 
 concurrency:
   group: core-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  producer:
-    name: producer / ${{ matrix.os }} / Python ${{ matrix.python }}
+  producer-build:
+    name: producer-build / ${{ matrix.os }} / Python ${{ matrix.python }}
     runs-on: ${{ matrix.os }}
-    # The macOS behavior suite can use nearly 30 minutes before standalone tests and retention.
-    # The full macOS discovery suite can exceed 35 minutes before the wheel audit.
-    timeout-minutes: ${{ matrix.os == 'macos-15' && 60 || 30 }}
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -50,49 +48,6 @@ jobs:
       - name: Audit exact distribution contents
         id: audit
         run: python tools/check_dist.py --dist-dir dist > distribution-audit.json
-      - name: Install ordinary wheel for public boundary tests
-        run: python -m pip --isolated install --no-deps dist/*.whl
-      - name: Install checksum-pinned released reviewer for fixture tests
-        run: |
-          python - <<'PY'
-          import os
-          from pathlib import Path
-          import sys
-          sys.path.insert(0, 'tools')
-          from qualify_installed import acquire_review
-          acquire_review(None, Path(os.environ['RUNNER_TEMP']) / 'review_sensei-0.9.5-py3-none-any.whl')
-          PY
-          python -m pip --isolated install --no-deps "$RUNNER_TEMP/review_sensei-0.9.5-py3-none-any.whl"
-      - name: Prepare a standalone Code reader for retained handoffs
-        run: |
-          python -m venv "$RUNNER_TEMP/code-only"
-          reader="$RUNNER_TEMP/code-only/bin/python"
-          "$reader" -m pip --isolated install --require-hashes -r requirements-dev.lock
-          "$reader" -m pip --isolated install --no-deps dist/*.whl
-          "$reader" -m pip check
-          "$reader" -I - <<'PY'
-          from importlib import metadata, util
-          for module, name in (("manager_sensei", "manager-sensei"), ("qasensei", "qa-sensei"),
-                               ("review_sensei", "review-sensei")):
-              if util.find_spec(module) is not None or any(metadata.distributions(name=name)):
-                  raise SystemExit(f"Unexpected peer in standalone reader: {name}")
-          print("Standalone Code reader confirmed without Manager, Review or QA")
-          PY
-      - name: Run behavior, process, store, and boundary tests
-        env:
-          CODE_SENSEI_STANDALONE_BIN: ${{ runner.temp }}/code-only/bin
-        run: python -m unittest discover -s tests -v
-      - name: Run standalone skill isolation and contract tests
-        env:
-          CODE_SENSEI_STANDALONE_BIN: ${{ runner.temp }}/code-only/bin
-        run: |
-          mkdir -p "$RUNNER_TEMP/skills-check"
-          cd "$RUNNER_TEMP/skills-check"
-          "$RUNNER_TEMP/code-only/bin/python" -I -B -m unittest discover -s "$GITHUB_WORKSPACE/tests" -p test_skills.py -v
-      - name: Check documentation and whitespace
-        run: |
-          python scripts/check_docs.py
-          git diff --check
       - name: Bind qualified producer artifacts to this run and checkout
         run: |
           python tools/qualification_bundle.py write --os-profile '${{ matrix.os }}' --python-profile '${{ matrix.python }}'
@@ -125,18 +80,95 @@ jobs:
           overwrite: true
           retention-days: 14
 
-  installed-shards:
-    name: installed shard / ${{ matrix.os }} / Python ${{ matrix.python }} / ${{ matrix.lane }}
-    needs: producer
+  producer:
+    name: producer / ${{ matrix.os }} / Python ${{ matrix.python }}
+    needs: producer-build
     runs-on: ${{ matrix.os }}
-    timeout-minutes: ${{ matrix.os == 'macos-15' && 45 || 30 }}
+    timeout-minutes: ${{ matrix.os == 'macos-15' && 35 || 20 }}
     strategy:
       fail-fast: false
-      max-parallel: 4
       matrix:
         os: [ubuntu-24.04, macos-15]
         python: ['3.14']
-        lane: [wheel-core, sdist]
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+      PYTHONNOUSERSITE: '1'
+      PIP_DISABLE_PIP_VERSION_CHECK: '1'
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
+        with:
+          python-version: '3.14.10'
+          cache: pip
+          cache-dependency-path: requirements-dev.lock
+      - name: Install locked build and test dependencies
+        run: python -m pip --isolated install --require-hashes -r requirements-dev.lock
+      - name: Download the immutable matching producer bundle from this run
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: producer-${{ matrix.os }}-py${{ matrix.python }}-${{ github.sha }}-${{ github.run_attempt }}
+      - name: Verify exact producer identity and distribution bytes
+        run: |
+          python tools/qualification_bundle.py verify --os-profile '${{ matrix.os }}' --python-profile '${{ matrix.python }}'
+          python tools/check_dist.py --dist-dir dist > producer-distribution-audit.json
+      - name: Install ordinary wheel for public boundary tests
+        run: python -m pip --isolated install --no-deps dist/*.whl
+      - name: Install checksum-pinned released reviewer for fixture tests
+        run: |
+          python - <<'PY'
+          import os
+          from pathlib import Path
+          import sys
+          sys.path.insert(0, 'tools')
+          from qualify_installed import acquire_review
+          acquire_review(None, Path(os.environ['RUNNER_TEMP']) / 'review_sensei-0.9.5-py3-none-any.whl')
+          PY
+          python -m pip --isolated install --no-deps "$RUNNER_TEMP/review_sensei-0.9.5-py3-none-any.whl"
+      - name: Prepare a standalone Code reader for retained handoffs
+        run: |
+          python -m venv "$RUNNER_TEMP/code-only"
+          reader="$RUNNER_TEMP/code-only/bin/python"
+          "$reader" -m pip --isolated install --require-hashes -r requirements-dev.lock
+          "$reader" -m pip --isolated install --no-deps dist/*.whl
+          "$reader" -m pip check
+          "$reader" -I - <<'PY'
+          from importlib import metadata, util
+          for module, name in (("manager_sensei", "manager-sensei"), ("qasensei", "qa-sensei"),
+                               ("review_sensei", "review-sensei")):
+              if util.find_spec(module) is not None or any(metadata.distributions(name=name)):
+                  raise SystemExit(f"Unexpected peer in standalone reader: {name}")
+          print("Standalone Code reader confirmed without Manager, Review or QA")
+          PY
+      - name: Run behavior, process, store, and boundary tests
+        env:
+          CODE_SENSEI_STANDALONE_BIN: ${{ runner.temp }}/code-only/bin
+        run: python tools/qualification_shards.py run-tests --directory tests --workers ${{ matrix.os == 'macos-15' && 3 || 4 }}
+      - name: Run standalone skill isolation and contract tests
+        env:
+          CODE_SENSEI_STANDALONE_BIN: ${{ runner.temp }}/code-only/bin
+        run: |
+          mkdir -p "$RUNNER_TEMP/skills-check"
+          cd "$RUNNER_TEMP/skills-check"
+          "$RUNNER_TEMP/code-only/bin/python" -I -B -m unittest discover -s "$GITHUB_WORKSPACE/tests" -p test_skills.py -v
+      - name: Check documentation and whitespace
+        run: |
+          python scripts/check_docs.py
+          git diff --check
+
+  installed-shards:
+    name: installed shard / ${{ matrix.os }} / Python ${{ matrix.python }} / ${{ matrix.lane }}
+    needs: producer-build
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: ${{ matrix.os == 'macos-15' && 30 || 20 }}
+    strategy:
+      fail-fast: false
+      max-parallel: 8
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+        python: ['3.14']
+        lane: [wheel-core-1, wheel-core-2, sdist-1, sdist-2]
     env:
       PYTHONDONTWRITEBYTECODE: '1'
       PYTHONNOUSERSITE: '1'
@@ -171,24 +203,32 @@ jobs:
           from qualify_installed import acquire_review
           acquire_review(None, Path(os.environ['RUNNER_TEMP']) / 'review_sensei-0.9.5-py3-none-any.whl')
           PY
-      - name: Qualify ordinary wheel and core-only sample
-        if: matrix.lane == 'wheel-core'
+      - name: Qualify ordinary wheel shard 1 and core-only sample
+        if: matrix.lane == 'wheel-core-1'
         run: |
-          python tools/qualify_installed.py --format-version 5 --dist-dir dist --artifact wheel --mode fixture --review-wheel "$RUNNER_TEMP/review_sensei-0.9.5-py3-none-any.whl" --evidence-dir qualification-progress/wheel > installed-wheel.json
-          python tools/qualify_installed.py --format-version 5 --dist-dir dist --artifact wheel --mode fixture --core-only --evidence-dir qualification-progress/core-only > installed-core-only.json
-      - name: Qualify rebuilt sdist
-        if: matrix.lane == 'sdist'
-        run: python tools/qualify_installed.py --format-version 5 --dist-dir dist --artifact sdist --mode fixture --review-wheel "$RUNNER_TEMP/review_sensei-0.9.5-py3-none-any.whl" --evidence-dir qualification-progress/sdist > installed-sdist.json
+          python tools/qualify_installed.py --format-version 6 --batch-shard 1/2 --dist-dir dist --artifact wheel --mode fixture --review-wheel "$RUNNER_TEMP/review_sensei-0.9.5-py3-none-any.whl" --evidence-dir qualification-progress/wheel > installed-wheel.json
+          python tools/qualify_installed.py --format-version 6 --dist-dir dist --artifact wheel --mode fixture --core-only --evidence-dir qualification-progress/core-only > installed-core-only.json
+      - name: Qualify ordinary wheel shard 2
+        if: matrix.lane == 'wheel-core-2'
+        run: python tools/qualify_installed.py --format-version 6 --batch-shard 2/2 --dist-dir dist --artifact wheel --mode fixture --review-wheel "$RUNNER_TEMP/review_sensei-0.9.5-py3-none-any.whl" --evidence-dir qualification-progress/wheel > installed-wheel.json
+      - name: Qualify rebuilt sdist shard 1
+        if: matrix.lane == 'sdist-1'
+        run: python tools/qualify_installed.py --format-version 6 --batch-shard 1/2 --dist-dir dist --artifact sdist --mode fixture --review-wheel "$RUNNER_TEMP/review_sensei-0.9.5-py3-none-any.whl" --evidence-dir qualification-progress/sdist > installed-sdist.json
+      - name: Qualify rebuilt sdist shard 2
+        if: matrix.lane == 'sdist-2'
+        run: python tools/qualify_installed.py --format-version 6 --batch-shard 2/2 --dist-dir dist --artifact sdist --mode fixture --review-wheel "$RUNNER_TEMP/review_sensei-0.9.5-py3-none-any.whl" --evidence-dir qualification-progress/sdist > installed-sdist.json
       - name: Seal complete lane receipts against this producer and attempt
         run: |
           mkdir shard-result
           cp producer-identity.json installed-inventory.json shard-result/
-          if [ '${{ matrix.lane }}' = wheel-core ]; then
+          if [ '${{ matrix.lane }}' = wheel-core-1 ]; then
             cp installed-wheel.json installed-core-only.json shard-result/
+          elif [ '${{ matrix.lane }}' = wheel-core-2 ]; then
+            cp installed-wheel.json shard-result/
           else
             cp installed-sdist.json shard-result/
           fi
-          python tools/qualification_shards.py seal --format-version 5 --directory shard-result --os-profile '${{ matrix.os }}' --python-profile '${{ matrix.python }}' --lane '${{ matrix.lane }}'
+          python tools/qualification_shards.py seal --format-version 6 --directory shard-result --os-profile '${{ matrix.os }}' --python-profile '${{ matrix.python }}' --lane '${{ matrix.lane }}'
       - name: Retain complete sealed shard result
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -285,23 +325,24 @@ jobs:
   qualification-complete:
     name: Complete qualification
     if: always()
-    needs: [producer, installed-shards, windows-portable]
+    needs: [producer-build, producer, installed-shards, windows-portable]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - name: Require both producers, four installed lanes and Windows
+      - name: Require both builds, both producers, eight installed shards and Windows
         env:
+          BUILD_RESULT: ${{ needs.producer-build.result }}
           PRODUCER_RESULT: ${{ needs.producer.result }}
           SHARD_RESULT: ${{ needs.installed-shards.result }}
           WINDOWS_RESULT: ${{ needs.windows-portable.result }}
-        run: test "$PRODUCER_RESULT" = success && test "$SHARD_RESULT" = success && test "$WINDOWS_RESULT" = success
+        run: test "$BUILD_RESULT" = success && test "$PRODUCER_RESULT" = success && test "$SHARD_RESULT" = success && test "$WINDOWS_RESULT" = success
       - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
         with:
           persist-credentials: false
       - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
         with:
           python-version: '3.14.10'
-      - name: Download all four results from this exact attempt
+      - name: Download all eight shard results from this exact attempt
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: qualification-*-${{ github.sha }}-${{ github.run_attempt }}
@@ -311,7 +352,7 @@ jobs:
           name: windows-portable-${{ github.sha }}-${{ github.run_attempt }}
           path: portable-result/
       - name: Validate the entire required platform and artifact matrix
-        run: python tools/qualification_shards.py aggregate --format-version 5 --directory shard-results --portable-receipt portable-result/windows-portable.json > qualification-aggregate.json
+        run: python tools/qualification_shards.py aggregate --format-version 6 --directory shard-results --portable-receipt portable-result/windows-portable.json > qualification-aggregate.json
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: qualification-aggregate-${{ github.sha }}-${{ github.run_attempt }}

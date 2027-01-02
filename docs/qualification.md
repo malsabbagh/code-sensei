@@ -101,25 +101,35 @@ Default format 2 uses `whole-modules-count-desc-greedy-two-v2` and runs two
 batches in sequence. Explicit format 3 retains four batches in two pairs
 under `whole-modules-count-desc-greedy-four-v3`. Explicit format 4 retains
 eight batches in four pairs under `whole-modules-count-desc-greedy-eight-v4`.
-Hosted CI selects `--format-version 5` and
-`whole-modules-count-desc-greedy-twenty-v5`. Twenty smaller batches reduce
-the chance that several slow modules share one phase. A module still runs in
+Format 5 uses `whole-modules-count-desc-greedy-twenty-v5`. Twenty smaller
+batches reduce the chance that several slow modules share one phase. Format 6
+uses `whole-modules-count-desc-greedy-twenty-v6`, scales the bounded local
+worker pool to available runner vCPUs (2–4 workers), and supports deterministic
+`--batch-shard INDEX/TOTAL` splits across CI runners. A module still runs in
 a single child.
 
 In paired formats (3 and 4) the inventory and sample finish first and the
 parent runs consecutive pairs in schedule order. Format 5 schedules the twenty
 batches on a bounded two-worker pool without lockstep pair barriers: as soon
 as one child finishes successfully and checks pass, the next batch starts
-under the same shared artifact deadline. At most two children run
-concurrently, and any failure stops further admissions while awaiting the
-in-flight peer. The extra child startups and repeated checks count against
-that deadline. Each child has separate inputs, streams, progress and receipts.
-Core-only runs only the sample.
+under the same shared artifact deadline. Format 6 uses the same barrier-free
+pool with 2–4 local workers (3 on `macos-15`, 4 on `ubuntu-24.04`), and hosted
+CI splits the twenty batches across two alternating runner shards per artifact
+(`wheel-core-1`/`wheel-core-2` and `sdist-1`/`sdist-2`) with `core-only`
+running alongside `wheel-core-1`. At most two children run concurrently in
+format 5, and at most four in format 6, and any failure stops further
+admissions while awaiting the in-flight peers. The extra child startups and
+repeated checks count against that deadline. Each child has separate inputs,
+streams, progress and receipts. Core-only runs only the sample.
 
 The installed command, shard seal and aggregate gate must select the same
-qualification format. Formats 3, 4 and 5 use shard and aggregate envelope
-version 2 with the exact `qualification_format_version`. An older receipt,
-a missing last phase or a mixed pair of lanes cannot qualify a new run.
+qualification format. Formats 3, 4, 5 and 6 use shard and aggregate envelope
+version 2 with the exact `qualification_format_version`. Format 6 receipts
+record `batch_shard` (`{"index": i, "total": n}` or `null`) and aggregation
+requires every shard to cover a complete, disjoint union of all twenty batches
+with identical producer, schedule, harness and lock identities. An older
+receipt, a missing last phase or a mixed pair of lanes cannot qualify a new
+run.
 
 On failure the parent stops further launches, signals the peer supervisor to
 stop its direct child and joins both supervisors before exporting evidence.
@@ -166,18 +176,22 @@ unchanged. The earlier combined-child 600-second timeout remains incomplete
 qualification with its precise inner position unknown. Partitioning does not
 establish its cause or repair a product defect.
 
-Hosted qualification has two producer jobs and four installed lanes on PRs,
-main pushes and tags, each with its existing 30-minute job ceiling. Producers
-build/audit artifacts and run the ordinary suite and documentation checks.
-Installed jobs start only after producer success and download the immutable
-matching OS/Python bundle from that same run and attempt. The bundle binds event,
-commit/tree, logical producer job/profile, all tracked source hashes and exact
-wheel/sdist hashes; consumers verify those identities before fresh wheel, rebuilt
-sdist and core-only qualification. Retained workflow metadata supplies numeric
-job/artifact IDs for acceptance. A failed/skipped dependent lane is unqualified;
-all six POSIX jobs and the Windows portable job require actual success before
-the final gate validates their receipts. Feature branch pushes do not duplicate
-PR qualification. Permissions and repository rules are unchanged.
+Hosted qualification splits build from test execution so `producer` tests and
+the eight installed shards start immediately after `producer-build` uploads the
+immutable matching OS/Python bundle. Two `producer-build` jobs build/audit the
+wheel and sdist and retain the bundle and inventory. Two `producer` jobs run
+the ordinary test suite in parallel across runner vCPUs via
+`tools/qualification_shards.py run-tests`, plus standalone skill and
+documentation checks. Eight `installed-shards` jobs (`wheel-core-1`,
+`wheel-core-2`, `sdist-1`, `sdist-2` on both `ubuntu-24.04` and `macos-15`)
+verify the bundle identities before running fresh wheel, rebuilt sdist and
+core-only qualification under format 6. Retained workflow metadata supplies
+numeric job/artifact IDs for acceptance. A failed/skipped dependent lane is
+unqualified; all build, producer and installed jobs plus the Windows portable
+job require actual success before the final gate validates their receipts.
+Feature branch pushes do not duplicate PR qualification; PR concurrency cancels
+superseded runs while `main` pushes run to completion. Permissions and
+repository rules are unchanged.
 
 The existing Codex CLI target is 0.163.0. Prior controlled-responder probes did
 not establish complete descendant cessation or effective instruction/tool

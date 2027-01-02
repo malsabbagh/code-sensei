@@ -12,12 +12,18 @@ SHA = 'a' * 40
 TREE = 'b' * 40
 H64 = 'c' * 64
 CORE_JOBS = (
+    'producer-build / ubuntu-24.04 / Python 3.14',
+    'producer-build / macos-15 / Python 3.14',
     'producer / ubuntu-24.04 / Python 3.14',
     'producer / macos-15 / Python 3.14',
-    'installed shard / ubuntu-24.04 / Python 3.14 / wheel-core',
-    'installed shard / ubuntu-24.04 / Python 3.14 / sdist',
-    'installed shard / macos-15 / Python 3.14 / wheel-core',
-    'installed shard / macos-15 / Python 3.14 / sdist',
+    'installed shard / ubuntu-24.04 / Python 3.14 / wheel-core-1',
+    'installed shard / ubuntu-24.04 / Python 3.14 / wheel-core-2',
+    'installed shard / ubuntu-24.04 / Python 3.14 / sdist-1',
+    'installed shard / ubuntu-24.04 / Python 3.14 / sdist-2',
+    'installed shard / macos-15 / Python 3.14 / wheel-core-1',
+    'installed shard / macos-15 / Python 3.14 / wheel-core-2',
+    'installed shard / macos-15 / Python 3.14 / sdist-1',
+    'installed shard / macos-15 / Python 3.14 / sdist-2',
     'Windows portable package contracts',
     'Complete qualification',
 )

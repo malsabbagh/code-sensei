@@ -508,7 +508,7 @@ class QualificationFormat3Tests(unittest.TestCase):
     def test_four_batch_closed_schedule_and_version_faults_fail(self):
         ids = [f'test_{name}.C.test_x' for name in 'abcdefgh']
         schedule = qualifier.make_schedule(ids, format_version=3)
-        for version in (True, False, 1, 6, 3.0, 4.0, 5.0, '3', '4', '5', None):
+        for version in (True, False, 1, 7, 3.0, 4.0, 5.0, 6.0, '3', '4', '5', '6', None):
             with self.subTest(version=version), self.assertRaises(ValueError):
                 qualifier.make_schedule(ids, format_version=version)
         for fault in ('version', 'boolean', 'rule', 'missing', 'duplicate', 'order', 'digest', 'extra'):
@@ -785,6 +785,104 @@ class QualificationFormat5Tests(unittest.TestCase):
         bad['phases'].pop()
         with self.assertRaises(ValueError):
             q.validate_receipt(bad, producer, 'wheel', format_version=5)
+
+    def test_format6_sharded_seal_aggregate_and_validation(self):
+        self.assertEqual(qualifier.parse_batch_shard('1/2'), (1, 2))
+        self.assertEqual(qualifier.parse_batch_shard('2/2'), (2, 2))
+        for raw in ('0/2', '3/2', '1/0', '-1/2', 'abc', '1/2/3'):
+            with self.subTest(raw=raw), self.assertRaises(ValueError):
+                qualifier.parse_batch_shard(raw)
+        s1 = qualifier.shard_phase_indices(20, (1, 2))
+        s2 = qualifier.shard_phase_indices(20, (2, 2))
+        self.assertEqual(sorted(s1 + s2), list(range(20)))
+        self.assertFalse(set(s1) & set(s2))
+
+        fixtures = QualificationShardTests()
+        fixtures.setUpClass()
+        q = fixtures.shards
+        profile = [('ubuntu-24.04', '3.14')]
+        binding, producer, base = fixtures.fixture('ubuntu-24.04', '3.14')
+        ids = base['wheel']['behavior_test_ids']
+        schedule = qualifier.make_schedule(ids, format_version=6)
+
+        def build_sharded_receipt(mode, shard_spec):
+            value = copy.deepcopy(base[mode])
+            value['format_version'] = 6
+            core = mode == 'core-only'
+            value['batch_shard'] = None if core else {'index': shard_spec[0], 'total': shard_spec[1]}
+            if core:
+                return value
+            indices = qualifier.shard_phase_indices(20, shard_spec)
+            selected_ids = sum((schedule['batches'][idx] for idx in indices), [])
+            value['schedule'] = schedule
+            value['installed_behavior_tests'] = len(selected_ids)
+            template = base[mode]['phases'][2]
+            sample = copy.deepcopy(base[mode]['phases'][1])
+            sample['identity']['schedule_sha256'] = qualifier.json_digest(schedule)
+            phases = [copy.deepcopy(base[mode]['phases'][0]), sample]
+            for idx in indices:
+                p = copy.deepcopy(template)
+                name = f'tests-{idx}'
+                p['identity'].update(phase=name, schedule_sha256=qualifier.json_digest(schedule))
+                for stream in ('stdout', 'stderr'):
+                    p[stream]['file'] = f'diagnostics/{name}.{stream}'
+                phases.append(p)
+            value['phases'] = phases
+            return value
+
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            for lane, specs in q.SHARDED_LANES.items():
+                directory = root / q.result_name(binding, 'ubuntu-24.04', '3.14', lane)
+                directory.mkdir()
+                (directory / 'producer-identity.json').write_text(json.dumps(producer))
+                canonical = q.inventory_receipt(binding, producer, ids)
+                (directory / 'installed-inventory.json').write_text(json.dumps(canonical))
+                for mode, shard_spec in specs:
+                    rec = build_sharded_receipt(mode, shard_spec)
+                    (directory / f'installed-{mode}.json').write_text(json.dumps(rec))
+                q.validate_lane(directory, binding, 'ubuntu-24.04', '3.14', lane, seal=True, format_version=6)
+            agg = q.aggregate(root, binding, profile, format_version=6)
+            self.assertEqual((agg['format_version'], agg['qualification_format_version']), (2, 6))
+            self.assertEqual(agg['shards'], 4)
+            self.assertEqual(agg['profiles'][0]['passed_per_artifact'], len(ids))
+            # Reject mismatched batch_shard on receipt validation
+            bad = build_sharded_receipt('wheel', (2, 2))
+            with self.assertRaises(ValueError):
+                q.validate_receipt(bad, producer, 'wheel', format_version=6, batch_shard=(1, 2))
+            # Reject missing shard directory
+            shutil.rmtree(root / q.result_name(binding, 'ubuntu-24.04', '3.14', 'sdist-2'))
+            with self.assertRaises(ValueError):
+                q.aggregate(root, binding, profile, format_version=6)
+
+    def test_qualification_shards_run_tests_executes_all_modules(self):
+        fixtures = QualificationShardTests()
+        fixtures.setUpClass()
+        q = fixtures.shards
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            (root / 'test_one.py').write_text(
+                'import unittest\nclass One(unittest.TestCase):\n    def test_ok(self):\n        self.assertTrue(True)\n',
+                encoding='utf-8',
+            )
+            (root / 'test_two.py').write_text(
+                'import unittest\nclass Two(unittest.TestCase):\n    def test_a(self):\n        self.assertEqual(1, 1)\n'
+                '    def test_b(self):\n        self.assertEqual(2, 2)\n',
+                encoding='utf-8',
+            )
+            with redirect_stdout(io.StringIO()):
+                summary = q.run_tests(root, workers=2)
+            self.assertTrue(summary['ok'])
+            self.assertEqual(summary['modules'], 2)
+            self.assertEqual(summary['tests'], 3)
+            (root / 'test_fail.py').write_text(
+                'import unittest\nclass Fail(unittest.TestCase):\n    def test_bad(self):\n        self.fail("boom")\n',
+                encoding='utf-8',
+            )
+            with redirect_stdout(io.StringIO()):
+                failed = q.run_tests(root, workers=2)
+            self.assertFalse(failed['ok'])
+            self.assertEqual([f['module'] for f in failed['failures']], ['test_fail'])
 
 
 class QualificationPairTests(unittest.TestCase):
