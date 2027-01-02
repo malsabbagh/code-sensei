@@ -1230,7 +1230,7 @@ def qualify(args: argparse.Namespace) -> dict:
     selected_indices = shard_phase_indices(len(behavior_phases), batch_shard)
     selected_phases = [behavior_phases[i] for i in selected_indices]
     started = time.monotonic()
-    total_ceiling = CORE_ONLY_SECONDS if (args.core_only and format_version == 6) else QUALIFICATION_SECONDS
+    total_ceiling = CORE_ONLY_SECONDS if (getattr(args, 'core_only', False) and format_version == 6) else QUALIFICATION_SECONDS
     def budget(limit: float = 60) -> float:
         remaining = total_ceiling - (time.monotonic() - started)
         if remaining <= 0:
